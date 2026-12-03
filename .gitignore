@@ -1,0 +1,7 @@
+/target
+/result*
+/.direnv
+/.work
+*.db-shm
+*.db-wal
+.DS_Store
