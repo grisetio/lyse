@@ -1068,6 +1068,11 @@ def check_closure(repo: Path, args, artifacts: list[dict], ignore: list[dict], r
                 res.fail(f"{attr}: closure path {name} (pname {pname!r}) is not listed in licenses/artifacts.toml")
             seen_ids.update(ids)
         for a in artifacts:
+            # `systems` limits where `closures` is expected (for example the
+            # host C library, which only Linux hosts have). Listing a path
+            # found in a closure is required on every system.
+            if "systems" in a and system not in a["systems"]:
+                continue
             if a.get("status") == "pinned" and closure_matches(a.get("closures", []) or [], attr) and a["id"] not in seen_ids:
                 res.fail(f"{attr}: pinned artifact {a['id']!r} is expected in this closure but was not found")
     return f"{len(attrs)} closures compared"
@@ -1143,7 +1148,7 @@ def check_lic5(repo: Path, args) -> Result:
             offer = a.get("source_offer")
             if not isinstance(offer, str) or not offer.strip():
                 res.fail(f"{where}: redistributed {a['spdx']} artifact needs a `source_offer`")
-        for key in ("nix_pnames", "closures", "components"):
+        for key in ("nix_pnames", "closures", "components", "systems"):
             if key in a and not (isinstance(a[key], list) and all(isinstance(x, str) for x in a[key])):
                 res.fail(f"{where}: `{key}` must be a list of strings")
     for aid, a in ids.items():

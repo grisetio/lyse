@@ -24,7 +24,8 @@ use lyse_proto::wire::{
 };
 use yaxpeax_arch::{Decoder as _, U8Reader};
 use yaxpeax_arm::armv8::a64::{
-    InstDecoder as ArmDecoder, Opcode as ArmOpcode, Operand as ArmOperand, SIMDSizeCode, SizeCode,
+    InstDecoder as ArmDecoder, Opcode as ArmOpcode, Operand as ArmOperand, SIMDSizeCode,
+    ShiftStyle, SizeCode,
 };
 
 use crate::demangle::CompositeDemangler;
@@ -826,6 +827,150 @@ fn arm64_cond_branch_mnemonic(w: u32) -> Option<&'static str> {
     })
 }
 
+fn arm64_resolve_alias(
+    opcode: ArmOpcode,
+    operands: [ArmOperand; 4],
+) -> (Option<&'static str>, [ArmOperand; 4]) {
+    let zero_reg = |op: ArmOperand| matches!(op, ArmOperand::Register(_, 31));
+    let mut ops = operands;
+    let alias = match opcode {
+        // Architectural multiply aliases when Ra is XZR/WZR (`reg == 31`).
+        ArmOpcode::UMADDL if zero_reg(ops[3]) => {
+            ops[3] = ArmOperand::Nothing;
+            Some("umull")
+        }
+        ArmOpcode::SMADDL if zero_reg(ops[3]) => {
+            ops[3] = ArmOperand::Nothing;
+            Some("smull")
+        }
+        ArmOpcode::MADD if zero_reg(ops[3]) => {
+            ops[3] = ArmOperand::Nothing;
+            Some("mul")
+        }
+        // Register-variable shift mnemonics (`lslv`..`rorv` are not in the host table;
+        // the ARM manual specifies `lsl`/`lsr`/`asr`/`ror` as the preferred disassembly).
+        ArmOpcode::LSLV => Some("lsl"),
+        ArmOpcode::LSRV => Some("lsr"),
+        ArmOpcode::ASRV => Some("asr"),
+        ArmOpcode::RORV => Some("ror"),
+        // Bitfield extend / immediate-shift aliases.
+        ArmOpcode::UBFM => match (ops[0], ops[1], ops[2], ops[3]) {
+            (
+                ArmOperand::Register(SizeCode::W, _),
+                ArmOperand::Register(SizeCode::W, _),
+                ArmOperand::Immediate(0),
+                ArmOperand::Immediate(7),
+            ) => {
+                ops[2] = ArmOperand::Nothing;
+                ops[3] = ArmOperand::Nothing;
+                Some("uxtb")
+            }
+            (
+                ArmOperand::Register(SizeCode::W, _),
+                ArmOperand::Register(SizeCode::W, _),
+                ArmOperand::Immediate(0),
+                ArmOperand::Immediate(15),
+            ) => {
+                ops[2] = ArmOperand::Nothing;
+                ops[3] = ArmOperand::Nothing;
+                Some("uxth")
+            }
+            (ArmOperand::Register(SizeCode::X, _), _, _, ArmOperand::Immediate(63))
+            | (ArmOperand::Register(SizeCode::W, _), _, _, ArmOperand::Immediate(31)) => {
+                ops[3] = ArmOperand::Nothing;
+                Some("lsr")
+            }
+            (_, _, ArmOperand::Immediate(lsb), ArmOperand::Immediate(imms)) if lsb <= imms => {
+                ops[3] = ArmOperand::Immediate(imms - lsb + 1);
+                Some("ubfx")
+            }
+            _ => None,
+        },
+        ArmOpcode::SBFM => match (ops[0], ops[1], ops[2], ops[3]) {
+            (
+                _,
+                ArmOperand::Register(_, src),
+                ArmOperand::Immediate(0),
+                ArmOperand::Immediate(7),
+            ) => {
+                ops[1] = ArmOperand::Register(SizeCode::W, src);
+                ops[2] = ArmOperand::Nothing;
+                ops[3] = ArmOperand::Nothing;
+                Some("sxtb")
+            }
+            (
+                _,
+                ArmOperand::Register(_, src),
+                ArmOperand::Immediate(0),
+                ArmOperand::Immediate(15),
+            ) => {
+                ops[1] = ArmOperand::Register(SizeCode::W, src);
+                ops[2] = ArmOperand::Nothing;
+                ops[3] = ArmOperand::Nothing;
+                Some("sxth")
+            }
+            (
+                ArmOperand::Register(SizeCode::X, _),
+                ArmOperand::Register(_, src),
+                ArmOperand::Immediate(0),
+                ArmOperand::Immediate(31),
+            ) => {
+                ops[1] = ArmOperand::Register(SizeCode::W, src);
+                ops[2] = ArmOperand::Nothing;
+                ops[3] = ArmOperand::Nothing;
+                Some("sxtw")
+            }
+            (ArmOperand::Register(SizeCode::X, _), _, _, ArmOperand::Immediate(63))
+            | (ArmOperand::Register(SizeCode::W, _), _, _, ArmOperand::Immediate(31)) => {
+                ops[3] = ArmOperand::Nothing;
+                Some("asr")
+            }
+            (_, _, ArmOperand::Immediate(lsb), ArmOperand::Immediate(imms)) if lsb <= imms => {
+                ops[3] = ArmOperand::Immediate(imms - lsb + 1);
+                Some("sbfx")
+            }
+            _ => None,
+        },
+        // `extr Rd, Rn, Rn, #imm` is the architectural `ror Rd, Rn, #imm` alias.
+        ArmOpcode::EXTR => match (ops[1], ops[2]) {
+            (ArmOperand::Register(_, rn), ArmOperand::Register(_, rm)) if rn == rm => {
+                ops = [ops[0], ops[2], ops[3], ArmOperand::Nothing];
+                Some("ror")
+            }
+            _ => None,
+        },
+        // Unscaled sub-word loads/stores share exact width & signedness with `ldrb`..`strh`.
+        ArmOpcode::LDURB => Some("ldrb"),
+        ArmOpcode::LDURH => Some("ldrh"),
+        ArmOpcode::LDURSB => Some("ldrsb"),
+        ArmOpcode::LDURSH => Some("ldrsh"),
+        ArmOpcode::LDURSW => Some("ldrsw"),
+        ArmOpcode::STURB => Some("strb"),
+        ArmOpcode::STURH => Some("strh"),
+        // Barriers (`yaxpeax-arm` formats them with a domain suffix like `"dmb ish"`).
+        ArmOpcode::DMB(_) => Some("dmb"),
+        ArmOpcode::DSB(_) => Some("dsb"),
+        // Atomics with acquire/release suffixes not individually enumerated in `MNEMONICS`.
+        ArmOpcode::LDADD(_) => Some("ldadd"),
+        ArmOpcode::CAS(0b01) => Some("cas"),
+        // Flag-setting compare/test aliases when Rd is XZR/WZR.
+        ArmOpcode::SUBS if zero_reg(ops[0]) => {
+            ops = [ops[1], ops[2], ops[3], ArmOperand::Nothing];
+            Some("cmp")
+        }
+        ArmOpcode::ADDS if zero_reg(ops[0]) => {
+            ops = [ops[1], ops[2], ops[3], ArmOperand::Nothing];
+            Some("cmn")
+        }
+        ArmOpcode::ANDS if zero_reg(ops[0]) => {
+            ops = [ops[1], ops[2], ops[3], ArmOperand::Nothing];
+            Some("tst")
+        }
+        _ => None,
+    };
+    (alias, ops)
+}
+
 fn emit_arm64_insn_tokens(
     insn: &DecodedInsn,
     block_labels: &HashMap<u64, u32>,
@@ -855,9 +1000,13 @@ fn emit_arm64_insn_tokens(
         return;
     };
 
-    // Map mnemonic name via `yaxpeax-arm`'s opcode or B.cond decoding.
+    let (alias_mnem, operands) = arm64_resolve_alias(decoded.opcode, decoded.operands);
+
+    // Map mnemonic name via `yaxpeax-arm`'s opcode, architectural aliases, or B.cond decoding.
     let mnem_idx = if let Some(bcond) = arm64_cond_branch_mnemonic(word) {
         lookup_mnemonic(bcond)
+    } else if let Some(alias) = alias_mnem {
+        lookup_mnemonic(alias)
     } else {
         let raw_mnem = format!("{}", decoded.opcode).to_ascii_lowercase();
         let canonical = match raw_mnem.as_str() {
@@ -881,7 +1030,7 @@ fn emit_arm64_insn_tokens(
         .map(|m| m.target);
 
     let mut first = true;
-    for op in decoded.operands {
+    for op in operands {
         if matches!(op, ArmOperand::Nothing) {
             break;
         }
@@ -978,17 +1127,47 @@ fn emit_arm64_insn_tokens(
                     });
                 }
             }
-            ArmOperand::RegShift(_, shift, sz, num) => {
+            ArmOperand::RegShift(style, shift, sz, num) => {
                 out.push(arm64_gpr_token(sz, num, false));
-                if shift != 0 {
+                let style_name = match style {
+                    ShiftStyle::LSL => Some("lsl"),
+                    ShiftStyle::LSR => Some("lsr"),
+                    ShiftStyle::ASR => Some("asr"),
+                    ShiftStyle::ROR => Some("ror"),
+                    ShiftStyle::UXTB => Some("uxtb"),
+                    ShiftStyle::UXTH => Some("uxth"),
+                    ShiftStyle::SXTB => Some("sxtb"),
+                    ShiftStyle::SXTH => Some("sxth"),
+                    ShiftStyle::SXTW => Some("sxtw"),
+                    ShiftStyle::UXTW | ShiftStyle::UXTX | ShiftStyle::SXTX => None,
+                };
+                let is_extend = matches!(
+                    style,
+                    ShiftStyle::UXTB
+                        | ShiftStyle::UXTH
+                        | ShiftStyle::SXTB
+                        | ShiftStyle::SXTH
+                        | ShiftStyle::SXTW
+                );
+                if shift != 0 || is_extend {
                     out.push(Token::Punct(Punct::Comma));
                     out.push(Token::Layout(Layout::Space));
-                    out.push(Token::Punct(Punct::Hash));
-                    out.push(Token::Number {
-                        value: u64::from(shift),
-                        width: 8,
-                        radix: Radix::Dec,
-                    });
+                    if let Some(name) = style_name
+                        && let Some(idx) = lookup_mnemonic(name)
+                    {
+                        out.push(Token::Mnemonic(idx));
+                        if shift != 0 {
+                            out.push(Token::Layout(Layout::Space));
+                        }
+                    }
+                    if shift != 0 {
+                        out.push(Token::Punct(Punct::Hash));
+                        out.push(Token::Number {
+                            value: u64::from(shift),
+                            width: 8,
+                            radix: Radix::Dec,
+                        });
+                    }
                 }
             }
             ArmOperand::RegPreIndex(base, offset, writeback) => {
@@ -1105,5 +1284,134 @@ fn emit_arm64_insn_tokens(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lyse_disasm::{CodeRegion, Seed, SeedKind};
+    use lyse_proto::token::{mnemonic_name, register_name};
+
+    fn emit_single_arm64(word: u32) -> Vec<Token> {
+        let mut bytes = [0u8; 8];
+        bytes[..4].copy_from_slice(&word.to_le_bytes());
+        // Follow with `ret` so `lyse_disasm` terminates cleanly.
+        bytes[4..8].copy_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        let analysis = analyze(&AnalysisInput {
+            isa: Isa::Aarch64,
+            regions: vec![CodeRegion {
+                va: 0x1000,
+                bytes: &bytes,
+            }],
+            seeds: vec![Seed {
+                va: 0x1000,
+                kind: SeedKind::Symbol,
+            }],
+            relocs: Vec::new(),
+            noreturn: Vec::new(),
+            options: AnalysisOptions::default(),
+        });
+        assert_eq!(analysis.functions.len(), 1);
+        let insn = &analysis.functions[0].blocks[0].insns[0];
+        let mut out = Vec::new();
+        emit_arm64_insn_tokens(
+            insn,
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &mut out,
+        );
+        out
+    }
+
+    fn mnemonic_and_regs(tokens: &[Token]) -> (Option<&'static str>, Vec<&'static str>) {
+        let mnem = tokens.iter().find_map(|t| match *t {
+            Token::Mnemonic(idx) => mnemonic_name(idx),
+            _ => None,
+        });
+        let regs = tokens
+            .iter()
+            .filter_map(|t| match *t {
+                Token::Register(idx) => register_name(idx),
+                _ => None,
+            })
+            .collect();
+        (mnem, regs)
+    }
+
+    #[test]
+    fn arm64_umull_smull_mul_and_common_aliases_render_cleanly() {
+        // `umull x0, w1, w2` == `umaddl x0, w1, w2, xzr` (0x9BA2_7C20)
+        let umull = emit_single_arm64(0x9BA2_7C20);
+        assert!(
+            !umull.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))),
+            "umull emitted UnknownIntrinsic: {umull:?}"
+        );
+        assert_eq!(mnemonic_and_regs(&umull), (Some("umull"), vec!["x0", "w1", "w2"]));
+
+        // `smull x0, w1, w2` == `smaddl x0, w1, w2, xzr` (0x9B22_7C20)
+        let smull = emit_single_arm64(0x9B22_7C20);
+        assert!(
+            !smull.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))),
+            "smull emitted UnknownIntrinsic: {smull:?}"
+        );
+        assert_eq!(mnemonic_and_regs(&smull), (Some("smull"), vec!["x0", "w1", "w2"]));
+
+        // `mul x0, x1, x2` == `madd x0, x1, x2, xzr` (0x9B02_7C20)
+        let mul = emit_single_arm64(0x9B02_7C20);
+        assert!(!mul.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
+        assert_eq!(mnemonic_and_regs(&mul), (Some("mul"), vec!["x0", "x1", "x2"]));
+
+        // `madd x0, x1, x2, x3` (0x9B02_0C20) keeps all 4 operands
+        let madd = emit_single_arm64(0x9B02_0C20);
+        assert!(!madd.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
+        assert_eq!(
+            mnemonic_and_regs(&madd),
+            (Some("madd"), vec!["x0", "x1", "x2", "x3"])
+        );
+
+        // `lsl x0, x1, x2` == `lslv x0, x1, x2` (0x9AC2_2020)
+        let lsl = emit_single_arm64(0x9AC2_2020);
+        assert!(!lsl.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
+        assert_eq!(mnemonic_and_regs(&lsl), (Some("lsl"), vec!["x0", "x1", "x2"]));
+
+        // `sxtw x0, w1` == `sbfm x0, x1, #0, #31` (0x9340_7C20)
+        let sxtw = emit_single_arm64(0x9340_7C20);
+        assert!(!sxtw.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
+        assert_eq!(mnemonic_and_regs(&sxtw), (Some("sxtw"), vec!["x0", "w1"]));
+
+        // `uxtb w0, w1` == `ubfm w0, w1, #0, #7` (0x5300_1C20)
+        let uxtb = emit_single_arm64(0x5300_1C20);
+        assert!(!uxtb.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
+        assert_eq!(mnemonic_and_regs(&uxtb), (Some("uxtb"), vec!["w0", "w1"]));
+
+        // `dmb ish` (0xD503_3BBF)
+        let dmb = emit_single_arm64(0xD503_3BBF);
+        assert!(!dmb.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
+        assert_eq!(mnemonic_and_regs(&dmb), (Some("dmb"), vec![]));
+
+        // `eor x8, x8, x0, lsr #56` (0xCA40_E108) preserves the `lsr` shift direction
+        let eor_lsr = emit_single_arm64(0xCA40_E108);
+        assert!(!eor_lsr.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
+        let mnems: Vec<&'static str> = eor_lsr
+            .iter()
+            .filter_map(|t| match *t {
+                Token::Mnemonic(idx) => mnemonic_name(idx),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mnems, vec!["eor", "lsr"]);
+
+        // `ror x0, x0, #51` == `extr x0, x0, x0, #51` (0x93C0_CC00)
+        let ror = emit_single_arm64(0x93C0_CC00);
+        assert!(!ror.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
+        assert_eq!(mnemonic_and_regs(&ror), (Some("ror"), vec!["x0", "x0"]));
+
+        // `ubfx x10, x0, #8, #8` == `ubfm x10, x0, #8, #15` (0xD348_3C0A)
+        let ubfx = emit_single_arm64(0xD348_3C0A);
+        assert!(!ubfx.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
+        assert_eq!(mnemonic_and_regs(&ubfx), (Some("ubfx"), vec!["x10", "x0"]));
     }
 }

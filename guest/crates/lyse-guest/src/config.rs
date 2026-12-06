@@ -42,16 +42,23 @@ transport (exactly one; PID 1 defaults to vsock):
 
 workers:
   --w-native <path>       SliceScan, AnalyzeT0T1, MechCheck (strict-rust)
-  --w-kuna <path>         DecompileT2 (strict-rust)
+  --w-kuna <path>         DecompileT2. A jail launcher: started directly with
+                          `--jail-bin` and `--jail-arg` options that run every
+                          pooled kuna under strict-rust
   --w-ghidra <path>       DecompileT3 (jvm-decompiler)
   --w-verify <path>       VerifyCheck, Zone 2B only (starts its own jailed
                           processes, INV-2B-5)
+  --w-native-arg <arg>    extra argument for w-native (repeatable)
+  --w-kuna-arg <arg>      extra argument for w-kuna (repeatable)
+  --w-ghidra-arg <arg>    extra argument for w-ghidra (repeatable)
 
 jail:
   --jail-bin <path>       start workers through lyse-jail
   --no-jail-for-test      start workers directly (tests only; refused with --init)
   --jail-ro <path>        extra read-only Landlock path (repeatable; the sample
                           device is always added)
+  --jail-rw <path>        extra read-write Landlock path, never executable
+                          (repeatable; for example /dev/null)
   --jail-exec <path>      executable Landlock path for jvm-decompiler (repeatable)
   --jail-namespaces       pass --namespaces to lyse-jail
   --mem-mb <n>            RLIMIT_AS for strict-rust workers (default 4096)
@@ -67,6 +74,12 @@ init (Linux PID 1; implied when the PID is 1):
   --scratch-mb <n>        size of the /tmp and /scratch tmpfs (default 1024)
   --sample-dev <path>     read-only sample device to check (default /dev/vdb)
   --no-sample-dev         skip the sample device check
+
+  --args-file <path>      read more arguments from <path>, one per line, at
+                          this position (blank lines and lines starting with
+                          `#` are skipped; not nested). The kernel passes at
+                          most 32 init arguments, so images put the rest in
+                          a file on their read-only root.
 
   --help, --version
 ";
@@ -144,14 +157,32 @@ impl WorkerKind {
 
     /// The `lyse-jail` profile this worker runs under.
     ///
-    /// `None` for `w-verify`: it is itself a jail launcher that starts the
-    /// harness and the two emulators each under `lyse-jail` (INV-2B-5), so it
-    /// needs the `execve` that `strict-rust` forbids. It is started directly.
+    /// `None` for the two jail launchers, which are started directly because
+    /// they need the `execve` that `strict-rust` forbids:
+    ///
+    /// - `w-verify` starts the harness and the two emulators each under
+    ///   `lyse-jail` (INV-2B-5).
+    /// - `w-kuna` starts every pooled `kuna` process as
+    ///   `lyse-jail --profile strict-rust ... -- kuna decompile ... --json`
+    ///   ([`WorkerKind::child_profile`]). `kuna` parses the target; `w-kuna`
+    ///   reads only the sample's bytes (to hash it) and `kuna`'s JSON, with
+    ///   no unsafe code and no external crates.
     pub const fn profile(self) -> Option<JailProfile> {
         match self {
-            WorkerKind::Native | WorkerKind::Kuna => Some(JailProfile::StrictRust),
+            WorkerKind::Native => Some(JailProfile::StrictRust),
             WorkerKind::Ghidra => Some(JailProfile::JvmDecompiler),
-            WorkerKind::Verify => None,
+            WorkerKind::Kuna | WorkerKind::Verify => None,
+        }
+    }
+
+    /// For a jail launcher that takes its jail from the supervisor, the
+    /// profile of the processes it starts. The supervisor passes them the
+    /// same jail it would use for a worker of that profile, as
+    /// `--jail-bin <lyse-jail> --jail-arg <option>...`.
+    pub const fn child_profile(self) -> Option<JailProfile> {
+        match self {
+            WorkerKind::Kuna => Some(JailProfile::StrictRust),
+            _ => None,
         }
     }
 
@@ -222,6 +253,8 @@ pub struct JailConfig {
     pub launcher: WorkerCmd,
     /// Read-only Landlock paths.
     pub ro: Vec<PathBuf>,
+    /// Extra read-write Landlock paths besides the scratch directory.
+    pub rw: Vec<PathBuf>,
     /// Executable Landlock paths, passed only for `jvm-decompiler`.
     pub exec: Vec<PathBuf>,
     /// Pass `--namespaces`.
@@ -238,6 +271,7 @@ impl JailConfig {
         Self {
             launcher,
             ro: Vec::new(),
+            rw: Vec::new(),
             exec: Vec::new(),
             namespaces: false,
             strict_mem_mb: DEFAULT_STRICT_MEM_MB,
@@ -387,21 +421,58 @@ fn set_once<T>(slot: &mut Option<T>, flag: &str, v: T) -> Result<(), UsageError>
     Ok(())
 }
 
+/// The arguments in an `--args-file`: one per line, verbatim, with blank
+/// lines and `#` comment lines skipped.
+pub fn args_file_lines(text: &str) -> Vec<OsString> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .map(OsString::from)
+        .collect()
+}
+
+/// Replace every `--args-file <path>` with the arguments the file holds.
+fn expand_args_files<I>(args: I) -> Result<Vec<OsString>, UsageError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut out = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if arg != "--args-file" {
+            out.push(arg);
+            continue;
+        }
+        let path = it
+            .next()
+            .ok_or_else(|| UsageError("--args-file needs a value".into()))?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| UsageError(format!("--args-file {path:?}: {e}")))?;
+        let lines = args_file_lines(&text);
+        if lines.iter().any(|l| l == "--args-file") {
+            return err("--args-file: files do not nest");
+        }
+        out.extend(lines);
+    }
+    Ok(out)
+}
+
 /// Parse the arguments after `argv[0]`. `is_pid1` forces init mode.
 pub fn parse<I>(args: I, is_pid1: bool) -> Result<Cli, UsageError>
 where
     I: IntoIterator<Item = OsString>,
 {
-    let mut it = args.into_iter();
+    let mut it = expand_args_files(args)?.into_iter();
     let mut zone = None;
     let mut vsock_port = None;
     let mut vsock_cid = None;
     let mut socket_fd = None;
     let mut unix_sock = None;
     let mut workers: [Option<PathBuf>; 4] = [None, None, None, None];
+    let mut worker_args: [Vec<OsString>; 4] = Default::default();
     let mut jail_bin = None;
     let mut no_jail = false;
     let mut jail_ro = Vec::new();
+    let mut jail_rw = Vec::new();
     let mut jail_exec = Vec::new();
     let mut jail_ns = false;
     let mut mem_mb = None;
@@ -450,9 +521,13 @@ where
             "--w-kuna" => set_once(&mut workers[1], flag, path(flag, &value(flag)?)?)?,
             "--w-ghidra" => set_once(&mut workers[2], flag, path(flag, &value(flag)?)?)?,
             "--w-verify" => set_once(&mut workers[3], flag, path(flag, &value(flag)?)?)?,
+            "--w-native-arg" => worker_args[0].push(value(flag)?),
+            "--w-kuna-arg" => worker_args[1].push(value(flag)?),
+            "--w-ghidra-arg" => worker_args[2].push(value(flag)?),
             "--jail-bin" => set_once(&mut jail_bin, flag, path(flag, &value(flag)?)?)?,
             "--no-jail-for-test" => no_jail = true,
             "--jail-ro" => jail_ro.push(path(flag, &value(flag)?)?),
+            "--jail-rw" => jail_rw.push(path(flag, &value(flag)?)?),
             "--jail-exec" => jail_exec.push(path(flag, &value(flag)?)?),
             "--jail-namespaces" => jail_ns = true,
             "--mem-mb" => set_once(&mut mem_mb, flag, positive(flag, &value(flag)?)?)?,
@@ -517,8 +592,10 @@ where
             if init {
                 return err("--no-jail-for-test is refused in init mode (INV-2A-5)");
             }
-            if !jail_ro.is_empty() || !jail_exec.is_empty() || jail_ns {
-                return err("--jail-ro, --jail-exec, and --jail-namespaces need --jail-bin");
+            if !jail_ro.is_empty() || !jail_rw.is_empty() || !jail_exec.is_empty() || jail_ns {
+                return err(
+                    "--jail-ro, --jail-rw, --jail-exec, and --jail-namespaces need --jail-bin",
+                );
             }
             if mem_mb.is_some() || jvm_mem_mb.is_some() {
                 return err("--mem-mb and --jvm-mem-mb need --jail-bin");
@@ -536,6 +613,11 @@ where
                     j.ro.push(p);
                 }
             }
+            for p in jail_rw {
+                if !j.rw.contains(&p) {
+                    j.rw.push(p);
+                }
+            }
             j.exec = jail_exec;
             j.namespaces = jail_ns;
             j.strict_mem_mb = mem_mb.unwrap_or(DEFAULT_STRICT_MEM_MB);
@@ -545,17 +627,23 @@ where
     };
 
     let mut config = Config::new(zone, launch);
-    for (kind, p) in WorkerKind::ALL.into_iter().zip(workers) {
-        if let Some(p) = p {
-            if kind.zone() != zone {
-                return err(format!(
-                    "--{}: not served in zone {}",
-                    kind.name(),
-                    zone.as_str()
-                ));
+    for ((kind, p), args) in WorkerKind::ALL.into_iter().zip(workers).zip(worker_args) {
+        let Some(p) = p else {
+            if !args.is_empty() {
+                return err(format!("--{}-arg needs --{}", kind.name(), kind.name()));
             }
-            config.set_worker(kind, WorkerCmd::new(p));
+            continue;
+        };
+        if kind.zone() != zone {
+            return err(format!(
+                "--{}: not served in zone {}",
+                kind.name(),
+                zone.as_str()
+            ));
         }
+        let mut cmd = WorkerCmd::new(p);
+        cmd.args = args;
+        config.set_worker(kind, cmd);
     }
     if let Some(s) = scratch {
         config.scratch = s;
@@ -729,6 +817,95 @@ mod tests {
     }
 
     #[test]
+    fn worker_args_and_jail_rw() {
+        let (c, _, _) = run(p(&[
+            "--zone",
+            "2a",
+            "--unix-sock",
+            "/s",
+            "--jail-bin",
+            "/bin/lyse-jail",
+            "--w-kuna",
+            "/bin/w-kuna",
+            "--w-kuna-arg",
+            "--sample",
+            "--w-kuna-arg",
+            "/dev/vdb",
+            "--w-ghidra",
+            "/bin/w-ghidra",
+            "--w-ghidra-arg",
+            "--headless",
+            "--jail-rw",
+            "/dev/null",
+            "--jail-rw",
+            "/dev/null",
+        ])
+        .unwrap());
+        let kuna = c.worker(WorkerKind::Kuna).unwrap();
+        assert_eq!(kuna.args, ["--sample", "/dev/vdb"]);
+        assert_eq!(c.worker(WorkerKind::Ghidra).unwrap().args, ["--headless"]);
+        let Launch::Jail(j) = c.launch else {
+            panic!("expected jail")
+        };
+        assert_eq!(j.rw, vec![PathBuf::from("/dev/null")]);
+
+        // An argument for a worker the image does not carry is a usage error.
+        let base = ["--zone", "2a", "--unix-sock", "/s", "--jail-bin", "/j"];
+        let with = |extra: &[&str]| {
+            let mut v: Vec<&str> = base.to_vec();
+            v.extend_from_slice(extra);
+            p(&v)
+        };
+        assert!(with(&["--w-native-arg", "--lockdown"]).is_err());
+        assert!(with(&["--w-kuna-arg"]).is_err());
+        assert!(
+            p(&[
+                "--zone",
+                "2a",
+                "--unix-sock",
+                "/s",
+                "--no-jail-for-test",
+                "--jail-rw",
+                "/dev/null"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn args_file_is_expanded_in_place() {
+        let dir = std::env::temp_dir().join(format!("lyse-guest-args-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("init.args");
+        std::fs::write(
+            &f,
+            "# worker\n--w-kuna\n/bin/w-kuna\n\n--w-kuna-arg\n--sample\n--w-kuna-arg\n/dev/v db\n",
+        )
+        .unwrap();
+        let fs = f.to_str().unwrap();
+        let (c, _, _) = run(p(&[
+            "--zone",
+            "2a",
+            "--unix-sock",
+            "/s",
+            "--args-file",
+            fs,
+            "--jail-bin",
+            "/j",
+        ])
+        .unwrap());
+        let kuna = c.worker(WorkerKind::Kuna).unwrap();
+        assert_eq!(kuna.program, PathBuf::from("/bin/w-kuna"));
+        assert_eq!(kuna.args, ["--sample", "/dev/v db"]);
+
+        std::fs::write(&f, "--args-file\n/x\n").unwrap();
+        assert!(p(&["--zone", "2a", "--args-file", fs]).is_err());
+        assert!(p(&["--zone", "2a", "--args-file", "/nonexistent/lyse"]).is_err());
+        assert!(p(&["--zone", "2a", "--args-file"]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn help_and_version() {
         assert_eq!(p(&["--help"]).unwrap(), Cli::Help);
         assert_eq!(p(&["-V"]).unwrap(), Cli::Version);
@@ -774,7 +951,12 @@ mod tests {
             assert_eq!(WorkerKind::for_request(&r), k);
         }
         assert_eq!(WorkerKind::Native.profile(), Some(JailProfile::StrictRust));
-        assert_eq!(WorkerKind::Kuna.profile(), Some(JailProfile::StrictRust));
+        assert_eq!(WorkerKind::Kuna.profile(), None);
+        assert_eq!(
+            WorkerKind::Kuna.child_profile(),
+            Some(JailProfile::StrictRust)
+        );
+        assert_eq!(WorkerKind::Native.child_profile(), None);
         assert_eq!(
             WorkerKind::Ghidra.profile(),
             Some(JailProfile::JvmDecompiler)

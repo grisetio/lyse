@@ -54,6 +54,7 @@ pub fn spec(scenario: &str, nonce: &str, marker: &str, base: u64) -> ChildSpec {
             (ENV_BASE.into(), format!("0x{base:x}").into()),
         ],
         cwd: None,
+        own_group: true,
     }
 }
 

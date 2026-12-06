@@ -99,6 +99,11 @@ pub struct ChildSpec {
     /// The environment is cleared and replaced by exactly these variables.
     pub env: Vec<(OsString, OsString)>,
     pub cwd: Option<PathBuf>,
+    /// Start the child in its own process group (`setpgid`) and kill that
+    /// group. Needed when the child is a launcher script with the JVM behind
+    /// it. `jvm-decompiler` denies `setpgid`, so a child that is the JVM
+    /// itself (`java @headless.args`) runs without it.
+    pub own_group: bool,
 }
 
 /// Timeouts and caps for one session.
@@ -147,6 +152,7 @@ pub struct RpcSession {
     next_id: u64,
     ready: Ready,
     limits: Limits,
+    own_group: bool,
     _scratch: Option<ScratchDir>,
 }
 
@@ -170,7 +176,7 @@ impl RpcSession {
             cmd.current_dir(dir);
         }
         #[cfg(unix)]
-        {
+        if spec.own_group {
             use std::os::unix::process::CommandExt;
             // Own process group so a kill can reach the JVM behind the
             // launcher shell script.
@@ -179,7 +185,7 @@ impl RpcSession {
         let mut child = cmd.spawn().map_err(|_| RpcError::Spawn)?;
         let stdin = child.stdin.take();
         let Some(stdout) = child.stdout.take() else {
-            kill_child(&mut child);
+            kill_child(&mut child, spec.own_group);
             return Err(RpcError::Spawn);
         };
         let prefix = format!("{LINE_TAG} {nonce} ").into_bytes();
@@ -189,7 +195,7 @@ impl RpcSession {
             .name("w-ghidra-rpc-reader".into())
             .spawn(move || read_lines(stdout, &prefix, max, &tx));
         if reader.is_err() {
-            kill_child(&mut child);
+            kill_child(&mut child, spec.own_group);
             return Err(RpcError::Spawn);
         }
         let mut session = Self {
@@ -199,6 +205,7 @@ impl RpcSession {
             next_id: 1,
             ready: Ready { image_base: 0 },
             limits,
+            own_group: spec.own_group,
             _scratch: scratch,
         };
         session.ready = session.await_ready()?;
@@ -336,15 +343,16 @@ impl Drop for RpcSession {
     fn drop(&mut self) {
         self.stdin = None;
         if matches!(self.child.try_wait(), Ok(None)) {
-            kill_child(&mut self.child);
+            kill_child(&mut self.child, self.own_group);
         }
     }
 }
 
-/// Kill the child's process group, then the child, and reap it.
-fn kill_child(child: &mut Child) {
+/// Kill the child's process group (if it has one), then the child, and reap
+/// it.
+fn kill_child(child: &mut Child, own_group: bool) {
     #[cfg(unix)]
-    {
+    if own_group {
         // The child leads its own process group. `kill` reaches a JVM that a
         // launcher script started in the foreground. Best effort: the jail
         // may forbid exec, in which case the direct kill below still runs.

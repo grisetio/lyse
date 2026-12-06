@@ -25,13 +25,15 @@ use lyse_proto::claim::{
     NoteTag, StubBehavior, StubEntry, StubTarget, SubmittableClaimTier,
 };
 use lyse_proto::handle::{Handle, HandleLoc};
-use lyse_proto::id::{JobId, JobKind, JobState, SliceId, job_key};
+use lyse_proto::id::{FnContentHash, FnHashAlg, JobId, JobKind, JobState, Sha256, SliceId, job_key};
 use lyse_proto::manifest::{FnFileHeader, FnRenderKind, MANIFEST_VERSION, Manifest, RenderEngine};
 use lyse_proto::token::safe_token_name;
 use lyse_proto::wire::{
-    CallKind, SegKind as WireSegKind, T0T1Facts, TrustResponse, WireCodec, WorkerResponse,
-    XrefKind as WireXrefKind,
+    CallKind, SegKind as WireSegKind, T0T1Facts, TrustResponse, TypedError, TypedVerdict,
+    WireCodec, WorkerRequest, WorkerResponse, XrefKind as WireXrefKind,
 };
+use lyse_trust::engine::TrustEngine;
+use lyse_trust::spawner::{Zone2BCheckInput, Zone2BRunner};
 use lyse_render::{
     CallRow, CallTarget, ClaimSubject, ClaimsOverlay, DataModel as RenderDataModel, FnOrigin,
     FunctionRow, ImportRow, SegKind, SegPerms, SegmentRow, StrEncoding, StringRow, WorkspaceFacts,
@@ -42,8 +44,8 @@ use rusqlite::params;
 
 use crate::canary::{INPUT_CHANNELS, build_canaries};
 use crate::scan::{
-    Encoding, Leak, Marker, check_frame_integrity, db5_violations, find_sub, for_each_cell,
-    leaks_in, parse_frames,
+    Encoding, Leak, MARKER_PREFIX, MARKER_RANDOM_LEN, Marker, Needle, check_frame_integrity,
+    db5_violations, find_sub, for_each_cell, leaks_in, parse_frames,
 };
 use crate::state::{
     FACTS_DDL, JobRow, SnapshotBuilder, StateLayout, publish_jobs, write_fn_file, write_readonly,
@@ -66,7 +68,8 @@ lyse-bench leak: unique-marker leak suite (ARCHITECTURE.md 9.5, INV-RED-7)
 
 USAGE:
   lyse-bench leak [--corpus <TOML>] [--suite <DIR>] [--w-native <BIN>] [--w-kuna <BIN>]
-                  [--w-ghidra <BIN>] [--lyse-cli <BIN>] [--clang <BIN>] [--keep] [--verbose]
+                  [--w-ghidra <BIN>] [--lyse-cli <BIN>] [--clang <BIN>] [--corpus-dir <DIR>]
+                  [--keep] [--verbose]
 
   --corpus <TOML>   corpus manifest (default tests/corpus/manifest.toml)
   --suite <DIR>     suite directory with channels.tsv (default tests/leak)
@@ -75,6 +78,11 @@ USAGE:
   --w-ghidra <BIN>  Zone 2A T3 worker (else $LYSE_W_GHIDRA, ...)
   --lyse-cli <BIN>  lyse CLI (else $LYSE_CLI, ...)
   --clang <BIN>     compiler for the canaries (default /usr/bin/clang)
+  --corpus-dir <DIR> also scan the real compiled leak fixtures of the built corpus
+                    (`nix build .#corpus`): <DIR>/bin/<id> for every `leak` target of
+                    the manifest, each with its own marker from <DIR>/markers.json
+                    ({\"<id>\": \"<marker>\"} or [{\"id\": .., \"marker\": ..}]). Each fixture
+                    goes through w-native, publication, and every lyse verb.
   --keep            keep the scratch directory (it holds the marker)
   --verbose         list every channel and CLI invocation
 
@@ -97,6 +105,7 @@ struct Opts {
     w_ghidra: Option<PathBuf>,
     lyse: Option<PathBuf>,
     clang: PathBuf,
+    corpus_dir: Option<PathBuf>,
     keep: bool,
     verbose: bool,
 }
@@ -297,7 +306,8 @@ pub fn cmd_leak(args: &mut lexopt::Parser) -> Result<i32> {
         w_kuna: None,
         w_ghidra: None,
         lyse: None,
-        clang: PathBuf::from("/usr/bin/clang"),
+        clang: crate::util::which("clang").unwrap_or_else(|| PathBuf::from("/usr/bin/clang")),
+        corpus_dir: None,
         keep: false,
         verbose: false,
     };
@@ -313,6 +323,7 @@ pub fn cmd_leak(args: &mut lexopt::Parser) -> Result<i32> {
             Long("w-ghidra") => o.w_ghidra = Some(v(args)?),
             Long("lyse-cli") => o.lyse = Some(v(args)?),
             Long("clang") => o.clang = v(args)?,
+            Long("corpus-dir") => o.corpus_dir = Some(v(args)?),
             Long("keep") => o.keep = true,
             Long("verbose") | Short('v') => o.verbose = true,
             Long("help") | Short('h') => {
@@ -381,7 +392,9 @@ fn run(o: Opts) -> Result<i32> {
     let w_native = discover_bin(o.w_native.as_deref(), "LYSE_W_NATIVE", "w-native");
     let w_kuna = discover_bin(o.w_kuna.as_deref(), "LYSE_W_KUNA", "w-kuna");
     let w_ghidra = discover_bin(o.w_ghidra.as_deref(), "LYSE_W_GHIDRA", "w-ghidra");
-    let lyse = discover_bin(o.lyse.as_deref(), "LYSE_CLI", "lyse");
+    // The CLI runs with the state root as its working directory: use an absolute path.
+    let lyse =
+        discover_bin(o.lyse.as_deref(), "LYSE_CLI", "lyse").map(|p| p.canonicalize().unwrap_or(p));
     println!(
         "leak: marker {} (fresh per run), scratch {}",
         marker.text,
@@ -643,6 +656,19 @@ fn run(o: Opts) -> Result<i32> {
     scan_state(&mut sc, &layout)?;
     scan_trust(&mut sc, &trust_root)?;
 
+    // ---- real compiled corpus fixtures (--corpus-dir) ----------------------------
+    if let Some(dir) = &o.corpus_dir {
+        scan_corpus_fixtures(
+            &mut sc,
+            dir,
+            &o.corpus,
+            w_native.as_deref(),
+            lyse.as_deref(),
+            &layout,
+            &tmp.path().join("corpus"),
+        )?;
+    }
+
     // ---- coverage ---------------------------------------------------------------
     for (ch, dir) in &channels {
         if dir == "out" {
@@ -735,6 +761,348 @@ fn run(o: Opts) -> Result<i32> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// eval-state: published LYSE_STATE for the lyse arm of `lyse-bench eval`
+// ---------------------------------------------------------------------------
+
+const EVAL_STATE_USAGE: &str = "\
+lyse-bench eval-state: publish a LYSE_STATE snapshot of one sample (scripts/eval-arms/lyse.sh)
+
+USAGE:
+  lyse-bench eval-state --sample <BIN> --state <DIR> [--w-native <BIN>]
+                        [--w-kuna <BIN> --kuna-bin <BIN>] [--max-c <N>]
+
+Runs w-native T0+T1 on the sample (and w-kuna T2 on up to N application
+functions, default 64, when both --w-kuna and --kuna-bin are given), publishes
+facts.db, fn/, idx/, MANIFEST, and an empty jobs snapshot under <DIR> through
+the same publisher as the leak suite, and prints one workspace (slice SHA-256)
+per line. Use it with LYSE_STATE=<DIR> LYSE_WS=<slice> lyse view|q|mem.
+";
+
+pub fn cmd_eval_state(args: &mut lexopt::Parser) -> Result<i32> {
+    use lexopt::prelude::*;
+    let (mut sample, mut state, mut w_native, mut w_kuna, mut kuna) =
+        (None, None, None, None, None);
+    let mut max_c = 64usize;
+    let v = |p: &mut lexopt::Parser| -> Result<PathBuf> {
+        Ok(p.value().map_err(|e| err(e.to_string()))?.into())
+    };
+    while let Some(a) = args.next().map_err(|e| err(e.to_string()))? {
+        match a {
+            Long("sample") => sample = Some(v(args)?),
+            Long("state") => state = Some(v(args)?),
+            Long("w-native") => w_native = Some(v(args)?),
+            Long("w-kuna") => w_kuna = Some(v(args)?),
+            Long("kuna-bin") => kuna = Some(v(args)?),
+            Long("max-c") => {
+                max_c = v(args)?
+                    .to_string_lossy()
+                    .parse()
+                    .map_err(|_| err("--max-c needs a number"))?;
+            }
+            Long("help") | Short('h') => {
+                print!("{EVAL_STATE_USAGE}");
+                return Ok(0);
+            }
+            other => return Err(err(format!("{}\n\n{EVAL_STATE_USAGE}", other.unexpected()))),
+        }
+    }
+    let sample = sample.ok_or_else(|| err("--sample is required"))?;
+    let state = state.ok_or_else(|| err("--state is required"))?;
+    let w_native = discover_bin(w_native.as_deref(), "LYSE_W_NATIVE", "w-native")
+        .ok_or_else(|| err("w-native not found (pass --w-native or set LYSE_W_NATIVE)"))?;
+    let kuna_pair = match (w_kuna, kuna) {
+        (Some(w), Some(k)) => Some((w, k)),
+        (None, None) => None,
+        _ => return Err(err("--w-kuna and --kuna-bin go together")),
+    };
+    let layout = StateLayout::new(&state);
+    layout.create_skeleton()?;
+    layout.write_caps()?;
+    let (runs, facts) = run_w_native(&w_native, &sample)?;
+    if facts.is_empty() {
+        let why: Vec<String> = runs
+            .iter()
+            .map(|r| format!("{} exit {}", r.label, r.captured.code()))
+            .collect();
+        return Err(err(format!(
+            "w-native produced no slice ({})",
+            why.join(", ")
+        )));
+    }
+    // The publisher checks rendered text against a marker; a fresh one never matches.
+    let mut sc = Scanner {
+        marker: Marker::generate()?,
+        impl_token: format!("INJI_{}", random_token(12)?),
+        channels: BTreeMap::new(),
+        leaks: Vec::new(),
+        failures: Vec::new(),
+        notes: Vec::new(),
+        allowed_hits: 0,
+        frames: 0,
+        truncated_frames: 0,
+        verbose: false,
+        repeats: BTreeMap::new(),
+    };
+    let scratch = TempDir::new("eval-state")?;
+    let empty = ClaimsOverlay::new(RenderDataModel::Lp64);
+    for (k, s) in facts.iter().enumerate() {
+        let stored = layout.write_sample(&s.slice_sha256, &s.bytes)?;
+        let mut c_streams = Vec::new();
+        if let Some((w, kb)) = &kuna_pair {
+            let vas: Vec<u64> = s
+                .facts
+                .fns
+                .iter()
+                .filter(|f| !f.is_lib)
+                .map(|f| f.entry_va)
+                .take(max_c)
+                .collect();
+            let frame = scratch.path().join(format!("facts-{k}.frame"));
+            fs::write(
+                &frame,
+                WorkerResponse::T0T1Result(Box::new(s.facts.clone()))
+                    .encode_frame()
+                    .map_err(|e| err(e.to_string()))?,
+            )?;
+            if !vas.is_empty() {
+                let r = run_w_kuna(w, kb, &stored, &frame, s.slice_sha256, &vas)?;
+                collect_c(&r, &mut c_streams);
+            }
+        }
+        publish_workspace(&mut sc, &layout, s, &c_streams, &empty, 0)?;
+        println!("{}", s.slice_sha256);
+    }
+    publish_jobs(&layout, &[])?;
+    for f in sc.failures.iter().take(5) {
+        eprintln!("eval-state: warning: {f}");
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// Real corpus fixtures
+// ---------------------------------------------------------------------------
+
+/// Leak fixtures of the corpus when the manifest cannot be read.
+const CORPUS_LEAK_IDS: [&str; 4] = [
+    "elf-x86_64-leak",
+    "elf-aarch64-leak",
+    "macho-arm64-leak",
+    "pe-x86_64-leak",
+];
+
+/// Marker of a corpus fixture. A `LYSE_MK_<24 random>` marker gets the same
+/// needles as a run marker; any other text (such as `LYSE_CANARY_<16 hex>`
+/// from `nix/corpus.nix`) is searched whole, by halves, and by its random part.
+fn corpus_marker(text: &str) -> Marker {
+    if let Some(r) = text.strip_prefix(MARKER_PREFIX)
+        && r.len() == MARKER_RANDOM_LEN
+        && r.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Marker::from_random(r);
+    }
+    let mut half = text.len() / 2;
+    while !text.is_char_boundary(half) {
+        half += 1;
+    }
+    let mut parts: Vec<(&'static str, &str)> = vec![("marker", text)];
+    if half >= 8 && text.len() - half >= 8 {
+        parts.push(("marker first half", &text[..half]));
+        parts.push(("marker second half", &text[half..]));
+    }
+    // `PREFIX_<random>` markers: the random part alone also names sections
+    // (16 bytes on Mach-O, its first 8 on PE).
+    if let Some((_, tail)) = text.rsplit_once('_')
+        && tail.len() >= 8
+        && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        parts.push(("random part", tail));
+        if tail.len() > 8 {
+            parts.push(("random part first 8", &tail[..8]));
+        }
+    }
+    let mut needles = Vec::new();
+    for (label, s) in parts {
+        for enc in Encoding::ALL {
+            needles.push(Needle {
+                label,
+                encoding: enc,
+                bytes: enc.encode(s),
+            });
+        }
+    }
+    Marker {
+        text: text.to_string(),
+        needles,
+    }
+}
+
+/// Run every built `leak` fixture of the corpus through `w-native`,
+/// publication, and the `lyse` verbs, each scanned for its own marker.
+fn scan_corpus_fixtures(
+    sc: &mut Scanner,
+    dir: &Path,
+    manifest: &Path,
+    w_native: Option<&Path>,
+    lyse: Option<&Path>,
+    main: &StateLayout,
+    scratch: &Path,
+) -> Result<()> {
+    let mpath = dir.join("markers.json");
+    let markers = match fs::read_to_string(&mpath) {
+        Ok(t) => crate::corpus::parse_markers(&t)?,
+        Err(e) => {
+            sc.failures
+                .push(format!("corpus: cannot read {}: {e}", mpath.display()));
+            return Ok(());
+        }
+    };
+    let ids: Vec<String> = fs::read_to_string(manifest)
+        .ok()
+        .and_then(|t| crate::corpus::parse_manifest(&t).ok())
+        .map(|m| {
+            m.targets
+                .iter()
+                .filter(|t| t.has("leak"))
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| CORPUS_LEAK_IDS.iter().map(|s| s.to_string()).collect());
+    let Some(w_native) = w_native else {
+        sc.failures
+            .push("corpus: w-native not found; real fixtures need it".into());
+        return Ok(());
+    };
+    let mut scanned = 0usize;
+    for id in &ids {
+        let path = dir.join("bin").join(id);
+        // `lyse open` runs in the state root: pass it an absolute path.
+        let path = path.canonicalize().unwrap_or(path);
+        if !path.is_file() {
+            sc.notes.push(format!(
+                "corpus fixture {id} not built ({})",
+                path.display()
+            ));
+            continue;
+        }
+        let Some(text) = markers.get(id) else {
+            sc.failures
+                .push(format!("corpus: markers.json has no marker for {id}"));
+            continue;
+        };
+        let marker = corpus_marker(text);
+        let bytes = fs::read(&path)?;
+        if marker.find(&bytes).is_empty() {
+            sc.failures.push(format!(
+                "corpus fixture {id} does not carry its marker (vacuous)"
+            ));
+            continue;
+        }
+        let mut sub = Scanner {
+            marker,
+            impl_token: sc.impl_token.clone(),
+            channels: BTreeMap::new(),
+            leaks: Vec::new(),
+            failures: Vec::new(),
+            notes: Vec::new(),
+            allowed_hits: 0,
+            frames: 0,
+            truncated_frames: 0,
+            verbose: sc.verbose,
+            repeats: BTreeMap::new(),
+        };
+        let layout = StateLayout::new(&scratch.join(id));
+        layout.create_skeleton()?;
+        layout.write_caps()?;
+        if main.trust_pub().is_file() {
+            fs::copy(main.trust_pub(), layout.trust_pub())?;
+        }
+        if main.claims_db().is_file() {
+            write_readonly(&layout.claims_db(), &fs::read(main.claims_db())?)?;
+        }
+        let (runs, facts) = run_w_native(w_native, &path)?;
+        for r in &runs {
+            sub.scan_worker("w-native", r);
+        }
+        if facts.is_empty() {
+            sub.failures.push("w-native produced no slice".into());
+        }
+        let empty = ClaimsOverlay::new(RenderDataModel::Lp64);
+        let mut workspaces = Vec::new();
+        for s in &facts {
+            layout.write_sample(&s.slice_sha256, &s.bytes)?;
+            if let Err(e) = publish_workspace(&mut sub, &layout, s, &[], &empty, 0) {
+                sub.failures.push(format!("publish: {e}"));
+            }
+            workspaces.push(s.slice_sha256.to_string());
+        }
+        publish_jobs(&layout, &[])?;
+        if let Some(bin) = lyse {
+            run_cli(
+                &mut sub,
+                bin,
+                &layout,
+                &workspaces,
+                None,
+                &[],
+                &[],
+                &[],
+                Some(&path),
+            )?;
+            if sub.allowed_hits == 0 {
+                sub.failures.push(
+                    "positive control: the marker never surfaced through view str@/sym@ or mem --ascii"
+                        .into(),
+                );
+            }
+        }
+        scan_state(&mut sub, &layout)?;
+        let fns: usize = facts.iter().map(|f| f.facts.fns.len()).sum();
+        println!(
+            "  corpus {id}: {} slices, {fns} fns, {} leaks, {} failures, {} framed allowed occurrences",
+            facts.len(),
+            sub.leaks.len(),
+            sub.failures.len(),
+            sub.allowed_hits
+        );
+        for l in sub.leaks {
+            sc.leaks.push(Leak {
+                channel: format!("corpus/{id}/{}", l.channel),
+                ..l
+            });
+        }
+        sc.failures.extend(
+            sub.failures
+                .into_iter()
+                .map(|f| format!("corpus {id}: {f}")),
+        );
+        sc.notes
+            .extend(sub.notes.into_iter().map(|n| format!("corpus {id}: {n}")));
+        for (k, v) in sub.channels {
+            let e = sc.channels.entry(k).or_default();
+            e.scans += v.scans;
+            e.bytes += v.bytes;
+        }
+        for (k, n) in sub.repeats {
+            *sc.repeats.entry(format!("corpus/{id}/{k}")).or_insert(0) += n;
+        }
+        sc.allowed_hits += sub.allowed_hits;
+        sc.frames += sub.frames;
+        sc.truncated_frames += sub.truncated_frames;
+        scanned += 1;
+    }
+    if scanned == 0 {
+        sc.failures.push(format!(
+            "corpus: no leak fixture was scanned under {} (expected {})",
+            dir.join("bin").display(),
+            ids.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 /// The scanner must see the marker in each encoding, or every later result is vacuous.
 fn self_test(sc: &mut Scanner) {
     for enc in [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf16Be] {
@@ -769,6 +1137,32 @@ fn collect_c(run: &WorkerRun, out: &mut Vec<(u64, RenderEngine, Vec<lyse_proto::
 
 type Winners = Vec<(u64, ClaimValue)>;
 
+/// Adapter over [`ScriptedRunner`] that mirrors real `w-verify` hash algorithm
+/// selection: `CheckMode::Bytes` (`const` claims) reports [`FnHashAlg::RangeV1`]
+/// over the target range rather than [`FnHashAlg::LyseFnHashV1`] (S25/S28).
+struct LeakRunner(Arc<ScriptedRunner>);
+
+impl Zone2BRunner for LeakRunner {
+    fn isolation_tier(&self) -> IsolationTier {
+        self.0.isolation_tier()
+    }
+
+    fn run_check(&self, input: &Zone2BCheckInput) -> std::result::Result<TypedVerdict, TypedError> {
+        let mut verdict = self.0.run_check(input)?;
+        if let WorkerRequest::VerifyCheck {
+            mode: CheckMode::Bytes,
+            ..
+        } = &input.request
+        {
+            verdict.fn_content_hash = FnContentHash {
+                alg: FnHashAlg::RangeV1,
+                hash: Sha256::digest(b"lyse-bench recomputed range hash"),
+            };
+        }
+        Ok(verdict)
+    }
+}
+
 /// Hostile claims in every kind (rejected), valid injection probes (accepted),
 /// and pass and fail checks through a scripted Zone 2B.
 fn inject_claims(
@@ -785,7 +1179,11 @@ fn inject_claims(
         return Err(err("trust sample hash differs from the workspace slice"));
     }
     let runner = ScriptedRunner::new(IsolationTier::MicrovmStrict, env.slice);
-    let mut engine = env.engine(Arc::clone(&runner))?;
+    let mut engine = TrustEngine::new(
+        env.open_store()?,
+        env.cfg.clone(),
+        Arc::new(LeakRunner(Arc::clone(&runner))) as Arc<dyn Zone2BRunner>,
+    );
     let d = uids.daemon;
     let f0 = env.fn_at(va0);
 
@@ -1878,5 +2276,38 @@ mod tests {
         assert_eq!(sc.leaks.len(), 2);
         sc.scan_text("cli.view-claim", "t", b"source: INJI_zzzzzzzzzzzz\n");
         assert_eq!(sc.failures.len(), 1);
+    }
+
+    #[test]
+    fn corpus_markers_cover_every_fragment() {
+        // `nix/corpus.nix` markers: whole text, halves, and the section-name
+        // fragments (16 hex on Mach-O, the first 8 on PE).
+        let m = corpus_marker("LYSE_CANARY_0123456789abcdef");
+        assert_eq!(m.text, "LYSE_CANARY_0123456789abcdef");
+        for probe in [
+            &b"xx LYSE_CANARY_0123456789abcdef xx"[..],
+            b"__0123456789abcdef",
+            b".01234567",
+        ] {
+            assert!(
+                !m.find(probe).is_empty(),
+                "{:?}",
+                String::from_utf8_lossy(probe)
+            );
+        }
+        let wide: Vec<u8> = "0123456789abcdef"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(!m.find(&wide).is_empty());
+        assert!(m.find(b"LYSE_CANARY_ and 0123456").is_empty());
+        // Run-style markers keep the run needles.
+        let r = corpus_marker("LYSE_MK_abcdefghijklmnopqrstuvwx");
+        assert_eq!(
+            r.needles.len(),
+            Marker::from_random("abcdefghijklmnopqrstuvwx")
+                .needles
+                .len()
+        );
     }
 }

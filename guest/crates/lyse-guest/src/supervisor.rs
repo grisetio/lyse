@@ -3,7 +3,7 @@
 //! | Request | Worker | Profile | Zone |
 //! |---|---|---|---|
 //! | `SliceScan`, `AnalyzeT0T1`, `MechCheck` | `w-native` | `strict-rust` | 2A |
-//! | `DecompileT2` | `w-kuna` | `strict-rust` | 2A |
+//! | `DecompileT2` | `w-kuna` | started directly; each `kuna` under `strict-rust` | 2A |
 //! | `DecompileT3` | `w-ghidra` | `jvm-decompiler` | 2A |
 //! | `VerifyCheck` | `w-verify` | own jails (INV-2B-5) | 2B |
 //!
@@ -102,11 +102,23 @@ impl Supervisor {
         let Some(wcmd) = self.cfg.worker(kind) else {
             return Err(TypedError::new(ErrorCode::Unsupported, request_tag(req)));
         };
-        let jail = match (&self.cfg.launch, kind.profile()) {
-            (Launch::Jail(j), Some(p)) => Some((j, p)),
-            _ => None,
+        let scratch = &self.cfg.scratch;
+        let timeout = self.cfg.timeout;
+        let cmd = match (&self.cfg.launch, kind.profile(), kind.child_profile()) {
+            (Launch::Jail(j), Some(p), _) => {
+                worker::build_command(wcmd, Some((j, p)), scratch, timeout)
+            }
+            // A jail launcher: started directly, told which jail its own
+            // children run in (INV-2A-5).
+            (Launch::Jail(j), None, Some(child)) => {
+                let mut launcher = wcmd.clone();
+                launcher
+                    .args
+                    .extend(worker::child_jail_args(j, child, scratch, timeout));
+                worker::build_command(&launcher, None, scratch, timeout)
+            }
+            _ => worker::build_command(wcmd, None, scratch, timeout),
         };
-        let cmd = worker::build_command(wcmd, jail, &self.cfg.scratch, self.cfg.timeout);
         let frame = req
             .encode_frame()
             .map_err(|e| TypedError::new(ErrorCode::InvalidRequest, frame::wire_error_detail(e)))?;

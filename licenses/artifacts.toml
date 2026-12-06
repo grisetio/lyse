@@ -33,17 +33,32 @@
 #   redistributed  true when a lyse release, guest image, or binary cache
 #                  ships the artifact
 #   source_offer   required when redistributed and spdx contains GPL or LGPL
-#   nix_pnames     Nix package names that identify this artifact in a closure
-#   closures       flake outputs (or output prefixes) expected to contain it
+#   nix_pnames     Nix package names (or fnmatch patterns) that identify this
+#                  artifact in a closure
+#   closures       flake outputs (or output prefixes ending in "-") expected
+#                  to contain it
+#   systems        optional: the Nix systems on which `closures` is expected
+#                  (default: every system). A closure path must be listed on
+#                  every system either way.
 
 schema_version = 1
 
 [closure]
 # Store paths in a Nix runtime closure that are not third-party artifacts.
 # Each pattern is matched against the store path name with the hash removed.
+# The patterns name lyse's own outputs one by one, so a third-party path
+# whose name starts with "lyse-" (lyse-guest-kernel) is still matched against
+# the artifacts below.
 ignore = [
-    { pattern = "lyse", reason = "lyse's own packages (FSL-1.1-ALv2, INV-LIC-1)" },
-    { pattern = "lyse-*", reason = "lyse's own packages, guest-bins (lyse-guest-bins), and images (lyse-image-*) (FSL-1.1-ALv2, INV-LIC-1)" },
+    { pattern = "lyse-[0-9]*", reason = "the lyse bundle package (FSL-1.1-ALv2, INV-LIC-1)" },
+    { pattern = "lyse-cli-[0-9]*", reason = "lyse's own package (FSL-1.1-ALv2, INV-LIC-1)" },
+    { pattern = "lyse-daemon-[0-9]*", reason = "lyse's own package (FSL-1.1-ALv2, INV-LIC-1)" },
+    { pattern = "lyse-trust-[0-9]*", reason = "lyse's own package (FSL-1.1-ALv2, INV-LIC-1)" },
+    { pattern = "lyse-vmm-[0-9]*", reason = "lyse's own package (FSL-1.1-ALv2, INV-LIC-1)" },
+    { pattern = "lyse-bench-[0-9]*", reason = "lyse's own package (FSL-1.1-ALv2, INV-LIC-1)" },
+    { pattern = "lyse-guest-bins-*", reason = "lyse guest binaries: lyse-guest, lyse-jail, w-* (FSL-1.1-ALv2, INV-LIC-1)" },
+    { pattern = "lyse-image-*", reason = "lyse guest images; their third-party content is listed by component below" },
+    { pattern = "lyse-corpus-[0-9]*", reason = "lyse's test corpus built from tests/corpus/src; the third-party code compiled into it is listed below (corpus-lua, guest-musl)" },
     { pattern = "w-*", reason = "lyse guest worker binaries (FSL-1.1-ALv2, INV-LIC-1)" },
 ]
 
@@ -55,10 +70,10 @@ ignore = [
 id = "linux-guest-kernel"
 name = "Linux guest kernel"
 kind = "runtime"
-status = "pending-step-2"
+status = "pinned"
 # Built by nix/kernel.nix from the nixpkgs `linux` source at the pinned
 # nixpkgs revision. The kernel config (no CONFIG_INET, no modules) is part of
-# the corresponding source. The version is final once nix/kernel.nix lands.
+# the corresponding source.
 version = "6.18.59"
 source_url = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.59.tar.xz"
 source_hash = "sha256-U6VayYY6VUfikrjjgdTkwiQN0RJ9VCinxE28VQviOWM="
@@ -73,49 +88,82 @@ closures = ["guest-kernel"]
 
 [[artifact]]
 id = "guest-glibc"
-name = "Guest libc for the JDK image"
+name = "Guest libc (images with dynamically linked programs)"
 kind = "runtime"
-status = "pending-step-7"
+status = "pinned"
+# nixpkgs glibc 2.44 (store name glibc-2.44-57: 57 patches from the 2.44
+# release branch) at the pinned revision.
 version = "2.44"
 source_url = "https://ftpmirror.gnu.org/glibc/glibc-2.44.tar.xz"
 source_hash = "sha256-N/YA8r7zxegwAUcFlWiyouQKetbMxlzpQlVtSUKcxmc="
 spdx = "LGPL-2.1-or-later"
-# image-zone2b already carries it: the unwrapped clang and ld.lld copied into
-# that image are dynamically linked against the nixpkgs glibc. libidn2 and
-# libunistring are glibc's own runtime dependencies there, recorded the same
-# way as in host-glibc.
-use = "C library for OpenJDK inside the w-ghidra image (Zone 2A, T3), and for clang and ld.lld inside image-zone2b (Zone 2B)"
+use = "C library of OpenJDK and Ghidra's decompile in image-w-ghidra (Zone 2A, T3), and of clang and ld.lld in image-zone2b (Zone 2B)"
 redistributed = true
-source_offer = "Corresponding source (source_url at source_hash, plus nixpkgs patches at the pinned nixpkgs revision) ships next to every release asset that contains image-zone2b or the w-ghidra image and stays available for at least three years."
-nix_pnames = ["glibc", "libidn2", "libunistring", "xgcc"]
-closures = ["image-zone2b", "image-w-ghidra"]
+source_offer = "Corresponding source (source_url at source_hash, plus nixpkgs patches at the pinned nixpkgs revision) ships next to every release asset that contains image-zone2b or image-w-ghidra and stays available for at least three years."
+nix_pnames = ["glibc"]
+closures = ["image-zone2b", "image-w-ghidra", "ghidra"]
+
+[[artifact]]
+id = "libidn2"
+name = "libidn2"
+kind = "library"
+status = "pinned"
+version = "2.3.8"
+source_url = "https://ftp.gnu.org/gnu/libidn/libidn2-2.3.8.tar.gz"
+source_hash = "sha256-9VeRG/YXFiHh9y/zX1sYJbs1tS7UUyXc3ukx5dPAeHo="
+# The library (the only part in the closure) is dual licensed.
+spdx = "LGPL-3.0-or-later OR GPL-2.0-or-later"
+use = "Runtime dependency of glibc (IDN in getaddrinfo) wherever glibc is in a closure: image-zone2b, image-w-ghidra, and the Linux host packages"
+redistributed = true
+source_offer = "Corresponding source (source_url at source_hash, plus nixpkgs patches at the pinned nixpkgs revision) ships next to every release asset that contains it and stays available for at least three years."
+nix_pnames = ["libidn2"]
+closures = ["image-zone2b", "image-w-ghidra", "ghidra"]
+
+[[artifact]]
+id = "libunistring"
+name = "libunistring"
+kind = "library"
+status = "pinned"
+version = "1.4.2"
+source_url = "https://ftpmirror.gnu.org/libunistring/libunistring-1.4.2.tar.gz"
+source_hash = "sha256-6CZksXAGTmIzGWISayWdRS1Tsie7SpOrIAQNhG/sAdg="
+spdx = "LGPL-3.0-or-later OR GPL-2.0-or-later"
+use = "Runtime dependency of libidn2, wherever glibc is in a closure: image-zone2b, image-w-ghidra, and the Linux host packages"
+redistributed = true
+source_offer = "Corresponding source (source_url at source_hash, plus nixpkgs patches at the pinned nixpkgs revision) ships next to every release asset that contains it and stays available for at least three years."
+nix_pnames = ["libunistring"]
+closures = ["image-zone2b", "image-w-ghidra", "ghidra"]
 
 [[artifact]]
 id = "guest-libgcc"
 name = "GCC runtime library (guest images)"
 kind = "runtime"
 status = "pinned"
+# gcc-16.2.0-lib (libstdc++, libgcc_s), gcc-16.2.0-libgcc, and
+# xgcc-16.2.0-libgcc (the libgcc_s glibc links, from the bootstrap build of
+# the same GCC source).
 version = "16.2.0"
 source_url = "https://mirrorservice.org/sites/sourceware.org/pub/gcc/releases/gcc-16.2.0/gcc-16.2.0.tar.xz"
 source_hash = "sha256-5nOOKVl/czJwcxqpBgDzf/3ARQed/CfsfoGSzIEIXD4="
 spdx = "GPL-3.0-or-later WITH GCC-exception-3.1"
-use = "libgcc_s and libstdc++ runtime of clang and ld.lld inside image-zone2b (Zone 2B)"
+use = "libgcc_s and libstdc++ runtime of clang and ld.lld in image-zone2b (Zone 2B), and of OpenJDK and Ghidra's decompile in image-w-ghidra (Zone 2A, T3)"
 redistributed = true
-source_offer = "Corresponding source (source_url at source_hash, plus nixpkgs patches at the pinned nixpkgs revision) ships next to every release asset that contains image-zone2b and stays available for at least three years."
-nix_pnames = ["gcc", "gcc-lib", "libgcc"]
-closures = ["image-zone2b"]
+source_offer = "Corresponding source (source_url at source_hash, plus nixpkgs patches at the pinned nixpkgs revision) ships next to every release asset that contains image-zone2b or image-w-ghidra and stays available for at least three years."
+nix_pnames = ["gcc", "xgcc"]
+closures = ["image-zone2b", "image-w-ghidra", "ghidra"]
 
 [[artifact]]
 id = "guest-musl"
-name = "musl C library (static guest binaries)"
+name = "musl C library (static binaries)"
 kind = "library"
 status = "pinned"
-# nixpkgs pkgsStatic musl at the pinned revision.
+# nixpkgs pkgsStatic musl at the pinned revision; nix/corpus.nix builds the
+# same release for its link-time sysroot.
 version = "1.2.6"
 source_url = "https://musl.libc.org/releases/musl-1.2.6.tar.gz"
 source_hash = "sha256-1YX9O2E8ZhUfwySejtRPdwIMtebB5jWmFtP5+CRgUSo="
 spdx = "MIT"
-use = "Statically linked into guest-bins (lyse-guest, lyse-jail, w-*), which run in image-zone2a and image-zone2b"
+use = "Statically linked into guest-bins (lyse-guest, lyse-jail, w-*) and kuna, which run in the guest images, and into the Lua fixtures of the test corpus"
 redistributed = true
 nix_pnames = []
 closures = []
@@ -157,45 +205,64 @@ version = "1.3.2"
 source_url = "https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz"
 source_hash = "sha256-uzKaCizQJ00FUZ1hxmfAYuBpkNcuEl7i36jeZPARnRY="
 spdx = "Zlib"
-use = "Runtime dependency of the LLVM libraries behind clang inside image-zone2b (Zone 2B)"
+use = "Runtime dependency of the LLVM libraries in image-zone2b (Zone 2B), of OpenJDK in image-w-ghidra (Zone 2A, T3), and of the SQLite library behind the host packages"
 redistributed = true
 nix_pnames = ["zlib"]
-closures = ["image-zone2b"]
+closures = ["image-zone2b", "image-w-ghidra"]
 
 [[artifact]]
 id = "openjdk"
 name = "OpenJDK"
 kind = "runtime"
-status = "pending-step-7"
-# nixpkgs jdk25_headless at the pinned revision.
+status = "pinned"
+# nixpkgs jdk25_headless at the pinned revision. image-w-ghidra ships a copy
+# (nix/images.nix `jdk`) without lib/openjdk/lib/libjavajpeg.so, the only
+# file that links libjpeg-turbo (IJG license, not OSI-approved), and without
+# the build-time nix-support/ hooks.
 version = "25.0.4.1+1"
 source_url = "https://github.com/openjdk/jdk25u/archive/refs/tags/jdk-25.0.4.1+1.tar.gz"
 source_hash = "sha256-i5PZZbIcHviwOQ5I41LDJxjbS64AOXudk1cXXFUypUo="
 spdx = "GPL-2.0-only WITH Classpath-exception-2.0"
-use = "Java runtime for headless Ghidra in the w-ghidra image (Zone 2A, T3)"
+use = "Java runtime for headless Ghidra in image-w-ghidra (Zone 2A, T3)"
 redistributed = true
-source_offer = "Corresponding source (source_url at source_hash, plus nixpkgs patches at the pinned nixpkgs revision) ships next to every release asset that contains the w-ghidra image and stays available for at least three years."
-nix_pnames = ["openjdk", "openjdk-headless", "jdk"]
+source_offer = "Corresponding source (source_url at source_hash, plus nixpkgs patches at the pinned nixpkgs revision and nix/images.nix) ships next to every release asset that contains image-w-ghidra and stays available for at least three years."
+nix_pnames = ["openjdk-headless", "openjdk"]
+closures = ["image-w-ghidra"]
+
+[[artifact]]
+id = "lcms2"
+name = "Little CMS 2"
+kind = "library"
+status = "pinned"
+version = "2.19.1"
+source_url = "https://downloads.sourceforge.net/lcms/lcms2-2.19.1.tar.gz"
+source_hash = "sha256-v8VPe6tZ+8khASAUqAMuTLpKvUbbR9RrdkFqjAsoFcg="
+spdx = "MIT"
+use = "Colour management library linked by OpenJDK's liblcms.so in image-w-ghidra (Zone 2A, T3)"
+redistributed = true
+nix_pnames = ["lcms2"]
 closures = ["image-w-ghidra"]
 
 [[artifact]]
 id = "ghidra"
-name = "Ghidra and its SLEIGH specs"
+name = "Ghidra"
 kind = "runtime"
-status = "pending-step-7"
-# Headless Ghidra for w-ghidra (T3). SOTA-STACK pins Ghidra 12.2 for it.
-# nixpkgs at the pinned revision has 12.1.4, so the 12.2 source hash is
-# recorded when the w-ghidra image is built (Step 7). The SLEIGH specs that
-# image-zone2b ships today come from nixpkgs 12.1.4; they are the separate
-# `ghidra-sleigh-specs` entry below.
+status = "pinned"
+# nix/ghidra.nix. The Java side (jars, compiled SLEIGH .sla files) comes from
+# the official release zip
+#   https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip
+#   sha256-LCzXdts8H2oJe6QYkiN4rDZJyt1ehEpvXwiK5iinvmc=
+# and `decompile` is compiled from the source tag below. GPL/, docs/,
+# Extensions/, server/, the prebuilt natives, the FunctionID databases, and
+# the bash launchers are left out.
 version = "12.2"
 source_url = "https://github.com/NationalSecurityAgency/ghidra/archive/refs/tags/Ghidra_12.2_build.tar.gz"
-source_hash = "pending"
+source_hash = "sha256-yWkzxobmj8F7Bh6a5Xz9ker152jTbqxyCRiSdjD4hsA="
 spdx = "Apache-2.0"
 use = "Headless decompiler in w-ghidra (Zone 2A, T3)"
 redistributed = true
 nix_pnames = ["ghidra"]
-closures = ["image-w-ghidra"]
+closures = ["image-w-ghidra", "ghidra"]
 
 [[artifact]]
 id = "ghidra-sleigh-specs"
@@ -219,7 +286,9 @@ closures = ["image-zone2b"]
 id = "clang"
 name = "clang and freestanding headers"
 kind = "toolchain"
-status = "pending-step-6"
+status = "pinned"
+# nixpkgs llvmPackages (clang-unwrapped, lld, llvm libraries) at the pinned
+# revision; source_hash is the fixed-output hash of the monorepo source.
 version = "21.1.8"
 source_url = "https://github.com/llvm/llvm-project/archive/llvmorg-21.1.8.tar.gz"
 source_hash = "sha256-pgd8g9Yfvp7abjCCKSmIn1smAROjqtfZaJkaUkBSKW0="
@@ -233,20 +302,20 @@ closures = ["image-zone2b"]
 id = "kuna"
 name = "kuna CLI"
 kind = "runtime"
-status = "pending-step-5"
-# Source pinned and license recorded from it: LICENSE is Apache-2.0
-# (sha256 c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4),
+status = "pinned"
+# nix/kuna.nix: commit 2331e627 (release 1.1013), static musl. LICENSE is
+# Apache-2.0 (sha256 c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4)
 # and NOTICE (sha256 620cd3aad307d732bac4a10a07abef6ccd63de94fe63cd01421a61ae3fa0f7b0)
-# must ship with the image. Status turns "pinned" once the kuna CLI is in
-# image-zone2a at /usr/bin/kuna (Step 5).
-version = "v1.1013"
+# ships at /usr/share/licenses/kuna in image-zone2a. Store name
+# kuna-static-<target>-1.1013.
+version = "1.1013"
 source_url = "https://github.com/Noelo-Lab/kuna/archive/2331e627edfe3a80e27e4bb3233ca55231ed50c8.tar.gz"
 source_hash = "sha256-jeR9GcYJiXOkNUzenGvBDtWK9E23Zy1Tw9EZqe/mJZA="
 spdx = "Apache-2.0"
-use = "T2 decompiler, run as a pool of CLI processes with --json by w-kuna (Zone 2A)"
+use = "T2 decompiler, run as a pool of CLI processes with --json by w-kuna (Zone 2A), at /usr/bin/kuna in image-zone2a"
 redistributed = true
-nix_pnames = ["kuna"]
-closures = ["image-zone2a"]
+nix_pnames = ["kuna", "kuna-static-*"]
+closures = ["image-zone2a", "kuna"]
 
 [[artifact]]
 id = "rust-std"
@@ -258,6 +327,22 @@ source_url = "https://static.rust-lang.org/dist/rustc-1.99.0-src.tar.gz"
 source_hash = "sha256-IDXkB3uDSkL/iv0H8neuPwY0AJi4ax0oQ6ojS0z8rmc="
 spdx = "MIT OR Apache-2.0"
 use = "Statically linked into every lyse host and guest binary"
+redistributed = true
+nix_pnames = []
+closures = []
+
+[[artifact]]
+id = "corpus-lua"
+name = "Lua (test corpus fixtures)"
+kind = "data"
+status = "pinned"
+# nix/corpus.nix compiles Lua into the *-lua-* fixtures of the `corpus`
+# output. Not part of any release asset or guest image.
+version = "5.4.8"
+source_url = "https://www.lua.org/ftp/lua-5.4.8.tar.gz"
+source_hash = "sha256-TxjdrhVOeT5G7qtyfFnvHAwMK3ROe5QhlxDXb1MGKa4="
+spdx = "MIT"
+use = "Compiled into the ELF and Mach-O Lua fixtures of the test corpus (just corpus)"
 redistributed = true
 nix_pnames = []
 closures = []
@@ -279,7 +364,7 @@ spdx = "Apache-2.0"
 use = "Dynamic library used by lyse-vmm (Zone 1B) to run Zone 2A and 2B microVMs"
 redistributed = true
 nix_pnames = ["libkrun"]
-closures = ["lyse-vmm"]
+closures = ["lyse-vmm", "libkrun"]
 
 [[artifact]]
 id = "sqlite"
@@ -297,10 +382,30 @@ nix_pnames = ["sqlite"]
 closures = ["lyse-cli", "lyse-daemon", "lyse-trust", "lyse-bench"]
 
 [[artifact]]
+id = "host-libiconv"
+name = "libiconv (macOS hosts)"
+kind = "library"
+status = "pinned"
+# nixpkgs libiconv on Darwin: Apple's open-source libiconv (FreeBSD Citrus
+# iconv). Its libiconv.txt lists three BSD texts; the one tagged
+# BSD-2-Clause-FreeBSD has the BSD-2-Clause wording, so the expression is
+# BSD-2-Clause AND BSD-3-Clause. source_hash is the fixed-output hash of the
+# unpacked tag.
+version = "115.100.1"
+source_url = "https://github.com/apple-oss-distributions/libiconv/archive/libiconv-115.100.1.tar.gz"
+source_hash = "sha256-iPPdwts6kALf2lGnYnXfMTuBa2lYrDt7rySiUmraJqs="
+spdx = "BSD-2-Clause AND BSD-3-Clause"
+use = "Linked by the Rust standard library and libkrun on macOS hosts; present in the Nix closure of every macOS host package"
+redistributed = true
+nix_pnames = ["libiconv"]
+closures = ["lyse-", "libkrun"]
+systems = ["aarch64-darwin"]
+
+[[artifact]]
 id = "host-glibc"
 name = "Host C library (Linux hosts)"
 kind = "library"
-status = "pending-step-2"
+status = "pinned"
 version = "2.44"
 source_url = "https://ftpmirror.gnu.org/glibc/glibc-2.44.tar.xz"
 source_hash = "sha256-N/YA8r7zxegwAUcFlWiyouQKetbMxlzpQlVtSUKcxmc="
@@ -308,14 +413,15 @@ spdx = "LGPL-2.1-or-later"
 use = "C library of the Linux host packages; present in their Nix closure"
 redistributed = true
 source_offer = "Corresponding source (source_url at source_hash, plus nixpkgs patches at the pinned nixpkgs revision) is available from the lyse binary cache and release assets for every Linux host package that contains it, for at least three years."
-nix_pnames = ["glibc", "libidn2", "libunistring", "xgcc"]
+nix_pnames = ["glibc"]
 closures = ["lyse-"]
+systems = ["aarch64-linux", "x86_64-linux"]
 
 [[artifact]]
 id = "host-libgcc"
 name = "GCC runtime library (Linux hosts)"
 kind = "library"
-status = "pending-step-2"
+status = "pinned"
 version = "16.2.0"
 source_url = "https://mirrorservice.org/sites/sourceware.org/pub/gcc/releases/gcc-16.2.0/gcc-16.2.0.tar.xz"
 source_hash = "sha256-5nOOKVl/czJwcxqpBgDzf/3ARQed/CfsfoGSzIEIXD4="
@@ -323,34 +429,41 @@ spdx = "GPL-3.0-or-later WITH GCC-exception-3.1"
 use = "libgcc_s unwinder runtime of the Linux host packages; present in their Nix closure"
 redistributed = true
 source_offer = "Corresponding source (source_url at source_hash, plus nixpkgs patches at the pinned nixpkgs revision) is available from the lyse binary cache and release assets for every Linux host package that contains it, for at least three years."
-nix_pnames = ["gcc", "gcc-lib", "libgcc"]
+nix_pnames = ["gcc", "xgcc"]
 closures = ["lyse-"]
+systems = ["aarch64-linux", "x86_64-linux"]
 
 # ---------------------------------------------------------------------------
 # Guest images (Zone 2A and Zone 2B root filesystems), as exported by
 # nix/images.nix. Aggregates: the license of each third-party component is
 # recorded in its own entry above. Every image also holds lyse's own guest
-# binaries (guest-bins: lyse-guest, lyse-jail, w-*) and, in image-zone2a, the
-# w-ghidra Java scripts. Those are FSL-1.1-ALv2 under INV-LIC-1 and are not
-# listed as components. The guest kernel ships next to the images as the
+# binaries (guest-bins: lyse-guest, lyse-jail, w-*) and, in image-w-ghidra,
+# the w-ghidra Java scripts. Those are FSL-1.1-ALv2 under INV-LIC-1 and are
+# not listed as components. The guest kernel ships next to the images as the
 # `guest-kernel` output, not inside them.
+#
+# version is guest-bins' version; source_hash is the SHA-256 of
+# rootfs.squashfs (manifest.json `sha256`, here in SRI form) for the
+# aarch64-linux guest system, which the aarch64-darwin and aarch64-linux
+# hosts share. INV-NIX-2: `nix build --rebuild` reproduces it bit for bit.
+# The x86_64-linux images are separate derivations with their own hash.
 # ---------------------------------------------------------------------------
 
 [[artifact]]
 id = "image-zone2a"
 name = "Zone 2A analysis image (nix/images.nix image-zone2a)"
 kind = "image"
-status = "pending-step-2"
-# /bin: lyse-guest, lyse-jail, w-native, w-kuna, w-ghidra (static musl), plus
-# /usr/share/lyse/ghidra-scripts. No store paths are copied in. kuna joins in
-# Step 5; the JDK and Ghidra ship in the separate w-ghidra image (Step 7).
-version = "pending"
+status = "pinned"
+# /bin: lyse-guest, lyse-jail, w-native, w-kuna (static musl); kuna at
+# /usr/bin/kuna with its closure under /nix/store.
+# rootfs.squashfs sha256 8b35366774036db4d405790f66cd65bc0bebbe852ff15e25e2e2f081f9b03cfa
+version = "0.1.0"
 source_url = "https://github.com/grisetio/lyse/tree/main/nix"
-source_hash = "pending"
+source_hash = "sha256-izU2Z3QDbbTUBXkPZs1lvAvrvoUv8V4l4uLwgfmwPPo="
 spdx = "LicenseRef-lyse-aggregate"
 use = "Root filesystem of Zone 2A analysis microVMs (T0, T1, T2)"
 redistributed = true
-components = ["rust-std", "guest-musl"]
+components = ["rust-std", "guest-musl", "kuna"]
 nix_pnames = []
 closures = []
 
@@ -358,33 +471,38 @@ closures = []
 id = "image-zone2b"
 name = "Zone 2B verifier image (nix/images.nix image-zone2b)"
 kind = "image"
-status = "pending-step-6"
+status = "pinned"
 # /bin: lyse-guest, lyse-jail, w-verify (static musl); the closures of the
 # unwrapped clang, ld.lld, and ghidra-sleigh-specs under /nix/store.
-# verifier_image_hash is recorded here once INV-NIX-2 (reproducible build)
-# passes on two machines.
-version = "pending"
+# rootfs.squashfs sha256 47d312402abce824135599528a74a5b91f6610cc3614565e76ab1adbf452dfe6
+version = "0.1.0"
 source_url = "https://github.com/grisetio/lyse/tree/main/nix"
-source_hash = "pending"
+source_hash = "sha256-R9MSQCq86CQTVZlSinSluR9mEMw2FFZedqsa2/RS3+Y="
+# SHA-256 of rootfs.squashfs that lyse-trust records as verifier_image_hash
+# in attestations (aarch64-linux guest).
+verifier_image_hash = "47d312402abce824135599528a74a5b91f6610cc3614565e76ab1adbf452dfe6"
 spdx = "LicenseRef-lyse-aggregate"
 use = "Root filesystem of the ephemeral Zone 2B verifier microVM (w-verify)"
 redistributed = true
-components = ["rust-std", "guest-musl", "clang", "ghidra-sleigh-specs", "guest-glibc", "guest-libgcc", "libxml2", "libffi", "zlib"]
+components = ["rust-std", "guest-musl", "clang", "ghidra-sleigh-specs", "guest-glibc", "libidn2", "libunistring", "guest-libgcc", "libxml2", "libffi", "zlib"]
 nix_pnames = []
 closures = []
 
 [[artifact]]
 id = "image-w-ghidra"
-name = "Zone 2A w-ghidra image"
+name = "Zone 2A w-ghidra image (nix/images.nix image-w-ghidra)"
 kind = "image"
-status = "pending-step-7"
-# Not exported by nix/images.nix yet (Step 7).
-version = "pending"
+status = "pinned"
+# /bin: lyse-guest, lyse-jail, w-ghidra (static musl); the closures of the
+# trimmed OpenJDK and Ghidra under /nix/store; Java scripts at
+# /usr/share/lyse/ghidra-scripts. No shell.
+# rootfs.squashfs sha256 66050d797d7bfbae124ac2956477872694938b6abeba943b152727f9383e2b1e
+version = "0.1.0"
 source_url = "https://github.com/grisetio/lyse/tree/main/nix"
-source_hash = "pending"
+source_hash = "sha256-ZgUNeX17+64SSsKVZHeHJpSTi2q+upQ7FScn+Tg+Kx4="
 spdx = "LicenseRef-lyse-aggregate"
 use = "Root filesystem of the Zone 2A T3 microVM (headless Ghidra under the jvm-decompiler profile)"
 redistributed = true
-components = ["rust-std", "guest-musl", "guest-glibc", "openjdk", "ghidra"]
+components = ["rust-std", "guest-musl", "openjdk", "ghidra", "guest-glibc", "libidn2", "libunistring", "guest-libgcc", "lcms2", "zlib"]
 nix_pnames = []
 closures = []

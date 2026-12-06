@@ -56,7 +56,7 @@ id = "lua"
 description = "Lua 5.4 interpreter (about 1,000 functions). Median-sized real program for T0 timing, boundary recall, and T2 latency."
 license = "MIT"
 source = "https://www.lua.org/ftp/lua-5.4.8.tar.gz"
-source_hash = "pending"
+source_hash = "sha256-TxjdrhVOeT5G7qtyfFnvHAwMK3ROe5QhlxDXb1MGKa4="
 
 [[program]]
 id = "leak"
@@ -82,12 +82,12 @@ isa = "x86_64"
 program = "tiny"
 variant = "debug"
 toolchain = "clang 21.1.8 + lld 21.1.8"
-flags = "--target=x86_64-unknown-linux-gnu -O2 -g -fuse-ld=lld -nostdlib -static"
+flags = "--target=x86_64-unknown-linux-gnu -O2 -g -fno-builtin -fuse-ld=lld -nostdlib -static -Wl,--build-id=none"
 build_host = "any"
 purposes = ["index", "disasm", "boundary-recall", "g-read"]
-status = "pending-step-3"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "b4c0974a2836578fac8579e45df3ba182e49bfa1dec086e47b34e761bd36df76"
+size = 9096
 
 [[target]]
 id = "elf-x86_64-lua-debug"
@@ -96,13 +96,13 @@ format = "elf"
 isa = "x86_64"
 program = "lua"
 variant = "debug"
-toolchain = "clang 21.1.8 + lld 21.1.8"
-flags = "--target=x86_64-unknown-linux-gnu -O2 -g -fuse-ld=lld"
-build_host = "x86_64-linux"
+toolchain = "clang 21.1.8 + lld 21.1.8 (musl 1.2.6)"
+flags = "--target=x86_64-unknown-linux-musl -O2 -g -DLUA_USE_POSIX -DLUA_USE_DLOPEN -fuse-ld=lld -Wl,--build-id=none,--dynamic-linker=/lib/ld-musl-x86_64.so.1,-E"
+build_host = "any"
 purposes = ["index", "disasm", "boundary-recall", "t0-timing", "decomp-fast"]
-status = "pending-step-3"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "5358496d39eedb1c14555bcbae8f634cac96455c956349d3490e7f5355bb0c4c"
+size = 1050464
 
 [[target]]
 id = "elf-x86_64-lua-stripped"
@@ -116,9 +116,9 @@ toolchain = "llvm-strip 21.1.8"
 flags = "--strip-all"
 build_host = "any"
 purposes = ["boundary-recall", "t0-timing"]
-status = "pending-step-3"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "72b915f9e6a0ec19cf40b39e81e2fb43b5983a6476bccef391158edd07bb7aef"
+size = 275536
 
 [[target]]
 id = "elf-aarch64-tiny-debug"
@@ -128,12 +128,12 @@ isa = "aarch64"
 program = "tiny"
 variant = "debug"
 toolchain = "clang 21.1.8 + lld 21.1.8"
-flags = "--target=aarch64-unknown-linux-gnu -O2 -g -fuse-ld=lld -nostdlib -static"
+flags = "--target=aarch64-unknown-linux-gnu -O2 -g -fno-builtin -fuse-ld=lld -nostdlib -static -Wl,--build-id=none"
 build_host = "any"
 purposes = ["index", "disasm", "boundary-recall", "g-read"]
-status = "pending-step-3"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "20a90386fd1052d7a4ea49f5c2ee7a9f91cddaa4b2e86ffa5d8c3373b8eb8dfa"
+size = 9416
 
 [[target]]
 id = "elf-aarch64-lua-debug"
@@ -142,13 +142,13 @@ format = "elf"
 isa = "aarch64"
 program = "lua"
 variant = "debug"
-toolchain = "clang 21.1.8 + lld 21.1.8"
-flags = "--target=aarch64-unknown-linux-gnu -O2 -g -fuse-ld=lld"
-build_host = "aarch64-linux"
+toolchain = "clang 21.1.8 + lld 21.1.8 (musl 1.2.6)"
+flags = "--target=aarch64-unknown-linux-musl -O2 -g -DLUA_USE_POSIX -DLUA_USE_DLOPEN -fuse-ld=lld -Wl,--build-id=none,--dynamic-linker=/lib/ld-musl-aarch64.so.1,-E"
+build_host = "any"
 purposes = ["index", "disasm", "boundary-recall", "t0-timing", "decomp-fast"]
-status = "pending-step-3"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "2bcef8fde636c5c19db6dda558608e71463f6fb643d3bf52e116a14c21e3a7f3"
+size = 1059576
 
 [[target]]
 id = "elf-aarch64-lua-stripped"
@@ -162,9 +162,9 @@ toolchain = "llvm-strip 21.1.8"
 flags = "--strip-all"
 build_host = "any"
 purposes = ["boundary-recall", "t0-timing"]
-status = "pending-step-3"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "30d821aeda42361c0b682f2687a76956542e91e5d0a9c65f4098f5b2de2b4a18"
+size = 277456
 
 # ---------------------------------------------------------------------------
 # Mach-O
@@ -178,12 +178,12 @@ isa = "x86_64"
 program = "tiny"
 variant = "debug"
 toolchain = "clang 21.1.8 + ld64 (nixpkgs darwin stdenv)"
-flags = "-arch x86_64 -O2 -g -mmacosx-version-min=14.0"
+flags = "-arch x86_64 -O2 -g -mmacosx-version-min=14.0 -Wl,-reproducible"
 build_host = "aarch64-darwin"
 purposes = ["index", "disasm", "boundary-recall", "chained-fixups"]
-status = "pending-step-3"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "957225f05850e56604589fe58ba7c259fef3a2c2618a48db1e1fd6df4fb4611f"
+size = 14144
 
 [[target]]
 id = "macho-arm64-lua-debug"
@@ -193,12 +193,12 @@ isa = "arm64"
 program = "lua"
 variant = "debug"
 toolchain = "clang 21.1.8 + ld64 (nixpkgs darwin stdenv)"
-flags = "-arch arm64 -O2 -g -mmacosx-version-min=14.0"
+flags = "-arch arm64 -O2 -g -DLUA_USE_MACOSX -mmacosx-version-min=14.0 -Wl,-reproducible"
 build_host = "aarch64-darwin"
 purposes = ["index", "disasm", "boundary-recall", "t0-timing", "chained-fixups", "decomp-fast"]
-status = "pending-step-3"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "e7254b1096b8f07207f6351103b5fb68f793719b776205c20a9e5759e830033c"
+size = 351496
 notes = "DWARF ground truth comes from the .dSYM bundle produced by dsymutil; it is pinned with the binary."
 
 [[target]]
@@ -213,9 +213,9 @@ toolchain = "strip (cctools)"
 flags = ""  # no options: remove the whole symbol table
 build_host = "aarch64-darwin"
 purposes = ["boundary-recall", "t0-timing"]
-status = "pending-step-3"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "abef25e03ba843efd4ca2d4c5e8e167282a046c6189bc99b51ecd40864dd856a"
+size = 275704
 
 [[target]]
 id = "macho-arm64e-tiny-debug"
@@ -225,13 +225,13 @@ isa = "arm64e"
 program = "tiny"
 variant = "debug"
 toolchain = "clang 21.1.8 + ld64 (nixpkgs darwin stdenv)"
-flags = "-arch arm64e -O2 -g -mmacosx-version-min=14.0"
+flags = "-arch arm64e -O2 -g -mmacosx-version-min=14.0 -Wl,-reproducible"
 build_host = "aarch64-darwin"
 purposes = ["index", "disasm", "boundary-recall", "pac", "chained-fixups"]
-status = "pending-step-3"
-sha256 = "pending"
-size = 0
-notes = "Exercises PAC-signed pointers and arm64e chained-fixup formats. check-equiv is degraded (pac_ignored). If the nixpkgs SDK lacks arm64e slices, build with Xcode clang and record that toolchain here."
+status = "pinned"
+sha256 = "d85a0aa7544492b0a885e4c7134d64bbd072a737477ae2df74e967d4ead1c38c"
+size = 51544
+notes = "Exercises PAC-signed pointers and arm64e chained-fixup formats (built with nixpkgs apple-sdk 14.4 arm64e tbd slices). check-equiv is degraded (pac_ignored)."
 
 [[target]]
 id = "macho-universal-tiny"
@@ -245,9 +245,9 @@ toolchain = "lipo (cctools)"
 flags = "-create"
 build_host = "aarch64-darwin"
 purposes = ["slice-split", "identity"]
-status = "pending-step-3"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "002da0d05eaa39541d5b5ed4708f3a43348e051cffbfbc06d1a36610ae9ab7b7"
+size = 84312
 notes = "Universal Mach-O; `lyse open` must split it into two slices (ARCHITECTURE.md 3.6, INV-ID-1)."
 
 [[target]]
@@ -258,12 +258,12 @@ isa = "arm64"
 program = "tiny"
 variant = "debug"
 toolchain = "clang 21.1.8 + ld64 (nixpkgs darwin stdenv)"
-flags = "-arch arm64 -O2 -g -mmacosx-version-min=14.0"
+flags = "-arch arm64 -O2 -g -mmacosx-version-min=14.0 -Wl,-reproducible"
 build_host = "aarch64-darwin"
 purposes = ["index", "disasm", "g-read"]
-status = "pending-step-3"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "51f9751c4f94fba3ec635bf4ec54b09232448478baab78f63fe43b18917cb12a"
+size = 51544
 
 # ---------------------------------------------------------------------------
 # PE
@@ -277,12 +277,12 @@ isa = "x86_64"
 program = "tiny"
 variant = "debug"
 toolchain = "clang 21.1.8 + lld-link 21.1.8"
-flags = "--target=x86_64-pc-windows-msvc -O2 -g -gcodeview -fuse-ld=lld -nostdlib -Wl,/entry:start,/subsystem:console,/debug:dwarf"
+flags = "--target=x86_64-pc-windows-msvc -O2 -gdwarf -fno-builtin -nostdlib; lld-link /entry:start /subsystem:console /debug:dwarf /pdbaltpath:pe-x86_64-tiny-debug.pdb /Brepro /timestamp:0"
 build_host = "any"
 purposes = ["index", "disasm", "boundary-recall"]
-status = "pending-step-3"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "e4e69a126743488c0bd1106033c8bf27d43d69c8b012349acf35e0ac8201d99d"
+size = 11776
 notes = "Freestanding (no CRT) so the build needs no Windows SDK. check-bytes is degraded (const_only), check-equiv degraded (abi_subset)."
 
 # ---------------------------------------------------------------------------
@@ -297,12 +297,12 @@ isa = "x86_64"
 program = "leak"
 variant = "debug"
 toolchain = "clang 21.1.8 + lld 21.1.8"
-flags = "--target=x86_64-unknown-linux-gnu -O1 -g -fuse-ld=lld -nostdlib -static"
+flags = "--target=x86_64-unknown-linux-gnu -O1 -g -fno-builtin -fuse-ld=lld -nostdlib -static -Wl,--build-id=none"
 build_host = "any"
 purposes = ["leak"]
-status = "pending-step-4"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "5fccaeacae87517796c8e8857e8826429cd5f90fe2e9ef70e35aa3ef9c00f9b1"
+size = 5696
 
 [[target]]
 id = "elf-aarch64-leak"
@@ -312,12 +312,12 @@ isa = "aarch64"
 program = "leak"
 variant = "debug"
 toolchain = "clang 21.1.8 + lld 21.1.8"
-flags = "--target=aarch64-unknown-linux-gnu -O1 -g -fuse-ld=lld -nostdlib -static"
+flags = "--target=aarch64-unknown-linux-gnu -O1 -g -fno-builtin -fuse-ld=lld -nostdlib -static -Wl,--build-id=none"
 build_host = "any"
 purposes = ["leak"]
-status = "pending-step-4"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "c33eaef4012b92aca0259f047ff9d19e78c19dee702a57205e5c2408d2978c70"
+size = 6024
 
 [[target]]
 id = "macho-arm64-leak"
@@ -327,12 +327,12 @@ isa = "arm64"
 program = "leak"
 variant = "debug"
 toolchain = "clang 21.1.8 + ld64 (nixpkgs darwin stdenv)"
-flags = "-arch arm64 -O1 -g -mmacosx-version-min=14.0"
+flags = "-arch arm64 -O1 -g -mmacosx-version-min=14.0 -Wl,-reproducible"
 build_host = "aarch64-darwin"
 purposes = ["leak"]
-status = "pending-step-4"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "c543e490df4204b27515313d3dc47472fb7d26d54ea74cd4fddcf14531d0fc8c"
+size = 34800
 
 [[target]]
 id = "pe-x86_64-leak"
@@ -342,12 +342,12 @@ isa = "x86_64"
 program = "leak"
 variant = "debug"
 toolchain = "clang 21.1.8 + lld-link 21.1.8"
-flags = "--target=x86_64-pc-windows-msvc -O1 -g -fuse-ld=lld -nostdlib -Wl,/entry:start,/subsystem:console"
+flags = "--target=x86_64-pc-windows-msvc -O1 -gdwarf -fno-builtin -nostdlib; lld-link /entry:start /subsystem:console /debug:dwarf /pdbaltpath:pe-x86_64-leak.pdb /Brepro /timestamp:0"
 build_host = "any"
 purposes = ["leak"]
-status = "pending-step-4"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "c1c67e5b8c89fd931ef54d7d4aa6bf2e8421919eeae0c1b391fdedfc006e3c97"
+size = 9216
 
 # ---------------------------------------------------------------------------
 # Verifier conformance fixtures (Step 6)
@@ -361,12 +361,12 @@ isa = "aarch64"
 program = "verify"
 variant = "debug"
 toolchain = "clang 21.1.8 + lld 21.1.8"
-flags = "--target=aarch64-unknown-linux-gnu -O2 -g -fuse-ld=lld -nostdlib -static"
+flags = "--target=aarch64-unknown-linux-gnu -O2 -g -fno-builtin -mgeneral-regs-only -fuse-ld=lld -nostdlib -static -Wl,--build-id=none"
 build_host = "any"
 purposes = ["mech-check", "check-bytes", "check-equiv"]
-status = "pending-step-6"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "a9d0e03d52d974a681a27f3da3c3cffbac8fde04910e738f912bd89452f0fd91"
+size = 6008
 
 [[target]]
 id = "elf-x86_64-verify"
@@ -376,9 +376,9 @@ isa = "x86_64"
 program = "verify"
 variant = "debug"
 toolchain = "clang 21.1.8 + lld 21.1.8"
-flags = "--target=x86_64-unknown-linux-gnu -O2 -g -fuse-ld=lld -nostdlib -static"
+flags = "--target=x86_64-unknown-linux-gnu -O2 -g -fno-builtin -mgeneral-regs-only -fuse-ld=lld -nostdlib -static -Wl,--build-id=none"
 build_host = "any"
 purposes = ["mech-check", "check-bytes", "check-equiv"]
-status = "pending-step-6"
-sha256 = "pending"
-size = 0
+status = "pinned"
+sha256 = "220812eeb9d607d7f0df44672030d694eb54fec91a63f4b9d612f20fb797ac03"
+size = 5920

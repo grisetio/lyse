@@ -50,7 +50,16 @@ pub type SpawnFn = Box<dyn FnMut(&str) -> io::Result<Spawn> + Send>;
 pub fn ghidra_spawner(cfg: LaunchConfig) -> SpawnFn {
     Box::new(move |nonce: &str| {
         let scratch = ScratchDir::create(&cfg.scratch_root, nonce)?;
-        let spec = launch::child_spec(&cfg, scratch.path(), nonce);
+        let spec = match launch::stage_sample(&cfg.sample, scratch.path())? {
+            None => launch::child_spec(&cfg, scratch.path(), nonce),
+            Some(staged) => {
+                let cfg = LaunchConfig {
+                    sample: staged,
+                    ..cfg.clone()
+                };
+                launch::child_spec(&cfg, scratch.path(), nonce)
+            }
+        };
         Ok(Spawn {
             spec,
             scratch: Some(scratch),

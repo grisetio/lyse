@@ -15,11 +15,15 @@ use crate::rpc::Limits;
 pub const USAGE: &str = "\
 usage:
   w-ghidra --sample <path> --headless <analyzeHeadless> --script-dir <dir> [options]
+  w-ghidra --sample <path> --headless <java> --headless-arg @<ghidra>/support/headless.args
+           --script-dir <dir> [options]
 
 Speaks lyse_proto::wire WorkerRequest/WorkerResponse frames on stdin/stdout.
 Serves WorkerRequest::DecompileT3 from one persistent headless Ghidra session.
 
 options:
+  --headless-arg <arg>        argument placed before the analyzeHeadless
+                              arguments (repeatable)
   --ghidra-home <dir>         Ghidra install root (jail: read and exec)
   --java-home <dir>           JDK root (exported as JAVA_HOME; jail: read and exec)
   --scratch <dir>             tmpfs root for the scratch project (default /tmp)
@@ -78,6 +82,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, CliError>
     let mut it = args.into_iter();
     let mut sample = None;
     let mut headless = None;
+    let mut headless_prefix = Vec::new();
     let mut script_dir = None;
     let mut ghidra_home = None;
     let mut java_home = None;
@@ -101,6 +106,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, CliError>
         match flag.as_str() {
             "--sample" => sample = Some(PathBuf::from(v)),
             "--headless" => headless = Some(PathBuf::from(v)),
+            "--headless-arg" => headless_prefix.push(v),
             "--script-dir" => script_dir = Some(PathBuf::from(v)),
             "--ghidra-home" => ghidra_home = Some(PathBuf::from(v)),
             "--java-home" => java_home = Some(PathBuf::from(v)),
@@ -145,6 +151,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, CliError>
         launch: LaunchConfig {
             sample,
             headless,
+            headless_prefix,
             ghidra_home,
             script_dir,
             scratch_root,

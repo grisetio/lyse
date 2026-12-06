@@ -432,6 +432,10 @@ pub fn reference_score(
     task: &Task,
     candidate: &str,
 ) -> Result<(bool, String)> {
+    if candidate.trim().is_empty() {
+        // A live arm that gave no answer.
+        return Ok((false, "empty candidate".into()));
+    }
     fs::create_dir_all(dir)?;
     let gt = dir.join("gt.c");
     let cand = dir.join("cand.c");
@@ -480,10 +484,19 @@ pub fn reference_score(
         Duration::from_secs(60),
     )?;
     if !c.ok() {
-        return Err(err(format!(
-            "reference harness link failed: {}",
-            c.stderr_lossy()
-        )));
+        // The ground truth always links, so the candidate is at fault (for
+        // example it compiles but does not define the function).
+        return Ok((
+            false,
+            format!(
+                "candidate does not link: {}",
+                c.stderr_lossy()
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim()
+            ),
+        ));
     }
     let r = run_capture(&mut Command::new(&exe), None, Duration::from_secs(60))?;
     let out = String::from_utf8_lossy(&r.stdout)
@@ -1173,6 +1186,17 @@ mod tests {
         let (ok, d) =
             reference_score(clang, &dir.path().join("b"), t, recorded("rea", t.id).0).unwrap();
         assert!(!ok, "{d}");
+        // Live arms: no answer, or an answer without the function, is unsolved, not an error.
+        let (ok, d) = reference_score(clang, &dir.path().join("c"), t, " \n").unwrap();
+        assert!(!ok && d == "empty candidate", "{d}");
+        let (ok, d) = reference_score(
+            clang,
+            &dir.path().join("d"),
+            t,
+            "int unrelated(void) { return 1; }",
+        )
+        .unwrap();
+        assert!(!ok && d.starts_with("candidate does not link"), "{d}");
     }
 
     #[test]

@@ -1,0 +1,123 @@
+# lyse CI (ARCHITECTURE.md 9.5): every gate suite on every supported host.
+#
+# Each job runs the Justfile recipes inside the flake dev shell. Guest images
+# are Linux derivations; the aarch64-darwin job builds them on an
+# aarch64-linux remote builder (ARCHITECTURE.md 9.2), configured from the
+# LINUX_BUILDER_* secrets below. A Cachix cache is used when the CACHIX_NAME
+# repository variable is set.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    name: gates (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: aarch64-darwin
+            runner: macos-15
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+          - system: x86_64-linux
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    env:
+      # Inside `nix develop` the dev shell sets LYSE_DEVSHELL=1 itself; the
+      # flake reference stays the checkout (git+file:, never path:).
+      LYSE_FLAKE: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+        with:
+          extra-conf: |
+            sandbox = true
+            keep-outputs = true
+
+      - name: Cachix
+        if: ${{ vars.CACHIX_NAME != '' }}
+        uses: cachix/cachix-action@v16
+        with:
+          name: ${{ vars.CACHIX_NAME }}
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Configure aarch64-linux remote builder
+        if: ${{ matrix.system == 'aarch64-darwin' }}
+        env:
+          LINUX_BUILDER_URI: ${{ secrets.LINUX_BUILDER_URI }}
+          LINUX_BUILDER_SSH_KEY: ${{ secrets.LINUX_BUILDER_SSH_KEY }}
+          LINUX_BUILDER_HOST_KEY: ${{ secrets.LINUX_BUILDER_HOST_KEY }}
+        run: |
+          if [[ -z "$LINUX_BUILDER_URI" ]]; then
+            echo "::error::guest images need an aarch64-linux builder: set the LINUX_BUILDER_URI, LINUX_BUILDER_SSH_KEY and LINUX_BUILDER_HOST_KEY secrets"
+            exit 1
+          fi
+          key=/var/root/.ssh/lyse-builder
+          sudo mkdir -p /var/root/.ssh
+          printf '%s\n' "$LINUX_BUILDER_SSH_KEY" | sudo tee "$key" >/dev/null
+          sudo chmod 600 "$key"
+          host=${LINUX_BUILDER_URI#*://}; host=${host#*@}
+          printf '%s %s\n' "$host" "$LINUX_BUILDER_HOST_KEY" | sudo tee -a /var/root/.ssh/known_hosts >/dev/null
+          echo "builders = $LINUX_BUILDER_URI aarch64-linux $key 8 1 big-parallel" | sudo tee -a /etc/nix/nix.custom.conf
+          echo "builders-use-substitutes = true" | sudo tee -a /etc/nix/nix.custom.conf
+          sudo launchctl kickstart -k system/systems.determinate.nix-daemon || sudo launchctl kickstart -k system/org.nixos.nix-daemon
+
+      - name: nix flake check
+        run: nix flake check --no-build --all-systems .
+
+      - name: Policy checks
+        run: |
+          nix build --no-link --print-build-logs \
+            .#checks.${{ matrix.system }}.policy \
+            .#checks.${{ matrix.system }}.inv-lic-4-no-libkrunfw
+
+      - name: Entitlements check (INV-VMM-1)
+        if: ${{ matrix.system == 'aarch64-darwin' }}
+        run: nix build --no-link --print-build-logs .#checks.aarch64-darwin.inv-vmm-1-entitlements
+
+      - name: just check
+        run: nix develop . --command just check
+
+      - name: just license-audit --strict --check-closure
+        run: nix develop . --command just license-audit --strict --check-closure
+
+      - name: just perf
+        run: nix develop . --command just perf
+
+      - name: just leak
+        run: |
+          corpus_dir=$(nix build --no-link --print-out-paths .#corpus)
+          nix develop . --command just leak --corpus-dir "$corpus_dir"
+
+      - name: just forgery
+        run: nix develop . --command just forgery
+
+      - name: just corpus
+        run: nix develop . --command just corpus
+
+      - name: just offline-build (INV-NIX-1)
+        run: nix develop . --command just offline-build
+
+      - name: Upload gate logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: just-logs-${{ matrix.system }}
+          path: target/just/
+          if-no-files-found: ignore

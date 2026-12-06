@@ -760,6 +760,7 @@ fn jail_argv_per_profile() {
         ]
     );
     j.namespaces = true;
+    j.rw = vec![PathBuf::from("/dev/null")];
     assert_eq!(
         s(crate::worker::jail_argv(
             &j,
@@ -776,6 +777,8 @@ fn jail_argv_per_profile() {
             "/dev/vdb",
             "--rw",
             "/scratch",
+            "--rw",
+            "/dev/null",
             "--exec",
             "/opt/jdk",
             "--mem-mb",
@@ -787,6 +790,14 @@ fn jail_argv_per_profile() {
         ]
     );
 }
+
+/// A mock jail launcher: records the arguments after its directory, then
+/// answers like [`ECHO`].
+const ARGV_ECHO: &str = r#"d="$1"; shift
+printf '%s\n' "$@" > "$d/argv"
+cat > "$d/req.bin"
+cat "$d/resp.bin"
+"#;
 
 /// A stand-in for `lyse-jail` that records its argv and runs the program
 /// after `--`, the way the real launcher does.
@@ -811,14 +822,19 @@ fn workers_start_through_the_jail_with_their_profile() {
     let mut j = JailConfig::new(launcher);
     j.ro = vec![PathBuf::from("/sample")];
     j.exec = vec![PathBuf::from("/jdk")];
-    let kuna = Mock::new(tmp.path(), "kuna", ECHO);
+    let native = Mock::new(tmp.path(), "native", ECHO);
+    let kuna = Mock::new(tmp.path(), "kuna", ARGV_ECHO);
     let ghidra = Mock::new(tmp.path(), "ghidra", ECHO);
+    native.respond(&slice_table());
     kuna.respond(&decompiled(1, RenderEngine::Kuna));
     ghidra.respond(&decompiled(1, RenderEngine::Ghidra));
     let mut cfg = config(Zone::Analysis, tmp.path());
     cfg.launch = Launch::Jail(j.clone());
     cfg.timeout = Duration::from_secs(30);
-    cfg.set_worker(WorkerKind::Kuna, kuna.cmd());
+    cfg.set_worker(WorkerKind::Native, native.cmd());
+    let mut kuna_cmd = kuna.cmd();
+    kuna_cmd.args.extend(["--sample".into(), "/sample".into()]);
+    cfg.set_worker(WorkerKind::Kuna, kuna_cmd);
     cfg.set_worker(WorkerKind::Ghidra, ghidra.cmd());
     let sup = Supervisor::new(cfg);
     let args = || -> Vec<String> {
@@ -828,8 +844,8 @@ fn workers_start_through_the_jail_with_their_profile() {
     };
     let scratch = tmp.path().to_str().unwrap().to_string();
 
-    assert_eq!(sup.handle(&t2(1)), decompiled(1, RenderEngine::Kuna));
-    assert_eq!(kuna.take_request(), Some(t2(1)));
+    assert_eq!(sup.handle(&slice_scan()), slice_table());
+    assert_eq!(native.take_request(), Some(slice_scan()));
     let a = args();
     let want_head = [
         "--profile",
@@ -846,6 +862,45 @@ fn workers_start_through_the_jail_with_their_profile() {
         "/bin/sh",
     ];
     assert_eq!(&a[..want_head.len()], want_head);
+
+    // w-kuna is a jail launcher: it starts directly and is handed the
+    // strict-rust jail for every kuna it runs.
+    assert_eq!(sup.handle(&t2(1)), decompiled(1, RenderEngine::Kuna));
+    assert_eq!(kuna.take_request(), Some(t2(1)));
+    assert!(!jail_dir.join("args").exists());
+    let argv = std::fs::read_to_string(tmp.path().join("kuna").join("argv")).unwrap();
+    let argv: Vec<&str> = argv.lines().collect();
+    let jail_sh = jail_dir.join("jail.sh");
+    let jail_dir_s = jail_dir.to_str().unwrap();
+    assert_eq!(
+        argv,
+        [
+            "--sample",
+            "/sample",
+            "--jail-bin",
+            "/bin/sh",
+            "--jail-arg",
+            jail_sh.to_str().unwrap(),
+            "--jail-arg",
+            jail_dir_s,
+            "--jail-arg",
+            "--ro",
+            "--jail-arg",
+            "/sample",
+            "--jail-arg",
+            "--rw",
+            "--jail-arg",
+            scratch.as_str(),
+            "--jail-arg",
+            "--mem-mb",
+            "--jail-arg",
+            "4096",
+            "--jail-arg",
+            "--cpu-s",
+            "--jail-arg",
+            "30",
+        ]
+    );
 
     assert_eq!(sup.handle(&t3(1)), decompiled(1, RenderEngine::Ghidra));
     let a = args();

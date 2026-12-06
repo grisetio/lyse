@@ -50,17 +50,15 @@ fn failed(kind: u64, value: u64) -> TypedError {
     TypedError::new(ErrorCode::WorkerFailed, detail::pack(kind, value))
 }
 
-/// The argv for `lyse-jail`, without the launcher program itself.
-pub fn jail_argv(
+/// The `lyse-jail` options for `profile`: everything between
+/// `--profile <name>` and `--`.
+pub fn jail_options(
     jail: &JailConfig,
     profile: JailProfile,
     scratch: &std::path::Path,
     timeout: Duration,
-    worker: &WorkerCmd,
 ) -> Vec<OsString> {
-    let mut a: Vec<OsString> = jail.launcher.args.clone();
-    a.push("--profile".into());
-    a.push(profile.as_str().into());
+    let mut a: Vec<OsString> = Vec::new();
     if jail.namespaces {
         a.push("--namespaces".into());
     }
@@ -70,6 +68,10 @@ pub fn jail_argv(
     }
     a.push("--rw".into());
     a.push(scratch.into());
+    for p in &jail.rw {
+        a.push("--rw".into());
+        a.push(p.into());
+    }
     if profile == JailProfile::JvmDecompiler {
         for p in &jail.exec {
             a.push("--exec".into());
@@ -86,9 +88,48 @@ pub fn jail_argv(
     let cpu = timeout.as_secs() + u64::from(timeout.subsec_nanos() > 0);
     a.push("--cpu-s".into());
     a.push(cpu.max(1).to_string().into());
+    a
+}
+
+/// The argv for `lyse-jail`, without the launcher program itself.
+pub fn jail_argv(
+    jail: &JailConfig,
+    profile: JailProfile,
+    scratch: &std::path::Path,
+    timeout: Duration,
+    worker: &WorkerCmd,
+) -> Vec<OsString> {
+    let mut a: Vec<OsString> = jail.launcher.args.clone();
+    a.push("--profile".into());
+    a.push(profile.as_str().into());
+    a.extend(jail_options(jail, profile, scratch, timeout));
     a.push("--".into());
     a.push(worker.program.clone().into());
     a.extend(worker.args.iter().cloned());
+    a
+}
+
+/// The arguments that hand a jail launcher (`w-kuna`) the jail for its
+/// children: `--jail-bin <lyse-jail>`, then each launcher argument and each
+/// option of [`jail_options`] as `--jail-arg <option>`. The launcher adds
+/// `--profile <name>` itself.
+pub fn child_jail_args(
+    jail: &JailConfig,
+    profile: JailProfile,
+    scratch: &std::path::Path,
+    timeout: Duration,
+) -> Vec<OsString> {
+    let mut a: Vec<OsString> = vec!["--jail-bin".into(), jail.launcher.program.clone().into()];
+    for opt in jail
+        .launcher
+        .args
+        .iter()
+        .cloned()
+        .chain(jail_options(jail, profile, scratch, timeout))
+    {
+        a.push("--jail-arg".into());
+        a.push(opt);
+    }
     a
 }
 

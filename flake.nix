@@ -71,10 +71,12 @@
       #                      image, verifier image, ...). `pkgs` and `system`
       #                      are the guest system; `hostSystem` is the system
       #                      the flake output is exposed under.
+      #   nix/corpus.nix   : { pkgs, lib, self, system, guestPkgs } -> { corpus }
+      #                      the test corpus, built for host `system`.
       #   nix/checks.nix   : { pkgs, lib, self, system, packages } -> attrset of
       #                      extra checks for `system`.
       #
-      # Attribute names from the three files must not collide; a collision is
+      # Attribute names from these files must not collide; a collision is
       # an evaluation error rather than a silent override.
       importIfExists =
         path: args:
@@ -118,9 +120,27 @@
           hostSystem = system;
         };
 
+      # The test corpus (ARCHITECTURE.md 9.5) builds on the host system; its
+      # ELF and PE fixtures cross-compile with the host's clang and lld.
+      corpusFor =
+        system: pkgs:
+        importIfExists ./nix/corpus.nix {
+          inherit
+            pkgs
+            lib
+            self
+            system
+            ;
+          guestPkgs = pkgsFor.${guestSystemFor system};
+        };
+
       packagesFor =
         system: pkgs:
-        mergeDisjoint "packages.${system}" (hostPackagesFor system pkgs) (guestImagesFor system);
+        lib.foldl' (acc: mergeDisjoint "packages.${system}" acc) { } [
+          (hostPackagesFor system pkgs)
+          (guestImagesFor system)
+          (corpusFor system pkgs)
+        ];
 
       # Files the policy check reads. Kept small so the check does not
       # rebuild when Rust sources change.
@@ -156,6 +176,7 @@
               python3
               clang
               lld
+              llvmPackages.llvm
               git
               sqlite # sqlite3 CLI for inspecting snapshots
             ];

@@ -1,6 +1,6 @@
 # lyse task runner (ARCHITECTURE.md 9.5).
 #
-# Gate suites: perf, leak, forgery, license-audit, offline-build, bench.
+# Gate suites: perf, leak, forgery, corpus, license-audit, offline-build, bench.
 # Helpers:     build, test, lint, check-deps, cli-deps, check.
 #
 # Every recipe works from a plain shell or from inside `nix develop`. Outside
@@ -40,7 +40,8 @@ leak *args:
     set -euo pipefail
     {{ just }} _need-bench leak "Step 4"
     {{ just }} _run build-bench "cargo build --release --locked -p lyse-bench -p lyse-cli"
-    {{ dev }} target/release/lyse-bench leak --corpus tests/corpus/manifest.toml --suite tests/leak {{ args }}
+    {{ just }} _run build-w-native "cargo build --manifest-path guest/Cargo.toml --release --locked -p w-native"
+    {{ dev }} target/release/lyse-bench leak --corpus tests/corpus/manifest.toml --suite tests/leak --w-native guest/target/release/w-native {{ args }}
 
 # Attestation and tier forgery suite (INV-AUTH-1..3, INV-ATT-2..4).
 forgery *args:
@@ -49,6 +50,17 @@ forgery *args:
     {{ just }} _need-bench forgery "Step 6"
     {{ just }} _run build-bench "cargo build --release --locked -p lyse-bench -p lyse-cli"
     {{ dev }} target/release/lyse-bench forgery --suite tests/forgery {{ args }}
+
+# Corpus conformance: build the test corpus (.#corpus), then INV-CAP-1, boundary recall, T0/T2 timing (9.5).
+corpus *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ just }} _need-bench corpus "Step 3"
+    corpus_dir=$(nix build --no-link --print-out-paths {{ quote(flake) }}#corpus)
+    echo "corpus: $corpus_dir"
+    {{ just }} _run build-bench "cargo build --release --locked -p lyse-bench -p lyse-cli"
+    {{ just }} _run build-w-native "cargo build --manifest-path guest/Cargo.toml --release --locked -p w-native"
+    {{ dev }} target/release/lyse-bench corpus --manifest tests/corpus/manifest.toml --corpus-dir "$corpus_dir" --w-native guest/target/release/w-native {{ args }}
 
 # License audit: INV-LIC-1, -2, -3, -5, -7 (flags: --generate, --check-closure, --strict, --offline, --only).
 license-audit *args:

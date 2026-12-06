@@ -600,7 +600,7 @@ pub fn apply_linux_confinement(params: &LinuxConfinementParams) -> Result<(), St
         .create()
         .map_err(|e| format!("landlock create failed: {e}"))?;
 
-    let ro_file_rights = AccessFs::ReadFile;
+    let ro_file_rights = landlock::BitFlags::from(AccessFs::ReadFile);
     let ro_dir_rights = AccessFs::from_read(abi);
     let rw_file_rights = AccessFs::ReadFile | AccessFs::WriteFile;
 

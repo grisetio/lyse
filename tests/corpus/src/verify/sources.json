@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "license": "MIT OR Apache-2.0",
+  "functions": {
+    "add_xor": {
+      "arity": 2,
+      "signature": "uint64_t add_xor(uint64_t a, uint64_t b)",
+      "source": "uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }"
+    },
+    "rotl13": {
+      "arity": 1,
+      "signature": "uint64_t rotl13(uint64_t a)",
+      "source": "uint64_t rotl13(uint64_t a) { return (a << 13) | (a >> 51); }"
+    },
+    "sat_mul": {
+      "arity": 2,
+      "signature": "uint64_t sat_mul(uint64_t a, uint64_t b)",
+      "source": "uint64_t sat_mul(uint64_t a, uint64_t b) {\n  uint64_t x = (a & 0xffffULL) * (b & 0xffffULL);\n  return x > 100000ULL ? 100000ULL : x;\n}"
+    },
+    "parity": {
+      "arity": 1,
+      "signature": "uint64_t parity(uint64_t a)",
+      "source": "uint64_t parity(uint64_t a) {\n  uint64_t p = 0;\n  while (a) { p ^= a & 1ULL; a >>= 1; }\n  return p;\n}"
+    },
+    "gcd": {
+      "arity": 2,
+      "signature": "uint64_t gcd(uint64_t a, uint64_t b)",
+      "source": "uint64_t gcd(uint64_t a, uint64_t b) {\n  while (b) { uint64_t t = a % b; a = b; b = t; }\n  return a;\n}"
+    },
+    "fnv1a": {
+      "arity": 1,
+      "signature": "uint64_t fnv1a(uint64_t a)",
+      "source": "uint64_t fnv1a(uint64_t a) {\n  uint64_t h = 0xcbf29ce484222325ULL;\n  for (int i = 0; i < 8; i++) { h ^= (a >> (8 * i)) & 0xffULL; h *= 0x100000001b3ULL; }\n  return h;\n}"
+    },
+    "branchy": {
+      "arity": 2,
+      "signature": "uint64_t branchy(uint64_t a, uint64_t b)",
+      "source": "uint64_t branchy(uint64_t a, uint64_t b) {\n  if (a < b) return b - a;\n  if (a == b) return 7ULL;\n  return (a ^ b) & 0xffULL;\n}"
+    },
+    "collatz": {
+      "arity": 1,
+      "signature": "uint64_t collatz(uint64_t a)",
+      "source": "uint64_t collatz(uint64_t a) {\n  uint64_t n = (a & 0xffffULL) + 1ULL, s = 0;\n  while (n != 1ULL && s < 64ULL) { n = (n & 1ULL) ? (3ULL * n + 1ULL) : (n / 2ULL); s++; }\n  return s;\n}"
+    },
+    "const_table": {
+      "arity": 1,
+      "signature": "uint64_t const_table(uint64_t a)",
+      "reads_const": "verify_const_table",
+      "source": "extern const uint64_t verify_const_table[16];\nuint64_t const_table(uint64_t a) {\n  uint64_t lo = verify_const_table[a & 15ULL];\n  uint64_t hi = verify_const_table[(a >> 4) & 15ULL];\n  return (lo ^ hi) + a;\n}"
+    }
+  }
+}

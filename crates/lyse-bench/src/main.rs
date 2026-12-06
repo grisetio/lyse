@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! `lyse-bench`: gate suites for lyse (ARCHITECTURE.md 3.9, 6.6, 7, 9.5).
+//! `lyse-bench`: gate suites for lyse (ARCHITECTURE.md 3.9, 6.6, 7, 8.1, 9.5).
 
 mod canary;
+mod corpus;
 mod eval;
 mod forgery;
 mod leak;
@@ -23,6 +24,9 @@ USAGE:
   lyse-bench leak [options]              unique-marker leak suite (INV-RED-7)
   lyse-bench forgery [options]           attestation and tier forgery suite (INV-AUTH, INV-ATT)
   lyse-bench eval [options]              three-arm function-reconstruction evaluation (Step 7)
+  lyse-bench corpus [options]            corpus conformance: INV-CAP-1, boundary recall, T0/T2 timing,
+                                         and verifier conformance (Steps 3 to 6)
+  lyse-bench eval-state [options]        publish a LYSE_STATE snapshot of one sample (scripts/eval-arms)
 
 Run `lyse-bench <command> --help` for the options of a command.
 ";
@@ -54,6 +58,8 @@ fn main() -> ExitCode {
         "forgery" => forgery::cmd_forgery(&mut parser),
         "leak" => leak::cmd_leak(&mut parser),
         "eval" => eval::cmd_eval(&mut parser),
+        "corpus" => corpus::cmd_corpus(&mut parser),
+        "eval-state" => leak::cmd_eval_state(&mut parser),
         _ => {
             eprintln!("lyse-bench: unknown command '{cmd}'\n\n{USAGE}");
             return ExitCode::from(2);

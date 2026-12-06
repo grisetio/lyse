@@ -1254,7 +1254,10 @@ mod tests {
                 val.starts_with(&format!("impl@{cid}#")),
                 "unexpected impl value {val}"
             );
-            assert!(!val.contains("return"), "raw impl source in claim.value: {val}");
+            assert!(
+                !val.contains("return"),
+                "raw impl source in claim.value: {val}"
+            );
             let src: String = cdb
                 .query_row(
                     "SELECT source FROM claim_impl WHERE claim_id = ?1",

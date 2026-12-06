@@ -39,8 +39,13 @@ pub struct JailConfig {
 pub struct LaunchConfig {
     /// The read-only sample (or extracted slice) to import.
     pub sample: PathBuf,
-    /// `<ghidra>/support/analyzeHeadless`.
+    /// `<ghidra>/support/analyzeHeadless`, or `java` together with
+    /// [`LaunchConfig::headless_prefix`].
     pub headless: PathBuf,
+    /// Arguments placed before the analyzeHeadless arguments. With `java` as
+    /// [`LaunchConfig::headless`], `@<ghidra>/support/headless.args` starts
+    /// headless Ghidra without the bash launcher scripts.
+    pub headless_prefix: Vec<OsString>,
     /// Ghidra install root, granted read and exec inside the jail.
     pub ghidra_home: Option<PathBuf>,
     /// Directory that holds the two Java scripts.
@@ -103,6 +108,27 @@ pub fn new_nonce() -> String {
     hex_encode(&sha256(&seed)[..16])
 }
 
+/// Where a staged sample goes inside the scratch directory.
+pub const STAGED_SAMPLE_DIR: &str = "input";
+
+/// The file Ghidra imports. A regular file is imported in place; anything
+/// else (the guest's `/dev/vdb` block device) is first copied to
+/// `<scratch>/input/<name>`, because Java's `File.length()` is 0 for a block
+/// device and Ghidra would see an empty file. Returns the staged copy.
+pub fn stage_sample(sample: &Path, scratch: &Path) -> io::Result<Option<PathBuf>> {
+    if fs::metadata(sample)?.is_file() {
+        return Ok(None);
+    }
+    let dir = scratch.join(STAGED_SAMPLE_DIR);
+    fs::create_dir_all(&dir)?;
+    let dest = dir.join(sample.file_name().unwrap_or_else(|| "sample".as_ref()));
+    let mut src = fs::File::open(sample)?;
+    let mut dst = fs::File::create(&dest)?;
+    io::copy(&mut src, &mut dst)?;
+    dst.sync_all()?;
+    Ok(Some(dest))
+}
+
 /// Arguments for `analyzeHeadless` itself.
 pub fn headless_args(cfg: &LaunchConfig, scratch: &Path, nonce: &str) -> Vec<OsString> {
     let mut a: Vec<OsString> = vec![
@@ -117,6 +143,10 @@ pub fn headless_args(cfg: &LaunchConfig, scratch: &Path, nonce: &str) -> Vec<OsS
         "-postScript".into(),
         POST_SCRIPT.into(),
         nonce.into(),
+        // Never save the import: the session is thrown away anyway, and
+        // saving a program asks FileIDFactory for a ServerSocket, which the
+        // jail denies (INV-2A-5).
+        "-readOnly".into(),
         "-deleteProject".into(),
         "-log".into(),
         scratch.join("log").join("application.log").into(),
@@ -136,7 +166,8 @@ pub fn headless_args(cfg: &LaunchConfig, scratch: &Path, nonce: &str) -> Vec<OsS
 
 /// Full child spec, wrapped in `lyse-jail` when configured.
 pub fn child_spec(cfg: &LaunchConfig, scratch: &Path, nonce: &str) -> ChildSpec {
-    let headless = headless_args(cfg, scratch, nonce);
+    let mut headless = cfg.headless_prefix.clone();
+    headless.extend(headless_args(cfg, scratch, nonce));
     let (program, args) = match &cfg.jail {
         None => (cfg.headless.clone(), headless),
         Some(jail) => {
@@ -171,6 +202,10 @@ pub fn child_spec(cfg: &LaunchConfig, scratch: &Path, nonce: &str) -> ChildSpec 
         args,
         env: child_env(cfg, scratch),
         cwd: Some(scratch.to_path_buf()),
+        // analyzeHeadless is a launcher script; with a prefix the child is
+        // `java @headless.args`, the JVM itself (and `jvm-decompiler` denies
+        // the `setpgid` a process group needs).
+        own_group: cfg.headless_prefix.is_empty(),
     }
 }
 

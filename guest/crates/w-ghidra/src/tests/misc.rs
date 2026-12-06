@@ -14,6 +14,7 @@ fn cfg() -> LaunchConfig {
     LaunchConfig {
         sample: "/sample/bin".into(),
         headless: "/opt/ghidra/support/analyzeHeadless".into(),
+        headless_prefix: Vec::new(),
         ghidra_home: Some("/opt/ghidra".into()),
         script_dir: "/opt/lyse/w-ghidra/java".into(),
         scratch_root: "/scratch".into(),
@@ -49,6 +50,10 @@ fn headless_command_has_scripts_and_no_network_flags() {
         "nonce is the post-script argument"
     );
     assert!(a.contains(&"-deleteProject".to_string()));
+    assert!(
+        a.contains(&"-readOnly".to_string()),
+        "imports are never saved"
+    );
     assert_eq!(a[pos("-max-cpu") + 1], "2");
     for f in FORBIDDEN_FLAGS {
         assert!(!a.iter().any(|x| x == f), "forbidden flag {f}");
@@ -96,6 +101,57 @@ fn jail_wraps_the_headless_command() {
 }
 
 #[test]
+fn java_argfile_prefix_comes_before_the_headless_arguments() {
+    let mut c = cfg();
+    c.headless = "/jdk/bin/java".into();
+    c.headless_prefix = vec!["@/opt/ghidra/support/headless.args".into()];
+    let spec = launch::child_spec(&c, Path::new("/scratch/s"), "n");
+    assert_eq!(spec.program, PathBuf::from("/jdk/bin/java"));
+    let a = strs(&spec.args);
+    assert_eq!(a[0], "@/opt/ghidra/support/headless.args");
+    assert_eq!(a[1], "/scratch/s/project");
+    // The JVM itself: no process group, which `jvm-decompiler` would deny.
+    assert!(!spec.own_group);
+    assert!(launch::child_spec(&cfg(), Path::new("/scratch/s"), "n").own_group);
+
+    c.jail = Some(JailConfig {
+        program: "/bin/lyse-jail".into(),
+        extra_args: vec![],
+    });
+    let a = strs(&launch::child_spec(&c, Path::new("/scratch/s"), "n").args);
+    let sep = a.iter().position(|x| x == "--").unwrap();
+    assert_eq!(
+        &a[sep + 1..sep + 4],
+        [
+            "/jdk/bin/java",
+            "@/opt/ghidra/support/headless.args",
+            "/scratch/s/project"
+        ]
+    );
+
+    let parsed = cli::parse(
+        [
+            "--sample",
+            "/s",
+            "--headless",
+            "/jdk/bin/java",
+            "--headless-arg",
+            "@/g/support/headless.args",
+            "--headless-arg",
+            "-Xmx1G",
+            "--script-dir",
+            "/d",
+        ]
+        .map(OsString::from),
+    )
+    .unwrap();
+    assert_eq!(
+        strs(&parsed.launch.headless_prefix),
+        ["@/g/support/headless.args", "-Xmx1G"]
+    );
+}
+
+#[test]
 fn scratch_dir_is_removed_on_drop() {
     let root = std::env::temp_dir().join(format!("w-ghidra-test-{}", launch::new_nonce()));
     let path = {
@@ -104,6 +160,27 @@ fn scratch_dir_is_removed_on_drop() {
         s.path().to_path_buf()
     };
     assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn only_non_regular_samples_are_staged() {
+    let root = std::env::temp_dir().join(format!("w-ghidra-test-{}", launch::new_nonce()));
+    let s = ScratchDir::create(&root, &launch::new_nonce()).unwrap();
+    let file = s.path().join("regular.bin");
+    std::fs::write(&file, b"\x7fELF").unwrap();
+    assert_eq!(launch::stage_sample(&file, s.path()).unwrap(), None);
+
+    // A device stands in for the guest's /dev/vdb.
+    let staged = launch::stage_sample(Path::new("/dev/null"), s.path())
+        .unwrap()
+        .expect("a device is staged");
+    assert_eq!(
+        staged,
+        s.path().join(launch::STAGED_SAMPLE_DIR).join("null")
+    );
+    assert!(staged.is_file());
+    drop(s);
     let _ = std::fs::remove_dir_all(root);
 }
 
