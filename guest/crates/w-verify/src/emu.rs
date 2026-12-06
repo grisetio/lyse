@@ -1,0 +1,808 @@
+#![forbid(unsafe_code)]
+
+//! Isolated `icicle-vm` execution engine for `--role target-emu` and
+//! `--role candidate-emu` (INV-2B-5, INV-2B-6, §7.3).
+//!
+//! Runs `icicle-vm` in pure-Rust interpreter mode (`enable_jit = false`) so
+//! neither emulator process ever maps `PROT_EXEC` memory and both can lock down
+//! under `lyse-jail`'s `strict-rust` profile on Linux.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{self, BufReader, BufWriter};
+use std::path::Path;
+use std::rc::Rc;
+
+use icicle_vm::cpu::lifter::BlockGroup;
+use icicle_vm::cpu::mem::{Mapping, perm};
+use icicle_vm::cpu::{Config, Cpu, Environment, Exception, ExceptionCode, ShadowStackState};
+use icicle_vm::{BlockTable, CodeInjector, Vm, VmExit};
+use lyse_proto::claim::{DomainParamType, StubBehavior};
+use lyse_proto::hash::Sha256Hasher;
+use pcode::Op;
+
+use crate::abi::{
+    AbiKind, AbiRegs, CANDIDATE_CODE_BASE, INPUT_BUF_BASE, INPUT_BUF_STRIDE, RETURN_SENTINEL_VA,
+    STACK_BASE, STACK_SIZE, STUB_TRAMPOLINE_BASE, stub_pure_hash,
+};
+use crate::ipc::{
+    CaseExecStatus, CaseInput, CaseTrace, ConcreteParam, EmuInit, EmuReady, EmuRole, FaultKind,
+    LoadedStub, MappedSegment, StubCall, read_ipc_frame, write_ipc_frame,
+};
+
+const EVENT_FP_SIMD: u64 = 1;
+const EVENT_UNSTUBBED_CALL: u64 = 2;
+const EVENT_STUB_BASE: u64 = 0x1000;
+
+/// Per-case mutable state shared between `icicle-vm` hooks and `VerifyEnv`.
+#[derive(Default)]
+struct CaseRunState {
+    hit_blocks: BTreeSet<u32>,
+    stub_calls: Vec<StubCall>,
+    written_pages: BTreeSet<u64>,
+    fp_simd_pc: Option<u64>,
+    unstubbed_pc: Option<u64>,
+    stub_trap_pc: Option<u64>,
+    last_target_pc: u64,
+}
+
+impl CaseRunState {
+    fn reset(&mut self, entry_va: u64) {
+        self.hit_blocks.clear();
+        self.stub_calls.clear();
+        self.written_pages.clear();
+        self.fp_simd_pc = None;
+        self.unstubbed_pc = None;
+        self.stub_trap_pc = None;
+        self.last_target_pc = entry_va;
+    }
+}
+
+struct VerifyEnv {
+    abi_regs: AbiRegs,
+    stubs: Vec<LoadedStub>,
+    state: Rc<RefCell<CaseRunState>>,
+}
+
+impl Environment for VerifyEnv {
+    fn load(&mut self, _cpu: &mut Cpu, _path: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn handle_exception(&mut self, cpu: &mut Cpu) -> Option<VmExit> {
+        let code = ExceptionCode::from_u32(cpu.exception.code);
+        if code != ExceptionCode::Environment {
+            return None;
+        }
+        let val = cpu.exception.value;
+        match val {
+            EVENT_FP_SIMD | EVENT_UNSTUBBED_CALL => Some(VmExit::Halt),
+            v if v >= EVENT_STUB_BASE => {
+                let idx = (v - EVENT_STUB_BASE) as usize;
+                let Some(stub) = self.stubs.get(idx).cloned() else {
+                    return Some(VmExit::UnhandledException((code, val)));
+                };
+                cpu.exception.clear();
+                let args = self.abi_regs.read_stub_args(cpu, stub.arity);
+                self.state.borrow_mut().stub_calls.push(StubCall {
+                    stub_index: idx as u32,
+                    args: args.clone(),
+                });
+                let retval = match stub.behavior {
+                    StubBehavior::ReturnConst(c) => c,
+                    StubBehavior::ReturnArg(i) => args.get(i as usize).copied().unwrap_or(0),
+                    StubBehavior::PureHash => stub_pure_hash(idx as u32, &args),
+                    StubBehavior::Trap => {
+                        self.state.borrow_mut().stub_trap_pc = Some(cpu.read_pc());
+                        return Some(VmExit::Halt);
+                    }
+                };
+                if self.abi_regs.return_from_stub(cpu, retval).is_err() {
+                    return Some(VmExit::UnhandledException((
+                        ExceptionCode::ReadUnmapped,
+                        cpu.read_reg(self.abi_regs.sp_reg),
+                    )));
+                }
+                Some(VmExit::Running)
+            }
+            _ => None,
+        }
+    }
+
+    fn snapshot(&mut self) -> Box<dyn std::any::Any> {
+        Box::new(())
+    }
+
+    fn restore(&mut self, _snapshot: &Box<dyn std::any::Any>) {}
+}
+
+fn is_float_pcode_op(op: Op) -> bool {
+    matches!(
+        op,
+        Op::FloatNegate
+            | Op::FloatAbs
+            | Op::FloatSqrt
+            | Op::FloatCeil
+            | Op::FloatFloor
+            | Op::FloatRound
+            | Op::FloatIsNan
+            | Op::FloatAdd
+            | Op::FloatSub
+            | Op::FloatMul
+            | Op::FloatDiv
+            | Op::FloatEqual
+            | Op::FloatNotEqual
+            | Op::FloatLess
+            | Op::FloatLessEqual
+            | Op::IntToFloat
+            | Op::UintToFloat
+            | Op::FloatToInt
+            | Op::FloatToFloat
+    )
+}
+
+/// Code injector for `target-emu`:
+/// - Tracks executed `lyse-disasm` basic blocks (`hit_blocks`)
+/// - Flags any executed FP/SIMD instruction (via both `lyse-disasm` VAs and lifted p-code ops)
+/// - Flags any execution jumping outside `fn_code_ranges` / stubs / sentinel (`UnstubbedCall`)
+struct TargetCodeInjector {
+    block_va_set: HashSet<u64>,
+    fp_simd_vas: HashSet<u64>,
+    stub_vas: HashSet<u64>,
+    fn_code_ranges: Vec<(u64, u64)>,
+    block_hook: pcode::HookId,
+    fp_hook: pcode::HookId,
+    unstubbed_hook: pcode::HookId,
+    tmp_block: pcode::Block,
+}
+
+impl TargetCodeInjector {
+    fn in_fn_code(&self, va: u64) -> bool {
+        self.fn_code_ranges
+            .iter()
+            .any(|&(lo, hi)| va >= lo && va < hi)
+    }
+}
+
+impl CodeInjector for TargetCodeInjector {
+    fn inject(&mut self, _cpu: &mut Cpu, group: &BlockGroup, code: &mut BlockTable) {
+        let entry_block = &mut code.blocks[group.blocks.0];
+        let start = entry_block.start;
+
+        // If target jumps into executable memory outside the function's blocks,
+        // not a registered stub, and not the return sentinel -> UnstubbedCall!
+        if start != RETURN_SENTINEL_VA
+            && !self.stub_vas.contains(&start)
+            && !self.fn_code_ranges.is_empty()
+            && !self.in_fn_code(start)
+        {
+            entry_block
+                .pcode
+                .instructions
+                .insert(0, pcode::Op::Hook(self.unstubbed_hook).into());
+            code.modified.insert(group.blocks.0);
+            return;
+        }
+
+        for id in group.range() {
+            let block = &mut code.blocks[id];
+            let mut changed = false;
+            self.tmp_block.clear();
+            self.tmp_block.next_tmp = block.pcode.next_tmp;
+
+            let mut fp_injected_for_insn = false;
+
+            for stmt in block.pcode.instructions.drain(..) {
+                if let Op::InstructionMarker = stmt.op {
+                    let current_insn_va = stmt.inputs.first().as_u64();
+                    fp_injected_for_insn = false;
+                    self.tmp_block.push(stmt);
+
+                    if self.block_va_set.contains(&current_insn_va) {
+                        self.tmp_block.push(Op::Hook(self.block_hook));
+                        changed = true;
+                    }
+                    if self.fp_simd_vas.contains(&current_insn_va) {
+                        self.tmp_block.push(Op::Hook(self.fp_hook));
+                        fp_injected_for_insn = true;
+                        changed = true;
+                    }
+                    continue;
+                }
+
+                // Defense in depth: catch any floating-point p-code operation even if not in
+                // the static `fp_simd_vas` list.
+                if !fp_injected_for_insn && is_float_pcode_op(stmt.op) {
+                    self.tmp_block.push(Op::Hook(self.fp_hook));
+                    fp_injected_for_insn = true;
+                    changed = true;
+                }
+                self.tmp_block.push(stmt);
+            }
+
+            std::mem::swap(&mut self.tmp_block.instructions, &mut block.pcode.instructions);
+            if changed {
+                code.modified.insert(id);
+            }
+        }
+    }
+}
+
+/// Map all segments into `vm.cpu.mem` with page-aligned merging and exact permissions.
+fn map_segments(vm: &mut Vm, segments: &[MappedSegment]) -> Result<(), String> {
+    // Collect page permissions across all segments.
+    let mut page_perms: BTreeMap<u64, u8> = BTreeMap::new();
+    for seg in segments {
+        if seg.mem_size == 0 {
+            continue;
+        }
+        let mut p = perm::INIT;
+        if seg.read {
+            p |= perm::READ;
+        }
+        if seg.write {
+            p |= perm::WRITE;
+        }
+        if seg.exec {
+            p |= perm::EXEC;
+        }
+        let lo = seg.va & !0xfff;
+        let hi = (seg.va.saturating_add(seg.mem_size).saturating_add(0xfff)) & !0xfff;
+        let mut page = lo;
+        while page < hi {
+            page_perms
+                .entry(page)
+                .and_modify(|cur| *cur |= p)
+                .or_insert(p);
+            page = page.saturating_add(0x1000);
+        }
+    }
+
+    // Coalesce contiguous pages with identical permissions and map them.
+    let mut run_start: Option<(u64, u64, u8)> = None;
+    for (page, p) in page_perms {
+        match run_start {
+            Some((start, end, cur_p)) if end == page && cur_p == p => {
+                run_start = Some((start, end + 0x1000, cur_p));
+            }
+            Some((start, end, cur_p)) => {
+                if !vm.cpu.mem.map_memory_len(
+                    start,
+                    end - start,
+                    Mapping {
+                        perm: cur_p,
+                        value: 0,
+                    },
+                ) {
+                    return Err(format!("failed to map segment range 0x{start:x}..0x{end:x}"));
+                }
+                run_start = Some((page, page + 0x1000, p));
+            }
+            None => {
+                run_start = Some((page, page + 0x1000, p));
+            }
+        }
+    }
+    if let Some((start, end, cur_p)) = run_start
+        && !vm.cpu.mem.map_memory_len(
+            start,
+            end - start,
+            Mapping {
+                perm: cur_p,
+                value: 0,
+            },
+        )
+    {
+        return Err(format!("failed to map segment range 0x{start:x}..0x{end:x}"));
+    }
+
+    // Write initialized segment data (using perm::NONE to bypass guest write protection).
+    for seg in segments {
+        if !seg.data.is_empty() {
+            let len = seg.data.len().min(seg.mem_size as usize);
+            vm.cpu
+                .mem
+                .write_bytes(seg.va, &seg.data[..len], perm::NONE)
+                .map_err(|e| format!("failed to write segment bytes at 0x{:x}: {e}", seg.va))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn is_excluded_written_page(page_va: u64, role: EmuRole) -> bool {
+    // Stack pages are function-local scratch.
+    if (STACK_BASE..STACK_BASE + STACK_SIZE).contains(&page_va) {
+        return true;
+    }
+    // Input/out buffers are compared explicitly byte-for-byte in `out_buffers`.
+    let buf_end = INPUT_BUF_BASE + 64 * INPUT_BUF_STRIDE;
+    if (INPUT_BUF_BASE..buf_end).contains(&page_va) {
+        return true;
+    }
+    // Candidate's private relocated data/GOT pages live at CANDIDATE_CODE_BASE..STUB_TRAMPOLINE_BASE.
+    if role == EmuRole::Candidate
+        && (CANDIDATE_CODE_BASE..STUB_TRAMPOLINE_BASE).contains(&page_va)
+    {
+        return true;
+    }
+    false
+}
+
+fn read_page_digest(vm: &mut Vm, page_va: u64) -> Option<[u8; 32]> {
+    let mut page = [0u8; 4096];
+    if vm.cpu.mem.read_bytes(page_va, &mut page, perm::NONE).is_ok() {
+        let mut h = Sha256Hasher::new();
+        h.update(&page);
+        return Some(h.finalize());
+    }
+    // Partial page mapping fallback (byte-by-byte).
+    let mut any = false;
+    for (i, slot) in page.iter_mut().enumerate() {
+        let mut b = [0u8; 1];
+        if vm
+            .cpu
+            .mem
+            .read_bytes(page_va + i as u64, &mut b, perm::NONE)
+            .is_ok()
+        {
+            *slot = b[0];
+            any = true;
+        }
+    }
+    if any {
+        let mut h = Sha256Hasher::new();
+        h.update(&page);
+        Some(h.finalize())
+    } else {
+        None
+    }
+}
+
+/// Apply `lyse-jail` `strict-rust` lockdown on Linux (`INV-2A-5`, `INV-2B-5`).
+pub fn apply_strict_rust_jail(no_jail_for_test: bool) -> Result<(), String> {
+    if no_jail_for_test {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        lyse_jail::lock_down_no_exec().map_err(|e| format!("lyse-jail lockdown failed: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // On macOS development/test hosts, Linux seccomp/Landlock do not exist.
+        let _ = lyse_jail::lock_down_no_exec();
+        Ok(())
+    }
+}
+
+/// Main loop for `--role target-emu` and `--role candidate-emu`.
+pub fn run_emulator_role(expected_role: EmuRole, no_jail_for_test: bool) -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = BufWriter::new(stdout.lock());
+
+    let Some(init_bytes) = read_ipc_frame(&mut reader)? else {
+        return Ok(());
+    };
+    let init = EmuInit::decode(&init_bytes)?;
+    if init.role != expected_role {
+        let resp = EmuReady::Err("emulator role mismatch".into());
+        write_ipc_frame(&mut writer, &resp.encode())?;
+        return Ok(());
+    }
+
+    let setup_result = build_emulator_session(&init);
+    let mut session = match setup_result {
+        Ok(s) => s,
+        Err(msg) => {
+            let resp = EmuReady::Err(msg);
+            write_ipc_frame(&mut writer, &resp.encode())?;
+            return Ok(());
+        }
+    };
+
+    // Seal this emulator process with `strict-rust` BEFORE executing any target or
+    // candidate machine code (INV-2B-5). Because `enable_jit = false`, `icicle-vm`
+    // runs purely in its Rust p-code interpreter and never maps `PROT_EXEC`.
+    if let Err(msg) = apply_strict_rust_jail(no_jail_for_test) {
+        let resp = EmuReady::Err(msg);
+        write_ipc_frame(&mut writer, &resp.encode())?;
+        return Ok(());
+    }
+
+    write_ipc_frame(&mut writer, &EmuReady::Ok.encode())?;
+
+    while let Some(case_bytes) = read_ipc_frame(&mut reader)? {
+        let case = CaseInput::decode(&case_bytes)?;
+        let trace = session.run_case(&case);
+        write_ipc_frame(&mut writer, &trace.encode())?;
+    }
+
+    Ok(())
+}
+
+struct EmulatorSession {
+    role: EmuRole,
+    entry_va: u64,
+    insn_budget: u64,
+    param_types: Vec<DomainParamType>,
+    abi_regs: AbiRegs,
+    vm: Vm,
+    base_snapshot: icicle_vm::Snapshot,
+    state: Rc<RefCell<CaseRunState>>,
+}
+
+fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
+    let abi_kind = AbiKind::from_arch_abi(init.target_arch_abi);
+    let mut config = Config::from_target_triple(abi_kind.icicle_triple());
+    // Pure-Rust interpreter mode: compatible with `lyse-jail` `strict-rust` (no PROT_EXEC).
+    config.enable_jit = false;
+    config.shadow_stack = ShadowStackState::Disabled;
+    config.track_uninitialized = false;
+
+    let mut vm = icicle_vm::build_with_path(&config, Path::new(&init.sleigh_processors_dir))
+        .map_err(|e| format!("icicle-vm build failed: {e}"))?;
+    vm.enable_jit = false;
+    vm.enable_recompilation = false;
+
+    let abi_regs = AbiRegs::resolve(&vm.cpu, abi_kind)?;
+    let state = Rc::new(RefCell::new(CaseRunState::default()));
+
+    // Map target / candidate segments.
+    map_segments(&mut vm, &init.segments)?;
+
+    // Install write hooks on every writable shared data segment so `written_pages`
+    // captures every global `.data`/`.bss` write reliably across snapshot restores.
+    for seg in &init.segments {
+        if !seg.write || seg.mem_size == 0 {
+            continue;
+        }
+        let page_lo = seg.va & !0xfff;
+        if is_excluded_written_page(page_lo, init.role) {
+            continue;
+        }
+        let state_w = Rc::clone(&state);
+        let seg_end = seg.va.saturating_add(seg.mem_size);
+        vm.cpu.mem.add_write_hook(
+            seg.va,
+            seg_end,
+            Box::new(move |_mem: &mut icicle_vm::cpu::Mmu, addr: u64, _val: &[u8]| {
+                state_w.borrow_mut().written_pages.insert(addr & !0xfff);
+            }),
+        );
+    }
+
+    // Map stack (1 MiB with unmapped guard pages above and below).
+    if !vm.cpu.mem.map_memory_len(
+        STACK_BASE,
+        STACK_SIZE,
+        Mapping {
+            perm: perm::READ | perm::WRITE | perm::INIT,
+            value: 0,
+        },
+    ) {
+        return Err("failed to map emulated stack".into());
+    }
+
+    // Map return sentinel page and place a breakpoint on it.
+    if !vm.cpu.mem.map_memory_len(
+        RETURN_SENTINEL_VA,
+        0x1000,
+        Mapping {
+            perm: perm::READ | perm::EXEC | perm::INIT,
+            value: 0,
+        },
+    ) {
+        return Err("failed to map return sentinel".into());
+    }
+    vm.cpu
+        .mem
+        .write_bytes(RETURN_SENTINEL_VA, abi_kind.sentinel_insn_bytes(), perm::NONE)
+        .map_err(|e| format!("failed to write return sentinel: {e}"))?;
+    vm.add_breakpoint(RETURN_SENTINEL_VA);
+
+    // Map stub trampolines (if not already mapped) and register stub hooks.
+    let mut stub_vas = HashSet::new();
+    for (idx, stub) in init.stubs.iter().enumerate() {
+        stub_vas.insert(stub.va);
+        let page = stub.va & !0xfff;
+        // Map page if not already mapped (e.g., STUB_TRAMPOLINE_BASE or unmapped PLT slot).
+        let mut probe = [0u8; 1];
+        if vm.cpu.mem.read_bytes(stub.va, &mut probe, perm::NONE).is_err() {
+            let _ = vm.cpu.mem.map_memory_len(
+                page,
+                0x1000,
+                Mapping {
+                    perm: perm::READ | perm::EXEC | perm::INIT,
+                    value: 0,
+                },
+            );
+            let _ = vm
+                .cpu
+                .mem
+                .write_bytes(stub.va, abi_kind.ret_insn_bytes(), perm::NONE);
+        }
+        let event_val = EVENT_STUB_BASE + idx as u64;
+        vm.hook_address(stub.va, move |cpu: &mut Cpu, _pc: u64| {
+            cpu.exception = Exception::new(ExceptionCode::Environment, event_val);
+        });
+    }
+
+    // Install Target-role instrumentation: basic-block coverage, FP/SIMD detection,
+    // and unstubbed external call detection.
+    if init.role == EmuRole::Target {
+        let block_index: HashMap<u64, u32> = init
+            .target_blocks
+            .iter()
+            .enumerate()
+            .map(|(i, &va)| (va, i as u32))
+            .collect();
+        let state_blk = Rc::clone(&state);
+        let block_hook = vm.cpu.add_hook(move |_cpu: &mut Cpu, addr: u64| {
+            let mut st = state_blk.borrow_mut();
+            st.last_target_pc = addr;
+            if let Some(&idx) = block_index.get(&addr) {
+                st.hit_blocks.insert(idx);
+            }
+        });
+
+        let state_fp = Rc::clone(&state);
+        let fp_hook = vm.cpu.add_hook(move |cpu: &mut Cpu, addr: u64| {
+            let mut st = state_fp.borrow_mut();
+            st.fp_simd_pc = Some(addr);
+            st.last_target_pc = addr;
+            cpu.exception = Exception::new(ExceptionCode::Environment, EVENT_FP_SIMD);
+        });
+
+        let state_unstub = Rc::clone(&state);
+        let unstubbed_hook = vm.cpu.add_hook(move |cpu: &mut Cpu, addr: u64| {
+            let mut st = state_unstub.borrow_mut();
+            st.unstubbed_pc = Some(addr);
+            st.last_target_pc = addr;
+            cpu.exception = Exception::new(ExceptionCode::Environment, EVENT_UNSTUBBED_CALL);
+        });
+
+        let injector = TargetCodeInjector {
+            block_va_set: init.target_blocks.iter().copied().collect(),
+            fp_simd_vas: init.fp_simd_vas.iter().copied().collect(),
+            stub_vas,
+            fn_code_ranges: init.fn_code_ranges.clone(),
+            block_hook,
+            fp_hook,
+            unstubbed_hook,
+            tmp_block: pcode::Block::new(),
+        };
+        vm.add_injector(injector);
+    }
+
+    vm.set_env(VerifyEnv {
+        abi_regs: abi_regs.clone(),
+        stubs: init.stubs.clone(),
+        state: Rc::clone(&state),
+    });
+
+    let base_snapshot = vm.snapshot();
+
+    Ok(EmulatorSession {
+        role: init.role,
+        entry_va: init.entry_va,
+        insn_budget: init.insn_budget,
+        param_types: init.input_param_types.clone(),
+        abi_regs,
+        vm,
+        base_snapshot,
+        state,
+    })
+}
+
+impl EmulatorSession {
+    fn run_case(&mut self, case: &CaseInput) -> CaseTrace {
+        self.vm.restore(&self.base_snapshot);
+        self.state.borrow_mut().reset(self.entry_va);
+
+        let mut arg_vals: Vec<u64> = Vec::with_capacity(case.params.len());
+        let mut mut_bufs: Vec<Option<(u64, usize)>> = Vec::new();
+
+        for (idx, param) in case.params.iter().enumerate() {
+            let ptype = self
+                .param_types
+                .get(idx)
+                .copied()
+                .unwrap_or(DomainParamType::U64);
+            match param {
+                ConcreteParam::Int(v) => {
+                    arg_vals.push(*v);
+                }
+                ConcreteParam::Buf(None) => {
+                    arg_vals.push(0);
+                    if ptype == DomainParamType::PtrMutBuf {
+                        mut_bufs.push(None);
+                    }
+                }
+                ConcreteParam::Buf(Some(bytes)) => {
+                    let buf_va = INPUT_BUF_BASE + (idx as u64) * INPUT_BUF_STRIDE;
+                    let is_mut = ptype == DomainParamType::PtrMutBuf;
+                    if !bytes.is_empty() {
+                        let p = if is_mut {
+                            perm::READ | perm::WRITE | perm::INIT
+                        } else {
+                            perm::READ | perm::INIT
+                        };
+                        let _ = self.vm.cpu.mem.map_memory_len(
+                            buf_va,
+                            bytes.len() as u64,
+                            Mapping { perm: p, value: 0 },
+                        );
+                        let _ = self.vm.cpu.mem.write_bytes(buf_va, bytes, perm::NONE);
+                    }
+                    arg_vals.push(buf_va);
+                    if is_mut {
+                        mut_bufs.push(Some((buf_va, bytes.len())));
+                    }
+                }
+            }
+        }
+
+        if let Err(_e) = self
+            .abi_regs
+            .setup_call(&mut self.vm.cpu, self.entry_va, &arg_vals)
+        {
+            return CaseTrace {
+                status: CaseExecStatus::Fault {
+                    kind: FaultKind::OtherFault,
+                    pc: self.entry_va,
+                },
+                return_value: 0,
+                out_buffers: Vec::new(),
+                written_pages: Vec::new(),
+                stub_calls: Vec::new(),
+                hit_blocks: Vec::new(),
+                last_pc: self.entry_va,
+            };
+        }
+
+        // Clear dirty-page tracking AFTER input/stack setup so only writes performed
+        // by the emulated function are recorded in `written_pages`.
+        self.vm.cpu.mem.clear_page_modification_log();
+        self.state.borrow_mut().written_pages.clear();
+
+        let exit = self.vm.step(self.insn_budget);
+        let cur_pc = self.vm.cpu.read_pc();
+
+        let (fp_pc, unstub_pc, trap_pc, hit_blocks, stub_calls, hooked_written, last_target_pc) = {
+            let st = self.state.borrow();
+            (
+                st.fp_simd_pc,
+                st.unstubbed_pc,
+                st.stub_trap_pc,
+                st.hit_blocks.iter().copied().collect::<Vec<_>>(),
+                st.stub_calls.clone(),
+                st.written_pages.iter().copied().collect::<Vec<_>>(),
+                st.last_target_pc,
+            )
+        };
+
+        let status = if let Some(pc) = fp_pc {
+            CaseExecStatus::FpSimd { pc }
+        } else if let Some(pc) = unstub_pc {
+            CaseExecStatus::UnstubbedCall { pc }
+        } else if let Some(pc) = trap_pc {
+            CaseExecStatus::Fault {
+                kind: FaultKind::Trap,
+                pc,
+            }
+        } else {
+            match exit {
+                VmExit::Breakpoint if cur_pc == RETURN_SENTINEL_VA => CaseExecStatus::Ok,
+                VmExit::InstructionLimit => CaseExecStatus::BudgetExhausted { pc: cur_pc },
+                VmExit::UnhandledException((code, _)) => match code {
+                    ExceptionCode::InvalidInstruction
+                    | ExceptionCode::UnimplementedOp
+                    | ExceptionCode::InvalidOpSize
+                    | ExceptionCode::InvalidFloatSize
+                    | ExceptionCode::UnknownCpuID
+                    | ExceptionCode::Unsupported => CaseExecStatus::UnsupportedInsn { pc: cur_pc },
+                    ExceptionCode::ReadUnmapped
+                    | ExceptionCode::ReadPerm
+                    | ExceptionCode::ReadUnaligned
+                    | ExceptionCode::ReadWatch
+                    | ExceptionCode::ReadUninitialized => CaseExecStatus::Fault {
+                        kind: FaultKind::ReadFault,
+                        pc: cur_pc,
+                    },
+                    ExceptionCode::WriteUnmapped
+                    | ExceptionCode::WritePerm
+                    | ExceptionCode::WriteWatch
+                    | ExceptionCode::WriteUnaligned
+                    | ExceptionCode::SelfModifyingCode => CaseExecStatus::Fault {
+                        kind: FaultKind::WriteFault,
+                        pc: cur_pc,
+                    },
+                    ExceptionCode::ExecViolation | ExceptionCode::ExecUnaligned => {
+                        CaseExecStatus::Fault {
+                            kind: FaultKind::ExecFault,
+                            pc: cur_pc,
+                        }
+                    }
+                    ExceptionCode::DivisionException => CaseExecStatus::Fault {
+                        kind: FaultKind::DivByZero,
+                        pc: cur_pc,
+                    },
+                    ExceptionCode::SoftwareBreakpoint | ExceptionCode::Halt => {
+                        CaseExecStatus::Fault {
+                            kind: FaultKind::Trap,
+                            pc: cur_pc,
+                        }
+                    }
+                    _ => CaseExecStatus::Fault {
+                        kind: FaultKind::OtherFault,
+                        pc: cur_pc,
+                    },
+                },
+                VmExit::Halt | VmExit::Breakpoint => CaseExecStatus::Fault {
+                    kind: FaultKind::Trap,
+                    pc: cur_pc,
+                },
+                _ => CaseExecStatus::Fault {
+                    kind: FaultKind::OtherFault,
+                    pc: cur_pc,
+                },
+            }
+        };
+
+        let return_value = if status == CaseExecStatus::Ok {
+            self.abi_regs.read_return_value(&mut self.vm.cpu)
+        } else {
+            0
+        };
+
+        let mut out_buffers = Vec::with_capacity(mut_bufs.len());
+        for mb in mut_bufs {
+            match mb {
+                None => out_buffers.push(None),
+                Some((va, len)) => {
+                    let mut buf = vec![0u8; len];
+                    if len > 0 {
+                        let _ = self.vm.cpu.mem.read_bytes(va, &mut buf, perm::NONE);
+                    }
+                    out_buffers.push(Some(buf));
+                }
+            }
+        }
+
+        let mut modified_set: BTreeSet<u64> = self.vm.cpu.mem.modified.iter().copied().collect();
+        modified_set.extend(hooked_written);
+        let mut written_pages = Vec::new();
+        for page_va in modified_set {
+            if is_excluded_written_page(page_va, self.role) {
+                continue;
+            }
+            if let Some(digest) = read_page_digest(&mut self.vm, page_va) {
+                written_pages.push((page_va, digest));
+            }
+        }
+        written_pages.sort_unstable_by_key(|&(va, _)| va);
+
+        let last_pc = match status {
+            CaseExecStatus::Ok => last_target_pc,
+            CaseExecStatus::Fault { pc, .. }
+            | CaseExecStatus::FpSimd { pc }
+            | CaseExecStatus::UnsupportedInsn { pc }
+            | CaseExecStatus::UnstubbedCall { pc }
+            | CaseExecStatus::BudgetExhausted { pc } => pc,
+        };
+
+        CaseTrace {
+            status,
+            return_value,
+            out_buffers,
+            written_pages,
+            stub_calls,
+            hit_blocks,
+            last_pc,
+        }
+    }
+}

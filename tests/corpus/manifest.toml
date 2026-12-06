@@ -1,0 +1,384 @@
+# lyse test corpus manifest.
+#
+# Every binary the test suites open is listed here with its hash. Fixtures are
+# compiled from source in this repository with pinned toolchains, so each one
+# can be rebuilt and its hash checked. Step 3 builds and pins the first set.
+#
+# Used by
+#   Step 3   DWARF boundary recall >= 0.95 per ISA on stripped copies, and T0
+#            under 2 s on the corpus median binary (ARCHITECTURE.md 9.5)
+#   Step 4   the unique-marker leak suite (INV-RED-7, `just leak`)
+#   Step 5   T2 per-function latency
+#   Step 6   mech-check, check-bytes, check-equiv conformance (INV-CAP-1)
+#   all      capability-matrix conformance tests (INV-CAP-1): each target's
+#            `matrix_key` is a row of the matrix in ARCHITECTURE.md 8.1
+#
+# Fields of [[target]]
+#   id            stable name; also the fixture file name under `dir`
+#   matrix_key    capability-matrix row (elf-x86_64, elf-aarch64, macho-x86_64,
+#                 macho-arm64, macho-arm64e, pe-x86_64, or "container")
+#   format, isa   container format and instruction set
+#   program       which source program (see [[program]])
+#   variant       "debug" (DWARF or PDB kept) or "stripped"
+#   debug_of      for a stripped variant: the id of its debug twin, the ground
+#                 truth for boundary recall
+#   toolchain     compiler and linker used
+#   flags         exact compile and link flags
+#   build_host    the Nix system that must build it ("any" when cross-built)
+#   purposes      suites that consume it
+#   status        "pending-step-3" until built; then "pinned"
+#   sha256        SHA-256 of the fixture file, or "pending"
+#   size          file size in bytes (0 while pending)
+
+schema_version = 1
+
+[corpus]
+dir = "tests/corpus/bin"            # built fixtures (written by the corpus builder)
+source_dir = "tests/corpus/src"     # fixture sources
+builder = "nix build .#corpus"      # Step 3 deliverable
+toolchain_pin = "nixpkgs 31ecbaca1bdefa45dffc409f0250bd8039ea0010 (clang 21.1.8, lld 21.1.8)"
+# Marker for the leak suite. Each leak fixture embeds its own random marker
+# derived from this seed and its id; the marker list is generated, not stored.
+leak_marker_seed = "lyse-leak-v1"
+
+# ---------------------------------------------------------------------------
+# Source programs
+# ---------------------------------------------------------------------------
+
+[[program]]
+id = "tiny"
+description = "Handful of functions: direct and indirect calls, a switch table, string and global references. Smallest end-to-end fixture."
+license = "MIT OR Apache-2.0"
+source = "tests/corpus/src/tiny"
+
+[[program]]
+id = "lua"
+description = "Lua 5.4 interpreter (about 1,000 functions). Median-sized real program for T0 timing, boundary recall, and T2 latency."
+license = "MIT"
+source = "https://www.lua.org/ftp/lua-5.4.8.tar.gz"
+source_hash = "pending"
+
+[[program]]
+id = "leak"
+description = "Unique-marker program: the marker sits in string literals, symbol names, import names, section names, type and field names, debug paths, producer strings, and malformed fields (ARCHITECTURE.md 6.6)."
+license = "MIT OR Apache-2.0"
+source = "tests/corpus/src/leak"
+
+[[program]]
+id = "verify"
+description = "Small pure integer functions with known C sources, for check-bytes and check-equiv conformance."
+license = "MIT OR Apache-2.0"
+source = "tests/corpus/src/verify"
+
+# ---------------------------------------------------------------------------
+# ELF
+# ---------------------------------------------------------------------------
+
+[[target]]
+id = "elf-x86_64-tiny-debug"
+matrix_key = "elf-x86_64"
+format = "elf"
+isa = "x86_64"
+program = "tiny"
+variant = "debug"
+toolchain = "clang 21.1.8 + lld 21.1.8"
+flags = "--target=x86_64-unknown-linux-gnu -O2 -g -fuse-ld=lld -nostdlib -static"
+build_host = "any"
+purposes = ["index", "disasm", "boundary-recall", "g-read"]
+status = "pending-step-3"
+sha256 = "pending"
+size = 0
+
+[[target]]
+id = "elf-x86_64-lua-debug"
+matrix_key = "elf-x86_64"
+format = "elf"
+isa = "x86_64"
+program = "lua"
+variant = "debug"
+toolchain = "clang 21.1.8 + lld 21.1.8"
+flags = "--target=x86_64-unknown-linux-gnu -O2 -g -fuse-ld=lld"
+build_host = "x86_64-linux"
+purposes = ["index", "disasm", "boundary-recall", "t0-timing", "decomp-fast"]
+status = "pending-step-3"
+sha256 = "pending"
+size = 0
+
+[[target]]
+id = "elf-x86_64-lua-stripped"
+matrix_key = "elf-x86_64"
+format = "elf"
+isa = "x86_64"
+program = "lua"
+variant = "stripped"
+debug_of = "elf-x86_64-lua-debug"
+toolchain = "llvm-strip 21.1.8"
+flags = "--strip-all"
+build_host = "any"
+purposes = ["boundary-recall", "t0-timing"]
+status = "pending-step-3"
+sha256 = "pending"
+size = 0
+
+[[target]]
+id = "elf-aarch64-tiny-debug"
+matrix_key = "elf-aarch64"
+format = "elf"
+isa = "aarch64"
+program = "tiny"
+variant = "debug"
+toolchain = "clang 21.1.8 + lld 21.1.8"
+flags = "--target=aarch64-unknown-linux-gnu -O2 -g -fuse-ld=lld -nostdlib -static"
+build_host = "any"
+purposes = ["index", "disasm", "boundary-recall", "g-read"]
+status = "pending-step-3"
+sha256 = "pending"
+size = 0
+
+[[target]]
+id = "elf-aarch64-lua-debug"
+matrix_key = "elf-aarch64"
+format = "elf"
+isa = "aarch64"
+program = "lua"
+variant = "debug"
+toolchain = "clang 21.1.8 + lld 21.1.8"
+flags = "--target=aarch64-unknown-linux-gnu -O2 -g -fuse-ld=lld"
+build_host = "aarch64-linux"
+purposes = ["index", "disasm", "boundary-recall", "t0-timing", "decomp-fast"]
+status = "pending-step-3"
+sha256 = "pending"
+size = 0
+
+[[target]]
+id = "elf-aarch64-lua-stripped"
+matrix_key = "elf-aarch64"
+format = "elf"
+isa = "aarch64"
+program = "lua"
+variant = "stripped"
+debug_of = "elf-aarch64-lua-debug"
+toolchain = "llvm-strip 21.1.8"
+flags = "--strip-all"
+build_host = "any"
+purposes = ["boundary-recall", "t0-timing"]
+status = "pending-step-3"
+sha256 = "pending"
+size = 0
+
+# ---------------------------------------------------------------------------
+# Mach-O
+# ---------------------------------------------------------------------------
+
+[[target]]
+id = "macho-x86_64-tiny-debug"
+matrix_key = "macho-x86_64"
+format = "macho"
+isa = "x86_64"
+program = "tiny"
+variant = "debug"
+toolchain = "clang 21.1.8 + ld64 (nixpkgs darwin stdenv)"
+flags = "-arch x86_64 -O2 -g -mmacosx-version-min=14.0"
+build_host = "aarch64-darwin"
+purposes = ["index", "disasm", "boundary-recall", "chained-fixups"]
+status = "pending-step-3"
+sha256 = "pending"
+size = 0
+
+[[target]]
+id = "macho-arm64-lua-debug"
+matrix_key = "macho-arm64"
+format = "macho"
+isa = "arm64"
+program = "lua"
+variant = "debug"
+toolchain = "clang 21.1.8 + ld64 (nixpkgs darwin stdenv)"
+flags = "-arch arm64 -O2 -g -mmacosx-version-min=14.0"
+build_host = "aarch64-darwin"
+purposes = ["index", "disasm", "boundary-recall", "t0-timing", "chained-fixups", "decomp-fast"]
+status = "pending-step-3"
+sha256 = "pending"
+size = 0
+notes = "DWARF ground truth comes from the .dSYM bundle produced by dsymutil; it is pinned with the binary."
+
+[[target]]
+id = "macho-arm64-lua-stripped"
+matrix_key = "macho-arm64"
+format = "macho"
+isa = "arm64"
+program = "lua"
+variant = "stripped"
+debug_of = "macho-arm64-lua-debug"
+toolchain = "strip (cctools)"
+flags = ""  # no options: remove the whole symbol table
+build_host = "aarch64-darwin"
+purposes = ["boundary-recall", "t0-timing"]
+status = "pending-step-3"
+sha256 = "pending"
+size = 0
+
+[[target]]
+id = "macho-arm64e-tiny-debug"
+matrix_key = "macho-arm64e"
+format = "macho"
+isa = "arm64e"
+program = "tiny"
+variant = "debug"
+toolchain = "clang 21.1.8 + ld64 (nixpkgs darwin stdenv)"
+flags = "-arch arm64e -O2 -g -mmacosx-version-min=14.0"
+build_host = "aarch64-darwin"
+purposes = ["index", "disasm", "boundary-recall", "pac", "chained-fixups"]
+status = "pending-step-3"
+sha256 = "pending"
+size = 0
+notes = "Exercises PAC-signed pointers and arm64e chained-fixup formats. check-equiv is degraded (pac_ignored). If the nixpkgs SDK lacks arm64e slices, build with Xcode clang and record that toolchain here."
+
+[[target]]
+id = "macho-universal-tiny"
+matrix_key = "container"
+format = "macho-fat"
+isa = "x86_64+arm64"
+program = "tiny"
+variant = "debug"
+slices = ["macho-x86_64-tiny-debug", "macho-arm64-tiny-debug"]
+toolchain = "lipo (cctools)"
+flags = "-create"
+build_host = "aarch64-darwin"
+purposes = ["slice-split", "identity"]
+status = "pending-step-3"
+sha256 = "pending"
+size = 0
+notes = "Universal Mach-O; `lyse open` must split it into two slices (ARCHITECTURE.md 3.6, INV-ID-1)."
+
+[[target]]
+id = "macho-arm64-tiny-debug"
+matrix_key = "macho-arm64"
+format = "macho"
+isa = "arm64"
+program = "tiny"
+variant = "debug"
+toolchain = "clang 21.1.8 + ld64 (nixpkgs darwin stdenv)"
+flags = "-arch arm64 -O2 -g -mmacosx-version-min=14.0"
+build_host = "aarch64-darwin"
+purposes = ["index", "disasm", "g-read"]
+status = "pending-step-3"
+sha256 = "pending"
+size = 0
+
+# ---------------------------------------------------------------------------
+# PE
+# ---------------------------------------------------------------------------
+
+[[target]]
+id = "pe-x86_64-tiny-debug"
+matrix_key = "pe-x86_64"
+format = "pe"
+isa = "x86_64"
+program = "tiny"
+variant = "debug"
+toolchain = "clang 21.1.8 + lld-link 21.1.8"
+flags = "--target=x86_64-pc-windows-msvc -O2 -g -gcodeview -fuse-ld=lld -nostdlib -Wl,/entry:start,/subsystem:console,/debug:dwarf"
+build_host = "any"
+purposes = ["index", "disasm", "boundary-recall"]
+status = "pending-step-3"
+sha256 = "pending"
+size = 0
+notes = "Freestanding (no CRT) so the build needs no Windows SDK. check-bytes is degraded (const_only), check-equiv degraded (abi_subset)."
+
+# ---------------------------------------------------------------------------
+# Leak-suite fixtures (Step 4), one per matrix row
+# ---------------------------------------------------------------------------
+
+[[target]]
+id = "elf-x86_64-leak"
+matrix_key = "elf-x86_64"
+format = "elf"
+isa = "x86_64"
+program = "leak"
+variant = "debug"
+toolchain = "clang 21.1.8 + lld 21.1.8"
+flags = "--target=x86_64-unknown-linux-gnu -O1 -g -fuse-ld=lld -nostdlib -static"
+build_host = "any"
+purposes = ["leak"]
+status = "pending-step-4"
+sha256 = "pending"
+size = 0
+
+[[target]]
+id = "elf-aarch64-leak"
+matrix_key = "elf-aarch64"
+format = "elf"
+isa = "aarch64"
+program = "leak"
+variant = "debug"
+toolchain = "clang 21.1.8 + lld 21.1.8"
+flags = "--target=aarch64-unknown-linux-gnu -O1 -g -fuse-ld=lld -nostdlib -static"
+build_host = "any"
+purposes = ["leak"]
+status = "pending-step-4"
+sha256 = "pending"
+size = 0
+
+[[target]]
+id = "macho-arm64-leak"
+matrix_key = "macho-arm64"
+format = "macho"
+isa = "arm64"
+program = "leak"
+variant = "debug"
+toolchain = "clang 21.1.8 + ld64 (nixpkgs darwin stdenv)"
+flags = "-arch arm64 -O1 -g -mmacosx-version-min=14.0"
+build_host = "aarch64-darwin"
+purposes = ["leak"]
+status = "pending-step-4"
+sha256 = "pending"
+size = 0
+
+[[target]]
+id = "pe-x86_64-leak"
+matrix_key = "pe-x86_64"
+format = "pe"
+isa = "x86_64"
+program = "leak"
+variant = "debug"
+toolchain = "clang 21.1.8 + lld-link 21.1.8"
+flags = "--target=x86_64-pc-windows-msvc -O1 -g -fuse-ld=lld -nostdlib -Wl,/entry:start,/subsystem:console"
+build_host = "any"
+purposes = ["leak"]
+status = "pending-step-4"
+sha256 = "pending"
+size = 0
+
+# ---------------------------------------------------------------------------
+# Verifier conformance fixtures (Step 6)
+# ---------------------------------------------------------------------------
+
+[[target]]
+id = "elf-aarch64-verify"
+matrix_key = "elf-aarch64"
+format = "elf"
+isa = "aarch64"
+program = "verify"
+variant = "debug"
+toolchain = "clang 21.1.8 + lld 21.1.8"
+flags = "--target=aarch64-unknown-linux-gnu -O2 -g -fuse-ld=lld -nostdlib -static"
+build_host = "any"
+purposes = ["mech-check", "check-bytes", "check-equiv"]
+status = "pending-step-6"
+sha256 = "pending"
+size = 0
+
+[[target]]
+id = "elf-x86_64-verify"
+matrix_key = "elf-x86_64"
+format = "elf"
+isa = "x86_64"
+program = "verify"
+variant = "debug"
+toolchain = "clang 21.1.8 + lld 21.1.8"
+flags = "--target=x86_64-unknown-linux-gnu -O2 -g -fuse-ld=lld -nostdlib -static"
+build_host = "any"
+purposes = ["mech-check", "check-bytes", "check-equiv"]
+status = "pending-step-6"
+sha256 = "pending"
+size = 0

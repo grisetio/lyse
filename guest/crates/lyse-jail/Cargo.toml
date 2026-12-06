@@ -1,0 +1,26 @@
+[package]
+name = "lyse-jail"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license-file = "../../../LICENSE"
+description = "lyse guest jail: clean-room seccomp-bpf filters, Landlock, and Linux namespaces launcher"
+publish = false
+
+[lib]
+name = "lyse_jail"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lyse-jail"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+
+[[test]]
+name = "cli"
+path = "src/tests/cli.rs"

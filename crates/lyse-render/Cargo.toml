@@ -1,0 +1,10 @@
+[package]
+name = "lyse-render"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+description = "Trusted host renderer for lyse fn/ and idx/ files (INV-RED-4, INV-CLM-3)"
+
+[dependencies]
+lyse-proto = { path = "../lyse-proto" }

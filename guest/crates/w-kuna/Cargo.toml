@@ -1,0 +1,21 @@
+[package]
+name = "w-kuna"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+description = "lyse T2 adapter: a bounded pool of pinned `kuna --json` CLI processes translated into the closed Token IR"
+publish = false
+
+[lib]
+name = "w_kuna"
+path = "src/lib.rs"
+
+[[bin]]
+name = "w-kuna"
+path = "src/main.rs"
+
+# No external crates besides `lyse-proto`: JSON parsing is a small hand-written
+# parser (src/json.rs), and kuna runs as a pinned CLI subprocess. Never link the
+# unpublished kuna 0.1.0 workspace crates (docs/SOTA-STACK.md).
+[dependencies]
+lyse-proto = { path = "../../../crates/lyse-proto" }

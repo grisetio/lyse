@@ -1,7 +1,9 @@
-/target
+target/
 /result*
 /.direnv
 /.work
+__pycache__/
+*.py[cod]
 *.db-shm
 *.db-wal
 .DS_Store

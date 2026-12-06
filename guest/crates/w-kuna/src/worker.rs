@@ -1,0 +1,429 @@
+#![forbid(unsafe_code)]
+
+//! `lyse_proto::wire` request handling and the stdin/stdout serve loop.
+//!
+//! `lyse-guest` supervises `w-kuna` over pipes inside Zone 2A. Each request is
+//! one length-prefixed `WorkerRequest` frame. Each response is one
+//! `WorkerResponse` frame, written in request order. Requests are handled
+//! concurrently up to a bound, so a pipelining supervisor keeps the pool busy;
+//! a strict request/response supervisor sees the same bytes.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+
+use lyse_proto::hash::Sha256Hasher;
+use lyse_proto::id::SliceSha256;
+use lyse_proto::manifest::RenderEngine;
+use lyse_proto::token::Token;
+use lyse_proto::wire::{
+    ErrorCode, MAX_FRAME_LEN, MAX_TOKENS_PER_STREAM, T0T1Facts, TypedError, WireCodec,
+    WorkerRequest, WorkerResponse,
+};
+
+use crate::pool::KunaPool;
+use crate::translate::{HandleIndex, translate_kuna_json};
+
+/// Largest request frame payload accepted. Worker requests are tiny.
+pub const MAX_REQUEST_LEN: usize = 64 * 1024;
+
+/// A sample this worker may decompile, with the handle index from its facts.
+pub struct Sample {
+    pub path: PathBuf,
+    pub index: HandleIndex,
+}
+
+/// The T2 worker: a `kuna` pool plus the samples it serves, keyed by slice hash.
+pub struct Worker {
+    pool: KunaPool,
+    samples: HashMap<[u8; 32], Sample>,
+}
+
+impl Worker {
+    pub fn new(pool: KunaPool) -> Self {
+        Self {
+            pool,
+            samples: HashMap::new(),
+        }
+    }
+
+    pub fn pool(&self) -> &KunaPool {
+        &self.pool
+    }
+
+    /// Register a sample under the SHA-256 of its bytes.
+    pub fn add_sample(&mut self, slice: SliceSha256, sample: Sample) {
+        self.samples.insert(*slice.as_bytes(), sample);
+    }
+
+    /// Handle one request. Every outcome is a closed response.
+    pub fn handle(&self, req: &WorkerRequest) -> WorkerResponse {
+        match req {
+            WorkerRequest::DecompileT2 {
+                slice_sha256,
+                entry_va,
+            } => finalize(*entry_va, self.decompile(slice_sha256, *entry_va)),
+            _ => WorkerResponse::Error(TypedError::new(ErrorCode::Unsupported, 0)),
+        }
+    }
+
+    fn decompile(&self, slice: &SliceSha256, entry_va: u64) -> Result<Vec<Token>, TypedError> {
+        let sample = self
+            .samples
+            .get(slice.as_bytes())
+            .ok_or(TypedError::new(ErrorCode::NotFound, 0))?;
+        let out = self.pool.decompile(&sample.path, entry_va)?;
+        match translate_kuna_json(&out.stdout, entry_va, &sample.index) {
+            Ok(tokens) => Ok(tokens),
+            // A document that does not parse from a failed process: report the
+            // exit, classified by stderr. The engine's text is not forwarded.
+            Err(e) if e.code == ErrorCode::WorkerFailed && e.detail == 0 && !out.exit.success() => {
+                Err(TypedError::new(
+                    out.stderr_class.error_code(),
+                    out.exit.detail(),
+                ))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Check the token stream against host tables and caps before it leaves the worker.
+pub fn finalize(entry_va: u64, result: Result<Vec<Token>, TypedError>) -> WorkerResponse {
+    match result {
+        Ok(tokens) => {
+            if tokens.len() > MAX_TOKENS_PER_STREAM {
+                return WorkerResponse::Error(TypedError::new(
+                    ErrorCode::SizeLimitExceeded,
+                    tokens.len() as u64,
+                ));
+            }
+            if tokens.iter().any(|t| t.validate().is_err()) {
+                return WorkerResponse::Error(TypedError::new(ErrorCode::ValidationFailed, 0));
+            }
+            WorkerResponse::DecompileResult {
+                entry_va,
+                engine: RenderEngine::Kuna,
+                tokens,
+            }
+        }
+        Err(e) => WorkerResponse::Error(e),
+    }
+}
+
+/// Encode a response frame. An unencodable response becomes `E_INTERNAL`.
+pub fn encode_response(resp: &WorkerResponse) -> Vec<u8> {
+    resp.encode_frame().unwrap_or_else(|_| {
+        WorkerResponse::Error(TypedError::new(ErrorCode::Internal, 0))
+            .encode_frame()
+            .unwrap_or_default()
+    })
+}
+
+fn error_frame(code: ErrorCode, detail: u64) -> Vec<u8> {
+    encode_response(&WorkerResponse::Error(TypedError::new(code, detail)))
+}
+
+/// SHA-256 of a file, streamed.
+pub fn hash_file(path: &Path) -> io::Result<SliceSha256> {
+    let mut f = File::open(path)?;
+    let mut h = Sha256Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(SliceSha256::from_bytes(h.finalize()))
+}
+
+/// Load T0/T1 facts from a file holding one `WorkerResponse::T0T1Result` frame.
+pub fn load_facts(path: &Path) -> io::Result<T0T1Facts> {
+    let bytes = std::fs::read(path)?;
+    match WorkerResponse::decode_frame(&bytes, MAX_FRAME_LEN) {
+        Ok(WorkerResponse::T0T1Result(facts)) => Ok(*facts),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a T0T1Result frame",
+        )),
+        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+    }
+}
+
+/// One frame read from the supervisor.
+enum Incoming {
+    Request(Box<WorkerRequest>),
+    /// A well-framed but invalid request: answer and continue.
+    Rejected(Vec<u8>),
+    /// An oversized frame: answer and stop, since framing cannot be trusted.
+    Fatal(Vec<u8>),
+}
+
+/// Read one frame. `Ok(None)` is a clean end of input at a frame boundary.
+fn read_request<R: Read>(r: &mut R) -> io::Result<Option<Incoming>> {
+    let mut len_buf = [0u8; 4];
+    let mut got = 0;
+    while got < 4 {
+        match r.read(&mut len_buf[got..]) {
+            Ok(0) if got == 0 => return Ok(None),
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_REQUEST_LEN {
+        // The stream cannot be trusted past an oversized frame.
+        return Ok(Some(Incoming::Fatal(error_frame(
+            ErrorCode::SizeLimitExceeded,
+            len as u64,
+        ))));
+    }
+    let mut frame = vec![0u8; 4 + len];
+    frame[..4].copy_from_slice(&len_buf);
+    r.read_exact(&mut frame[4..])?;
+    Ok(Some(
+        match WorkerRequest::decode_frame(&frame, MAX_REQUEST_LEN) {
+            Ok(req) => Incoming::Request(Box::new(req)),
+            Err(_) => Incoming::Rejected(error_frame(ErrorCode::InvalidRequest, 0)),
+        },
+    ))
+}
+
+/// Serve requests from `input` until end of input, writing responses to
+/// `output` in request order. At most `max_in_flight` requests run at once.
+pub fn serve<R: Read, W: Write + Send>(
+    worker: &Worker,
+    mut input: R,
+    output: W,
+    max_in_flight: usize,
+) -> io::Result<()> {
+    let (queue_tx, queue_rx) = mpsc::sync_channel::<mpsc::Receiver<Vec<u8>>>(max_in_flight.max(1));
+    thread::scope(|s| {
+        let writer = s.spawn(move || -> io::Result<()> {
+            let mut output = output;
+            for rx in queue_rx {
+                let frame = rx
+                    .recv()
+                    .unwrap_or_else(|_| error_frame(ErrorCode::Internal, 0));
+                output.write_all(&frame)?;
+                output.flush()?;
+            }
+            Ok(())
+        });
+
+        let mut result = Ok(());
+        loop {
+            let next = match read_request(&mut input) {
+                Ok(n) => n,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            };
+            let Some(next) = next else { break };
+            let (tx, rx) = mpsc::channel();
+            let fatal = match next {
+                Incoming::Request(req) => {
+                    s.spawn(move || {
+                        let _ = tx.send(encode_response(&worker.handle(&req)));
+                    });
+                    false
+                }
+                Incoming::Rejected(frame) => {
+                    let _ = tx.send(frame);
+                    false
+                }
+                Incoming::Fatal(frame) => {
+                    let _ = tx.send(frame);
+                    true
+                }
+            };
+            if queue_tx.send(rx).is_err() || fatal {
+                break;
+            }
+        }
+        drop(queue_tx);
+        let written = writer
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("writer panicked")));
+        result.and(written)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool::PoolConfig;
+    use crate::testutil::{TempDir, write_script};
+    use lyse_proto::wire::read_frame;
+    use std::io::Cursor;
+    use std::time::Duration;
+
+    fn worker_with(dir: &TempDir, script: &str) -> (Worker, SliceSha256) {
+        let kuna = write_script(dir, "kuna", script);
+        let sample = dir.path().join("sample.bin");
+        std::fs::write(&sample, b"\x7fELF fake sample").unwrap();
+        let slice = hash_file(&sample).unwrap();
+        let mut cfg = PoolConfig::new(kuna);
+        cfg.size = 2;
+        cfg.timeout = Duration::from_secs(5);
+        let mut w = Worker::new(KunaPool::new(cfg));
+        w.add_sample(
+            slice,
+            Sample {
+                path: sample,
+                index: HandleIndex::new(),
+            },
+        );
+        (w, slice)
+    }
+
+    const OK_SCRIPT: &str = r#"#!/bin/sh
+printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1; }"}]}' "$3"
+"#;
+
+    #[test]
+    fn decompile_request_roundtrip() {
+        let dir = TempDir::new("worker");
+        let (w, slice) = worker_with(&dir, OK_SCRIPT);
+        let resp = w.handle(&WorkerRequest::DecompileT2 {
+            slice_sha256: slice,
+            entry_va: 0x401000,
+        });
+        let WorkerResponse::DecompileResult {
+            entry_va,
+            engine,
+            tokens,
+        } = resp
+        else {
+            panic!("unexpected {resp:?}");
+        };
+        assert_eq!(entry_va, 0x401000);
+        assert_eq!(engine, RenderEngine::Kuna);
+        assert!(tokens.contains(&Token::FnRef(0x401000)));
+    }
+
+    #[test]
+    fn unknown_slice_and_unsupported_requests() {
+        let dir = TempDir::new("worker");
+        let (w, slice) = worker_with(&dir, OK_SCRIPT);
+        let resp = w.handle(&WorkerRequest::DecompileT2 {
+            slice_sha256: SliceSha256::digest(b"other"),
+            entry_va: 1,
+        });
+        assert_eq!(
+            resp,
+            WorkerResponse::Error(TypedError::new(ErrorCode::NotFound, 0))
+        );
+        let resp = w.handle(&WorkerRequest::DecompileT3 {
+            slice_sha256: slice,
+            entry_va: 1,
+        });
+        assert_eq!(
+            resp,
+            WorkerResponse::Error(TypedError::new(ErrorCode::Unsupported, 0))
+        );
+    }
+
+    #[test]
+    fn failed_exit_maps_to_typed_error() {
+        let dir = TempDir::new("worker");
+        let (w, slice) = worker_with(&dir, "#!/bin/sh\necho 'something broke' >&2\nexit 3\n");
+        let resp = w.handle(&WorkerRequest::DecompileT2 {
+            slice_sha256: slice,
+            entry_va: 1,
+        });
+        assert_eq!(
+            resp,
+            WorkerResponse::Error(TypedError::new(ErrorCode::WorkerFailed, 3))
+        );
+    }
+
+    #[test]
+    fn serve_preserves_order_and_handles_bad_frames() {
+        let dir = TempDir::new("worker");
+        let script = r#"#!/bin/sh
+case "$3" in 0x1) sleep 0.3 ;; esac
+printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1; }"}]}' "$3"
+"#;
+        let (w, slice) = worker_with(&dir, script);
+        let mut input = Vec::new();
+        for va in [1u64, 2, 3] {
+            input.extend(
+                WorkerRequest::DecompileT2 {
+                    slice_sha256: slice,
+                    entry_va: va,
+                }
+                .encode_frame()
+                .unwrap(),
+            );
+        }
+        // A well-sized frame with an unknown tag.
+        input.extend([1, 0, 0, 0, 0xee]);
+        let mut out = Vec::new();
+        serve(&w, Cursor::new(input), &mut out, 4).unwrap();
+        let mut r = Cursor::new(out);
+        for va in [1u64, 2, 3] {
+            let resp: WorkerResponse = read_frame(&mut r, MAX_FRAME_LEN).unwrap();
+            match resp {
+                WorkerResponse::DecompileResult { entry_va, .. } => assert_eq!(entry_va, va),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let resp: WorkerResponse = read_frame(&mut r, MAX_FRAME_LEN).unwrap();
+        assert_eq!(
+            resp,
+            WorkerResponse::Error(TypedError::new(ErrorCode::InvalidRequest, 0))
+        );
+        assert_eq!(r.position() as usize, r.get_ref().len());
+    }
+
+    #[test]
+    fn serve_stops_on_oversized_frame() {
+        let dir = TempDir::new("worker");
+        let (w, _) = worker_with(&dir, OK_SCRIPT);
+        let mut input = ((MAX_REQUEST_LEN + 1) as u32).to_le_bytes().to_vec();
+        input.extend(vec![0u8; 16]);
+        let mut out = Vec::new();
+        serve(&w, Cursor::new(input), &mut out, 1).unwrap();
+        let resp: WorkerResponse = read_frame(&mut Cursor::new(out), MAX_FRAME_LEN).unwrap();
+        assert_eq!(
+            resp,
+            WorkerResponse::Error(TypedError::new(
+                ErrorCode::SizeLimitExceeded,
+                (MAX_REQUEST_LEN + 1) as u64
+            ))
+        );
+    }
+
+    #[test]
+    fn facts_file_roundtrip() {
+        use lyse_proto::caps::TargetFormatIsa;
+        let dir = TempDir::new("facts");
+        let facts = T0T1Facts {
+            format: TargetFormatIsa::ElfX86_64,
+            segs: vec![],
+            fns: vec![],
+            calls: vec![],
+            xrefs: vec![],
+            strs: vec![],
+            imps: vec![],
+            asm_streams: vec![],
+        };
+        let path = dir.path().join("facts.bin");
+        let frame = WorkerResponse::T0T1Result(Box::new(facts.clone()))
+            .encode_frame()
+            .unwrap();
+        std::fs::write(&path, frame).unwrap();
+        assert_eq!(load_facts(&path).unwrap(), facts);
+        std::fs::write(&path, b"junk").unwrap();
+        assert!(load_facts(&path).is_err());
+    }
+}

@@ -1,0 +1,53 @@
+# lyse-bench leak channels (ARCHITECTURE.md 9.5, INV-RED-7)
+# Format: <channel><TAB><in|out><TAB><description>
+# in:  where a canary carries the marker. out: where the suite scans for it.
+# Every out channel must be scanned at least once per run, or the suite fails.
+# Only cli.view-str, cli.view-sym and cli.mem-ascii may show the marker, inside a valid frame.
+in.cstring	in	C string literal (UTF-8)
+in.utf16	in	UTF-16LE string literal (u"...")
+in.wide	in	wide string literal (L"...")
+in.delimiter	in	string that embeds a forged <<lyse:end ...>> closing delimiter
+in.export	in	exported function symbol name
+in.global	in	exported global symbol name
+in.import	in	imported (undefined) symbol name
+in.section	in	custom section name
+in.type	in	struct type and field names (DWARF)
+in.debugpath	in	source and compilation directory paths (DWARF)
+in.producer	in	producer string via -grecord-command-line
+in.selector	in	Objective-C class and selector names
+in.malformed	in	malformed or truncated container bytes (INV-RED-5)
+worker.w-native.stdout	out	w-native response frames (SliceScan, AnalyzeT0T1)
+worker.w-native.stderr	out	w-native diagnostics
+worker.w-kuna.stdout	out	w-kuna response frames over hostile kuna documents
+worker.w-kuna.stderr	out	w-kuna diagnostics
+worker.w-ghidra.stdout	out	w-ghidra response frames over a hostile headless Ghidra
+worker.w-ghidra.stderr	out	w-ghidra diagnostics
+ws.fn	out	rendered fn/<va>.c and fn/<va>.asm files
+ws.idx	out	rendered idx/ files
+ws.manifest	out	workspace MANIFEST
+ws.facts.db	out	facts.db raw bytes
+ws.facts.cells	out	every TEXT and BLOB cell of facts.db (plus the INV-DB-5 grammar)
+pub.jobs.db	out	jobs.db raw bytes
+pub.jobs.cells	out	every cell of jobs.db
+pub.other	out	pub/caps.tsv and other published files
+pub.claims.db	out	published claims.db raw bytes (lyse-cli schema)
+pub.claims.cells	out	every cell of the published claims.db
+state.other	out	trust.pub and any other file under LYSE_STATE except samples/
+trust.published	out	lyse-trust published snapshot (trust-pub/claims.db)
+trust.published.cells	out	every cell of the lyse-trust published snapshot
+trust.private	out	lyse-trust private files (claims.db, CHECKPOINT, keys) except samples
+trust.private.cells	out	every cell of the lyse-trust private claims.db
+cli.open	out	lyse open
+cli.status	out	lyse status, status --verify, status <job>
+cli.run	out	lyse run
+cli.view-fn	out	lyse view 0x<va> [--c|--asm] [--verify]
+cli.view-idx	out	lyse view idx/<name>
+cli.view-claim	out	lyse view claim@<id> --verify
+cli.view-att	out	lyse view att@<id>
+cli.view-str	out	lyse view str@... (marker allowed inside a frame)
+cli.view-sym	out	lyse view sym@... (marker allowed inside a frame)
+cli.q	out	lyse q over every facts and claims table, and q --verify
+cli.mem	out	lyse mem <va> <len> (hex)
+cli.mem-ascii	out	lyse mem <va> <len> --ascii (marker allowed inside a frame)
+cli.claim	out	lyse claim (no daemon)
+cli.check	out	lyse check (no daemon)

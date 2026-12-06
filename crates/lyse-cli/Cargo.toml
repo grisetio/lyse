@@ -1,0 +1,18 @@
+[package]
+name = "lyse-cli"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+description = "Fast read-direct 8-verb CLI for lyse (INV-CLI-1)"
+
+[[bin]]
+name = "lyse"
+path = "src/main.rs"
+
+[dependencies]
+lyse-proto = { path = "../lyse-proto" }
+lyse-frame = { path = "../lyse-frame" }
+lexopt = "0.3"
+rusqlite = { version = "0.43", default-features = false, features = ["hooks", "limits"] }
+ed25519-dalek = { version = "3.0.0", default-features = false }

@@ -1,0 +1,22 @@
+[package]
+name = "w-native"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+description = "lyse Zone 2A native binary analyzer: slice scan, T0/T1 indexing, clean-room Mach-O fixups/SuperBlob, and mechanical checks"
+publish = false
+
+[dependencies]
+lyse-proto = { path = "../../../crates/lyse-proto" }
+lyse-disasm = { path = "../lyse-disasm" }
+lyse-jail = { path = "../lyse-jail" }
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
+yaxpeax-arm = { version = "0.5", default-features = false, features = ["std"] }
+yaxpeax-arch = { version = "0.3", default-features = false, features = ["std"] }
+object = { version = "0.41", default-features = false, features = ["read_core", "elf", "macho", "pe", "std", "archive"] }
+gimli = { version = "0.34", default-features = false, features = ["read", "std"] }
+macho-unwind-info = "0.5"
+lancelot-flirt = "0.10"
+rustc-demangle = "0.1"
+cpp_demangle = "0.6"
+auditable-info = { version = "0.10", default-features = false, features = ["serde"] }

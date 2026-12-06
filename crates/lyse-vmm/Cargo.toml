@@ -1,0 +1,23 @@
+[package]
+name = "lyse-vmm"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+description = "Unprivileged single-VM microVM host binary and Sandbox trait for lyse"
+build = "build.rs"
+
+[lib]
+name = "lyse_vmm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lyse-vmm"
+path = "src/main.rs"
+
+[dependencies]
+lyse-proto = { path = "../lyse-proto" }
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"

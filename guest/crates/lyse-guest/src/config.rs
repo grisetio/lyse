@@ -1,0 +1,784 @@
+//! Configuration and command-line parsing. Platform-independent and free of
+//! external dependencies.
+
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use lyse_proto::wire::WorkerRequest;
+
+use crate::transport::{TransportSpec, VMADDR_CID_HOST};
+
+/// Default vsock port of the single host channel (INV-2A-3).
+pub const DEFAULT_VSOCK_PORT: u32 = 5000;
+/// Default per-request worker timeout.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+/// Default cap on one request frame from the host. The largest closed
+/// `WorkerRequest` (a `VerifyCheck` with a maximal `Impl` claim) is far below.
+pub const DEFAULT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
+/// Default scratch tmpfs size in MiB (INV-2A-4: 1 GiB).
+pub const DEFAULT_SCRATCH_MB: u64 = 1024;
+/// Default sample block device checked for `BLKROGET == 1` (INV-OPEN-2).
+pub const DEFAULT_SAMPLE_DEV: &str = "/dev/vdb";
+/// Default scratch directory, a tmpfs in the microVM.
+pub const DEFAULT_SCRATCH_DIR: &str = "/scratch";
+/// Default `RLIMIT_AS` for `strict-rust` workers, in MiB.
+pub const DEFAULT_STRICT_MEM_MB: u64 = 4096;
+/// Default `RLIMIT_AS` for `jvm-decompiler` workers, in MiB.
+pub const DEFAULT_JVM_MEM_MB: u64 = 16384;
+
+/// Usage text for `--help` and usage errors.
+pub const USAGE: &str = "\
+usage:
+  lyse-guest --zone 2a|2b (--jail-bin <path> | --no-jail-for-test) [options]
+
+transport (exactly one; PID 1 defaults to vsock):
+  --vsock-port <n>        connect to AF_VSOCK CID 2 (or --vsock-cid) on this port
+                          (default 5000; Linux only)
+  --vsock-cid <n>         vsock CID to connect to (default 2, the host)
+  --socket-fd <fd>        serve an inherited, already connected Unix socket
+                          (process-jailed-degraded tier)
+  --unix-sock <path>      connect to a Unix socket (process-jailed-degraded tier)
+
+workers:
+  --w-native <path>       SliceScan, AnalyzeT0T1, MechCheck (strict-rust)
+  --w-kuna <path>         DecompileT2 (strict-rust)
+  --w-ghidra <path>       DecompileT3 (jvm-decompiler)
+  --w-verify <path>       VerifyCheck, Zone 2B only (starts its own jailed
+                          processes, INV-2B-5)
+
+jail:
+  --jail-bin <path>       start workers through lyse-jail
+  --no-jail-for-test      start workers directly (tests only; refused with --init)
+  --jail-ro <path>        extra read-only Landlock path (repeatable; the sample
+                          device is always added)
+  --jail-exec <path>      executable Landlock path for jvm-decompiler (repeatable)
+  --jail-namespaces       pass --namespaces to lyse-jail
+  --mem-mb <n>            RLIMIT_AS for strict-rust workers (default 4096)
+  --jvm-mem-mb <n>        RLIMIT_AS for jvm-decompiler workers (default 16384)
+
+limits:
+  --timeout-s <n>         per-request worker timeout (default 600; also RLIMIT_CPU)
+  --max-request-bytes <n> cap on one request frame (default 1048576)
+  --scratch <path>        worker scratch directory (default /scratch)
+
+init (Linux PID 1; implied when the PID is 1):
+  --init                  mount, self-check, serve, then power off
+  --scratch-mb <n>        size of the /tmp and /scratch tmpfs (default 1024)
+  --sample-dev <path>     read-only sample device to check (default /dev/vdb)
+  --no-sample-dev         skip the sample device check
+
+  --help, --version
+";
+
+/// The zone this guest serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Zone {
+    /// Zone 2A: analysis microVM (§5.5). Never runs `VerifyCheck`.
+    Analysis,
+    /// Zone 2B: ephemeral verifier microVM (§5.6). Serves one frame, then
+    /// exits (INV-2B-1). Rejects every analysis request.
+    Verifier,
+}
+
+impl Zone {
+    /// The name used on the command line.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Zone::Analysis => "2a",
+            Zone::Verifier => "2b",
+        }
+    }
+}
+
+/// `lyse-jail` profiles (INV-2A-5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JailProfile {
+    /// Static Rust workers: no `execve` after start, no sockets.
+    StrictRust,
+    /// `w-ghidra`: OpenJDK JIT and `execve` of the JDK and `decompile`.
+    JvmDecompiler,
+}
+
+impl JailProfile {
+    /// The `--profile` value understood by `lyse-jail`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            JailProfile::StrictRust => "strict-rust",
+            JailProfile::JvmDecompiler => "jvm-decompiler",
+        }
+    }
+}
+
+/// The worker programs a guest can start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WorkerKind {
+    /// `w-native`: T0, T1, slice scan, and mechanical checks.
+    Native,
+    /// `w-kuna`: T2.
+    Kuna,
+    /// `w-ghidra`: T3.
+    Ghidra,
+    /// `w-verify`: Zone 2B verifier.
+    Verify,
+}
+
+impl WorkerKind {
+    /// All kinds.
+    pub const ALL: [WorkerKind; 4] = [
+        WorkerKind::Native,
+        WorkerKind::Kuna,
+        WorkerKind::Ghidra,
+        WorkerKind::Verify,
+    ];
+
+    /// The binary name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            WorkerKind::Native => "w-native",
+            WorkerKind::Kuna => "w-kuna",
+            WorkerKind::Ghidra => "w-ghidra",
+            WorkerKind::Verify => "w-verify",
+        }
+    }
+
+    /// The `lyse-jail` profile this worker runs under.
+    ///
+    /// `None` for `w-verify`: it is itself a jail launcher that starts the
+    /// harness and the two emulators each under `lyse-jail` (INV-2B-5), so it
+    /// needs the `execve` that `strict-rust` forbids. It is started directly.
+    pub const fn profile(self) -> Option<JailProfile> {
+        match self {
+            WorkerKind::Native | WorkerKind::Kuna => Some(JailProfile::StrictRust),
+            WorkerKind::Ghidra => Some(JailProfile::JvmDecompiler),
+            WorkerKind::Verify => None,
+        }
+    }
+
+    /// The zone that may run this worker.
+    pub const fn zone(self) -> Zone {
+        match self {
+            WorkerKind::Verify => Zone::Verifier,
+            _ => Zone::Analysis,
+        }
+    }
+
+    /// The worker that serves a request kind.
+    pub const fn for_request(req: &WorkerRequest) -> WorkerKind {
+        match req {
+            WorkerRequest::SliceScan { .. }
+            | WorkerRequest::AnalyzeT0T1 { .. }
+            | WorkerRequest::MechCheck { .. } => WorkerKind::Native,
+            WorkerRequest::DecompileT2 { .. } => WorkerKind::Kuna,
+            WorkerRequest::DecompileT3 { .. } => WorkerKind::Ghidra,
+            WorkerRequest::VerifyCheck { .. } => WorkerKind::Verify,
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// The wire tag of a request kind, used as numeric error detail.
+pub const fn request_tag(req: &WorkerRequest) -> u64 {
+    match req {
+        WorkerRequest::SliceScan { .. } => 1,
+        WorkerRequest::AnalyzeT0T1 { .. } => 2,
+        WorkerRequest::DecompileT2 { .. } => 3,
+        WorkerRequest::DecompileT3 { .. } => 4,
+        WorkerRequest::MechCheck { .. } => 5,
+        WorkerRequest::VerifyCheck { .. } => 6,
+    }
+}
+
+/// A program with fixed arguments and environment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkerCmd {
+    /// The program.
+    pub program: PathBuf,
+    /// Arguments placed before nothing else; workers take no per-request argv.
+    pub args: Vec<OsString>,
+    /// The complete environment. Workers start with an empty environment plus
+    /// these variables.
+    pub env: Vec<(OsString, OsString)>,
+}
+
+impl WorkerCmd {
+    /// A program with no arguments and an empty environment.
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            env: Vec::new(),
+        }
+    }
+}
+
+/// How `lyse-jail` is invoked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JailConfig {
+    /// The `lyse-jail` program and any leading arguments.
+    pub launcher: WorkerCmd,
+    /// Read-only Landlock paths.
+    pub ro: Vec<PathBuf>,
+    /// Executable Landlock paths, passed only for `jvm-decompiler`.
+    pub exec: Vec<PathBuf>,
+    /// Pass `--namespaces`.
+    pub namespaces: bool,
+    /// `--mem-mb` for `strict-rust`.
+    pub strict_mem_mb: u64,
+    /// `--mem-mb` for `jvm-decompiler`.
+    pub jvm_mem_mb: u64,
+}
+
+impl JailConfig {
+    /// A jail config with default limits.
+    pub fn new(launcher: WorkerCmd) -> Self {
+        Self {
+            launcher,
+            ro: Vec::new(),
+            exec: Vec::new(),
+            namespaces: false,
+            strict_mem_mb: DEFAULT_STRICT_MEM_MB,
+            jvm_mem_mb: DEFAULT_JVM_MEM_MB,
+        }
+    }
+}
+
+/// How workers are started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Launch {
+    /// Through `lyse-jail` (INV-2A-5).
+    Jail(JailConfig),
+    /// Directly, for tests only.
+    DirectForTest,
+}
+
+/// Supervisor configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// The zone.
+    pub zone: Zone,
+    /// Worker programs, indexed by [`WorkerKind`]. `None` means the image does
+    /// not carry that worker; its requests return `Unsupported`.
+    pub workers: [Option<WorkerCmd>; 4],
+    /// How workers are started.
+    pub launch: Launch,
+    /// Writable scratch directory passed to `lyse-jail --rw`.
+    pub scratch: PathBuf,
+    /// Per-request timeout, from spawn to worker exit.
+    pub timeout: Duration,
+    /// Cap on one request frame from the host.
+    pub max_request_bytes: usize,
+    /// Cap on one response frame from a worker (payload bytes).
+    pub max_response_bytes: usize,
+}
+
+impl Config {
+    /// A configuration with no workers and the default limits.
+    pub fn new(zone: Zone, launch: Launch) -> Self {
+        Self {
+            zone,
+            workers: [None, None, None, None],
+            launch,
+            scratch: PathBuf::from(DEFAULT_SCRATCH_DIR),
+            timeout: DEFAULT_TIMEOUT,
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            max_response_bytes: lyse_proto::wire::MAX_FRAME_LEN,
+        }
+    }
+
+    /// The configured program for a worker kind.
+    pub fn worker(&self, kind: WorkerKind) -> Option<&WorkerCmd> {
+        self.workers[kind.index()].as_ref()
+    }
+
+    /// Set the program for a worker kind.
+    pub fn set_worker(&mut self, kind: WorkerKind, cmd: WorkerCmd) {
+        self.workers[kind.index()] = Some(cmd);
+    }
+}
+
+/// PID 1 options.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitOpts {
+    /// Size of the `/tmp` and `/scratch` tmpfs mounts in MiB.
+    pub scratch_mb: u64,
+    /// Sample device to check for `BLKROGET == 1`, or `None` to skip.
+    pub sample_dev: Option<PathBuf>,
+}
+
+impl Default for InitOpts {
+    fn default() -> Self {
+        Self {
+            scratch_mb: DEFAULT_SCRATCH_MB,
+            sample_dev: Some(PathBuf::from(DEFAULT_SAMPLE_DEV)),
+        }
+    }
+}
+
+/// A parsed command line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cli {
+    /// Serve.
+    Run {
+        /// Supervisor configuration.
+        config: Box<Config>,
+        /// The host channel.
+        transport: TransportSpec,
+        /// `Some` when running as PID 1 (`--init` or PID 1).
+        init: Option<InitOpts>,
+    },
+    /// Print usage.
+    Help,
+    /// Print the version.
+    Version,
+}
+
+/// A usage error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageError(pub String);
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
+fn err<T>(msg: impl Into<String>) -> Result<T, UsageError> {
+    Err(UsageError(msg.into()))
+}
+
+fn utf8<'a>(flag: &str, v: &'a OsStr) -> Result<&'a str, UsageError> {
+    v.to_str()
+        .ok_or_else(|| UsageError(format!("{flag}: value is not valid UTF-8")))
+}
+
+fn positive(flag: &str, v: &OsStr) -> Result<u64, UsageError> {
+    let s = utf8(flag, v)?;
+    match s.parse::<u64>() {
+        Ok(0) => err(format!("{flag}: must be greater than zero")),
+        Ok(n) => Ok(n),
+        Err(_) => err(format!("{flag}: `{s}` is not a positive integer")),
+    }
+}
+
+fn u32_value(flag: &str, v: &OsStr) -> Result<u32, UsageError> {
+    let s = utf8(flag, v)?;
+    s.parse::<u32>()
+        .map_err(|_| UsageError(format!("{flag}: `{s}` is not a valid u32")))
+}
+
+fn path(flag: &str, v: &OsStr) -> Result<PathBuf, UsageError> {
+    if v.is_empty() {
+        return err(format!("{flag}: empty path"));
+    }
+    Ok(PathBuf::from(v))
+}
+
+fn set_once<T>(slot: &mut Option<T>, flag: &str, v: T) -> Result<(), UsageError> {
+    if slot.is_some() {
+        return err(format!("{flag} given more than once"));
+    }
+    *slot = Some(v);
+    Ok(())
+}
+
+/// Parse the arguments after `argv[0]`. `is_pid1` forces init mode.
+pub fn parse<I>(args: I, is_pid1: bool) -> Result<Cli, UsageError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut it = args.into_iter();
+    let mut zone = None;
+    let mut vsock_port = None;
+    let mut vsock_cid = None;
+    let mut socket_fd = None;
+    let mut unix_sock = None;
+    let mut workers: [Option<PathBuf>; 4] = [None, None, None, None];
+    let mut jail_bin = None;
+    let mut no_jail = false;
+    let mut jail_ro = Vec::new();
+    let mut jail_exec = Vec::new();
+    let mut jail_ns = false;
+    let mut mem_mb = None;
+    let mut jvm_mem_mb = None;
+    let mut timeout_s = None;
+    let mut max_req = None;
+    let mut scratch = None;
+    let mut init_flag = false;
+    let mut scratch_mb = None;
+    let mut sample_dev = None;
+    let mut no_sample_dev = false;
+
+    while let Some(arg) = it.next() {
+        let Some(flag) = arg.to_str() else {
+            return err(format!("unexpected argument {arg:?}"));
+        };
+        let mut value = |name: &str| -> Result<OsString, UsageError> {
+            it.next()
+                .ok_or_else(|| UsageError(format!("{name} needs a value")))
+        };
+        match flag {
+            "--help" | "-h" => return Ok(Cli::Help),
+            "--version" | "-V" => return Ok(Cli::Version),
+            "--zone" => {
+                let v = value(flag)?;
+                let z = match utf8(flag, &v)? {
+                    "2a" | "2A" => Zone::Analysis,
+                    "2b" | "2B" => Zone::Verifier,
+                    other => return err(format!("--zone: unknown zone `{other}` (2a or 2b)")),
+                };
+                set_once(&mut zone, flag, z)?;
+            }
+            "--vsock-port" => set_once(&mut vsock_port, flag, u32_value(flag, &value(flag)?)?)?,
+            "--vsock-cid" => set_once(&mut vsock_cid, flag, u32_value(flag, &value(flag)?)?)?,
+            "--socket-fd" => {
+                let v = value(flag)?;
+                let s = utf8(flag, &v)?;
+                let fd =
+                    s.parse::<i32>().ok().filter(|fd| *fd >= 0).ok_or_else(|| {
+                        UsageError(format!("--socket-fd: `{s}` is not a valid fd"))
+                    })?;
+                set_once(&mut socket_fd, flag, fd)?;
+            }
+            "--unix-sock" => set_once(&mut unix_sock, flag, path(flag, &value(flag)?)?)?,
+            "--w-native" => set_once(&mut workers[0], flag, path(flag, &value(flag)?)?)?,
+            "--w-kuna" => set_once(&mut workers[1], flag, path(flag, &value(flag)?)?)?,
+            "--w-ghidra" => set_once(&mut workers[2], flag, path(flag, &value(flag)?)?)?,
+            "--w-verify" => set_once(&mut workers[3], flag, path(flag, &value(flag)?)?)?,
+            "--jail-bin" => set_once(&mut jail_bin, flag, path(flag, &value(flag)?)?)?,
+            "--no-jail-for-test" => no_jail = true,
+            "--jail-ro" => jail_ro.push(path(flag, &value(flag)?)?),
+            "--jail-exec" => jail_exec.push(path(flag, &value(flag)?)?),
+            "--jail-namespaces" => jail_ns = true,
+            "--mem-mb" => set_once(&mut mem_mb, flag, positive(flag, &value(flag)?)?)?,
+            "--jvm-mem-mb" => set_once(&mut jvm_mem_mb, flag, positive(flag, &value(flag)?)?)?,
+            "--timeout-s" => set_once(&mut timeout_s, flag, positive(flag, &value(flag)?)?)?,
+            "--max-request-bytes" => set_once(&mut max_req, flag, positive(flag, &value(flag)?)?)?,
+            "--scratch" => set_once(&mut scratch, flag, path(flag, &value(flag)?)?)?,
+            "--init" => init_flag = true,
+            "--scratch-mb" => set_once(&mut scratch_mb, flag, positive(flag, &value(flag)?)?)?,
+            "--sample-dev" => set_once(&mut sample_dev, flag, path(flag, &value(flag)?)?)?,
+            "--no-sample-dev" => no_sample_dev = true,
+            other => return err(format!("unknown argument `{other}`")),
+        }
+    }
+
+    let Some(zone) = zone else {
+        return err("missing --zone 2a|2b");
+    };
+    let init = init_flag || is_pid1;
+
+    // Transport.
+    let vsock_given = vsock_port.is_some() || vsock_cid.is_some();
+    let chosen = [vsock_given, socket_fd.is_some(), unix_sock.is_some()];
+    if chosen.iter().filter(|&&c| c).count() > 1 {
+        return err("use only one of --vsock-port/--vsock-cid, --socket-fd, and --unix-sock");
+    }
+    let transport = if let Some(fd) = socket_fd {
+        TransportSpec::SocketFd(fd)
+    } else if let Some(p) = unix_sock {
+        TransportSpec::UnixPath(p)
+    } else if vsock_given || init {
+        TransportSpec::Vsock {
+            cid: vsock_cid.unwrap_or(VMADDR_CID_HOST),
+            port: vsock_port.unwrap_or(DEFAULT_VSOCK_PORT),
+        }
+    } else {
+        return err("missing transport: --vsock-port, --socket-fd, or --unix-sock");
+    };
+
+    // Init options.
+    if sample_dev.is_some() && no_sample_dev {
+        return err("use only one of --sample-dev and --no-sample-dev");
+    }
+    if !init && (scratch_mb.is_some() || sample_dev.is_some() || no_sample_dev) {
+        return err("--scratch-mb, --sample-dev, and --no-sample-dev need --init");
+    }
+    let sample = if no_sample_dev {
+        None
+    } else {
+        Some(sample_dev.unwrap_or_else(|| PathBuf::from(DEFAULT_SAMPLE_DEV)))
+    };
+    let init_opts = init.then(|| InitOpts {
+        scratch_mb: scratch_mb.unwrap_or(DEFAULT_SCRATCH_MB),
+        sample_dev: sample.clone(),
+    });
+
+    // Launch mode. Fail closed: the jail is never implied off.
+    let launch = match (jail_bin, no_jail) {
+        (Some(_), true) => return err("use only one of --jail-bin and --no-jail-for-test"),
+        (None, false) => return err("missing --jail-bin (or --no-jail-for-test in tests)"),
+        (None, true) => {
+            if init {
+                return err("--no-jail-for-test is refused in init mode (INV-2A-5)");
+            }
+            if !jail_ro.is_empty() || !jail_exec.is_empty() || jail_ns {
+                return err("--jail-ro, --jail-exec, and --jail-namespaces need --jail-bin");
+            }
+            if mem_mb.is_some() || jvm_mem_mb.is_some() {
+                return err("--mem-mb and --jvm-mem-mb need --jail-bin");
+            }
+            Launch::DirectForTest
+        }
+        (Some(bin), false) => {
+            let mut j = JailConfig::new(WorkerCmd::new(bin));
+            // Workers read the sample; it is always a read-only path.
+            if let Some(dev) = init_opts.as_ref().and_then(|i| i.sample_dev.clone()) {
+                j.ro.push(dev);
+            }
+            for p in jail_ro {
+                if !j.ro.contains(&p) {
+                    j.ro.push(p);
+                }
+            }
+            j.exec = jail_exec;
+            j.namespaces = jail_ns;
+            j.strict_mem_mb = mem_mb.unwrap_or(DEFAULT_STRICT_MEM_MB);
+            j.jvm_mem_mb = jvm_mem_mb.unwrap_or(DEFAULT_JVM_MEM_MB);
+            Launch::Jail(j)
+        }
+    };
+
+    let mut config = Config::new(zone, launch);
+    for (kind, p) in WorkerKind::ALL.into_iter().zip(workers) {
+        if let Some(p) = p {
+            if kind.zone() != zone {
+                return err(format!(
+                    "--{}: not served in zone {}",
+                    kind.name(),
+                    zone.as_str()
+                ));
+            }
+            config.set_worker(kind, WorkerCmd::new(p));
+        }
+    }
+    if let Some(s) = scratch {
+        config.scratch = s;
+    }
+    if let Some(t) = timeout_s {
+        config.timeout = Duration::from_secs(t);
+    }
+    if let Some(m) = max_req {
+        config.max_request_bytes = usize::try_from(m)
+            .unwrap_or(usize::MAX)
+            .min(lyse_proto::wire::MAX_FRAME_LEN);
+    }
+
+    Ok(Cli::Run {
+        config: Box::new(config),
+        transport,
+        init: init_opts,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(args: &[&str]) -> Result<Cli, UsageError> {
+        parse(args.iter().map(OsString::from), false)
+    }
+
+    fn run(cli: Cli) -> (Config, TransportSpec, Option<InitOpts>) {
+        match cli {
+            Cli::Run {
+                config,
+                transport,
+                init,
+            } => (*config, transport, init),
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn analysis_with_jail_and_socket_fd() {
+        let (c, t, init) = run(p(&[
+            "--zone",
+            "2a",
+            "--socket-fd",
+            "3",
+            "--jail-bin",
+            "/bin/lyse-jail",
+            "--w-native",
+            "/bin/w-native",
+            "--w-kuna",
+            "/bin/w-kuna",
+            "--jail-ro",
+            "/sample",
+            "--jail-namespaces",
+            "--timeout-s",
+            "30",
+        ])
+        .unwrap());
+        assert_eq!(t, TransportSpec::SocketFd(3));
+        assert!(init.is_none());
+        assert_eq!(c.zone, Zone::Analysis);
+        assert_eq!(c.timeout, Duration::from_secs(30));
+        assert_eq!(
+            c.worker(WorkerKind::Native).unwrap().program,
+            PathBuf::from("/bin/w-native")
+        );
+        assert!(c.worker(WorkerKind::Ghidra).is_none());
+        let Launch::Jail(j) = c.launch else {
+            panic!("expected jail")
+        };
+        assert_eq!(j.launcher.program, PathBuf::from("/bin/lyse-jail"));
+        assert_eq!(j.ro, vec![PathBuf::from("/sample")]);
+        assert!(j.namespaces);
+        assert_eq!(j.strict_mem_mb, DEFAULT_STRICT_MEM_MB);
+    }
+
+    #[test]
+    fn pid1_defaults_to_vsock_and_checks_sample() {
+        let args = ["--zone", "2b", "--jail-bin", "/j", "--w-verify", "/v"];
+        let (c, t, init) = run(parse(args.iter().map(OsString::from), true).unwrap());
+        assert_eq!(
+            t,
+            TransportSpec::Vsock {
+                cid: VMADDR_CID_HOST,
+                port: DEFAULT_VSOCK_PORT
+            }
+        );
+        let init = init.unwrap();
+        assert_eq!(init.scratch_mb, DEFAULT_SCRATCH_MB);
+        assert_eq!(init.sample_dev, Some(PathBuf::from(DEFAULT_SAMPLE_DEV)));
+        let Launch::Jail(j) = c.launch else {
+            panic!("expected jail")
+        };
+        assert_eq!(j.ro, vec![PathBuf::from(DEFAULT_SAMPLE_DEV)]);
+    }
+
+    #[test]
+    fn init_options() {
+        let (_, t, init) = run(p(&[
+            "--zone",
+            "2a",
+            "--init",
+            "--jail-bin",
+            "/j",
+            "--vsock-port",
+            "6000",
+            "--scratch-mb",
+            "64",
+            "--no-sample-dev",
+        ])
+        .unwrap());
+        assert_eq!(
+            t,
+            TransportSpec::Vsock {
+                cid: VMADDR_CID_HOST,
+                port: 6000
+            }
+        );
+        assert_eq!(
+            init,
+            Some(InitOpts {
+                scratch_mb: 64,
+                sample_dev: None
+            })
+        );
+    }
+
+    #[test]
+    fn fails_closed() {
+        let base = ["--zone", "2a", "--unix-sock", "/s"];
+        let with = |extra: &[&str]| {
+            let mut v: Vec<&str> = base.to_vec();
+            v.extend_from_slice(extra);
+            p(&v)
+        };
+        // No launch mode: the jail is never implicitly off.
+        assert!(with(&[]).is_err());
+        assert!(with(&["--jail-bin", "/j", "--no-jail-for-test"]).is_err());
+        assert!(with(&["--no-jail-for-test", "--init"]).is_err());
+        assert!(with(&["--no-jail-for-test", "--jail-ro", "/x"]).is_err());
+        assert!(with(&["--no-jail-for-test", "--mem-mb", "10"]).is_err());
+        assert!(with(&["--no-jail-for-test"]).is_ok());
+        // Zone mismatch for worker flags.
+        assert!(with(&["--no-jail-for-test", "--w-verify", "/v"]).is_err());
+        assert!(
+            p(&[
+                "--zone",
+                "2b",
+                "--unix-sock",
+                "/s",
+                "--no-jail-for-test",
+                "--w-native",
+                "/n"
+            ])
+            .is_err()
+        );
+        // Transports are exclusive and required outside init.
+        assert!(with(&["--no-jail-for-test", "--socket-fd", "3"]).is_err());
+        assert!(p(&["--zone", "2a", "--no-jail-for-test"]).is_err());
+        // Init-only options.
+        assert!(with(&["--no-jail-for-test", "--scratch-mb", "5"]).is_err());
+        // Bad values.
+        assert!(with(&["--no-jail-for-test", "--timeout-s", "0"]).is_err());
+        assert!(with(&["--no-jail-for-test", "--timeout-s", "x"]).is_err());
+        assert!(p(&["--zone", "2c"]).is_err());
+        assert!(p(&["--unix-sock", "/s", "--no-jail-for-test"]).is_err());
+        assert!(p(&["--zone", "2a", "--socket-fd", "-1", "--no-jail-for-test"]).is_err());
+        assert!(with(&["--no-jail-for-test", "--bogus"]).is_err());
+        assert!(with(&["--no-jail-for-test", "--zone", "2a"]).is_err());
+    }
+
+    #[test]
+    fn help_and_version() {
+        assert_eq!(p(&["--help"]).unwrap(), Cli::Help);
+        assert_eq!(p(&["-V"]).unwrap(), Cli::Version);
+    }
+
+    #[test]
+    fn routing_table() {
+        use lyse_proto::id::{BinarySha256, SliceId, SliceSha256};
+        let s = SliceSha256::digest(b"s");
+        let reqs = [
+            (
+                WorkerRequest::SliceScan {
+                    binary_sha256: BinarySha256::digest(b"b"),
+                    file_size: 1,
+                },
+                WorkerKind::Native,
+            ),
+            (
+                WorkerRequest::AnalyzeT0T1 {
+                    slice_sha256: s,
+                    slice_id: SliceId::Thin,
+                    slice_offset: 0,
+                    slice_len: 1,
+                },
+                WorkerKind::Native,
+            ),
+            (
+                WorkerRequest::DecompileT2 {
+                    slice_sha256: s,
+                    entry_va: 1,
+                },
+                WorkerKind::Kuna,
+            ),
+            (
+                WorkerRequest::DecompileT3 {
+                    slice_sha256: s,
+                    entry_va: 1,
+                },
+                WorkerKind::Ghidra,
+            ),
+        ];
+        for (r, k) in reqs {
+            assert_eq!(WorkerKind::for_request(&r), k);
+        }
+        assert_eq!(WorkerKind::Native.profile(), Some(JailProfile::StrictRust));
+        assert_eq!(WorkerKind::Kuna.profile(), Some(JailProfile::StrictRust));
+        assert_eq!(
+            WorkerKind::Ghidra.profile(),
+            Some(JailProfile::JvmDecompiler)
+        );
+        assert_eq!(WorkerKind::Verify.profile(), None);
+    }
+}

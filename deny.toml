@@ -1,0 +1,198 @@
+# cargo-deny policy for both lyse Cargo workspaces (root host workspace and `guest/`).
+#
+# Normative source: docs/ARCHITECTURE.md section 2.
+#   INV-LIC-2  [licenses] allow is exactly the nine SPDX expressions below
+#              (docs/adr/0001-apache-llvm-exception.md added the ninth).
+#   INV-LIC-7  [bans] deny lists every permanently banned crate.
+#   Sources    crates.io only, plus an explicit allowlist of git repositories
+#              that must be pinned to an exact revision.
+#
+# Run against both lockfiles (this is what `just check-deps` and
+# `just license-audit` do):
+#   cargo deny --manifest-path Cargo.toml       check --config deny.toml licenses bans sources
+#   cargo deny --manifest-path guest/Cargo.toml check --config deny.toml licenses bans sources
+#
+# Schema: cargo-deny 0.20.x.
+
+[graph]
+# Host platforms (root workspace) and guest platforms (`guest/` workspace).
+# Platform-specific dependencies for any other target are ignored.
+targets = [
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+]
+# Check the union of every feature, so an optional dependency cannot slip
+# past the policy.
+all-features = true
+
+[output]
+feature-depth = 1
+
+[advisories]
+# Advisory checks are not part of the INV-LIC-2 gate (`licenses bans sources`).
+# They run separately with `cargo deny check advisories` when the network is
+# available.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# INV-LIC-2. Exactly these expressions, and no others. Do not add exceptions
+# here; a dependency that needs one is rejected. "Apache-2.0 WITH
+# LLVM-exception" is allowed by docs/adr/0001-apache-llvm-exception.md
+# (icicle-vm -> icicle-jit -> cranelift, regalloc2, wasmtime, target-lexicon).
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Unicode-3.0", "Zlib", "Apache-2.0 WITH LLVM-exception"]
+confidence-threshold = 0.93
+exceptions = []
+# The allowlist is shared by both workspaces; one of them may not use every
+# identifier.
+unused-allowed-license = "allow"
+
+# icicle-emu at the pinned rev ee87d6c09ea525b8fb3a18d1524dc0604bbe243a.
+# Its crates declare no `license` field. The repository root holds
+# LICENCE-MIT (MIT, "Copyright (c) 2023 Cyber Security Research Centre
+# Limited") and LICENCE-APACHE (Apache-2.0 terms, verbatim), and README.md
+# says "Icicle is dual-licensed under either: MIT License OR Apache License,
+# Version 2.0". Reviewed rows are in licenses/audit.tsv (INV-LIC-3). The hashes
+# pin the exact files, so a license change upstream fails this check.
+
+[[licenses.clarify]]
+crate = "icicle-cpu"
+expression = "MIT OR Apache-2.0"
+license-files = [
+    { path = "../LICENCE-MIT", hash = 0x67db8b5c },
+    { path = "../LICENCE-APACHE", hash = 0x93af6f0d },
+]
+
+[[licenses.clarify]]
+crate = "icicle-jit"
+expression = "MIT OR Apache-2.0"
+license-files = [
+    { path = "../LICENCE-MIT", hash = 0x67db8b5c },
+    { path = "../LICENCE-APACHE", hash = 0x93af6f0d },
+]
+
+[[licenses.clarify]]
+crate = "icicle-linux"
+expression = "MIT OR Apache-2.0"
+license-files = [
+    { path = "../LICENCE-MIT", hash = 0x67db8b5c },
+    { path = "../LICENCE-APACHE", hash = 0x93af6f0d },
+]
+
+[[licenses.clarify]]
+crate = "icicle-mem"
+expression = "MIT OR Apache-2.0"
+license-files = [
+    { path = "../LICENCE-MIT", hash = 0x67db8b5c },
+    { path = "../LICENCE-APACHE", hash = 0x93af6f0d },
+]
+
+[[licenses.clarify]]
+crate = "icicle-vm"
+expression = "MIT OR Apache-2.0"
+license-files = [
+    { path = "../LICENCE-MIT", hash = 0x67db8b5c },
+    { path = "../LICENCE-APACHE", hash = 0x93af6f0d },
+]
+
+[[licenses.clarify]]
+crate = "pcode"
+expression = "MIT OR Apache-2.0"
+license-files = [
+    { path = "../../LICENCE-MIT", hash = 0x67db8b5c },
+    { path = "../../LICENCE-APACHE", hash = 0x93af6f0d },
+]
+
+[[licenses.clarify]]
+crate = "sleigh-compile"
+expression = "MIT OR Apache-2.0"
+license-files = [
+    { path = "../../LICENCE-MIT", hash = 0x67db8b5c },
+    { path = "../../LICENCE-APACHE", hash = 0x93af6f0d },
+]
+
+[[licenses.clarify]]
+crate = "sleigh-parse"
+expression = "MIT OR Apache-2.0"
+license-files = [
+    { path = "../../LICENCE-MIT", hash = 0x67db8b5c },
+    { path = "../../LICENCE-APACHE", hash = 0x93af6f0d },
+]
+
+[[licenses.clarify]]
+crate = "sleigh-runtime"
+expression = "MIT OR Apache-2.0"
+license-files = [
+    { path = "../../LICENCE-MIT", hash = 0x67db8b5c },
+    { path = "../../LICENCE-APACHE", hash = 0x93af6f0d },
+]
+
+[licenses.private]
+# The workspace members are `publish = false` and licensed under FSL-1.1-ALv2
+# through the repository root LICENSE (INV-LIC-1,
+# docs/adr/0003-fsl-1.1-alv2.md). cargo-deny skips `publish = false` crates
+# here, and scripts/license-audit.py (check "lic2") enforces that no resolved
+# dependency outside the root and `guest/` workspaces has `publish = false` or
+# `source = null`, and that `registries` and `ignore-sources` stay empty.
+# INV-LIC-1 itself is enforced by scripts/license-audit.py (check "lic1").
+ignore = true
+registries = []
+ignore-sources = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies between workspace members (for example guest crates that
+# use `lyse-proto` from the root workspace) are not wildcard dependencies.
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+# INV-LIC-7 and the "Banned, skipped, or dead items" list in docs/SOTA-STACK.md.
+deny = [
+    # License or provenance bans (ARCHITECTURE.md 2.5).
+    { crate = "unicorn-engine", reason = "GPL-2.0-only and would link into core (ARCHITECTURE.md 2.5)" },
+    { crate = "il2cpp_dumper", reason = "crates.io says MIT, upstream repository says GPL-3.0 (ARCHITECTURE.md 2.5)" },
+    { crate = "hakoniwa", reason = "LGPL" },
+    { crate = "dotnetdll", reason = "GPL-3.0" },
+    { crate = "smali", reason = "GPL-3.0" },
+    { crate = "apple-codesign", reason = "MPL-2.0; use the clean-room SuperBlob reader in w-native" },
+    { crate = "fdt", reason = "MPL-2.0; use vm-fdt" },
+    # Build or maintenance traps.
+    { crate = "lief", reason = "build.rs downloads C++ libraries over TLS; breaks offline Nix builds (INV-NIX-1)" },
+    { crate = "frida-rust", reason = "lags frida core, hang bugs, auto-download breaks Nix" },
+    { crate = "goblin", reason = "redundant with `object`" },
+    { crate = "framehop", reason = "live unwinder; use gimli + macho-unwind-info" },
+    { crate = "bolero", reason = "redundant with proptest" },
+    { crate = "libsla", reason = "redundant fourth SLEIGH stack; icicle-vm is the SLEIGH engine" },
+    { crate = "sleigh-config", reason = "redundant fourth SLEIGH stack; icicle-vm is the SLEIGH engine" },
+    { crate = "binwalk", reason = "stalled on crates.io since 2024-10" },
+    # Dead crates.
+    { crate = "pdb", reason = "dead at 0.8.0; use pdb2 in the Wave 2 PE worker" },
+    { crate = "abxml", reason = "dead" },
+    { crate = "dex", reason = "dead" },
+    { crate = "pelite", reason = "dead" },
+    { crate = "bad64", reason = "dead" },
+]
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Every git dependency must name an exact commit with `rev = "<sha>"`.
+required-git-spec = "rev"
+# Explicit git allowlist. Each entry needs a recorded reason and an
+# INV-LIC-3 row in licenses/audit.tsv for the pinned revision.
+allow-git = [
+    # icicle-vm (w-verify, Step 6): no crates.io release; pinned commit.
+    "https://github.com/icicle-emu/icicle-emu",
+]
+# An allowlisted source that no crate uses yet (icicle-vm before Step 6) is
+# not an error.
+unused-allowed-source = "allow"

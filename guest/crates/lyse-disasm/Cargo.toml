@@ -1,0 +1,13 @@
+[package]
+name = "lyse-disasm"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+description = "lyse T1 engine: disassembly, function boundaries, basic blocks, xrefs, and fn_content_hash v1"
+publish = false
+
+[dependencies]
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
+yaxpeax-arm = { version = "0.5", default-features = false, features = ["std"] }
+yaxpeax-arch = { version = "0.3", default-features = false, features = ["std"] }
+sha2 = { version = "0.10", default-features = false }

@@ -1,0 +1,21 @@
+[package]
+name = "lyse-bench"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+description = "lyse gate suites: synthetic perf state, unique-marker leak suite, forgery suite, and the three-arm evaluation harness"
+
+[[bin]]
+name = "lyse-bench"
+path = "src/main.rs"
+
+[dependencies]
+lyse-proto = { path = "../lyse-proto" }
+lyse-frame = { path = "../lyse-frame" }
+lyse-render = { path = "../lyse-render" }
+lyse-trust = { path = "../lyse-trust" }
+rusqlite = { version = "0.43", default-features = false }
+ed25519-dalek = { version = "3.0.0", default-features = false }
+lexopt = "0.3"
+libc = "0.2"

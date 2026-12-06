@@ -1,0 +1,25 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! `w-verify`: Zone 2B ephemeral verification worker for `lyse`.
+//!
+//! Implements Clean-room component #1 (`docs/ARCHITECTURE.md` §5.6, §7, §8.3):
+//! - Slice extraction and `fn_content_hash` v1 recomputation via `lyse-disasm` (`INV-2B-7`)
+//! - `bytes` mode for `const` and `impl` claims (`§7.4`)
+//! - 3-process candidate isolation (`harness`, `target-emu`, `candidate-emu`) (`INV-2B-5`, `INV-2B-6`)
+//! - `proptest` HMAC-seeded 1,024-case + boundary differential `equiv` checking (`§7.3`)
+//! - Stingy failure feedback (`INV-ATT-5`)
+
+pub mod abi;
+pub mod binary;
+pub mod bytes_mode;
+pub mod compile;
+pub mod coordinator;
+pub mod emu;
+pub mod harness;
+pub mod ipc;
+
+pub use coordinator::{
+    DEFAULT_INSN_BUDGET, VerifierConfig, VerifyError, VerifyRequest,
+    default_sleigh_processors_dir, run_verify_check,
+};
+pub use ipc::EmuRole;

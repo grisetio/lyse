@@ -1,0 +1,77 @@
+# Reference hosts for the performance gates (ARCHITECTURE.md 3.9).
+#
+# One reference host per supported host platform. G-READ and G-ACK are
+# gated on these machines; numbers from any other machine are reported only.
+# `scripts/perf-gate.py` matches the current machine against this file by
+# `nix_system` and `cpu`.
+#
+# status: "reference"   the machine whose numbers gate the step
+#         "placeholder" a platform whose reference machine is not chosen yet;
+#                       the gate for that platform cannot pass until it is
+
+schema_version = 1
+
+# Gate thresholds and method. Changing a threshold needs change control
+# (ARCHITECTURE.md header); the method may be tuned.
+[gates.G-READ]
+scope = "view, q, mem, status on warm published data; q runs tests/perf/queries.sql"
+p50_ms_max = 5.0
+hyperfine = ["-N", "--warmup", "20", "--runs", "200"]
+
+[gates.G-ACK]
+scope = "open, claim, check, and the miss dispatch of view against a warm lysed"
+p50_ms_max = 15.0
+hyperfine = ["-N", "--warmup", "20", "--runs", "200"]
+
+[gates.cold]
+scope = "first execution after boot; first request that socket-activates lysed"
+reported_only = true
+hyperfine = ["-N", "--runs", "1"]
+
+[[host]]
+id = "macos-arm64-m4pro"
+platform = "macos-arm64"
+nix_system = "aarch64-darwin"
+status = "reference"
+cpu = "Apple M4 Pro"            # sysctl -n machdep.cpu.brand_string
+cores = 12                      # sysctl -n hw.ncpu
+performance_cores = 8           # hw.perflevel0.physicalcpu
+efficiency_cores = 4            # hw.perflevel1.physicalcpu
+memory_gib = 24                 # hw.memsize
+storage = "internal SSD (Apple Fabric)"
+os = "macOS 27.2.1 (26B131)"    # sw_vers
+kernel = "Darwin 27.2.0"        # uname -r
+nix = "2.35.3"
+nixpkgs_rev = "31ecbaca1bdefa45dffc409f0250bd8039ea0010"
+recorded = 2026-12-05
+notes = "Primary development machine. Hypervisor.framework available (kern.hv_support = 1)."
+
+[[host]]
+id = "linux-arm64-reference"
+platform = "linux-arm64"
+nix_system = "aarch64-linux"
+status = "placeholder"
+cpu = "TBD"
+cores = 0
+memory_gib = 0
+storage = "TBD"
+os = "TBD"
+kernel = "TBD"
+nix = "TBD"
+nixpkgs_rev = "31ecbaca1bdefa45dffc409f0250bd8039ea0010"
+notes = "Needs /dev/kvm for the microvm-strict tier. Candidate: the aarch64-linux Nix builder, if it is dedicated hardware rather than a shared VM."
+
+[[host]]
+id = "linux-x86_64-reference"
+platform = "linux-x86_64"
+nix_system = "x86_64-linux"
+status = "placeholder"
+cpu = "TBD"
+cores = 0
+memory_gib = 0
+storage = "TBD"
+os = "TBD"
+kernel = "TBD"
+nix = "TBD"
+nixpkgs_rev = "31ecbaca1bdefa45dffc409f0250bd8039ea0010"
+notes = "Needs /dev/kvm for the microvm-strict tier."

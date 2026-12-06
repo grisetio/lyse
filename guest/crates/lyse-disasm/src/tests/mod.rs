@@ -1,0 +1,6 @@
+mod asm;
+mod boundaries;
+mod decode_arm64;
+mod decode_x86;
+mod fp_simd;
+mod hash;

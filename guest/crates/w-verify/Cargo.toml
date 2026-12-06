@@ -1,0 +1,29 @@
+[package]
+name = "w-verify"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+description = "lyse Zone 2B ephemeral verification worker: icicle-vm loader, ABI/stub harness, 3-process candidate isolation, and bytes/equiv checks"
+publish = false
+
+[lib]
+name = "w_verify"
+path = "src/lib.rs"
+
+[[bin]]
+name = "w-verify"
+path = "src/main.rs"
+
+[[test]]
+name = "e2e"
+path = "src/tests/e2e.rs"
+
+[dependencies]
+lyse-proto = { path = "../../../crates/lyse-proto" }
+lyse-disasm = { path = "../lyse-disasm" }
+lyse-jail = { path = "../lyse-jail" }
+icicle-vm = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
+pcode = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a" }
+object = { version = "0.41", default-features = false, features = ["read", "std"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+libc = "0.2"

@@ -1,0 +1,10 @@
+[package]
+name = "lyse-proto"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+description = "Closed wire protocol, token IR, canonical identities, claims, attestations, and capability matrix for lyse"
+
+[dependencies]
+libc = "0.2"

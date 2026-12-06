@@ -1,0 +1,111 @@
+;; macOS Seatbelt profile for lyse-vmm (INV-VMM-2).
+;;
+;; Denies everything by default. Denies all IP networking and all unrelated
+;; host filesystem paths. Grants only:
+;;   - Execution of the VMM binary itself (when launched via sandbox-exec)
+;;   - Read/map access to Apple system libraries, Hypervisor.framework,
+;;     and the explicit libkrun/libiconv Nix store directories
+;;   - Read-only access to the explicit guest kernel and initramfs/image files
+;;   - Outbound connection to the single Unix domain socket mapped to vsock
+;;   - Hypervisor.framework kernel/IOKit/mach primitives discovered empirically
+;;
+;; Required sandbox-exec -D parameters:
+;;   VMM_BIN        Absolute path to the lyse-vmm (or spike) executable
+;;   LIBKRUN_DIR    Absolute path to libkrun Nix store directory
+;;   LIBICONV_DIR   Absolute path to libiconv Nix store directory
+;;   KERNEL_PATH    Absolute path to guest kernel file
+;;   VSOCK_SOCK     Absolute path to the single host Unix socket for vsock
+;;
+;; Optional sandbox-exec -D parameters (only allowed when provided):
+;;   INITRAMFS_PATH Absolute path to guest initramfs
+;;   ROOT_DISK_PATH Absolute path to read-only guest root disk image
+;;   SAMPLE_PATH    Absolute path to read-only target sample file
+
+(version 1)
+
+(deny default)
+
+;; Allow launching the VMM binary itself and self-inspection.
+(allow process-exec (literal (param "VMM_BIN")))
+(allow process-info-pidinfo (target self))
+(allow process-info-rusage (target self))
+(allow signal (target self))
+(allow mach-task-name (target self))
+
+;; Minimal sysctl reads used by libSystem, Rust std, libkrun, and Hypervisor.framework.
+(allow sysctl-read)
+
+;; Dynamic linker (dyld / libignition cryptex shared cache), system libraries,
+;; and Hypervisor.framework.
+(allow file-read-data
+    (literal "/")
+)
+
+(allow file-read-metadata
+    (literal "/")
+    (literal "/System")
+    (literal "/System/Library")
+    (literal "/System/Cryptexes")
+    (literal "/System/Volumes")
+    (literal "/System/Volumes/Preboot")
+    (literal "/System/Volumes/Preboot/Cryptexes")
+    (literal "/System/Volumes/Preboot/Cryptexes/Incoming")
+    (literal "/usr")
+    (literal "/dev")
+    (literal "/nix")
+    (literal "/nix/store")
+)
+
+(allow file-read*
+    (subpath "/usr/lib")
+    (subpath "/System/Library/Frameworks")
+    (subpath "/System/Library/PrivateFrameworks")
+    (subpath "/System/Library/Dyld")
+    (subpath "/System/Cryptexes/OS")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS")
+    (subpath "/System/Volumes/Preboot/Cryptexes/Incoming/OS")
+    (literal "/dev/null")
+    (literal "/dev/random")
+    (literal "/dev/urandom")
+    (literal (param "VMM_BIN"))
+    (subpath (param "LIBKRUN_DIR"))
+    (subpath (param "LIBICONV_DIR"))
+    (literal (param "KERNEL_PATH"))
+)
+
+;; Inherited file descriptors (/dev/fd/*) cannot open arbitrary paths; xnu
+;; enforces existing FD permissions.
+(allow file-read-data file-read-metadata
+    (subpath "/dev/fd")
+)
+
+;; Optional read-only guest payload files (initramfs, root image, sample).
+(when (param "INITRAMFS_PATH")
+    (allow file-read* (literal (param "INITRAMFS_PATH"))))
+(when (param "ROOT_DISK_PATH")
+    (allow file-read* (literal (param "ROOT_DISK_PATH"))))
+(when (param "SAMPLE_PATH")
+    (allow file-read* (literal (param "SAMPLE_PATH"))))
+
+(allow file-map-executable
+    (subpath "/usr/lib")
+    (subpath "/System/Library/Frameworks")
+    (subpath "/System/Library/PrivateFrameworks")
+    (subpath "/System/Library/Dyld")
+    (subpath "/System/Cryptexes/OS")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS")
+    (subpath "/System/Volumes/Preboot/Cryptexes/Incoming/OS")
+    (literal (param "VMM_BIN"))
+    (subpath (param "LIBKRUN_DIR"))
+    (subpath (param "LIBICONV_DIR"))
+)
+
+;; Allow writing to /dev/null (e.g. stdio redirection) without granting general writes.
+(allow file-write-data (literal "/dev/null"))
+
+;; Allow connecting ONLY to the single Unix domain socket owned by the host daemon.
+;; All IP networking (AF_INET / AF_INET6) and all other Unix sockets remain denied.
+(allow network-outbound
+    (local unix-socket (literal (param "VSOCK_SOCK")))
+)
+(allow file-read-metadata (literal (param "VSOCK_SOCK")))

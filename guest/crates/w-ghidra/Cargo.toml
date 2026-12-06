@@ -1,0 +1,19 @@
+[package]
+name = "w-ghidra"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+description = "lyse T3 adapter: headless Ghidra JSON-RPC session and closed Token IR translator"
+publish = false
+
+[lib]
+name = "w_ghidra"
+path = "src/lib.rs"
+
+[[bin]]
+name = "w-ghidra"
+path = "src/main.rs"
+
+# Only lyse-proto: w-ghidra adds zero third-party crates to guest/Cargo.lock.
+[dependencies]
+lyse-proto = { path = "../../../crates/lyse-proto" }

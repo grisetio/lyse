@@ -1,0 +1,101 @@
+#![forbid(unsafe_code)]
+
+//! `lyse` — fast, read-direct 8-verb CLI for agent-native reverse engineering (§3.1–§3.9).
+
+mod attest;
+mod cmds;
+mod daemon;
+mod db;
+mod env;
+mod error;
+mod output;
+
+use std::io::{self, Write};
+
+use lexopt::prelude::*;
+use lyse_proto::exit_code::ExitCode;
+
+use crate::error::CliError;
+
+const USAGE: &str = "\
+lyse 0.1.0 — agent-native reverse engineering CLI
+
+USAGE:
+  lyse [--ws <slice_sha256_prefix>] <verb> [args...]
+
+VERBS:
+  open   <path> [--wait] [--timeout <s>]
+  view   <0xVA|idx/NAME|claim@ID|att@ID|str@...|sym@...> [--c|--asm] [--wait] [--timeout <s>] [--verify] [--max-bytes <n>]
+  q      '<sql>' [--verify]
+  mem    <va> [len] [--ascii] [--max-bytes <n>]
+  claim  <name|sig|type|const|impl|note> <0xVA> <value> | --retract <id> [--propose-human] [--base-rev <n>] [--wait] [--timeout <s>]
+  check  <claim_id> --mode bytes|equiv [--wait] [--timeout <s>]
+  run    ... (unsupported in Wave 1)
+  status [job_id] [--verify]
+";
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(code) => code.into(),
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "{}", err.message);
+            err.code.into()
+        }
+    }
+}
+
+fn run() -> Result<ExitCode, CliError> {
+    let mut parser = lexopt::Parser::from_env();
+    let mut ws_flag: Option<String> = None;
+
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
+    {
+        match arg {
+            Short('h') | Long("help") => {
+                let _ = io::stdout().write_all(USAGE.as_bytes());
+                return Ok(ExitCode::Success);
+            }
+            Short('V') | Long("version") => {
+                println!("lyse {}", env!("CARGO_PKG_VERSION"));
+                return Ok(ExitCode::Success);
+            }
+            Long("ws") => {
+                let v = parser
+                    .value()
+                    .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
+                    .string()
+                    .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?;
+                ws_flag = Some(v);
+            }
+            Value(val) => {
+                let verb = val
+                    .into_string()
+                    .map_err(|_| CliError::usage("E_INVALID_REQUEST: non-UTF-8 verb"))?;
+                return match verb.as_str() {
+                    "open" => cmds::open::execute(&mut parser, &mut ws_flag),
+                    "view" => cmds::view::execute(&mut parser, &mut ws_flag),
+                    "q" => cmds::query::execute(&mut parser, &mut ws_flag),
+                    "mem" => cmds::mem::execute(&mut parser, &mut ws_flag),
+                    "claim" => cmds::claim::execute(&mut parser, &mut ws_flag),
+                    "check" => cmds::check::execute(&mut parser, &mut ws_flag),
+                    "run" => cmds::run::execute(&mut parser, &mut ws_flag),
+                    "status" => cmds::status::execute(&mut parser, &mut ws_flag),
+                    _ => Err(CliError::usage(format!(
+                        "E_INVALID_REQUEST: unknown verb '{verb}' (expected open|view|q|mem|claim|check|run|status)"
+                    ))),
+                };
+            }
+            _ => {
+                return Err(CliError::usage(format!(
+                    "E_INVALID_REQUEST: unexpected argument: {}",
+                    arg.unexpected()
+                )));
+            }
+        }
+    }
+
+    let _ = io::stderr().write_all(USAGE.as_bytes());
+    Ok(ExitCode::UsageError)
+}

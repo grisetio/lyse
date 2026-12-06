@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/lyse-jail",
+    "crates/lyse-guest",
+    "crates/lyse-disasm",
+    "crates/w-native",
+    "crates/w-kuna",
+    "crates/w-verify",
+    "crates/w-ghidra",
+]
+default-members = [
+    "crates/lyse-jail",
+    "crates/lyse-guest",
+    "crates/w-native",
+    "crates/w-kuna",
+    "crates/w-verify",
+    "crates/w-ghidra",
+]

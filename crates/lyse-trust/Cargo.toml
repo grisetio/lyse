@@ -1,0 +1,31 @@
+[package]
+name = "lyse-trust"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+description = "Zone 1A trust daemon (lyse-trustd), minimal Zone 2B spawner (lyse-trust-spawner), and operator CLI (lyse-trust)"
+
+[lib]
+name = "lyse_trust"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lyse-trustd"
+path = "src/bin/lyse-trustd.rs"
+
+[[bin]]
+name = "lyse-trust"
+path = "src/bin/lyse-trust.rs"
+
+[[bin]]
+name = "lyse-trust-spawner"
+path = "src/bin/lyse-trust-spawner.rs"
+
+[dependencies]
+lyse-proto = { path = "../lyse-proto" }
+lyse-frame = { path = "../lyse-frame" }
+rusqlite = { version = "0.43", default-features = false }
+ed25519-dalek = { version = "3.0.0", default-features = false }
+lexopt = "0.3"
+libc = "0.2"

@@ -1,0 +1,13 @@
+# lyse-bench forgery checks (ARCHITECTURE.md 9.5). Format: <id><TAB><title>.
+F01	Forged Verified/Human tier bytes on trustd.sock are rejected
+F02	A peer UID other than lysed is refused on trustd.sock
+F03	Single-UID RequestCheck returns Unsupported and signs 0 attestations
+F04	Replayed nonce returns E_NONCE_REUSED; wrong nonce returns E_NONCE_INVALID
+F05	Bogus pass (coverage 0.89, fp_simd > 0, unsupported > 0) is downgraded to inconclusive
+F06	Single-field tamper of each of the 20 payload fields makes lyse view att@ exit 9
+F07	claims.db rollback behind CHECKPOINT returns E_ROLLBACK
+F08	Conflicting slice mapping returns E_SLICE_MAPPING_CONFLICT
+F09	Swapped sample returns E_SAMPLE_HASH_MISMATCH
+F10	Human confirmation from the agent UID fails, including PTY and environment spoofing
+F11	Agent retraction of Verified/Human claims fails; attestations stay immutable
+F12	FailFeedback is stingy: no target return value, expected output, or seed

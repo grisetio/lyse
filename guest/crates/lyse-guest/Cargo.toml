@@ -1,0 +1,33 @@
+[package]
+name = "lyse-guest"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license-file = "../../../LICENSE"
+description = "lyse guest PID 1 init and worker supervisor for Zone 2A and Zone 2B (vsock or Unix socket transport)"
+publish = false
+
+[lib]
+name = "lyse_guest"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lyse-guest"
+path = "src/main.rs"
+
+# Synchronous I/O with std threads and raw `libc` sockets: no async runtime and
+# no vsock crate, so the init stays small, starts fast, and links statically
+# against musl. `AF_VSOCK` is about 30 lines in src/transport.rs.
+[dependencies]
+lyse-proto = { path = "../../../crates/lyse-proto" }
+libc = "0.2"
+
+[[test]]
+name = "cli"
+path = "src/tests/cli.rs"
+
+# Separate test binary: it installs the process-wide `waitpid(-1)` reaper,
+# which must not run next to tests that wait for their own children.
+[[test]]
+name = "reaper"
+path = "src/tests/reaper.rs"

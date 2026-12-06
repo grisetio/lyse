@@ -1,0 +1,9 @@
+[package]
+name = "lyse-frame"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+description = "Untrusted target text escaping, capping, and framing for lyse (INV-RED-6)"
+
+[dependencies]

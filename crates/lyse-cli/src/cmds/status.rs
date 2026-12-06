@@ -1,0 +1,241 @@
+#![forbid(unsafe_code)]
+
+//! `lyse status [job_id] [--verify]` (§3.1, §3.2, §3.9, INV-OUT-2, INV-CAP-1).
+
+use std::fs;
+use std::io::{self, Write};
+
+use lexopt::prelude::*;
+use lyse_proto::caps::{CapabilityMatrix, HostOsIsa, SupportLevel};
+use lyse_proto::exit_code::ExitCode;
+use lyse_proto::id::JobId;
+use lyse_proto::wire::{DaemonRequest, DaemonResponse};
+
+use crate::attest::TrustVerifier;
+use crate::daemon::send_request;
+use crate::db::{
+    WorkspaceSnapshot, load_all_signed_checks, load_job_from_snapshot, open_immutable_ro,
+};
+use crate::env::LyseEnv;
+use crate::error::CliError;
+
+pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Result<ExitCode, CliError> {
+    let mut job_id_arg: Option<String> = None;
+    let mut verify = false;
+
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
+    {
+        match arg {
+            Long("ws") => {
+                let v = parser
+                    .value()
+                    .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
+                    .string()
+                    .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?;
+                *ws_flag = Some(v);
+            }
+            Long("verify") => verify = true,
+            Value(val) if job_id_arg.is_none() => {
+                let s = val
+                    .into_string()
+                    .map_err(|_| CliError::usage("E_INVALID_REQUEST: non-UTF-8 job_id"))?;
+                job_id_arg = Some(s);
+            }
+            _ => {
+                return Err(CliError::usage(format!(
+                    "E_INVALID_REQUEST: unexpected argument to `status`: {}",
+                    arg.unexpected()
+                )));
+            }
+        }
+    }
+
+    let env = LyseEnv::from_process(ws_flag.clone());
+
+    if let Some(raw_jid) = job_id_arg {
+        let job_id: JobId = raw_jid
+            .parse()
+            .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?;
+        return status_job(&env, job_id);
+    }
+
+    status_workspace(&env, verify)
+}
+
+fn status_job(env: &LyseEnv, job_id: JobId) -> Result<ExitCode, CliError> {
+    let mut out = io::stdout().lock();
+
+    // §3.9: check published `pub/jobs.db` snapshot first (read-direct, G-READ).
+    if let Some(row) = load_job_from_snapshot(&env.jobs_db(), &job_id)? {
+        writeln!(out, "job_id={}", row.job_id).map_err(io_err)?;
+        writeln!(out, "kind={}", row.kind).map_err(io_err)?;
+        if let Some(ref ws) = row.slice_sha256 {
+            writeln!(out, "slice_sha256={ws}").map_err(io_err)?;
+        }
+        writeln!(out, "state={}", row.state).map_err(io_err)?;
+        if let Some(code) = row.error_code {
+            writeln!(out, "error_code={code}").map_err(io_err)?;
+        }
+        if let Some(created) = row.created_ms {
+            writeln!(out, "created_ms={created}").map_err(io_err)?;
+        }
+        if let Some(updated) = row.updated_ms {
+            writeln!(out, "updated_ms={updated}").map_err(io_err)?;
+        }
+        if let Ok(snap) = WorkspaceSnapshot::open(env) {
+            writeln!(out, "{}", snap.manifest.format_footer()).map_err(io_err)?;
+        }
+        return Ok(ExitCode::Success);
+    }
+
+    // Fall back to `lysed.sock` if job is newer than published snapshot (§3.9).
+    let resp = send_request(&env.daemon_sock(), &DaemonRequest::JobStatus { job_id })?;
+    match resp {
+        DaemonResponse::JobStatus {
+            job_id,
+            kind,
+            state,
+            result_id,
+            error,
+        } => {
+            writeln!(out, "job_id={job_id}").map_err(io_err)?;
+            writeln!(out, "kind={kind}").map_err(io_err)?;
+            writeln!(out, "state={state}").map_err(io_err)?;
+            if let Some(rid) = result_id {
+                writeln!(out, "result_id={rid}").map_err(io_err)?;
+            }
+            if let Some(err) = error {
+                writeln!(out, "error={err}").map_err(io_err)?;
+            }
+            if let Ok(snap) = WorkspaceSnapshot::open(env) {
+                writeln!(out, "{}", snap.manifest.format_footer()).map_err(io_err)?;
+            }
+            Ok(ExitCode::Success)
+        }
+        DaemonResponse::Error(err) => Err(CliError::from_typed_error(err)),
+        DaemonResponse::Unsupported { reasons } => {
+            let rs: Vec<&str> = reasons.iter().map(|r| r.as_str()).collect();
+            Err(CliError::unsupported(format!("E_UNSUPPORTED({})", rs.join(","))))
+        }
+        DaemonResponse::JobAccepted { .. } => Err(CliError::internal(
+            "E_INTERNAL: unexpected JobAccepted response to JobStatus",
+        )),
+    }
+}
+
+fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
+    let snap = WorkspaceSnapshot::open(env)?;
+    let mut out = io::stdout().lock();
+
+    writeln!(out, "workspace={}", snap.slice_sha256).map_err(io_err)?;
+    writeln!(out, "gen={}", snap.manifest.generation).map_err(io_err)?;
+    writeln!(out, "claims_seq={}", snap.manifest.claims_seq).map_err(io_err)?;
+    writeln!(out, "tier={}", snap.manifest.tier).map_err(io_err)?;
+    writeln!(
+        out,
+        "coverage: pseudocode={}/{} asm={}/{} lib_filtered={}",
+        snap.manifest.pseudocode_fns,
+        snap.manifest.app_fns,
+        snap.manifest.asm_fns,
+        snap.manifest.app_fns,
+        snap.manifest.lib_fns
+    )
+    .map_err(io_err)?;
+
+    // Capability matrix summary from `pub/caps.tsv` (§8.1, INV-CAP-1).
+    let caps_path = env.caps_tsv();
+    if caps_path.is_file() {
+        let caps_text = fs::read_to_string(&caps_path).map_err(|_| {
+            CliError::integrity(format!(
+                "E_INTEGRITY_FAILURE: cannot read {}",
+                caps_path.display()
+            ))
+        })?;
+        let matrix = CapabilityMatrix::from_tsv(&caps_text).map_err(|e| {
+            CliError::integrity(format!("E_INTEGRITY_FAILURE: invalid pub/caps.tsv: {e}"))
+        })?;
+        let host = current_host_os_isa();
+        let mut supported = 0usize;
+        let mut degraded = 0usize;
+        let mut unsupported = 0usize;
+        let mut degraded_notes: Vec<String> = Vec::new();
+        for (k, cell) in matrix.iter() {
+            if Some(k.host) != host {
+                continue;
+            }
+            match cell.level {
+                SupportLevel::Supported => supported += 1,
+                SupportLevel::Degraded => {
+                    degraded += 1;
+                    let rs: Vec<&str> = cell.reasons.iter().map(|r| r.as_str()).collect();
+                    degraded_notes.push(format!("{}:{}({})", k.target, k.op, rs.join(",")));
+                }
+                SupportLevel::Unsupported => unsupported += 1,
+            }
+        }
+        writeln!(
+            out,
+            "caps: supported={supported} degraded={degraded} unsupported={unsupported}"
+        )
+        .map_err(io_err)?;
+        if !degraded_notes.is_empty() {
+            writeln!(out, "caps_degraded={}", degraded_notes.join(" ")).map_err(io_err)?;
+        }
+    }
+
+    // §3.2: `--verify` checks Ed25519 signatures of workspace attestations against `trust.pub`.
+    if verify {
+        let verifier = TrustVerifier::load(&env.trust_pub_path)?;
+        let claims_path = env.claims_db();
+        let mut verified_count = 0usize;
+        if claims_path.is_file() {
+            let claims_conn = open_immutable_ro(&claims_path)?;
+            let slice_str = snap.slice_sha256.to_string();
+            let checks = load_all_signed_checks(&claims_conn, Some(&slice_str))?;
+            for ck in checks {
+                let (Some(payload), Some(sig)) = (ck.payload.as_deref(), ck.signature.as_deref()) else {
+                    return Err(CliError::integrity(format!(
+                        "E_INTEGRITY_FAILURE: att@{} missing payload or signature",
+                        ck.att_id
+                    )));
+                };
+                verifier.verify_attestation(payload, sig)?;
+                verified_count += 1;
+            }
+        }
+        writeln!(out, "attestations_verified={verified_count}").map_err(io_err)?;
+    }
+
+    // INV-OUT-2 exact coverage footer.
+    writeln!(out, "{}", snap.manifest.format_footer()).map_err(io_err)?;
+    Ok(ExitCode::Success)
+}
+
+fn current_host_os_isa() -> Option<HostOsIsa> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some(HostOsIsa::MacosArm64)
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Some(HostOsIsa::LinuxArm64)
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Some(HostOsIsa::LinuxX86_64)
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        None
+    }
+}
+
+fn io_err(e: io::Error) -> CliError {
+    CliError::internal(format!("E_INTERNAL: stdout write failed: {}", e.kind()))
+}

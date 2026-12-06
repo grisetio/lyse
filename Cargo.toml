@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/lyse-proto",
+    "crates/lyse-frame",
+    "crates/lyse-render",
+    "crates/lyse-cli",
+    "crates/lyse-daemon",
+    "crates/lyse-trust",
+    "crates/lyse-vmm",
+    "crates/lyse-bench",
+]
+default-members = [
+    "crates/lyse-cli",
+    "crates/lyse-daemon",
+    "crates/lyse-trust",
+    "crates/lyse-vmm",
+    "crates/lyse-bench",
+]
+exclude = ["guest", "engines", "sidecars", "spikes"]

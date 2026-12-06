@@ -70,7 +70,7 @@ These are permanent. A proposal that needs one of them is rejected without furth
 
 ### 2.1 Root workspace crates
 
-**INV-LIC-1.** Every crate that is a member of the root workspace or the `guest/` workspace declares `license = "MIT OR Apache-2.0"`. *Test:* `just license-audit` reads `cargo metadata` for both workspaces and fails on any member with a different expression. This check is separate from the dependency check in 2.2.
+**INV-LIC-1.** Every crate that is a member of the root workspace or the `guest/` workspace declares `license-file` pointing to the repository root `LICENSE`, which holds the `FSL-1.1-ALv2` text, declares no `license` expression, and sets `publish = false`. See `docs/adr/0003-fsl-1.1-alv2.md`. *Test:* `just license-audit` reads `cargo metadata` for both workspaces and fails on any member whose `license-file` does not resolve to the root `LICENSE`, that sets `license`, or that is publishable, and it fails when the root `LICENSE` is not `FSL-1.1-ALv2`. This check is separate from the dependency check in 2.2, which INV-LIC-1 does not change.
 
 ### 2.2 Core dependency allowlist
 
@@ -78,8 +78,10 @@ These are permanent. A proposal that needs one of them is rejected without furth
 
 ```toml
 [licenses]
-allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Unicode-3.0", "Zlib"]
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Unicode-3.0", "Zlib", "Apache-2.0 WITH LLVM-exception"]
 ```
+
+`Apache-2.0 WITH LLVM-exception` was added for the Cranelift dependencies of `icicle-vm`; see `docs/adr/0001-apache-llvm-exception.md`.
 
 *Test:* `cargo deny check licenses bans sources` passes for both lockfiles.
 
@@ -425,7 +427,7 @@ Services start through launchd on macOS and systemd on Linux. Each UID is a dedi
 
 **INV-1A-3.** The signing key and the host secret are readable only by the `lyse-trust` UID. *Test:* read attempts from the agent, `lyse-daemon`, `lyse-vmm`, and `lyse-verify` UIDs fail.
 
-**Spawner.** The Zone 2B VMM runs under the UID `lyse-verify`, so that neither Zone 1B nor a compromised verifier VMM can reach the other or the key. `lyse-trustd` therefore has two processes. The main process runs as `lyse-trust`. A minimal spawner process accepts one message type from the main process, forks, switches to `lyse-verify`, sets no-new-privileges, and executes `lyse-vmm`. On Linux the spawner holds only `CAP_SETUID` and `CAP_SETGID`. On macOS it keeps root and runs under a Seatbelt profile. The spawner reads no target bytes and has no access to the key.
+**Spawner.** The Zone 2B VMM runs under the UID `lyse-verify`, so that neither Zone 1B nor a compromised verifier VMM can reach the other or the key. `lyse-trustd` therefore has two processes. The main process runs as `lyse-trust`. A minimal spawner process accepts three typed messages from the main process, `SpawnVmm`, `KillVm`, and `ProveVmm` (see `docs/adr/0002-spawner-protocol.md`), and for each VM forks, switches to `lyse-verify`, sets no-new-privileges, and executes `lyse-vmm`. On Linux the spawner holds only `CAP_SETUID` and `CAP_SETGID`. On macOS it keeps root and runs under a Seatbelt profile. The spawner reads no target bytes and has no access to the key.
 
 ### 5.4 Zone 1B: `lysed` and `lyse-vmm`
 

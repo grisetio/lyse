@@ -1,0 +1,27 @@
+[package]
+name = "lyse-daemon"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+description = "Zone 1B daemon (lysed): durable job queue, sample store, facts publication, and Zone 2A orchestration"
+
+[lib]
+name = "lyse_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lysed"
+path = "src/main.rs"
+
+[features]
+default = []
+local-guest-test = []
+
+[dependencies]
+lyse-proto = { path = "../lyse-proto" }
+lyse-render = { path = "../lyse-render" }
+lyse-vmm = { path = "../lyse-vmm" }
+rusqlite = { version = "0.43", default-features = false }
+lexopt = "0.3"
+libc = "0.2"

@@ -1,0 +1,341 @@
+//! `lysed` — Zone 1B daemon binary (`docs/ARCHITECTURE.md` §3.4–§3.9, §5.4–§5.5).
+//!
+//! Accepts a socket-activated listening FD (`LISTEN_FDS` / `LISTEN_PID`) or binds
+//! `<state>/run/lysed.sock` (`0660`), recovers interrupted `running` jobs (`INV-JOB-1`),
+//! publishes `pub/caps.tsv` (`INV-CAP-1`), and serves `lyse` CLI requests over `lysed.sock`.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use lexopt::prelude::*;
+use lyse_daemon::util::take_socket_activation_listener;
+#[cfg(any(debug_assertions, feature = "local-guest-test"))]
+use lyse_daemon::{LocalGuestConfig, LocalGuestZone2A};
+use lyse_daemon::{
+    DEFAULT_MAX_SAMPLE_BYTES, DaemonConfig, LyseDaemon, VmmZone2A, VmmZone2AConfig,
+    Zone2ATransport, default_state_dir,
+};
+use lyse_proto::id::Sha256;
+use lyse_vmm::{
+    KernelFormat, LibkrunConfig, LibkrunSandbox, ProcessJailConfig, ProcessJailedSandbox, Sandbox,
+};
+
+static SIG_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_signal(_sig: libc::c_int) {
+    SIG_STOP.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(debug_assertions, feature = "local-guest-test"))]
+const USAGE: &str = "\
+lysed 0.1.0 — Zone 1B daemon for lyse
+
+USAGE:
+  lysed [options]
+
+OPTIONS:
+  --state <dir>                    State directory (default: $LYSE_STATE or /var/db/lyse | /var/lib/lyse)
+  --sock <path>                    Unix socket path (default: <state>/run/lysed.sock)
+  --trust-sock <path>              lyse-trustd socket path (default: <state>/run/trustd.sock)
+  --backend <mode>                 Zone 2A backend: vmm | process-jail | local-guest
+  --vmm-bin <path>                 Path to lyse-vmm executable (vmm backend)
+  --seatbelt-profile <path>        Path to macOS Seatbelt profile (vmm backend)
+  --kernel <path>                  Guest kernel image path (vmm backend)
+  --kernel-format <fmt>            Kernel format: raw|elf|pe-gz|image-bz2|image-gz|image-zstd
+  --initramfs <path>               Guest initramfs path (vmm backend)
+  --rootfs <path>                  Read-only guest rootfs disk image (vmm backend)
+  --rootfs-sha256 <hex>            Recorded SHA-256 of --rootfs (INV-VMM-3)
+  --lyse-jail <path>               Path to lyse-jail binary (process-jail backend, Linux only)
+  --lyse-guest <path>              Path to lyse-guest binary (process-jail / local-guest backend)
+  --allow-local-guest-for-test     Explicit opt-in for local-guest backend (debug/test builds only)
+  --w-native <path>                Path to w-native binary (local-guest backend)
+  --w-kuna <path>                  Optional path to w-kuna binary (local-guest backend)
+  --w-ghidra <path>                Optional path to w-ghidra binary (local-guest backend)
+  --max-live-vms <n>               Maximum concurrent Zone 2A VMs/sessions (default: 4)
+  --vm-idle-secs <n>               Idle eviction timeout in seconds (default: 300)
+  --workers <n>                    Daemon worker thread count (default: 4)
+  --max-sample-bytes <n>           Maximum accepted sample size in bytes (default: 2 GiB)
+  --jobs-publish-ms <n>            jobs.db snapshot rate-limit interval in ms (default: 50)
+  --facts-publish-ms <n>           facts.db snapshot rate-limit interval in ms (default: 250)
+  --disable-bg-t3                  Disable background T3 decompilation queueing
+  -h, --help                       Show this help
+  -V, --version                    Show version
+";
+
+#[cfg(not(any(debug_assertions, feature = "local-guest-test")))]
+const USAGE: &str = "\
+lysed 0.1.0 — Zone 1B daemon for lyse
+
+USAGE:
+  lysed [options]
+
+OPTIONS:
+  --state <dir>              State directory (default: $LYSE_STATE or /var/db/lyse | /var/lib/lyse)
+  --sock <path>              Unix socket path (default: <state>/run/lysed.sock)
+  --trust-sock <path>        lyse-trustd socket path (default: <state>/run/trustd.sock)
+  --backend <mode>           Zone 2A backend: vmm | process-jail
+  --vmm-bin <path>           Path to lyse-vmm executable (required for vmm backend)
+  --seatbelt-profile <path>  Path to macOS Seatbelt profile (vmm backend)
+  --kernel <path>            Guest kernel image path (required for vmm backend)
+  --kernel-format <fmt>      Kernel format: raw|elf|pe-gz|image-bz2|image-gz|image-zstd
+  --initramfs <path>         Guest initramfs path (vmm backend)
+  --rootfs <path>            Read-only guest rootfs disk image (vmm backend)
+  --rootfs-sha256 <hex>      Recorded SHA-256 of --rootfs (INV-VMM-3)
+  --lyse-jail <path>         Path to lyse-jail binary (process-jail backend, Linux only)
+  --lyse-guest <path>        Path to lyse-guest binary (process-jail backend)
+  --max-live-vms <n>         Maximum concurrent Zone 2A VMs/sessions (default: 4)
+  --vm-idle-secs <n>         Idle eviction timeout in seconds (default: 300)
+  --workers <n>              Daemon worker thread count (default: 4)
+  --max-sample-bytes <n>     Maximum accepted sample size in bytes (default: 2 GiB)
+  --jobs-publish-ms <n>      jobs.db snapshot rate-limit interval in ms (default: 50)
+  --facts-publish-ms <n>     facts.db snapshot rate-limit interval in ms (default: 250)
+  --disable-bg-t3            Disable background T3 decompilation queueing
+  -h, --help                 Show this help
+  -V, --version              Show version
+";
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err((code, msg)) => {
+            eprintln!("lysed: {msg}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn run() -> Result<(), (u8, String)> {
+    let mut state_dir = default_state_dir();
+    let mut sock_path: Option<PathBuf> = None;
+    let mut trust_sock_path: Option<PathBuf> = None;
+    let mut backend: Option<String> = None;
+    let mut vmm_bin: Option<PathBuf> = None;
+    let mut seatbelt_profile: Option<PathBuf> = None;
+    let mut kernel_path: Option<PathBuf> = None;
+    let mut kernel_format = KernelFormat::default_for_host();
+    let mut initramfs_path: Option<PathBuf> = None;
+    let mut rootfs_path: Option<PathBuf> = None;
+    let mut rootfs_sha256: Option<Sha256> = None;
+    let mut lyse_jail_bin: Option<PathBuf> = None;
+    let mut lyse_guest_bin: Option<PathBuf> = None;
+    #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+    let mut allow_local_guest_for_test = false;
+    #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+    let mut w_native_bin: Option<PathBuf> = None;
+    #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+    let mut w_kuna_bin: Option<PathBuf> = None;
+    #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+    let mut w_ghidra_bin: Option<PathBuf> = None;
+    let mut max_live_vms: usize = 4;
+    let mut vm_idle_secs: u64 = 300;
+    let mut workers: usize = 4;
+    let mut max_sample_bytes: u64 = DEFAULT_MAX_SAMPLE_BYTES;
+    let mut jobs_publish_ms: u64 = 50;
+    let mut facts_publish_ms: u64 = 250;
+    let mut disable_bg_t3 = false;
+
+    let mut parser = lexopt::Parser::from_env();
+    while let Some(arg) = parser.next().map_err(|e| (2u8, e.to_string()))? {
+        match arg {
+            Short('h') | Long("help") => {
+                print!("{USAGE}");
+                return Ok(());
+            }
+            Short('V') | Long("version") => {
+                println!("lysed {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            Long("state") => state_dir = PathBuf::from(val(&mut parser)?),
+            Long("sock") => sock_path = Some(PathBuf::from(val(&mut parser)?)),
+            Long("trust-sock") => trust_sock_path = Some(PathBuf::from(val(&mut parser)?)),
+            Long("backend") => backend = Some(val_str(&mut parser)?),
+            Long("vmm-bin") => vmm_bin = Some(PathBuf::from(val(&mut parser)?)),
+            Long("seatbelt-profile") => seatbelt_profile = Some(PathBuf::from(val(&mut parser)?)),
+            Long("kernel") => kernel_path = Some(PathBuf::from(val(&mut parser)?)),
+            Long("kernel-format") => {
+                let s = val_str(&mut parser)?;
+                kernel_format = s
+                    .parse::<KernelFormat>()
+                    .map_err(|e| (2, format!("invalid --kernel-format: {e}")))?;
+            }
+            Long("initramfs") => initramfs_path = Some(PathBuf::from(val(&mut parser)?)),
+            Long("rootfs") => rootfs_path = Some(PathBuf::from(val(&mut parser)?)),
+            Long("rootfs-sha256") => {
+                let s = val_str(&mut parser)?;
+                rootfs_sha256 = Some(
+                    s.parse::<Sha256>()
+                        .map_err(|e| (2, format!("invalid --rootfs-sha256: {e}")))?,
+                );
+            }
+            Long("lyse-jail") => lyse_jail_bin = Some(PathBuf::from(val(&mut parser)?)),
+            Long("lyse-guest") => lyse_guest_bin = Some(PathBuf::from(val(&mut parser)?)),
+            #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+            Long("allow-local-guest-for-test") => allow_local_guest_for_test = true,
+            #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+            Long("w-native") => w_native_bin = Some(PathBuf::from(val(&mut parser)?)),
+            #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+            Long("w-kuna") => w_kuna_bin = Some(PathBuf::from(val(&mut parser)?)),
+            #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+            Long("w-ghidra") => w_ghidra_bin = Some(PathBuf::from(val(&mut parser)?)),
+            Long("max-live-vms") => max_live_vms = val_parse(&mut parser)?,
+            Long("vm-idle-secs") => vm_idle_secs = val_parse(&mut parser)?,
+            Long("workers") => workers = val_parse(&mut parser)?,
+            Long("max-sample-bytes") => max_sample_bytes = val_parse(&mut parser)?,
+            Long("jobs-publish-ms") => jobs_publish_ms = val_parse(&mut parser)?,
+            Long("facts-publish-ms") => facts_publish_ms = val_parse(&mut parser)?,
+            Long("disable-bg-t3") => disable_bg_t3 = true,
+            _ => return Err((2, format!("unexpected argument: {}", arg.unexpected()))),
+        }
+    }
+
+    let mut cfg = DaemonConfig::new(state_dir.clone());
+    if let Some(p) = sock_path {
+        cfg.sock_path = p;
+    }
+    if let Some(p) = trust_sock_path {
+        cfg.trust_sock_path = p;
+    }
+    cfg.worker_threads = workers.max(1);
+    cfg.max_sample_bytes = max_sample_bytes;
+    cfg.jobs_publish_interval = Duration::from_millis(jobs_publish_ms);
+    cfg.facts_publish_interval = Duration::from_millis(facts_publish_ms);
+    cfg.enable_background_t3 = !disable_bg_t3;
+
+    let sock_dir = state_dir.join("daemon").join("vm-sock");
+
+    let chosen_backend = backend.unwrap_or_else(|| "vmm".to_string());
+
+    let transport: Arc<dyn Zone2ATransport> = match chosen_backend.as_str() {
+        #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+        "local-guest" => {
+            if !allow_local_guest_for_test {
+                return Err((
+                    2u8,
+                    "--allow-local-guest-for-test is required to use --backend local-guest (dev/test builds only)"
+                        .into(),
+                ));
+            }
+            let guest = lyse_guest_bin
+                .ok_or_else(|| (2u8, "--lyse-guest is required for local-guest backend".into()))?;
+            let native = w_native_bin
+                .ok_or_else(|| (2u8, "--w-native is required for local-guest backend".into()))?;
+            let mut lcfg = LocalGuestConfig::new(sock_dir, guest, native);
+            lcfg.w_kuna_bin = w_kuna_bin;
+            lcfg.w_ghidra_bin = w_ghidra_bin;
+            lcfg.max_live_vms = max_live_vms.max(1);
+            lcfg.idle_timeout = Duration::from_secs(vm_idle_secs);
+            Arc::new(LocalGuestZone2A::new(lcfg).map_err(|e| (1, e.to_string()))?)
+        }
+        #[cfg(not(any(debug_assertions, feature = "local-guest-test")))]
+        "local-guest" => {
+            return Err((
+                2u8,
+                "local-guest backend is disabled in release builds; configure a real Sandbox backend (--backend vmm or --backend process-jail)"
+                    .into(),
+            ));
+        }
+        "process-jail" => {
+            let mut pj = ProcessJailConfig::default();
+            if let Some(j) = lyse_jail_bin {
+                pj.lyse_jail_binary = j;
+            }
+            if let Some(g) = lyse_guest_bin {
+                pj.guest_entrypoint = g;
+            }
+            let sandbox: Box<dyn Sandbox + Send + Sync> = Box::new(ProcessJailedSandbox::new(pj));
+            let mut vcfg =
+                VmmZone2AConfig::new(sock_dir, kernel_path.unwrap_or_else(|| PathBuf::from("/dev/null")));
+            vcfg.kernel_format = kernel_format;
+            vcfg.initramfs_path = initramfs_path;
+            vcfg.rootfs_path = rootfs_path;
+            vcfg.rootfs_sha256 = rootfs_sha256;
+            vcfg.max_live_vms = max_live_vms.max(1);
+            vcfg.idle_timeout = Duration::from_secs(vm_idle_secs);
+            Arc::new(VmmZone2A::new(sandbox, vcfg).map_err(|e| (1, e.to_string()))?)
+        }
+        "vmm" => {
+            let vmm_binary = vmm_bin.ok_or_else(|| {
+                (
+                    2u8,
+                    "--vmm-bin is required for --backend vmm (refusing to start without a real Sandbox VMM)"
+                        .into(),
+                )
+            })?;
+            let kernel = kernel_path.ok_or_else(|| {
+                (
+                    2u8,
+                    "--kernel is required for --backend vmm (refusing to start without a guest kernel)"
+                        .into(),
+                )
+            })?;
+            let mut kcfg = LibkrunConfig {
+                vmm_binary,
+                probe_kernel: Some(kernel.clone()),
+                probe_initramfs: initramfs_path.clone(),
+                ..LibkrunConfig::default()
+            };
+            if let Some(s) = seatbelt_profile {
+                kcfg.seatbelt_profile = Some(s);
+            }
+            let sandbox: Box<dyn Sandbox + Send + Sync> = Box::new(LibkrunSandbox::new(kcfg));
+            let mut vcfg = VmmZone2AConfig::new(sock_dir, kernel);
+            vcfg.kernel_format = kernel_format;
+            vcfg.initramfs_path = initramfs_path;
+            vcfg.rootfs_path = rootfs_path;
+            vcfg.rootfs_sha256 = rootfs_sha256;
+            vcfg.max_live_vms = max_live_vms.max(1);
+            vcfg.idle_timeout = Duration::from_secs(vm_idle_secs);
+            Arc::new(VmmZone2A::new(sandbox, vcfg).map_err(|e| (1, e.to_string()))?)
+        }
+        other => {
+            return Err((
+                2,
+                format!("unknown --backend '{other}' (expected vmm|process-jail)"),
+            ));
+        }
+    };
+
+    let daemon = match take_socket_activation_listener().map_err(|e| (1, e.to_string()))? {
+        Some(listener) => LyseDaemon::start_with_listener(cfg, transport, listener, false),
+        None => LyseDaemon::start(cfg, transport),
+    }
+    .map_err(|e| (1, format!("failed to start lysed: {e}")))?;
+
+    // SAFETY: installing standard async-signal-safe atomic flag handler for SIGINT/SIGTERM.
+    unsafe {
+        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+    }
+
+    while !SIG_STOP.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    daemon.stop();
+    Ok(())
+}
+
+fn val(parser: &mut lexopt::Parser) -> Result<std::ffi::OsString, (u8, String)> {
+    parser.value().map_err(|e| (2u8, e.to_string()))
+}
+
+fn val_str(parser: &mut lexopt::Parser) -> Result<String, (u8, String)> {
+    val(parser)?
+        .string()
+        .map_err(|e| (2u8, e.to_string()))
+}
+
+fn val_parse<T: std::str::FromStr>(parser: &mut lexopt::Parser) -> Result<T, (u8, String)>
+where
+    T::Err: std::fmt::Display,
+{
+    val_str(parser)?
+        .parse::<T>()
+        .map_err(|e| (2u8, e.to_string()))
+}
