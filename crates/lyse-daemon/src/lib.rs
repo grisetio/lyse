@@ -19,6 +19,9 @@
 //!   `facts.db` -> `MANIFEST`, synchronized with `trust-pub/claims.db` `claims_seq`.
 //! - **INV-2A-1..4:** one isolated Zone 2A VM/session per `binary_sha256`, unique per-VM
 //!   Unix socket, LRU `max_live_vms` cap and idle timeout eviction.
+//! - **INV-3-1 (Wave 2):** `lyse run` traces execute in a provisioned Zone 3 VM
+//!   ([`zone3`]); target output is stored only as `ws/<slice>/blob/<sha256>` and every
+//!   summary is capped at `Evidenced` with `evidence_zone = 3`.
 
 pub mod claims_reader;
 pub mod daemon;
@@ -27,6 +30,7 @@ pub mod jobs;
 pub mod samples;
 pub mod util;
 pub mod zone2a;
+pub mod zone3;
 
 use std::path::PathBuf;
 
@@ -37,6 +41,7 @@ pub use samples::{DEFAULT_MAX_SAMPLE_BYTES, SampleError, SampleStore, StoredSamp
 #[cfg(any(test, debug_assertions, feature = "local-guest-test"))]
 pub use zone2a::{LocalGuestConfig, LocalGuestZone2A};
 pub use zone2a::{VmmZone2A, VmmZone2AConfig, Zone2ATransport, publish_caps_tsv};
+pub use zone3::{TraceContext, TraceRefused, Zone3Service};
 
 /// Default state directory (`$LYSE_STATE`, or `/var/db/lyse` on macOS, `/var/lib/lyse` on Linux).
 pub fn default_state_dir() -> PathBuf {

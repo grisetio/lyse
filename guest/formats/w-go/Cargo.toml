@@ -1,0 +1,22 @@
+[package]
+name = "w-go"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+description = "lyse Wave 2 Go format worker: pclntab (Go 1.2-1.20+), buildinfo, and garble heuristics"
+publish = false
+
+[lib]
+name = "w_go"
+path = "src/lib.rs"
+
+[[bin]]
+name = "w-go"
+path = "src/main.rs"
+
+# `object` 0.41 is already in guest/Cargo.lock and licenses/audit.tsv (it is
+# the Wave 1 ELF/Mach-O/PE reader); it locates the Go sections. The pclntab,
+# buildinfo, and garble readers are written here.
+[dependencies]
+lyse-proto = { path = "../../../crates/lyse-proto" }
+object = { version = "0.41", default-features = false, features = ["read", "std"] }

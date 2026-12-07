@@ -1,0 +1,19 @@
+[package]
+name = "w-dex"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+description = "lyse Wave 2 format worker: BadPack-robust APK/ZIP, APK Signing Block, AXML, ARSC, DEX parser and jadx/ddc Token IR adapters"
+publish = false
+
+[lib]
+name = "w_dex"
+path = "src/lib.rs"
+
+[[bin]]
+name = "w-dex"
+path = "src/main.rs"
+
+[dependencies]
+lyse-proto = { path = "../../../crates/lyse-proto" }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }

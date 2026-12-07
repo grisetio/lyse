@@ -38,6 +38,7 @@
         "lyse-trust"
         "lyse-vmm"
         "lyse-bench"
+        "lyse-shim"
         "lyse-guest-bins"
       ];
       allowLyseLicense =

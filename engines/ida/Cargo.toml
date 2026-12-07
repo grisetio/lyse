@@ -1,0 +1,37 @@
+# Standalone workspace (docs/ARCHITECTURE.md §9.1, §9.4). The root and guest
+# workspaces exclude `engines/`, so this crate has its own Cargo.lock and never
+# enters the default host build.
+[workspace]
+resolver = "3"
+
+[package]
+name = "lyse-engine-ida"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+description = "lyse Wave 2 T3 engine: read-only IDA Pro (idalib) fact producer translated into the closed lyse-proto token IR"
+build = "build.rs"
+
+[lib]
+name = "lyse_engine_ida"
+path = "src/lib.rs"
+
+[[bin]]
+name = "w-ida"
+path = "src/main.rs"
+
+[features]
+default = []
+# Live backend. Needs a user-provided, user-licensed IDA Pro 9.5 (`IDADIR`) and
+# libclang for the idalib bindings. lyse never bundles IDA (NG-3).
+ida-sdk = ["dep:idalib", "dep:idalib-build"]
+
+[dependencies]
+lyse-proto = { path = "../../crates/lyse-proto" }
+# idalib 0.11.1+9.5.261026 (MIT OR Apache-2.0). Cargo ignores build metadata in
+# requirements, so the pin is `=0.11.1`; Cargo.lock records the full version.
+idalib = { version = "=0.11.1", optional = true }
+
+[build-dependencies]
+idalib-build = { version = "=0.11.1", optional = true }

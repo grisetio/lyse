@@ -25,9 +25,9 @@ use lyse_proto::claim::{
 use lyse_proto::hash::hex_encode;
 use lyse_proto::id::{BinarySha256, FnContentHash, FnHashAlg, FnId, Sha256, SliceId, SliceSha256};
 use lyse_proto::wire::{
-    ErrorCode, HumanRequest, HumanResponse, MechCheckResult, SubmitClaimRequest, TrustRequest,
-    TrustResponse, TypedError, TypedVerdict, WireCodec, WorkerRequest, WorkerResponse, read_frame,
-    write_frame,
+    ErrorCode, HumanRequest, HumanResponse, MechCheckResult, SubmitClaimRequest,
+    TransferClaimsRequest, TransferFnEntry, TrustRequest, TrustResponse, TypedError, TypedVerdict,
+    WireCodec, WorkerRequest, WorkerResponse, read_frame, write_frame,
 };
 use rusqlite::{Connection, OpenFlags};
 
@@ -3785,4 +3785,622 @@ fn s25_const_claim_ignores_lyse_fnhash_v1_and_passes_with_range_v1() {
     let claim = engine.store().get_claim(claim_id).unwrap().unwrap();
     assert_ne!(claim.tier, ClaimTier::Verified);
     assert_eq!(claim.attested_fn_hash, None);
+}
+
+// ===========================================================================
+// Wave 2: `fn_content_hash` Claim Transfer Invariants (ARCHITECTURE.md §4.3)
+// ===========================================================================
+
+#[test]
+fn w2_transfer_unique_hash_downgrades_verified_and_human_without_copying_attestations() {
+    let tmp = TempDir::new("w2-transfer-unique");
+    let src_sample = b"ELF-src-binary-v1";
+    let dst_sample = b"ELF-dst-binary-v2";
+    let (src_fn, src_slice) = sample_fn_id(src_sample, 0x401000);
+    let (dst_fn, dst_slice) = sample_fn_id(dst_sample, 0x502000);
+    let unique_hash = FnContentHash {
+        alg: FnHashAlg::LyseFnHashV1,
+        hash: Sha256::digest(b"unique-fn-body-v1"),
+    };
+
+    let (secrets, cfg) = setup_trust_env(tmp.path(), src_sample, 1001, 1002, 1003, 1004);
+    let runner = MockZone2BRunner::new(IsolationTier::MicrovmStrict, move |inp| {
+        let mut v = make_passing_verdict(inp, src_slice);
+        v.fn_content_hash = unique_hash;
+        Ok(v)
+    });
+    let store = TrustStore::open(tmp.path(), secrets.clone(), Duration::ZERO).unwrap();
+    let mut engine = TrustEngine::new(store, cfg, runner);
+
+    // 1. Create a `Verified` Impl claim on `src_fn` (with a real signed Zone 2B attestation).
+    let impl_val = sample_impl_value();
+    let impl_claim_id = match engine.handle_trust_request(
+        1002,
+        TrustRequest::SubmitClaim(Box::new(SubmitClaimRequest {
+            fn_id: src_fn,
+            slice_sha256: src_slice,
+            base_rev: 0,
+            idempotency_key: claim_idempotency_key(&src_fn, &src_slice, &impl_val, 0),
+            value: impl_val.clone(),
+            claimed_fn_hash: Some(unique_hash),
+            tier: SubmittableClaimTier::Evidenced,
+            mech_check: None,
+            propose_human: false,
+        })),
+    ) {
+        TrustResponse::ClaimCommitted { claim_id, .. } => claim_id,
+        other => panic!("expected ClaimCommitted, got {other:?}"),
+    };
+    let check_resp = engine.handle_trust_request(
+        1002,
+        TrustRequest::RequestCheck {
+            claim_id: impl_claim_id,
+            mode: CheckMode::Equiv,
+        },
+    );
+    assert!(matches!(
+        check_resp,
+        TrustResponse::CheckCompleted {
+            verdict: Verdict::Pass,
+            ..
+        }
+    ));
+    assert_eq!(
+        engine.store().get_claim(impl_claim_id).unwrap().unwrap().tier,
+        ClaimTier::Verified
+    );
+
+    // 2. Create a `Human` Name claim on `src_fn` via dedicated operator confirmation.
+    let name_val = ClaimValue::Name("parse_frame".to_string());
+    let proposal_id = match engine.handle_trust_request(
+        1002,
+        TrustRequest::SubmitClaim(Box::new(SubmitClaimRequest {
+            fn_id: src_fn,
+            slice_sha256: src_slice,
+            base_rev: 0,
+            idempotency_key: claim_idempotency_key(&src_fn, &src_slice, &name_val, 0),
+            value: name_val.clone(),
+            claimed_fn_hash: Some(unique_hash),
+            tier: SubmittableClaimTier::Guess,
+            mech_check: None,
+            propose_human: true,
+        })),
+    ) {
+        TrustResponse::ClaimCommitted { claim_id, .. } => claim_id,
+        other => panic!("expected ClaimCommitted, got {other:?}"),
+    };
+    let confirm_resp = engine.handle_human_request(
+        1003, // dedicated operator UID
+        HumanRequest::ConfirmProposal {
+            proposal_id,
+            signature: None,
+        },
+    );
+    let human_claim_id = match confirm_resp {
+        HumanResponse::ProposalConfirmed { claim_id, .. } => claim_id,
+        other => panic!("expected ProposalConfirmed, got {other:?}"),
+    };
+    assert_eq!(
+        engine.store().get_claim(human_claim_id).unwrap().unwrap().tier,
+        ClaimTier::Human
+    );
+
+    let att_count_before: i64 = {
+        let c = Connection::open(engine.store().private_db_path()).unwrap();
+        c.query_row("SELECT COUNT(*) FROM attestation", [], |r| r.get(0))
+            .unwrap()
+    };
+    let check_count_before: i64 = {
+        let c = Connection::open(engine.store().private_db_path()).unwrap();
+        c.query_row("SELECT COUNT(*) FROM \"check\"", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(att_count_before, 1);
+    assert_eq!(check_count_before, 1);
+
+    // 3. Transfer claims from `src_slice` to `dst_slice`.
+    let transfer_req = TransferClaimsRequest {
+        src_slice_sha256: src_slice,
+        dst_slice_sha256: dst_slice,
+        src_fns: vec![TransferFnEntry {
+            fn_id: src_fn,
+            fn_content_hash: unique_hash,
+        }],
+        dst_fns: vec![TransferFnEntry {
+            fn_id: dst_fn,
+            fn_content_hash: unique_hash,
+        }],
+        dry_run: false,
+    };
+    let resp = match engine.handle_trust_request(
+        1002,
+        TrustRequest::TransferClaims(Box::new(transfer_req.clone())),
+    ) {
+        TrustResponse::TransferCompleted(r) => r,
+        other => panic!("expected TransferCompleted, got {other:?}"),
+    };
+
+    assert!(!resp.dry_run);
+    assert_eq!(resp.matched_fns, 1);
+    assert_eq!(resp.transferred_claims, 2);
+    assert_eq!(resp.downgraded_from_verified, 1);
+    assert_eq!(resp.downgraded_from_human, 1);
+    assert_eq!(resp.skipped_ambiguous, 0);
+    assert_eq!(resp.skipped_unmatched, 0);
+    assert_eq!(resp.skipped_existing, 0);
+    assert_eq!(resp.skipped_refuted, 0);
+    assert_eq!(resp.skipped_invalid_hash, 0);
+
+    // Verify all transferred claims on `dst_slice`:
+    // - Both downgraded to `Evidenced` (NEVER `Verified` or `Human`)
+    // - Both have `attested_fn_hash == None`
+    // - `origin_human == false`
+    // - ZERO new rows in `attestation` or `"check"`!
+    let dst_claims = engine.store().list_claims_for_slice(&dst_slice).unwrap();
+    assert_eq!(dst_claims.len(), 2);
+    for c in &dst_claims {
+        assert_eq!(c.fn_id, dst_fn);
+        assert_eq!(c.slice_sha256, dst_slice);
+        assert_eq!(c.tier, ClaimTier::Evidenced);
+        assert_eq!(c.attested_fn_hash, None);
+        assert_eq!(c.claimed_fn_hash, Some(unique_hash));
+        assert!(!c.origin_human);
+        assert!(!c.retracted);
+        assert!(!c.contradicted);
+    }
+    assert!(dst_claims.iter().any(|c| c.value == name_val));
+    assert!(dst_claims.iter().any(|c| c.value == impl_val));
+
+    let (att_count_after, check_count_after, dst_check_count): (i64, i64, i64) = {
+        let c = Connection::open(engine.store().private_db_path()).unwrap();
+        let a = c
+            .query_row("SELECT COUNT(*) FROM attestation", [], |r| r.get(0))
+            .unwrap();
+        let ch = c
+            .query_row("SELECT COUNT(*) FROM \"check\"", [], |r| r.get(0))
+            .unwrap();
+        let dch = c
+            .query_row(
+                "SELECT COUNT(*) FROM \"check\" ck JOIN claim cl ON ck.claim_id = cl.id
+                 WHERE cl.slice_sha256 = ?1",
+                rusqlite::params![dst_slice.as_sha256().to_hex()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (a, ch, dch)
+    };
+    assert_eq!(att_count_after, att_count_before, "ZERO attestations may be copied");
+    assert_eq!(check_count_after, check_count_before, "ZERO check rows may be copied");
+    assert_eq!(dst_check_count, 0, "transferred claims must have attestation_id = None");
+
+    // 4. Re-running the same transfer is idempotent: skips existing claims and adds 0 rows.
+    let seq_before_retry = engine.store().head_seq();
+    let retry = match engine.handle_trust_request(
+        1002,
+        TrustRequest::TransferClaims(Box::new(transfer_req)),
+    ) {
+        TrustResponse::TransferCompleted(r) => r,
+        other => panic!("expected TransferCompleted on retry, got {other:?}"),
+    };
+    assert_eq!(retry.transferred_claims, 0);
+    assert_eq!(retry.skipped_existing, 2);
+    assert_eq!(retry.claims_seq, seq_before_retry);
+    assert_eq!(engine.store().list_claims_for_slice(&dst_slice).unwrap().len(), 2);
+
+    // 5. Hash chain + CHECKPOINT verify cleanly after transfer.
+    let priv_db = engine.store().private_db_path();
+    let cp_path = engine.store().checkpoint_path().to_path_buf();
+    let ver = verify_database_chain(&priv_db, &cp_path, &secrets.verifying_key()).unwrap();
+    assert_eq!(ver.db_head_seq, seq_before_retry);
+    assert_eq!(ver.checkpoint_seq, seq_before_retry);
+}
+
+#[test]
+fn w2_transfer_refuses_duplicate_or_invalid_hashes_in_source_or_destination() {
+    let tmp = TempDir::new("w2-transfer-dup");
+    let src_sample = b"ELF-src-dup-test";
+    let dst_sample = b"ELF-dst-dup-test";
+    let (src_fn_a, src_slice) = sample_fn_id(src_sample, 0x401000);
+    let (src_fn_b, _) = sample_fn_id(src_sample, 0x401100);
+    let (src_fn_c, _) = sample_fn_id(src_sample, 0x401200);
+    let (src_fn_zero, _) = sample_fn_id(src_sample, 0x401300);
+    let (src_fn_range, _) = sample_fn_id(src_sample, 0x401400);
+    let (src_fn_unmatched, _) = sample_fn_id(src_sample, 0x401500);
+
+    let (dst_fn_a, dst_slice) = sample_fn_id(dst_sample, 0x501000);
+    let (dst_fn_c1, _) = sample_fn_id(dst_sample, 0x501200);
+    let (dst_fn_c2, _) = sample_fn_id(dst_sample, 0x501280);
+    let (dst_fn_zero, _) = sample_fn_id(dst_sample, 0x501300);
+    let (dst_fn_range, _) = sample_fn_id(dst_sample, 0x501400);
+
+    let dup_src_hash = FnContentHash {
+        alg: FnHashAlg::LyseFnHashV1,
+        hash: Sha256::digest(b"dup-in-source"),
+    };
+    let dup_dst_hash = FnContentHash {
+        alg: FnHashAlg::LyseFnHashV1,
+        hash: Sha256::digest(b"dup-in-dest"),
+    };
+    let zero_hash = FnContentHash {
+        alg: FnHashAlg::LyseFnHashV1,
+        hash: Sha256::ZERO,
+    };
+    let range_hash = FnContentHash {
+        alg: FnHashAlg::RangeV1,
+        hash: Sha256::digest(b"range-not-fn-hash"),
+    };
+    let unmatched_hash = FnContentHash {
+        alg: FnHashAlg::LyseFnHashV1,
+        hash: Sha256::digest(b"only-in-source"),
+    };
+
+    let (secrets, cfg) = setup_trust_env(tmp.path(), src_sample, 1001, 1002, 1003, 1004);
+    let runner = MockZone2BRunner::new(IsolationTier::MicrovmStrict, move |inp| {
+        Ok(make_passing_verdict(inp, src_slice))
+    });
+    let store = TrustStore::open(tmp.path(), secrets, Duration::ZERO).unwrap();
+    let mut engine = TrustEngine::new(store, cfg, runner);
+
+    // Attach claims to every source function.
+    for (fn_id, name) in [
+        (src_fn_a, "fn_dup_src_a"),
+        (src_fn_b, "fn_dup_src_b"),
+        (src_fn_c, "fn_dup_dst"),
+        (src_fn_zero, "fn_zero_hash"),
+        (src_fn_range, "fn_range_hash"),
+        (src_fn_unmatched, "fn_unmatched"),
+    ] {
+        let r = engine.handle_trust_request(1002, submit_name_req(fn_id, src_slice, name, 0));
+        assert!(matches!(r, TrustResponse::ClaimCommitted { .. }));
+    }
+
+    let seq_before = engine.store().head_seq();
+    let req = TransferClaimsRequest {
+        src_slice_sha256: src_slice,
+        dst_slice_sha256: dst_slice,
+        src_fns: vec![
+            // Duplicate in source (appears twice in src, once in dst)
+            TransferFnEntry { fn_id: src_fn_a, fn_content_hash: dup_src_hash },
+            TransferFnEntry { fn_id: src_fn_b, fn_content_hash: dup_src_hash },
+            // Duplicate in destination (appears once in src, twice in dst)
+            TransferFnEntry { fn_id: src_fn_c, fn_content_hash: dup_dst_hash },
+            // Zero hash (present in both, must NEVER match!)
+            TransferFnEntry { fn_id: src_fn_zero, fn_content_hash: zero_hash },
+            // RangeV1 hash (present in both, must NEVER match!)
+            TransferFnEntry { fn_id: src_fn_range, fn_content_hash: range_hash },
+            // Missing in destination
+            TransferFnEntry { fn_id: src_fn_unmatched, fn_content_hash: unmatched_hash },
+        ],
+        dst_fns: vec![
+            TransferFnEntry { fn_id: dst_fn_a, fn_content_hash: dup_src_hash },
+            TransferFnEntry { fn_id: dst_fn_c1, fn_content_hash: dup_dst_hash },
+            TransferFnEntry { fn_id: dst_fn_c2, fn_content_hash: dup_dst_hash },
+            TransferFnEntry { fn_id: dst_fn_zero, fn_content_hash: zero_hash },
+            TransferFnEntry { fn_id: dst_fn_range, fn_content_hash: range_hash },
+        ],
+        dry_run: false,
+    };
+
+    let resp = match engine.handle_trust_request(
+        1002,
+        TrustRequest::TransferClaims(Box::new(req)),
+    ) {
+        TrustResponse::TransferCompleted(r) => r,
+        other => panic!("expected TransferCompleted, got {other:?}"),
+    };
+
+    assert_eq!(resp.matched_fns, 0);
+    assert_eq!(resp.transferred_claims, 0);
+    assert_eq!(resp.skipped_ambiguous, 3, "2 dup-in-src + 1 dup-in-dst");
+    assert_eq!(resp.skipped_invalid_hash, 2, "zero hash + RangeV1 hash");
+    assert_eq!(resp.skipped_unmatched, 1);
+    assert_eq!(resp.claims_seq, seq_before);
+    assert!(engine.store().list_claims_for_slice(&dst_slice).unwrap().is_empty());
+
+    // Self-transfer (src == dst) is rejected with E_INVALID_REQUEST.
+    let self_req = TransferClaimsRequest {
+        src_slice_sha256: src_slice,
+        dst_slice_sha256: src_slice,
+        src_fns: vec![],
+        dst_fns: vec![],
+        dry_run: false,
+    };
+    match engine.handle_trust_request(1002, TrustRequest::TransferClaims(Box::new(self_req))) {
+        TrustResponse::Error(e) => assert_eq!(e.code, ErrorCode::InvalidRequest),
+        other => panic!("expected E_INVALID_REQUEST for self transfer, got {other:?}"),
+    }
+}
+
+#[test]
+fn w2_transfer_preserves_guess_skips_refuted_verifies_chain_and_honors_dry_run() {
+    let tmp = TempDir::new("w2-transfer-tiers-dryrun");
+    let src_sample = b"ELF-src-tiers";
+    let dst_sample = b"ELF-dst-tiers";
+    let (src_fn, src_slice) = sample_fn_id(src_sample, 0x402000);
+    let (dst_fn, dst_slice) = sample_fn_id(dst_sample, 0x602000);
+    let h = FnContentHash {
+        alg: FnHashAlg::LyseFnHashV1,
+        hash: Sha256::digest(b"unique-fn-tiers"),
+    };
+
+    let (secrets, cfg) = setup_trust_env(tmp.path(), src_sample, 1001, 1002, 1003, 1004);
+    let runner = MockZone2BRunner::new(IsolationTier::MicrovmStrict, move |inp| {
+        Ok(make_passing_verdict(inp, src_slice))
+    });
+    let store = TrustStore::open(tmp.path(), secrets.clone(), Duration::ZERO).unwrap();
+    let mut engine = TrustEngine::new(store, cfg, runner);
+
+    // 1. `Guess` Name claim -> must stay `Guess`.
+    let r_guess = engine.handle_trust_request(1002, submit_name_req(src_fn, src_slice, "guess_fn", 0));
+    assert!(matches!(r_guess, TrustResponse::ClaimCommitted { .. }));
+
+    // 2. `Evidenced` Type claim -> must stay `Evidenced`.
+    let type_val = ClaimValue::Type("struct hdr { uint32_t magic; };".to_string());
+    let r_ev = engine.handle_trust_request(
+        1002,
+        TrustRequest::SubmitClaim(Box::new(SubmitClaimRequest {
+            fn_id: src_fn,
+            slice_sha256: src_slice,
+            base_rev: 0,
+            idempotency_key: claim_idempotency_key(&src_fn, &src_slice, &type_val, 0),
+            value: type_val.clone(),
+            claimed_fn_hash: Some(h),
+            tier: SubmittableClaimTier::Evidenced,
+            mech_check: Some(MechCheckResult {
+                passed: true,
+                reason_code: 0,
+                checked_items: 1,
+            }),
+            propose_human: false,
+        })),
+    );
+    assert!(matches!(r_ev, TrustResponse::ClaimCommitted { .. }));
+
+    // 3. Refuted (contradicted via failed mechanical check) Sig claim -> must NOT transfer!
+    let bad_sig = ClaimValue::Sig("int wrong_sig(int a, int b, int c)".to_string());
+    let r_refuted = engine.handle_trust_request(
+        1002,
+        TrustRequest::SubmitClaim(Box::new(SubmitClaimRequest {
+            fn_id: src_fn,
+            slice_sha256: src_slice,
+            base_rev: 0,
+            idempotency_key: claim_idempotency_key(&src_fn, &src_slice, &bad_sig, 0),
+            value: bad_sig.clone(),
+            claimed_fn_hash: Some(h),
+            tier: SubmittableClaimTier::Guess,
+            mech_check: Some(MechCheckResult {
+                passed: false,
+                reason_code: 7,
+                checked_items: 3,
+            }),
+            propose_human: false,
+        })),
+    );
+    assert!(matches!(r_refuted, TrustResponse::ClaimCommitted { .. }));
+
+    // 4. Retracted Note claim -> must NOT transfer!
+    let note_val = ClaimValue::Note(NoteClaimValue {
+        tag: NoteTag::Todo,
+        text: "retracted note".to_string(),
+    });
+    let note_id = match engine.handle_trust_request(
+        1002,
+        TrustRequest::SubmitClaim(Box::new(SubmitClaimRequest {
+            fn_id: src_fn,
+            slice_sha256: src_slice,
+            base_rev: 0,
+            idempotency_key: claim_idempotency_key(&src_fn, &src_slice, &note_val, 0),
+            value: note_val,
+            claimed_fn_hash: Some(h),
+            tier: SubmittableClaimTier::Guess,
+            mech_check: None,
+            propose_human: false,
+        })),
+    ) {
+        TrustResponse::ClaimCommitted { claim_id, .. } => claim_id,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(matches!(
+        engine.handle_trust_request(1002, TrustRequest::RetractClaim { claim_id: note_id }),
+        TrustResponse::ClaimRetracted { .. }
+    ));
+
+    let seq_before = engine.store().head_seq();
+    let cp_before = CheckpointRecord::read_file(engine.store().checkpoint_path()).unwrap();
+
+    // Dry run MUST report exact counts while mutating NOTHING!
+    let dry_req = TransferClaimsRequest {
+        src_slice_sha256: src_slice,
+        dst_slice_sha256: dst_slice,
+        src_fns: vec![TransferFnEntry {
+            fn_id: src_fn,
+            fn_content_hash: h,
+        }],
+        dst_fns: vec![TransferFnEntry {
+            fn_id: dst_fn,
+            fn_content_hash: h,
+        }],
+        dry_run: true,
+    };
+    let dry_resp = match engine.handle_trust_request(
+        1002,
+        TrustRequest::TransferClaims(Box::new(dry_req.clone())),
+    ) {
+        TrustResponse::TransferCompleted(r) => r,
+        other => panic!("expected dry-run TransferCompleted, got {other:?}"),
+    };
+    assert!(dry_resp.dry_run);
+    assert_eq!(dry_resp.matched_fns, 1);
+    assert_eq!(dry_resp.transferred_claims, 2);
+    assert_eq!(dry_resp.skipped_refuted, 1);
+    assert_eq!(dry_resp.claims_seq, seq_before);
+    assert_eq!(engine.store().head_seq(), seq_before);
+    assert_eq!(
+        CheckpointRecord::read_file(engine.store().checkpoint_path()).unwrap(),
+        cp_before
+    );
+    assert!(engine.store().list_claims_for_slice(&dst_slice).unwrap().is_empty());
+
+    // Real transfer commits exactly the 2 positive claims (`Guess` + `Evidenced`).
+    let mut real_req = dry_req;
+    real_req.dry_run = false;
+    let real_resp = match engine.handle_trust_request(
+        1002,
+        TrustRequest::TransferClaims(Box::new(real_req)),
+    ) {
+        TrustResponse::TransferCompleted(r) => r,
+        other => panic!("expected real TransferCompleted, got {other:?}"),
+    };
+    assert!(!real_resp.dry_run);
+    assert_eq!(real_resp.transferred_claims, 2);
+    assert_eq!(real_resp.skipped_refuted, 1);
+    assert_eq!(real_resp.downgraded_from_verified, 0);
+    assert_eq!(real_resp.downgraded_from_human, 0);
+    assert_eq!(real_resp.claims_seq, seq_before + 2);
+
+    let dst_claims = engine.store().list_claims_for_slice(&dst_slice).unwrap();
+    assert_eq!(dst_claims.len(), 2);
+    let name_c = dst_claims
+        .iter()
+        .find(|c| c.kind == lyse_proto::claim::ClaimKind::Name)
+        .unwrap();
+    assert_eq!(name_c.tier, ClaimTier::Guess);
+    assert_eq!(name_c.value, ClaimValue::Name("guess_fn".to_string()));
+    let type_c = dst_claims
+        .iter()
+        .find(|c| c.kind == lyse_proto::claim::ClaimKind::Type)
+        .unwrap();
+    assert_eq!(type_c.tier, ClaimTier::Evidenced);
+    assert_eq!(type_c.value, type_val);
+    assert!(!dst_claims.iter().any(|c| c.value == bad_sig));
+
+    // Reopen fresh TrustStore from disk and verify full hash chain + CHECKPOINT!
+    let priv_db = engine.store().private_db_path();
+    let cp_path = engine.store().checkpoint_path().to_path_buf();
+    drop(engine);
+
+    let ver = verify_database_chain(&priv_db, &cp_path, &secrets.verifying_key()).unwrap();
+    assert_eq!(ver.db_head_seq, seq_before + 2);
+    assert_eq!(ver.checkpoint_seq, seq_before + 2);
+    assert!(!ver.recovered_ahead);
+
+    let reopened = TrustStore::open(tmp.path(), secrets, Duration::ZERO).unwrap();
+    assert!(!reopened.is_rollback_locked());
+    assert_eq!(reopened.head_seq(), seq_before + 2);
+}
+
+#[test]
+fn w2_transfer_skips_const_claims_and_caps_human_notes_at_guess() {
+    let tmp = TempDir::new("w2-transfer-s3-s4");
+    let src_sample = b"ELF-s3-s4-src";
+    let dst_sample = b"ELF-s3-s4-dst";
+    let (src_fn, src_slice) = sample_fn_id(src_sample, 0x401000);
+    let (dst_fn, dst_slice) = sample_fn_id(dst_sample, 0x502000);
+    let h = FnContentHash {
+        alg: FnHashAlg::LyseFnHashV1,
+        hash: Sha256::digest(b"unique-s3-s4-fn-hash"),
+    };
+
+    let (secrets, cfg) = setup_trust_env(tmp.path(), src_sample, 1001, 1002, 1003, 1004);
+    let runner = MockZone2BRunner::new(IsolationTier::MicrovmStrict, move |inp| {
+        Ok(make_passing_verdict(inp, src_slice))
+    });
+    let store = TrustStore::open(tmp.path(), secrets, Duration::ZERO).unwrap();
+    let mut engine = TrustEngine::new(store, cfg, runner);
+
+    // 1. Evidenced Const claim on source: must be SKIPPED on transfer (S3).
+    let const_val = ClaimValue::Const(ConstClaimValue {
+        va: src_fn.entry_va,
+        len: 4,
+        bytes: vec![0x90, 0x90, 0x90, 0xc3],
+    });
+    assert!(matches!(
+        engine.handle_trust_request(
+            1002,
+            TrustRequest::SubmitClaim(Box::new(SubmitClaimRequest {
+                fn_id: src_fn,
+                slice_sha256: src_slice,
+                base_rev: 0,
+                idempotency_key: claim_idempotency_key(&src_fn, &src_slice, &const_val, 0),
+                value: const_val,
+                claimed_fn_hash: None,
+                tier: SubmittableClaimTier::Evidenced,
+                mech_check: Some(MechCheckResult {
+                    passed: true,
+                    reason_code: 0,
+                    checked_items: 4,
+                }),
+                propose_human: false,
+            })),
+        ),
+        TrustResponse::ClaimCommitted { .. }
+    ));
+
+    // 2. Human-confirmed Note claim on source: must transfer capped at `Guess`,
+    //    never `Evidenced` (S4, §4.4).
+    let note_val = ClaimValue::Note(NoteClaimValue {
+        tag: NoteTag::Crypto,
+        text: "aes round key schedule".to_string(),
+    });
+    let proposal_id = match engine.handle_trust_request(
+        1002,
+        TrustRequest::SubmitClaim(Box::new(SubmitClaimRequest {
+            fn_id: src_fn,
+            slice_sha256: src_slice,
+            base_rev: 0,
+            idempotency_key: claim_idempotency_key(&src_fn, &src_slice, &note_val, 0),
+            value: note_val.clone(),
+            claimed_fn_hash: None,
+            tier: SubmittableClaimTier::Guess,
+            mech_check: None,
+            propose_human: true,
+        })),
+    ) {
+        TrustResponse::ClaimCommitted { claim_id, .. } => claim_id,
+        other => panic!("expected ClaimCommitted for note, got {other:?}"),
+    };
+    assert!(matches!(
+        engine.handle_human_request(
+            1003,
+            HumanRequest::ConfirmProposal {
+                proposal_id,
+                signature: None,
+            },
+        ),
+        HumanResponse::ProposalConfirmed { .. }
+    ));
+
+    let req = TransferClaimsRequest {
+        src_slice_sha256: src_slice,
+        dst_slice_sha256: dst_slice,
+        src_fns: vec![TransferFnEntry {
+            fn_id: src_fn,
+            fn_content_hash: h,
+        }],
+        dst_fns: vec![TransferFnEntry {
+            fn_id: dst_fn,
+            fn_content_hash: h,
+        }],
+        dry_run: false,
+    };
+    let resp = match engine.handle_trust_request(1002, TrustRequest::TransferClaims(Box::new(req)))
+    {
+        TrustResponse::TransferCompleted(r) => r,
+        other => panic!("expected TransferCompleted, got {other:?}"),
+    };
+    assert_eq!(
+        resp.transferred_claims, 1,
+        "only the Note transfers; Const is skipped"
+    );
+    assert_eq!(resp.downgraded_from_human, 1);
+
+    let dst_claims = engine.store().list_claims_for_slice(&dst_slice).unwrap();
+    assert_eq!(dst_claims.len(), 1);
+    assert_eq!(dst_claims[0].kind, lyse_proto::claim::ClaimKind::Note);
+    assert_eq!(dst_claims[0].value, note_val);
+    assert_eq!(
+        dst_claims[0].tier,
+        ClaimTier::Guess,
+        "Human Note must be capped at Guess on transfer (§4.4)"
+    );
 }

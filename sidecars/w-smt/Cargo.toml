@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "w-smt"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+description = "Optional out-of-process SMT-LIB2 sidecar for lyse talking to nixpkgs z3 over stdin/stdout (INV-LIC-6)"
+
+[lib]
+name = "w_smt"
+path = "src/lib.rs"
+
+[[bin]]
+name = "w-smt"
+path = "src/main.rs"
+
+# Strictly std + lyse-proto only (INV-LIC-6, docs/SOTA-STACK.md line 60).
+# Never add the `z3` FFI crate or any `gh-release` feature.
+[dependencies]
+lyse-proto = { path = "../../crates/lyse-proto" }

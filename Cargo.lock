@@ -211,6 +211,7 @@ dependencies = [
  "libc",
  "lyse-proto",
  "lyse-render",
+ "lyse-trace-dap",
  "lyse-vmm",
  "rusqlite",
 ]
@@ -228,6 +229,20 @@ dependencies = [
 
 [[package]]
 name = "lyse-render"
+version = "0.1.0"
+dependencies = [
+ "lyse-proto",
+]
+
+[[package]]
+name = "lyse-shim"
+version = "0.1.0"
+dependencies = [
+ "lyse-proto",
+]
+
+[[package]]
+name = "lyse-trace-dap"
 version = "0.1.0"
 dependencies = [
  "lyse-proto",

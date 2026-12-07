@@ -23,13 +23,16 @@ use lyse_proto::caps::{
 };
 use lyse_proto::claim::{ClaimKind, SubmittableClaimTier};
 use lyse_proto::id::{
-    BinarySha256, FnContentHash, FnId, JobId, JobKind, Sha256, SliceId, SliceSha256, job_key,
+    BinarySha256, FnContentHash, FnHashAlg, FnId, JobId, JobKind, Sha256, SliceId, SliceSha256,
+    job_key,
 };
 use lyse_proto::manifest::{FnRenderKind, RenderEngine};
 use lyse_proto::scm::recv_with_fd;
 use lyse_proto::wire::{
-    DaemonRequest, DaemonResponse, ErrorCode, MAX_FRAME_LEN, SubmitClaimRequest, TrustRequest,
-    TrustResponse, TypedError, WireCodec, WorkerRequest, WorkerResponse, read_frame, write_frame,
+    DaemonRequest, DaemonResponse, ErrorCode, MAX_FRAME_LEN, RunTraceResponse, SubmitClaimRequest,
+    TransferClaimsDaemonResponse, TransferClaimsRequest, TransferFnEntry, TrustRequest,
+    TrustResponse, TypedError, WireCodec, WorkerRequest, WorkerResponse, Zone3TraceRequest,
+    read_frame, write_frame,
 };
 
 use crate::claims_reader::{load_claims_overlay, lookup_claim_target, wait_for_claims_seq};
@@ -41,6 +44,7 @@ use crate::jobs::{
 use crate::samples::{DEFAULT_MAX_SAMPLE_BYTES, SampleStore};
 use crate::util::{ensure_dir_mode, fill_random, is_regular_file_fd, poll_listener_readable};
 use crate::zone2a::{Zone2ATransport, publish_caps_tsv};
+use crate::zone3::{TraceContext, TraceRefused, Zone3Service, image_base_from_facts};
 
 /// Runtime configuration for [`LyseDaemon`].
 #[derive(Debug, Clone)]
@@ -58,6 +62,9 @@ pub struct DaemonConfig {
     /// Set to `false` only in tests that want to observe a pure miss on old `fn/` files.
     pub rerender_cached_fn_on_claim: bool,
     pub claims_sync_timeout: Duration,
+    /// Zone 3 trace service (`lyse run`, §5.7). `None` loads `<state>/zone3/zone3.conf`
+    /// at start; without that file every `RunTrace` is `unsupported`.
+    pub zone3: Option<Arc<Zone3Service>>,
 }
 
 impl DaemonConfig {
@@ -75,6 +82,7 @@ impl DaemonConfig {
             enable_background_t3: true,
             rerender_cached_fn_on_claim: true,
             claims_sync_timeout: Duration::from_secs(5),
+            zone3: None,
         }
     }
 
@@ -91,6 +99,7 @@ struct SharedState {
     workspaces: Mutex<HashMap<SliceSha256, Arc<Mutex<WorkspaceStore>>>>,
     pending_open_fds: Mutex<HashMap<JobId, OwnedFd>>,
     transport: Arc<dyn Zone2ATransport>,
+    zone3: Arc<Zone3Service>,
     work_notify: (Mutex<u64>, Condvar),
     shutdown: AtomicBool,
 }
@@ -320,6 +329,17 @@ impl LyseDaemon {
 
         // INV-CAP-1 & INV-TIER-1: prove sandbox tier and publish `pub/caps.tsv` at startup.
         let caps = transport.prove_capabilities();
+        // Zone 3 (`lyse run`): a provisioned backend that proves itself marks the `run`
+        // cells of its targets `supported`. Only on a host whose Zone 2A tier proved itself,
+        // because a trace needs an opened workspace.
+        let zone3 = config
+            .zone3
+            .clone()
+            .unwrap_or_else(|| Arc::new(Zone3Service::from_state_dir(&config.state_dir).0));
+        let caps = match current_host_os_isa() {
+            Some(host) if host_has_proven_tier(&caps, host) => zone3.augment_caps(&caps, host),
+            _ => caps,
+        };
         publish_caps_tsv(&config.state_dir, &caps)?;
 
         let samples = SampleStore::open(&config.state_dir, config.max_sample_bytes)?;
@@ -347,6 +367,7 @@ impl LyseDaemon {
             workspaces: Mutex::new(HashMap::new()),
             pending_open_fds: Mutex::new(HashMap::new()),
             transport,
+            zone3,
             work_notify: (Mutex::new(0), Condvar::new()),
             shutdown: AtomicBool::new(false),
         });
@@ -525,8 +546,247 @@ fn handle_client_connection(mut stream: UnixStream, shared: Arc<SharedState>) {
         }
     };
 
+    if let DaemonRequest::RunTrace(trace) = req {
+        // Zone 3 traces run to completion on this connection thread within the script's
+        // wall-clock budget and answer with the closed `RunTraceResponse` frame.
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let resp = run_trace_request(&shared, &trace);
+        let _ = write_frame(&mut stream, &resp);
+        return;
+    }
+
+    if let DaemonRequest::TransferClaims {
+        src_slice_sha256,
+        dst_slice_sha256,
+        dry_run,
+    } = req
+    {
+        let resp =
+            run_transfer_claims_request(&shared, src_slice_sha256, dst_slice_sha256, dry_run);
+        let _ = write_frame(&mut stream, &resp);
+        return;
+    }
+
     let resp = dispatch_request(&shared, req, maybe_fd);
     let _ = write_frame(&mut stream, &resp);
+}
+
+/// `true` when any cell of `host` is not `unsupported` (the Zone 2A tier proved itself).
+fn host_has_proven_tier(caps: &CapabilityMatrix, host: HostOsIsa) -> bool {
+    caps.iter()
+        .any(|(k, c)| k.host == host && c.level != SupportLevel::Unsupported)
+}
+
+/// Handle `DaemonRequest::RunTrace` (§5.7, INV-3-1, INV-OUT-3). Creates no job row: an
+/// `unsupported` request returns before anything is started, and a supported one returns
+/// the bounded summary when the disposable VM has been reverted.
+fn run_trace_request(shared: &SharedState, req: &Zone3TraceRequest) -> RunTraceResponse {
+    if req.script.validate().is_err() {
+        return RunTraceResponse::Error(TypedError::new(ErrorCode::InvalidRequest, 300));
+    }
+    if !shared.workspace_exists_on_disk(req.slice_sha256) {
+        // Without a provisioned backend the answer is `unsupported`, as for every host
+        // where the capability matrix marks `run` unsupported (§3.4).
+        if !shared.zone3.is_enabled() {
+            return RunTraceResponse::Unsupported {
+                reasons: Vec::new(),
+            };
+        }
+        return RunTraceResponse::Error(TypedError::new(ErrorCode::NotFound, 14));
+    }
+    let Some(target) = shared.workspace_target_format(req.slice_sha256) else {
+        return RunTraceResponse::Error(TypedError::new(ErrorCode::NotFound, 15));
+    };
+    if let Err(reasons) = shared.check_capability(Operation::Run, Some(target)) {
+        return RunTraceResponse::Unsupported { reasons };
+    }
+    let slice_hex = req.slice_sha256.to_string();
+    let ws_pub = shared.config.state_dir.join("ws").join(&slice_hex);
+    let ctx = TraceContext {
+        sample_path: shared.samples.slice_path(&req.slice_sha256),
+        sample_sha256: *req.slice_sha256.as_sha256(),
+        target,
+        image_base: image_base_from_facts(&ws_pub.join("facts.db")),
+        blob_dir: ws_pub.join("blob"),
+    };
+    match shared.zone3.run(&ctx, req) {
+        Ok(resp) => RunTraceResponse::TraceCompleted(resp),
+        Err(TraceRefused::Unsupported(r)) => {
+            RunTraceResponse::Error(TraceRefused::Unsupported(r).into_typed_error())
+        }
+        Err(TraceRefused::Error(e)) => RunTraceResponse::Error(e),
+    }
+}
+
+/// Read the authoritative `(fn_id, fn_content_hash)` table from one workspace's private
+/// `facts.db` so `lyse-trustd` can enforce §4.3 uniqueness without trusting the CLI.
+fn read_workspace_fn_hashes(
+    shared: &SharedState,
+    slice_sha256: SliceSha256,
+    not_found_detail: u64,
+) -> Result<Vec<TransferFnEntry>, TypedError> {
+    if !shared.workspace_exists_on_disk(slice_sha256) {
+        return Err(TypedError::new(ErrorCode::NotFound, not_found_detail));
+    }
+    let ws_arc = shared.get_or_open_workspace(slice_sha256)?;
+    let ws = ws_arc
+        .lock()
+        .map_err(|_| TypedError::new(ErrorCode::Internal, 161))?;
+    let Some((binary_sha256, slice_id, auth_slice_sha)) = ws
+        .workspace_identity()
+        .map_err(|_| TypedError::new(ErrorCode::Internal, 162))?
+    else {
+        return Err(TypedError::new(ErrorCode::NotFound, not_found_detail));
+    };
+    if auth_slice_sha != slice_sha256 {
+        return Err(TypedError::new(ErrorCode::IntegrityFailure, 163));
+    }
+
+    let facts_path = ws.private_dir().join("facts.db");
+    let conn = rusqlite::Connection::open_with_flags(
+        &facts_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|_| TypedError::new(ErrorCode::Internal, 164))?;
+    let mut stmt = conn
+        .prepare("SELECT entry_va, fn_hash_ver, fn_content_hash FROM fn ORDER BY entry_va ASC")
+        .map_err(|_| TypedError::new(ErrorCode::Internal, 165))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|_| TypedError::new(ErrorCode::Internal, 166))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (entry_va, ver, hash_hex) =
+            row.map_err(|_| TypedError::new(ErrorCode::Internal, 167))?;
+        let fn_content_hash = match (
+            u8::try_from(ver).ok().and_then(FnHashAlg::from_u8),
+            hash_hex.parse::<Sha256>().ok(),
+        ) {
+            (Some(alg), Some(hash)) => FnContentHash { alg, hash },
+            _ => FnContentHash {
+                alg: FnHashAlg::LyseFnHashV1,
+                hash: Sha256::ZERO,
+            },
+        };
+        out.push(TransferFnEntry {
+            fn_id: FnId {
+                binary_sha256,
+                slice_id,
+                entry_va,
+            },
+            fn_content_hash,
+        });
+    }
+    Ok(out)
+}
+
+/// Handle `DaemonRequest::TransferClaims` (§4.3): gather authoritative `(fn_id, fn_content_hash)`
+/// tables for both slices from `facts.db`, forward to Zone 1A `lyse-trustd`, and on mutation
+/// synchronize & republish the destination workspace (INV-GEN-3).
+fn run_transfer_claims_request(
+    shared: &SharedState,
+    src_slice_sha256: SliceSha256,
+    dst_slice_sha256: SliceSha256,
+    dry_run: bool,
+) -> TransferClaimsDaemonResponse {
+    if src_slice_sha256 == dst_slice_sha256 {
+        return TransferClaimsDaemonResponse::Error(TypedError::new(ErrorCode::InvalidRequest, 20));
+    }
+
+    let src_fns = match read_workspace_fn_hashes(shared, src_slice_sha256, 21) {
+        Ok(v) => v,
+        Err(e) => return TransferClaimsDaemonResponse::Error(e),
+    };
+    let dst_fns = match read_workspace_fn_hashes(shared, dst_slice_sha256, 22) {
+        Ok(v) => v,
+        Err(e) => return TransferClaimsDaemonResponse::Error(e),
+    };
+
+    let trust_req = TrustRequest::TransferClaims(Box::new(TransferClaimsRequest {
+        src_slice_sha256,
+        dst_slice_sha256,
+        src_fns,
+        dst_fns,
+        dry_run,
+    }));
+
+    let trust_resp = match send_trust_request(&shared.config.trust_sock_path, &trust_req) {
+        Ok(r) => r,
+        Err(e) => return TransferClaimsDaemonResponse::Error(e),
+    };
+
+    let resp = match trust_resp {
+        TrustResponse::TransferCompleted(r) => r,
+        TrustResponse::Error(err) => return TransferClaimsDaemonResponse::Error(err),
+        _ => return TransferClaimsDaemonResponse::Error(TypedError::new(ErrorCode::Internal, 160)),
+    };
+
+    // INV-GEN-3: when claims were transferred, wait for `trust-pub/claims.db` to cover
+    // `resp.claims_seq` and republish the destination workspace before replying.
+    if !resp.dry_run && resp.transferred_claims > 0 {
+        let claims_db = shared.config.claims_db_path();
+        let observed_seq = match wait_for_claims_seq(
+            &claims_db,
+            resp.claims_seq,
+            shared.config.claims_sync_timeout,
+        ) {
+            Ok(s) if s >= resp.claims_seq => s,
+            Ok(_) => {
+                return TransferClaimsDaemonResponse::Error(TypedError::new(
+                    ErrorCode::Timeout,
+                    resp.claims_seq,
+                ));
+            }
+            Err(_) => {
+                return TransferClaimsDaemonResponse::Error(TypedError::new(
+                    ErrorCode::Internal,
+                    168,
+                ));
+            }
+        };
+
+        let ws_arc = match shared.get_or_open_workspace(dst_slice_sha256) {
+            Ok(w) => w,
+            Err(e) => return TransferClaimsDaemonResponse::Error(e),
+        };
+        let mut ws = match ws_arc.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return TransferClaimsDaemonResponse::Error(TypedError::new(
+                    ErrorCode::Internal,
+                    169,
+                ));
+            }
+        };
+        let dm = ws.data_model().unwrap_or_default();
+        let (overlay_seq, overlay) =
+            match load_claims_overlay_checked(&claims_db, &dst_slice_sha256, dm, 170) {
+                Ok(pair) => pair,
+                Err(e) => return TransferClaimsDaemonResponse::Error(e),
+            };
+        let effective_seq = overlay_seq.max(observed_seq).max(ws.current_claims_seq());
+        if ws
+            .apply_claims_and_publish(
+                None,
+                &overlay,
+                effective_seq,
+                shared.transport.isolation_tier(),
+                shared.config.rerender_cached_fn_on_claim,
+            )
+            .is_err()
+        {
+            return TransferClaimsDaemonResponse::Error(TypedError::new(ErrorCode::Internal, 171));
+        }
+    }
+
+    TransferClaimsDaemonResponse::TransferCompleted(resp)
 }
 
 fn dispatch_request(
@@ -544,6 +804,14 @@ fn dispatch_request(
                     reasons: Vec::new(),
                 },
             }
+        }
+
+        // Answered by `run_trace_request` on the connection thread; never reaches here.
+        DaemonRequest::RunTrace(_) => DaemonResponse::Error(TypedError::new(ErrorCode::Internal, 9)),
+
+        // Answered by `run_transfer_claims_request` on the connection thread; never reaches here.
+        DaemonRequest::TransferClaims { .. } => {
+            DaemonResponse::Error(TypedError::new(ErrorCode::Internal, 10))
         }
 
         DaemonRequest::JobStatus { job_id } => {
@@ -1518,4 +1786,375 @@ fn send_trust_request(sock_path: &Path, req: &TrustRequest) -> Result<TrustRespo
     write_frame(&mut stream, req).map_err(|_| TypedError::new(ErrorCode::DaemonUnavailable, 3))?;
     read_frame::<_, TrustResponse>(&mut stream, MAX_FRAME_LEN)
         .map_err(|_| TypedError::new(ErrorCode::DaemonUnavailable, 4))
+}
+
+#[cfg(test)]
+mod run_trace_tests {
+    use super::*;
+    use crate::zone3::test_support::MockVmBackend;
+    use lyse_proto::attest::IsolationTier;
+    use lyse_proto::claim::ClaimTier;
+    use lyse_proto::wire::{
+        SegKind, SegRecord, T0T1Facts, TraceBackendKind, TraceBreakpoint, TraceEndReason,
+        TraceScript,
+    };
+    use lyse_render::ClaimsOverlay;
+    use lyse_trace_dap::mock::{MOCK_CANARY, MockAdapterConfig};
+    use lyse_vmm::zone3::GuestArch;
+
+    struct StubZone2A;
+
+    impl Zone2ATransport for StubZone2A {
+        fn isolation_tier(&self) -> lyse_proto::attest::IsolationTier {
+            IsolationTier::MicrovmStrict
+        }
+        fn prove_capabilities(&self) -> CapabilityMatrix {
+            CapabilityMatrix::wave1_default()
+        }
+        fn send_request(
+            &self,
+            _b: BinarySha256,
+            _p: &Path,
+            _r: &WorkerRequest,
+        ) -> Result<WorkerResponse, TypedError> {
+            Err(TypedError::new(ErrorCode::WorkerFailed, 0))
+        }
+    }
+
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new(tag: &str) -> Self {
+            let p = PathBuf::from(format!("/tmp/ldr-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn host_elf() -> TargetFormatIsa {
+        match GuestArch::host().unwrap() {
+            GuestArch::Aarch64 => TargetFormatIsa::ElfAarch64,
+            GuestArch::X86_64 => TargetFormatIsa::ElfX86_64,
+        }
+    }
+
+    /// Publish a one-segment ELF workspace and its immutable sample copy.
+    fn make_workspace(state: &Path) -> SliceSha256 {
+        let bytes = b"\x7fELF lyse zone3 daemon test sample";
+        let slice = SliceSha256::digest(bytes);
+        fs::create_dir_all(state.join("samples")).unwrap();
+        fs::write(state.join("samples").join(slice.to_string()), bytes).unwrap();
+        let facts = T0T1Facts {
+            format: host_elf(),
+            segs: vec![SegRecord {
+                va: 0,
+                size: 0x2000,
+                file_off: 0,
+                file_size: 0x2000,
+                perms: 0b101,
+                kind: SegKind::Code,
+                slice_offset: 0,
+            }],
+            fns: Vec::new(),
+            calls: Vec::new(),
+            xrefs: Vec::new(),
+            strs: Vec::new(),
+            imps: Vec::new(),
+            asm_streams: Vec::new(),
+        };
+        let mut ws = WorkspaceStore::open(state, slice, Duration::ZERO).unwrap();
+        ws.ingest_t0_t1_and_publish(
+            BinarySha256::digest(bytes),
+            SliceId::Thin,
+            &facts,
+            &ClaimsOverlay::default(),
+            0,
+            IsolationTier::MicrovmStrict,
+        )
+        .unwrap();
+        slice
+    }
+
+    fn trace_req(slice: SliceSha256) -> DaemonRequest {
+        DaemonRequest::RunTrace(Zone3TraceRequest {
+            slice_sha256: slice,
+            backend: TraceBackendKind::Auto,
+            script: TraceScript {
+                stop_on_entry: true,
+                breakpoints: vec![TraceBreakpoint { va: 0x1100 }],
+                max_stops: 4,
+                max_wall_ms: 5_000,
+                mem_probes: Vec::new(),
+                max_reg_snapshots: 1,
+            },
+            wait: true,
+        })
+    }
+
+    fn send_trace(sock: &Path, req: &DaemonRequest) -> RunTraceResponse {
+        let mut s = UnixStream::connect(sock).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write_frame(&mut s, req).unwrap();
+        read_frame(&mut s, MAX_FRAME_LEN).unwrap()
+    }
+
+    fn send_generic(sock: &Path, req: &DaemonRequest) -> DaemonResponse {
+        let mut s = UnixStream::connect(sock).unwrap();
+        write_frame(&mut s, req).unwrap();
+        read_frame(&mut s, MAX_FRAME_LEN).unwrap()
+    }
+
+    fn job_rows(state: &Path) -> i64 {
+        let conn = rusqlite::Connection::open(state.join("daemon/jobs.db")).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM job", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn run_trace_over_lysed_sock_end_to_end_with_mock_zone3() {
+        let tmp = Tmp::new("e2e");
+        let state = tmp.0.as_path();
+        let slice = make_workspace(state);
+
+        let mut adapter = MockAdapterConfig::new("/run/lyse/target");
+        adapter.load_base = 0x5555_0000;
+        adapter.stdout = vec![format!("{MOCK_CANARY} hello\n")];
+        adapter.exit_code = 0;
+        let backend = Arc::new(MockVmBackend::new(state.join("vms"), adapter));
+        let mut cfg = DaemonConfig::new(state.to_path_buf());
+        cfg.enable_background_t3 = false;
+        cfg.zone3 = Some(Arc::new(Zone3Service::new(vec![backend.clone()])));
+        let daemon = LyseDaemon::start(cfg, Arc::new(StubZone2A)).unwrap();
+
+        let caps = CapabilityMatrix::from_tsv(&fs::read_to_string(state.join("pub/caps.tsv")).unwrap())
+            .unwrap();
+        let host = current_host_os_isa().unwrap();
+        let run_cell = caps.lookup(CapabilityKey {
+            host,
+            guest: host.default_guest(),
+            target: host_elf(),
+            op: Operation::Run,
+        });
+        assert_eq!(run_cell.level, SupportLevel::Supported);
+
+        let resp = send_trace(daemon.sock_path(), &trace_req(slice));
+        let RunTraceResponse::TraceCompleted(done) = resp else {
+            panic!("expected TraceCompleted, got {resp:?}");
+        };
+        assert_eq!(done.slice_sha256, slice);
+        let s = &done.summary;
+        assert_eq!(s.end, TraceEndReason::Exited);
+        assert_eq!(s.stops.len(), 2);
+        // image_base 0 from facts.db plus the mock's load base gives the slide.
+        assert_eq!(s.stops[1].va, Some(0x1100));
+        assert_eq!(s.stops[1].pc, 0x5555_1100);
+        assert_eq!(s.max_tier.into_claim_tier(), ClaimTier::Evidenced);
+        assert_eq!(s.evidence_zone, 3);
+        let blob_dir = state.join("ws").join(slice.to_string()).join("blob");
+        for o in &s.outputs {
+            let bytes = fs::read(blob_dir.join(o.sha256.to_hex())).unwrap();
+            assert_eq!(Sha256::digest(&bytes), o.sha256);
+        }
+        assert!(!format!("{done:?}").contains(MOCK_CANARY));
+        assert!(backend.launched.lock().unwrap().iter().all(|d| !d.exists()));
+
+        // Unknown workspace, legacy Wave 1 `Run`, and no job rows.
+        let unknown = send_trace(daemon.sock_path(), &trace_req(SliceSha256::digest(b"none")));
+        assert_eq!(
+            unknown,
+            RunTraceResponse::Error(TypedError::new(ErrorCode::NotFound, 14))
+        );
+        let legacy = send_generic(
+            daemon.sock_path(),
+            &DaemonRequest::Run {
+                slice_sha256: slice,
+                entry_va: 0x1100,
+            },
+        );
+        assert!(matches!(legacy, DaemonResponse::Unsupported { .. }));
+        daemon.stop();
+        assert_eq!(job_rows(state), 0);
+    }
+
+    #[test]
+    fn run_trace_without_provisioned_zone3_is_unsupported() {
+        let tmp = Tmp::new("unprov");
+        let state = tmp.0.as_path();
+        let slice = make_workspace(state);
+        let mut cfg = DaemonConfig::new(state.to_path_buf());
+        cfg.enable_background_t3 = false;
+        let daemon = LyseDaemon::start(cfg, Arc::new(StubZone2A)).unwrap();
+
+        let caps = CapabilityMatrix::from_tsv(&fs::read_to_string(state.join("pub/caps.tsv")).unwrap())
+            .unwrap();
+        assert!(
+            caps.iter()
+                .filter(|(k, _)| k.op == Operation::Run)
+                .all(|(_, c)| c.level == SupportLevel::Unsupported)
+        );
+        for slice in [slice, SliceSha256::digest(b"missing")] {
+            let resp = send_trace(daemon.sock_path(), &trace_req(slice));
+            assert!(
+                matches!(resp, RunTraceResponse::Unsupported { .. }),
+                "expected Unsupported, got {resp:?}"
+            );
+        }
+        daemon.stop();
+        assert_eq!(job_rows(state), 0);
+    }
+
+    #[test]
+    fn transfer_claims_reads_authoritative_fn_hashes_from_both_facts_dbs() {
+        use lyse_proto::wire::{FnRecord, TransferClaimsResponse};
+
+        let tmp = Tmp::new("transfer");
+        let state = tmp.0.as_path();
+
+        let h_shared = FnContentHash {
+            alg: FnHashAlg::LyseFnHashV1,
+            hash: Sha256::digest(b"shared-fn-hash"),
+        };
+        let h_only_src = FnContentHash {
+            alg: FnHashAlg::LyseFnHashV1,
+            hash: Sha256::digest(b"only-src-hash"),
+        };
+
+        let make_ws = |label: &[u8], fns: Vec<FnRecord>| -> SliceSha256 {
+            let slice = SliceSha256::digest(label);
+            let facts = T0T1Facts {
+                format: host_elf(),
+                segs: vec![SegRecord {
+                    va: 0x400000,
+                    size: 0x2000,
+                    file_off: 0,
+                    file_size: 0x2000,
+                    perms: 0b101,
+                    kind: SegKind::Code,
+                    slice_offset: 0,
+                }],
+                fns,
+                calls: Vec::new(),
+                xrefs: Vec::new(),
+                strs: Vec::new(),
+                imps: Vec::new(),
+                asm_streams: Vec::new(),
+            };
+            let mut ws = WorkspaceStore::open(state, slice, Duration::ZERO).unwrap();
+            ws.ingest_t0_t1_and_publish(
+                BinarySha256::digest(label),
+                SliceId::Thin,
+                &facts,
+                &ClaimsOverlay::default(),
+                0,
+                IsolationTier::MicrovmStrict,
+            )
+            .unwrap();
+            slice
+        };
+
+        let src_slice = make_ws(
+            b"src-bin-for-transfer",
+            vec![
+                FnRecord {
+                    entry_va: 0x401000,
+                    size: 32,
+                    is_lib: false,
+                    lib_safe_token: None,
+                    fn_content_hash: h_shared,
+                    block_count: 2,
+                },
+                FnRecord {
+                    entry_va: 0x401100,
+                    size: 16,
+                    is_lib: false,
+                    lib_safe_token: None,
+                    fn_content_hash: h_only_src,
+                    block_count: 1,
+                },
+            ],
+        );
+        let dst_slice = make_ws(
+            b"dst-bin-for-transfer",
+            vec![FnRecord {
+                entry_va: 0x501000,
+                size: 32,
+                is_lib: false,
+                lib_safe_token: None,
+                fn_content_hash: h_shared,
+                block_count: 2,
+            }],
+        );
+
+        // Mock `trustd.sock` capturing the forwarded `TrustRequest::TransferClaims`.
+        fs::create_dir_all(state.join("run")).unwrap();
+        let trust_sock = state.join("run/trustd.sock");
+        let trust_listener = UnixListener::bind(&trust_sock).unwrap();
+        let mock_trust = thread::spawn(move || {
+            let (mut s, _) = trust_listener.accept().unwrap();
+            let req: TrustRequest = read_frame(&mut s, MAX_FRAME_LEN).unwrap();
+            let TrustRequest::TransferClaims(treq) = req else {
+                panic!("expected TrustRequest::TransferClaims, got {req:?}");
+            };
+            let reply = TrustResponse::TransferCompleted(TransferClaimsResponse {
+                src_slice_sha256: treq.src_slice_sha256,
+                dst_slice_sha256: treq.dst_slice_sha256,
+                claims_seq: 0,
+                dry_run: treq.dry_run,
+                matched_fns: 1,
+                transferred_claims: 1,
+                downgraded_from_verified: 0,
+                downgraded_from_human: 0,
+                skipped_ambiguous: 0,
+                skipped_unmatched: 1,
+                skipped_existing: 0,
+                skipped_refuted: 0,
+                skipped_invalid_hash: 0,
+            });
+            write_frame(&mut s, &reply).unwrap();
+            *treq
+        });
+
+        let mut cfg = DaemonConfig::new(state.to_path_buf());
+        cfg.enable_background_t3 = false;
+        let daemon = LyseDaemon::start(cfg, Arc::new(StubZone2A)).unwrap();
+
+        let mut stream = UnixStream::connect(daemon.sock_path()).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write_frame(
+            &mut stream,
+            &DaemonRequest::TransferClaims {
+                src_slice_sha256: src_slice,
+                dst_slice_sha256: dst_slice,
+                dry_run: true,
+            },
+        )
+        .unwrap();
+        let resp: TransferClaimsDaemonResponse = read_frame(&mut stream, MAX_FRAME_LEN).unwrap();
+        let TransferClaimsDaemonResponse::TransferCompleted(summary) = resp else {
+            panic!("expected TransferCompleted, got {resp:?}");
+        };
+        assert!(summary.dry_run);
+        assert_eq!(summary.matched_fns, 1);
+        assert_eq!(summary.transferred_claims, 1);
+        assert_eq!(summary.skipped_unmatched, 1);
+
+        let forwarded = mock_trust.join().unwrap();
+        assert_eq!(forwarded.src_slice_sha256, src_slice);
+        assert_eq!(forwarded.dst_slice_sha256, dst_slice);
+        assert!(forwarded.dry_run);
+        assert_eq!(forwarded.src_fns.len(), 2);
+        assert_eq!(forwarded.src_fns[0].fn_id.entry_va, 0x401000);
+        assert_eq!(forwarded.src_fns[0].fn_content_hash, h_shared);
+        assert_eq!(forwarded.src_fns[1].fn_id.entry_va, 0x401100);
+        assert_eq!(forwarded.src_fns[1].fn_content_hash, h_only_src);
+        assert_eq!(forwarded.dst_fns.len(), 1);
+        assert_eq!(forwarded.dst_fns[0].fn_id.entry_va, 0x501000);
+        assert_eq!(forwarded.dst_fns[0].fn_content_hash, h_shared);
+
+        daemon.stop();
+    }
 }

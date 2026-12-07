@@ -48,6 +48,7 @@ let
       ../guest/Cargo.toml
       ../guest/Cargo.lock
       (lib.fileset.difference ../guest/crates (lib.fileset.unions (nestedTargets ../guest/crates)))
+      (lib.fileset.difference ../guest/formats (lib.fileset.unions (nestedTargets ../guest/formats)))
     ];
   };
 

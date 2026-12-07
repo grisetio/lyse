@@ -1,0 +1,19 @@
+[package]
+name = "w-jvm"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+description = "lyse Wave 2 format worker: JVM classfile (0xCAFEBABE, major 45-69), JAR archive parser, and Vineflower Token IR adapter"
+publish = false
+
+[lib]
+name = "w_jvm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "w-jvm"
+path = "src/main.rs"
+
+[dependencies]
+lyse-proto = { path = "../../../crates/lyse-proto" }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }

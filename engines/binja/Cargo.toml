@@ -1,0 +1,41 @@
+# Standalone workspace (docs/ARCHITECTURE.md §9.1, §9.4). The root and guest
+# workspaces exclude `engines/`, so this crate has its own Cargo.lock and never
+# enters the default host build.
+[workspace]
+resolver = "3"
+
+[package]
+name = "lyse-engine-binja"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+description = "lyse Wave 2 T3 engine: read-only Binary Ninja fact producer with WARP library matching, translated into the closed lyse-proto token IR"
+build = "build.rs"
+
+[lib]
+name = "lyse_engine_binja"
+path = "src/lib.rs"
+
+[[bin]]
+name = "w-binja"
+path = "src/main.rs"
+
+[features]
+default = []
+# Vector35 WARP signature files and function GUIDs (pure Rust, Apache-2.0).
+warp = ["dep:warp"]
+# Live backend. Needs a user-provided, user-licensed Binary Ninja (headless
+# API) and libclang for the binaryninjacore bindings. lyse never bundles
+# Binary Ninja (NG-3).
+binja-sdk = ["dep:binaryninja", "dep:binaryninjacore-sys", "dep:warp_ninja", "warp"]
+
+[dependencies]
+lyse-proto = { path = "../../crates/lyse-proto" }
+# Same tag binaryninja-api stable/6.0.10905 pins in plugins/warp.
+warp = { git = "https://github.com/Vector35/warp/", tag = "1.0.1", optional = true }
+binaryninja = { git = "https://github.com/Vector35/binaryninja-api", tag = "stable/6.0.10905", optional = true }
+# Direct dependency only so build.rs receives DEP_BINARYNINJACORE_PATH.
+binaryninjacore-sys = { git = "https://github.com/Vector35/binaryninja-api", tag = "stable/6.0.10905", optional = true }
+# Vector35's WARP plugin crate: exact WARP basic-block masking and GUIDs.
+warp_ninja = { git = "https://github.com/Vector35/binaryninja-api", tag = "stable/6.0.10905", optional = true }

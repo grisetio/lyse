@@ -1,0 +1,15 @@
+[package]
+name = "lyse-trace-dap"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+description = "Clean-room #6: bounded Rust lldb-dap client for Zone 3 scripted traces (std + lyse-proto only)"
+
+[features]
+default = []
+# In-process mock `lldb-dap` adapter used by tests of this crate and of `lyse-daemon`.
+mock-adapter = []
+
+[dependencies]
+lyse-proto = { path = "../lyse-proto" }

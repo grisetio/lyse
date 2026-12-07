@@ -28,9 +28,9 @@ VERBS:
   view   <0xVA|idx/NAME|claim@ID|att@ID|str@...|sym@...> [--c|--asm] [--wait] [--timeout <s>] [--verify] [--max-bytes <n>]
   q      '<sql>' [--verify]
   mem    <va> [len] [--ascii] [--max-bytes <n>]
-  claim  <name|sig|type|const|impl|note> <0xVA> <value> | --retract <id> [--propose-human] [--base-rev <n>] [--wait] [--timeout <s>]
+  claim  <name|sig|type|const|impl|note> <0xVA> <value> | --retract <id> | transfer --from <slice> [--to <slice>] [--dry-run] [--propose-human] [--base-rev <n>] [--wait] [--timeout <s>]
   check  <claim_id> --mode bytes|equiv [--wait] [--timeout <s>]
-  run    ... (unsupported in Wave 1)
+  run    [--bp 0xVA]... [--entry] [--mem 0xVA:LEN]... [--regs N] [--max-stops N] [--timeout-ms N] [--backend auto|firecracker|lume|cold-linux] [--wait]
   status [job_id] [--verify]
 ";
 

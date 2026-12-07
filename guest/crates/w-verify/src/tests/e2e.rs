@@ -20,6 +20,9 @@ use lyse_proto::wire::{
     MAX_FRAME_LEN, WorkerRequest, WorkerResponse, read_frame, write_frame,
 };
 use w_verify::binary::parse_target_slice;
+use w_verify::bytes_mode::{
+    BytesDiffError, BytesDiffKind, check_impl_bytes_with_summary, diff_elf_coff_objects,
+};
 use w_verify::compile::{CompileError, compile_candidate_object, resolve_clang_path};
 use w_verify::{VerifierConfig, VerifyError, VerifyRequest, run_verify_check};
 
@@ -1455,4 +1458,472 @@ uint64_t clean_add(uint64_t x) { return x + 7ULL; }
             Err(other) => panic!("unexpected error for hostile candidate {name}: {other}"),
         }
     }
+}
+
+/// Compile C source into a relocatable `.o`/`.obj` object using `clang` (no linking).
+fn build_reloc_obj(triple: &str, c_source: &str) -> Vec<u8> {
+    let id = FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    let c_path = dir.join(format!("lyse-e2e-obj-{pid}-{id}.c"));
+    let o_path = dir.join(format!("lyse-e2e-obj-{pid}-{id}.o"));
+
+    std::fs::write(&c_path, c_source).expect("write fixture C");
+
+    let clang = resolve_clang_path(None);
+    let status = Command::new(&clang)
+        .env_remove("NIX_CFLAGS_COMPILE")
+        .env_remove("NIX_LDFLAGS")
+        .env_remove("NIX_CC_WRAPPER_TARGET_HOST_arm64_apple_darwin")
+        .args([
+            &format!("--target={triple}"),
+            "-std=c17",
+            "-ffreestanding",
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-fno-exceptions",
+            "-O2",
+            "-c",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&o_path)
+        .status()
+        .expect("invoke clang");
+    assert!(status.success(), "clang -c failed for {triple}");
+
+    let bytes = std::fs::read(&o_path).expect("read relocatable object");
+    let _ = std::fs::remove_file(&c_path);
+    let _ = std::fs::remove_file(&o_path);
+    bytes
+}
+
+#[test]
+fn w2_objdiff_relocation_aware_exact_match_x86_64_and_aarch64() {
+    let target_obj_src = r#"
+#include <stdint.h>
+extern uint64_t target_helper_alpha(uint64_t x);
+uint64_t target_dispatch(uint64_t x, uint64_t y) {
+    uint64_t a = target_helper_alpha(x ^ 0x1234ULL);
+    if ((a & 1ULL) != 0ULL) {
+        return (a >> 1) + (y ^ 0x55ULL);
+    }
+    return (a >> 1) ^ (y + 17ULL);
+}
+"#;
+    let cand_obj_src = r#"
+#include <stdint.h>
+extern uint64_t cand_helper_beta(uint64_t x);
+uint64_t cand_dispatch(uint64_t x, uint64_t y) {
+    uint64_t a = cand_helper_beta(x ^ 0x1234ULL);
+    if ((a & 1ULL) != 0ULL) {
+        return (a >> 1) + (y ^ 0x55ULL);
+    }
+    return (a >> 1) ^ (y + 17ULL);
+}
+"#;
+    // Linked ELF version where `target_helper_alpha` is resolved to a concrete VA.
+    let target_linked_src = r#"
+#include <stdint.h>
+__attribute__((noinline))
+uint64_t target_helper_alpha(uint64_t x) { return (x * 7ULL) ^ 0x99ULL; }
+uint64_t target_dispatch(uint64_t x, uint64_t y) {
+    uint64_t a = target_helper_alpha(x ^ 0x1234ULL);
+    if ((a & 1ULL) != 0ULL) {
+        return (a >> 1) + (y ^ 0x55ULL);
+    }
+    return (a >> 1) ^ (y + 17ULL);
+}
+"#;
+
+    let cfg = test_config();
+    for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        // (a) Direct relocatable ELF `.o` vs `.o` comparison with different function
+        //     names AND different relocation target symbols.
+        let target_o = build_reloc_obj(triple, target_obj_src);
+        let cand_o = build_reloc_obj(triple, cand_obj_src);
+        let summary = diff_elf_coff_objects(
+            &target_o,
+            &cand_o,
+            Some("target_dispatch"),
+            Some("cand_dispatch"),
+        )
+        .unwrap_or_else(|e| panic!("diff_elf_coff_objects failed for {triple}: {e}"));
+        assert!(summary.used_objdiff, "expected objdiff-core for {triple}");
+        assert_eq!(summary.match_percent, 100.0, "expected 100% match for {triple}: {summary:?}");
+        assert!(summary.is_exact_match(), "expected exact match for {triple}: {summary:?}");
+        assert!(summary.total_insns > 0);
+        assert_eq!(summary.matched_insns, summary.total_insns);
+        assert_eq!(summary.first_mismatch_offset, None);
+
+        // (b) Linked ELF executable (concrete relocated call VA) vs candidate `.o`
+        //     through `check_impl_bytes_with_summary` AND full `run_verify_check`.
+        let elf = build_elf(triple, "target_dispatch", target_linked_src);
+        let parsed = parse_target_slice(&elf, SliceId::Thin).unwrap();
+        let va = *parsed.symbols.get("target_dispatch").expect("target_dispatch sym");
+        let (func, hash) = parsed.analyze_function(va).expect("analyze target_dispatch");
+        let isa = parsed.isa.expect("isa");
+        let arch_abi = parsed.arch_abi.expect("arch_abi");
+
+        let claim_val = ImplClaimValue {
+            source: cand_obj_src.to_string(),
+            stub_spec: Vec::new(),
+            input_domain: Vec::new(),
+        };
+        let (verdict, opt_summary) = check_impl_bytes_with_summary(
+            [0x41; 32],
+            &parsed,
+            isa,
+            arch_abi,
+            va,
+            func.span(),
+            hash,
+            &claim_val,
+            cfg.clang_path.as_deref(),
+            cfg.scratch_dir.as_deref(),
+        );
+        let s = opt_summary.expect("summary present");
+        assert!(s.used_objdiff, "expected objdiff-core on linked ELF for {triple}");
+        assert_eq!(s.match_percent, 100.0, "linked ELF summary for {triple}: {s:?}");
+        assert!(s.is_exact_match());
+        assert_eq!(s.first_mismatch_offset, None);
+        assert_eq!(verdict.verdict, Verdict::Pass, "expected Pass for {triple}");
+        assert!(verdict.fail_feedback.is_none());
+
+        let req = VerifyRequest {
+            nonce: [0x42; 32],
+            seed: [0x43; 32],
+            fn_id: FnId {
+                binary_sha256: BinarySha256::digest(&elf),
+                slice_id: SliceId::Thin,
+                entry_va: va,
+            },
+            expected_fn_hash: hash,
+            mode: CheckMode::Bytes,
+            claim_value: ClaimValue::Impl(claim_val),
+            min_block_coverage_bps: 9000,
+            max_cases: 64,
+        };
+        let e2e_verdict = run_verify_check(&cfg, &elf, &req).unwrap();
+        assert_eq!(e2e_verdict.verdict, Verdict::Pass);
+    }
+}
+
+#[test]
+fn w2_objdiff_fuzzy_score_and_stingy_feedback_inv_att_5() {
+    // Target embeds distinctive secret symbol names and a distinctive 64-bit constant
+    // to prove INV-ATT-5 redaction on bytes-mode failure feedback.
+    let target_src = r#"
+#include <stdint.h>
+__attribute__((noinline))
+uint64_t LYSE_SECRET_CALLEE_a1b2c3(uint64_t x) { return x ^ 11ULL; }
+uint64_t LYSE_SECRET_TARGET_FN_9f8e7d(uint64_t x, uint64_t y) {
+    uint64_t a = LYSE_SECRET_CALLEE_a1b2c3(x + 3ULL);
+    uint64_t b = (a ^ 0x5ec7e7c0ffee1234ULL) + (y << 2);
+    if ((b & 7ULL) == 3ULL) {
+        return (b >> 1) ^ 0x13572468ULL;
+    }
+    return (b + x) ^ (y >> 1);
+}
+"#;
+    let target_obj_src = r#"
+#include <stdint.h>
+extern uint64_t LYSE_SECRET_CALLEE_a1b2c3(uint64_t x);
+uint64_t LYSE_SECRET_TARGET_FN_9f8e7d(uint64_t x, uint64_t y) {
+    uint64_t a = LYSE_SECRET_CALLEE_a1b2c3(x + 3ULL);
+    uint64_t b = (a ^ 0x5ec7e7c0ffee1234ULL) + (y << 2);
+    if ((b & 7ULL) == 3ULL) {
+        return (b >> 1) ^ 0x13572468ULL;
+    }
+    return (b + x) ^ (y >> 1);
+}
+"#;
+    // Slightly different candidate: matches almost every instruction, differing only
+    // in the final shift/xor constant.
+    let slightly_diff_cand = r#"
+#include <stdint.h>
+extern uint64_t cand_callee(uint64_t x);
+uint64_t cand_fn(uint64_t x, uint64_t y) {
+    uint64_t a = cand_callee(x + 3ULL);
+    uint64_t b = (a ^ 0x5ec7e7c0ffee1234ULL) + (y << 2);
+    if ((b & 7ULL) == 3ULL) {
+        return (b >> 1) ^ 0x99999999ULL;
+    }
+    return (b + x) ^ (y >> 1);
+}
+"#;
+
+    let cfg = test_config();
+    let secret_const: u64 = 0x5ec7_e7c0_ffee_1234;
+    let secret_le = secret_const.to_le_bytes();
+    let secret_be = secret_const.to_be_bytes();
+
+    for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        // (a) Direct `.o` vs `.o` fuzzy score via `diff_elf_coff_objects`.
+        let target_o = build_reloc_obj(triple, target_obj_src);
+        let cand_o = build_reloc_obj(triple, slightly_diff_cand);
+        let obj_summary = diff_elf_coff_objects(
+            &target_o,
+            &cand_o,
+            Some("LYSE_SECRET_TARGET_FN_9f8e7d"),
+            Some("cand_fn"),
+        )
+        .unwrap_or_else(|e| panic!("diff_elf_coff_objects failed for {triple}: {e}"));
+        assert!(obj_summary.used_objdiff, "expected objdiff-core for {triple}");
+        assert!(
+            obj_summary.match_percent > 0.0 && obj_summary.match_percent < 100.0,
+            "expected partial fuzzy score for {triple}, got {obj_summary:?}"
+        );
+        assert!(obj_summary.total_insns > 2);
+        assert!(obj_summary.matched_insns > 0 && obj_summary.matched_insns < obj_summary.total_insns);
+        assert!(obj_summary.first_mismatch_offset.is_some());
+        assert!(!obj_summary.is_exact_match());
+
+        // (b) End-to-end `check_impl_bytes_with_summary` on linked ELF.
+        let elf = build_elf(triple, "LYSE_SECRET_TARGET_FN_9f8e7d", target_src);
+        let parsed = parse_target_slice(&elf, SliceId::Thin).unwrap();
+        let va = *parsed
+            .symbols
+            .get("LYSE_SECRET_TARGET_FN_9f8e7d")
+            .expect("target sym");
+        let (func, hash) = parsed.analyze_function(va).expect("analyze target");
+        let isa = parsed.isa.expect("isa");
+        let arch_abi = parsed.arch_abi.expect("arch_abi");
+
+        let (verdict, opt_summary) = check_impl_bytes_with_summary(
+            [0x51; 32],
+            &parsed,
+            isa,
+            arch_abi,
+            va,
+            func.span(),
+            hash,
+            &ImplClaimValue {
+                source: slightly_diff_cand.to_string(),
+                stub_spec: Vec::new(),
+                input_domain: Vec::new(),
+            },
+            cfg.clang_path.as_deref(),
+            cfg.scratch_dir.as_deref(),
+        );
+        let summary = opt_summary.expect("summary present");
+        assert!(summary.used_objdiff, "expected objdiff-core for {triple}");
+        assert!(
+            summary.match_percent > 0.0 && summary.match_percent < 100.0,
+            "expected fuzzy score for {triple}: {summary:?}"
+        );
+        let mismatch_off = summary
+            .first_mismatch_offset
+            .expect("first_mismatch_offset present");
+        assert!(mismatch_off > 0, "mismatch should be after matching prologue for {triple}");
+        assert_eq!(verdict.verdict, Verdict::Fail);
+
+        let fb = verdict.fail_feedback.expect("stingy fail feedback");
+        assert_eq!(fb.observable, ObservableKind::OutBuffer);
+        assert_eq!(fb.target_pc, va + mismatch_off);
+        // Bounded 16-byte numeric feedback: first_off(8) + match_bps(2) + total(2) + matched(2) + kind(1) + flags(1).
+        assert_eq!(fb.diverging_input.len(), 16);
+        let encoded_off = u64::from_le_bytes(fb.diverging_input[0..8].try_into().unwrap());
+        let encoded_bps = u16::from_le_bytes(fb.diverging_input[8..10].try_into().unwrap());
+        let encoded_kind = BytesDiffKind::from_u8(fb.diverging_input[14]).expect("valid diff kind");
+        assert_eq!(encoded_off, mismatch_off);
+        assert!(encoded_bps > 0 && encoded_bps < 10_000);
+        assert_ne!(encoded_kind, BytesDiffKind::None);
+        assert_eq!(fb.diverging_input[15] & 1, 1, "used_objdiff flag bit set");
+
+        // INV-ATT-5: NEVER leak raw target symbol names, callee names, or target constants.
+        let hex = fb.diverging_input_hex();
+        assert!(!hex.contains("5ec7e7c0ffee1234"));
+        assert!(!hex.contains("3412eeffc0e7c75e"));
+        assert!(!fb.diverging_input.windows(8).any(|w| w == secret_le || w == secret_be));
+        assert!(
+            !fb.diverging_input
+                .windows(6)
+                .any(|w| w == b"SECRET" || w == b"9f8e7d" || w == b"a1b2c3")
+        );
+    }
+}
+
+#[test]
+fn w2_objdiff_coff_x86_64_pass_and_fuzzy_fail() {
+    let target_src = r#"
+#include <stdint.h>
+extern uint64_t coff_helper_target(uint64_t v);
+uint64_t coff_work(uint64_t x, uint64_t y) {
+    uint64_t h = coff_helper_target(x ^ 0x42ULL);
+    if ((h & 1ULL) != 0ULL) {
+        return (h >> 1) + (y ^ 0x77ULL);
+    }
+    return (h >> 1) ^ (y + 9ULL);
+}
+"#;
+    let matching_cand_src = r#"
+#include <stdint.h>
+extern uint64_t coff_helper_cand(uint64_t v);
+uint64_t coff_cand_work(uint64_t x, uint64_t y) {
+    uint64_t h = coff_helper_cand(x ^ 0x42ULL);
+    if ((h & 1ULL) != 0ULL) {
+        return (h >> 1) + (y ^ 0x77ULL);
+    }
+    return (h >> 1) ^ (y + 9ULL);
+}
+"#;
+    let fuzzy_diff_cand_src = r#"
+#include <stdint.h>
+extern uint64_t coff_helper_cand(uint64_t v);
+uint64_t coff_cand_work(uint64_t x, uint64_t y) {
+    uint64_t h = coff_helper_cand(x ^ 0x42ULL);
+    if ((h & 1ULL) != 0ULL) {
+        return (h >> 1) + (y ^ 0x88ULL);
+    }
+    return (h >> 1) ^ (y + 9ULL);
+}
+"#;
+
+    let triple = "x86_64-pc-windows-msvc";
+    let target_obj = build_reloc_obj(triple, target_src);
+    let cand_match_obj = build_reloc_obj(triple, matching_cand_src);
+    let cand_diff_obj = build_reloc_obj(triple, fuzzy_diff_cand_src);
+
+    // 1. Direct COFF `.obj` vs `.obj` relocation-aware exact match.
+    let s_match = diff_elf_coff_objects(
+        &target_obj,
+        &cand_match_obj,
+        Some("coff_work"),
+        Some("coff_cand_work"),
+    )
+    .expect("COFF objdiff exact match");
+    assert!(s_match.used_objdiff);
+    assert_eq!(s_match.match_percent, 100.0);
+    assert!(s_match.is_exact_match());
+    assert_eq!(s_match.first_mismatch_offset, None);
+
+    // 2. Direct COFF `.obj` vs `.obj` fuzzy partial match.
+    let s_diff = diff_elf_coff_objects(
+        &target_obj,
+        &cand_diff_obj,
+        Some("coff_work"),
+        Some("coff_cand_work"),
+    )
+    .expect("COFF objdiff fuzzy diff");
+    assert!(s_diff.used_objdiff);
+    assert!(
+        s_diff.match_percent > 0.0 && s_diff.match_percent < 100.0,
+        "expected partial COFF match_percent, got {s_diff:?}"
+    );
+    assert!(s_diff.first_mismatch_offset.is_some());
+
+    // 3. `check_impl_bytes_with_summary` on a PE/COFF target returns `Unsupported` with
+    //    `ConstOnly` (S2: `pe-x86_64` `check-bytes` is `degraded(const_only)` per §8.1).
+    let cfg = test_config();
+    let parsed = parse_target_slice(&target_obj, SliceId::Thin).expect("parse COFF target");
+    let va = *parsed.symbols.get("coff_work").expect("coff_work sym");
+    let (func, hash) = parsed.analyze_function(va).expect("analyze coff_work");
+    let isa = parsed.isa.expect("isa");
+    let arch_abi = parsed.arch_abi.expect("arch_abi");
+    assert_eq!(arch_abi.triple, TargetTriple::X86_64PcWindowsMsvc);
+
+    let (v_unsup, sum_unsup) = check_impl_bytes_with_summary(
+        [0x61; 32],
+        &parsed,
+        isa,
+        arch_abi,
+        va,
+        func.span(),
+        hash,
+        &ImplClaimValue {
+            source: matching_cand_src.to_string(),
+            stub_spec: Vec::new(),
+            input_domain: Vec::new(),
+        },
+        cfg.clang_path.as_deref(),
+        cfg.scratch_dir.as_deref(),
+    );
+    assert!(sum_unsup.is_none());
+    assert_eq!(v_unsup.verdict, Verdict::Unsupported);
+    assert_eq!(v_unsup.assumptions, vec![AssumptionCode::ConstOnly]);
+}
+
+#[test]
+fn w2_macho_arm64_falls_back_cleanly_from_objdiff() {
+    let src = r#"
+#include <stdint.h>
+uint64_t macho_mix(uint64_t x, uint64_t y) {
+    uint64_t v = x ^ y;
+    if (v & 1ULL) {
+        return (v >> 1) ^ 0xedb88320ULL;
+    }
+    return (v >> 1) + 5ULL;
+}
+"#;
+    let diff_src = r#"
+#include <stdint.h>
+uint64_t macho_mix(uint64_t x, uint64_t y) {
+    uint64_t v = x ^ y;
+    if (v & 1ULL) {
+        return (v >> 1) ^ 0x11111111ULL;
+    }
+    return (v >> 1) + 5ULL;
+}
+"#;
+    let macho = build_macho_obj("arm64-apple-darwin", src);
+    let macho_diff = build_macho_obj("arm64-apple-darwin", diff_src);
+
+    // Direct `diff_elf_coff_objects` cleanly reports UnsupportedContainer for Mach-O.
+    assert_eq!(
+        diff_elf_coff_objects(&macho, &macho_diff, None, None),
+        Err(BytesDiffError::UnsupportedContainer)
+    );
+
+    // `check_impl_bytes_with_summary` falls back cleanly to `object` relocation masking.
+    let cfg = test_config();
+    let parsed = parse_target_slice(&macho, SliceId::Thin).expect("parse Mach-O");
+    let va = *parsed.symbols.get("macho_mix").expect("macho_mix sym");
+    let (func, hash) = parsed.analyze_function(va).expect("analyze macho_mix");
+    let isa = parsed.isa.expect("isa");
+    let arch_abi = parsed.arch_abi.expect("arch_abi");
+
+    let (v_pass, s_pass) = check_impl_bytes_with_summary(
+        [0x71; 32],
+        &parsed,
+        isa,
+        arch_abi,
+        va,
+        func.span(),
+        hash,
+        &ImplClaimValue {
+            source: src.to_string(),
+            stub_spec: Vec::new(),
+            input_domain: Vec::new(),
+        },
+        cfg.clang_path.as_deref(),
+        cfg.scratch_dir.as_deref(),
+    );
+    let s_pass = s_pass.expect("Mach-O pass summary");
+    assert!(!s_pass.used_objdiff);
+    assert_eq!(s_pass.match_percent, 100.0);
+    assert_eq!(v_pass.verdict, Verdict::Pass);
+
+    let (v_fail, s_fail) = check_impl_bytes_with_summary(
+        [0x72; 32],
+        &parsed,
+        isa,
+        arch_abi,
+        va,
+        func.span(),
+        hash,
+        &ImplClaimValue {
+            source: diff_src.to_string(),
+            stub_spec: Vec::new(),
+            input_domain: Vec::new(),
+        },
+        cfg.clang_path.as_deref(),
+        cfg.scratch_dir.as_deref(),
+    );
+    let s_fail = s_fail.expect("Mach-O fail summary");
+    assert!(!s_fail.used_objdiff);
+    assert!(s_fail.match_percent < 100.0);
+    assert!(s_fail.first_mismatch_offset.is_some());
+    assert_eq!(v_fail.verdict, Verdict::Fail);
+    assert!(v_fail.fail_feedback.is_some());
 }

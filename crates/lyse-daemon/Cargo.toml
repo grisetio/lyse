@@ -22,6 +22,10 @@ local-guest-test = []
 lyse-proto = { path = "../lyse-proto" }
 lyse-render = { path = "../lyse-render" }
 lyse-vmm = { path = "../lyse-vmm" }
+lyse-trace-dap = { path = "../lyse-trace-dap" }
 rusqlite = { version = "0.43", default-features = false }
 lexopt = "0.3"
 libc = "0.2"
+
+[dev-dependencies]
+lyse-trace-dap = { path = "../lyse-trace-dap", features = ["mock-adapter"] }

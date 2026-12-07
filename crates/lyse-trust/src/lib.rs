@@ -16,6 +16,7 @@ pub mod event;
 pub mod server;
 pub mod spawner;
 pub mod store;
+pub mod transfer;
 
 use std::path::PathBuf;
 

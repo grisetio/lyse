@@ -1,0 +1,20 @@
+[package]
+name = "w-firmware"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+description = "lyse Wave 2 format worker: pure-Rust SquashFS (hsqs/sqsh) and UEFI Firmware Volume (_FVH/FFS/capsule) parser with optional out-of-process unblob sidecar hook"
+publish = false
+
+[lib]
+name = "w_firmware"
+path = "src/lib.rs"
+
+[[bin]]
+name = "w-firmware"
+path = "src/main.rs"
+
+[dependencies]
+lyse-proto = { path = "../../../crates/lyse-proto" }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+ruzstd = "0.9"

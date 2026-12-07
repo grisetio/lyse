@@ -1,0 +1,23 @@
+[package]
+name = "w-js"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+description = "lyse Wave 2 JavaScript format worker: clean-room ASAR, Electron fuse, Node SEA, Bun, and Deno extractors, a static JS/TS lexer, source maps, and wakaru/webcrack adapters"
+publish = false
+
+[lib]
+name = "w_js"
+path = "src/lib.rs"
+
+[[bin]]
+name = "w-js"
+path = "src/main.rs"
+
+# No external crates besides `lyse-proto`. `oxc_parser` 0.161 would add about
+# 30 crates (allocator, AST, diagnostics, and their trees) for what this worker
+# needs: a token stream with byte spans. The lexer (src/js_ast.rs), the JSON
+# reader (src/json.rs), and the VLQ decoder (src/sourcemap.rs) are written
+# here. wakaru and webcrack run as pinned CLI subprocesses.
+[dependencies]
+lyse-proto = { path = "../../../crates/lyse-proto" }

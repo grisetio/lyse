@@ -29,6 +29,7 @@ let
     "lyse-trust"
     "lyse-vmm"
     "lyse-bench"
+    "lyse-shim"
     "libkrun"
   ];
   licPackages = lib.filterAttrs (name: _: builtins.elem name licNames) packages;
@@ -229,6 +230,7 @@ let
       lyse-daemon
       lyse-trust
       lyse-bench
+      lyse-shim
       libkrun
       ;
   };

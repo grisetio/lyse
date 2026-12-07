@@ -1,0 +1,22 @@
+[package]
+name = "w-py"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+description = "lyse Wave 2 Python format worker: .pyc marshal walker, clean-room PyInstaller CArchive/PYZ extractor, and pycdc adapter"
+publish = false
+
+[lib]
+name = "w_py"
+path = "src/lib.rs"
+
+[[bin]]
+name = "w-py"
+path = "src/main.rs"
+
+# `miniz_oxide` (MIT OR Zlib OR Apache-2.0) is already in guest/Cargo.lock and
+# licenses/audit.tsv through `object`/`flate2`; it inflates PyInstaller and
+# PYZ members under explicit size caps. pycdc runs as a pinned subprocess.
+[dependencies]
+lyse-proto = { path = "../../../crates/lyse-proto" }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }

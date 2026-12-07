@@ -1,0 +1,14 @@
+[package]
+name = "lyse-shim"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+description = "Optional single-tool lyse(command) MCP JSON-RPC 2.0 stdio shim (std + lyse-proto only)"
+
+[[bin]]
+name = "lyse-shim"
+path = "src/main.rs"
+
+[dependencies]
+lyse-proto = { path = "../lyse-proto" }

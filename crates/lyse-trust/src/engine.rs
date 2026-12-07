@@ -20,8 +20,8 @@ use lyse_proto::claim::{ClaimKind, ClaimTier, ClaimValue};
 use lyse_proto::hash::hex_encode;
 use lyse_proto::id::{FnContentHash, FnHashAlg, Sha256};
 use lyse_proto::wire::{
-    ErrorCode, HumanRequest, HumanResponse, SubmitClaimRequest, TrustRequest, TrustResponse,
-    TypedError, TypedVerdict, WorkerRequest,
+    ErrorCode, HumanRequest, HumanResponse, SubmitClaimRequest, TransferClaimsRequest,
+    TrustRequest, TrustResponse, TypedError, TypedVerdict, WorkerRequest,
 };
 
 use crate::crypto::{
@@ -222,6 +222,7 @@ impl TrustEngine {
                     signature: cp.signature,
                 }
             }
+            TrustRequest::TransferClaims(req) => self.handle_transfer_claims(*req),
         }
     }
 
@@ -346,6 +347,17 @@ impl TrustEngine {
             claim_id,
             claims_seq: seq,
         }
+    }
+
+    fn handle_transfer_claims(&mut self, req: TransferClaimsRequest) -> TrustResponse {
+        let (resp, mutated) = match crate::transfer::execute_transfer(&mut self.store, &req) {
+            Ok(pair) => pair,
+            Err(err) => return TrustResponse::Error(err),
+        };
+        if mutated && let Err(e) = self.publish_after_commit() {
+            return TrustResponse::Error(e.to_typed_error());
+        }
+        TrustResponse::TransferCompleted(resp)
     }
 
     fn handle_request_check(&mut self, claim_id: u64, mode: CheckMode) -> TrustResponse {

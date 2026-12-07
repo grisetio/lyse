@@ -1,0 +1,33 @@
+# Kernel-side eBPF programs for `w-ebpf`. A separate nightly workspace:
+# never built by the default user-space build (see ../README.md).
+[workspace]
+resolver = "3"
+
+[package]
+name = "lyse-ebpf-kern"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+publish = false
+description = "lyse Zone 3 eBPF programs: uprobes, kprobes, and raw syscall tracepoints writing fixed-size records into a ring buffer"
+
+[[bin]]
+name = "lyse-ebpf-kern"
+path = "src/main.rs"
+
+[dependencies]
+# aya-ebpf 0.3.0 (MIT OR Apache-2.0) is the release that pairs with aya 0.16.0.
+aya-ebpf = "=0.3.0"
+
+[build-dependencies]
+aya-build = "0.2"
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+
+[profile.release]
+panic = "abort"
+# BTF for the loader.
+debug = 2
+codegen-units = 1

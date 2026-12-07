@@ -16,7 +16,7 @@ use lyse_proto::claim::{
     StubBehavior, StubEntry, StubTarget,
 };
 use lyse_proto::hash::Sha256Hasher;
-use lyse_proto::id::{BinarySha256, FnId, Sha256, SliceId, SliceSha256};
+use lyse_proto::id::{BinarySha256, FnContentHash, FnHashAlg, FnId, Sha256, SliceId, SliceSha256};
 use lyse_proto::wire::MechCheckResult;
 
 /// Domain header embedded in every canonical event blob.
@@ -109,6 +109,24 @@ pub enum TrustEvent {
         payload_bytes: Vec<u8>,
         signature: [u8; 64],
         fail_feedback: Option<FailFeedback>,
+    },
+    /// Wave 2 `fn_content_hash` claim transfer (§4.3).
+    /// Records full provenance; `effective_tier` is structurally capped at `<= Evidenced`
+    /// and zero attestations are ever copied.
+    ClaimTransferred {
+        new_claim_id: u64,
+        src_claim_id: u64,
+        src_slice_sha256: SliceSha256,
+        src_entry_va: u64,
+        dst_fn_id: FnId,
+        dst_slice_sha256: SliceSha256,
+        fn_content_hash: FnContentHash,
+        rev: u64,
+        idempotency_key: Sha256,
+        value: ClaimValue,
+        src_tier: ClaimTier,
+        effective_tier: ClaimTier,
+        claim_hash: Sha256,
     },
 }
 
@@ -246,6 +264,38 @@ impl TrustEvent {
                     None => out.push(0),
                 }
             }
+            Self::ClaimTransferred {
+                new_claim_id,
+                src_claim_id,
+                src_slice_sha256,
+                src_entry_va,
+                dst_fn_id,
+                dst_slice_sha256,
+                fn_content_hash,
+                rev,
+                idempotency_key,
+                value,
+                src_tier,
+                effective_tier,
+                claim_hash,
+            } => {
+                out.push(7);
+                out.extend_from_slice(&new_claim_id.to_le_bytes());
+                out.extend_from_slice(&src_claim_id.to_le_bytes());
+                out.extend_from_slice(src_slice_sha256.as_bytes());
+                out.extend_from_slice(&src_entry_va.to_le_bytes());
+                put_fn_id(&mut out, dst_fn_id);
+                out.extend_from_slice(dst_slice_sha256.as_bytes());
+                out.push(fn_content_hash.alg as u8);
+                out.extend_from_slice(fn_content_hash.hash.as_bytes());
+                out.extend_from_slice(&rev.to_le_bytes());
+                out.extend_from_slice(idempotency_key.as_bytes());
+                let val_blob = encode_claim_value(value);
+                put_len_bytes(&mut out, &val_blob);
+                out.push(src_tier.as_u8());
+                out.push(effective_tier.as_u8());
+                out.extend_from_slice(claim_hash.as_bytes());
+            }
         }
         out
     }
@@ -373,6 +423,46 @@ impl TrustEvent {
                     payload_bytes,
                     signature,
                     fail_feedback,
+                }
+            }
+            7 => {
+                let new_claim_id = r.u64()?;
+                let src_claim_id = r.u64()?;
+                let src_slice_sha256 = SliceSha256::from_bytes(r.fixed::<32>()?);
+                let src_entry_va = r.u64()?;
+                let dst_fn_id = r.fn_id()?;
+                let dst_slice_sha256 = SliceSha256::from_bytes(r.fixed::<32>()?);
+                let alg = FnHashAlg::from_u8(r.u8()?).ok_or(EventError::InvalidEnum)?;
+                let hash = Sha256::from_bytes(r.fixed::<32>()?);
+                if alg != FnHashAlg::LyseFnHashV1 || hash == Sha256::ZERO {
+                    return Err(EventError::InvalidClaim);
+                }
+                let fn_content_hash = FnContentHash { alg, hash };
+                let rev = r.u64()?;
+                let idempotency_key = Sha256::from_bytes(r.fixed::<32>()?);
+                let val_bytes = r.len_bytes(MAX_IMPL_SOURCE_BYTES + 16_384)?;
+                let value = decode_claim_value(val_bytes)?;
+                let src_tier = ClaimTier::from_u8(r.u8()?).ok_or(EventError::InvalidEnum)?;
+                let effective_tier = ClaimTier::from_u8(r.u8()?).ok_or(EventError::InvalidEnum)?;
+                // §4.3 constraint 3: a transferred claim NEVER exceeds Evidenced.
+                if !matches!(effective_tier, ClaimTier::Guess | ClaimTier::Evidenced) {
+                    return Err(EventError::InvalidEnum);
+                }
+                let claim_hash = Sha256::from_bytes(r.fixed::<32>()?);
+                Self::ClaimTransferred {
+                    new_claim_id,
+                    src_claim_id,
+                    src_slice_sha256,
+                    src_entry_va,
+                    dst_fn_id,
+                    dst_slice_sha256,
+                    fn_content_hash,
+                    rev,
+                    idempotency_key,
+                    value,
+                    src_tier,
+                    effective_tier,
+                    claim_hash,
                 }
             }
             t => return Err(EventError::UnknownTag(t)),

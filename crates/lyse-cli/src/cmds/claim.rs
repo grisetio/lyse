@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! `lyse claim <kind> <va> <value> ...` and `lyse claim --retract <claim_id>` (§3.4, §4.4, INV-CLM-1, INV-ID-4).
+//! `lyse claim <kind> <va> <value> ...`, `lyse claim --retract <claim_id>`, and
+//! `lyse claim transfer --from <slice> [--to <slice>] [--dry-run]`
+//! (§3.4, §4.3, §4.4, INV-CLM-1, INV-ID-4).
 
 use std::fs;
 use std::io::{self, Write};
@@ -13,18 +15,26 @@ use lyse_proto::claim::{
 };
 use lyse_proto::exit_code::ExitCode;
 use lyse_proto::id::{BinarySha256, FnId, JobState, SliceId};
-use lyse_proto::wire::{DaemonRequest, DaemonResponse};
+use lyse_proto::wire::{
+    DaemonRequest, DaemonResponse, TransferClaimsDaemonResponse, TransferClaimsResponse,
+};
 
 use crate::cmds::{parse_claim_id_u64, parse_hex_va, parse_timeout_secs};
-use crate::daemon::{DEFAULT_WAIT_TIMEOUT_SECS, send_request, wait_for_job};
+use crate::daemon::{
+    DEFAULT_WAIT_TIMEOUT_SECS, send_request, send_transfer_claims, wait_for_job,
+};
 use crate::db::WorkspaceSnapshot;
 use crate::env::LyseEnv;
 use crate::error::CliError;
 
 pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Result<ExitCode, CliError> {
     let mut retract_id: Option<u64> = None;
+    let mut from_slice: Option<String> = None;
+    let mut to_slice: Option<String> = None;
+    let mut dry_run = false;
     let mut propose_human = false;
     let mut base_rev: u64 = 0;
+    let mut base_rev_set = false;
     let mut note_tag: Option<NoteTag> = None;
     let mut impl_file: Option<PathBuf> = None;
     let mut wait = false;
@@ -52,6 +62,23 @@ pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Res
                     .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?;
                 retract_id = Some(parse_claim_id_u64(&v)?);
             }
+            Long("from") => {
+                let v = parser
+                    .value()
+                    .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
+                    .string()
+                    .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?;
+                from_slice = Some(v);
+            }
+            Long("to") => {
+                let v = parser
+                    .value()
+                    .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
+                    .string()
+                    .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?;
+                to_slice = Some(v);
+            }
+            Long("dry-run") => dry_run = true,
             Long("propose-human") => propose_human = true,
             Long("base-rev") => {
                 let v = parser
@@ -62,6 +89,7 @@ pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Res
                 base_rev = v.parse::<u64>().map_err(|_| {
                     CliError::usage(format!("E_INVALID_REQUEST: invalid --base-rev '{v}'"))
                 })?;
+                base_rev_set = true;
             }
             Long("tag") => {
                 let v = parser
@@ -102,6 +130,80 @@ pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Res
     }
 
     let env = LyseEnv::from_process(ws_flag.clone());
+
+    // Transfer path: `lyse claim transfer --from <slice> [--to <slice>] [--dry-run]` (§4.3)
+    if positional.first().map(String::as_str) == Some("transfer") {
+        if positional.len() != 1 {
+            return Err(CliError::usage(
+                "E_INVALID_REQUEST: usage: lyse claim transfer --from <slice_sha256> [--to <slice_sha256>] [--dry-run]",
+            ));
+        }
+        if retract_id.is_some()
+            || propose_human
+            || base_rev_set
+            || note_tag.is_some()
+            || impl_file.is_some()
+            || wait
+            || timeout_secs.is_some()
+        {
+            return Err(CliError::usage(
+                "E_INVALID_REQUEST: incompatible flags for `lyse claim transfer`",
+            ));
+        }
+        let Some(from_prefix) = from_slice else {
+            return Err(CliError::usage(
+                "E_INVALID_REQUEST: `lyse claim transfer` requires --from <slice_sha256>",
+            ));
+        };
+        let src_env = LyseEnv {
+            ws_override: Some(from_prefix),
+            ..env.clone()
+        };
+        let (src_slice, _) = src_env.resolve_workspace()?;
+        let (dst_slice, _) = if let Some(to_prefix) = to_slice {
+            let dst_env = LyseEnv {
+                ws_override: Some(to_prefix),
+                ..env.clone()
+            };
+            dst_env.resolve_workspace()?
+        } else {
+            env.resolve_workspace()?
+        };
+        if src_slice == dst_slice {
+            return Err(CliError::usage(
+                "E_INVALID_REQUEST: --from and --to slices must differ",
+            ));
+        }
+
+        let resp = send_transfer_claims(&env.daemon_sock(), src_slice, dst_slice, dry_run)?;
+        return match resp {
+            TransferClaimsDaemonResponse::TransferCompleted(summary) => {
+                if summary.src_slice_sha256 != src_slice || summary.dst_slice_sha256 != dst_slice {
+                    return Err(CliError::integrity(
+                        "E_INTEGRITY_FAILURE: lysed returned a transfer summary for another workspace",
+                    ));
+                }
+                let mut out = io::stdout().lock();
+                render_transfer_summary(&summary, &mut out)?;
+                out.flush().map_err(io_err)?;
+                Ok(ExitCode::Success)
+            }
+            TransferClaimsDaemonResponse::Unsupported { reasons } => {
+                let rs: Vec<&str> = reasons.iter().map(|r| r.as_str()).collect();
+                Err(CliError::unsupported(format!(
+                    "E_UNSUPPORTED({})",
+                    rs.join(",")
+                )))
+            }
+            TransferClaimsDaemonResponse::Error(err) => Err(CliError::from_typed_error(err)),
+        };
+    }
+
+    if from_slice.is_some() || to_slice.is_some() || dry_run {
+        return Err(CliError::usage(
+            "E_INVALID_REQUEST: --from, --to, and --dry-run are valid only with `lyse claim transfer`",
+        ));
+    }
 
     // Retract path: `lyse claim --retract <claim_id>`
     if let Some(claim_id) = retract_id {
@@ -364,4 +466,122 @@ fn parse_note_tag(s: &str) -> Result<NoteTag, CliError> {
 
 fn io_err(e: io::Error) -> CliError {
     CliError::internal(format!("E_INTERNAL: stdout write failed: {}", e.kind()))
+}
+
+fn render_transfer_summary<W: Write>(
+    s: &TransferClaimsResponse,
+    out: &mut W,
+) -> Result<(), CliError> {
+    writeln!(
+        out,
+        "transfer from={} to={} dry_run={} matched_fns={} transferred={} downgraded_verified={} downgraded_human={} skipped_ambiguous={} skipped_unmatched={} skipped_existing={} skipped_refuted={} skipped_invalid_hash={} claims_seq={}",
+        s.src_slice_sha256,
+        s.dst_slice_sha256,
+        u8::from(s.dry_run),
+        s.matched_fns,
+        s.transferred_claims,
+        s.downgraded_from_verified,
+        s.downgraded_from_human,
+        s.skipped_ambiguous,
+        s.skipped_unmatched,
+        s.skipped_existing,
+        s.skipped_refuted,
+        s.skipped_invalid_hash,
+        s.claims_seq,
+    )
+    .map_err(io_err)?;
+    writeln!(
+        out,
+        "# lyse claim transfer max_tier=evidenced attestations_copied=0"
+    )
+    .map_err(io_err)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    use lyse_proto::id::SliceSha256;
+    use lyse_proto::wire::{MAX_FRAME_LEN, read_frame, write_frame};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn renders_closed_transfer_summary() {
+        let src = SliceSha256::digest(b"src");
+        let dst = SliceSha256::digest(b"dst");
+        let s = TransferClaimsResponse {
+            src_slice_sha256: src,
+            dst_slice_sha256: dst,
+            claims_seq: 9,
+            dry_run: true,
+            matched_fns: 2,
+            transferred_claims: 3,
+            downgraded_from_verified: 1,
+            downgraded_from_human: 1,
+            skipped_ambiguous: 1,
+            skipped_unmatched: 4,
+            skipped_existing: 0,
+            skipped_refuted: 1,
+            skipped_invalid_hash: 0,
+        };
+        let mut buf = Vec::new();
+        render_transfer_summary(&s, &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("dry_run=1 matched_fns=2 transferred=3"));
+        assert!(text.contains("downgraded_verified=1 downgraded_human=1"));
+        assert!(text.contains("# lyse claim transfer max_tier=evidenced attestations_copied=0\n"));
+    }
+
+    #[test]
+    fn send_transfer_claims_roundtrips_over_unix_socket() {
+        let dir = PathBuf::from(format!("/tmp/lyse-cli-xfer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("lysed.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let src = SliceSha256::digest(b"src-slice");
+        let dst = SliceSha256::digest(b"dst-slice");
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let req: DaemonRequest = read_frame(&mut s, MAX_FRAME_LEN).unwrap();
+            let reply = TransferClaimsDaemonResponse::TransferCompleted(TransferClaimsResponse {
+                src_slice_sha256: src,
+                dst_slice_sha256: dst,
+                claims_seq: 12,
+                dry_run: true,
+                matched_fns: 1,
+                transferred_claims: 2,
+                downgraded_from_verified: 1,
+                downgraded_from_human: 0,
+                skipped_ambiguous: 0,
+                skipped_unmatched: 0,
+                skipped_existing: 0,
+                skipped_refuted: 0,
+                skipped_invalid_hash: 0,
+            });
+            write_frame(&mut s, &reply).unwrap();
+            req
+        });
+
+        let resp = send_transfer_claims(&sock, src, dst, true).unwrap();
+        assert!(matches!(
+            resp,
+            TransferClaimsDaemonResponse::TransferCompleted(TransferClaimsResponse {
+                transferred_claims: 2,
+                dry_run: true,
+                ..
+            })
+        ));
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen,
+            DaemonRequest::TransferClaims {
+                src_slice_sha256: src,
+                dst_slice_sha256: dst,
+                dry_run: true,
+            }
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

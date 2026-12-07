@@ -9,10 +9,11 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lyse_proto::id::{JobId, JobState};
+use lyse_proto::id::{JobId, JobState, SliceSha256};
 use lyse_proto::scm::send_with_fd;
 use lyse_proto::wire::{
-    DaemonRequest, DaemonResponse, MAX_FRAME_LEN, TypedError, WireCodec, read_frame, write_frame,
+    DaemonRequest, DaemonResponse, MAX_FRAME_LEN, RunTraceResponse, TransferClaimsDaemonResponse,
+    TypedError, WireCodec, Zone3TraceRequest, read_frame, write_frame,
 };
 
 use crate::error::CliError;
@@ -48,6 +49,61 @@ pub fn send_request(sock_path: &Path, req: &DaemonRequest) -> Result<DaemonRespo
     })?;
     read_frame(&mut stream, MAX_FRAME_LEN).map_err(|_| {
         CliError::daemon_unavailable("E_DAEMON_UNAVAILABLE: failed to read response from lysed")
+    })
+}
+
+/// Extra time allowed beyond a trace's wall-clock budget for VM launch and revert.
+pub const RUN_TRACE_OVERHEAD_SECS: u64 = 120;
+
+/// Send `DaemonRequest::RunTrace` and read the closed `RunTraceResponse` (§5.7).
+///
+/// The trace runs to completion in `lysed`, so the read timeout is the script's
+/// wall-clock budget plus [`RUN_TRACE_OVERHEAD_SECS`].
+pub fn send_run_trace(sock_path: &Path, req: Zone3TraceRequest) -> Result<RunTraceResponse, CliError> {
+    let budget = Duration::from_millis(u64::from(req.script.max_wall_ms))
+        + Duration::from_secs(RUN_TRACE_OVERHEAD_SECS);
+    let mut stream = connect_daemon(sock_path)?;
+    let _ = stream.set_read_timeout(Some(budget));
+    write_frame(&mut stream, &DaemonRequest::RunTrace(req)).map_err(|_| {
+        CliError::daemon_unavailable("E_DAEMON_UNAVAILABLE: failed to write request to lysed")
+    })?;
+    read_frame(&mut stream, MAX_FRAME_LEN).map_err(|e| {
+        if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+            CliError::timeout("E_TIMEOUT: lysed did not finish the trace in time")
+        } else {
+            CliError::daemon_unavailable("E_DAEMON_UNAVAILABLE: failed to read trace from lysed")
+        }
+    })
+}
+
+/// Send `DaemonRequest::TransferClaims` and read the closed [`TransferClaimsDaemonResponse`] (§4.3).
+pub fn send_transfer_claims(
+    sock_path: &Path,
+    src_slice_sha256: SliceSha256,
+    dst_slice_sha256: SliceSha256,
+    dry_run: bool,
+) -> Result<TransferClaimsDaemonResponse, CliError> {
+    let mut stream = connect_daemon(sock_path)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+    let req = DaemonRequest::TransferClaims {
+        src_slice_sha256,
+        dst_slice_sha256,
+        dry_run,
+    };
+    write_frame(&mut stream, &req).map_err(|_| {
+        CliError::daemon_unavailable("E_DAEMON_UNAVAILABLE: failed to write request to lysed")
+    })?;
+    read_frame(&mut stream, MAX_FRAME_LEN).map_err(|e| {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ) {
+            CliError::timeout("E_TIMEOUT: lysed did not finish claim transfer in time")
+        } else {
+            CliError::daemon_unavailable(
+                "E_DAEMON_UNAVAILABLE: failed to read claim transfer response from lysed",
+            )
+        }
     })
 }
 

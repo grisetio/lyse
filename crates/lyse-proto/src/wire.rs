@@ -416,6 +416,15 @@ pub enum DaemonRequest {
         entry_va: u64,
     },
     JobStatus { job_id: JobId },
+    /// Wave 2 Zone 3 scripted trace (`lyse run`, §5.7). Answered with [`RunTraceResponse`].
+    RunTrace(Zone3TraceRequest),
+    /// Wave 2 `fn_content_hash` claim transfer (`lyse claim transfer`, §4.3).
+    /// Answered with [`TransferClaimsDaemonResponse`].
+    TransferClaims {
+        src_slice_sha256: SliceSha256,
+        dst_slice_sha256: SliceSha256,
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,6 +479,9 @@ pub enum TrustRequest {
         mode: CheckMode,
     },
     GetCheckpoint,
+    /// Wave 2 `fn_content_hash` claim transfer (§4.3).
+    /// Enforces uniqueness, zero attestation copy, and `<= Evidenced` cap inside Zone 1A.
+    TransferClaims(Box<TransferClaimsRequest>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -497,6 +509,7 @@ pub enum TrustResponse {
         signature: [u8; 64],
     },
     Error(TypedError),
+    TransferCompleted(TransferClaimsResponse),
 }
 
 // ===========================================================================
@@ -1374,6 +1387,20 @@ impl WireCodec for DaemonRequest {
                 enc.put_u8(7);
                 enc.put_raw(&job_id.to_bytes());
             }
+            Self::RunTrace(req) => {
+                enc.put_u8(8);
+                put_zone3_trace_request(enc, req)?;
+            }
+            Self::TransferClaims {
+                src_slice_sha256,
+                dst_slice_sha256,
+                dry_run,
+            } => {
+                enc.put_u8(9);
+                enc.put_raw(src_slice_sha256.as_bytes());
+                enc.put_raw(dst_slice_sha256.as_bytes());
+                enc.put_bool(*dry_run);
+            }
         }
         Ok(())
     }
@@ -1414,6 +1441,12 @@ impl WireCodec for DaemonRequest {
             }),
             7 => Ok(Self::JobStatus {
                 job_id: JobId::from_bytes(dec.fixed::<16>()?),
+            }),
+            8 => Ok(Self::RunTrace(get_zone3_trace_request(dec)?)),
+            9 => Ok(Self::TransferClaims {
+                src_slice_sha256: SliceSha256::from_bytes(dec.fixed::<32>()?),
+                dst_slice_sha256: SliceSha256::from_bytes(dec.fixed::<32>()?),
+                dry_run: dec.bool()?,
             }),
             t => Err(WireError::UnknownTag(t)),
         }
@@ -1548,6 +1581,10 @@ impl WireCodec for TrustRequest {
             Self::GetCheckpoint => {
                 enc.put_u8(4);
             }
+            Self::TransferClaims(req) => {
+                enc.put_u8(5);
+                put_transfer_claims_request(enc, req)?;
+            }
         }
         Ok(())
     }
@@ -1590,6 +1627,9 @@ impl WireCodec for TrustRequest {
                 mode: CheckMode::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?,
             }),
             4 => Ok(Self::GetCheckpoint),
+            5 => Ok(Self::TransferClaims(Box::new(get_transfer_claims_request(
+                dec,
+            )?))),
             t => Err(WireError::UnknownTag(t)),
         }
     }
@@ -1655,6 +1695,10 @@ impl WireCodec for TrustResponse {
                 enc.put_u8(5);
                 enc.put_typed_error(*err);
             }
+            Self::TransferCompleted(resp) => {
+                enc.put_u8(6);
+                put_transfer_claims_response(enc, resp);
+            }
         }
         Ok(())
     }
@@ -1697,6 +1741,7 @@ impl WireCodec for TrustResponse {
                 signature: dec.fixed::<64>()?,
             }),
             5 => Ok(Self::Error(dec.typed_error()?)),
+            6 => Ok(Self::TransferCompleted(get_transfer_claims_response(dec)?)),
             t => Err(WireError::UnknownTag(t)),
         }
     }
@@ -2372,6 +2417,977 @@ impl WireCodec for WorkerResponse {
     }
 }
 
+// ===========================================================================
+// Protocol 1 extension: Zone 3 scripted traces (`lyse run`, §5.7, §8.2 T4, INV-3-1)
+// ===========================================================================
+//
+// Every type below is closed: enums, numbers, register indexes into the host
+// register table (`token::REGISTERS`), SHA-256 blob references, and bounded raw
+// memory bytes (rendered as hex only, like `lyse mem`). There is no field that
+// carries target-derived free text. Target stdout/stderr bytes stay in the
+// content-addressed workspace blob store and travel only as [`TraceBlobRef`].
+
+/// Maximum number of address breakpoints in one [`TraceScript`].
+pub const MAX_TRACE_BREAKPOINTS: usize = 64;
+/// Maximum number of recorded stops in one trace.
+pub const MAX_TRACE_STOPS: u32 = 256;
+/// Default number of recorded stops when the agent does not set `--max-stops`.
+pub const DEFAULT_TRACE_MAX_STOPS: u32 = 16;
+/// Maximum wall-clock budget of one trace (10 minutes).
+pub const MAX_TRACE_WALL_MS: u32 = 600_000;
+/// Default wall-clock budget of one trace.
+pub const DEFAULT_TRACE_WALL_MS: u32 = 30_000;
+/// Maximum number of memory probes read at each stop.
+pub const MAX_TRACE_MEM_PROBES: usize = 16;
+/// Maximum length in bytes of one memory probe.
+pub const MAX_TRACE_MEM_PROBE_LEN: u16 = 256;
+/// Maximum number of stops that carry a register snapshot.
+pub const MAX_TRACE_REG_SNAPSHOTS: u32 = 256;
+/// Default number of stops that carry a register snapshot.
+pub const DEFAULT_TRACE_REG_SNAPSHOTS: u32 = 8;
+/// Maximum number of registers recorded per stop.
+pub const MAX_TRACE_REGS_PER_STOP: usize = 64;
+/// Maximum number of stack frame PCs recorded per stop.
+pub const MAX_TRACE_FRAMES_PER_STOP: usize = 32;
+/// Maximum number of output blob references (one per [`TraceOutputStream`]).
+pub const MAX_TRACE_OUTPUT_BLOBS: usize = 3;
+/// The only zone that may produce a [`TraceSummary`] (INV-3-1).
+pub const ZONE3_EVIDENCE_ZONE: u8 = 3;
+/// The highest tier any Zone 3 evidence can support (INV-3-1). The type
+/// [`SubmittableClaimTier`] has no `Verified` or `Human` variant at all.
+pub const ZONE3_MAX_TIER: SubmittableClaimTier = SubmittableClaimTier::Evidenced;
+
+/// Zone 3 detonation backend selected for a trace (§5.4, §5.7).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TraceBackendKind {
+    /// Let `lysed` pick: Firecracker, then a cold Linux VM for ELF; Lume for Mach-O.
+    Auto = 1,
+    /// Firecracker `v1.18.0` with snapshot load/revert (Linux hosts, ELF targets).
+    Firecracker = 2,
+    /// Lume `0.20.0` with telemetry off and a user-provisioned macOS image (Mach-O targets).
+    Lume = 3,
+    /// Cold `libkrun` or Apple `container` VM (ELF targets on macOS or Linux hosts).
+    ColdLinux = 4,
+}
+
+impl TraceBackendKind {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Firecracker, Self::Lume, Self::ColdLinux];
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Auto),
+            2 => Some(Self::Firecracker),
+            3 => Some(Self::Lume),
+            4 => Some(Self::ColdLinux),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Firecracker => "firecracker",
+            Self::Lume => "lume",
+            Self::ColdLinux => "cold-linux",
+        }
+    }
+
+    /// `true` for every backend that can actually run a trace (not `Auto`).
+    pub const fn is_concrete(self) -> bool {
+        !matches!(self, Self::Auto)
+    }
+}
+
+impl fmt::Display for TraceBackendKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl core::str::FromStr for TraceBackendKind {
+    type Err = WireError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "firecracker" => Ok(Self::Firecracker),
+            "lume" => Ok(Self::Lume),
+            "cold-linux" => Ok(Self::ColdLinux),
+            _ => Err(WireError::InvalidEnum),
+        }
+    }
+}
+
+/// One address breakpoint, in workspace (unslid) virtual addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TraceBreakpoint {
+    pub va: u64,
+}
+
+/// One memory probe read at every recorded stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TraceMemProbe {
+    pub va: u64,
+    /// `1..=MAX_TRACE_MEM_PROBE_LEN`.
+    pub len: u16,
+}
+
+/// Closed, bounded trace script (NG-5: runs to completion, no single-stepping by the agent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceScript {
+    /// Record a stop at the program entry before any breakpoint.
+    pub stop_on_entry: bool,
+    pub breakpoints: Vec<TraceBreakpoint>,
+    /// `1..=MAX_TRACE_STOPS`. The trace ends with [`TraceEndReason::MaxStops`] when reached.
+    pub max_stops: u32,
+    /// `1..=MAX_TRACE_WALL_MS`. The trace ends with [`TraceEndReason::WallTimeout`] when exceeded.
+    pub max_wall_ms: u32,
+    pub mem_probes: Vec<TraceMemProbe>,
+    /// `0..=MAX_TRACE_REG_SNAPSHOTS`. Stops after this count carry no registers.
+    pub max_reg_snapshots: u32,
+}
+
+impl Default for TraceScript {
+    fn default() -> Self {
+        Self {
+            stop_on_entry: false,
+            breakpoints: Vec::new(),
+            max_stops: DEFAULT_TRACE_MAX_STOPS,
+            max_wall_ms: DEFAULT_TRACE_WALL_MS,
+            mem_probes: Vec::new(),
+            max_reg_snapshots: DEFAULT_TRACE_REG_SNAPSHOTS,
+        }
+    }
+}
+
+impl TraceScript {
+    /// Enforce every cap of the closed schema. Duplicate breakpoints are rejected.
+    pub fn validate(&self) -> Result<(), WireError> {
+        if self.breakpoints.len() > MAX_TRACE_BREAKPOINTS
+            || self.mem_probes.len() > MAX_TRACE_MEM_PROBES
+        {
+            return Err(WireError::SizeLimitExceeded);
+        }
+        if self.max_stops == 0 || self.max_stops > MAX_TRACE_STOPS {
+            return Err(WireError::InvalidField);
+        }
+        if self.max_wall_ms == 0 || self.max_wall_ms > MAX_TRACE_WALL_MS {
+            return Err(WireError::InvalidField);
+        }
+        if self.max_reg_snapshots > MAX_TRACE_REG_SNAPSHOTS {
+            return Err(WireError::InvalidField);
+        }
+        for (i, bp) in self.breakpoints.iter().enumerate() {
+            if self.breakpoints[..i].contains(bp) {
+                return Err(WireError::InvalidField);
+            }
+        }
+        for p in &self.mem_probes {
+            if p.len == 0 || p.len > MAX_TRACE_MEM_PROBE_LEN || p.va.checked_add(u64::from(p.len)).is_none()
+            {
+                return Err(WireError::InvalidField);
+            }
+        }
+        if !self.stop_on_entry && self.breakpoints.is_empty() {
+            // A script that can never stop records nothing; reject it as a usage error.
+            return Err(WireError::InvalidField);
+        }
+        Ok(())
+    }
+}
+
+/// Closed stop reason mapped from the `lldb-dap` `stopped` event.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TraceStopReason {
+    Entry = 1,
+    Breakpoint = 2,
+    Step = 3,
+    Exception = 4,
+    Pause = 5,
+    Signal = 6,
+    Exec = 7,
+    Other = 8,
+}
+
+impl TraceStopReason {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Entry),
+            2 => Some(Self::Breakpoint),
+            3 => Some(Self::Step),
+            4 => Some(Self::Exception),
+            5 => Some(Self::Pause),
+            6 => Some(Self::Signal),
+            7 => Some(Self::Exec),
+            8 => Some(Self::Other),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Entry => "entry",
+            Self::Breakpoint => "breakpoint",
+            Self::Step => "step",
+            Self::Exception => "exception",
+            Self::Pause => "pause",
+            Self::Signal => "signal",
+            Self::Exec => "exec",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl fmt::Display for TraceStopReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One register value. `reg` indexes the host register table `token::REGISTERS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TraceRegister {
+    pub reg: u16,
+    pub value: u64,
+}
+
+/// Bytes read by one [`TraceMemProbe`] at one stop. Rendered as hex only (R-5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceMemRead {
+    pub va: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// One recorded stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceStopEvent {
+    pub reason: TraceStopReason,
+    pub thread_id: u64,
+    /// Runtime program counter reported by the adapter.
+    pub pc: u64,
+    /// `pc` translated back to the workspace VA space, when the main image slide is known.
+    pub va: Option<u64>,
+    pub regs: Vec<TraceRegister>,
+    /// Runtime PCs of the innermost stack frames, innermost first.
+    pub frames: Vec<u64>,
+    pub mem: Vec<TraceMemRead>,
+}
+
+/// Program output channel captured into a blob.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TraceOutputStream {
+    Stdout = 1,
+    Stderr = 2,
+    /// Debugger console output. It can echo target-derived names, so it is a blob too.
+    Console = 3,
+}
+
+impl TraceOutputStream {
+    pub const ALL: [Self; 3] = [Self::Stdout, Self::Stderr, Self::Console];
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Stdout),
+            2 => Some(Self::Stderr),
+            3 => Some(Self::Console),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+            Self::Console => "console",
+        }
+    }
+}
+
+impl fmt::Display for TraceOutputStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Reference to target output stored as `ws/<slice>/blob/<sha256>` (§5.7, §6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TraceBlobRef {
+    pub stream: TraceOutputStream,
+    /// SHA-256 of the stored blob bytes.
+    pub sha256: Sha256,
+    /// Total bytes the target wrote on this stream.
+    pub len: u64,
+    /// `true` when the stored blob holds only the first bytes (capture cap reached).
+    pub truncated: bool,
+}
+
+impl TraceBlobRef {
+    /// Canonical handle `str@fo:0x0#<hash12>` naming this blob (§6.3). The handle hash is
+    /// the first 12 hex digits of the SHA-256 of the stored bytes.
+    pub fn handle(&self) -> Handle {
+        Handle {
+            kind: HandleKind::Str,
+            loc: HandleLoc::FileOff(0),
+            hash6: self.sha256.prefix6(),
+        }
+    }
+}
+
+/// How a trace ended.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TraceEndReason {
+    Exited = 1,
+    Terminated = 2,
+    MaxStops = 3,
+    WallTimeout = 4,
+    AdapterError = 5,
+}
+
+impl TraceEndReason {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Exited),
+            2 => Some(Self::Terminated),
+            3 => Some(Self::MaxStops),
+            4 => Some(Self::WallTimeout),
+            5 => Some(Self::AdapterError),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exited => "exited",
+            Self::Terminated => "terminated",
+            Self::MaxStops => "max_stops",
+            Self::WallTimeout => "wall_timeout",
+            Self::AdapterError => "adapter_error",
+        }
+    }
+}
+
+impl fmt::Display for TraceEndReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Bounded result of one Zone 3 trace (INV-3-1, INV-RED-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceSummary {
+    /// Concrete backend that ran the trace (never `Auto`).
+    pub backend: TraceBackendKind,
+    pub end: TraceEndReason,
+    pub exit_code: Option<i32>,
+    pub wall_ms: u32,
+    pub stops: Vec<TraceStopEvent>,
+    pub outputs: Vec<TraceBlobRef>,
+    /// Always [`ZONE3_MAX_TIER`]. The type cannot hold `Verified` (INV-3-1).
+    pub max_tier: SubmittableClaimTier,
+    /// Always [`ZONE3_EVIDENCE_ZONE`].
+    pub evidence_zone: u8,
+}
+
+impl TraceSummary {
+    /// Empty summary with the INV-3-1 constants filled in.
+    pub fn new(backend: TraceBackendKind, end: TraceEndReason) -> Self {
+        Self {
+            backend,
+            end,
+            exit_code: None,
+            wall_ms: 0,
+            stops: Vec::new(),
+            outputs: Vec::new(),
+            max_tier: ZONE3_MAX_TIER,
+            evidence_zone: ZONE3_EVIDENCE_ZONE,
+        }
+    }
+
+    /// Enforce INV-3-1 and every cap of the closed schema.
+    pub fn validate(&self) -> Result<(), WireError> {
+        if self.max_tier != ZONE3_MAX_TIER || self.evidence_zone != ZONE3_EVIDENCE_ZONE {
+            return Err(WireError::InvalidField);
+        }
+        if !self.backend.is_concrete() {
+            return Err(WireError::InvalidField);
+        }
+        if self.stops.len() > MAX_TRACE_STOPS as usize
+            || self.outputs.len() > MAX_TRACE_OUTPUT_BLOBS
+        {
+            return Err(WireError::SizeLimitExceeded);
+        }
+        for s in &self.stops {
+            if s.regs.len() > MAX_TRACE_REGS_PER_STOP
+                || s.frames.len() > MAX_TRACE_FRAMES_PER_STOP
+                || s.mem.len() > MAX_TRACE_MEM_PROBES
+            {
+                return Err(WireError::SizeLimitExceeded);
+            }
+            for r in &s.regs {
+                if crate::token::register_name(r.reg).is_none() {
+                    return Err(WireError::InvalidToken);
+                }
+            }
+            for m in &s.mem {
+                if m.bytes.len() > usize::from(MAX_TRACE_MEM_PROBE_LEN) {
+                    return Err(WireError::SizeLimitExceeded);
+                }
+            }
+        }
+        for (i, o) in self.outputs.iter().enumerate() {
+            if self.outputs[..i].iter().any(|p| p.stream == o.stream) {
+                return Err(WireError::InvalidField);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `DaemonRequest::RunTrace` payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Zone3TraceRequest {
+    pub slice_sha256: SliceSha256,
+    pub backend: TraceBackendKind,
+    pub script: TraceScript,
+    /// The trace always runs to completion within `script.max_wall_ms`. `wait = false`
+    /// is accepted for CLI symmetry; the reply is still the bounded summary.
+    pub wait: bool,
+}
+
+/// Successful reply to `DaemonRequest::RunTrace`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Zone3TraceResponse {
+    pub slice_sha256: SliceSha256,
+    pub summary: TraceSummary,
+}
+
+/// Reply frame to `DaemonRequest::RunTrace`.
+///
+/// Its tags are a compatible extension of [`DaemonResponse`]: `Unsupported` (3) and
+/// `Error` (4) encode byte-identically, and `TraceCompleted` uses the new tag 5. Tags 1
+/// and 2 (`JobAccepted`, `JobStatus`) are rejected because a trace reply never carries them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunTraceResponse {
+    Unsupported { reasons: Vec<DegradedReason> },
+    Error(TypedError),
+    TraceCompleted(Zone3TraceResponse),
+}
+
+impl From<DaemonResponse> for RunTraceResponse {
+    /// Map a generic daemon reply onto the trace reply. Job replies become `E_INTERNAL`.
+    fn from(resp: DaemonResponse) -> Self {
+        match resp {
+            DaemonResponse::Unsupported { reasons } => Self::Unsupported { reasons },
+            DaemonResponse::Error(e) => Self::Error(e),
+            DaemonResponse::JobAccepted { .. } | DaemonResponse::JobStatus { .. } => {
+                Self::Error(TypedError::new(ErrorCode::Internal, 0))
+            }
+        }
+    }
+}
+
+fn put_trace_script(enc: &mut Encoder, s: &TraceScript) -> Result<(), WireError> {
+    s.validate()?;
+    enc.put_bool(s.stop_on_entry);
+    enc.put_u32(s.breakpoints.len() as u32);
+    for bp in &s.breakpoints {
+        enc.put_u64(bp.va);
+    }
+    enc.put_u32(s.max_stops);
+    enc.put_u32(s.max_wall_ms);
+    enc.put_u32(s.mem_probes.len() as u32);
+    for p in &s.mem_probes {
+        enc.put_u64(p.va);
+        enc.put_u16(p.len);
+    }
+    enc.put_u32(s.max_reg_snapshots);
+    Ok(())
+}
+
+fn get_count(dec: &mut Decoder<'_>, cap: usize) -> Result<usize, WireError> {
+    let n = dec.u32()? as usize;
+    if n > cap {
+        return Err(WireError::SizeLimitExceeded);
+    }
+    Ok(n)
+}
+
+fn get_trace_script(dec: &mut Decoder<'_>) -> Result<TraceScript, WireError> {
+    let stop_on_entry = dec.bool()?;
+    let n = get_count(dec, MAX_TRACE_BREAKPOINTS)?;
+    let mut breakpoints = Vec::with_capacity(n);
+    for _ in 0..n {
+        breakpoints.push(TraceBreakpoint { va: dec.u64()? });
+    }
+    let max_stops = dec.u32()?;
+    let max_wall_ms = dec.u32()?;
+    let n = get_count(dec, MAX_TRACE_MEM_PROBES)?;
+    let mut mem_probes = Vec::with_capacity(n);
+    for _ in 0..n {
+        mem_probes.push(TraceMemProbe {
+            va: dec.u64()?,
+            len: dec.u16()?,
+        });
+    }
+    let max_reg_snapshots = dec.u32()?;
+    let script = TraceScript {
+        stop_on_entry,
+        breakpoints,
+        max_stops,
+        max_wall_ms,
+        mem_probes,
+        max_reg_snapshots,
+    };
+    script.validate()?;
+    Ok(script)
+}
+
+fn put_trace_summary(enc: &mut Encoder, s: &TraceSummary) -> Result<(), WireError> {
+    s.validate()?;
+    enc.put_u8(s.backend.as_u8());
+    enc.put_u8(s.end.as_u8());
+    match s.exit_code {
+        Some(c) => {
+            enc.put_u8(1);
+            enc.put_u32(c as u32);
+        }
+        None => enc.put_u8(0),
+    }
+    enc.put_u32(s.wall_ms);
+    enc.put_u32(s.stops.len() as u32);
+    for st in &s.stops {
+        enc.put_u8(st.reason.as_u8());
+        enc.put_u64(st.thread_id);
+        enc.put_u64(st.pc);
+        match st.va {
+            Some(va) => {
+                enc.put_u8(1);
+                enc.put_u64(va);
+            }
+            None => enc.put_u8(0),
+        }
+        enc.put_u32(st.regs.len() as u32);
+        for r in &st.regs {
+            enc.put_u16(r.reg);
+            enc.put_u64(r.value);
+        }
+        enc.put_u32(st.frames.len() as u32);
+        for &f in &st.frames {
+            enc.put_u64(f);
+        }
+        enc.put_u32(st.mem.len() as u32);
+        for m in &st.mem {
+            enc.put_u64(m.va);
+            enc.put_bytes(&m.bytes, usize::from(MAX_TRACE_MEM_PROBE_LEN))?;
+        }
+    }
+    enc.put_u32(s.outputs.len() as u32);
+    for o in &s.outputs {
+        enc.put_u8(o.stream.as_u8());
+        enc.put_raw(o.sha256.as_bytes());
+        enc.put_u64(o.len);
+        enc.put_bool(o.truncated);
+    }
+    enc.put_u8(s.max_tier.as_u8());
+    enc.put_u8(s.evidence_zone);
+    Ok(())
+}
+
+fn get_trace_summary(dec: &mut Decoder<'_>) -> Result<TraceSummary, WireError> {
+    let backend = TraceBackendKind::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
+    let end = TraceEndReason::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
+    let exit_code = if dec.bool()? {
+        Some(dec.u32()? as i32)
+    } else {
+        None
+    };
+    let wall_ms = dec.u32()?;
+    let n = get_count(dec, MAX_TRACE_STOPS as usize)?;
+    let mut stops = Vec::with_capacity(n);
+    for _ in 0..n {
+        let reason = TraceStopReason::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
+        let thread_id = dec.u64()?;
+        let pc = dec.u64()?;
+        let va = if dec.bool()? { Some(dec.u64()?) } else { None };
+        let nr = get_count(dec, MAX_TRACE_REGS_PER_STOP)?;
+        let mut regs = Vec::with_capacity(nr);
+        for _ in 0..nr {
+            regs.push(TraceRegister {
+                reg: dec.u16()?,
+                value: dec.u64()?,
+            });
+        }
+        let nf = get_count(dec, MAX_TRACE_FRAMES_PER_STOP)?;
+        let mut frames = Vec::with_capacity(nf);
+        for _ in 0..nf {
+            frames.push(dec.u64()?);
+        }
+        let nm = get_count(dec, MAX_TRACE_MEM_PROBES)?;
+        let mut mem = Vec::with_capacity(nm);
+        for _ in 0..nm {
+            mem.push(TraceMemRead {
+                va: dec.u64()?,
+                bytes: dec.bytes(usize::from(MAX_TRACE_MEM_PROBE_LEN))?,
+            });
+        }
+        stops.push(TraceStopEvent {
+            reason,
+            thread_id,
+            pc,
+            va,
+            regs,
+            frames,
+            mem,
+        });
+    }
+    let n = get_count(dec, MAX_TRACE_OUTPUT_BLOBS)?;
+    let mut outputs = Vec::with_capacity(n);
+    for _ in 0..n {
+        outputs.push(TraceBlobRef {
+            stream: TraceOutputStream::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?,
+            sha256: Sha256::from_bytes(dec.fixed::<32>()?),
+            len: dec.u64()?,
+            truncated: dec.bool()?,
+        });
+    }
+    // INV-3-1: anything other than `Evidenced` (including `Guess`) is rejected on the wire.
+    let max_tier = SubmittableClaimTier::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
+    let evidence_zone = dec.u8()?;
+    let summary = TraceSummary {
+        backend,
+        end,
+        exit_code,
+        wall_ms,
+        stops,
+        outputs,
+        max_tier,
+        evidence_zone,
+    };
+    summary.validate()?;
+    Ok(summary)
+}
+
+fn put_zone3_trace_request(enc: &mut Encoder, r: &Zone3TraceRequest) -> Result<(), WireError> {
+    enc.put_raw(r.slice_sha256.as_bytes());
+    enc.put_u8(r.backend.as_u8());
+    put_trace_script(enc, &r.script)?;
+    enc.put_bool(r.wait);
+    Ok(())
+}
+
+fn get_zone3_trace_request(dec: &mut Decoder<'_>) -> Result<Zone3TraceRequest, WireError> {
+    Ok(Zone3TraceRequest {
+        slice_sha256: SliceSha256::from_bytes(dec.fixed::<32>()?),
+        backend: TraceBackendKind::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?,
+        script: get_trace_script(dec)?,
+        wait: dec.bool()?,
+    })
+}
+
+impl WireCodec for Zone3TraceRequest {
+    fn encode_body(&self, enc: &mut Encoder) -> Result<(), WireError> {
+        put_zone3_trace_request(enc, self)
+    }
+
+    fn decode_body(dec: &mut Decoder<'_>) -> Result<Self, WireError> {
+        get_zone3_trace_request(dec)
+    }
+}
+
+impl WireCodec for TraceSummary {
+    fn encode_body(&self, enc: &mut Encoder) -> Result<(), WireError> {
+        put_trace_summary(enc, self)
+    }
+
+    fn decode_body(dec: &mut Decoder<'_>) -> Result<Self, WireError> {
+        get_trace_summary(dec)
+    }
+}
+
+impl WireCodec for RunTraceResponse {
+    fn encode_body(&self, enc: &mut Encoder) -> Result<(), WireError> {
+        match self {
+            Self::Unsupported { reasons } => {
+                DaemonResponse::Unsupported {
+                    reasons: reasons.clone(),
+                }
+                .encode_body(enc)?;
+            }
+            Self::Error(err) => DaemonResponse::Error(*err).encode_body(enc)?,
+            Self::TraceCompleted(resp) => {
+                enc.put_u8(5);
+                enc.put_raw(resp.slice_sha256.as_bytes());
+                put_trace_summary(enc, &resp.summary)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_body(dec: &mut Decoder<'_>) -> Result<Self, WireError> {
+        match dec.u8()? {
+            3 => {
+                let count = get_count(dec, MAX_DEGRADED_REASONS)?;
+                let mut reasons = Vec::with_capacity(count);
+                for _ in 0..count {
+                    reasons.push(
+                        DegradedReason::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?,
+                    );
+                }
+                Ok(Self::Unsupported { reasons })
+            }
+            4 => Ok(Self::Error(dec.typed_error()?)),
+            5 => Ok(Self::TraceCompleted(Zone3TraceResponse {
+                slice_sha256: SliceSha256::from_bytes(dec.fixed::<32>()?),
+                summary: get_trace_summary(dec)?,
+            })),
+            t => Err(WireError::UnknownTag(t)),
+        }
+    }
+}
+
+// ===========================================================================
+// Wave 2 `fn_content_hash` claim transfer (§4.3, §9.4, INV-RED-1)
+// ===========================================================================
+
+/// Maximum function entries carried in one side of a [`TransferClaimsRequest`].
+pub const MAX_TRANSFER_FNS: usize = MAX_FNS;
+
+/// Authoritative `(fn_id, fn_content_hash)` entry read by `lysed` from `facts.db` (§4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferFnEntry {
+    pub fn_id: FnId,
+    pub fn_content_hash: FnContentHash,
+}
+
+/// Request sent by `lysed` to `lyse-trustd` to transfer claims between slices by unique
+/// `LyseFnHashV1` `fn_content_hash` (§4.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferClaimsRequest {
+    pub src_slice_sha256: SliceSha256,
+    pub dst_slice_sha256: SliceSha256,
+    pub src_fns: Vec<TransferFnEntry>,
+    pub dst_fns: Vec<TransferFnEntry>,
+    pub dry_run: bool,
+}
+
+impl TransferClaimsRequest {
+    /// Enforce closed size caps on both function tables.
+    pub fn validate(&self) -> Result<(), WireError> {
+        if self.src_fns.len() > MAX_TRANSFER_FNS || self.dst_fns.len() > MAX_TRANSFER_FNS {
+            return Err(WireError::SizeLimitExceeded);
+        }
+        Ok(())
+    }
+}
+
+/// Closed summary returned by `lyse-trustd` and `lysed` for a claim transfer (§4.3).
+///
+/// Zero free text is transmitted; every field is a hash, counter, sequence number, or flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferClaimsResponse {
+    pub src_slice_sha256: SliceSha256,
+    pub dst_slice_sha256: SliceSha256,
+    pub claims_seq: u64,
+    pub dry_run: bool,
+    pub matched_fns: u32,
+    pub transferred_claims: u32,
+    pub downgraded_from_verified: u32,
+    pub downgraded_from_human: u32,
+    pub skipped_ambiguous: u32,
+    pub skipped_unmatched: u32,
+    pub skipped_existing: u32,
+    pub skipped_refuted: u32,
+    pub skipped_invalid_hash: u32,
+}
+
+/// Reply frame to `DaemonRequest::TransferClaims`.
+///
+/// Shares tags `3` (`Unsupported`) and `4` (`Error`) byte-identically with [`DaemonResponse`],
+/// and uses tag `6` for `TransferCompleted` (non-overlapping with `DaemonResponse` `1..=4` and
+/// `RunTraceResponse` `5`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferClaimsDaemonResponse {
+    Unsupported { reasons: Vec<DegradedReason> },
+    Error(TypedError),
+    TransferCompleted(TransferClaimsResponse),
+}
+
+impl From<DaemonResponse> for TransferClaimsDaemonResponse {
+    fn from(resp: DaemonResponse) -> Self {
+        match resp {
+            DaemonResponse::Unsupported { reasons } => Self::Unsupported { reasons },
+            DaemonResponse::Error(e) => Self::Error(e),
+            DaemonResponse::JobAccepted { .. } | DaemonResponse::JobStatus { .. } => {
+                Self::Error(TypedError::new(ErrorCode::Internal, 0))
+            }
+        }
+    }
+}
+
+fn put_transfer_claims_request(
+    enc: &mut Encoder,
+    req: &TransferClaimsRequest,
+) -> Result<(), WireError> {
+    req.validate()?;
+    enc.put_raw(req.src_slice_sha256.as_bytes());
+    enc.put_raw(req.dst_slice_sha256.as_bytes());
+    enc.put_u32(req.src_fns.len() as u32);
+    for entry in &req.src_fns {
+        enc.put_fn_id(&entry.fn_id);
+        enc.put_fn_content_hash(&entry.fn_content_hash);
+    }
+    enc.put_u32(req.dst_fns.len() as u32);
+    for entry in &req.dst_fns {
+        enc.put_fn_id(&entry.fn_id);
+        enc.put_fn_content_hash(&entry.fn_content_hash);
+    }
+    enc.put_bool(req.dry_run);
+    Ok(())
+}
+
+fn get_transfer_claims_request(dec: &mut Decoder<'_>) -> Result<TransferClaimsRequest, WireError> {
+    let src_slice_sha256 = SliceSha256::from_bytes(dec.fixed::<32>()?);
+    let dst_slice_sha256 = SliceSha256::from_bytes(dec.fixed::<32>()?);
+    let src_n = get_count(dec, MAX_TRANSFER_FNS)?;
+    let mut src_fns = Vec::with_capacity(src_n);
+    for _ in 0..src_n {
+        src_fns.push(TransferFnEntry {
+            fn_id: dec.fn_id()?,
+            fn_content_hash: dec.fn_content_hash()?,
+        });
+    }
+    let dst_n = get_count(dec, MAX_TRANSFER_FNS)?;
+    let mut dst_fns = Vec::with_capacity(dst_n);
+    for _ in 0..dst_n {
+        dst_fns.push(TransferFnEntry {
+            fn_id: dec.fn_id()?,
+            fn_content_hash: dec.fn_content_hash()?,
+        });
+    }
+    let dry_run = dec.bool()?;
+    let req = TransferClaimsRequest {
+        src_slice_sha256,
+        dst_slice_sha256,
+        src_fns,
+        dst_fns,
+        dry_run,
+    };
+    req.validate()?;
+    Ok(req)
+}
+
+fn put_transfer_claims_response(enc: &mut Encoder, resp: &TransferClaimsResponse) {
+    enc.put_raw(resp.src_slice_sha256.as_bytes());
+    enc.put_raw(resp.dst_slice_sha256.as_bytes());
+    enc.put_u64(resp.claims_seq);
+    enc.put_bool(resp.dry_run);
+    enc.put_u32(resp.matched_fns);
+    enc.put_u32(resp.transferred_claims);
+    enc.put_u32(resp.downgraded_from_verified);
+    enc.put_u32(resp.downgraded_from_human);
+    enc.put_u32(resp.skipped_ambiguous);
+    enc.put_u32(resp.skipped_unmatched);
+    enc.put_u32(resp.skipped_existing);
+    enc.put_u32(resp.skipped_refuted);
+    enc.put_u32(resp.skipped_invalid_hash);
+}
+
+fn get_transfer_claims_response(dec: &mut Decoder<'_>) -> Result<TransferClaimsResponse, WireError> {
+    Ok(TransferClaimsResponse {
+        src_slice_sha256: SliceSha256::from_bytes(dec.fixed::<32>()?),
+        dst_slice_sha256: SliceSha256::from_bytes(dec.fixed::<32>()?),
+        claims_seq: dec.u64()?,
+        dry_run: dec.bool()?,
+        matched_fns: dec.u32()?,
+        transferred_claims: dec.u32()?,
+        downgraded_from_verified: dec.u32()?,
+        downgraded_from_human: dec.u32()?,
+        skipped_ambiguous: dec.u32()?,
+        skipped_unmatched: dec.u32()?,
+        skipped_existing: dec.u32()?,
+        skipped_refuted: dec.u32()?,
+        skipped_invalid_hash: dec.u32()?,
+    })
+}
+
+impl WireCodec for TransferClaimsRequest {
+    fn encode_body(&self, enc: &mut Encoder) -> Result<(), WireError> {
+        put_transfer_claims_request(enc, self)
+    }
+
+    fn decode_body(dec: &mut Decoder<'_>) -> Result<Self, WireError> {
+        get_transfer_claims_request(dec)
+    }
+}
+
+impl WireCodec for TransferClaimsResponse {
+    fn encode_body(&self, enc: &mut Encoder) -> Result<(), WireError> {
+        put_transfer_claims_response(enc, self);
+        Ok(())
+    }
+
+    fn decode_body(dec: &mut Decoder<'_>) -> Result<Self, WireError> {
+        get_transfer_claims_response(dec)
+    }
+}
+
+impl WireCodec for TransferClaimsDaemonResponse {
+    fn encode_body(&self, enc: &mut Encoder) -> Result<(), WireError> {
+        match self {
+            Self::Unsupported { reasons } => {
+                DaemonResponse::Unsupported {
+                    reasons: reasons.clone(),
+                }
+                .encode_body(enc)?;
+            }
+            Self::Error(err) => DaemonResponse::Error(*err).encode_body(enc)?,
+            Self::TransferCompleted(resp) => {
+                enc.put_u8(6);
+                put_transfer_claims_response(enc, resp);
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_body(dec: &mut Decoder<'_>) -> Result<Self, WireError> {
+        match dec.u8()? {
+            3 => {
+                let count = get_count(dec, MAX_DEGRADED_REASONS)?;
+                let mut reasons = Vec::with_capacity(count);
+                for _ in 0..count {
+                    reasons.push(
+                        DegradedReason::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?,
+                    );
+                }
+                Ok(Self::Unsupported { reasons })
+            }
+            4 => Ok(Self::Error(dec.typed_error()?)),
+            6 => Ok(Self::TransferCompleted(get_transfer_claims_response(dec)?)),
+            t => Err(WireError::UnknownTag(t)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2852,5 +3868,389 @@ mod tests {
             DaemonRequest::decode_frame(&forged_claim, MAX_FRAME_LEN).unwrap_err(),
             WireError::InvalidClaim
         );
+    }
+}
+
+#[cfg(test)]
+mod zone3_trace_tests {
+    use super::*;
+
+    fn roundtrip<T: WireCodec + PartialEq + fmt::Debug>(msg: &T) -> Vec<u8> {
+        let bytes = msg.encode_frame().unwrap();
+        let decoded = T::decode_frame(&bytes, MAX_FRAME_LEN).unwrap();
+        assert_eq!(&decoded, msg);
+        for cut in [0, 3, 4, bytes.len() - 1] {
+            assert!(T::decode_frame(&bytes[..cut], MAX_FRAME_LEN).is_err());
+        }
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert_eq!(
+            T::decode_frame(&extra, MAX_FRAME_LEN).unwrap_err(),
+            WireError::TrailingBytes
+        );
+        bytes
+    }
+
+    fn reencode_body<T: WireCodec>(msg: &T, patch: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        msg.encode_body(&mut enc).unwrap();
+        let mut body = enc.into_bytes();
+        patch(&mut body);
+        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    fn script() -> TraceScript {
+        TraceScript {
+            stop_on_entry: true,
+            breakpoints: vec![TraceBreakpoint { va: 0x401000 }, TraceBreakpoint { va: 0x401200 }],
+            max_stops: 8,
+            max_wall_ms: 5_000,
+            mem_probes: vec![TraceMemProbe { va: 0x601000, len: 16 }],
+            max_reg_snapshots: 4,
+        }
+    }
+
+    fn summary() -> TraceSummary {
+        let mut s = TraceSummary::new(TraceBackendKind::Firecracker, TraceEndReason::Exited);
+        s.exit_code = Some(-3);
+        s.wall_ms = 1234;
+        s.stops.push(TraceStopEvent {
+            reason: TraceStopReason::Breakpoint,
+            thread_id: 1,
+            pc: 0x5555_5555_5000,
+            va: Some(0x401000),
+            regs: vec![TraceRegister {
+                reg: crate::token::lookup_register("rip").unwrap(),
+                value: 0x5555_5555_5000,
+            }],
+            frames: vec![0x5555_5555_5000, 0x5555_5555_6000],
+            mem: vec![TraceMemRead {
+                va: 0x601000,
+                bytes: vec![0xde, 0xad, 0xbe, 0xef],
+            }],
+        });
+        s.outputs.push(TraceBlobRef {
+            stream: TraceOutputStream::Stdout,
+            sha256: Sha256::digest(b"hello"),
+            len: 5,
+            truncated: false,
+        });
+        s
+    }
+
+    #[test]
+    fn run_trace_request_and_response_roundtrip() {
+        let ws = SliceSha256::digest(b"slice");
+        let req = DaemonRequest::RunTrace(Zone3TraceRequest {
+            slice_sha256: ws,
+            backend: TraceBackendKind::Auto,
+            script: script(),
+            wait: true,
+        });
+        let bytes = roundtrip(&req);
+        // New tag 8 does not collide with any Wave 1 DaemonRequest tag (1..=7).
+        assert_eq!(bytes[4], 8);
+
+        let resp = RunTraceResponse::TraceCompleted(Zone3TraceResponse {
+            slice_sha256: ws,
+            summary: summary(),
+        });
+        let bytes = roundtrip(&resp);
+        assert_eq!(bytes[4], 5);
+        roundtrip(&RunTraceResponse::Unsupported {
+            reasons: vec![DegradedReason::ProcessJailed],
+        });
+        roundtrip(&RunTraceResponse::Error(TypedError::new(ErrorCode::Unsupported, 3)));
+        roundtrip(&summary());
+    }
+
+    #[test]
+    fn run_trace_response_shares_unsupported_and_error_tags_with_daemon_response() {
+        for (generic, trace) in [
+            (
+                DaemonResponse::Unsupported {
+                    reasons: vec![DegradedReason::PacIgnored],
+                },
+                RunTraceResponse::Unsupported {
+                    reasons: vec![DegradedReason::PacIgnored],
+                },
+            ),
+            (
+                DaemonResponse::Error(TypedError::new(ErrorCode::InvalidRequest, 0)),
+                RunTraceResponse::Error(TypedError::new(ErrorCode::InvalidRequest, 0)),
+            ),
+        ] {
+            let a = generic.encode_frame().unwrap();
+            assert_eq!(a, trace.encode_frame().unwrap());
+            assert_eq!(RunTraceResponse::decode_frame(&a, MAX_FRAME_LEN).unwrap(), trace);
+            assert_eq!(RunTraceResponse::from(generic), trace);
+        }
+        // Job replies never decode as a trace reply.
+        let jid = JobId::from_parts(1_765_000_000_000, [1; 10]).unwrap();
+        let job = DaemonResponse::JobAccepted {
+            job_id: jid,
+            coalesced: false,
+        }
+        .encode_frame()
+        .unwrap();
+        assert_eq!(
+            RunTraceResponse::decode_frame(&job, MAX_FRAME_LEN).unwrap_err(),
+            WireError::UnknownTag(1)
+        );
+        // The trace reply tag is unknown to Wave 1 decoders of DaemonResponse.
+        let done = RunTraceResponse::TraceCompleted(Zone3TraceResponse {
+            slice_sha256: SliceSha256::digest(b"s"),
+            summary: summary(),
+        })
+        .encode_frame()
+        .unwrap();
+        assert_eq!(
+            DaemonResponse::decode_frame(&done, MAX_FRAME_LEN).unwrap_err(),
+            WireError::UnknownTag(5)
+        );
+    }
+
+    #[test]
+    fn inv_3_1_summary_never_carries_verified_or_other_zone() {
+        let good = summary();
+        // max_tier is the second-to-last byte, evidence_zone the last byte.
+        for (tier_byte, zone_byte) in [
+            (ClaimTier::Verified.as_u8(), 3u8),
+            (ClaimTier::Human.as_u8(), 3),
+            (SubmittableClaimTier::Guess.as_u8(), 3),
+            (0, 3),
+            (SubmittableClaimTier::Evidenced.as_u8(), 2),
+            (SubmittableClaimTier::Evidenced.as_u8(), 1),
+        ] {
+            let frame = reencode_body(&good, |b| {
+                let n = b.len();
+                b[n - 2] = tier_byte;
+                b[n - 1] = zone_byte;
+            });
+            assert!(
+                TraceSummary::decode_frame(&frame, MAX_FRAME_LEN).is_err(),
+                "tier={tier_byte} zone={zone_byte} must be rejected"
+            );
+        }
+        let mut bad = good.clone();
+        bad.max_tier = SubmittableClaimTier::Guess;
+        assert_eq!(bad.encode_frame().unwrap_err(), WireError::InvalidField);
+        let mut bad = good.clone();
+        bad.evidence_zone = 2;
+        assert_eq!(bad.encode_frame().unwrap_err(), WireError::InvalidField);
+        let mut bad = good;
+        bad.backend = TraceBackendKind::Auto;
+        assert_eq!(bad.encode_frame().unwrap_err(), WireError::InvalidField);
+    }
+
+    #[test]
+    fn trace_script_caps_are_enforced_on_both_sides() {
+        let mut s = script();
+        assert!(s.validate().is_ok());
+        s.max_stops = MAX_TRACE_STOPS + 1;
+        assert!(s.validate().is_err());
+        let mut s = script();
+        s.max_wall_ms = 0;
+        assert!(s.validate().is_err());
+        let mut s = script();
+        s.breakpoints.push(TraceBreakpoint { va: 0x401000 });
+        assert_eq!(s.validate().unwrap_err(), WireError::InvalidField);
+        let mut s = script();
+        s.mem_probes[0].len = MAX_TRACE_MEM_PROBE_LEN + 1;
+        assert!(s.validate().is_err());
+        let mut s = script();
+        s.mem_probes[0] = TraceMemProbe { va: u64::MAX, len: 2 };
+        assert!(s.validate().is_err());
+        let mut s = script();
+        s.breakpoints = (0..=MAX_TRACE_BREAKPOINTS as u64)
+            .map(|i| TraceBreakpoint { va: 0x1000 + i })
+            .collect();
+        assert_eq!(s.validate().unwrap_err(), WireError::SizeLimitExceeded);
+        let s = TraceScript {
+            stop_on_entry: false,
+            ..TraceScript::default()
+        };
+        assert!(s.validate().is_err(), "a script that can never stop is rejected");
+
+        // A hostile frame with a breakpoint count above the cap is rejected before allocation.
+        let req = Zone3TraceRequest {
+            slice_sha256: SliceSha256::digest(b"x"),
+            backend: TraceBackendKind::Lume,
+            script: script(),
+            wait: false,
+        };
+        let frame = reencode_body(&req, |b| {
+            // slice(32) + backend(1) + stop_on_entry(1) => breakpoint count at offset 34.
+            b[34..38].copy_from_slice(&u32::MAX.to_le_bytes());
+        });
+        assert_eq!(
+            Zone3TraceRequest::decode_frame(&frame, MAX_FRAME_LEN).unwrap_err(),
+            WireError::SizeLimitExceeded
+        );
+        let frame = reencode_body(&req, |b| b[32] = 9);
+        assert_eq!(
+            Zone3TraceRequest::decode_frame(&frame, MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidEnum
+        );
+    }
+
+    #[test]
+    fn summary_rejects_unknown_register_index_and_duplicate_streams() {
+        let mut s = summary();
+        s.stops[0].regs[0].reg = u16::MAX;
+        assert_eq!(s.validate().unwrap_err(), WireError::InvalidToken);
+        let mut s = summary();
+        s.outputs.push(s.outputs[0]);
+        assert_eq!(s.validate().unwrap_err(), WireError::InvalidField);
+    }
+
+    #[test]
+    fn blob_ref_handle_is_canonical_and_hash_only() {
+        let b = TraceBlobRef {
+            stream: TraceOutputStream::Stderr,
+            sha256: Sha256::digest(b"abc"),
+            len: 3,
+            truncated: false,
+        };
+        let h = b.handle().to_string();
+        assert_eq!(h, "str@fo:0x0#ba7816bf8f01");
+        assert!(crate::handle::is_valid_handle_str(&h));
+    }
+
+    #[test]
+    fn backend_kind_parses_closed_names() {
+        for k in TraceBackendKind::ALL {
+            assert_eq!(k.as_str().parse::<TraceBackendKind>().unwrap(), k);
+            assert_eq!(TraceBackendKind::from_u8(k.as_u8()), Some(k));
+        }
+        assert!("gdb".parse::<TraceBackendKind>().is_err());
+        assert!(TraceBackendKind::from_u8(0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod transfer_wire_tests {
+    use super::*;
+
+    fn roundtrip<T: WireCodec + PartialEq + fmt::Debug>(msg: &T) -> Vec<u8> {
+        let bytes = msg.encode_frame().unwrap();
+        let decoded = T::decode_frame(&bytes, MAX_FRAME_LEN).unwrap();
+        assert_eq!(&decoded, msg);
+        for cut in [0, 3, 4, bytes.len() - 1] {
+            assert!(T::decode_frame(&bytes[..cut], MAX_FRAME_LEN).is_err());
+        }
+        let mut extra = bytes.clone();
+        extra.push(0x42);
+        assert_eq!(
+            T::decode_frame(&extra, MAX_FRAME_LEN).unwrap_err(),
+            WireError::TrailingBytes
+        );
+        bytes
+    }
+
+    #[test]
+    fn transfer_claims_wire_roundtrips_and_non_breaking_tags() {
+        let src = SliceSha256::digest(b"src-slice");
+        let dst = SliceSha256::digest(b"dst-slice");
+        let h1 = FnContentHash {
+            alg: FnHashAlg::LyseFnHashV1,
+            hash: Sha256::digest(b"fn-body-1"),
+        };
+
+        // DaemonRequest::TransferClaims uses non-breaking tag 9.
+        let daemon_req = DaemonRequest::TransferClaims {
+            src_slice_sha256: src,
+            dst_slice_sha256: dst,
+            dry_run: true,
+        };
+        let dbytes = roundtrip(&daemon_req);
+        assert_eq!(dbytes[4], 9);
+
+        // TrustRequest::TransferClaims uses non-breaking tag 5.
+        let trust_req = TrustRequest::TransferClaims(Box::new(TransferClaimsRequest {
+            src_slice_sha256: src,
+            dst_slice_sha256: dst,
+            src_fns: vec![TransferFnEntry {
+                fn_id: FnId {
+                    binary_sha256: BinarySha256::digest(b"src-bin"),
+                    slice_id: SliceId::Thin,
+                    entry_va: 0x401000,
+                },
+                fn_content_hash: h1,
+            }],
+            dst_fns: vec![TransferFnEntry {
+                fn_id: FnId {
+                    binary_sha256: BinarySha256::digest(b"dst-bin"),
+                    slice_id: SliceId::MachO {
+                        cputype: 0x0100_000c,
+                        cpusubtype: 0,
+                    },
+                    entry_va: 0x0001_0000_4000,
+                },
+                fn_content_hash: h1,
+            }],
+            dry_run: false,
+        }));
+        let tbytes = roundtrip(&trust_req);
+        assert_eq!(tbytes[4], 5);
+
+        let summary = TransferClaimsResponse {
+            src_slice_sha256: src,
+            dst_slice_sha256: dst,
+            claims_seq: 42,
+            dry_run: false,
+            matched_fns: 3,
+            transferred_claims: 5,
+            downgraded_from_verified: 1,
+            downgraded_from_human: 2,
+            skipped_ambiguous: 2,
+            skipped_unmatched: 4,
+            skipped_existing: 1,
+            skipped_refuted: 1,
+            skipped_invalid_hash: 0,
+        };
+
+        // TrustResponse::TransferCompleted uses non-breaking tag 6.
+        let trust_resp = TrustResponse::TransferCompleted(summary);
+        let trbytes = roundtrip(&trust_resp);
+        assert_eq!(trbytes[4], 6);
+
+        // TransferClaimsDaemonResponse uses tag 6 and shares tags 3/4 with DaemonResponse.
+        let daemon_resp = TransferClaimsDaemonResponse::TransferCompleted(summary);
+        let drbytes = roundtrip(&daemon_resp);
+        assert_eq!(drbytes[4], 6);
+        assert_eq!(
+            DaemonResponse::decode_frame(&drbytes, MAX_FRAME_LEN).unwrap_err(),
+            WireError::UnknownTag(6)
+        );
+        assert_eq!(
+            RunTraceResponse::decode_frame(&drbytes, MAX_FRAME_LEN).unwrap_err(),
+            WireError::UnknownTag(6)
+        );
+
+        for (generic, transfer) in [
+            (
+                DaemonResponse::Unsupported {
+                    reasons: vec![DegradedReason::ProcessJailed],
+                },
+                TransferClaimsDaemonResponse::Unsupported {
+                    reasons: vec![DegradedReason::ProcessJailed],
+                },
+            ),
+            (
+                DaemonResponse::Error(TypedError::new(ErrorCode::NotFound, 7)),
+                TransferClaimsDaemonResponse::Error(TypedError::new(ErrorCode::NotFound, 7)),
+            ),
+        ] {
+            let a = generic.encode_frame().unwrap();
+            assert_eq!(a, transfer.encode_frame().unwrap());
+            assert_eq!(
+                TransferClaimsDaemonResponse::decode_frame(&a, MAX_FRAME_LEN).unwrap(),
+                transfer
+            );
+            assert_eq!(TransferClaimsDaemonResponse::from(generic), transfer);
+        }
     }
 }

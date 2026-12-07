@@ -43,8 +43,9 @@ let
       # Every member sets license-file = "../../LICENSE" (INV-LIC-1).
       ../LICENSE
       (lib.fileset.difference cratesDir (lib.fileset.unions nestedTargets))
-      # lyse-bench embeds tests/perf/queries.sql with include_str!.
+      # lyse-bench embeds tests/perf/queries.sql and tests tests/corpus/manifest.toml.
       ../tests/perf
+      ../tests/corpus/manifest.toml
     ];
   };
 
@@ -146,6 +147,11 @@ let
     extra.meta.mainProgram = "lyse-bench";
   };
 
+  lyse-shim = mkHostCrate {
+    crate = "lyse-shim";
+    extra.meta.mainProgram = "lyse-shim";
+  };
+
   lyse-vmm = mkHostCrate {
     crate = "lyse-vmm";
     extra = {
@@ -208,6 +214,7 @@ in
     lyse-trust
     lyse-vmm
     lyse-bench
+    lyse-shim
     lyse
     ;
   default = lyse;

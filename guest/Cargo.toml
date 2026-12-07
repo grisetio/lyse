@@ -8,6 +8,16 @@ members = [
     "crates/w-kuna",
     "crates/w-verify",
     "crates/w-ghidra",
+    "formats/w-js",
+    "formats/w-apple",
+    "formats/w-py",
+    "formats/w-go",
+    "formats/w-wasm",
+    "formats/w-dex",
+    "formats/w-dotnet",
+    "formats/w-jvm",
+    "formats/w-yara",
+    "formats/w-firmware",
 ]
 default-members = [
     "crates/lyse-jail",

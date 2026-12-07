@@ -1,0 +1,36 @@
+# Standalone workspace (docs/ARCHITECTURE.md §9.1, §9.4). The root and guest
+# workspaces exclude `engines/`, so this crate has its own Cargo.lock and never
+# enters the default host build. The kernel-side programs live in `kern/`, a
+# separate nightly workspace that this one excludes.
+[workspace]
+resolver = "3"
+exclude = ["kern"]
+
+[package]
+name = "lyse-engine-ebpf"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+description = "lyse Wave 2 Zone 3 trace collector: aya kprobe/uprobe events decoded into closed, Evidenced-capped records with content-addressed handles"
+
+[lib]
+name = "lyse_engine_ebpf"
+path = "src/lib.rs"
+
+[[bin]]
+name = "w-ebpf"
+path = "src/main.rs"
+
+[features]
+default = []
+# Live collector. Linux only: loads the `kern/` object (nightly + bpf-linker)
+# with aya. Enabling it on another OS is a compile error by design.
+aya-ebpf = ["dep:aya"]
+
+[dependencies]
+lyse-proto = { path = "../../crates/lyse-proto" }
+
+# aya 0.16.0 (MIT OR Apache-2.0), user-space loader. Linux-only.
+[target.'cfg(target_os = "linux")'.dependencies]
+aya = { version = "=0.16.0", optional = true }

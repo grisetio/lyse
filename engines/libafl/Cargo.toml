@@ -1,0 +1,43 @@
+# Standalone workspace (docs/ARCHITECTURE.md §9.1, §9.4). The root and guest
+# workspaces exclude `engines/`, so this crate has its own Cargo.lock and never
+# enters the default host build.
+[workspace]
+resolver = "3"
+
+[package]
+name = "lyse-engine-libafl"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93.1"
+license-file = "../../LICENSE"
+publish = false
+description = "lyse Wave 2 engine: coverage-guided fuzzing of one function under icicle-vm, emitting closed Evidenced-capped crash findings"
+
+[lib]
+name = "lyse_engine_libafl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "w-libafl"
+path = "src/main.rs"
+
+[features]
+default = []
+# Live backend: LibAFL 0.16.1 fuzzing loop over an icicle-vm (SLEIGH)
+# executor. Pure Rust; needs a SLEIGH processor spec directory at run time.
+libafl-fuzz = ["dep:libafl", "dep:libafl_bolts", "dep:icicle-vm", "dep:pcode", "dep:object"]
+
+[dependencies]
+lyse-proto = { path = "../../crates/lyse-proto" }
+# LibAFL 0.16.1 (MIT OR Apache-2.0), MSRV 1.93.1.
+libafl = { version = "=0.16.1", optional = true, default-features = false, features = ["std", "derive", "serdeany_autoreg"] }
+libafl_bolts = { version = "=0.16.1", optional = true, default-features = false, features = ["std", "derive", "serdeany_autoreg"] }
+# Same icicle-emu pin as guest/crates/w-verify (MIT OR Apache-2.0).
+icicle-vm = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a", optional = true }
+pcode = { git = "https://github.com/icicle-emu/icicle-emu", rev = "ee87d6c09ea525b8fb3a18d1524dc0604bbe243a", optional = true }
+# Segment loader for the icicle target (Apache-2.0 OR MIT); same major as guest.
+object = { version = "0.41", optional = true, default-features = false, features = ["std", "read_core", "elf", "macho", "pe"] }
+
+[dev-dependencies]
+# Symbol lookup in the live icicle smoke test (tests/icicle.rs) only.
+object = { version = "0.41", default-features = false, features = ["std", "read_core", "elf"] }

@@ -341,6 +341,25 @@ pub struct NewClaimParams<'a> {
     pub claimed_fn_hash: Option<FnContentHash>,
 }
 
+/// One validated claim transfer item ready for atomic commit (§4.3).
+///
+/// Enforces all three fixed transfer constraints in `TrustStore::apply_claim_transfers`:
+/// - `fn_content_hash` MUST be non-zero `LyseFnHashV1`.
+/// - Zero attestations or check rows are ever created (`attested_fn_hash = None`).
+/// - `effective_tier` MUST NOT exceed `ClaimTier::Evidenced`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedTransferClaim {
+    pub src_claim_id: u64,
+    pub src_slice_sha256: SliceSha256,
+    pub src_entry_va: u64,
+    pub dst_fn_id: FnId,
+    pub dst_slice_sha256: SliceSha256,
+    pub fn_content_hash: FnContentHash,
+    pub value: ClaimValue,
+    pub src_tier: ClaimTier,
+    pub effective_tier: ClaimTier,
+}
+
 /// Durable Zone 1A store managing `<state>/trust/claims.db`, `<state>/trust/CHECKPOINT`,
 /// and immutable snapshot publication to `<state>/trust-pub/claims.db`.
 pub struct TrustStore {
@@ -1225,6 +1244,215 @@ impl TrustStore {
             attestation_id,
             claims_seq: next_seq,
         })
+    }
+
+    /// Atomically commit a batch of `fn_content_hash`-transferred claims (§4.3).
+    ///
+    /// Enforces unconditionally at the store boundary:
+    /// 1. `fn_content_hash` is non-zero `LyseFnHashV1`.
+    /// 2. ZERO attestation or `"check"` rows are copied or inserted (`attested_fn_hash = NULL`).
+    /// 3. `effective_tier` NEVER exceeds `ClaimTier::Evidenced`.
+    /// 4. Every transferred claim appends a hash-chained `TrustEvent::ClaimTransferred` event
+    ///    and advances `trust/CHECKPOINT` atomically.
+    pub fn apply_claim_transfers(
+        &mut self,
+        transfers: &[PlannedTransferClaim],
+    ) -> Result<Vec<u64>, StoreError> {
+        self.ensure_writable()?;
+        if transfers.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Defense-in-depth validation before opening the transaction.
+        for item in transfers {
+            if item.fn_content_hash.alg != FnHashAlg::LyseFnHashV1
+                || item.fn_content_hash.hash == Sha256::ZERO
+            {
+                return Err(StoreError::ValidationFailed);
+            }
+            if !matches!(item.effective_tier, ClaimTier::Guess | ClaimTier::Evidenced) {
+                return Err(StoreError::ValidationFailed);
+            }
+            item.value
+                .validate()
+                .map_err(|_| StoreError::ValidationFailed)?;
+            if let ClaimValue::Const(ref c) = item.value
+                && item.dst_fn_id.entry_va != c.va
+            {
+                return Err(StoreError::ValidationFailed);
+            }
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        let mut cur_seq = self.head_seq;
+        let mut cur_hash = self.head_hash;
+        let mut new_ids = Vec::with_capacity(transfers.len());
+
+        for item in transfers {
+            let dst_slice_hex = item.dst_slice_sha256.as_sha256().to_hex();
+            let dst_bin_hex = item.dst_fn_id.binary_sha256.as_sha256().to_hex();
+            let dst_slice_id_str = item.dst_fn_id.slice_id.to_string();
+            let dst_entry_va_i64 = item.dst_fn_id.entry_va as i64;
+            let kind_str = item.value.kind().as_str();
+
+            // INV-ID-1: Enforce functional mapping (binary_sha256, slice_id) -> slice_sha256.
+            if let Some(existing_slice) = tx
+                .query_row(
+                    "SELECT slice_sha256 FROM slice_map WHERE binary_sha256 = ?1 AND slice_id = ?2",
+                    params![&dst_bin_hex, &dst_slice_id_str],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                if existing_slice != dst_slice_hex {
+                    return Err(StoreError::SliceMappingConflict);
+                }
+            } else {
+                tx.execute(
+                    "INSERT INTO slice_map(binary_sha256, slice_id, slice_sha256, authoritative)
+                     VALUES (?1, ?2, ?3, 0)",
+                    params![&dst_bin_hex, &dst_slice_id_str, &dst_slice_hex],
+                )?;
+            }
+
+            let max_rev: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(rev), 0) FROM claim
+                 WHERE slice_sha256 = ?1 AND entry_va = ?2 AND kind = ?3",
+                params![&dst_slice_hex, dst_entry_va_i64, kind_str],
+                |row| row.get(0),
+            )?;
+            let base_rev = max_rev as u64;
+            let new_rev = base_rev + 1;
+
+            let max_claim_id: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM claim",
+                [],
+                |row| row.get(0),
+            )?;
+            let new_claim_id = (max_claim_id as u64) + 1;
+
+            let claim_hash = lyse_proto::claim::compute_claim_hash(
+                &item.dst_fn_id,
+                &item.dst_slice_sha256,
+                new_rev,
+                &item.value,
+            );
+
+            let mut idemp_h = Sha256Hasher::new();
+            idemp_h.update(b"lyse-claim-transfer-v1");
+            idemp_h.update(&item.src_claim_id.to_le_bytes());
+            idemp_h.update(item.src_slice_sha256.as_bytes());
+            idemp_h.update(item.dst_slice_sha256.as_bytes());
+            idemp_h.update(&item.dst_fn_id.entry_va.to_le_bytes());
+            idemp_h.update(&[item.fn_content_hash.alg as u8]);
+            idemp_h.update(item.fn_content_hash.hash.as_bytes());
+            idemp_h.update(&new_rev.to_le_bytes());
+            let idempotency_key = Sha256(idemp_h.finalize());
+            let idemp_hex = idempotency_key.to_hex();
+
+            cur_seq += 1;
+            let event = TrustEvent::ClaimTransferred {
+                new_claim_id,
+                src_claim_id: item.src_claim_id,
+                src_slice_sha256: item.src_slice_sha256,
+                src_entry_va: item.src_entry_va,
+                dst_fn_id: item.dst_fn_id,
+                dst_slice_sha256: item.dst_slice_sha256,
+                fn_content_hash: item.fn_content_hash,
+                rev: new_rev,
+                idempotency_key,
+                value: item.value.clone(),
+                src_tier: item.src_tier,
+                effective_tier: item.effective_tier,
+                claim_hash,
+            };
+            cur_hash = append_event_in_tx(&tx, cur_seq, &cur_hash, &event)?;
+
+            let value_text = claim_value_table_display(new_claim_id, &item.value);
+            let full_value_blob = encode_claim_value(&item.value);
+            let claim_value_blob: &[u8] = match &item.value {
+                ClaimValue::Impl(_) => &[],
+                _ => &full_value_blob,
+            };
+            let claimed_hash_hex = item.fn_content_hash.hash.to_hex();
+
+            // §4.3 constraint 2 & 3:
+            // - `tier` is strictly `guess` or `evidenced` (verified above).
+            // - `isolation_tier`, `attested_fn_hash_alg`, `attested_fn_hash` are NULL.
+            // - `assumptions_count` is 0; ZERO rows inserted into `attestation` or `"check"`.
+            tx.execute(
+                "INSERT INTO claim(
+                    id, slice_sha256, binary_sha256, slice_id, entry_va, kind, value,
+                    tier, rev, retracted, contradicted, value_blob, claim_hash,
+                    idempotency_key, base_rev, origin, isolation_tier,
+                    claimed_fn_hash_alg, claimed_fn_hash,
+                    attested_fn_hash_alg, attested_fn_hash, assumptions_count, created_seq
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                    ?8, ?9, 0, 0, ?10, ?11,
+                    ?12, ?13, 'transfer', NULL,
+                    ?14, ?15,
+                    NULL, NULL, 0, ?16
+                 )",
+                params![
+                    new_claim_id as i64,
+                    &dst_slice_hex,
+                    &dst_bin_hex,
+                    &dst_slice_id_str,
+                    dst_entry_va_i64,
+                    kind_str,
+                    &value_text,
+                    item.effective_tier.as_str(),
+                    new_rev as i64,
+                    claim_value_blob,
+                    claim_hash.to_hex(),
+                    &idemp_hex,
+                    base_rev as i64,
+                    item.fn_content_hash.alg as i64,
+                    &claimed_hash_hex,
+                    cur_seq as i64,
+                ],
+            )?;
+
+            if let ClaimValue::Impl(imp) = &item.value {
+                tx.execute(
+                    "INSERT INTO claim_impl(claim_id, source, value_blob) VALUES (?1, ?2, ?3)",
+                    params![new_claim_id as i64, &imp.source, &full_value_blob],
+                )?;
+            }
+
+            new_ids.push(new_claim_id);
+        }
+
+        update_meta_in_tx(&tx, cur_seq, &cur_hash)?;
+        tx.commit()?;
+
+        self.advance_head_and_checkpoint(cur_seq, cur_hash)?;
+        Ok(new_ids)
+    }
+
+    /// List all stored claims belonging to `slice_sha256`, deterministically ordered.
+    pub fn list_claims_for_slice(
+        &self,
+        slice_sha256: &SliceSha256,
+    ) -> Result<Vec<StoredClaim>, StoreError> {
+        let slice_hex = slice_sha256.as_sha256().to_hex();
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM claim WHERE slice_sha256 = ?1
+             ORDER BY entry_va ASC, kind ASC, rev ASC, id ASC",
+        )?;
+        let ids: Vec<u64> = stmt
+            .query_map(params![&slice_hex], |r| Ok(r.get::<_, i64>(0)? as u64))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(c) = query_claim(&self.conn, id)? {
+                out.push(c);
+            }
+        }
+        Ok(out)
     }
 
     /// Look up a claim by ID.

@@ -23,8 +23,12 @@ use lyse_proto::wire::{
 
 use crate::engine::TrustEngine;
 
-/// Maximum wire frame accepted on `trustd.sock` and `human.sock` (256 KiB; ample for 64 KiB `impl`).
-pub const MAX_TRUST_FRAME_LEN: usize = 256 * 1024;
+/// Maximum wire frame accepted on `trustd.sock` (up to `MAX_FRAME_LEN` so large
+/// `TransferClaimsRequest` function hash tables fit safely; peer UID is checked first).
+pub const MAX_TRUST_FRAME_LEN: usize = MAX_FRAME_LEN;
+
+/// Maximum wire frame accepted on `human.sock` (256 KiB).
+pub const MAX_HUMAN_FRAME_LEN: usize = 256 * 1024;
 
 /// Running Unix socket server bound to `trustd.sock` and `human.sock`.
 pub struct TrustServer {
@@ -244,7 +248,7 @@ fn handle_human_connection(mut stream: UnixStream, engine: &Arc<Mutex<TrustEngin
         }
     };
 
-    let req: HumanRequest = match read_frame(&mut stream, MAX_TRUST_FRAME_LEN) {
+    let req: HumanRequest = match read_frame(&mut stream, MAX_HUMAN_FRAME_LEN) {
         Ok(r) => r,
         Err(_) => {
             let _ = write_frame(

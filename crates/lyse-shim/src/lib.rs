@@ -1,0 +1,1589 @@
+#![forbid(unsafe_code)]
+
+//! Optional single-tool `lyse(command)` MCP / JSON-RPC 2.0 stdio shim (`ARCHITECTURE.md` §3.1, §9.4).
+//!
+//! Security and supply-chain properties:
+//! - `#![forbid(unsafe_code)]`
+//! - Zero external crates beyond `std` and `lyse-proto` (zero `serde`).
+//! - Exposes **exactly one tool**: `lyse(command: string)`.
+//! - **Never invokes a shell** (`sh -c` is forbidden): tokenizes `command` in Rust with strict
+//!   quoting rules, rejects shell metacharacters, enforces the closed 8-verb allowlist and per-verb
+//!   flag allowlist, and executes `lyse` directly via `Command::new(&lyse_bin).args(&argv)` with
+//!   bounded timeout and bounded output cap.
+//! - Supports both newline-delimited JSON-RPC and `Content-Length` stdio framing.
+
+use std::fmt;
+use std::io::{self, BufRead, Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use lyse_proto::exit_code::ExitCode;
+
+/// MCP protocol version advertised when the client does not request a specific string.
+pub const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+
+/// Maximum JSON-RPC request frame size accepted on stdio (256 KiB).
+pub const MAX_RPC_FRAME_BYTES: usize = 256 * 1024;
+
+/// Maximum length of the `command` string passed to `lyse(command)` (128 KiB).
+pub const MAX_COMMAND_BYTES: usize = 128 * 1024;
+
+/// Maximum tokenized argument count for one `lyse(command)` invocation.
+pub const MAX_COMMAND_ARGS: usize = 64;
+
+/// Default wall-clock execution timeout per `lyse` invocation.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default output byte cap (32 KiB, matching `INV-OUT-1`).
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
+
+/// Exact 8 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1).
+pub const ALLOWED_VERBS: [&str; 8] = [
+    "open", "status", "view", "q", "mem", "claim", "check", "run",
+];
+
+/// Configuration for [`ShimServer`].
+#[derive(Debug, Clone)]
+pub struct ShimConfig {
+    pub lyse_bin: PathBuf,
+    pub timeout: Duration,
+    pub max_output_bytes: usize,
+}
+
+impl Default for ShimConfig {
+    fn default() -> Self {
+        Self {
+            lyse_bin: PathBuf::from("lyse"),
+            timeout: DEFAULT_TIMEOUT,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+}
+
+/// Errors produced while safely tokenizing and validating a `lyse(command)` string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseCommandError {
+    Empty,
+    CommandTooLong,
+    TooManyArgs,
+    ControlCharacter,
+    ShellMetacharacter(char),
+    UnclosedQuote,
+    InvalidEscape,
+    DisallowedVerb(String),
+    DisallowedFlag(String),
+    MissingFlagValue(String),
+    InvalidWsPrefix,
+}
+
+impl fmt::Display for ParseCommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("E_INVALID_REQUEST: empty lyse command"),
+            Self::CommandTooLong => f.write_str("E_SIZE_LIMIT_EXCEEDED: command exceeds size cap"),
+            Self::TooManyArgs => f.write_str("E_SIZE_LIMIT_EXCEEDED: command exceeds argument cap"),
+            Self::ControlCharacter => {
+                f.write_str("E_INVALID_REQUEST: control characters are forbidden in command")
+            }
+            Self::ShellMetacharacter(c) => {
+                write!(f, "E_INVALID_REQUEST: disallowed shell metacharacter '{c}'")
+            }
+            Self::UnclosedQuote => f.write_str("E_INVALID_REQUEST: unclosed quote in command"),
+            Self::InvalidEscape => f.write_str("E_INVALID_REQUEST: invalid escape sequence"),
+            Self::DisallowedVerb(v) => write!(
+                f,
+                "E_INVALID_REQUEST: disallowed verb '{v}' (allowed: open|status|view|q|mem|claim|check|run)"
+            ),
+            Self::DisallowedFlag(flag) => {
+                write!(f, "E_INVALID_REQUEST: disallowed flag '{flag}'")
+            }
+            Self::MissingFlagValue(flag) => {
+                write!(f, "E_INVALID_REQUEST: flag '{flag}' requires a value")
+            }
+            Self::InvalidWsPrefix => {
+                f.write_str("E_INVALID_REQUEST: --ws prefix must be 1..=64 hex characters")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ParseCommandError {}
+
+/// Safely tokenize and validate a `lyse(command)` string into an argv slice WITHOUT any shell.
+///
+/// Enforces:
+/// - No control characters (`\0`, `\r`, `\n`, etc.).
+/// - No unquoted shell metacharacters (`; | & $ \` < > ( ) { } * ? ~ ! \`), and no `$` / `` ` ``
+///   inside double quotes or `$(` / `` ` `` anywhere.
+/// - Optional single leading `"lyse"` token stripped.
+/// - Optional leading `--ws <hex>` (or `--ws=<hex>`) validated before the verb.
+/// - Verb MUST be one of the 8 allowed verbs: `open`, `status`, `view`, `q`, `mem`, `claim`,
+///   `check`, `run`.
+/// - Every flag token MUST be in the closed per-verb allowlist.
+pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandError> {
+    if command.len() > MAX_COMMAND_BYTES {
+        return Err(ParseCommandError::CommandTooLong);
+    }
+
+    let mut raw_tokens = tokenize_safe(command)?;
+    if raw_tokens.is_empty() {
+        return Err(ParseCommandError::Empty);
+    }
+
+    // Allow optional exact leading `"lyse"` token (never a path).
+    if raw_tokens[0] == "lyse" {
+        raw_tokens.remove(0);
+    }
+    if raw_tokens.is_empty() {
+        return Err(ParseCommandError::Empty);
+    }
+
+    // Parse optional leading `--ws <prefix>` or `--ws=<prefix>` before the verb.
+    let mut idx = 0usize;
+    while idx < raw_tokens.len() && raw_tokens[idx].starts_with('-') {
+        let tok = &raw_tokens[idx];
+        if tok == "--ws" {
+            let Some(val) = raw_tokens.get(idx + 1) else {
+                return Err(ParseCommandError::MissingFlagValue("--ws".to_string()));
+            };
+            validate_hex_prefix(val)?;
+            idx += 2;
+        } else if let Some(val) = tok.strip_prefix("--ws=") {
+            validate_hex_prefix(val)?;
+            idx += 1;
+        } else {
+            return Err(ParseCommandError::DisallowedFlag(tok.clone()));
+        }
+    }
+
+    if idx >= raw_tokens.len() {
+        return Err(ParseCommandError::Empty);
+    }
+
+    let verb = raw_tokens[idx].as_str();
+    if !ALLOWED_VERBS.contains(&verb) {
+        return Err(ParseCommandError::DisallowedVerb(verb.to_string()));
+    }
+
+    // Validate all remaining flags strictly against the verb's closed allowlist.
+    let mut i = idx + 1;
+    while i < raw_tokens.len() {
+        let tok = &raw_tokens[i];
+        if tok.starts_with('-') {
+            if tok == "--" || tok == "-" {
+                return Err(ParseCommandError::DisallowedFlag(tok.clone()));
+            }
+            if let Some((flag, val)) = tok.split_once('=') {
+                if !verb_flag_takes_value(verb, flag) {
+                    return Err(ParseCommandError::DisallowedFlag(tok.clone()));
+                }
+                if val.is_empty() {
+                    return Err(ParseCommandError::MissingFlagValue(flag.to_string()));
+                }
+                if flag == "--ws" {
+                    validate_hex_prefix(val)?;
+                }
+                i += 1;
+            } else if verb_flag_is_bool(verb, tok) {
+                i += 1;
+            } else if verb_flag_takes_value(verb, tok) {
+                let Some(val) = raw_tokens.get(i + 1) else {
+                    return Err(ParseCommandError::MissingFlagValue(tok.clone()));
+                };
+                if tok == "--ws" {
+                    validate_hex_prefix(val)?;
+                }
+                i += 2;
+            } else {
+                return Err(ParseCommandError::DisallowedFlag(tok.clone()));
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    Ok(raw_tokens)
+}
+
+fn validate_hex_prefix(val: &str) -> Result<(), ParseCommandError> {
+    if val.is_empty() || val.len() > 64 || !val.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ParseCommandError::InvalidWsPrefix);
+    }
+    Ok(())
+}
+
+fn verb_flag_is_bool(verb: &str, flag: &str) -> bool {
+    match verb {
+        "open" => matches!(flag, "--wait"),
+        "view" => matches!(flag, "--c" | "--asm" | "--wait" | "--verify"),
+        "q" => matches!(flag, "--verify"),
+        "mem" => matches!(flag, "--ascii"),
+        "claim" => matches!(flag, "--propose-human" | "--wait" | "--dry-run"),
+        "check" => matches!(flag, "--wait"),
+        "run" => matches!(flag, "--entry" | "--wait"),
+        "status" => matches!(flag, "--verify"),
+        _ => false,
+    }
+}
+
+fn verb_flag_takes_value(verb: &str, flag: &str) -> bool {
+    if flag == "--ws" {
+        return true;
+    }
+    match verb {
+        "open" => matches!(flag, "--timeout"),
+        "view" => matches!(flag, "--timeout" | "--max-bytes"),
+        "q" => false,
+        "mem" => matches!(flag, "--max-bytes"),
+        "claim" => matches!(
+            flag,
+            "--retract" | "--base-rev" | "--tag" | "--file" | "--timeout" | "--from" | "--to"
+        ),
+        "check" => matches!(flag, "--mode" | "--timeout"),
+        "run" => matches!(
+            flag,
+            "--bp" | "--mem" | "--regs" | "--max-stops" | "--timeout-ms" | "--backend"
+        ),
+        "status" => false,
+        _ => false,
+    }
+}
+
+fn is_unquoted_shell_meta(c: char) -> bool {
+    matches!(
+        c,
+        ';' | '|' | '&' | '$' | '`' | '<' | '>' | '(' | ')' | '{' | '}' | '*' | '?' | '~' | '!' | '\\'
+    )
+}
+
+fn tokenize_safe(input: &str) -> Result<Vec<String>, ParseCommandError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Unquoted,
+        SingleQuote,
+        DoubleQuote,
+    }
+
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut mode = Mode::Unquoted;
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        // Reject all ASCII control characters everywhere except space/tab as delimiters or inside quotes.
+        if (c as u32) < 0x20 || c == '\x7f' {
+            if c == '\t' && mode == Mode::Unquoted {
+                if in_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                    if tokens.len() > MAX_COMMAND_ARGS {
+                        return Err(ParseCommandError::TooManyArgs);
+                    }
+                }
+                continue;
+            }
+            return Err(ParseCommandError::ControlCharacter);
+        }
+
+        match mode {
+            Mode::Unquoted => match c {
+                ' ' => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                        if tokens.len() > MAX_COMMAND_ARGS {
+                            return Err(ParseCommandError::TooManyArgs);
+                        }
+                    }
+                }
+                '\'' => {
+                    in_token = true;
+                    mode = Mode::SingleQuote;
+                }
+                '"' => {
+                    in_token = true;
+                    mode = Mode::DoubleQuote;
+                }
+                _ if is_unquoted_shell_meta(c) => {
+                    return Err(ParseCommandError::ShellMetacharacter(c));
+                }
+                _ => {
+                    in_token = true;
+                    cur.push(c);
+                }
+            },
+            Mode::SingleQuote => match c {
+                '\'' => {
+                    mode = Mode::Unquoted;
+                }
+                '`' => return Err(ParseCommandError::ShellMetacharacter('`')),
+                '$' if chars.peek() == Some(&'(') => {
+                    return Err(ParseCommandError::ShellMetacharacter('$'));
+                }
+                _ => cur.push(c),
+            },
+            Mode::DoubleQuote => match c {
+                '"' => {
+                    mode = Mode::Unquoted;
+                }
+                '$' | '`' => return Err(ParseCommandError::ShellMetacharacter(c)),
+                '\\' => match chars.next() {
+                    Some('"') => cur.push('"'),
+                    Some('\\') => cur.push('\\'),
+                    _ => return Err(ParseCommandError::InvalidEscape),
+                },
+                _ => cur.push(c),
+            },
+        }
+    }
+
+    if mode != Mode::Unquoted {
+        return Err(ParseCommandError::UnclosedQuote);
+    }
+    if in_token {
+        tokens.push(cur);
+        if tokens.len() > MAX_COMMAND_ARGS {
+            return Err(ParseCommandError::TooManyArgs);
+        }
+    }
+    Ok(tokens)
+}
+
+/// Bounded result of directly invoking `lyse` via `Command::new`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    pub timed_out: bool,
+}
+
+/// Execute `config.lyse_bin` directly with `argv` (NEVER via a shell), enforcing wall-clock
+/// timeout and bounded stdout/stderr capture.
+pub fn execute_lyse(config: &ShimConfig, argv: &[String]) -> io::Result<ExecOutput> {
+    let mut child = Command::new(&config.lyse_bin)
+        .args(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let cap = config.max_output_bytes.max(1);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = thread::spawn(move || read_capped(stdout_pipe, cap));
+    let err_handle = thread::spawn(move || read_capped(stderr_pipe, cap));
+
+    let deadline = Instant::now() + config.timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait()?;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(rem.min(Duration::from_millis(5)));
+            }
+        }
+    };
+
+    let (out_bytes, out_trunc) = out_handle
+        .join()
+        .unwrap_or_else(|_| (Vec::new(), false));
+    let (err_bytes, err_trunc) = err_handle
+        .join()
+        .unwrap_or_else(|_| (Vec::new(), false));
+
+    let exit_code = if timed_out {
+        ExitCode::Timeout.as_i32()
+    } else {
+        status.code().unwrap_or(ExitCode::InternalError.as_i32())
+    };
+
+    Ok(ExecOutput {
+        exit_code,
+        stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
+        truncated: out_trunc || err_trunc,
+        timed_out,
+    })
+}
+
+fn read_capped<R: Read>(pipe: Option<R>, cap: usize) -> (Vec<u8>, bool) {
+    let Some(r) = pipe else {
+        return (Vec::new(), false);
+    };
+    let mut buf = Vec::with_capacity(cap.min(4096));
+    let mut limited = r.take((cap as u64).saturating_add(1));
+    let _ = limited.read_to_end(&mut buf);
+    if buf.len() > cap {
+        buf.truncate(cap);
+        // Drain any remaining bytes past the cap so the child process does not
+        // receive SIGPIPE and exit with a spurious broken-pipe status.
+        let mut rest = limited.into_inner();
+        let _ = io::copy(&mut rest, &mut io::sink());
+        (buf, true)
+    } else {
+        (buf, false)
+    }
+}
+
+// ===========================================================================
+// Minimal zero-serde JSON parser & emitter (`#![forbid(unsafe_code)]`)
+// ===========================================================================
+
+const MAX_JSON_DEPTH: usize = 32;
+
+/// Minimal owned JSON value for JSON-RPC 2.0 / MCP handling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    /// Raw valid JSON number literal (exact roundtrip for JSON-RPC IDs and integers).
+    Number(String),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+impl JsonValue {
+    pub fn int(n: i64) -> Self {
+        Self::Number(n.to_string())
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&[(String, JsonValue)]> {
+        match self {
+            Self::Object(pairs) => Some(pairs.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Number(s) => s.parse::<i64>().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&JsonValue> {
+        self.as_object()?
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::with_capacity(128);
+        self.write_json(&mut out);
+        out
+    }
+
+    fn write_json(&self, out: &mut String) {
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(true) => out.push_str("true"),
+            Self::Bool(false) => out.push_str("false"),
+            Self::Number(n) => out.push_str(n),
+            Self::String(s) => write_json_str(out, s),
+            Self::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_json(out);
+                }
+                out.push(']');
+            }
+            Self::Object(pairs) => {
+                out.push('{');
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_json_str(out, k);
+                    out.push(':');
+                    v.write_json(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn write_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use core::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Parse a strict RFC 8259 JSON document.
+pub fn parse_json(input: &str) -> Result<JsonValue, &'static str> {
+    let mut p = JsonParser {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    p.skip_ws();
+    let val = p.parse_value(0)?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err("trailing characters after JSON value");
+    }
+    Ok(val)
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, &'static str> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded");
+        }
+        self.skip_ws();
+        match self.peek().ok_or("unexpected EOF in JSON")? {
+            b'n' => {
+                self.expect_literal(b"null")?;
+                Ok(JsonValue::Null)
+            }
+            b't' => {
+                self.expect_literal(b"true")?;
+                Ok(JsonValue::Bool(true))
+            }
+            b'f' => {
+                self.expect_literal(b"false")?;
+                Ok(JsonValue::Bool(false))
+            }
+            b'"' => Ok(JsonValue::String(self.parse_string()?)),
+            b'[' => self.parse_array(depth + 1),
+            b'{' => self.parse_object(depth + 1),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => Err("unexpected byte in JSON"),
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8]) -> Result<(), &'static str> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err("invalid JSON literal")
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, &'static str> {
+        if self.peek() != Some(b'"') {
+            return Err("expected '\"'");
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b < 0x20 {
+                return Err("unescaped control character in JSON string");
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self.bytes.get(self.pos).ok_or("unterminated escape")?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if !self.bytes[self.pos..].starts_with(b"\\u") {
+                                return Err("unpaired high surrogate");
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("invalid low surrogate");
+                            }
+                            let combined =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let ch = char::from_u32(combined).ok_or("invalid unicode scalar")?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err("unpaired low surrogate");
+                        } else {
+                            let ch = char::from_u32(code as u32).ok_or("invalid unicode scalar")?;
+                            out.push(ch);
+                        }
+                    }
+                    _ => return Err("unknown JSON escape"),
+                }
+            } else {
+                // Decode one UTF-8 char from `&self.bytes[self.pos..]`.
+                let rest = core::str::from_utf8(&self.bytes[self.pos..])
+                    .map_err(|_| "invalid UTF-8 in JSON string")?;
+                let ch = rest.chars().next().ok_or("unexpected EOF")?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("unterminated JSON string")
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, &'static str> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("truncated \\uXXXX escape");
+        }
+        let mut v = 0u16;
+        for &b in &self.bytes[self.pos..self.pos + 4] {
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err("invalid hex digit in \\uXXXX"),
+            };
+            v = (v << 4) | d;
+        }
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, &'static str> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("invalid JSON number"),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("invalid JSON fractional number");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("invalid JSON exponent");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let s = core::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid UTF-8 in number")?;
+        Ok(JsonValue::Number(s.to_string()))
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, &'static str> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => return Err("expected ',' or ']' in JSON array"),
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, &'static str> {
+        self.pos += 1; // '{'
+        let mut pairs = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(pairs));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("expected ':' in JSON object");
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            pairs.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(pairs));
+                }
+                _ => return Err("expected ',' or '}' in JSON object"),
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// MCP / JSON-RPC 2.0 Stdio Server (Newline + Content-Length Framing)
+// ===========================================================================
+
+/// Detected stdio wire framing for a JSON-RPC message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    Newline,
+    ContentLength,
+}
+
+/// Read one JSON-RPC message from `reader`, auto-detecting either newline-delimited JSON
+/// or `Content-Length` framing. Returns `Ok(None)` cleanly on EOF.
+pub fn read_rpc_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(Framing, String)>> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = read_bounded_line(reader, &mut line, MAX_RPC_FRAME_BYTES)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('{') {
+            return Ok(Some((Framing::Newline, trimmed.to_string())));
+        }
+
+        // Otherwise parse `Content-Length` header block until empty line.
+        let mut content_len: Option<usize> = parse_content_length_header(trimmed);
+        loop {
+            line.clear();
+            let m = read_bounded_line(reader, &mut line, 4096)?;
+            if m == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF inside Content-Length header block",
+                ));
+            }
+            let h = line.trim();
+            if h.is_empty() {
+                break;
+            }
+            if let Some(len) = parse_content_length_header(h) {
+                content_len = Some(len);
+            }
+        }
+
+        let Some(len) = content_len else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing Content-Length header",
+            ));
+        };
+        if len > MAX_RPC_FRAME_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Content-Length exceeds MAX_RPC_FRAME_BYTES",
+            ));
+        }
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body)?;
+        let text = String::from_utf8(body)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 JSON-RPC body"))?;
+        return Ok(Some((Framing::ContentLength, text)));
+    }
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len() + take > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "JSON-RPC line exceeds size cap",
+                ));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = avail.len();
+        if buf.len() + len > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "JSON-RPC line exceeds size cap",
+            ));
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(len);
+    }
+    let total = buf.len();
+    let s = String::from_utf8(buf)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 JSON-RPC line"))?;
+    out.push_str(&s);
+    Ok(total)
+}
+
+fn parse_content_length_header(line: &str) -> Option<usize> {
+    let (name, val) = line.split_once(':')?;
+    if name.trim().eq_ignore_ascii_case("content-length") {
+        val.trim().parse::<usize>().ok()
+    } else {
+        None
+    }
+}
+
+/// Write one JSON-RPC response using `framing`.
+pub fn write_rpc_frame<W: Write>(
+    writer: &mut W,
+    framing: Framing,
+    payload: &str,
+) -> io::Result<()> {
+    match framing {
+        Framing::Newline => {
+            writer.write_all(payload.as_bytes())?;
+            writer.write_all(b"\n")?;
+        }
+        Framing::ContentLength => {
+            write!(writer, "Content-Length: {}\r\n\r\n", payload.len())?;
+            writer.write_all(payload.as_bytes())?;
+        }
+    }
+    writer.flush()
+}
+
+/// Single-tool MCP / JSON-RPC 2.0 server exposing `lyse(command)`.
+pub struct ShimServer {
+    config: ShimConfig,
+}
+
+impl ShimServer {
+    pub fn new(config: ShimConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &ShimConfig {
+        &self.config
+    }
+
+    /// Serve JSON-RPC 2.0 requests from `reader` and write responses to `writer` until EOF.
+    pub fn serve_stdio<R: BufRead, W: Write>(
+        &self,
+        mut reader: R,
+        mut writer: W,
+    ) -> io::Result<()> {
+        while let Some((framing, raw)) = read_rpc_frame(&mut reader)? {
+            if let Some(reply) = self.handle_raw_json(&raw) {
+                write_rpc_frame(&mut writer, framing, &reply.to_json_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Process one JSON-RPC message string. Returns `None` for notifications (no `id`).
+    pub fn handle_raw_json(&self, raw: &str) -> Option<JsonValue> {
+        let msg = match parse_json(raw) {
+            Ok(v) => v,
+            Err(_) => {
+                return Some(jsonrpc_error(JsonValue::Null, -32700, "Parse error"));
+            }
+        };
+        self.handle_message(&msg)
+    }
+
+    /// Process one parsed JSON-RPC 2.0 message object.
+    pub fn handle_message(&self, msg: &JsonValue) -> Option<JsonValue> {
+        if msg.as_object().is_none() {
+            return Some(jsonrpc_error(JsonValue::Null, -32600, "Invalid Request"));
+        }
+        let id = msg.get("id").cloned();
+        let is_notification = id.is_none();
+
+        if msg.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0") {
+            return if is_notification {
+                None
+            } else {
+                Some(jsonrpc_error(
+                    id.unwrap_or(JsonValue::Null),
+                    -32600,
+                    "Invalid Request: jsonrpc must be \"2.0\"",
+                ))
+            };
+        }
+
+        let Some(method) = msg.get("method").and_then(JsonValue::as_str) else {
+            return if is_notification {
+                None
+            } else {
+                Some(jsonrpc_error(
+                    id.unwrap_or(JsonValue::Null),
+                    -32600,
+                    "Invalid Request: missing method",
+                ))
+            };
+        };
+
+        let params = msg.get("params");
+
+        if is_notification {
+            // Notifications (such as `notifications/initialized`, `notifications/cancelled`)
+            // receive no JSON-RPC response.
+            return None;
+        }
+        let req_id = id.unwrap_or(JsonValue::Null);
+
+        match method {
+            "initialize" => Some(self.handle_initialize(req_id, params)),
+            "ping" => Some(jsonrpc_result(req_id, JsonValue::Object(Vec::new()))),
+            "tools/list" => Some(self.handle_tools_list(req_id)),
+            "tools/call" => Some(self.handle_tools_call(req_id, params)),
+            _ => Some(jsonrpc_error(req_id, -32601, "Method not found")),
+        }
+    }
+
+    fn handle_initialize(&self, id: JsonValue, params: Option<&JsonValue>) -> JsonValue {
+        let proto = params
+            .and_then(|p| p.get("protocolVersion"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or(DEFAULT_MCP_PROTOCOL_VERSION);
+
+        let result = JsonValue::Object(vec![
+            (
+                "protocolVersion".to_string(),
+                JsonValue::String(proto.to_string()),
+            ),
+            (
+                "capabilities".to_string(),
+                JsonValue::Object(vec![(
+                    "tools".to_string(),
+                    JsonValue::Object(Vec::new()),
+                )]),
+            ),
+            (
+                "serverInfo".to_string(),
+                JsonValue::Object(vec![
+                    ("name".to_string(), JsonValue::String("lyse-shim".to_string())),
+                    (
+                        "version".to_string(),
+                        JsonValue::String(env!("CARGO_PKG_VERSION").to_string()),
+                    ),
+                ]),
+            ),
+        ]);
+        jsonrpc_result(id, result)
+    }
+
+    fn handle_tools_list(&self, id: JsonValue) -> JsonValue {
+        let tool = JsonValue::Object(vec![
+            ("name".to_string(), JsonValue::String("lyse".to_string())),
+            (
+                "description".to_string(),
+                JsonValue::String(
+                    "Run one lyse CLI verb (open, status, view, q, mem, claim, check, run) without a shell."
+                        .to_string(),
+                ),
+            ),
+            (
+                "inputSchema".to_string(),
+                JsonValue::Object(vec![
+                    ("type".to_string(), JsonValue::String("object".to_string())),
+                    (
+                        "properties".to_string(),
+                        JsonValue::Object(vec![(
+                            "command".to_string(),
+                            JsonValue::Object(vec![
+                                ("type".to_string(), JsonValue::String("string".to_string())),
+                                (
+                                    "description".to_string(),
+                                    JsonValue::String(
+                                        "lyse CLI arguments starting with optional `--ws <prefix>` and one of the 8 verbs (open|status|view|q|mem|claim|check|run)."
+                                            .to_string(),
+                                    ),
+                                ),
+                            ]),
+                        )]),
+                    ),
+                    (
+                        "required".to_string(),
+                        JsonValue::Array(vec![JsonValue::String("command".to_string())]),
+                    ),
+                    ("additionalProperties".to_string(), JsonValue::Bool(false)),
+                ]),
+            ),
+        ]);
+
+        jsonrpc_result(
+            id,
+            JsonValue::Object(vec![("tools".to_string(), JsonValue::Array(vec![tool]))]),
+        )
+    }
+
+    fn handle_tools_call(&self, id: JsonValue, params: Option<&JsonValue>) -> JsonValue {
+        let Some(params) = params.filter(|p| p.as_object().is_some()) else {
+            return jsonrpc_error(id, -32602, "Invalid params: expected object");
+        };
+        let Some(tool_name) = params.get("name").and_then(JsonValue::as_str) else {
+            return jsonrpc_error(id, -32602, "Invalid params: missing tool name");
+        };
+        if tool_name != "lyse" {
+            return jsonrpc_error(id, -32602, "Invalid params: unknown tool (only 'lyse' exists)");
+        }
+        let Some(args) = params.get("arguments").and_then(JsonValue::as_object) else {
+            return jsonrpc_error(id, -32602, "Invalid params: arguments must be an object");
+        };
+        for (k, _) in args {
+            if k != "command" {
+                return jsonrpc_error(
+                    id,
+                    -32602,
+                    "Invalid params: only 'command' argument is allowed",
+                );
+            }
+        }
+        let Some(cmd_str) = params
+            .get("arguments")
+            .and_then(|a| a.get("command"))
+            .and_then(JsonValue::as_str)
+        else {
+            return jsonrpc_error(id, -32602, "Invalid params: 'command' must be a string");
+        };
+
+        let argv = match parse_lyse_command(cmd_str) {
+            Ok(v) => v,
+            Err(err) => {
+                return tool_call_response(
+                    id,
+                    &ExecOutput {
+                        exit_code: ExitCode::UsageError.as_i32(),
+                        stdout: String::new(),
+                        stderr: err.to_string(),
+                        truncated: false,
+                        timed_out: false,
+                    },
+                );
+            }
+        };
+
+        let output = match execute_lyse(&self.config, &argv) {
+            Ok(out) => out,
+            Err(err) => ExecOutput {
+                exit_code: ExitCode::InternalError.as_i32(),
+                stdout: String::new(),
+                stderr: format!("E_INTERNAL: failed to spawn lyse binary: {}", err.kind()),
+                truncated: false,
+                timed_out: false,
+            },
+        };
+
+        tool_call_response(id, &output)
+    }
+}
+
+fn tool_call_response(id: JsonValue, output: &ExecOutput) -> JsonValue {
+    let mut text = String::new();
+    if !output.stdout.is_empty() {
+        text.push_str(&output.stdout);
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    if !output.stderr.is_empty() {
+        text.push_str(&output.stderr);
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    if output.timed_out {
+        text.push_str("E_TIMEOUT: lyse invocation exceeded wall-clock timeout\n");
+    }
+    if output.truncated {
+        text.push_str("# lyse-shim: output truncated at byte cap\n");
+    }
+    let exit_label = ExitCode::from_i32(output.exit_code)
+        .map(ExitCode::name)
+        .unwrap_or("unknown");
+    text.push_str(&format!(
+        "# exit_code={} ({exit_label})",
+        output.exit_code
+    ));
+
+    let structured = JsonValue::Object(vec![
+        ("exit_code".to_string(), JsonValue::int(i64::from(output.exit_code))),
+        ("stdout".to_string(), JsonValue::String(output.stdout.clone())),
+        ("stderr".to_string(), JsonValue::String(output.stderr.clone())),
+        ("truncated".to_string(), JsonValue::Bool(output.truncated)),
+        ("timed_out".to_string(), JsonValue::Bool(output.timed_out)),
+    ]);
+
+    let result = JsonValue::Object(vec![
+        (
+            "content".to_string(),
+            JsonValue::Array(vec![JsonValue::Object(vec![
+                ("type".to_string(), JsonValue::String("text".to_string())),
+                ("text".to_string(), JsonValue::String(text)),
+            ])]),
+        ),
+        ("isError".to_string(), JsonValue::Bool(output.exit_code != 0)),
+        ("structuredContent".to_string(), structured),
+    ]);
+    jsonrpc_result(id, result)
+}
+
+fn jsonrpc_result(id: JsonValue, result: JsonValue) -> JsonValue {
+    JsonValue::Object(vec![
+        ("jsonrpc".to_string(), JsonValue::String("2.0".to_string())),
+        ("id".to_string(), id),
+        ("result".to_string(), result),
+    ])
+}
+
+fn jsonrpc_error(id: JsonValue, code: i64, message: &str) -> JsonValue {
+    JsonValue::Object(vec![
+        ("jsonrpc".to_string(), JsonValue::String("2.0".to_string())),
+        ("id".to_string(), id),
+        (
+            "error".to_string(),
+            JsonValue::Object(vec![
+                ("code".to_string(), JsonValue::int(code)),
+                ("message".to_string(), JsonValue::String(message.to_string())),
+            ]),
+        ),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Cursor;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempScript {
+        dir: PathBuf,
+        bin: PathBuf,
+    }
+
+    impl TempScript {
+        fn new(label: &str, body: &str) -> Self {
+            let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "lyse-shim-test-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("mock-lyse");
+            fs::write(&bin, body).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            Self { dir, bin }
+        }
+    }
+
+    impl Drop for TempScript {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn mcp_handshake_and_tools_list_exposes_exactly_one_lyse_tool() {
+        let server = ShimServer::new(ShimConfig::default());
+
+        // Test newline-delimited JSON-RPC framing.
+        let reqs = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0.1"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":"list-1","method":"tools/list"}"#,
+            "\n",
+        );
+
+        let mut out = Vec::new();
+        server
+            .serve_stdio(Cursor::new(reqs.as_bytes()), &mut out)
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        // 3 responses (notifications/initialized produces no response).
+        assert_eq!(lines.len(), 3, "got: {lines:?}");
+
+        let init = parse_json(lines[0]).unwrap();
+        assert_eq!(init.get("id").and_then(JsonValue::as_i64), Some(1));
+        assert_eq!(
+            init.get("result")
+                .and_then(|r| r.get("protocolVersion"))
+                .and_then(JsonValue::as_str),
+            Some("2025-03-26")
+        );
+        assert_eq!(
+            init.get("result")
+                .and_then(|r| r.get("serverInfo"))
+                .and_then(|s| s.get("name"))
+                .and_then(JsonValue::as_str),
+            Some("lyse-shim")
+        );
+
+        let ping = parse_json(lines[1]).unwrap();
+        assert_eq!(ping.get("id").and_then(JsonValue::as_i64), Some(2));
+        assert_eq!(ping.get("result"), Some(&JsonValue::Object(Vec::new())));
+
+        let list = parse_json(lines[2]).unwrap();
+        assert_eq!(list.get("id").and_then(JsonValue::as_str), Some("list-1"));
+        let tools = list
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(tools.len(), 1, "must expose EXACTLY 1 tool");
+        assert_eq!(tools[0].get("name").and_then(JsonValue::as_str), Some("lyse"));
+        let req_fields = tools[0]
+            .get("inputSchema")
+            .and_then(|s| s.get("required"))
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(req_fields, &[JsonValue::String("command".to_string())]);
+    }
+
+    #[test]
+    fn content_length_framing_roundtrips() {
+        let server = ShimServer::new(ShimConfig::default());
+        let body = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#;
+        let framed = format!(
+            "Content-Length: {}\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut out = Vec::new();
+        server
+            .serve_stdio(Cursor::new(framed.as_bytes()), &mut out)
+            .unwrap();
+        let mut reader = Cursor::new(out);
+        let (framing, reply_str) = read_rpc_frame(&mut reader).unwrap().unwrap();
+        assert_eq!(framing, Framing::ContentLength);
+        let reply = parse_json(&reply_str).unwrap();
+        assert_eq!(reply.get("id").and_then(JsonValue::as_i64), Some(7));
+        let tools = reply
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].get("name").and_then(JsonValue::as_str), Some("lyse"));
+    }
+
+    #[test]
+    fn tokenizer_accepts_all_8_verbs_and_safe_quoting() {
+        let valid = [
+            (
+                "open /tmp/sample.bin --wait --timeout 10",
+                vec!["open", "/tmp/sample.bin", "--wait", "--timeout", "10"],
+            ),
+            ("status --verify", vec!["status", "--verify"]),
+            (
+                "--ws abcd1234 view 0x401000 --c --wait",
+                vec!["--ws", "abcd1234", "view", "0x401000", "--c", "--wait"],
+            ),
+            (
+                "lyse q 'SELECT count(*) FROM fn WHERE entry_va >= 0x401000'",
+                vec!["q", "SELECT count(*) FROM fn WHERE entry_va >= 0x401000"],
+            ),
+            (
+                "mem 0x402000 64 --ascii --max-bytes 128",
+                vec!["mem", "0x402000", "64", "--ascii", "--max-bytes", "128"],
+            ),
+            (
+                "claim sig 0x401000 'int foo(const char *s, size_t n)' --wait",
+                vec!["claim", "sig", "0x401000", "int foo(const char *s, size_t n)", "--wait"],
+            ),
+            (
+                "claim type 0x401000 'struct hdr { uint32_t a; };'",
+                vec!["claim", "type", "0x401000", "struct hdr { uint32_t a; };"],
+            ),
+            (
+                "claim transfer --from aaaa --to bbbb --dry-run",
+                vec!["claim", "transfer", "--from", "aaaa", "--to", "bbbb", "--dry-run"],
+            ),
+            (
+                "check 42 --mode equiv --wait",
+                vec!["check", "42", "--mode", "equiv", "--wait"],
+            ),
+            (
+                "run --bp 0x401000 --max-stops 4 --backend auto --wait",
+                vec!["run", "--bp", "0x401000", "--max-stops", "4", "--backend", "auto", "--wait"],
+            ),
+            (
+                "claim note 0x401000 --tag crypto \"AES key schedule\"",
+                vec!["claim", "note", "0x401000", "--tag", "crypto", "AES key schedule"],
+            ),
+        ];
+        for (cmd, expected) in valid {
+            let got = parse_lyse_command(cmd).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+            let exp: Vec<String> = expected.into_iter().map(str::to_string).collect();
+            assert_eq!(got, exp, "command: {cmd}");
+        }
+    }
+
+    #[test]
+    fn tokenizer_rejects_shell_injection_disallowed_verbs_and_disallowed_flags() {
+        let shell_injections = [
+            "status; id",
+            "status | cat /etc/passwd",
+            "status && rm -rf /",
+            "status || echo pwn",
+            "status & bg",
+            "view $(id)",
+            "view `id`",
+            "view \"$(id)\"",
+            "view \"`id`\"",
+            "view '`id`'",
+            "view '$(id)'",
+            "status > /tmp/out",
+            "status < /etc/passwd",
+            "status\nid",
+            "status\rid",
+            "status\0id",
+            "view 'unclosed quote",
+            "view \"unclosed double",
+            "view \\n",
+        ];
+        for bad in shell_injections {
+            assert!(
+                parse_lyse_command(bad).is_err(),
+                "shell injection must be rejected: {bad:?}"
+            );
+        }
+
+        let disallowed_verbs = [
+            "",
+            "   ",
+            "lyse",
+            "sh -c id",
+            "bash",
+            "rm -rf /tmp/x",
+            "cat /etc/passwd",
+            "lyse-trust confirm 1",
+            "exec status",
+            "unknown_verb",
+        ];
+        for bad in disallowed_verbs {
+            assert!(
+                parse_lyse_command(bad).is_err(),
+                "disallowed verb must be rejected: {bad:?}"
+            );
+        }
+
+        let disallowed_flags = [
+            "status --exec /bin/sh",
+            "view 0x401000 --shell",
+            "q --unknown",
+            "open /tmp/x -c",
+            "--evil status",
+            "--ws not-hex status",
+            "status --",
+            "claim --ws",
+        ];
+        for bad in disallowed_flags {
+            assert!(
+                parse_lyse_command(bad).is_err(),
+                "disallowed flag must be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mock_binary_execution_returns_bounded_output_and_exit_code() {
+        let script = TempScript::new(
+            "echo-args",
+            "#!/bin/sh\necho \"argc=$# args=$*\"\nexit 3\n",
+        );
+        let server = ShimServer::new(ShimConfig {
+            lyse_bin: script.bin.clone(),
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 1024,
+        });
+
+        let call = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"lyse","arguments":{"command":"view 0x401000 --c"}}}"#;
+        let reply = server.handle_raw_json(call).unwrap();
+        let res = reply.get("result").unwrap();
+        assert_eq!(res.get("isError").and_then(JsonValue::as_bool), Some(true));
+        let sc = res.get("structuredContent").unwrap();
+        assert_eq!(sc.get("exit_code").and_then(JsonValue::as_i64), Some(3));
+        assert_eq!(
+            sc.get("stdout").and_then(JsonValue::as_str),
+            Some("argc=3 args=view 0x401000 --c\n")
+        );
+        assert_eq!(sc.get("truncated").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(sc.get("timed_out").and_then(JsonValue::as_bool), Some(false));
+
+        // Verify output truncation cap works on noisy subprocesses.
+        let noisy = TempScript::new(
+            "noisy",
+            "#!/bin/sh\nawk 'BEGIN { for (i=0; i<200; i++) printf \"AAAAAAAAAA\" }'\n",
+        );
+        let capped_server = ShimServer::new(ShimConfig {
+            lyse_bin: noisy.bin.clone(),
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 64,
+        });
+        let cap_call = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"lyse","arguments":{"command":"status"}}}"#;
+        let cap_reply = capped_server.handle_raw_json(cap_call).unwrap();
+        let cap_sc = cap_reply
+            .get("result")
+            .unwrap()
+            .get("structuredContent")
+            .unwrap();
+        assert_eq!(cap_sc.get("exit_code").and_then(JsonValue::as_i64), Some(0));
+        assert_eq!(cap_sc.get("truncated").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            cap_sc.get("stdout").and_then(JsonValue::as_str).unwrap().len(),
+            64
+        );
+
+        // Verify wall-clock timeout kills runaway subprocess and returns exit code 8 (Timeout).
+        let slow = TempScript::new("slow", "#!/bin/sh\nexec sleep 5\n");
+        let fast_timeout_server = ShimServer::new(ShimConfig {
+            lyse_bin: slow.bin.clone(),
+            timeout: Duration::from_millis(80),
+            max_output_bytes: 1024,
+        });
+        let timeout_reply = fast_timeout_server.handle_raw_json(cap_call).unwrap();
+        let to_sc = timeout_reply
+            .get("result")
+            .unwrap()
+            .get("structuredContent")
+            .unwrap();
+        assert_eq!(
+            to_sc.get("exit_code").and_then(JsonValue::as_i64),
+            Some(i64::from(ExitCode::Timeout.as_i32()))
+        );
+        assert_eq!(to_sc.get("timed_out").and_then(JsonValue::as_bool), Some(true));
+
+        // Verify rejected tool call (shell injection) never spawns the binary and returns isError=true.
+        let bad_call = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"lyse","arguments":{"command":"status; rm -rf /"}}}"#;
+        let bad_reply = server.handle_raw_json(bad_call).unwrap();
+        let bad_res = bad_reply.get("result").unwrap();
+        assert_eq!(bad_res.get("isError").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            bad_res
+                .get("structuredContent")
+                .and_then(|s| s.get("exit_code"))
+                .and_then(JsonValue::as_i64),
+            Some(i64::from(ExitCode::UsageError.as_i32()))
+        );
+
+        // Unknown tool name is rejected with JSON-RPC -32602.
+        let wrong_tool = r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"bash","arguments":{"command":"status"}}}"#;
+        let wrong_reply = server.handle_raw_json(wrong_tool).unwrap();
+        assert_eq!(
+            wrong_reply
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_i64),
+            Some(-32602)
+        );
+    }
+}

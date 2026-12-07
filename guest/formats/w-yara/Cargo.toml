@@ -1,0 +1,19 @@
+[package]
+name = "w-yara"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+description = "lyse Wave 2 format worker: isolated pure-Rust YARA rule parser and bounded matcher with handle-only match output"
+publish = false
+
+[lib]
+name = "w_yara"
+path = "src/lib.rs"
+
+[[bin]]
+name = "w-yara"
+path = "src/main.rs"
+
+[dependencies]
+lyse-proto = { path = "../../../crates/lyse-proto" }
+regex = "1.13"
