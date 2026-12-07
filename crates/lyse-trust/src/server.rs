@@ -271,7 +271,16 @@ pub fn send_trust_request(sock_path: &Path, req: &TrustRequest) -> io::Result<Tr
     let mut stream = UnixStream::connect(sock_path)?;
     stream.set_read_timeout(Some(Duration::from_secs(120)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    write_frame(&mut stream, req)?;
+    if let Err(write_err) = write_frame(&mut stream, req) {
+        if matches!(
+            write_err.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        ) && let Ok(resp) = read_frame(&mut stream, MAX_FRAME_LEN)
+        {
+            return Ok(resp);
+        }
+        return Err(write_err);
+    }
     read_frame(&mut stream, MAX_FRAME_LEN)
 }
 
@@ -280,6 +289,15 @@ pub fn send_human_request(sock_path: &Path, req: &HumanRequest) -> io::Result<Hu
     let mut stream = UnixStream::connect(sock_path)?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    write_frame(&mut stream, req)?;
+    if let Err(write_err) = write_frame(&mut stream, req) {
+        if matches!(
+            write_err.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        ) && let Ok(resp) = read_frame(&mut stream, MAX_FRAME_LEN)
+        {
+            return Ok(resp);
+        }
+        return Err(write_err);
+    }
     read_frame(&mut stream, MAX_FRAME_LEN)
 }

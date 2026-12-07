@@ -6,6 +6,7 @@
 //! - [`AppleContainerDetector`]: macOS 26+ runtime probe for the `container` CLI
 //!   (strictly limited to Zone 2A/3; refuses Zone 2B per §5.4).
 
+#[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::io;
 use std::os::fd::RawFd;
@@ -15,10 +16,9 @@ use std::process::{Command, Stdio};
 
 use lyse_proto::attest::IsolationTier;
 
-use crate::confinement::{
-    SeatbeltParams, build_sandbox_exec_command, canonicalize_for_seatbelt,
-    verify_confinement_active,
-};
+use crate::confinement::verify_confinement_active;
+#[cfg(target_os = "macos")]
+use crate::confinement::{SeatbeltParams, build_sandbox_exec_command, canonicalize_for_seatbelt};
 use crate::hash_util::{assert_fd_readonly, verify_source_hash};
 use crate::krun_ffi::{KRUN_FEATURE_BLK, KRUN_FEATURE_NET, KrunLib};
 use crate::sandbox::{
@@ -370,6 +370,7 @@ impl Sandbox for LibkrunSandbox {
         Self::verify_spec_inputs(spec)?;
 
         // Canonicalize paths in the forwarded spec on macOS so Seatbelt literal rules match.
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut child_spec = spec.clone();
         #[cfg(target_os = "macos")]
         {
@@ -767,12 +768,12 @@ impl Sandbox for AppleContainerDetector {
     fn prove(&self) -> Result<Proof, Refusal> {
         #[cfg(not(target_os = "macos"))]
         {
-            return Err(Refusal::new(
+            Err(Refusal::new(
                 IsolationTier::MicrovmStrict,
                 BackendKind::AppleContainer,
                 RefusalReason::UnsupportedPlatform,
                 "Apple container backend is only available on macOS 26+",
-            ));
+            ))
         }
 
         #[cfg(target_os = "macos")]

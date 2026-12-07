@@ -2356,6 +2356,20 @@ fn s2_real_w_verify_end_to_end_reaches_verified_with_signed_attestation() {
         .parent()
         .unwrap();
     let w_verify_bin = repo_root.join("guest/target/debug/w-verify");
+    if !w_verify_bin.exists() {
+        let status = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--manifest-path",
+                repo_root.join("guest/Cargo.toml").to_str().unwrap(),
+                "--locked",
+                "-p",
+                "w-verify",
+            ])
+            .status()
+            .expect("failed to invoke cargo build for w-verify");
+        assert!(status.success(), "cargo build -p w-verify failed: {status}");
+    }
     assert!(
         w_verify_bin.exists(),
         "real guest/target/debug/w-verify binary not found at {}",
