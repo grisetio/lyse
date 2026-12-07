@@ -119,10 +119,16 @@ check-deps:
     done
     {{ just }} cli-deps
 
-# INV-CLI-1: lyse-cli's normal dependency tree equals tests/perf/lyse-cli.deps.
+# INV-CLI-1: lyse-cli's normal dependency tree equals tests/perf/lyse-cli.deps
+# (or tests/perf/lyse-cli.x86_64.deps on x86_64, where curve25519-dalek enables
+# its x86_64 AVX2 proc-macro backend).
 cli-deps:
     #!/usr/bin/env bash
     set -uo pipefail
+    expected="tests/perf/lyse-cli.deps"
+    if [[ "{{ arch() }}" == x86_64 && -f tests/perf/lyse-cli.x86_64.deps ]]; then
+        expected="tests/perf/lyse-cli.x86_64.deps"
+    fi
     if ! out=$({{ dev }} cargo tree -p lyse-cli -e normal --prefix none --locked 2>&1); then
         printf '%s\n' "$out"; echo "FAIL cli-deps: cargo tree failed" >&2; exit 1
     fi
@@ -132,18 +138,24 @@ cli-deps:
         printf '%s\n' "$tree"; echo; echo "FAIL cli-deps: forbidden crates in lyse-cli's tree (INV-CLI-1):" >&2
         printf '%s\n' "$forbidden" | sed 's/^/  /' >&2; exit 1
     fi
-    if [[ ! -f tests/perf/lyse-cli.deps ]]; then
-        printf '%s\n' "$tree"; echo "FAIL cli-deps: tests/perf/lyse-cli.deps is missing; review the tree above, then run \`just cli-deps-bless\`" >&2; exit 1
+    if [[ ! -f "$expected" ]]; then
+        printf '%s\n' "$tree"; echo "FAIL cli-deps: $expected is missing; review the tree above, then run \`just cli-deps-bless\`" >&2; exit 1
     fi
-    if ! d=$(diff -u tests/perf/lyse-cli.deps <(printf '%s\n' "$tree")); then
+    if ! d=$(diff -u "$expected" <(printf '%s\n' "$tree")); then
         printf '%s\n' "$d"; echo "FAIL cli-deps: lyse-cli's dependency tree changed (INV-CLI-1)" >&2; exit 1
     fi
-    echo "ok   cli-deps ($(printf '%s\n' "$tree" | wc -l | tr -d ' ') crates, matches tests/perf/lyse-cli.deps)"
+    echo "ok   cli-deps ($(printf '%s\n' "$tree" | wc -l | tr -d ' ') crates, matches $expected)"
 
 # Record lyse-cli's current dependency tree in tests/perf/lyse-cli.deps (review the diff before committing).
 cli-deps-bless:
-    @{{ dev }} cargo tree -p lyse-cli -e normal --prefix none --locked | sed -E 's/ \(\/[^)]*\)//; s/ \(\*\)$//' | sort -u > tests/perf/lyse-cli.deps
-    @echo "wrote tests/perf/lyse-cli.deps"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out="tests/perf/lyse-cli.deps"
+    if [[ "{{ arch() }}" == x86_64 ]]; then
+        out="tests/perf/lyse-cli.x86_64.deps"
+    fi
+    {{ dev }} cargo tree -p lyse-cli -e normal --prefix none --locked | sed -E 's/ \(\/[^)]*\)//; s/ \(\*\)$//' | sort -u > "$out"
+    echo "wrote $out"
 
 # Everything a Step 1 pull request must pass locally.
 check: build test lint check-deps license-audit
