@@ -3869,6 +3869,19 @@ mod tests {
         );
     }
 
+    /// `false` inside the macOS Nix Seatbelt build sandbox, where `network-bind` on
+    /// loopback TCP sockets returns `PermissionDenied`.
+    fn loopback_tcp_bind_permitted() -> bool {
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
+            Ok(l) => {
+                drop(l);
+                true
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => false,
+            Err(_) => true,
+        }
+    }
+
     /// Pick an even AVD console port in `5554..=5682` whose `(port, port+1)` pair is free.
     fn pick_free_avd_console_port() -> u16 {
         for port in (5554..=5682).step_by(2) {
@@ -3885,6 +3898,9 @@ mod tests {
 
     #[test]
     fn android_emulator_avd_launch_isolation_and_revert_order() {
+        if !loopback_tcp_bind_permitted() {
+            return;
+        }
         let tmp = TmpDir::new("avd");
         let sb_log = tmp.0.join("sandbox.log");
         let emu_log = tmp.0.join("emu.log");
@@ -4082,34 +4098,15 @@ mod tests {
         );
         assert_eq!(adb_lines[12], format!("-s {serial} emu kill"));
 
-        // S16: If the AVD console port is already in use, launch fails closed WITHOUT spawning emulator.
-        let _ = fs::remove_file(&emu_log);
-        let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, console_port)).unwrap();
-        let spec_busy = DetonationSpec {
-            sample: apk.clone(),
-            sample_sha256: apk_sha,
-            target: Zone3Target::AndroidApk(None),
-            run_id: "2222333344445555".into(),
-            expected_package_sha256: None,
-        };
-        assert_eq!(
-            backend.launch(&spec_busy).unwrap_err(),
-            Zone3Error::Io(std::io::ErrorKind::AddrInUse)
-        );
-        assert!(
-            !emu_log.exists(),
-            "emulator must not be spawned when console port is already in use"
-        );
-        assert!(!run_root.join(&spec_busy.run_id).exists());
-        drop(occupied);
-
         // Post-launch isolation failure inside `launch()` kills/reverts immediately without installing.
+        // Run this BEFORE binding `occupied` so parallel child `fork()`s on Linux cannot hold a
+        // transient `FD_CLOEXEC` reference to `occupied` when `fail_post` probes `console_port`.
         let _ = fs::remove_file(&adb_log);
         let fail_post = AndroidEmulatorZone3::new(cfg)
             .with_os_override("macos")
             .with_post_isolation_verifier(|_| false);
         let spec_post = DetonationSpec {
-            sample: apk,
+            sample: apk.clone(),
             sample_sha256: apk_sha,
             target: Zone3Target::AndroidApk(None),
             run_id: "5555666677778888".into(),
@@ -4126,6 +4123,27 @@ mod tests {
             .map(String::from)
             .collect();
         assert_eq!(post_adb_lines, vec![format!("-s {serial} emu kill")]);
+
+        // S16: If the AVD console port is already in use, launch fails closed WITHOUT spawning emulator.
+        let _ = fs::remove_file(&emu_log);
+        let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, console_port)).unwrap();
+        let spec_busy = DetonationSpec {
+            sample: apk,
+            sample_sha256: apk_sha,
+            target: Zone3Target::AndroidApk(None),
+            run_id: "2222333344445555".into(),
+            expected_package_sha256: None,
+        };
+        assert_eq!(
+            backend.launch(&spec_busy).unwrap_err(),
+            Zone3Error::Io(std::io::ErrorKind::AddrInUse)
+        );
+        assert!(
+            !emu_log.exists(),
+            "emulator must not be spawned when console port is already in use"
+        );
+        assert!(!run_root.join(&spec_busy.run_id).exists());
+        drop(occupied);
     }
 
     #[test]
@@ -4898,7 +4916,7 @@ mod tests {
     #[test]
     fn android_release_debug_wait_speaks_jdwp_and_cleans_up_forward() {
         // Subtest A: Non-netns TCP JDWP release via `AndroidDeviceZone3` + `vm.release_debug_wait()`.
-        {
+        if loopback_tcp_bind_permitted() {
             let tmp = TmpDir::new("jdwp-tcp");
             let adb_log = tmp.0.join("adb.log");
             let pkg_flag = tmp.0.join("pkg.flag");
