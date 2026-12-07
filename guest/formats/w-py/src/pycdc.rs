@@ -247,6 +247,18 @@ fn command(cfg: &Config, cwd: &Path) -> Command {
     c
 }
 
+fn spawn_retry(c: &mut Command) -> std::io::Result<Child> {
+    for _ in 0..20 {
+        match c.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            other => return other,
+        }
+    }
+    c.spawn()
+}
+
 /// Check that the binary exists and reports the pinned version.
 pub fn probe(cfg: &Config) -> Result<(), TypedError> {
     let unsupported = |d| TypedError::new(ErrorCode::Unsupported, d);
@@ -256,7 +268,7 @@ pub fn probe(cfg: &Config) -> Result<(), TypedError> {
     let wd = WorkDir::new().map_err(|_| TypedError::new(ErrorCode::Internal, 1))?;
     let mut c = command(cfg, &wd.0);
     c.arg("--version");
-    let child = c.spawn().map_err(|_| unsupported(UNSUPPORTED_ABSENT))?;
+    let child = spawn_retry(&mut c).map_err(|_| unsupported(UNSUPPORTED_ABSENT))?;
     let (status, out, _) = wait_bounded(child, Duration::from_secs(10).min(cfg.timeout), 4096)?;
     let want = PYCDC_VERSION.as_bytes();
     if status.success() && out.0.windows(want.len()).any(|w| w == want) {
@@ -274,8 +286,7 @@ pub fn run(cfg: &Config, input: &Path) -> Result<Report, TypedError> {
     let started = Instant::now();
     let mut c = command(cfg, &wd.0);
     c.arg(&input);
-    let child = c
-        .spawn()
+    let child = spawn_retry(&mut c)
         .map_err(|_| TypedError::new(ErrorCode::Unsupported, UNSUPPORTED_ABSENT))?;
     let (status, out, err) = wait_bounded(child, cfg.timeout, cfg.max_output)?;
     let run_status = if status.success() {

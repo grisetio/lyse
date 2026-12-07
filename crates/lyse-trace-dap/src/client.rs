@@ -274,11 +274,19 @@ impl<T: DapIo> DapClient<T> {
             if remaining.is_zero() {
                 return Err(DapError::Timeout);
             }
-            // A socket whose peer already closed rejects `setsockopt` (EINVAL on macOS).
-            // Never read without a timeout: treat that as a disconnect.
-            self.io
+            // On macOS, a UnixStream whose peer already closed rejects `setsockopt`
+            // with `EINVAL` (`InvalidInput`) even when final reply bytes (such as
+            // `disconnect`) remain buffered in the kernel socket queue. Because the
+            // peer is already closed, `read` will not block: it drains buffered
+            // bytes and then returns EOF (`0` -> `Disconnected`). Any other error
+            // fails closed as `Disconnected`.
+            if let Err(e) = self
+                .io
                 .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
-                .map_err(|_| DapError::Disconnected)?;
+                && e.kind() != io::ErrorKind::InvalidInput
+            {
+                return Err(DapError::Disconnected);
+            }
             let mut buf = [0u8; 16 * 1024];
             let n = self.io.read(&mut buf)?;
             if n == 0 {

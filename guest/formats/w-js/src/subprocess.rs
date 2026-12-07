@@ -252,6 +252,18 @@ fn command(cfg: &ToolConfig, cwd: &Path) -> Command {
     c
 }
 
+fn spawn_retry(c: &mut Command) -> std::io::Result<Child> {
+    for _ in 0..20 {
+        match c.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            other => return other,
+        }
+    }
+    c.spawn()
+}
+
 /// Check that the configured binary exists and reports the pinned version.
 pub fn probe(cfg: &ToolConfig) -> Result<(), TypedError> {
     let meta =
@@ -262,9 +274,7 @@ pub fn probe(cfg: &ToolConfig) -> Result<(), TypedError> {
     let wd = WorkDir::new("probe").map_err(|_| err(ErrorCode::Internal, 1))?;
     let mut c = command(cfg, wd.path());
     c.arg("--version");
-    let child = c
-        .spawn()
-        .map_err(|_| err(ErrorCode::Unsupported, UNSUPPORTED_ABSENT))?;
+    let child = spawn_retry(&mut c).map_err(|_| err(ErrorCode::Unsupported, UNSUPPORTED_ABSENT))?;
     let f = wait_bounded(child, Duration::from_secs(10).min(cfg.timeout), 4096)?;
     let want = cfg.tool.pinned_version().as_bytes();
     let reported = f.stdout.0.windows(want.len()).any(|w| w == want);
@@ -332,9 +342,7 @@ pub fn run(cfg: &ToolConfig, input: &Path) -> Result<ToolReport, TypedError> {
     let started = Instant::now();
     let mut c = command(cfg, wd.path());
     c.args(cfg.tool.args(&input, &outdir));
-    let child = c
-        .spawn()
-        .map_err(|_| err(ErrorCode::Unsupported, UNSUPPORTED_ABSENT))?;
+    let child = spawn_retry(&mut c).map_err(|_| err(ErrorCode::Unsupported, UNSUPPORTED_ABSENT))?;
     let f = wait_bounded(child, cfg.timeout, cfg.max_output)?;
     let status = if f.status.success() {
         RunStatus::Ok
