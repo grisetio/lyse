@@ -212,6 +212,7 @@ fn sample_tree_once(_roots: &[u32]) -> Option<(u64, u64)> {
 }
 
 /// Parse `ps -A -o pid=,ppid=,rss=,time=` output.
+#[cfg(any(test, target_os = "macos"))]
 fn parse_ps_output(text: &str) -> BTreeMap<u32, ProcEntry> {
     let mut map = BTreeMap::new();
     for line in text.lines() {
@@ -242,6 +243,7 @@ fn parse_ps_output(text: &str) -> BTreeMap<u32, ProcEntry> {
 }
 
 /// Parse macOS/BSD `ps` time format: `MM:SS.cc`, `HH:MM:SS`, or `D-HH:MM:SS`.
+#[cfg(any(test, target_os = "macos"))]
 pub fn parse_ps_time_ms(s: &str) -> u64 {
     let (days, rest) = match s.split_once('-') {
         Some((d, r)) => (d.parse::<u64>().unwrap_or(0), r),
