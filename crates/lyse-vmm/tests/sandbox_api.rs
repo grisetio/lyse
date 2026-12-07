@@ -10,8 +10,10 @@ use lyse_vmm::hash_util::sha256_path;
 use lyse_vmm::{
     AppleContainerDetector, DEFAULT_SCRATCH_QUOTA_MIB, DEFAULT_VSOCK_PORT, DiskAttachment,
     FileSource, KernelFormat, LaunchError, LibkrunConfig, LibkrunSandbox, ProcessJailConfig,
-    ProcessJailedSandbox, Refusal, RefusalReason, Sandbox, VmSpec, VmZone, VsockEndpoint,
+    ProcessJailedSandbox, Sandbox, VmSpec, VmZone, VsockEndpoint,
 };
+#[cfg(target_os = "macos")]
+use lyse_vmm::{Refusal, RefusalReason};
 
 fn assert_sandbox_trait<S: Sandbox>(s: &S) -> IsolationTier {
     s.tier()
