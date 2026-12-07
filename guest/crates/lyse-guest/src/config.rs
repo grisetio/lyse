@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use lyse_proto::wire::WorkerRequest;
+use lyse_proto::wire::{ContainerKind, WorkerRequest};
 
 use crate::transport::{TransportSpec, VMADDR_CID_HOST};
 
@@ -48,9 +48,13 @@ workers:
   --w-ghidra <path>       DecompileT3 (jvm-decompiler)
   --w-verify <path>       VerifyCheck, Zone 2B only (starts its own jailed
                           processes, INV-2B-5)
+  --w-dex <path>          InspectApk, ExtractContainerSlice of an APK (strict-rust)
+  --w-apple <path>        InspectIpa, ExtractContainerSlice of an IPA (strict-rust)
   --w-native-arg <arg>    extra argument for w-native (repeatable)
   --w-kuna-arg <arg>      extra argument for w-kuna (repeatable)
   --w-ghidra-arg <arg>    extra argument for w-ghidra (repeatable)
+  --w-dex-arg <arg>       extra argument for w-dex (repeatable)
+  --w-apple-arg <arg>     extra argument for w-apple (repeatable)
 
 jail:
   --jail-bin <path>       start workers through lyse-jail
@@ -134,15 +138,21 @@ pub enum WorkerKind {
     Ghidra,
     /// `w-verify`: Zone 2B verifier.
     Verify,
+    /// `w-dex`: APK containers.
+    Dex,
+    /// `w-apple`: IPA containers.
+    Apple,
 }
 
 impl WorkerKind {
     /// All kinds.
-    pub const ALL: [WorkerKind; 4] = [
+    pub const ALL: [WorkerKind; 6] = [
         WorkerKind::Native,
         WorkerKind::Kuna,
         WorkerKind::Ghidra,
         WorkerKind::Verify,
+        WorkerKind::Dex,
+        WorkerKind::Apple,
     ];
 
     /// The binary name.
@@ -152,6 +162,8 @@ impl WorkerKind {
             WorkerKind::Kuna => "w-kuna",
             WorkerKind::Ghidra => "w-ghidra",
             WorkerKind::Verify => "w-verify",
+            WorkerKind::Dex => "w-dex",
+            WorkerKind::Apple => "w-apple",
         }
     }
 
@@ -169,7 +181,9 @@ impl WorkerKind {
     ///   no unsafe code and no external crates.
     pub const fn profile(self) -> Option<JailProfile> {
         match self {
-            WorkerKind::Native => Some(JailProfile::StrictRust),
+            WorkerKind::Native | WorkerKind::Dex | WorkerKind::Apple => {
+                Some(JailProfile::StrictRust)
+            }
             WorkerKind::Ghidra => Some(JailProfile::JvmDecompiler),
             WorkerKind::Kuna | WorkerKind::Verify => None,
         }
@@ -200,6 +214,16 @@ impl WorkerKind {
             WorkerRequest::SliceScan { .. }
             | WorkerRequest::AnalyzeT0T1 { .. }
             | WorkerRequest::MechCheck { .. } => WorkerKind::Native,
+            WorkerRequest::InspectApk { .. }
+            | WorkerRequest::ExtractContainerSlice {
+                kind: ContainerKind::Apk,
+                ..
+            } => WorkerKind::Dex,
+            WorkerRequest::InspectIpa { .. }
+            | WorkerRequest::ExtractContainerSlice {
+                kind: ContainerKind::Ipa,
+                ..
+            } => WorkerKind::Apple,
             WorkerRequest::DecompileT2 { .. } => WorkerKind::Kuna,
             WorkerRequest::DecompileT3 { .. } => WorkerKind::Ghidra,
             WorkerRequest::VerifyCheck { .. } => WorkerKind::Verify,
@@ -220,6 +244,9 @@ pub const fn request_tag(req: &WorkerRequest) -> u64 {
         WorkerRequest::DecompileT3 { .. } => 4,
         WorkerRequest::MechCheck { .. } => 5,
         WorkerRequest::VerifyCheck { .. } => 6,
+        WorkerRequest::InspectApk { .. } => 7,
+        WorkerRequest::InspectIpa { .. } => 8,
+        WorkerRequest::ExtractContainerSlice { .. } => 9,
     }
 }
 
@@ -296,7 +323,7 @@ pub struct Config {
     pub zone: Zone,
     /// Worker programs, indexed by [`WorkerKind`]. `None` means the image does
     /// not carry that worker; its requests return `Unsupported`.
-    pub workers: [Option<WorkerCmd>; 4],
+    pub workers: [Option<WorkerCmd>; 6],
     /// How workers are started.
     pub launch: Launch,
     /// Writable scratch directory passed to `lyse-jail --rw`.
@@ -314,7 +341,7 @@ impl Config {
     pub fn new(zone: Zone, launch: Launch) -> Self {
         Self {
             zone,
-            workers: [None, None, None, None],
+            workers: Default::default(),
             launch,
             scratch: PathBuf::from(DEFAULT_SCRATCH_DIR),
             timeout: DEFAULT_TIMEOUT,
@@ -467,8 +494,8 @@ where
     let mut vsock_cid = None;
     let mut socket_fd = None;
     let mut unix_sock = None;
-    let mut workers: [Option<PathBuf>; 4] = [None, None, None, None];
-    let mut worker_args: [Vec<OsString>; 4] = Default::default();
+    let mut workers: [Option<PathBuf>; 6] = Default::default();
+    let mut worker_args: [Vec<OsString>; 6] = Default::default();
     let mut jail_bin = None;
     let mut no_jail = false;
     let mut jail_ro = Vec::new();
@@ -521,9 +548,13 @@ where
             "--w-kuna" => set_once(&mut workers[1], flag, path(flag, &value(flag)?)?)?,
             "--w-ghidra" => set_once(&mut workers[2], flag, path(flag, &value(flag)?)?)?,
             "--w-verify" => set_once(&mut workers[3], flag, path(flag, &value(flag)?)?)?,
+            "--w-dex" => set_once(&mut workers[4], flag, path(flag, &value(flag)?)?)?,
+            "--w-apple" => set_once(&mut workers[5], flag, path(flag, &value(flag)?)?)?,
             "--w-native-arg" => worker_args[0].push(value(flag)?),
             "--w-kuna-arg" => worker_args[1].push(value(flag)?),
             "--w-ghidra-arg" => worker_args[2].push(value(flag)?),
+            "--w-dex-arg" => worker_args[4].push(value(flag)?),
+            "--w-apple-arg" => worker_args[5].push(value(flag)?),
             "--jail-bin" => set_once(&mut jail_bin, flag, path(flag, &value(flag)?)?)?,
             "--no-jail-for-test" => no_jail = true,
             "--jail-ro" => jail_ro.push(path(flag, &value(flag)?)?),
@@ -873,6 +904,76 @@ mod tests {
     }
 
     #[test]
+    fn mobile_container_workers() {
+        let (c, _, _) = run(p(&[
+            "--zone",
+            "2a",
+            "--unix-sock",
+            "/s",
+            "--jail-bin",
+            "/bin/lyse-jail",
+            "--w-dex",
+            "/bin/w-dex",
+            "--w-dex-arg",
+            "--wire",
+            "--w-dex-arg",
+            "--sample",
+            "--w-dex-arg",
+            "/dev/vdb",
+            "--w-apple",
+            "/bin/w-apple",
+            "--w-apple-arg",
+            "--wire",
+            "--w-apple-arg",
+            "--sample",
+            "--w-apple-arg",
+            "/dev/vdb",
+        ])
+        .unwrap());
+        let dex = c.worker(WorkerKind::Dex).unwrap();
+        assert_eq!(dex.program, PathBuf::from("/bin/w-dex"));
+        assert_eq!(dex.args, ["--wire", "--sample", "/dev/vdb"]);
+        let apple = c.worker(WorkerKind::Apple).unwrap();
+        assert_eq!(apple.program, PathBuf::from("/bin/w-apple"));
+        assert_eq!(apple.args, ["--wire", "--sample", "/dev/vdb"]);
+        assert!(c.worker(WorkerKind::Native).is_none());
+
+        let base = ["--unix-sock", "/s", "--no-jail-for-test"];
+        let with = |zone: &str, extra: &[&str]| {
+            let mut v: Vec<&str> = vec!["--zone", zone];
+            v.extend_from_slice(&base);
+            v.extend_from_slice(extra);
+            p(&v)
+        };
+        // Each flag alone is accepted in Zone 2A.
+        assert!(with("2a", &["--w-dex", "/d"]).is_ok());
+        assert!(with("2a", &["--w-apple", "/a"]).is_ok());
+        // Zone 2B never runs a container worker.
+        for flag in ["--w-dex", "--w-apple"] {
+            let e = with("2b", &[flag, "/x"]).unwrap_err();
+            assert_eq!(e.0, format!("{flag}: not served in zone 2b"));
+        }
+        let e = with("2b", &["--w-verify", "/v", "--w-dex", "/d"]).unwrap_err();
+        assert_eq!(e.0, "--w-dex: not served in zone 2b");
+        // An argument for a worker the image does not carry.
+        let e = with("2a", &["--w-dex-arg", "--wire"]).unwrap_err();
+        assert_eq!(e.0, "--w-dex-arg needs --w-dex");
+        let e = with("2a", &["--w-apple-arg", "--wire"]).unwrap_err();
+        assert_eq!(e.0, "--w-apple-arg needs --w-apple");
+        // Each argument goes to its own worker only.
+        let e = with("2a", &["--w-dex", "/d", "--w-apple-arg", "--wire"]).unwrap_err();
+        assert_eq!(e.0, "--w-apple-arg needs --w-apple");
+        let e = with("2a", &["--w-apple", "/a", "--w-dex-arg", "--wire"]).unwrap_err();
+        assert_eq!(e.0, "--w-dex-arg needs --w-dex");
+        // Values are required, and each program is given once.
+        assert!(with("2a", &["--w-dex"]).is_err());
+        assert!(with("2a", &["--w-apple", ""]).is_err());
+        assert!(with("2a", &["--w-dex-arg"]).is_err());
+        assert!(with("2a", &["--w-dex", "/d", "--w-dex", "/d"]).is_err());
+        assert!(with("2a", &["--w-apple", "/a", "--w-apple", "/a"]).is_err());
+    }
+
+    #[test]
     fn args_file_is_expanded_in_place() {
         let dir = std::env::temp_dir().join(format!("lyse-guest-args-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -946,10 +1047,53 @@ mod tests {
                 },
                 WorkerKind::Ghidra,
             ),
+            (
+                WorkerRequest::InspectApk {
+                    binary_sha256: BinarySha256::digest(b"apk"),
+                    file_size: 1,
+                },
+                WorkerKind::Dex,
+            ),
+            (
+                WorkerRequest::InspectIpa {
+                    binary_sha256: BinarySha256::digest(b"ipa"),
+                    file_size: 1,
+                },
+                WorkerKind::Apple,
+            ),
+            (
+                WorkerRequest::ExtractContainerSlice {
+                    kind: ContainerKind::Apk,
+                    entry_index: 0,
+                    offset: 0,
+                    max_len: 1,
+                },
+                WorkerKind::Dex,
+            ),
+            (
+                WorkerRequest::ExtractContainerSlice {
+                    kind: ContainerKind::Ipa,
+                    entry_index: 0,
+                    offset: 0,
+                    max_len: 1,
+                },
+                WorkerKind::Apple,
+            ),
         ];
         for (r, k) in reqs {
             assert_eq!(WorkerKind::for_request(&r), k);
         }
+        // `parse` zips flags with `ALL`, so `ALL` must be in index order.
+        for (i, k) in WorkerKind::ALL.into_iter().enumerate() {
+            assert_eq!(k.index(), i);
+        }
+        for k in [WorkerKind::Dex, WorkerKind::Apple] {
+            assert_eq!(k.profile(), Some(JailProfile::StrictRust));
+            assert_eq!(k.child_profile(), None);
+            assert_eq!(k.zone(), Zone::Analysis);
+        }
+        assert_eq!(WorkerKind::Dex.name(), "w-dex");
+        assert_eq!(WorkerKind::Apple.name(), "w-apple");
         assert_eq!(WorkerKind::Native.profile(), Some(JailProfile::StrictRust));
         assert_eq!(WorkerKind::Kuna.profile(), None);
         assert_eq!(

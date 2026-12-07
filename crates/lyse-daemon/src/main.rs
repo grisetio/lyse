@@ -54,6 +54,8 @@ OPTIONS:
   --w-native <path>                Path to w-native binary (local-guest backend)
   --w-kuna <path>                  Optional path to w-kuna binary (local-guest backend)
   --w-ghidra <path>                Optional path to w-ghidra binary (local-guest backend)
+  --w-dex <path>                   Optional path to w-dex binary (local-guest backend)
+  --w-apple <path>                 Optional path to w-apple binary (local-guest backend)
   --max-live-vms <n>               Maximum concurrent Zone 2A VMs/sessions (default: 4)
   --vm-idle-secs <n>               Idle eviction timeout in seconds (default: 300)
   --workers <n>                    Daemon worker thread count (default: 4)
@@ -129,6 +131,10 @@ fn run() -> Result<(), (u8, String)> {
     let mut w_kuna_bin: Option<PathBuf> = None;
     #[cfg(any(debug_assertions, feature = "local-guest-test"))]
     let mut w_ghidra_bin: Option<PathBuf> = None;
+    #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+    let mut w_dex_bin: Option<PathBuf> = None;
+    #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+    let mut w_apple_bin: Option<PathBuf> = None;
     let mut max_live_vms: usize = 4;
     let mut vm_idle_secs: u64 = 300;
     let mut workers: usize = 4;
@@ -180,6 +186,10 @@ fn run() -> Result<(), (u8, String)> {
             Long("w-kuna") => w_kuna_bin = Some(PathBuf::from(val(&mut parser)?)),
             #[cfg(any(debug_assertions, feature = "local-guest-test"))]
             Long("w-ghidra") => w_ghidra_bin = Some(PathBuf::from(val(&mut parser)?)),
+            #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+            Long("w-dex") => w_dex_bin = Some(PathBuf::from(val(&mut parser)?)),
+            #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+            Long("w-apple") => w_apple_bin = Some(PathBuf::from(val(&mut parser)?)),
             Long("max-live-vms") => max_live_vms = val_parse(&mut parser)?,
             Long("vm-idle-secs") => vm_idle_secs = val_parse(&mut parser)?,
             Long("workers") => workers = val_parse(&mut parser)?,
@@ -229,6 +239,8 @@ fn run() -> Result<(), (u8, String)> {
             let mut lcfg = LocalGuestConfig::new(sock_dir, guest, native);
             lcfg.w_kuna_bin = w_kuna_bin;
             lcfg.w_ghidra_bin = w_ghidra_bin;
+            lcfg.w_dex_bin = w_dex_bin;
+            lcfg.w_apple_bin = w_apple_bin;
             lcfg.max_live_vms = max_live_vms.max(1);
             lcfg.idle_timeout = Duration::from_secs(vm_idle_secs);
             Arc::new(LocalGuestZone2A::new(lcfg).map_err(|e| (1, e.to_string()))?)

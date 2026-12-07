@@ -28,15 +28,21 @@ use lyse_proto::caps::{
 use lyse_proto::hash::hex_encode;
 use lyse_proto::id::Sha256;
 use lyse_proto::wire::{
-    ErrorCode, TraceSummary, TypedError, WireError, ZONE3_EVIDENCE_ZONE, ZONE3_MAX_TIER,
-    Zone3TraceRequest, Zone3TraceResponse,
+    ErrorCode, TraceBackendKind, TraceSummary, TypedError, WireError, ZONE3_EVIDENCE_ZONE,
+    ZONE3_MAX_TIER, Zone3TraceRequest, Zone3TraceResponse,
 };
-use lyse_trace_dap::{CapturedBlob, DapIo, LaunchConfig, run_trace};
+use lyse_trace_dap::{CapturedBlob, DapIo, LaunchConfig, run_trace_with_hook};
 use lyse_vmm::backends::LibkrunConfig;
 use lyse_vmm::zone3::{
-    ColdEngine, ColdLinuxConfig, ColdLinuxZone3, DapConn, DetonationSpec, FirecrackerConfig,
-    FirecrackerZone3, LumeConfig, LumeZone3, Zone3Backend, Zone3Evidence, Zone3Refusal,
-    Zone3Target, select_backend,
+    AndroidDeviceConfig, AndroidDeviceZone3, AndroidEmuEngine, AndroidEmulatorConfig,
+    AndroidEmulatorZone3, ColdEngine, ColdLinuxConfig, ColdLinuxZone3, DapConn, DetonationSpec,
+    FirecrackerConfig, FirecrackerZone3, GuestArch, IosDeviceConfig, IosDeviceZone3, LumeConfig,
+    LumeZone3, VphoneConfig, VphoneZone3, Zone3Backend, Zone3Evidence, Zone3Refusal, Zone3Target,
+    select_backend,
+};
+use lyse_vmm::zone3_mobile::{
+    valid_adb_serial, valid_android_package_name, valid_apfs_snapshot, valid_avd_name,
+    valid_ios_udid, valid_netns_name, valid_snapshot_name,
 };
 
 use crate::util::{ensure_dir_mode, fill_random, open_immutable_ro};
@@ -113,6 +119,10 @@ pub struct TraceContext {
     pub target: TargetFormatIsa,
     pub image_base: Option<u64>,
     pub blob_dir: PathBuf,
+    /// Optional SHA-256 of the traced native module basename (e.g., JNI `.so` or `.app` binary).
+    pub module_basename_sha256: Option<Sha256>,
+    /// Optional SHA-256 of the expected APK manifest package name (verified by `AndroidDeviceZone3`).
+    pub expected_package_sha256: Option<Sha256>,
 }
 
 /// Why a trace did not produce a summary.
@@ -271,6 +281,36 @@ impl Zone3Service {
             "cold.dap_addr",
             "cold.network",
             "cold.pf_anchor",
+            "vphone.binary",
+            "vphone.vm_dir",
+            "vphone.vphoned_sock",
+            "vphone.apfs_snapshot",
+            "vphone.dap_addr",
+            "vphone.pf_anchor",
+            "ios_device.iproxy_binary",
+            "ios_device.deploy_binary",
+            "ios_device.udid",
+            "ios_device.local_dap_port",
+            "ios_device.remote_dap_port",
+            "ios_device.operator_opt_in",
+            "android_emu.engine",
+            "android_emu.binary",
+            "android_emu.adb_binary",
+            "android_emu.avd_name",
+            "android_emu.snapshot_name",
+            "android_emu.home_dir",
+            "android_emu.instance_num",
+            "android_emu.adb_serial",
+            "android_emu.dap_port",
+            "android_emu.arch",
+            "android_emu.seatbelt_profile",
+            "android_emu.netns",
+            "android_device.adb_binary",
+            "android_device.serial",
+            "android_device.dap_port",
+            "android_device.package_name",
+            "android_device.operator_opt_in",
+            "android_device.arch",
         ];
         let mut kv: Vec<(&str, &str, usize)> = Vec::new();
         for (i, raw) in text.lines().enumerate() {
@@ -322,6 +362,30 @@ impl Zone3Service {
                     Ok(p) if p > 0 => Ok(Some(p)),
                     _ => Err(ProvisionError::BadValue(l)),
                 },
+            }
+        };
+        let port_u16 = |k: &str| -> Result<Option<u16>, ProvisionError> {
+            match get(k) {
+                None => Ok(None),
+                Some((v, l)) => match v.parse::<u16>() {
+                    Ok(p) if p > 0 => Ok(Some(p)),
+                    _ => Err(ProvisionError::BadValue(l)),
+                },
+            }
+        };
+        let opt_in_true = |k: &str| -> Result<(), ProvisionError> {
+            match get(k) {
+                None => Err(ProvisionError::Incomplete),
+                Some(("true", _)) => Ok(()),
+                Some((_, l)) => Err(ProvisionError::BadValue(l)),
+            }
+        };
+        let guest_arch = |k: &str| -> Result<Option<GuestArch>, ProvisionError> {
+            match get(k) {
+                None => Ok(None),
+                Some(("aarch64", _)) => Ok(Some(GuestArch::Aarch64)),
+                Some(("x86_64", _)) => Ok(Some(GuestArch::X86_64)),
+                Some((_, l)) => Err(ProvisionError::BadValue(l)),
             }
         };
         let run_root = state_dir.join(ZONE3_RUN_REL);
@@ -396,11 +460,165 @@ impl Zone3Service {
                 Some((_, l)) => return Err(ProvisionError::BadValue(l)),
                 None => return Err(ProvisionError::Incomplete),
             };
-            let mut cfg = ColdLinuxConfig::new(engine, run_root);
+            let mut cfg = ColdLinuxConfig::new(engine, run_root.clone());
             if let Some(p) = port("cold.vsock_port")? {
                 cfg.vsock_port = p;
             }
             backends.push(Arc::new(ColdLinuxZone3::new(cfg)));
+        }
+
+        if kv.iter().any(|(k, _, _)| k.starts_with("vphone.")) {
+            let (Some(vm_dir), Some((snapshot, snap_line)), Some(dap_addr)) = (
+                path("vphone.vm_dir")?,
+                get("vphone.apfs_snapshot"),
+                addr("vphone.dap_addr")?,
+            ) else {
+                return Err(ProvisionError::Incomplete);
+            };
+            if !valid_apfs_snapshot(snapshot) {
+                return Err(ProvisionError::BadValue(snap_line));
+            }
+            let mut cfg = VphoneConfig::new(vm_dir, snapshot, dap_addr, run_root.clone());
+            if let Some(bin) = path("vphone.binary")? {
+                cfg = cfg.with_binary(bin);
+            }
+            if let Some(sock) = path("vphone.vphoned_sock")? {
+                cfg = cfg.with_vphoned_sock(sock);
+            }
+            if let Some((anchor, anchor_line)) = get("vphone.pf_anchor") {
+                if LumeConfig::valid_pf_anchor(Some(anchor)).is_none() {
+                    return Err(ProvisionError::BadValue(anchor_line));
+                }
+                cfg = cfg.with_pf_anchor(anchor);
+            }
+            backends.push(Arc::new(VphoneZone3::new(cfg)));
+        }
+
+        if kv.iter().any(|(k, _, _)| k.starts_with("ios_device.")) {
+            let (
+                Some((udid, udid_line)),
+                Some(local_dap_port),
+                Some(remote_dap_port),
+                Some(deploy_binary),
+            ) = (
+                get("ios_device.udid"),
+                port_u16("ios_device.local_dap_port")?,
+                port_u16("ios_device.remote_dap_port")?,
+                path("ios_device.deploy_binary")?,
+            )
+            else {
+                return Err(ProvisionError::Incomplete);
+            };
+            if !valid_ios_udid(udid) {
+                return Err(ProvisionError::BadValue(udid_line));
+            }
+            opt_in_true("ios_device.operator_opt_in")?;
+            let mut cfg =
+                IosDeviceConfig::new(udid, local_dap_port, remote_dap_port, run_root.clone())
+                    .with_operator_opt_in(true)
+                    .with_deploy_binary(deploy_binary);
+            if let Some(bin) = path("ios_device.iproxy_binary")? {
+                cfg = cfg.with_iproxy_binary(bin);
+            }
+            backends.push(Arc::new(IosDeviceZone3::new(cfg)));
+        }
+
+        if kv.iter().any(|(k, _, _)| k.starts_with("android_emu.")) {
+            let (Some((serial, serial_line)), Some(dap_port)) = (
+                get("android_emu.adb_serial"),
+                port_u16("android_emu.dap_port")?,
+            ) else {
+                return Err(ProvisionError::Incomplete);
+            };
+            if !valid_adb_serial(serial) {
+                return Err(ProvisionError::BadValue(serial_line));
+            }
+            let binary = path("android_emu.binary")?;
+            let adb_binary = path("android_emu.adb_binary")?;
+            let engine = match get("android_emu.engine") {
+                Some(("avd", _)) => {
+                    let Some((avd_name, avd_line)) = get("android_emu.avd_name") else {
+                        return Err(ProvisionError::Incomplete);
+                    };
+                    if !valid_avd_name(avd_name) {
+                        return Err(ProvisionError::BadValue(avd_line));
+                    }
+                    let snapshot_name = match get("android_emu.snapshot_name") {
+                        None => None,
+                        Some((snap, snap_line)) => {
+                            if !valid_snapshot_name(snap) {
+                                return Err(ProvisionError::BadValue(snap_line));
+                            }
+                            Some(snap.to_string())
+                        }
+                    };
+                    AndroidEmuEngine::Avd {
+                        emulator_binary: binary,
+                        adb_binary,
+                        avd_name: avd_name.to_string(),
+                        snapshot_name,
+                        adb_serial: serial.to_string(),
+                        dap_port,
+                    }
+                }
+                Some(("cuttlefish", _)) => {
+                    let Some(home_dir) = path("android_emu.home_dir")? else {
+                        return Err(ProvisionError::Incomplete);
+                    };
+                    let instance_num = port("android_emu.instance_num")?.unwrap_or(1);
+                    AndroidEmuEngine::Cuttlefish {
+                        cvd_binary: binary,
+                        adb_binary,
+                        home_dir,
+                        instance_num,
+                        adb_serial: serial.to_string(),
+                        dap_port,
+                    }
+                }
+                Some((_, l)) => return Err(ProvisionError::BadValue(l)),
+                None => return Err(ProvisionError::Incomplete),
+            };
+            let mut cfg = AndroidEmulatorConfig::new(engine, run_root.clone());
+            if let Some(arch) = guest_arch("android_emu.arch")? {
+                cfg = cfg.with_arch(arch);
+            }
+            if let Some(sb_profile) = path("android_emu.seatbelt_profile")? {
+                cfg = cfg.with_seatbelt_profile(sb_profile);
+            }
+            if let Some((netns, netns_line)) = get("android_emu.netns") {
+                if !valid_netns_name(netns) {
+                    return Err(ProvisionError::BadValue(netns_line));
+                }
+                cfg = cfg.with_netns(netns);
+            }
+            backends.push(Arc::new(AndroidEmulatorZone3::new(cfg)));
+        }
+
+        if kv.iter().any(|(k, _, _)| k.starts_with("android_device.")) {
+            let (Some((serial, serial_line)), Some(dap_port), Some((pkg, pkg_line))) = (
+                get("android_device.serial"),
+                port_u16("android_device.dap_port")?,
+                get("android_device.package_name"),
+            ) else {
+                return Err(ProvisionError::Incomplete);
+            };
+            if !valid_adb_serial(serial) {
+                return Err(ProvisionError::BadValue(serial_line));
+            }
+            if !valid_android_package_name(pkg) {
+                return Err(ProvisionError::BadValue(pkg_line));
+            }
+            opt_in_true("android_device.operator_opt_in")?;
+            let mut cfg = AndroidDeviceConfig::new(serial, dap_port, run_root)
+                .with_operator_opt_in(true)
+                .with_package_name(pkg);
+            if let Some(bin) = path("android_device.adb_binary")? {
+                cfg = cfg.with_adb_binary(bin);
+            }
+            if let Some(arch) = guest_arch("android_device.arch")? {
+                cfg = cfg.with_arch(arch);
+            }
+            backends.push(Arc::new(AndroidDeviceZone3::new(cfg)));
         }
         Ok(Self::new(backends))
     }
@@ -417,9 +635,28 @@ impl Zone3Service {
             let Some(z3) = Zone3Target::from_format(target) else {
                 continue;
             };
-            if select_backend(&self.backends, z3, lyse_proto::wire::TraceBackendKind::Auto).is_ok()
-            {
-                let test = format!("conformance::{}::run", target.as_str().replace('-', "_"));
+            let selected = select_backend(&self.backends, z3, TraceBackendKind::Auto)
+                .ok()
+                .or_else(|| {
+                    let explicit_device = match target {
+                        TargetFormatIsa::AndroidApk => TraceBackendKind::AndroidDevice,
+                        TargetFormatIsa::IosIpa => TraceBackendKind::IosDevice,
+                        _ => return None,
+                    };
+                    select_backend(&self.backends, z3, explicit_device).ok()
+                });
+            if let Some(backend) = selected {
+                let test = match backend.kind() {
+                    TraceBackendKind::Vphone => "conformance::zone3::vphone".to_string(),
+                    TraceBackendKind::IosDevice => "conformance::zone3::ios_device".to_string(),
+                    TraceBackendKind::AndroidEmulator => {
+                        "conformance::zone3::android_emu".to_string()
+                    }
+                    TraceBackendKind::AndroidDevice => {
+                        "conformance::zone3::android_device".to_string()
+                    }
+                    _ => format!("conformance::{}::run", target.as_str().replace('-', "_")),
+                };
                 let key = CapabilityKey {
                     host,
                     guest: host.default_guest(),
@@ -478,6 +715,7 @@ impl Zone3Service {
             sample_sha256: ctx.sample_sha256,
             target: z3,
             run_id: hex_encode(&id),
+            expected_package_sha256: ctx.expected_package_sha256,
         };
         let mut vm = backend.launch(&spec).map_err(|e| match e {
             lyse_vmm::zone3::Zone3Error::Refused(r) => TraceRefused::Unsupported(r),
@@ -491,21 +729,38 @@ impl Zone3Service {
                 TraceRefused::Error(TypedError::new(ErrorCode::WorkerFailed, detail::CONNECT))
             })?;
         // Re-verify network isolation after the guest VM and its on-link bridge exist,
-        // BEFORE `run_trace` launches the untrusted sample inside the guest.
+        // BEFORE `run_trace_with_hook` launches or resumes the untrusted sample over DAP.
         if let Err(r) = backend.verify_post_launch_isolation() {
             drop(conn);
             let _ = vm.revert();
             drop(vm);
             return Err(TraceRefused::Unsupported(r));
         }
-        let mut launch = LaunchConfig::new(vm.guest_program());
+        let mut launch = match vm.attach_pid() {
+            Some(pid) => LaunchConfig::attach(pid),
+            None => LaunchConfig::new(vm.guest_program()),
+        };
+        launch.module_basename_sha256 = ctx.module_basename_sha256;
         launch.timeout_secs = (req.script.max_wall_ms / 1000).clamp(1, 600);
-        let outcome = run_trace(
+        if launch.validate().is_err() {
+            drop(conn);
+            let _ = vm.revert();
+            drop(vm);
+            return Err(TraceRefused::Error(TypedError::new(
+                ErrorCode::InvalidRequest,
+                detail::SCRIPT,
+            )));
+        }
+        let outcome = run_trace_with_hook(
             DaemonDapConn(conn),
             &req.script,
             &launch,
             ctx.image_base,
             self.capture_cap,
+            || {
+                vm.release_debug_wait()
+                    .map_err(|_| lyse_trace_dap::DapError::Disconnected)
+            },
         )
         .map_err(|_| {
             TraceRefused::Error(TypedError::new(ErrorCode::InvalidRequest, detail::SCRIPT))
@@ -784,6 +1039,8 @@ mod tests {
             target: host_elf(),
             image_base: None,
             blob_dir: PathBuf::from("/nonexistent"),
+            module_basename_sha256: None,
+            expected_package_sha256: None,
         };
         let req = Zone3TraceRequest {
             slice_sha256: SliceSha256::digest(b"s"),
@@ -848,6 +1105,8 @@ mod tests {
             target: host_elf(),
             image_base: Some(0),
             blob_dir: tmp.0.join("ws/blob"),
+            module_basename_sha256: None,
+            expected_package_sha256: None,
         };
         let req = Zone3TraceRequest {
             slice_sha256: SliceSha256::digest(b"\x7fELF fake sample"),
@@ -961,6 +1220,8 @@ mod tests {
             target: host_elf(),
             image_base: Some(0),
             blob_dir: tmp.0.join("ws/blob"),
+            module_basename_sha256: None,
+            expected_package_sha256: None,
         };
         let req = Zone3TraceRequest {
             slice_sha256: SliceSha256::digest(b"\x7fELF fake sample"),
@@ -980,5 +1241,645 @@ mod tests {
         assert_eq!(dirs.len(), 1);
         assert!(!dirs[0].exists());
         assert!(!ctx.blob_dir.exists());
+    }
+
+    #[test]
+    fn provisioning_parses_all_mobile_backends_and_rejects_invalid_configs() {
+        let st = Path::new("/var/lib/lyse");
+
+        let full_mobile = "\
+            vphone.binary=/opt/vphone/vphone-cli\n\
+            vphone.vm_dir=/var/lib/lyse/zone3/vphone\n\
+            vphone.vphoned_sock=/var/lib/lyse/zone3/vphone/vphoned.sock\n\
+            vphone.apfs_snapshot=clean-base-1\n\
+            vphone.dap_addr=192.168.64.30:4711\n\
+            vphone.pf_anchor=com.lyse/zone3-vphone\n\
+            ios_device.iproxy_binary=/opt/homebrew/bin/iproxy\n\
+            ios_device.deploy_binary=/opt/lyse/bin/ios-deploy\n\
+            ios_device.udid=00008110-001234567890ABCD\n\
+            ios_device.local_dap_port=4712\n\
+            ios_device.remote_dap_port=4711\n\
+            ios_device.operator_opt_in=true\n\
+            android_emu.engine=avd\n\
+            android_emu.binary=/opt/android/emulator\n\
+            android_emu.adb_binary=/opt/android/adb\n\
+            android_emu.avd_name=lyse_api34\n\
+            android_emu.snapshot_name=clean_boot\n\
+            android_emu.adb_serial=emulator-5554\n\
+            android_emu.dap_port=4713\n\
+            android_emu.arch=aarch64\n\
+            android_emu.seatbelt_profile=/etc/lyse/android-emu.sb\n\
+            android_emu.netns=lyse-z3-android\n\
+            android_device.adb_binary=/opt/android/adb\n\
+            android_device.serial=R5CR1234ABC\n\
+            android_device.dap_port=4714\n\
+            android_device.package_name=com.example.target\n\
+            android_device.operator_opt_in=true\n\
+            android_device.arch=aarch64\n";
+        let svc = Zone3Service::parse_provisioning(full_mobile, st).unwrap();
+        let kinds: Vec<_> = svc.backends().iter().map(|b| b.kind()).collect();
+        assert_eq!(
+            kinds,
+            [
+                TraceBackendKind::Vphone,
+                TraceBackendKind::IosDevice,
+                TraceBackendKind::AndroidEmulator,
+                TraceBackendKind::AndroidDevice,
+            ]
+        );
+
+        // Cuttlefish android_emu variant parses cleanly with default instance_num=1.
+        let cf = "\
+            android_emu.engine=cuttlefish\n\
+            android_emu.home_dir=/var/lib/lyse/zone3/cvd\n\
+            android_emu.adb_serial=0.0.0.0:6520\n\
+            android_emu.dap_port=4715\n\
+            android_emu.arch=x86_64\n\
+            android_emu.netns=lyse_cvd\n";
+        let svc_cf = Zone3Service::parse_provisioning(cf, st).unwrap();
+        assert_eq!(svc_cf.backends().len(), 1);
+        assert_eq!(
+            svc_cf.backends()[0].kind(),
+            TraceBackendKind::AndroidEmulator
+        );
+
+        // Fail-closed on incomplete, malformed, bad-value, and opt-in=false configs.
+        let bad_cases = [
+            // vphone missing required fields or bad values
+            (
+                "vphone.vm_dir=/var/lib/lyse/vp\n",
+                ProvisionError::Incomplete,
+            ),
+            (
+                "vphone.vm_dir=rel/path\nvphone.apfs_snapshot=snap\nvphone.dap_addr=127.0.0.1:4711\n",
+                ProvisionError::BadValue(1),
+            ),
+            (
+                "vphone.vm_dir=/var/lib/lyse/vp\nvphone.apfs_snapshot=-bad\nvphone.dap_addr=127.0.0.1:4711\n",
+                ProvisionError::BadValue(2),
+            ),
+            (
+                "vphone.vm_dir=/var/lib/lyse/vp\nvphone.apfs_snapshot=snap\nvphone.dap_addr=127.0.0.1:4711\nvphone.pf_anchor=bad anchor!\n",
+                ProvisionError::BadValue(4),
+            ),
+            // ios_device deploy_binary missing or relative, opt-in missing or false, bad UDID, port 0
+            (
+                "ios_device.udid=00008110-001234567890ABCD\nios_device.local_dap_port=4712\nios_device.remote_dap_port=4711\nios_device.operator_opt_in=true\n",
+                ProvisionError::Incomplete,
+            ),
+            (
+                "ios_device.udid=00008110-001234567890ABCD\nios_device.local_dap_port=4712\nios_device.remote_dap_port=4711\nios_device.deploy_binary=rel/deploy\nios_device.operator_opt_in=true\n",
+                ProvisionError::BadValue(4),
+            ),
+            (
+                "ios_device.udid=00008110-001234567890ABCD\nios_device.local_dap_port=4712\nios_device.remote_dap_port=4711\nios_device.deploy_binary=/opt/bin/deploy\n",
+                ProvisionError::Incomplete,
+            ),
+            (
+                "ios_device.udid=00008110-001234567890ABCD\nios_device.local_dap_port=4712\nios_device.remote_dap_port=4711\nios_device.deploy_binary=/opt/bin/deploy\nios_device.operator_opt_in=false\n",
+                ProvisionError::BadValue(5),
+            ),
+            (
+                "ios_device.udid=short\nios_device.local_dap_port=4712\nios_device.remote_dap_port=4711\nios_device.deploy_binary=/opt/bin/deploy\nios_device.operator_opt_in=true\n",
+                ProvisionError::BadValue(1),
+            ),
+            (
+                "ios_device.udid=00008110-001234567890ABCD\nios_device.local_dap_port=0\nios_device.remote_dap_port=4711\nios_device.deploy_binary=/opt/bin/deploy\nios_device.operator_opt_in=true\n",
+                ProvisionError::BadValue(2),
+            ),
+            // android_emu invalid engine, missing avd_name / home_dir, bad arch, instance_num=0, bad pf_anchor / netns
+            (
+                "android_emu.engine=genymotion\nandroid_emu.adb_serial=emulator-5554\nandroid_emu.dap_port=4713\n",
+                ProvisionError::BadValue(1),
+            ),
+            (
+                "android_emu.engine=avd\nandroid_emu.adb_serial=emulator-5554\nandroid_emu.dap_port=4713\n",
+                ProvisionError::Incomplete,
+            ),
+            (
+                "android_emu.engine=cuttlefish\nandroid_emu.adb_serial=0.0.0.0:6520\nandroid_emu.dap_port=4713\n",
+                ProvisionError::Incomplete,
+            ),
+            (
+                "android_emu.engine=cuttlefish\nandroid_emu.home_dir=/var/cvd\nandroid_emu.instance_num=0\nandroid_emu.adb_serial=0.0.0.0:6520\nandroid_emu.dap_port=4713\n",
+                ProvisionError::BadValue(3),
+            ),
+            (
+                "android_emu.engine=avd\nandroid_emu.avd_name=ok_avd\nandroid_emu.adb_serial=emulator-5554\nandroid_emu.dap_port=4713\nandroid_emu.arch=mips\n",
+                ProvisionError::BadValue(5),
+            ),
+            (
+                "android_emu.engine=avd\nandroid_emu.avd_name=ok_avd\nandroid_emu.adb_serial=emulator-5554\nandroid_emu.dap_port=4713\nandroid_emu.seatbelt_profile=rel/profile.sb\n",
+                ProvisionError::BadValue(5),
+            ),
+            (
+                "android_emu.engine=avd\nandroid_emu.avd_name=ok_avd\nandroid_emu.adb_serial=emulator-5554\nandroid_emu.dap_port=4713\nandroid_emu.pf_anchor=com.lyse/old\n",
+                ProvisionError::UnknownKey(5),
+            ),
+            (
+                "android_emu.engine=avd\nandroid_emu.avd_name=ok_avd\nandroid_emu.adb_serial=emulator-5554\nandroid_emu.dap_port=4713\nandroid_emu.netns=../bad\n",
+                ProvisionError::BadValue(5),
+            ),
+            // android_device package_name required, opt-in missing or false, bad package name
+            (
+                "android_device.serial=R5CR1234ABC\nandroid_device.dap_port=4714\nandroid_device.operator_opt_in=true\n",
+                ProvisionError::Incomplete,
+            ),
+            (
+                "android_device.serial=R5CR1234ABC\nandroid_device.dap_port=4714\nandroid_device.package_name=com.example.app\n",
+                ProvisionError::Incomplete,
+            ),
+            (
+                "android_device.serial=R5CR1234ABC\nandroid_device.dap_port=4714\nandroid_device.package_name=com.example.app\nandroid_device.operator_opt_in=false\n",
+                ProvisionError::BadValue(4),
+            ),
+            (
+                "android_device.serial=R5CR1234ABC\nandroid_device.dap_port=4714\nandroid_device.operator_opt_in=true\nandroid_device.package_name=..evil\n",
+                ProvisionError::BadValue(4),
+            ),
+        ];
+        for (text, expected) in bad_cases {
+            assert_eq!(
+                Zone3Service::parse_provisioning(text, st).unwrap_err(),
+                expected,
+                "config: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn augment_caps_marks_only_mobile_targets_and_never_native_formats() {
+        use lyse_vmm::zone3::{DetonationVm, Zone3Error, Zone3Proof};
+
+        #[derive(Debug)]
+        struct ProbeOnlyMobileBackend {
+            kind: TraceBackendKind,
+            arch: GuestArch,
+        }
+
+        impl Zone3Backend for ProbeOnlyMobileBackend {
+            fn kind(&self) -> TraceBackendKind {
+                self.kind
+            }
+            fn supports(&self, target: Zone3Target) -> bool {
+                match self.kind {
+                    TraceBackendKind::Vphone | TraceBackendKind::IosDevice => {
+                        matches!(target, Zone3Target::IosApp(GuestArch::Aarch64))
+                    }
+                    TraceBackendKind::AndroidEmulator | TraceBackendKind::AndroidDevice => {
+                        match target {
+                            Zone3Target::AndroidApk(None) => true,
+                            Zone3Target::AndroidApk(Some(a)) => a == self.arch,
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            fn probe(&self) -> Result<Zone3Proof, Zone3Refusal> {
+                Ok(Zone3Proof {
+                    backend: self.kind,
+                    tool: PathBuf::from("/mock-mobile"),
+                    evidence: Zone3Evidence::new(),
+                })
+            }
+            fn launch(&self, _spec: &DetonationSpec) -> Result<DetonationVm, Zone3Error> {
+                Err(Zone3Error::ToolFailed(0))
+            }
+        }
+
+        let host_arch = GuestArch::host().unwrap();
+        let host = match host_arch {
+            GuestArch::Aarch64 => HostOsIsa::MacosArm64,
+            GuestArch::X86_64 => HostOsIsa::LinuxX86_64,
+        };
+        let base = CapabilityMatrix::wave1_default();
+
+        for (kind, target, expected_test) in [
+            (
+                TraceBackendKind::Vphone,
+                TargetFormatIsa::IosIpa,
+                "conformance::zone3::vphone",
+            ),
+            (
+                TraceBackendKind::IosDevice,
+                TargetFormatIsa::IosIpa,
+                "conformance::zone3::ios_device",
+            ),
+            (
+                TraceBackendKind::AndroidEmulator,
+                TargetFormatIsa::AndroidApk,
+                "conformance::zone3::android_emu",
+            ),
+            (
+                TraceBackendKind::AndroidDevice,
+                TargetFormatIsa::AndroidApk,
+                "conformance::zone3::android_device",
+            ),
+        ] {
+            let svc = Zone3Service::new(vec![Arc::new(ProbeOnlyMobileBackend {
+                kind,
+                arch: host_arch,
+            })]);
+            let caps = svc.augment_caps(&base, host);
+            let cell = caps.lookup(CapabilityKey {
+                host,
+                guest: host.default_guest(),
+                target,
+                op: Operation::Run,
+            });
+            assert_eq!(cell.level, SupportLevel::Supported, "{kind:?} {target:?}");
+            assert_eq!(
+                cell.conformance_test.as_deref(),
+                Some(expected_test),
+                "{kind:?}"
+            );
+
+            // S8: provisioning only a mobile backend MUST NOT mark any native ELF or Mach-O
+            // `Run` cell supported.
+            for native_target in [
+                TargetFormatIsa::ElfX86_64,
+                TargetFormatIsa::ElfAarch64,
+                TargetFormatIsa::MachoArm64,
+                TargetFormatIsa::MachoArm64e,
+                TargetFormatIsa::MachoX86_64,
+            ] {
+                let native_cell = caps.lookup(CapabilityKey {
+                    host,
+                    guest: host.default_guest(),
+                    target: native_target,
+                    op: Operation::Run,
+                });
+                assert_eq!(
+                    native_cell.level,
+                    SupportLevel::Unsupported,
+                    "{kind:?} must not mark {native_target:?} Run supported"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn attach_pid_backend_sends_dap_attach_instead_of_launch() {
+        use lyse_trace_dap::dap::{FrameDecoder, Json, encode_frame, parse_json};
+        use lyse_vmm::zone3::{DapEndpoint, DetonationVm, RevertStep, Zone3Error, Zone3Proof};
+        use std::os::unix::net::UnixListener;
+        use std::sync::Mutex;
+        use std::thread;
+
+        use std::sync::atomic::AtomicBool;
+
+        #[derive(Debug, Default)]
+        struct AttachReport {
+            commands: Vec<String>,
+            attached_pid: Option<u64>,
+            attached_program: Option<String>,
+            attached_stop_on_entry: Option<bool>,
+        }
+
+        fn spawn_attach_dap_adapter(listener: UnixListener) -> thread::JoinHandle<AttachReport> {
+            thread::spawn(move || {
+                let mut report = AttachReport::default();
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return report;
+                };
+                let mut dec = FrameDecoder::new();
+                let mut buf = [0u8; 4096];
+                let mut seq = 1i64;
+                let mut pending_attach_seq: Option<i64> = None;
+                let mut attach_stop_on_entry = false;
+
+                let send_msg = |s: &mut std::os::unix::net::UnixStream,
+                                seq_ref: &mut i64,
+                                mut fields: Vec<(String, Json)>| {
+                    fields.insert(0, ("seq".into(), Json::int(*seq_ref)));
+                    *seq_ref += 1;
+                    let frame = encode_frame(&Json::Obj(fields)).unwrap();
+                    let _ = s.write_all(&frame);
+                    let _ = s.flush();
+                };
+
+                loop {
+                    let body = match dec.next_frame() {
+                        Ok(Some(b)) => b,
+                        Ok(None) => match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => return report,
+                            Ok(n) => {
+                                dec.push(&buf[..n]);
+                                continue;
+                            }
+                        },
+                        Err(_) => return report,
+                    };
+                    let Ok(msg) = parse_json(&body) else {
+                        return report;
+                    };
+                    let req_seq = msg.get("seq").and_then(Json::as_i64).unwrap_or(0);
+                    let cmd = msg
+                        .get("command")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let args = msg.get("arguments").cloned().unwrap_or(Json::Null);
+                    report.commands.push(cmd.clone());
+
+                    match cmd.as_str() {
+                        "initialize" => {
+                            send_msg(
+                                &mut stream,
+                                &mut seq,
+                                vec![
+                                    ("type".into(), Json::str("response")),
+                                    ("request_seq".into(), Json::int(req_seq)),
+                                    ("command".into(), Json::str("initialize")),
+                                    ("success".into(), Json::Bool(true)),
+                                    (
+                                        "body".into(),
+                                        Json::obj([
+                                            ("supportsConfigurationDoneRequest", Json::Bool(true)),
+                                            ("supportsTerminateRequest", Json::Bool(true)),
+                                        ]),
+                                    ),
+                                ],
+                            );
+                        }
+                        "attach" => {
+                            report.attached_pid = args.get("pid").and_then(Json::as_u64);
+                            report.attached_program =
+                                args.get("program").and_then(Json::as_str).map(String::from);
+                            report.attached_stop_on_entry =
+                                args.get("stopOnEntry").and_then(Json::as_bool);
+                            assert_eq!(
+                                report.attached_stop_on_entry,
+                                Some(true),
+                                "DAP attach must pass stopOnEntry == true"
+                            );
+                            assert!(
+                                report.attached_program.is_none(),
+                                "DAP attach must omit program, got {:?}",
+                                report.attached_program
+                            );
+                            attach_stop_on_entry = report.attached_stop_on_entry == Some(true);
+                            pending_attach_seq = Some(req_seq);
+                            send_msg(
+                                &mut stream,
+                                &mut seq,
+                                vec![
+                                    ("type".into(), Json::str("event")),
+                                    ("event".into(), Json::str("initialized")),
+                                    ("body".into(), Json::obj([])),
+                                ],
+                            );
+                        }
+                        "configurationDone" => {
+                            send_msg(
+                                &mut stream,
+                                &mut seq,
+                                vec![
+                                    ("type".into(), Json::str("response")),
+                                    ("request_seq".into(), Json::int(req_seq)),
+                                    ("command".into(), Json::str("configurationDone")),
+                                    ("success".into(), Json::Bool(true)),
+                                ],
+                            );
+                            if let Some(aseq) = pending_attach_seq.take() {
+                                send_msg(
+                                    &mut stream,
+                                    &mut seq,
+                                    vec![
+                                        ("type".into(), Json::str("response")),
+                                        ("request_seq".into(), Json::int(aseq)),
+                                        ("command".into(), Json::str("attach")),
+                                        ("success".into(), Json::Bool(true)),
+                                    ],
+                                );
+                            }
+                            if attach_stop_on_entry {
+                                send_msg(
+                                    &mut stream,
+                                    &mut seq,
+                                    vec![
+                                        ("type".into(), Json::str("event")),
+                                        ("event".into(), Json::str("stopped")),
+                                        (
+                                            "body".into(),
+                                            Json::obj([
+                                                ("reason", Json::str("entry")),
+                                                ("threadId", Json::int(1)),
+                                            ]),
+                                        ),
+                                    ],
+                                );
+                            }
+                        }
+                        "stackTrace" => {
+                            send_msg(
+                                &mut stream,
+                                &mut seq,
+                                vec![
+                                    ("type".into(), Json::str("response")),
+                                    ("request_seq".into(), Json::int(req_seq)),
+                                    ("command".into(), Json::str("stackTrace")),
+                                    ("success".into(), Json::Bool(true)),
+                                    (
+                                        "body".into(),
+                                        Json::obj([(
+                                            "stackFrames",
+                                            Json::Arr(vec![Json::obj([
+                                                ("id", Json::int(1)),
+                                                ("name", Json::str("main")),
+                                                (
+                                                    "instructionPointerReference",
+                                                    Json::str("0x1000"),
+                                                ),
+                                                ("line", Json::int(0)),
+                                                ("column", Json::int(0)),
+                                            ])]),
+                                        )]),
+                                    ),
+                                ],
+                            );
+                        }
+                        "continue" => {
+                            send_msg(
+                                &mut stream,
+                                &mut seq,
+                                vec![
+                                    ("type".into(), Json::str("response")),
+                                    ("request_seq".into(), Json::int(req_seq)),
+                                    ("command".into(), Json::str("continue")),
+                                    ("success".into(), Json::Bool(true)),
+                                    (
+                                        "body".into(),
+                                        Json::obj([("allThreadsContinued", Json::Bool(true))]),
+                                    ),
+                                ],
+                            );
+                            send_msg(
+                                &mut stream,
+                                &mut seq,
+                                vec![
+                                    ("type".into(), Json::str("event")),
+                                    ("event".into(), Json::str("exited")),
+                                    ("body".into(), Json::obj([("exitCode", Json::int(0))])),
+                                ],
+                            );
+                            send_msg(
+                                &mut stream,
+                                &mut seq,
+                                vec![
+                                    ("type".into(), Json::str("event")),
+                                    ("event".into(), Json::str("terminated")),
+                                    ("body".into(), Json::obj([])),
+                                ],
+                            );
+                        }
+                        "disconnect" => {
+                            send_msg(
+                                &mut stream,
+                                &mut seq,
+                                vec![
+                                    ("type".into(), Json::str("response")),
+                                    ("request_seq".into(), Json::int(req_seq)),
+                                    ("command".into(), Json::str("disconnect")),
+                                    ("success".into(), Json::Bool(true)),
+                                ],
+                            );
+                            return report;
+                        }
+                        other => {
+                            send_msg(
+                                &mut stream,
+                                &mut seq,
+                                vec![
+                                    ("type".into(), Json::str("response")),
+                                    ("request_seq".into(), Json::int(req_seq)),
+                                    ("command".into(), Json::str(other)),
+                                    ("success".into(), Json::Bool(false)),
+                                ],
+                            );
+                        }
+                    }
+                }
+            })
+        }
+
+        #[derive(Debug)]
+        struct AttachBackend {
+            root: PathBuf,
+            handle: Mutex<Option<thread::JoinHandle<AttachReport>>>,
+            launched_dir: Mutex<Option<PathBuf>>,
+            hook_ran: Arc<AtomicBool>,
+        }
+
+        impl Zone3Backend for AttachBackend {
+            fn kind(&self) -> TraceBackendKind {
+                TraceBackendKind::AndroidEmulator
+            }
+            fn supports(&self, t: Zone3Target) -> bool {
+                matches!(t, Zone3Target::AndroidApk(_))
+            }
+            fn probe(&self) -> Result<Zone3Proof, Zone3Refusal> {
+                Ok(Zone3Proof {
+                    backend: TraceBackendKind::AndroidEmulator,
+                    tool: PathBuf::from("/mock-emu"),
+                    evidence: Zone3Evidence::new(),
+                })
+            }
+            fn launch(&self, spec: &DetonationSpec) -> Result<DetonationVm, Zone3Error> {
+                let dir = self.root.join(&spec.run_id[..8]);
+                fs::create_dir_all(&dir).unwrap();
+                let sock = dir.join("dap.sock");
+                let listener = UnixListener::bind(&sock).unwrap();
+                *self.handle.lock().unwrap() = Some(spawn_attach_dap_adapter(listener));
+                *self.launched_dir.lock().unwrap() = Some(dir.clone());
+                let flag = Arc::clone(&self.hook_ran);
+                Ok(DetonationVm::new(
+                    TraceBackendKind::AndroidEmulator,
+                    DapEndpoint::Unix(sock),
+                    String::new(),
+                )
+                .with_attach_pid(7777)
+                .with_post_attach_hook(move || {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+                .with_revert(RevertStep::RemoveDir(dir)))
+            }
+        }
+
+        let tmp = Tmp::new("attach");
+        let apk = tmp.0.join("app.apk");
+        fs::write(&apk, b"PK\x03\x04apk").unwrap();
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let backend = Arc::new(AttachBackend {
+            root: tmp.0.join("vms"),
+            handle: Mutex::new(None),
+            launched_dir: Mutex::new(None),
+            hook_ran: Arc::clone(&hook_ran),
+        });
+        let svc = Zone3Service::new(vec![backend.clone() as Arc<dyn Zone3Backend>])
+            .with_dap_connect_timeout(Duration::from_secs(5));
+        let ctx = TraceContext {
+            sample_path: apk,
+            sample_sha256: Sha256::digest(b"PK\x03\x04apk"),
+            target: TargetFormatIsa::AndroidApk,
+            image_base: None,
+            blob_dir: tmp.0.join("ws/blob"),
+            module_basename_sha256: None,
+            expected_package_sha256: None,
+        };
+        let req = Zone3TraceRequest {
+            slice_sha256: SliceSha256::digest(b"PK\x03\x04apk"),
+            backend: TraceBackendKind::AndroidEmulator,
+            script: TraceScript {
+                stop_on_entry: true,
+                breakpoints: Vec::new(),
+                max_stops: 4,
+                max_wall_ms: 5_000,
+                mem_probes: Vec::new(),
+                max_reg_snapshots: 0,
+            },
+            wait: true,
+        };
+        let resp = svc.run(&ctx, &req).unwrap();
+        assert_eq!(resp.summary.backend, TraceBackendKind::AndroidEmulator);
+        assert_eq!(resp.summary.end, TraceEndReason::Exited);
+        assert_eq!(resp.summary.exit_code, Some(0));
+        assert!(
+            hook_ran.load(Ordering::SeqCst),
+            "post-attach debug-wait hook must run via run_trace_with_hook"
+        );
+
+        let report = backend
+            .handle
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(
+            report.commands.iter().any(|c| c == "attach"),
+            "expected DAP attach command, got {:?}",
+            report.commands
+        );
+        assert!(
+            !report.commands.iter().any(|c| c == "launch"),
+            "DAP launch must NOT be sent when attach_pid is set: {:?}",
+            report.commands
+        );
+        assert_eq!(report.attached_pid, Some(7777));
+        assert_eq!(report.attached_program, None);
+        assert_eq!(report.attached_stop_on_entry, Some(true));
+        assert!(
+            !backend
+                .launched_dir
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .exists()
+        );
     }
 }

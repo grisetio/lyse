@@ -32,7 +32,10 @@ use object::{
 use crate::demangle::{
     CompositeDemangler, canonical_sym_handle, is_known_noreturn, match_safe_token,
 };
-use crate::macho_cleanroom::{CodeSignatureInfo, MachoCleanroomFacts, parse_macho_cleanroom};
+use crate::macho_cleanroom::{
+    CodeSignatureInfo, MachoCleanroomFacts, check_macho_not_fairplay_encrypted,
+    parse_macho_cleanroom,
+};
 use crate::slice::classify_thin_slice;
 
 /// Typed packer / obfuscation heuristic flags (zero raw section names).
@@ -122,13 +125,15 @@ impl T0Output {
 /// Map Wave 1 [`TargetFormatIsa`] to [`lyse_disasm::Isa`].
 pub fn isa_for_format(format: TargetFormatIsa) -> Result<Isa, TypedError> {
     match format {
-        TargetFormatIsa::ElfX86_64
-        | TargetFormatIsa::MachoX86_64
-        | TargetFormatIsa::PeX86_64 => Ok(Isa::X86_64),
+        TargetFormatIsa::ElfX86_64 | TargetFormatIsa::MachoX86_64 | TargetFormatIsa::PeX86_64 => {
+            Ok(Isa::X86_64)
+        }
         TargetFormatIsa::ElfAarch64
         | TargetFormatIsa::MachoArm64
         | TargetFormatIsa::MachoArm64e => Ok(Isa::Aarch64),
-        TargetFormatIsa::Other => Err(TypedError::new(ErrorCode::Unsupported, 100)),
+        TargetFormatIsa::Other | TargetFormatIsa::AndroidApk | TargetFormatIsa::IosIpa => {
+            Err(TypedError::new(ErrorCode::Unsupported, 100))
+        }
     }
 }
 
@@ -324,9 +329,9 @@ fn extract_segments_from_sections(file: &File<'_>, slice_offset: u64, segs: &mut
         let perms = section_perms(&sec);
         let kind = match sec.kind() {
             SectionKind::Text => SegKind::Code,
-            SectionKind::ReadOnlyData | SectionKind::ReadOnlyString | SectionKind::ReadOnlyDataWithRel => {
-                SegKind::RoData
-            }
+            SectionKind::ReadOnlyData
+            | SectionKind::ReadOnlyString
+            | SectionKind::ReadOnlyDataWithRel => SegKind::RoData,
             SectionKind::UninitializedData | SectionKind::UninitializedTls => SegKind::Bss,
             SectionKind::Data | SectionKind::Tls => SegKind::Data,
             _ => classify_seg_kind(perms, file_size, mem_size),
@@ -400,7 +405,9 @@ fn is_executable_section(sec: &object::Section<'_, '_>, name: &str) -> bool {
     }
     match sec.flags() {
         SectionFlags::Elf { sh_flags, .. } => (sh_flags.0 & SHF_EXECINSTR.0) != 0,
-        SectionFlags::Coff { characteristics } => (characteristics.0 & IMAGE_SCN_MEM_EXECUTE.0) != 0,
+        SectionFlags::Coff { characteristics } => {
+            (characteristics.0 & IMAGE_SCN_MEM_EXECUTE.0) != 0
+        }
         SectionFlags::MachO { flags, .. } => {
             // S_ATTR_PURE_INSTRUCTIONS (0x8000_0000) | S_ATTR_SOME_INSTRUCTIONS (0x0000_0400)
             (flags.0 & 0x8000_0400) != 0
@@ -588,9 +595,8 @@ fn extract_eh_frame_seeds(file: &File<'_>, text_va: Option<u64>, seeds: &mut Vec
         match entries.next() {
             Ok(Some(CieOrFde::Cie(_))) => {}
             Ok(Some(CieOrFde::Fde(partial))) => {
-                if let Ok(fde) = partial.parse(|_, bases, off| {
-                    eh_frame.cie_from_offset(bases, off)
-                }) {
+                if let Ok(fde) = partial.parse(|_, bases, off| eh_frame.cie_from_offset(bases, off))
+                {
                     let start = fde.initial_address();
                     if start != 0 {
                         seeds.push(Seed {
@@ -753,8 +759,7 @@ fn resolve_stub_imports(
                     let mut jump_insn = insn.clone();
                     let mut consumed = usize::from(insn.len);
                     // Handle CET `endbr64` (`f3 0f 1e fa`) followed by `jmp [rip + disp]`.
-                    if bytes[off..].starts_with(&[0xF3, 0x0F, 0x1E, 0xFA])
-                        && off + 4 < bytes.len()
+                    if bytes[off..].starts_with(&[0xF3, 0x0F, 0x1E, 0xFA]) && off + 4 < bytes.len()
                     {
                         let next = dec.decode(stub_va + 4, &bytes[off + 4..]);
                         if next.flow == lyse_disasm::FlowKind::IndirectBranch {
@@ -795,6 +800,13 @@ fn resolve_stub_imports(
 /// Run T0 Fast Indexing on a single thin binary slice.
 pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, TypedError> {
     let format = classify_thin_slice(slice_bytes)?;
+    if matches!(
+        format,
+        TargetFormatIsa::MachoX86_64 | TargetFormatIsa::MachoArm64 | TargetFormatIsa::MachoArm64e
+    ) {
+        // Defense in depth: `AnalyzeT0T1` may be called without a prior `SliceScan`.
+        check_macho_not_fairplay_encrypted(slice_bytes)?;
+    }
     let isa = isa_for_format(format)?;
     let file =
         File::parse(slice_bytes).map_err(|_| TypedError::new(ErrorCode::ValidationFailed, 10))?;
@@ -821,7 +833,9 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
 
     for seg in &segs {
         if (seg.perms & 0x6) == 0x6 {
-            metadata.packer_flags.insert(PackerFlag::WritableExecutableSegment);
+            metadata
+                .packer_flags
+                .insert(PackerFlag::WritableExecutableSegment);
         }
     }
 
@@ -836,7 +850,9 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
             continue;
         };
         let file_start = file_off as usize;
-        let file_end = file_start.saturating_add(file_size as usize).min(slice_bytes.len());
+        let file_end = file_start
+            .saturating_add(file_size as usize)
+            .min(slice_bytes.len());
         let sec_bytes = &slice_bytes[file_start..file_end];
 
         if is_executable_section(&sec, name) {
@@ -867,7 +883,13 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
         }
 
         if is_string_scan_section(&sec, name) && !sec_bytes.is_empty() && strs.len() < MAX_STRS {
-            scan_strings_in_region(sec_bytes, sec.address(), file_off, &mut strs, &mut str_by_va);
+            scan_strings_in_region(
+                sec_bytes,
+                sec.address(),
+                file_off,
+                &mut strs,
+                &mut str_by_va,
+            );
         }
 
         // Section relocations.

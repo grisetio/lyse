@@ -2,9 +2,10 @@
 
 //! Minimal clean-room Mach-O reader for the Apple metadata workers.
 //!
-//! It reads thin and fat headers, `LC_SEGMENT`/`LC_SEGMENT_64` sections, and
-//! `LC_CODE_SIGNATURE`, and maps virtual addresses to file offsets. Section
-//! and segment names are compared inside the worker and never reported.
+//! It reads thin and fat headers, `LC_SEGMENT`/`LC_SEGMENT_64` sections,
+//! `LC_CODE_SIGNATURE`, and `LC_ENCRYPTION_INFO`/`LC_ENCRYPTION_INFO_64`, and
+//! maps virtual addresses to file offsets. Section and segment names are
+//! compared inside the worker and never reported.
 
 pub const MH_MAGIC: u32 = 0xfeed_face;
 pub const MH_MAGIC_64: u32 = 0xfeed_facf;
@@ -13,6 +14,8 @@ pub const FAT_MAGIC_64: u32 = 0xcafe_babf;
 pub const LC_SEGMENT: u32 = 0x1;
 pub const LC_SEGMENT_64: u32 = 0x19;
 pub const LC_CODE_SIGNATURE: u32 = 0x1d;
+pub const LC_ENCRYPTION_INFO: u32 = 0x21;
+pub const LC_ENCRYPTION_INFO_64: u32 = 0x2c;
 pub const MAX_SLICES: usize = 16;
 pub const MAX_COMMANDS: usize = 4096;
 pub const MAX_SECTIONS: usize = 4096;
@@ -60,6 +63,22 @@ pub struct Segment {
     pub is_text: bool,
 }
 
+/// `LC_ENCRYPTION_INFO` or `LC_ENCRYPTION_INFO_64`. A nonzero `cryptid`
+/// means the `cryptoff..cryptoff + cryptsize` range is FairPlay ciphertext.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncryptionInfo {
+    pub cryptoff: u32,
+    pub cryptsize: u32,
+    pub cryptid: u32,
+    pub is64: bool,
+}
+
+impl EncryptionInfo {
+    pub const fn is_encrypted(&self) -> bool {
+        self.cryptid != 0
+    }
+}
+
 /// One thin Mach-O image inside a file.
 #[derive(Debug, Clone)]
 pub struct Image<'a> {
@@ -69,11 +88,15 @@ pub struct Image<'a> {
     pub is64: bool,
     pub big_endian: bool,
     pub cputype: u32,
+    pub cpusubtype: u32,
     pub filetype: u32,
     pub sections: Vec<Section>,
     pub segments: Vec<Segment>,
     /// `(dataoff, datasize)` of `LC_CODE_SIGNATURE`, slice-relative.
     pub code_signature: Option<(u32, u32)>,
+    /// Encryption command. When several are present, one with a nonzero
+    /// `cryptid` wins, so a decoy duplicate cannot hide encryption.
+    pub encryption_info: Option<EncryptionInfo>,
 }
 
 pub fn u32_at(b: &[u8], off: usize, be: bool) -> Option<u32> {
@@ -153,6 +176,7 @@ pub fn thin(data: &[u8], base: u64) -> Result<Image<'_>, MachoError> {
     };
     let rd = |o: usize| u32_at(data, o, be).ok_or(MachoError::Truncated);
     let cputype = rd(4)?;
+    let cpusubtype = rd(8)?;
     let filetype = rd(12)?;
     let ncmds = rd(16)? as usize;
     if ncmds > MAX_COMMANDS {
@@ -164,10 +188,12 @@ pub fn thin(data: &[u8], base: u64) -> Result<Image<'_>, MachoError> {
         is64,
         big_endian: be,
         cputype,
+        cpusubtype,
         filetype,
         sections: Vec::new(),
         segments: Vec::new(),
         code_signature: None,
+        encryption_info: None,
     };
     let mut off = if is64 { 32 } else { 28 };
     for _ in 0..ncmds {
@@ -225,6 +251,23 @@ pub fn thin(data: &[u8], base: u64) -> Result<Image<'_>, MachoError> {
                 }
             }
             LC_CODE_SIGNATURE => img.code_signature = Some((rd(off + 8)?, rd(off + 12)?)),
+            LC_ENCRYPTION_INFO | LC_ENCRYPTION_INFO_64 => {
+                let is64 = cmd == LC_ENCRYPTION_INFO_64;
+                // A command too short to hold `cryptid` cannot be shown to be
+                // plaintext, so the image is rejected rather than read as clear.
+                if size < if is64 { 24 } else { 20 } {
+                    return Err(MachoError::Truncated);
+                }
+                let info = EncryptionInfo {
+                    cryptoff: rd(off + 8)?,
+                    cryptsize: rd(off + 12)?,
+                    cryptid: rd(off + 16)?,
+                    is64,
+                };
+                if img.encryption_info.is_none_or(|e| !e.is_encrypted()) {
+                    img.encryption_info = Some(info);
+                }
+            }
             _ => {}
         }
         off += size;
@@ -322,10 +365,110 @@ impl<'a> Image<'a> {
     }
 }
 
+/// Fixture helpers that edit synthetic images in place (tests only).
+#[doc(hidden)]
+pub mod testutil {
+    /// Append a load command to a little-endian 64-bit image whose command
+    /// area has zero padding after it (as [`crate::fixture::macho64`] leaves).
+    pub fn push_load_command(m: &mut [u8], cmd: &[u8]) {
+        let rd = |m: &[u8], o: usize| u32::from_le_bytes(m[o..o + 4].try_into().unwrap());
+        let ncmds = rd(m, 16);
+        let sizeofcmds = rd(m, 20) as usize;
+        let at = 32 + sizeofcmds;
+        assert!(m[at..at + cmd.len()].iter().all(|&b| b == 0));
+        m[at..at + cmd.len()].copy_from_slice(cmd);
+        m[16..20].copy_from_slice(&(ncmds + 1).to_le_bytes());
+        m[20..24].copy_from_slice(&((sizeofcmds + cmd.len()) as u32).to_le_bytes());
+    }
+
+    /// An encryption load command with the given `cryptid`.
+    pub fn encryption_command(is64: bool, cryptid: u32) -> Vec<u8> {
+        let (cmd, size) = if is64 {
+            (super::LC_ENCRYPTION_INFO_64, 24u32)
+        } else {
+            (super::LC_ENCRYPTION_INFO, 20u32)
+        };
+        let mut c = Vec::new();
+        for v in [cmd, size, 0x4000, 0x1000, cryptid] {
+            c.extend_from_slice(&v.to_le_bytes());
+        }
+        if is64 {
+            c.extend_from_slice(&0u32.to_le_bytes());
+        }
+        c
+    }
+
+    /// Append `sig` 16-byte aligned and reference it with `LC_CODE_SIGNATURE`.
+    pub fn append_code_signature(m: &mut Vec<u8>, sig: &[u8]) {
+        let off = m.len().div_ceil(16) * 16;
+        m.resize(off, 0);
+        m.extend_from_slice(sig);
+        let mut c = Vec::new();
+        for v in [super::LC_CODE_SIGNATURE, 16, off as u32, sig.len() as u32] {
+            c.extend_from_slice(&v.to_le_bytes());
+        }
+        push_load_command(m, &c);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::testutil::{encryption_command, push_load_command};
     use super::*;
     use crate::fixture::{Sect, macho64};
+
+    fn plain() -> Vec<u8> {
+        macho64(
+            &[Sect::new(
+                b"__TEXT",
+                b"__text",
+                0x1_0000_1000,
+                &[0xc0, 0x03, 0x5f, 0xd6],
+            )],
+            None,
+        )
+    }
+
+    #[test]
+    fn reads_encryption_info() {
+        let img = plain();
+        let imgs = images(&img).unwrap();
+        assert_eq!(imgs[0].encryption_info, None);
+        assert_eq!(imgs[0].cpusubtype, 0);
+
+        for (is64, cryptid) in [(true, 0), (true, 1), (false, 0), (false, 7)] {
+            let mut m = plain();
+            push_load_command(&mut m, &encryption_command(is64, cryptid));
+            let e = thin(&m, 0).unwrap().encryption_info.unwrap();
+            assert_eq!(
+                e,
+                EncryptionInfo {
+                    cryptoff: 0x4000,
+                    cryptsize: 0x1000,
+                    cryptid,
+                    is64
+                }
+            );
+            assert_eq!(e.is_encrypted(), cryptid != 0);
+        }
+
+        // A plaintext decoy before or after the real command cannot hide it.
+        for order in [[0, 1], [1, 0]] {
+            let mut m = plain();
+            for id in order {
+                push_load_command(&mut m, &encryption_command(true, id));
+            }
+            assert_eq!(thin(&m, 0).unwrap().encryption_info.unwrap().cryptid, 1);
+        }
+
+        // A command too short to carry `cryptid` is rejected.
+        let mut m = plain();
+        let mut short = encryption_command(true, 1);
+        short[4..8].copy_from_slice(&16u32.to_le_bytes());
+        short.truncate(16);
+        push_load_command(&mut m, &short);
+        assert_eq!(thin(&m, 0).unwrap_err(), MachoError::Truncated);
+    }
 
     #[test]
     fn reads_thin_and_fat_images() {

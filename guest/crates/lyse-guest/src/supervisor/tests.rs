@@ -18,8 +18,8 @@ use lyse_proto::id::{BinarySha256, FnContentHash, FnHashAlg, FnId, Sha256, Slice
 use lyse_proto::manifest::RenderEngine;
 use lyse_proto::token::{Keyword, Token};
 use lyse_proto::wire::{
-    ErrorCode, MAX_FRAME_LEN, MechCheckResult, SliceRecord, T0T1Facts, TypedError, TypedVerdict,
-    WireCodec, WorkerRequest, WorkerResponse, write_frame,
+    ContainerKind, ErrorCode, MAX_FRAME_LEN, MechCheckResult, MobileContainerFacts, SliceRecord,
+    T0T1Facts, TypedError, TypedVerdict, WireCodec, WorkerRequest, WorkerResponse, write_frame,
 };
 
 use super::*;
@@ -113,6 +113,60 @@ fn verify(nonce: [u8; 32]) -> WorkerRequest {
         }),
         min_block_coverage_bps: 9000,
         max_cases: 1024,
+    }
+}
+
+fn inspect_apk() -> WorkerRequest {
+    WorkerRequest::InspectApk {
+        binary_sha256: BinarySha256::digest(b"apk"),
+        file_size: 8192,
+    }
+}
+
+fn inspect_ipa() -> WorkerRequest {
+    WorkerRequest::InspectIpa {
+        binary_sha256: BinarySha256::digest(b"ipa"),
+        file_size: 8192,
+    }
+}
+
+fn extract(kind: ContainerKind, max_len: u32) -> WorkerRequest {
+    WorkerRequest::ExtractContainerSlice {
+        kind,
+        entry_index: 2,
+        offset: 0,
+        max_len,
+    }
+}
+
+fn mobile(kind: ContainerKind) -> WorkerResponse {
+    WorkerResponse::MobileContainerResult(Box::new(MobileContainerFacts {
+        kind,
+        entry_count: 3,
+        badpack_flags: 0,
+        signing_scheme_mask: 0,
+        dex_count: u32::from(kind == ContainerKind::Apk),
+        dex_class_count: 0,
+        dex_method_count: 0,
+        axml_permission_count: 0,
+        axml_component_count: 0,
+        arsc_entry_count: 0,
+        info_plist_present: kind == ContainerKind::Ipa,
+        entitlements_count: 0,
+        objc_class_count: 0,
+        objc_method_count: 0,
+        swift_type_count: 0,
+        code_sig_flags: 0,
+        fact_handles: vec![],
+        package_name_sha256: None,
+        embedded_slices: vec![],
+    }))
+}
+
+fn chunk(len: usize, eof: bool) -> WorkerResponse {
+    WorkerResponse::SliceChunk {
+        bytes: vec![0x5a; len],
+        eof,
     }
 }
 
@@ -493,7 +547,7 @@ exec sleep 30
     assert_no_canary(&seen);
 }
 
-/// Run one request against a single `w-native`/`w-kuna` mock.
+/// Run one request against a single mock serving every Zone 2A worker kind.
 fn one_shot(body: &str, resp: Option<&WorkerResponse>, req: &WorkerRequest) -> WorkerResponse {
     let tmp = TempDir::new("one");
     let m = Mock::new(tmp.path(), "w", body);
@@ -501,9 +555,11 @@ fn one_shot(body: &str, resp: Option<&WorkerResponse>, req: &WorkerRequest) -> W
         m.respond(r);
     }
     let mut cfg = config(Zone::Analysis, tmp.path());
-    cfg.set_worker(WorkerKind::Native, m.cmd());
-    cfg.set_worker(WorkerKind::Kuna, m.cmd());
-    cfg.set_worker(WorkerKind::Ghidra, m.cmd());
+    for kind in WorkerKind::ALL {
+        if kind.zone() == Zone::Analysis {
+            cfg.set_worker(kind, m.cmd());
+        }
+    }
     Supervisor::new(cfg).handle(req)
 }
 
@@ -570,6 +626,196 @@ fn worker_failures_are_typed() {
         one_shot(r#"cat "$1/resp.bin""#, mt, &slice_scan()),
         slice_table()
     );
+}
+
+// ---------------------------------------------------------------- mobile containers
+
+/// A mock that leaves `ran` in its directory as its first action, so a test
+/// can tell that it was never started.
+const MARK_ECHO: &str = r#": > "$1/ran"
+cat > "$1/req.bin"
+printf '%s\n' LYSE_CANARY_b4c7e19a3f >&2
+cat "$1/resp.bin"
+"#;
+
+#[test]
+fn slice_scan_may_answer_zip_container_detected() {
+    let zip = WorkerResponse::ZipContainerDetected;
+    assert_eq!(one_shot(ECHO, Some(&zip), &slice_scan()), zip);
+    assert_eq!(
+        check_response(&slice_scan(), &WorkerResponse::ZipContainerDetected),
+        Ok(())
+    );
+    // Only SliceScan may answer that a sample is a ZIP container.
+    for req in [
+        analyze(),
+        inspect_apk(),
+        inspect_ipa(),
+        extract(ContainerKind::Apk, 16),
+    ] {
+        assert_eq!(
+            one_shot(ECHO, Some(&zip), &req),
+            wf(detail::MISMATCH, mismatch::KIND)
+        );
+    }
+}
+
+#[test]
+fn zone_2a_routes_apk_to_w_dex_and_ipa_to_w_apple() {
+    let tmp = TempDir::new("mob");
+    let native = Mock::new(tmp.path(), "native", ECHO);
+    let dex = Mock::new(tmp.path(), "dex", ECHO);
+    let apple = Mock::new(tmp.path(), "apple", ECHO);
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.set_worker(WorkerKind::Native, native.cmd());
+    cfg.set_worker(WorkerKind::Dex, dex.cmd());
+    cfg.set_worker(WorkerKind::Apple, apple.cmd());
+    native.respond(&WorkerResponse::ZipContainerDetected);
+    let mut host = Host::start(cfg);
+
+    // w-native only detects the ZIP; it never parses it.
+    assert_eq!(
+        host.call(&slice_scan()),
+        WorkerResponse::ZipContainerDetected
+    );
+    assert_eq!(native.take_request(), Some(slice_scan()));
+
+    let cases = [
+        (&dex, inspect_apk(), mobile(ContainerKind::Apk)),
+        (&dex, extract(ContainerKind::Apk, 64), chunk(64, false)),
+        (&dex, extract(ContainerKind::Apk, 64), chunk(0, true)),
+        (&apple, inspect_ipa(), mobile(ContainerKind::Ipa)),
+        (&apple, extract(ContainerKind::Ipa, 64), chunk(10, true)),
+    ];
+    for (worker, req, resp) in cases {
+        worker.respond(&resp);
+        assert_eq!(host.call(&req), resp);
+        assert_eq!(worker.take_request(), Some(req));
+        // Nothing crossed over.
+        assert_eq!(native.take_request(), None);
+        assert_eq!(dex.take_request(), None);
+        assert_eq!(apple.take_request(), None);
+    }
+
+    let (end, seen) = host.finish();
+    assert_eq!(end, ServeEnd::HostClosed);
+    assert_no_canary(&seen);
+}
+
+#[test]
+fn unconfigured_container_workers_are_unsupported() {
+    let tmp = TempDir::new("mob-miss");
+    let m = Mock::new(tmp.path(), "w", MARK_ECHO);
+    m.respond(&mobile(ContainerKind::Apk));
+    // A complete Zone 2A image without the container workers: no other
+    // worker stands in for them.
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.set_worker(WorkerKind::Native, m.cmd());
+    cfg.set_worker(WorkerKind::Kuna, m.cmd());
+    cfg.set_worker(WorkerKind::Ghidra, m.cmd());
+    let sup = Supervisor::new(cfg.clone());
+    for (req, tag) in [
+        (inspect_apk(), 7),
+        (inspect_ipa(), 8),
+        (extract(ContainerKind::Apk, 16), 9),
+        (extract(ContainerKind::Ipa, 16), 9),
+    ] {
+        assert_eq!(sup.handle(&req), err(ErrorCode::Unsupported, tag));
+    }
+    assert!(!m.dir.join("ran").exists(), "no worker was started");
+
+    // w-dex never serves an IPA, and w-apple never serves an APK.
+    let mut only_dex = cfg.clone();
+    only_dex.set_worker(WorkerKind::Dex, m.cmd());
+    let sup = Supervisor::new(only_dex);
+    assert_eq!(sup.handle(&inspect_ipa()), err(ErrorCode::Unsupported, 8));
+    assert_eq!(
+        sup.handle(&extract(ContainerKind::Ipa, 16)),
+        err(ErrorCode::Unsupported, 9)
+    );
+    assert!(!m.dir.join("ran").exists());
+    assert_eq!(sup.handle(&inspect_apk()), mobile(ContainerKind::Apk));
+    assert!(m.dir.join("ran").exists());
+    std::fs::remove_file(m.dir.join("ran")).unwrap();
+
+    let mut only_apple = cfg;
+    only_apple.set_worker(WorkerKind::Apple, m.cmd());
+    m.respond(&mobile(ContainerKind::Ipa));
+    let sup = Supervisor::new(only_apple);
+    assert_eq!(sup.handle(&inspect_apk()), err(ErrorCode::Unsupported, 7));
+    assert_eq!(
+        sup.handle(&extract(ContainerKind::Apk, 16)),
+        err(ErrorCode::Unsupported, 9)
+    );
+    assert!(!m.dir.join("ran").exists());
+    assert_eq!(sup.handle(&inspect_ipa()), mobile(ContainerKind::Ipa));
+}
+
+#[test]
+fn container_responses_must_answer_the_request() {
+    let mm = |why| wf(detail::MISMATCH, why);
+    // The container kind in the facts must be the one that was asked for.
+    assert_eq!(
+        one_shot(ECHO, Some(&mobile(ContainerKind::Ipa)), &inspect_apk()),
+        mm(mismatch::CONTAINER_KIND)
+    );
+    assert_eq!(
+        one_shot(ECHO, Some(&mobile(ContainerKind::Apk)), &inspect_ipa()),
+        mm(mismatch::CONTAINER_KIND)
+    );
+    // A chunk may not be longer than the request's max_len.
+    for kind in ContainerKind::ALL {
+        assert_eq!(
+            one_shot(ECHO, Some(&chunk(17, false)), &extract(kind, 16)),
+            mm(mismatch::CHUNK_LEN)
+        );
+        assert_eq!(
+            one_shot(ECHO, Some(&chunk(16, true)), &extract(kind, 16)),
+            chunk(16, true)
+        );
+    }
+    // A response variant that answers a different request kind.
+    let other = [
+        (inspect_apk(), chunk(1, true)),
+        (inspect_ipa(), slice_table()),
+        (extract(ContainerKind::Apk, 16), mobile(ContainerKind::Apk)),
+        (extract(ContainerKind::Ipa, 16), t0t1()),
+        (slice_scan(), mobile(ContainerKind::Apk)),
+        (analyze(), chunk(1, true)),
+    ];
+    for (req, resp) in other {
+        assert_eq!(one_shot(ECHO, Some(&resp), &req), mm(mismatch::KIND));
+    }
+    // The worker's own typed error passes through.
+    let typed = err(ErrorCode::NotFound, 3);
+    assert_eq!(
+        one_shot(ECHO, Some(&typed), &extract(ContainerKind::Ipa, 16)),
+        typed
+    );
+}
+
+#[test]
+fn zone_2b_refuses_container_requests_without_starting_a_worker() {
+    let tmp = TempDir::new("2b-mob");
+    let m = Mock::new(tmp.path(), "w", MARK_ECHO);
+    m.respond(&mobile(ContainerKind::Apk));
+    for req in [
+        inspect_apk(),
+        inspect_ipa(),
+        extract(ContainerKind::Apk, 16),
+        extract(ContainerKind::Ipa, 16),
+    ] {
+        let mut cfg = config(Zone::Verifier, tmp.path());
+        // Even configured container workers are never reached from Zone 2B.
+        for kind in WorkerKind::ALL {
+            cfg.set_worker(kind, m.cmd());
+        }
+        let mut host = Host::start(cfg);
+        let tag = crate::config::request_tag(&req);
+        assert_eq!(host.call(&req), err(ErrorCode::Unauthorized, tag));
+        assert_eq!(host.finish().0, ServeEnd::SingleShotDone);
+        assert!(!m.dir.join("ran").exists(), "no worker was started");
+    }
 }
 
 #[test]
@@ -907,6 +1153,23 @@ fn workers_start_through_the_jail_with_their_profile() {
     assert_eq!(&a[..2], ["--profile", "jvm-decompiler"]);
     assert!(a.windows(2).any(|w| w == ["--exec", "/jdk"]));
     assert!(a.windows(2).any(|w| w == ["--mem-mb", "16384"]));
+
+    // w-dex and w-apple parse the container themselves, so each runs inside
+    // the strict-rust jail like w-native.
+    let mut cfg = sup.config().clone();
+    let dex = Mock::new(tmp.path(), "dex", ECHO);
+    let apple = Mock::new(tmp.path(), "apple", ECHO);
+    dex.respond(&mobile(ContainerKind::Apk));
+    apple.respond(&chunk(8, true));
+    cfg.set_worker(WorkerKind::Dex, dex.cmd());
+    cfg.set_worker(WorkerKind::Apple, apple.cmd());
+    let mob = Supervisor::new(cfg);
+    assert_eq!(mob.handle(&inspect_apk()), mobile(ContainerKind::Apk));
+    assert_eq!(dex.take_request(), Some(inspect_apk()));
+    assert_eq!(&args()[..want_head.len()], want_head);
+    assert_eq!(mob.handle(&extract(ContainerKind::Ipa, 8)), chunk(8, true));
+    assert_eq!(apple.take_request(), Some(extract(ContainerKind::Ipa, 8)));
+    assert_eq!(&args()[..want_head.len()], want_head);
 
     // w-verify jails its own processes (INV-2B-5) and starts directly.
     let verify_w = Mock::new(tmp.path(), "verify", ECHO);

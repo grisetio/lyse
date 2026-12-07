@@ -12,6 +12,7 @@ use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use lyse_proto::id::Sha256;
 use lyse_proto::token::lookup_register;
 use lyse_proto::wire::{
     MAX_TRACE_FRAMES_PER_STOP, MAX_TRACE_MEM_PROBE_LEN, MAX_TRACE_REGS_PER_STOP, TraceBackendKind,
@@ -59,38 +60,80 @@ impl<T: DapIo + ?Sized> DapIo for Box<T> {
     }
 }
 
-/// Arguments of the DAP `launch` request for `lldb-dap`.
+/// Arguments of the DAP `launch` (or `attach`, when `attach_pid` is `Some`) request for `lldb-dap`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchConfig {
-    /// Absolute path of the target inside the guest.
+    /// Absolute path of the target inside the guest (optional when `attach_pid` is `Some`).
     pub program: String,
+    /// When `Some(pid)`, send DAP `attach` with `pid` instead of `launch` (used for Android APK apps).
+    pub attach_pid: Option<u32>,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub cwd: Option<String>,
     pub stop_on_entry: bool,
     pub disable_aslr: bool,
-    /// `lldb-dap` launch timeout in seconds.
+    /// `lldb-dap` launch/attach timeout in seconds.
     pub timeout_secs: u32,
+    /// SHA-256 of the basename of the module to trace (for example a JNI `.so` that
+    /// an attached app loads later). When `Some`, only a `module` event whose `name`
+    /// or `path` basename hashes to this value sets the load address; `program` is
+    /// not used for module matching.
+    pub module_basename_sha256: Option<Sha256>,
 }
 
 impl LaunchConfig {
     pub fn new(program: impl Into<String>) -> Self {
         Self {
             program: program.into(),
+            attach_pid: None,
             args: Vec::new(),
             env: Vec::new(),
             cwd: None,
             stop_on_entry: true,
             disable_aslr: true,
             timeout_secs: 30,
+            module_basename_sha256: None,
         }
+    }
+
+    /// Create an attach configuration targeting a live guest PID (`pid > 0`).
+    pub fn attach(pid: u32) -> Self {
+        Self {
+            program: String::new(),
+            attach_pid: Some(pid),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+            stop_on_entry: true,
+            disable_aslr: true,
+            timeout_secs: 30,
+            module_basename_sha256: None,
+        }
+    }
+
+    /// Match the traced module by the SHA-256 of its basename instead of by `program`.
+    pub fn with_module_basename_sha256(mut self, h: Sha256) -> Self {
+        self.module_basename_sha256 = Some(h);
+        self
     }
 
     /// Bound every field. Paths must be absolute; environment names are `[A-Z_][A-Z0-9_]*`.
     pub fn validate(&self) -> Result<(), DapError> {
         let ok_str = |s: &str| s.len() <= MAX_LAUNCH_STR && !s.contains('\0');
-        if !self.program.starts_with('/') || !ok_str(&self.program) {
-            return Err(DapError::InvalidArgument);
+        match self.attach_pid {
+            Some(0) => return Err(DapError::InvalidArgument),
+            Some(_) => {
+                if !self.program.is_empty()
+                    && (!self.program.starts_with('/') || !ok_str(&self.program))
+                {
+                    return Err(DapError::InvalidArgument);
+                }
+            }
+            None => {
+                if !self.program.starts_with('/') || !ok_str(&self.program) {
+                    return Err(DapError::InvalidArgument);
+                }
+            }
         }
         if let Some(cwd) = &self.cwd
             && (!cwd.starts_with('/') || !ok_str(cwd))
@@ -147,6 +190,18 @@ impl LaunchConfig {
         }
         Json::Obj(members)
     }
+
+    fn to_attach_json(&self, pid: u32) -> Json {
+        let mut members = vec![
+            ("pid".to_string(), Json::int(pid)),
+            ("stopOnEntry".to_string(), Json::Bool(self.stop_on_entry)),
+            ("timeout".to_string(), Json::int(self.timeout_secs)),
+        ];
+        if !self.program.is_empty() {
+            members.push(("program".to_string(), Json::str(&self.program)));
+        }
+        Json::Obj(members)
+    }
 }
 
 /// Adapter capabilities the client uses.
@@ -167,6 +222,10 @@ pub enum StopOrEnd {
         reason: TraceStopReason,
         thread_id: u64,
     },
+    /// The module selected by [`LaunchConfig::module_basename_sha256`] was just
+    /// loaded; [`DapClient::module_base`] is now `Some`. Reported once, in order with
+    /// `stopped` events, and only when the hash is set. The debuggee may be running.
+    ModuleLoaded,
     Ended,
 }
 
@@ -192,13 +251,15 @@ pub struct DapClient<T: DapIo> {
     decoder: FrameDecoder,
     next_seq: i64,
     deadline: Instant,
-    stops: VecDeque<(TraceStopReason, u64)>,
+    /// `stopped` events and the one-time [`StopOrEnd::ModuleLoaded`], in arrival order.
+    stops: VecDeque<StopOrEnd>,
     responses: Vec<(i64, bool, Option<Json>)>,
     capture: OutputCapture,
     initialized: bool,
     terminated: bool,
     exit_code: Option<i32>,
     program: Option<String>,
+    module_basename_sha256: Option<Sha256>,
     module_base: Option<u64>,
 }
 
@@ -217,6 +278,7 @@ impl<T: DapIo> DapClient<T> {
             terminated: false,
             exit_code: None,
             program: None,
+            module_basename_sha256: None,
             module_base: None,
         }
     }
@@ -350,7 +412,8 @@ impl<T: DapIo> DapClient<T> {
                 if self.stops.len() >= MAX_QUEUED_STOPS {
                     return Err(DapError::BadMessage);
                 }
-                self.stops.push_back((reason, thread_id));
+                self.stops
+                    .push_back(StopOrEnd::Stopped { reason, thread_id });
             }
             "exited" => {
                 let code = body
@@ -370,6 +433,10 @@ impl<T: DapIo> DapClient<T> {
                         .get("addressRange")
                         .and_then(Json::as_str)
                         .and_then(parse_u64_text);
+                    if self.module_base.is_some() && self.module_basename_sha256.is_some() {
+                        // Queued in arrival order, at most once, so the stop bound still holds.
+                        self.stops.push_back(StopOrEnd::ModuleLoaded);
+                    }
                 }
             }
             // `process`, `thread`, `breakpoint`, `capabilities`, `progress*`, and others.
@@ -379,6 +446,19 @@ impl<T: DapIo> DapClient<T> {
     }
 
     fn is_main_module(&self, m: &Json) -> bool {
+        if let Some(want) = self.module_basename_sha256 {
+            if m.get("name")
+                .and_then(Json::as_str)
+                .is_some_and(|name| Sha256::digest(name.as_bytes()) == want)
+            {
+                return true;
+            }
+            // No fallback to `program` or to any other module.
+            return m.get("path").and_then(Json::as_str).is_some_and(|path| {
+                let base = path.rsplit('/').next().unwrap_or(path);
+                Sha256::digest(base.as_bytes()) == want
+            });
+        }
         let Some(program) = &self.program else {
             return false;
         };
@@ -441,17 +521,23 @@ impl<T: DapIo> DapClient<T> {
         })
     }
 
-    /// Send `launch` and wait for the `initialized` event. Returns the launch request
-    /// sequence number; `lldb-dap` answers it only after `configurationDone`.
+    /// Send `launch` (or `attach` when `cfg.attach_pid` is `Some`) and wait for the
+    /// `initialized` event. Returns the request sequence number; `lldb-dap` answers it
+    /// only after `configurationDone`.
     pub fn launch(&mut self, cfg: &LaunchConfig) -> Result<i64, DapError> {
         cfg.validate()?;
-        self.program = Some(cfg.program.clone());
-        let seq = self.send(DapCommand::Launch, cfg.to_json())?;
+        self.program = (!cfg.program.is_empty()).then(|| cfg.program.clone());
+        self.module_basename_sha256 = cfg.module_basename_sha256;
+        let (cmd, args) = match cfg.attach_pid {
+            Some(pid) => (DapCommand::Attach, cfg.to_attach_json(pid)),
+            None => (DapCommand::Launch, cfg.to_json()),
+        };
+        let seq = self.send(cmd, args)?;
         while !self.initialized {
             if let Some(i) = self.responses.iter().position(|(s, _, _)| *s == seq) {
-                // Older adapters answer `launch` before `initialized`. A failure ends here.
+                // Older adapters answer `launch`/`attach` before `initialized`. A failure ends here.
                 if !self.responses[i].1 {
-                    return Err(DapError::RequestFailed(DapCommand::Launch));
+                    return Err(DapError::RequestFailed(cmd));
                 }
             }
             self.pump()?;
@@ -462,6 +548,12 @@ impl<T: DapIo> DapClient<T> {
     /// Wait for the response to an earlier `launch`.
     pub fn await_launch(&mut self, launch_seq: i64) -> Result<(), DapError> {
         self.await_response(launch_seq, DapCommand::Launch)
+            .map(|_| ())
+    }
+
+    /// Wait for the response to an earlier `attach`.
+    pub fn await_attach(&mut self, attach_seq: i64) -> Result<(), DapError> {
+        self.await_response(attach_seq, DapCommand::Attach)
             .map(|_| ())
     }
 
@@ -532,11 +624,12 @@ impl<T: DapIo> DapClient<T> {
             .map(|_| ())
     }
 
-    /// Wait for the next `stopped` event, or for the debuggee to end.
+    /// Wait for the next `stopped` event, for the hash-selected module to load
+    /// ([`StopOrEnd::ModuleLoaded`]), or for the debuggee to end.
     pub fn next_stop(&mut self) -> Result<StopOrEnd, DapError> {
         loop {
-            if let Some((reason, thread_id)) = self.stops.pop_front() {
-                return Ok(StopOrEnd::Stopped { reason, thread_id });
+            if let Some(next) = self.stops.pop_front() {
+                return Ok(next);
             }
             if self.terminated {
                 return Ok(StopOrEnd::Ended);
@@ -773,6 +866,31 @@ pub fn run_trace<T: DapIo>(
     image_base: Option<u64>,
     capture_cap: usize,
 ) -> Result<TraceOutcome, DapError> {
+    run_trace_with_hook(io, script, launch, image_base, capture_cap, || Ok(()))
+}
+
+/// [`run_trace`] with a hook that runs once, right after the first successful `continue`
+/// resumes the debuggee (skipped if the trace ends before any `continue`, for example
+/// `max_stops == 1` with `stop_on_entry`).
+///
+/// By then the initial breakpoints are placed (unless deferred until the module selected
+/// by [`LaunchConfig::module_basename_sha256`] loads) and the target's in-process threads
+/// are running. Use the hook to release a target waiting for a debugger (for example a
+/// JDWP-suspended Android app). An `Err` from the hook ends the trace with
+/// [`TraceEndReason::AdapterError`] (or the reason its error maps to) after a normal
+/// adapter shutdown.
+pub fn run_trace_with_hook<T, F>(
+    io: T,
+    script: &TraceScript,
+    launch: &LaunchConfig,
+    image_base: Option<u64>,
+    capture_cap: usize,
+    on_attached: F,
+) -> Result<TraceOutcome, DapError>
+where
+    T: DapIo,
+    F: FnOnce() -> Result<(), DapError>,
+{
     script.validate().map_err(|_| DapError::InvalidArgument)?;
     launch.validate()?;
     let start = Instant::now();
@@ -786,6 +904,7 @@ pub fn run_trace<T: DapIo>(
         script,
         launch,
         image_base,
+        on_attached,
         &mut stops,
         &mut caps,
     ) {
@@ -806,11 +925,38 @@ pub fn run_trace<T: DapIo>(
     })
 }
 
-fn drive<T: DapIo>(
+/// Rebase the script breakpoints by the current slide and send them.
+///
+/// The slide is taken from `(image_base, module_base)` when both are known; otherwise
+/// the breakpoints go out unrebased (slide 0), as for a non-relocated image.
+fn place_breakpoints<T: DapIo>(
+    c: &mut DapClient<T>,
+    script: &TraceScript,
+    image_base: Option<u64>,
+    slide: &mut u64,
+    va_known: &mut bool,
+) -> Result<(), DapError> {
+    if let (Some(base), Some(load)) = (image_base, c.module_base()) {
+        *slide = load.wrapping_sub(base);
+        *va_known = true;
+    }
+    let bps: Vec<u64> = script
+        .breakpoints
+        .iter()
+        .map(|b| b.va.wrapping_add(*slide))
+        .collect();
+    if !bps.is_empty() {
+        c.set_instruction_breakpoints(&bps)?;
+    }
+    Ok(())
+}
+
+fn drive<T: DapIo, F: FnOnce() -> Result<(), DapError>>(
     c: &mut DapClient<T>,
     script: &TraceScript,
     launch: &LaunchConfig,
     image_base: Option<u64>,
+    on_attached: F,
     stops: &mut Vec<TraceStopEvent>,
     caps_out: &mut Option<Capabilities>,
 ) -> Result<TraceEndReason, DapError> {
@@ -823,9 +969,22 @@ fn drive<T: DapIo>(
     if caps.configuration_done {
         c.configuration_done()?;
     }
-    c.await_launch(launch_seq)?;
+    if cfg.attach_pid.is_some() {
+        c.await_attach(launch_seq)?;
+    } else {
+        c.await_launch(launch_seq)?;
+    }
 
+    // A dynamically loaded module (an Android JNI `.so` or an embedded iOS framework)
+    // may be mapped only after the first stop. Breakpoints rebased by an unknown slide
+    // would land on unrelated code, so they wait for `ModuleLoaded` instead (note:
+    // because `lldb-dap` resumes internally before emitting `module`, very early
+    // `JNI_OnLoad` / constructor instructions before the client round-trip may be
+    // missed unless `stop-on-sharedlibrary-events` is enabled in a future iteration).
+    let defer_bps_for_module = cfg.module_basename_sha256.is_some() && image_base.is_some();
+    let mut on_attached = Some(on_attached);
     let mut first = true;
+    let mut bps_placed = false;
     let mut slide = 0u64;
     let mut va_known = image_base.is_none();
     let mut reg_snaps = 0u32;
@@ -838,27 +997,35 @@ fn drive<T: DapIo>(
                     TraceEndReason::Terminated
                 });
             }
+            StopOrEnd::ModuleLoaded => {
+                // Before the first stop, that stop places them with the known slide.
+                if !first && !bps_placed {
+                    place_breakpoints(c, script, image_base, &mut slide, &mut va_known)?;
+                    bps_placed = true;
+                }
+                continue;
+            }
             StopOrEnd::Stopped { reason, thread_id } => (reason, thread_id),
         };
         if first {
             first = false;
-            if let (Some(base), Some(load)) = (image_base, c.module_base()) {
-                slide = load.wrapping_sub(base);
-                va_known = true;
-            }
-            let bps: Vec<u64> = script
-                .breakpoints
-                .iter()
-                .map(|b| b.va.wrapping_add(slide))
-                .collect();
-            if !bps.is_empty() {
-                c.set_instruction_breakpoints(&bps)?;
+            if c.module_base().is_some() || !defer_bps_for_module {
+                place_breakpoints(c, script, image_base, &mut slide, &mut va_known)?;
+                bps_placed = true;
             }
             if !script.stop_on_entry {
                 c.continue_(thread_id)?;
+                // S23: Run post-attach release hook (JDWP Resume) ONLY after the first
+                // `continue_` resumes the target's in-process threads.
+                if let Some(hook) = on_attached.take() {
+                    hook()?;
+                }
                 continue;
             }
             reason = TraceStopReason::Entry;
+        } else if !bps_placed && c.module_base().is_some() {
+            place_breakpoints(c, script, image_base, &mut slide, &mut va_known)?;
+            bps_placed = true;
         }
 
         let (frames, top_frame) = c.stack_pcs(thread_id, MAX_TRACE_FRAMES_PER_STOP)?;
@@ -900,17 +1067,23 @@ fn drive<T: DapIo>(
             return Ok(TraceEndReason::MaxStops);
         }
         c.continue_(thread_id)?;
+        // S23: Release JDWP wait once the first `continue_` has resumed the process.
+        if let Some(hook) = on_attached.take() {
+            hook()?;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dap::parse_u64_text;
     use crate::mock::{MockAdapterConfig, MockBehavior, spawn_mock_adapter};
-    use lyse_proto::id::Sha256;
     use lyse_proto::wire::{
         MAX_FRAME_LEN, TraceBreakpoint, TraceMemProbe, TraceOutputStream, WireCodec,
     };
+    use std::sync::{Arc, Mutex};
+    use std::thread;
 
     const CANARY: &str = "LYSE-CANARY-7d1e0b2f";
 
@@ -1142,6 +1315,537 @@ mod tests {
         assert!(l.validate().is_err());
         l.args = vec!["x".into(); MAX_LAUNCH_ARGS + 1];
         assert!(l.validate().is_err());
+    }
+
+    /// Adapter end of a socket pair, driven step by step by a test thread.
+    struct Peer {
+        io: UnixStream,
+        dec: crate::dap::FrameDecoder,
+        seq: i64,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Peer {
+        /// Next request; terminate and disconnect are answered here and logged.
+        fn recv(&mut self) -> Option<Json> {
+            let mut buf = [0u8; 8192];
+            loop {
+                if let Some(body) = self.dec.next_frame().unwrap() {
+                    let msg = crate::dap::parse_json(&body).unwrap();
+                    let cmd = msg.get("command").and_then(Json::as_str).unwrap_or("");
+                    self.log.lock().unwrap().push(cmd.to_string());
+                    if cmd == "terminate" {
+                        self.respond(&msg, true, None);
+                        continue;
+                    }
+                    return Some(msg);
+                }
+                let n = self.io.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return None;
+                }
+                self.dec.push(&buf[..n]);
+            }
+        }
+
+        fn expect(&mut self, cmd: &str) -> Json {
+            let msg = self.recv().expect("request");
+            assert_eq!(msg.get("command").and_then(Json::as_str), Some(cmd));
+            msg
+        }
+
+        fn send(&mut self, mut members: Vec<(String, Json)>) {
+            members.insert(0, ("seq".into(), Json::int(self.seq)));
+            self.seq += 1;
+            let frame = crate::dap::encode_frame(&Json::Obj(members)).unwrap();
+            self.io.write_all(&frame).unwrap();
+        }
+
+        fn respond(&mut self, req: &Json, success: bool, body: Option<Json>) {
+            let mut m = vec![
+                ("type".to_string(), Json::str("response")),
+                (
+                    "request_seq".to_string(),
+                    Json::int(req.get("seq").and_then(Json::as_i64).unwrap()),
+                ),
+                (
+                    "command".to_string(),
+                    req.get("command").cloned().unwrap_or(Json::Null),
+                ),
+                ("success".to_string(), Json::Bool(success)),
+            ];
+            if let Some(b) = body {
+                m.push(("body".into(), b));
+            }
+            self.send(m);
+        }
+
+        fn event(&mut self, name: &str, body: Json) {
+            self.send(vec![
+                ("type".into(), Json::str("event")),
+                ("event".into(), Json::str(name)),
+                ("body".into(), body),
+            ]);
+        }
+
+        fn module(&mut self, name: &str, path: &str, base: u64) {
+            let m = Json::obj([
+                ("id", Json::str(name)),
+                ("name", Json::str(name)),
+                ("path", Json::str(path)),
+                ("addressRange", Json::str(format!("0x{base:x}"))),
+            ]);
+            self.event(
+                "module",
+                Json::obj([("reason", Json::str("new")), ("module", m)]),
+            );
+        }
+
+        fn stopped(&mut self, reason: &str) {
+            self.event(
+                "stopped",
+                Json::obj([("reason", Json::str(reason)), ("threadId", Json::int(1))]),
+            );
+        }
+
+        fn stack(&mut self, req: &Json, pc: u64) {
+            let frames = Json::Arr(vec![Json::obj([
+                ("id", Json::int(1000)),
+                ("name", Json::str("f")),
+                (
+                    "instructionPointerReference",
+                    Json::str(format!("0x{pc:x}")),
+                ),
+            ])]);
+            self.respond(req, true, Some(Json::obj([("stackFrames", frames)])));
+        }
+
+        /// `initialize`, then an `attach` that fails unless `stopOnEntry` is `true` and
+        /// `program` is absent, then `configurationDone` and the attach stop.
+        fn attach_handshake(&mut self, before_entry: impl FnOnce(&mut Self)) -> bool {
+            let init = self.expect("initialize");
+            self.respond(
+                &init,
+                true,
+                Some(Json::obj([
+                    ("supportsConfigurationDoneRequest", Json::Bool(true)),
+                    ("supportsInstructionBreakpoints", Json::Bool(true)),
+                    ("supportsTerminateRequest", Json::Bool(true)),
+                ])),
+            );
+            let attach = self.expect("attach");
+            let args = attach.get("arguments").unwrap();
+            let ok = args.get("stopOnEntry").and_then(Json::as_bool) == Some(true)
+                && args.get("program").is_none()
+                && args.get("pid").and_then(Json::as_u64) == Some(4242);
+            if !ok {
+                self.respond(&attach, false, None);
+                return false;
+            }
+            self.event("initialized", Json::obj([]));
+            let done = self.expect("configurationDone");
+            self.respond(&done, true, None);
+            self.respond(&attach, true, None);
+            before_entry(self);
+            self.stopped("entry");
+            true
+        }
+    }
+
+    fn spawn_peer(
+        f: impl FnOnce(&mut Peer) + Send + 'static,
+    ) -> (UnixStream, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut peer = Peer {
+            io: server,
+            dec: crate::dap::FrameDecoder::new(),
+            seq: 1,
+            log: Arc::clone(&log),
+        };
+        let h = thread::spawn(move || {
+            f(&mut peer);
+            // Drain until the client disconnects.
+            while let Some(req) = peer.recv() {
+                peer.respond(&req, true, None);
+                if req.get("command").and_then(Json::as_str) == Some("disconnect") {
+                    break;
+                }
+            }
+        });
+        (client, log, h)
+    }
+
+    const SO_IMAGE_BASE: u64 = 0x1_0000;
+    const SO_BP_VA: u64 = 0x1_2340;
+    const SO_LOAD: u64 = 0x7000_0000;
+
+    fn so_script() -> TraceScript {
+        TraceScript {
+            stop_on_entry: true,
+            breakpoints: vec![TraceBreakpoint { va: SO_BP_VA }],
+            max_stops: 2,
+            max_wall_ms: 5_000,
+            mem_probes: Vec::new(),
+            max_reg_snapshots: 0,
+        }
+    }
+
+    #[test]
+    fn attach_json_sends_stop_on_entry_and_omits_empty_program() {
+        let j = LaunchConfig::attach(4242).to_attach_json(4242);
+        assert_eq!(j.get("stopOnEntry").and_then(Json::as_bool), Some(true));
+        assert!(j.get("program").is_none());
+        assert_eq!(j.get("pid").and_then(Json::as_u64), Some(4242));
+        let mut l = LaunchConfig::attach(4242);
+        l.stop_on_entry = false;
+        l.program = "/system/bin/app_process64".into();
+        let j = l.to_attach_json(4242);
+        assert_eq!(j.get("stopOnEntry").and_then(Json::as_bool), Some(false));
+        assert_eq!(
+            j.get("program").and_then(Json::as_str),
+            Some("/system/bin/app_process64")
+        );
+    }
+
+    #[test]
+    fn attach_trace_forces_stop_on_entry_without_program() {
+        let (io, log, h) = spawn_peer(|p| {
+            assert!(p.attach_handshake(|_| {}), "attach rejected");
+            let st = p.expect("stackTrace");
+            p.stack(&st, 0x1000);
+        });
+        let mut launch = LaunchConfig::attach(4242);
+        // The trace forces `stopOnEntry: true` whatever the caller asked for.
+        launch.stop_on_entry = false;
+        let mut s = so_script();
+        s.breakpoints.clear();
+        s.max_stops = 1;
+        let out = run_trace(io, &s, &launch, None, 1024).unwrap();
+        h.join().unwrap();
+        assert_eq!(
+            out.end,
+            TraceEndReason::MaxStops,
+            "{:?}",
+            log.lock().unwrap()
+        );
+        assert_eq!(out.stops[0].reason, TraceStopReason::Entry);
+    }
+
+    #[test]
+    fn deferred_so_attach_places_rebased_breakpoints_on_module_load() {
+        let want = Sha256::digest(b"libtarget.so");
+        let (io, log, h) = spawn_peer(|p| {
+            assert!(
+                p.attach_handshake(|p| {
+                    // Decoy already mapped at attach: its directory is named like the
+                    // target but its basename is not.
+                    p.module("libother.so", "/data/libtarget.so/libother.so", 0x6000_0000);
+                }),
+                "attach rejected"
+            );
+            // Entry stop is recorded; no breakpoints may be sent before it.
+            let st = p.expect("stackTrace");
+            p.stack(&st, 0x7fff_0000);
+            let cont = p.expect("continue");
+            p.respond(&cont, true, None);
+            // The app runs and loads a decoy, then the target `.so`.
+            p.module(
+                "libdecoy.so",
+                "/data/app/~~xyz/lib/arm64/libdecoy.so",
+                0x6800_0000,
+            );
+            p.module(
+                "libtarget.so",
+                "/data/app/~~xyz/lib/arm64/libtarget.so",
+                SO_LOAD,
+            );
+            let bp = p.expect("setInstructionBreakpoints");
+            let addrs: Vec<u64> = bp
+                .get("arguments")
+                .and_then(|a| a.get("breakpoints"))
+                .and_then(Json::as_array)
+                .unwrap()
+                .iter()
+                .filter_map(|b| {
+                    b.get("instructionReference")
+                        .and_then(Json::as_str)
+                        .and_then(parse_u64_text)
+                })
+                .collect();
+            assert_eq!(addrs, vec![SO_BP_VA + (SO_LOAD - SO_IMAGE_BASE)]);
+            p.respond(
+                &bp,
+                true,
+                Some(Json::obj([(
+                    "breakpoints",
+                    Json::Arr(vec![Json::obj([("verified", Json::Bool(true))])]),
+                )])),
+            );
+            p.stopped("instruction breakpoint");
+            let st = p.expect("stackTrace");
+            p.stack(&st, addrs[0]);
+        });
+        let hook_log = Arc::clone(&log);
+        let launch = LaunchConfig::attach(4242).with_module_basename_sha256(want);
+        let out = run_trace_with_hook(
+            io,
+            &so_script(),
+            &launch,
+            Some(SO_IMAGE_BASE),
+            1024,
+            move || {
+                hook_log.lock().unwrap().push("on_attached".into());
+                Ok(())
+            },
+        )
+        .unwrap();
+        h.join().unwrap();
+        let log = log.lock().unwrap().clone();
+        assert_eq!(out.end, TraceEndReason::MaxStops, "{log:?}");
+        assert_eq!(
+            log,
+            [
+                "initialize",
+                "attach",
+                "configurationDone",
+                "stackTrace",
+                "continue",
+                "on_attached",
+                "setInstructionBreakpoints",
+                "stackTrace",
+                "terminate",
+                "disconnect",
+            ]
+        );
+        assert_eq!(out.stops.len(), 2);
+        assert_eq!(out.stops[0].reason, TraceStopReason::Entry);
+        assert_eq!(out.stops[0].va, None, "slide unknown at the attach stop");
+        assert_eq!(out.stops[1].reason, TraceStopReason::Breakpoint);
+        assert_eq!(out.stops[1].pc, SO_BP_VA + (SO_LOAD - SO_IMAGE_BASE));
+        assert_eq!(out.stops[1].va, Some(SO_BP_VA));
+    }
+
+    #[test]
+    fn so_already_loaded_at_attach_places_breakpoints_at_first_stop() {
+        let want = Sha256::digest(b"libtarget.so");
+        let (io, log, h) = spawn_peer(|p| {
+            assert!(
+                p.attach_handshake(|p| {
+                    p.module(
+                        "libtarget.so",
+                        "/data/app/~~xyz/lib/arm64/libtarget.so",
+                        SO_LOAD,
+                    );
+                }),
+                "attach rejected"
+            );
+            let bp = p.expect("setInstructionBreakpoints");
+            p.respond(
+                &bp,
+                true,
+                Some(Json::obj([(
+                    "breakpoints",
+                    Json::Arr(vec![Json::obj([("verified", Json::Bool(true))])]),
+                )])),
+            );
+            let st = p.expect("stackTrace");
+            p.stack(&st, SO_LOAD + 0x10);
+        });
+        let launch = LaunchConfig::attach(4242).with_module_basename_sha256(want);
+        let mut s = so_script();
+        s.max_stops = 1;
+        let out = run_trace(io, &s, &launch, Some(SO_IMAGE_BASE), 1024).unwrap();
+        h.join().unwrap();
+        let log = log.lock().unwrap().clone();
+        assert_eq!(out.end, TraceEndReason::MaxStops, "{log:?}");
+        assert_eq!(
+            log.iter()
+                .filter(|c| *c == "setInstructionBreakpoints")
+                .count(),
+            1
+        );
+        assert_eq!(out.stops[0].va, Some(SO_IMAGE_BASE + 0x10));
+    }
+
+    #[test]
+    fn failing_attach_hook_ends_with_adapter_error_after_continue() {
+        let (io, log, h) = spawn_peer(|p| {
+            assert!(p.attach_handshake(|_| {}), "attach rejected");
+            let st = p.expect("stackTrace");
+            p.stack(&st, 0x7fff_0000);
+            let cont = p.expect("continue");
+            p.respond(&cont, true, None);
+        });
+        let launch =
+            LaunchConfig::attach(4242).with_module_basename_sha256(Sha256::digest(b"x.so"));
+        let out = run_trace_with_hook(io, &so_script(), &launch, Some(SO_IMAGE_BASE), 1024, || {
+            Err(DapError::InvalidArgument)
+        })
+        .unwrap();
+        h.join().unwrap();
+        let log = log.lock().unwrap().clone();
+        assert_eq!(out.end, TraceEndReason::AdapterError);
+        assert!(log.iter().any(|c| c == "continue"), "{log:?}");
+        assert_eq!(log.last().map(String::as_str), Some("disconnect"));
+    }
+
+    #[test]
+    fn attach_hook_runs_only_after_dap_continue_unblocks_target() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let target_resumed = Arc::new(AtomicBool::new(false));
+        let resumed_peer = Arc::clone(&target_resumed);
+        let (io, log, h) = spawn_peer(move |p| {
+            assert!(p.attach_handshake(|_| {}), "attach rejected");
+            let cont = p.expect("continue");
+            resumed_peer.store(true, Ordering::SeqCst);
+            p.respond(&cont, true, None);
+            p.module(
+                "libtarget.so",
+                "/data/app/~~xyz/lib/arm64/libtarget.so",
+                SO_LOAD,
+            );
+            let bp = p.expect("setInstructionBreakpoints");
+            p.respond(
+                &bp,
+                true,
+                Some(Json::obj([(
+                    "breakpoints",
+                    Json::Arr(vec![Json::obj([("verified", Json::Bool(true))])]),
+                )])),
+            );
+            p.stopped("instruction breakpoint");
+            let st = p.expect("stackTrace");
+            p.stack(&st, SO_BP_VA + (SO_LOAD - SO_IMAGE_BASE));
+        });
+        let resumed_hook = Arc::clone(&target_resumed);
+        let mut s = so_script();
+        s.stop_on_entry = false;
+        s.max_stops = 1;
+        let launch =
+            LaunchConfig::attach(4242).with_module_basename_sha256(Sha256::digest(b"libtarget.so"));
+        let out = run_trace_with_hook(io, &s, &launch, Some(SO_IMAGE_BASE), 1024, move || {
+            // S23: Mock JDWP peer only answers once DAP `continue` has resumed ART threads.
+            if !resumed_hook.load(Ordering::SeqCst) {
+                return Err(DapError::Timeout);
+            }
+            Ok(())
+        })
+        .unwrap();
+        h.join().unwrap();
+        assert_eq!(
+            out.end,
+            TraceEndReason::MaxStops,
+            "{:?}",
+            log.lock().unwrap()
+        );
+        assert_eq!(out.stops.len(), 1);
+        assert_eq!(out.stops[0].va, Some(SO_BP_VA));
+    }
+
+    #[test]
+    fn launch_with_framework_module_hash_defers_breakpoints_until_module_load() {
+        let want = Sha256::digest(b"Kit");
+        let (io, log, h) = spawn_peer(|p| {
+            let init = p.expect("initialize");
+            p.respond(
+                &init,
+                true,
+                Some(Json::obj([
+                    ("supportsConfigurationDoneRequest", Json::Bool(true)),
+                    ("supportsInstructionBreakpoints", Json::Bool(true)),
+                    ("supportsTerminateRequest", Json::Bool(true)),
+                ])),
+            );
+            let launch_req = p.expect("launch");
+            p.event("initialized", Json::obj([]));
+            let done = p.expect("configurationDone");
+            p.respond(&done, true, None);
+            p.respond(&launch_req, true, None);
+            // Only main app binary is loaded at entry; embedded framework `Kit` loads later.
+            p.module(
+                "Demo",
+                "/var/containers/Bundle/Application/UUID/Demo.app/Demo",
+                0x1_0000_0000,
+            );
+            p.stopped("entry");
+            let cont = p.expect("continue");
+            p.respond(&cont, true, None);
+            p.module(
+                "Kit",
+                "/var/containers/Bundle/Application/UUID/Demo.app/Frameworks/Kit.framework/Kit",
+                SO_LOAD,
+            );
+            let bp = p.expect("setInstructionBreakpoints");
+            let addrs: Vec<u64> = bp
+                .get("arguments")
+                .and_then(|a| a.get("breakpoints"))
+                .and_then(Json::as_array)
+                .unwrap()
+                .iter()
+                .filter_map(|b| {
+                    b.get("instructionReference")
+                        .and_then(Json::as_str)
+                        .and_then(parse_u64_text)
+                })
+                .collect();
+            assert_eq!(addrs, vec![SO_BP_VA + (SO_LOAD - SO_IMAGE_BASE)]);
+            p.respond(
+                &bp,
+                true,
+                Some(Json::obj([(
+                    "breakpoints",
+                    Json::Arr(vec![Json::obj([("verified", Json::Bool(true))])]),
+                )])),
+            );
+            p.stopped("instruction breakpoint");
+            let st = p.expect("stackTrace");
+            p.stack(&st, addrs[0]);
+        });
+        let launch = LaunchConfig::new("/var/containers/Bundle/Application/UUID/Demo.app/Demo")
+            .with_module_basename_sha256(want);
+        let mut s = so_script();
+        s.stop_on_entry = false;
+        s.max_stops = 1;
+        let out = run_trace(io, &s, &launch, Some(SO_IMAGE_BASE), 1024).unwrap();
+        h.join().unwrap();
+        assert_eq!(
+            out.end,
+            TraceEndReason::MaxStops,
+            "{:?}",
+            log.lock().unwrap()
+        );
+        assert_eq!(out.stops.len(), 1);
+        assert_eq!(out.stops[0].va, Some(SO_BP_VA));
+    }
+
+    #[test]
+    fn module_hash_matches_name_or_path_basename_only() {
+        let (io, _peer) = UnixStream::pair().unwrap();
+        let mut c = DapClient::new(io, Instant::now() + Duration::from_secs(1));
+        c.program = Some("/data/app/~~xyz/lib/arm64/libtarget.so".into());
+        c.module_basename_sha256 = Some(Sha256::digest(b"libtarget.so"));
+        let m = |name: &str, path: Option<&str>| {
+            let mut v = vec![("name".to_string(), Json::str(name))];
+            if let Some(p) = path {
+                v.push(("path".to_string(), Json::str(p)));
+            }
+            Json::Obj(v)
+        };
+        assert!(c.is_main_module(&m("libtarget.so", None)));
+        assert!(c.is_main_module(&m("[vdso]", Some("/a/b/libtarget.so"))));
+        assert!(c.is_main_module(&m("x", Some("libtarget.so"))));
+        assert!(!c.is_main_module(&m("libother.so", Some("/libtarget.so/libother.so"))));
+        assert!(!c.is_main_module(&m("libtarget.so.1", None)));
+        // No fallback to `program`, even when the path is identical.
+        assert!(!c.is_main_module(&m("other", Some("/data/app/~~xyz/lib/arm64/libtarget.so/"))));
+        // Without a hash, the `program` path match is unchanged.
+        c.module_basename_sha256 = None;
+        assert!(c.is_main_module(&m(
+            "anything",
+            Some("/data/app/~~xyz/lib/arm64/libtarget.so")
+        )));
+        assert!(!c.is_main_module(&m("libtarget.so", Some("/other/libtarget.so"))));
     }
 
     #[test]

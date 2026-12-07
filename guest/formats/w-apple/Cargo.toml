@@ -19,3 +19,4 @@ path = "src/main.rs"
 # `plist` are not used. `ipsw` runs as a pinned subprocess.
 [dependencies]
 lyse-proto = { path = "../../../crates/lyse-proto" }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }

@@ -55,8 +55,17 @@ pub const DEFAULT_DAP_VSOCK_PORT: u32 = 4711;
 pub const DEFAULT_LINUX_GUEST_PROGRAM: &str = "/run/lyse/target";
 /// Default path of the target inside a Lume macOS guest (Lume shared-directory mount).
 pub const DEFAULT_MACOS_GUEST_PROGRAM: &str = "/Volumes/My Shared Files/lyse/target";
+/// Default path of the target inside an iOS guest or device.
+pub const DEFAULT_IOS_GUEST_PROGRAM: &str = "/var/mobile/lyse/target";
+/// Default path of the target inside an Android emulator or device.
+pub const DEFAULT_ANDROID_GUEST_PROGRAM: &str = "/data/local/tmp/lyse/target";
 /// Timeout for one backend tool invocation (clone, stop, delete, probe).
 pub const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub use crate::zone3_mobile::{
+    AndroidDeviceConfig, AndroidDeviceZone3, AndroidEmuEngine, AndroidEmulatorConfig,
+    AndroidEmulatorZone3, IosDeviceConfig, IosDeviceZone3, VphoneConfig, VphoneZone3,
+};
 
 // ===========================================================================
 // INV-3-1 evidence token
@@ -161,6 +170,8 @@ impl GuestArch {
 pub enum Zone3Target {
     LinuxElf(GuestArch),
     MacosMachO(GuestArch),
+    IosApp(GuestArch),
+    AndroidApk(Option<GuestArch>),
 }
 
 impl Zone3Target {
@@ -173,19 +184,22 @@ impl Zone3Target {
             TargetFormatIsa::MachoArm64 | TargetFormatIsa::MachoArm64e => {
                 Some(Self::MacosMachO(GuestArch::Aarch64))
             }
+            TargetFormatIsa::IosIpa => Some(Self::IosApp(GuestArch::Aarch64)),
+            TargetFormatIsa::AndroidApk => Some(Self::AndroidApk(None)),
             TargetFormatIsa::PeX86_64 | TargetFormatIsa::Other => None,
         }
     }
 
-    pub const fn arch(self) -> GuestArch {
+    pub const fn arch(self) -> Option<GuestArch> {
         match self {
-            Self::LinuxElf(a) | Self::MacosMachO(a) => a,
+            Self::LinuxElf(a) | Self::MacosMachO(a) | Self::IosApp(a) => Some(a),
+            Self::AndroidApk(a) => a,
         }
     }
 
     /// `true` when the target ISA equals the host ISA.
     pub fn same_isa_as_host(self) -> bool {
-        GuestArch::host() == Some(self.arch())
+        matches!((GuestArch::host(), self.arch()), (Some(h), Some(a)) if h == a)
     }
 
     /// Default program path inside the guest.
@@ -193,6 +207,8 @@ impl Zone3Target {
         match self {
             Self::LinuxElf(_) => DEFAULT_LINUX_GUEST_PROGRAM,
             Self::MacosMachO(_) => DEFAULT_MACOS_GUEST_PROGRAM,
+            Self::IosApp(_) => DEFAULT_IOS_GUEST_PROGRAM,
+            Self::AndroidApk(_) => DEFAULT_ANDROID_GUEST_PROGRAM,
         }
     }
 }
@@ -295,6 +311,9 @@ pub struct DetonationSpec {
     pub target: Zone3Target,
     /// Lowercase hex run identifier, 8 to 32 digits. Names the per-run directory and clone.
     pub run_id: String,
+    /// Optional SHA-256 of the expected APK manifest package name (from Zone 2A).
+    /// Required and verified by [`AndroidDeviceZone3`] before calling `adb install`.
+    pub expected_package_sha256: Option<Sha256>,
 }
 
 impl DetonationSpec {
@@ -444,11 +463,15 @@ pub enum RevertStep {
     RemoveDir(PathBuf),
 }
 
+type PostAttachHook = Box<dyn FnOnce() -> Result<(), Zone3Error> + Send>;
+
 /// A running, disposable detonation VM. Dropping it reverts the VM.
 pub struct DetonationVm {
     backend: TraceBackendKind,
     endpoint: DapEndpoint,
     guest_program: String,
+    attach_pid: Option<u32>,
+    post_attach_hook: Option<PostAttachHook>,
     child: Option<Child>,
     revert_steps: Vec<RevertStep>,
     reverted: bool,
@@ -459,6 +482,8 @@ impl fmt::Debug for DetonationVm {
         f.debug_struct("DetonationVm")
             .field("backend", &self.backend)
             .field("endpoint", &self.endpoint)
+            .field("attach_pid", &self.attach_pid)
+            .field("has_post_attach_hook", &self.post_attach_hook.is_some())
             .field("pid", &self.child.as_ref().map(Child::id))
             .field("revert_steps", &self.revert_steps.len())
             .field("reverted", &self.reverted)
@@ -476,16 +501,68 @@ impl DetonationVm {
             backend,
             endpoint,
             guest_program: guest_program.into(),
+            attach_pid: None,
+            post_attach_hook: None,
             child: None,
             revert_steps: Vec::new(),
             reverted: false,
         }
     }
 
+    /// Attach to a live guest process PID over DAP instead of launching a binary.
+    pub fn with_attach_pid(mut self, pid: u32) -> Self {
+        self.attach_pid = Some(pid);
+        self
+    }
+
+    /// Update the live guest PID to attach to over DAP.
+    pub fn set_attach_pid(&mut self, pid: Option<u32>) {
+        self.attach_pid = pid;
+    }
+
+    /// Register a one-shot hook to release a debug-waiting target after DAP attach
+    /// (for example JDWP `VirtualMachine.Resume` + `Dispose` for Android `am start -D`).
+    pub fn with_post_attach_hook<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce() -> Result<(), Zone3Error> + Send + 'static,
+    {
+        self.post_attach_hook = Some(Box::new(f));
+        self
+    }
+
+    /// Set or replace the one-shot post-attach hook.
+    pub fn set_post_attach_hook<F>(&mut self, f: F)
+    where
+        F: FnOnce() -> Result<(), Zone3Error> + Send + 'static,
+    {
+        self.post_attach_hook = Some(Box::new(f));
+    }
+
+    /// Take and invoke the post-attach hook if registered; returns `Ok(())` when absent.
+    pub fn release_debug_wait(&mut self) -> Result<(), Zone3Error> {
+        if let Some(hook) = self.post_attach_hook.take() {
+            hook()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Update the guest program path once resolved during backend launch.
+    pub fn set_guest_program(&mut self, guest_program: impl Into<String>) {
+        self.guest_program = guest_program.into();
+    }
+
     /// Attach the VM process. It is killed and reaped first on revert.
     pub fn with_child(mut self, child: Child) -> Self {
         self.child = Some(child);
         self
+    }
+
+    /// Returns `true` when an attached VM child process has already exited.
+    pub(crate) fn child_exited(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))))
     }
 
     pub fn push_revert(&mut self, step: RevertStep) {
@@ -515,6 +592,10 @@ impl DetonationVm {
         &self.guest_program
     }
 
+    pub fn attach_pid(&self) -> Option<u32> {
+        self.attach_pid
+    }
+
     pub fn pid(&self) -> Option<u32> {
         self.child.as_ref().map(Child::id)
     }
@@ -530,6 +611,7 @@ impl DetonationVm {
             return Ok(());
         }
         self.reverted = true;
+        self.post_attach_hook = None;
         let mut first_err: Option<io::Error> = None;
         if let Some(mut child) = self.child.take() {
             if let Ok(None) = child.try_wait() {
@@ -603,10 +685,15 @@ pub trait Zone3Backend: Send + Sync + fmt::Debug {
 }
 
 /// Preference order for `TraceBackendKind::Auto`.
+///
+/// Physical devices (`IosDevice`, `AndroidDevice`) are never selected automatically;
+/// they run only when explicitly requested via `--backend ios-device` or `--backend android-device`.
 pub const fn auto_preference(target: Zone3Target) -> &'static [TraceBackendKind] {
     match target {
         Zone3Target::LinuxElf(_) => &[TraceBackendKind::Firecracker, TraceBackendKind::ColdLinux],
         Zone3Target::MacosMachO(_) => &[TraceBackendKind::Lume],
+        Zone3Target::IosApp(_) => &[TraceBackendKind::Vphone],
+        Zone3Target::AndroidApk(_) => &[TraceBackendKind::AndroidEmulator],
     }
 }
 
@@ -617,7 +704,14 @@ pub fn select_backend(
     target: Zone3Target,
     requested: TraceBackendKind,
 ) -> Result<Arc<dyn Zone3Backend>, Zone3Refusal> {
-    if !target.same_isa_as_host() {
+    let target_requires_host_isa = matches!(
+        target,
+        Zone3Target::LinuxElf(_) | Zone3Target::MacosMachO(_)
+    ) && !matches!(
+        requested,
+        TraceBackendKind::IosDevice | TraceBackendKind::AndroidDevice
+    );
+    if target_requires_host_isa && !target.same_isa_as_host() {
         return Err(Zone3Refusal::CrossIsa);
     }
     let order: Vec<TraceBackendKind> = if requested.is_concrete() {
@@ -661,12 +755,26 @@ pub fn find_tool(explicit: Option<&Path>, name: &str) -> Option<PathBuf> {
         .find(|c| c.is_file())
 }
 
+/// Spawn a command, retrying briefly on `ExecutableFileBusy` (`ETXTBSY` on Linux).
+pub(crate) fn spawn_retry(cmd: &mut Command) -> io::Result<Child> {
+    for attempt in 0..5 {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 4 => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    cmd.spawn()
+}
+
 /// Run a tool with stdio closed (INV-RED-5) and a hard timeout. Returns its success.
 pub fn run_tool(mut cmd: Command, timeout: Duration) -> io::Result<bool> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut child = cmd.spawn()?;
+    let mut child = spawn_retry(&mut cmd)?;
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -682,11 +790,11 @@ pub fn run_tool(mut cmd: Command, timeout: Duration) -> io::Result<bool> {
 }
 
 /// Run a host probe tool with a wall-clock timeout and bounded stdout capture (64 KiB).
-fn run_tool_stdout(mut cmd: Command, timeout: Duration) -> io::Result<Option<String>> {
+pub(crate) fn run_tool_stdout(mut cmd: Command, timeout: Duration) -> io::Result<Option<String>> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = cmd.spawn()?;
+    let mut child = spawn_retry(&mut cmd)?;
     let stdout = child.stdout.take();
     let reader = thread::spawn(move || -> Vec<u8> {
         let Some(r) = stdout else {
@@ -1137,7 +1245,7 @@ fn resolve_guest_route_interface(dap_addr: SocketAddr) -> Option<String> {
 /// anchor covers that exact interface immediately; otherwise the live on-link interface
 /// is enforced in [`verify_pf_anchor_post_launch`] after the VM starts and before the
 /// untrusted sample executes.
-fn verify_pf_anchor_pre_launch(anchor: &str, dap_addr: SocketAddr) -> bool {
+pub(crate) fn verify_pf_anchor_pre_launch(anchor: &str, dap_addr: SocketAddr) -> bool {
     if dap_addr.ip().is_loopback() || dap_addr.ip().is_unspecified() {
         return false;
     }
@@ -1186,7 +1294,7 @@ fn verify_pf_anchor_pre_launch(anchor: &str, dap_addr: SocketAddr) -> bool {
 /// clean, live on-link guest interface resolved via `/sbin/route -n get <dap_ip>`, that
 /// interface not `(skip)`, and the anchor's canonical block rule covering that exact
 /// interface.
-fn verify_pf_anchor_post_launch(anchor: &str, dap_addr: SocketAddr) -> bool {
+pub(crate) fn verify_pf_anchor_post_launch(anchor: &str, dap_addr: SocketAddr) -> bool {
     let Some(guest_iface) = resolve_guest_route_interface(dap_addr) else {
         return false;
     };
@@ -1239,7 +1347,7 @@ fn verify_container_network_host_only(tool: &Path, network: &str) -> bool {
     )
 }
 
-fn create_run_dir(run_root: &Path, run_id: &str) -> io::Result<PathBuf> {
+pub(crate) fn create_run_dir(run_root: &Path, run_id: &str) -> io::Result<PathBuf> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -1250,7 +1358,7 @@ fn create_run_dir(run_root: &Path, run_id: &str) -> io::Result<PathBuf> {
 }
 
 /// Copy the immutable sample into the per-run directory with `mode` and check its hash.
-fn stage_sample(spec: &DetonationSpec, dst: &Path, mode: u32) -> Result<(), Zone3Error> {
+pub(crate) fn stage_sample(spec: &DetonationSpec, dst: &Path, mode: u32) -> Result<(), Zone3Error> {
     let bytes = fs::read(&spec.sample)?;
     if Sha256::digest(&bytes) != spec.sample_sha256 {
         return Err(Zone3Error::InvalidSpec);
@@ -1261,7 +1369,7 @@ fn stage_sample(spec: &DetonationSpec, dst: &Path, mode: u32) -> Result<(), Zone
 }
 
 /// Paths embedded in JSON or tool arguments must be absolute, printable, and quote-free.
-fn validate_config_path(p: &Path) -> bool {
+pub(crate) fn validate_config_path(p: &Path) -> bool {
     p.is_absolute()
         && p.to_str().is_some_and(|s| {
             s.len() <= 1024
@@ -2114,6 +2222,7 @@ mod tests {
             match t {
                 Zone3Target::LinuxElf(_) => self.elf,
                 Zone3Target::MacosMachO(_) => self.macho,
+                Zone3Target::IosApp(_) | Zone3Target::AndroidApk(_) => false,
             }
         }
         fn probe(&self) -> Result<Zone3Proof, Zone3Refusal> {
@@ -2150,7 +2259,7 @@ mod tests {
     }
 
     #[test]
-    fn target_mapping_covers_elf_macho_and_refuses_pe() {
+    fn target_mapping_covers_elf_macho_mobile_and_refuses_pe() {
         assert_eq!(
             Zone3Target::from_format(TargetFormatIsa::ElfX86_64),
             Some(Zone3Target::LinuxElf(GuestArch::X86_64))
@@ -2158,6 +2267,19 @@ mod tests {
         assert_eq!(
             Zone3Target::from_format(TargetFormatIsa::MachoArm64e),
             Some(Zone3Target::MacosMachO(GuestArch::Aarch64))
+        );
+        assert_eq!(
+            Zone3Target::from_format(TargetFormatIsa::IosIpa),
+            Some(Zone3Target::IosApp(GuestArch::Aarch64))
+        );
+        assert_eq!(
+            Zone3Target::from_format(TargetFormatIsa::AndroidApk),
+            Some(Zone3Target::AndroidApk(None))
+        );
+        assert_eq!(Zone3Target::AndroidApk(None).arch(), None);
+        assert_eq!(
+            Zone3Target::AndroidApk(Some(GuestArch::Aarch64)).arch(),
+            Some(GuestArch::Aarch64)
         );
         assert_eq!(Zone3Target::from_format(TargetFormatIsa::PeX86_64), None);
         assert_eq!(Zone3Target::from_format(TargetFormatIsa::Other), None);
@@ -2301,6 +2423,7 @@ mod tests {
             sample_sha256: Sha256::digest(b"x"),
             target: host_elf(),
             run_id: "0123456789abcdef".into(),
+            expected_package_sha256: None,
         };
 
         let mut fc_cfg = FirecrackerConfig::new(

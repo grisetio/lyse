@@ -21,7 +21,8 @@ use object::{File, Object, ObjectSymbol};
 use crate::demangle::CompositeDemangler;
 use crate::flirt::FlirtBank;
 use crate::macho_cleanroom::{
-    ChainedPtrFormat, CsHashType, PacKey, parse_macho_cleanroom,
+    ChainedPtrFormat, CsHashType, EncryptionInfo, PacKey, check_macho_not_fairplay_encrypted,
+    inspect_macho_encryption, parse_macho_cleanroom,
 };
 use crate::mech_check::MechReason;
 use crate::slice::scan_slices;
@@ -49,7 +50,9 @@ fn assert_no_canary_in_bytes(haystack: &[u8], canary: &str, context: &str) {
         .flat_map(|u| u.to_le_bytes())
         .collect();
     assert!(
-        !haystack.windows(utf16le.len()).any(|w| w == utf16le.as_slice()),
+        !haystack
+            .windows(utf16le.len())
+            .any(|w| w == utf16le.as_slice()),
         "INV-RED-7 VIOLATION: UTF-16LE canary leaked in {context}"
     );
 
@@ -58,7 +61,9 @@ fn assert_no_canary_in_bytes(haystack: &[u8], canary: &str, context: &str) {
         .flat_map(|u| u.to_be_bytes())
         .collect();
     assert!(
-        !haystack.windows(utf16be.len()).any(|w| w == utf16be.as_slice()),
+        !haystack
+            .windows(utf16be.len())
+            .any(|w| w == utf16be.as_slice()),
         "INV-RED-7 VIOLATION: UTF-16BE canary leaked in {context}"
     );
 }
@@ -219,7 +224,11 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
         panic!("expected SliceTable, got {scan_resp:?}");
     };
     assert_eq!(slices.len(), 2);
-    assert!(slices.iter().all(|s| matches!(s.slice_id, SliceId::MachO { .. })));
+    assert!(
+        slices
+            .iter()
+            .all(|s| matches!(s.slice_id, SliceId::MachO { .. }))
+    );
 
     // 2. AnalyzeT0T1 on BOTH slices extracted directly from the universal binary!
     for slice_rec in &slices {
@@ -291,7 +300,10 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
 
         // Verify Clean-room #3 parsed LC_FUNCTION_STARTS, LC_DYLD_CHAINED_FIXUPS, and (on arm64) LC_CODE_SIGNATURE.
         let mc = parse_macho_cleanroom(slice_bytes, &CompositeDemangler).unwrap();
-        assert!(!mc.function_starts.is_empty(), "expected LC_FUNCTION_STARTS");
+        assert!(
+            !mc.function_starts.is_empty(),
+            "expected LC_FUNCTION_STARTS"
+        );
         let cf = mc.chained_fixups.expect("expected LC_DYLD_CHAINED_FIXUPS");
         assert!(!cf.fixup_ranges.is_empty(), "expected chained fixup ranges");
         assert!(!cf.binds.is_empty(), "expected chained binds");
@@ -318,7 +330,11 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
         let WorkerResponse::MechCheckResult(r) = mc_pass else {
             panic!("expected MechCheckResult");
         };
-        assert!(r.passed, "expected sig pass for add_two on {:?}: {r:?}", facts.format);
+        assert!(
+            r.passed,
+            "expected sig pass for add_two on {:?}: {r:?}",
+            facts.format
+        );
 
         // 2b. `sig` fail (arity too low): 1 arg on `add_two(int, int)`
         let WorkerResponse::MechCheckResult(r_low) = worker.handle(&WorkerRequest::MechCheck {
@@ -377,7 +393,11 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
         }) else {
             panic!("expected MechCheckResult");
         };
-        assert!(rt_ok.passed, "expected struct offset pass on {:?}: {rt_ok:?}", facts.format);
+        assert!(
+            rt_ok.passed,
+            "expected struct offset pass on {:?}: {rt_ok:?}",
+            facts.format
+        );
 
         let WorkerResponse::MechCheckResult(rt_bad) = worker.handle(&WorkerRequest::MechCheck {
             slice_sha256: slice_sha,
@@ -387,7 +407,11 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
         }) else {
             panic!("expected MechCheckResult");
         };
-        assert!(!rt_bad.passed, "expected struct offset mismatch on {:?}", facts.format);
+        assert!(
+            !rt_bad.passed,
+            "expected struct offset mismatch on {:?}",
+            facts.format
+        );
         assert_eq!(rt_bad.reason_code, MechReason::TypeOffsetMismatch.as_u16());
 
         // 2f. `const` pass/fail on `const_table`
@@ -429,9 +453,7 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
     let add_two_code = read_virtual_bytes(&t0_arm.segs, &arm64_bytes, add_two_va, 16).unwrap();
     let ret_const_code = read_virtual_bytes(&t0_arm.segs, &arm64_bytes, ret_const_va, 16).unwrap();
 
-    let hex_of = |b: &[u8]| -> String {
-        b.iter().map(|x| format!("{x:02X}")).collect()
-    };
+    let hex_of = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02X}")).collect() };
     let pat_text = format!(
         "{} 00 0000 0010 :0000 _memcpy\n{} 00 0000 0010 :0000 {CANARY}_PRIVATE_LIB\n---\n",
         hex_of(&add_two_code),
@@ -484,7 +506,11 @@ fn build_synthetic_elf64(machine: u16, code: &[u8], rodata: &[u8], upx_sec: bool
     //   0x3100..: 5x Elf64_Shdr (null, .text/UPX0, .rodata, .bss, .shstrtab)
     let mut buf = vec![0u8; 0x3400];
 
-    let text_sec_name = if upx_sec { b"UPX0\0".as_slice() } else { b".text\0".as_slice() };
+    let text_sec_name = if upx_sec {
+        b"UPX0\0".as_slice()
+    } else {
+        b".text\0".as_slice()
+    };
     let mut shstrtab = vec![0u8];
     let text_name_off = shstrtab.len() as u32;
     shstrtab.extend_from_slice(text_sec_name);
@@ -513,43 +539,88 @@ fn build_synthetic_elf64(machine: u16, code: &[u8], rodata: &[u8], upx_sec: bool
     buf[60..62].copy_from_slice(&5u16.to_le_bytes()); // e_shnum
     buf[62..64].copy_from_slice(&4u16.to_le_bytes()); // e_shstrndx
 
-    let write_phdr = |buf: &mut [u8], idx: usize, flags: u32, off: u64, va: u64, fsz: u64, msz: u64| {
-        let p = 64 + idx * 56;
-        buf[p..p + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        buf[p + 4..p + 8].copy_from_slice(&flags.to_le_bytes());
-        buf[p + 8..p + 16].copy_from_slice(&off.to_le_bytes());
-        buf[p + 16..p + 24].copy_from_slice(&va.to_le_bytes());
-        buf[p + 24..p + 32].copy_from_slice(&va.to_le_bytes());
-        buf[p + 32..p + 40].copy_from_slice(&fsz.to_le_bytes());
-        buf[p + 40..p + 48].copy_from_slice(&msz.to_le_bytes());
-        buf[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes());
-    };
+    let write_phdr =
+        |buf: &mut [u8], idx: usize, flags: u32, off: u64, va: u64, fsz: u64, msz: u64| {
+            let p = 64 + idx * 56;
+            buf[p..p + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            buf[p + 4..p + 8].copy_from_slice(&flags.to_le_bytes());
+            buf[p + 8..p + 16].copy_from_slice(&off.to_le_bytes());
+            buf[p + 16..p + 24].copy_from_slice(&va.to_le_bytes());
+            buf[p + 24..p + 32].copy_from_slice(&va.to_le_bytes());
+            buf[p + 32..p + 40].copy_from_slice(&fsz.to_le_bytes());
+            buf[p + 40..p + 48].copy_from_slice(&msz.to_le_bytes());
+            buf[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        };
 
-    write_phdr(&mut buf, 0, 5, 0x1000, 0x40_1000, code.len() as u64, code.len() as u64);
-    write_phdr(&mut buf, 1, 4, 0x2000, 0x40_2000, rodata.len() as u64, rodata.len() as u64);
+    write_phdr(
+        &mut buf,
+        0,
+        5,
+        0x1000,
+        0x40_1000,
+        code.len() as u64,
+        code.len() as u64,
+    );
+    write_phdr(
+        &mut buf,
+        1,
+        4,
+        0x2000,
+        0x40_2000,
+        rodata.len() as u64,
+        rodata.len() as u64,
+    );
     write_phdr(&mut buf, 2, 6, 0, 0x40_4000, 0, 0x200); // pure .bss segment
 
     buf[0x1000..0x1000 + code.len()].copy_from_slice(code);
     buf[0x2000..0x2000 + rodata.len()].copy_from_slice(rodata);
     buf[0x3000..0x3000 + shstrtab.len()].copy_from_slice(&shstrtab);
 
-    let write_shdr = |buf: &mut [u8], idx: usize, name: u32, ty: u32, flags: u64, va: u64, off: u64, sz: u64| {
-        let s = 0x3100 + idx * 64;
-        buf[s..s + 4].copy_from_slice(&name.to_le_bytes());
-        buf[s + 4..s + 8].copy_from_slice(&ty.to_le_bytes());
-        buf[s + 8..s + 16].copy_from_slice(&flags.to_le_bytes());
-        buf[s + 16..s + 24].copy_from_slice(&va.to_le_bytes());
-        buf[s + 24..s + 32].copy_from_slice(&off.to_le_bytes());
-        buf[s + 32..s + 40].copy_from_slice(&sz.to_le_bytes());
-    };
+    let write_shdr =
+        |buf: &mut [u8], idx: usize, name: u32, ty: u32, flags: u64, va: u64, off: u64, sz: u64| {
+            let s = 0x3100 + idx * 64;
+            buf[s..s + 4].copy_from_slice(&name.to_le_bytes());
+            buf[s + 4..s + 8].copy_from_slice(&ty.to_le_bytes());
+            buf[s + 8..s + 16].copy_from_slice(&flags.to_le_bytes());
+            buf[s + 16..s + 24].copy_from_slice(&va.to_le_bytes());
+            buf[s + 24..s + 32].copy_from_slice(&off.to_le_bytes());
+            buf[s + 32..s + 40].copy_from_slice(&sz.to_le_bytes());
+        };
     // 1: .text / UPX0 (SHT_PROGBITS, SHF_ALLOC|SHF_EXECINSTR = 6)
-    write_shdr(&mut buf, 1, text_name_off, 1, 6, 0x40_1000, 0x1000, code.len() as u64);
+    write_shdr(
+        &mut buf,
+        1,
+        text_name_off,
+        1,
+        6,
+        0x40_1000,
+        0x1000,
+        code.len() as u64,
+    );
     // 2: .rodata (SHT_PROGBITS, SHF_ALLOC = 2)
-    write_shdr(&mut buf, 2, rodata_name_off, 1, 2, 0x40_2000, 0x2000, rodata.len() as u64);
+    write_shdr(
+        &mut buf,
+        2,
+        rodata_name_off,
+        1,
+        2,
+        0x40_2000,
+        0x2000,
+        rodata.len() as u64,
+    );
     // 3: .bss (SHT_NOBITS = 8, SHF_ALLOC|SHF_WRITE = 3)
     write_shdr(&mut buf, 3, bss_name_off, 8, 3, 0x40_4000, 0, 0x200);
     // 4: .shstrtab (SHT_STRTAB = 3)
-    write_shdr(&mut buf, 4, shstr_name_off, 3, 0, 0, 0x3000, shstrtab.len() as u64);
+    write_shdr(
+        &mut buf,
+        4,
+        shstr_name_off,
+        3,
+        0,
+        0,
+        0x3000,
+        shstrtab.len() as u64,
+    );
 
     buf
 }
@@ -695,7 +766,14 @@ fn build_synthetic_pe64(code: &[u8], rdata: &[u8], pdata_entries: &[(u32, u32)])
     buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
 
     let sec_base = opt + 240;
-    let write_sec = |buf: &mut [u8], idx: usize, name: &[u8; 8], vsize: u32, rva: u32, raw_sz: u32, raw_off: u32, chars: u32| {
+    let write_sec = |buf: &mut [u8],
+                     idx: usize,
+                     name: &[u8; 8],
+                     vsize: u32,
+                     rva: u32,
+                     raw_sz: u32,
+                     raw_off: u32,
+                     chars: u32| {
         let s = sec_base + idx * 40;
         buf[s..s + 8].copy_from_slice(name);
         buf[s + 8..s + 12].copy_from_slice(&vsize.to_le_bytes());
@@ -706,9 +784,36 @@ fn build_synthetic_pe64(code: &[u8], rdata: &[u8], pdata_entries: &[(u32, u32)])
     };
 
     let pdata_len = (pdata_entries.len() * 12) as u32;
-    write_sec(&mut buf, 0, b".text\0\0\0", code.len() as u32, 0x1000, 0x200, 0x400, 0x6000_0020);
-    write_sec(&mut buf, 1, b".rdata\0\0", rdata.len() as u32, 0x2000, 0x200, 0x600, 0x4000_0040);
-    write_sec(&mut buf, 2, b".pdata\0\0", pdata_len, 0x3000, 0x200, 0x800, 0x4000_0040);
+    write_sec(
+        &mut buf,
+        0,
+        b".text\0\0\0",
+        code.len() as u32,
+        0x1000,
+        0x200,
+        0x400,
+        0x6000_0020,
+    );
+    write_sec(
+        &mut buf,
+        1,
+        b".rdata\0\0",
+        rdata.len() as u32,
+        0x2000,
+        0x200,
+        0x600,
+        0x4000_0040,
+    );
+    write_sec(
+        &mut buf,
+        2,
+        b".pdata\0\0",
+        pdata_len,
+        0x3000,
+        0x200,
+        0x800,
+        0x4000_0040,
+    );
 
     buf[0x400..0x400 + code.len()].copy_from_slice(code);
     buf[0x600..0x600 + rdata.len()].copy_from_slice(rdata);
@@ -770,7 +875,10 @@ fn synthetic_pe_x86_64_with_pdata_win64_mech_check_and_leak_check() {
     // `.pdata` seeded function 2 at 0x1_4000_1010!
     assert!(facts.fns.iter().any(|f| f.entry_va == 0x1_4000_1000));
     assert!(facts.fns.iter().any(|f| f.entry_va == 0x1_4000_1010));
-    assert!(facts.strs.len() >= 2, "expected both ASCII and UTF-16LE strings");
+    assert!(
+        facts.strs.len() >= 2,
+        "expected both ASCII and UTF-16LE strings"
+    );
 
     // Win64 `sig` check on fn 1 (reads rcx & rdx -> 2 args)
     let WorkerResponse::MechCheckResult(r_ok) = worker.handle(&WorkerRequest::MechCheck {
@@ -792,7 +900,10 @@ fn synthetic_pe_x86_64_with_pdata_win64_mech_check_and_leak_check() {
     }) else {
         panic!("expected MechCheckResult");
     };
-    assert!(r_ty_ok.passed, "expected LLP64 offset +8 match: {r_ty_ok:?}");
+    assert!(
+        r_ty_ok.passed,
+        "expected LLP64 offset +8 match: {r_ty_ok:?}"
+    );
 }
 
 // ===========================================================================
@@ -901,7 +1012,10 @@ fn cleanroom_macho_arm64e_userland24_pac_chained_fixups_walk_and_redaction() {
     assert_eq!(mc.function_starts, vec![0x1_0000_0400]);
 
     let info = mc.chained_fixups.unwrap();
-    assert!(info.pointer_formats.contains(&ChainedPtrFormat::Arm64eUserland24));
+    assert!(
+        info.pointer_formats
+            .contains(&ChainedPtrFormat::Arm64eUserland24)
+    );
     assert_eq!(info.pac_fixup_count, 3);
     assert_eq!(
         info.fixup_ranges,
@@ -928,6 +1042,387 @@ fn cleanroom_macho_arm64e_userland24_pac_chained_fixups_walk_and_redaction() {
     // Ensure canary symbol name never leaks in debug output!
     let dbg = format!("{info:?}");
     assert_no_canary_in_bytes(dbg.as_bytes(), CANARY, "ChainedFixupsInfo debug");
+}
+
+// ===========================================================================
+// 3b. FairPlay `LC_ENCRYPTION_INFO{,_64}` fail-closed gate and ZIP container hint
+// ===========================================================================
+
+/// Shape of the synthetic encryption load command.
+#[derive(Clone, Copy)]
+struct EncCmd {
+    /// `LC_ENCRYPTION_INFO_64` (`0x2c`) if true, else `LC_ENCRYPTION_INFO` (`0x21`).
+    is_64: bool,
+    cmdsize: u32,
+    cryptid: u32,
+}
+
+/// Build a minimal thin Mach-O (`MH_EXECUTE`) with one `__TEXT` segment covering the whole
+/// 0x1000-byte file and one encryption load command placed after it.
+fn build_synthetic_macho_with_encryption(
+    is_64: bool,
+    big_endian: bool,
+    cputype: u32,
+    cpusubtype: u32,
+    enc: EncCmd,
+) -> Vec<u8> {
+    const FILE_LEN: usize = 0x1000;
+    let mut img = vec![0u8; FILE_LEN];
+    let put32 = |img: &mut [u8], off: usize, v: u32| {
+        let b = if big_endian {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        };
+        img[off..off + 4].copy_from_slice(&b);
+    };
+    let put64 = |img: &mut [u8], off: usize, v: u64| {
+        let b = if big_endian {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        };
+        img[off..off + 8].copy_from_slice(&b);
+    };
+
+    let (magic, header_size, seg_cmd, seg_size) = if is_64 {
+        (0xfeed_facfu32, 32usize, 0x19u32, 72u32)
+    } else {
+        (0xfeed_faceu32, 28usize, 0x01u32, 56u32)
+    };
+    put32(&mut img, 0, magic);
+    put32(&mut img, 4, cputype);
+    put32(&mut img, 8, cpusubtype);
+    put32(&mut img, 12, 2); // MH_EXECUTE
+    put32(&mut img, 16, 2); // ncmds
+    put32(&mut img, 20, seg_size + enc.cmdsize); // sizeofcmds
+
+    // __TEXT segment (r-x), no sections.
+    let mut pos = header_size;
+    put32(&mut img, pos, seg_cmd);
+    put32(&mut img, pos + 4, seg_size);
+    img[pos + 8..pos + 14].copy_from_slice(b"__TEXT");
+    if is_64 {
+        put64(&mut img, pos + 24, 0x1_0000_0000); // vmaddr
+        put64(&mut img, pos + 32, FILE_LEN as u64); // vmsize
+        put64(&mut img, pos + 40, 0); // fileoff
+        put64(&mut img, pos + 48, FILE_LEN as u64); // filesize
+        put32(&mut img, pos + 56, 5); // maxprot
+        put32(&mut img, pos + 60, 5); // initprot
+    } else {
+        put32(&mut img, pos + 24, 0x4000); // vmaddr
+        put32(&mut img, pos + 28, FILE_LEN as u32); // vmsize
+        put32(&mut img, pos + 32, 0); // fileoff
+        put32(&mut img, pos + 36, FILE_LEN as u32); // filesize
+        put32(&mut img, pos + 40, 5); // maxprot
+        put32(&mut img, pos + 44, 5); // initprot
+    }
+    pos += seg_size as usize;
+
+    // Encryption command: write only the fields that fit in `cmdsize`.
+    let fields: [u32; 5] = [
+        if enc.is_64 { 0x2c } else { 0x21 },
+        enc.cmdsize,
+        0x400, // cryptoff
+        0x800, // cryptsize
+        enc.cryptid,
+    ];
+    for (i, v) in fields.iter().enumerate() {
+        if (i + 1) * 4 <= enc.cmdsize as usize {
+            put32(&mut img, pos + i * 4, *v);
+        }
+    }
+    img
+}
+
+const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+const CPU_TYPE_ARM: u32 = 12;
+const ENC64: EncCmd = EncCmd {
+    is_64: true,
+    cmdsize: 24,
+    cryptid: 0,
+};
+
+fn worker_slice_scan(worker: &mut NativeWorker, bytes: &[u8]) -> WorkerResponse {
+    let bin_sha = worker.add_sample_bytes(bytes.to_vec());
+    worker.handle(&WorkerRequest::SliceScan {
+        binary_sha256: bin_sha,
+        file_size: bytes.len() as u64,
+    })
+}
+
+fn worker_analyze_thin(worker: &mut NativeWorker, bytes: &[u8]) -> WorkerResponse {
+    worker.handle(&WorkerRequest::AnalyzeT0T1 {
+        slice_sha256: SliceSha256::digest(bytes),
+        slice_id: SliceId::Thin,
+        slice_offset: 0,
+        slice_len: bytes.len() as u64,
+    })
+}
+
+fn assert_fairplay(resp: &WorkerResponse, cryptid: u64, context: &str) {
+    match resp {
+        WorkerResponse::Error(e) => {
+            assert_eq!(e.code, ErrorCode::FairplayEncrypted, "{context}");
+            assert_eq!(e.detail, cryptid, "{context}");
+        }
+        other => panic!("{context}: expected E_FAIRPLAY_ENCRYPTED, got {other:?}"),
+    }
+}
+
+#[test]
+fn fairplay_encrypted_macho64_fails_closed_in_slice_scan_and_analyze() {
+    let enc = EncCmd {
+        cryptid: 1,
+        ..ENC64
+    };
+    let img = build_synthetic_macho_with_encryption(true, false, CPU_TYPE_ARM64, 0, enc);
+
+    let err = check_macho_not_fairplay_encrypted(&img).unwrap_err();
+    assert_eq!((err.code, err.detail), (ErrorCode::FairplayEncrypted, 1));
+    assert_eq!(
+        scan_slices(&img).unwrap_err().code,
+        ErrorCode::FairplayEncrypted
+    );
+    assert_eq!(
+        index_t0(&img, 0).unwrap_err().code,
+        ErrorCode::FairplayEncrypted
+    );
+
+    let mut worker = NativeWorker::default();
+    let resp = worker_slice_scan(&mut worker, &img);
+    assert_fairplay(&resp, 1, "SliceScan on encrypted Mach-O 64");
+    let resp = worker_analyze_thin(&mut worker, &img);
+    assert_fairplay(&resp, 1, "AnalyzeT0T1 on encrypted Mach-O 64");
+
+    assert_eq!(
+        inspect_macho_encryption(&img),
+        Some(EncryptionInfo {
+            cryptoff: 0x400,
+            cryptsize: 0x800,
+            cryptid: 1,
+            is_64: true,
+        })
+    );
+
+    // Big-endian (`MH_CIGAM_64`) variant is detected too.
+    let be = build_synthetic_macho_with_encryption(true, true, CPU_TYPE_ARM64, 0, enc);
+    let err = check_macho_not_fairplay_encrypted(&be).unwrap_err();
+    assert_eq!((err.code, err.detail), (ErrorCode::FairplayEncrypted, 1));
+}
+
+#[test]
+fn fairplay_encrypted_macho32_fails_closed_both_endiannesses() {
+    for big_endian in [false, true] {
+        let enc = EncCmd {
+            is_64: false,
+            cmdsize: 20,
+            cryptid: 1,
+        };
+        let img = build_synthetic_macho_with_encryption(false, big_endian, CPU_TYPE_ARM, 9, enc);
+        let err = check_macho_not_fairplay_encrypted(&img).unwrap_err();
+        assert_eq!((err.code, err.detail), (ErrorCode::FairplayEncrypted, 1));
+        // The gate runs before CPU classification, so even an unsupported ISA reports FairPlay.
+        assert_eq!(
+            scan_slices(&img).unwrap_err().code,
+            ErrorCode::FairplayEncrypted
+        );
+        let info = inspect_macho_encryption(&img).unwrap();
+        assert!(!info.is_64);
+        assert_eq!(info.cryptid, 1);
+    }
+}
+
+#[test]
+fn decrypted_macho64_cryptid_zero_passes_gate_and_slice_scan() {
+    let img = build_synthetic_macho_with_encryption(true, false, CPU_TYPE_ARM64, 0, ENC64);
+    check_macho_not_fairplay_encrypted(&img).unwrap();
+
+    let mut worker = NativeWorker::default();
+    match worker_slice_scan(&mut worker, &img) {
+        WorkerResponse::SliceTable { format, slices } => {
+            assert_eq!(format, TargetFormatIsa::MachoArm64);
+            assert_eq!(slices.len(), 1);
+            assert_eq!(slices[0].slice_id, SliceId::Thin);
+        }
+        other => panic!("expected SliceTable, got {other:?}"),
+    }
+
+    let mc = parse_macho_cleanroom(&img, &CompositeDemangler).unwrap();
+    assert_eq!(
+        mc.encryption_info,
+        Some(EncryptionInfo {
+            cryptoff: 0x400,
+            cryptsize: 0x800,
+            cryptid: 0,
+            is_64: true,
+        })
+    );
+}
+
+#[test]
+fn fat_macho_with_one_encrypted_slice_fails_closed() {
+    let clean = build_synthetic_macho_with_encryption(true, false, CPU_TYPE_ARM64, 0, ENC64);
+    let encrypted = build_synthetic_macho_with_encryption(
+        true,
+        false,
+        CPU_TYPE_X86_64,
+        3,
+        EncCmd {
+            cryptid: 1,
+            ..ENC64
+        },
+    );
+
+    // FAT_MAGIC header (big-endian) with two `fat_arch` entries, slices at 0x1000 and 0x2000.
+    let mut fat = vec![0u8; 0x3000];
+    fat[0..4].copy_from_slice(&0xcafe_babeu32.to_be_bytes());
+    fat[4..8].copy_from_slice(&2u32.to_be_bytes());
+    for (i, (cputype, cpusubtype, offset)) in [
+        (CPU_TYPE_ARM64, 0u32, 0x1000u32),
+        (CPU_TYPE_X86_64, 3u32, 0x2000u32),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let a = 8 + i * 20;
+        fat[a..a + 4].copy_from_slice(&cputype.to_be_bytes());
+        fat[a + 4..a + 8].copy_from_slice(&cpusubtype.to_be_bytes());
+        fat[a + 8..a + 12].copy_from_slice(&offset.to_be_bytes());
+        fat[a + 12..a + 16].copy_from_slice(&0x1000u32.to_be_bytes());
+        fat[a + 16..a + 20].copy_from_slice(&12u32.to_be_bytes()); // align 2^12
+    }
+    fat[0x1000..0x2000].copy_from_slice(&clean);
+    fat[0x2000..0x3000].copy_from_slice(&encrypted);
+
+    // Sanity: the same container with both slices clean scans successfully.
+    let mut fat_clean = fat.clone();
+    fat_clean[0x2000..0x3000].copy_from_slice(&build_synthetic_macho_with_encryption(
+        true,
+        false,
+        CPU_TYPE_X86_64,
+        3,
+        ENC64,
+    ));
+    assert_eq!(scan_slices(&fat_clean).unwrap().slices.len(), 2);
+
+    let mut worker = NativeWorker::default();
+    let resp = worker_slice_scan(&mut worker, &fat);
+    assert_fairplay(&resp, 1, "SliceScan on fat Mach-O with one encrypted slice");
+}
+
+#[test]
+fn malformed_encryption_and_load_commands_fail_closed_with_validation_failed() {
+    // Truncated `LC_ENCRYPTION_INFO_64` (cmdsize 16 < 24), with `cryptid` unreadable.
+    let img = build_synthetic_macho_with_encryption(
+        true,
+        false,
+        CPU_TYPE_ARM64,
+        0,
+        EncCmd {
+            cmdsize: 16,
+            cryptid: 1,
+            ..ENC64
+        },
+    );
+    let err = check_macho_not_fairplay_encrypted(&img).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+    assert_eq!(
+        scan_slices(&img).unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+    assert_eq!(inspect_macho_encryption(&img), None);
+    let mut worker = NativeWorker::default();
+    match worker_slice_scan(&mut worker, &img) {
+        WorkerResponse::Error(e) => assert_eq!(e.code, ErrorCode::ValidationFailed),
+        other => panic!("expected E_VALIDATION_FAILED, got {other:?}"),
+    }
+
+    // `LC_ENCRYPTION_INFO_64` padded to 20 bytes (cryptid present but `pad` missing) is still
+    // truncated per `encryption_info_command_64`.
+    let img = build_synthetic_macho_with_encryption(
+        true,
+        false,
+        CPU_TYPE_ARM64,
+        0,
+        EncCmd {
+            cmdsize: 20,
+            ..ENC64
+        },
+    );
+    assert_eq!(
+        check_macho_not_fairplay_encrypted(&img).unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+
+    let base = build_synthetic_macho_with_encryption(true, false, CPU_TYPE_ARM64, 0, ENC64);
+    let enc_pos = 32 + 72;
+
+    // `cmdsize < 8` on any load command stops the walk -> fail closed.
+    let mut bad = base.clone();
+    bad[enc_pos + 4..enc_pos + 8].copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(
+        check_macho_not_fairplay_encrypted(&bad).unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+
+    // `cmdsize` overflowing / running past `sizeofcmds`.
+    let mut bad = base.clone();
+    bad[enc_pos + 4..enc_pos + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(
+        check_macho_not_fairplay_encrypted(&bad).unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+
+    // `ncmds > 4096`.
+    let mut bad = base.clone();
+    bad[16..20].copy_from_slice(&4097u32.to_le_bytes());
+    assert_eq!(
+        check_macho_not_fairplay_encrypted(&bad).unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+
+    // `ncmds` claims more commands than `sizeofcmds` holds.
+    let mut bad = base.clone();
+    bad[16..20].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(
+        check_macho_not_fairplay_encrypted(&bad).unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+
+    // Encrypted range past end of file.
+    let mut bad = base;
+    bad[enc_pos + 12..enc_pos + 16].copy_from_slice(&0x1_0000u32.to_le_bytes());
+    assert_eq!(
+        check_macho_not_fairplay_encrypted(&bad).unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+
+    // Non-Mach-O input has nothing to check.
+    check_macho_not_fairplay_encrypted(b"\x7fELF\x02\x01\x01\x00").unwrap();
+    check_macho_not_fairplay_encrypted(b"").unwrap();
+}
+
+#[test]
+fn slice_scan_on_zip_returns_zip_container_detected() {
+    let mut zip = b"PK\x03\x04\x14\x00\x00\x00\x08\x00".to_vec();
+    zip.resize(64, 0);
+    let mut worker = NativeWorker::default();
+    assert!(matches!(
+        worker_slice_scan(&mut worker, &zip),
+        WorkerResponse::ZipContainerDetected
+    ));
+
+    let mut empty_zip = vec![0u8; 22];
+    empty_zip[..4].copy_from_slice(b"PK\x05\x06");
+    assert!(matches!(
+        worker_slice_scan(&mut worker, &empty_zip),
+        WorkerResponse::ZipContainerDetected
+    ));
+
+    // `scan_slices` itself stays native-slice-only.
+    assert_eq!(scan_slices(&zip).unwrap_err().code, ErrorCode::Unsupported);
 }
 
 // ===========================================================================

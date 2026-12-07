@@ -31,10 +31,8 @@ impl TempDir {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "lyse_wdex_{tag}_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("lyse_wdex_{tag}_{}_{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -412,15 +410,11 @@ fn dex_versions_035_and_041_parse_handles_only() {
         assert_eq!(report.classes[0].direct_methods, 3);
         assert_eq!(report.classes[0].virtual_methods, 4);
         assert!(is_valid_handle_str(&report.strings[0].handle.to_string()));
-        assert!(is_valid_handle_str(&report.methods[0].name_handle.to_string()));
-        assert_eq!(
-            report.strings[0].handle.kind,
-            HandleKind::Str
-        );
-        assert_eq!(
-            report.methods[0].name_handle.kind,
-            HandleKind::Sym
-        );
+        assert!(is_valid_handle_str(
+            &report.methods[0].name_handle.to_string()
+        ));
+        assert_eq!(report.strings[0].handle.kind, HandleKind::Str);
+        assert_eq!(report.methods[0].name_handle.kind, HandleKind::Sym);
     }
 }
 
@@ -428,9 +422,17 @@ fn dex_versions_035_and_041_parse_handles_only() {
 fn apk_with_signing_block_axml_arsc_and_dex() {
     let dex = build_synthetic_dex(
         b"039",
-        &["Lcom/app/Main;", "Ljava/lang/Object;", "onCreate", "Main.java"],
+        &[
+            "Lcom/app/Main;",
+            "Ljava/lang/Object;",
+            "onCreate",
+            "Main.java",
+        ],
     );
-    let axml = build_synthetic_axml(&["manifest", "http://schemas.android.com/apk/res/android"], false);
+    let axml = build_synthetic_axml(
+        &["manifest", "http://schemas.android.com/apk/res/android"],
+        false,
+    );
     let arsc = build_synthetic_arsc("com.example.app", &["app_name"], &["title_key"]);
 
     let apk = build_zip(
@@ -460,7 +462,10 @@ fn apk_with_signing_block_axml_arsc_and_dex() {
                 spoof_encrypted: false,
             },
         ],
-        &[(0x7109_871a, b"v2-signer-bytes"), (0xf053_68c0, b"v3-signer-bytes")],
+        &[
+            (0x7109_871a, b"v2-signer-bytes"),
+            (0xf053_68c0, b"v3-signer-bytes"),
+        ],
     );
 
     let report = parse_apk(&apk, &DexLimits::default()).unwrap();
@@ -470,7 +475,10 @@ fn apk_with_signing_block_axml_arsc_and_dex() {
     assert_eq!(sb.entries.len(), 2);
     assert_eq!(sb.entries[0].scheme, ApkSigScheme::V2);
     assert_eq!(sb.entries[1].scheme, ApkSigScheme::V3);
-    assert_eq!(report.manifest_axml.as_ref().unwrap().string_handles.len(), 2);
+    assert_eq!(
+        report.manifest_axml.as_ref().unwrap().string_handles.len(),
+        2
+    );
     assert_eq!(report.resources_arsc.as_ref().unwrap().packages.len(), 1);
     assert_eq!(report.dex_files.len(), 1);
 }
@@ -479,7 +487,12 @@ fn apk_with_signing_block_axml_arsc_and_dex() {
 fn badpack_malformed_zip_flags_tampering_and_recovers_dex() {
     let dex = build_synthetic_dex(
         b"035",
-        &["Lcom/badpack/Hidden;", "Ljava/lang/Object;", "run", "Hidden.java"],
+        &[
+            "Lcom/badpack/Hidden;",
+            "Ljava/lang/Object;",
+            "run",
+            "Hidden.java",
+        ],
     );
     // BadPack tampering: CDH says stored (0), LFH lies and says deflate (8),
     // LFH filename differs, and encrypted GP flag bit is spoofed!
@@ -586,7 +599,7 @@ fn decompiler_adapters_return_unsupported_when_absent_and_translate_when_present
 
     // Timeout test
     let slow_ddc = dir.path().join("ddc_slow");
-    std::fs::write(&slow_ddc, "#!/bin/sh\nexec sleep 5\n").unwrap();
+    std::fs::write(&slow_ddc, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
     let mut perms = std::fs::metadata(&slow_ddc).unwrap().permissions();
     perms.set_mode(0o755);
     std::fs::set_permissions(&slow_ddc, perms).unwrap();
@@ -691,10 +704,6 @@ fn inv_red_7_unique_marker_leak_test_apk_dex_axml_arsc() {
     assert_zero_leaks("token stream", format!("{toks:?}").as_bytes());
 
     // Verify expected Handle equality sanity
-    let expected_str = Handle::from_raw_bytes(
-        HandleKind::Str,
-        HandleLoc::FileOff(0),
-        b"probe",
-    );
+    let expected_str = Handle::from_raw_bytes(HandleKind::Str, HandleLoc::FileOff(0), b"probe");
     assert!(is_valid_handle_str(&expected_str.to_string()));
 }

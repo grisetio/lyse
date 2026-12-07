@@ -450,6 +450,11 @@ impl Zone2ATransport for MockZone2A {
                 },
             )),
             WorkerRequest::VerifyCheck { .. } => Err(TypedError::new(ErrorCode::Unauthorized, 0)),
+            WorkerRequest::InspectApk { .. }
+            | WorkerRequest::InspectIpa { .. }
+            | WorkerRequest::ExtractContainerSlice { .. } => {
+                Err(TypedError::new(ErrorCode::Unsupported, 0))
+            }
         }
     }
 

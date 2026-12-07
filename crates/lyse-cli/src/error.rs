@@ -54,7 +54,9 @@ impl CliError {
     pub fn from_typed_error(err: TypedError) -> Self {
         let code = match err.code {
             ErrorCode::NotFound => ExitCode::NotFound,
-            ErrorCode::Unsupported | ErrorCode::TierUnavailable => ExitCode::Unsupported,
+            ErrorCode::Unsupported | ErrorCode::TierUnavailable | ErrorCode::FairplayEncrypted => {
+                ExitCode::Unsupported
+            }
             ErrorCode::InvalidRequest
             | ErrorCode::ValidationFailed
             | ErrorCode::SizeLimitExceeded => ExitCode::UsageError,

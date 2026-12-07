@@ -63,7 +63,7 @@ impl Abi {
             TargetFormatIsa::ElfAarch64
             | TargetFormatIsa::MachoArm64
             | TargetFormatIsa::MachoArm64e => Some(Self::Aapcs64),
-            TargetFormatIsa::Other => None,
+            TargetFormatIsa::Other | TargetFormatIsa::AndroidApk | TargetFormatIsa::IosIpa => None,
         }
     }
 
@@ -345,18 +345,36 @@ fn parse_type_info(tokens: &[Tok<'_>], pos: &mut usize, llp64: bool) -> Option<T
             match tokens.get(*pos) {
                 Some(Tok::Ident("char")) => {
                     *pos += 1;
-                    TypeInfo { size: 1, align: 1, is_float: false, is_void: false, is_ptr: false }
+                    TypeInfo {
+                        size: 1,
+                        align: 1,
+                        is_float: false,
+                        is_void: false,
+                        is_ptr: false,
+                    }
                 }
                 Some(Tok::Ident("short")) => {
                     *pos += 1;
                     if matches!(tokens.get(*pos), Some(Tok::Ident("int"))) {
                         *pos += 1;
                     }
-                    TypeInfo { size: 2, align: 2, is_float: false, is_void: false, is_ptr: false }
+                    TypeInfo {
+                        size: 2,
+                        align: 2,
+                        is_float: false,
+                        is_void: false,
+                        is_ptr: false,
+                    }
                 }
                 Some(Tok::Ident("int")) => {
                     *pos += 1;
-                    TypeInfo { size: 4, align: 4, is_float: false, is_void: false, is_ptr: false }
+                    TypeInfo {
+                        size: 4,
+                        align: 4,
+                        is_float: false,
+                        is_void: false,
+                        is_ptr: false,
+                    }
                 }
                 Some(Tok::Ident("long")) => {
                     *pos += 1;
@@ -369,9 +387,21 @@ fn parse_type_info(tokens: &[Tok<'_>], pos: &mut usize, llp64: bool) -> Option<T
                         *pos += 1;
                     }
                     let sz = if long_long || !llp64 { 8 } else { 4 };
-                    TypeInfo { size: sz, align: sz, is_float: false, is_void: false, is_ptr: false }
+                    TypeInfo {
+                        size: sz,
+                        align: sz,
+                        is_float: false,
+                        is_void: false,
+                        is_ptr: false,
+                    }
                 }
-                _ => TypeInfo { size: 4, align: 4, is_float: false, is_void: false, is_ptr: false },
+                _ => TypeInfo {
+                    size: 4,
+                    align: 4,
+                    is_float: false,
+                    is_void: false,
+                    is_ptr: false,
+                },
             }
         }
         Tok::Ident("short") => {
@@ -379,7 +409,13 @@ fn parse_type_info(tokens: &[Tok<'_>], pos: &mut usize, llp64: bool) -> Option<T
             if matches!(tokens.get(*pos), Some(Tok::Ident("int"))) {
                 *pos += 1;
             }
-            TypeInfo { size: 2, align: 2, is_float: false, is_void: false, is_ptr: false }
+            TypeInfo {
+                size: 2,
+                align: 2,
+                is_float: false,
+                is_void: false,
+                is_ptr: false,
+            }
         }
         Tok::Ident("long") => {
             *pos += 1;
@@ -396,36 +432,84 @@ fn parse_type_info(tokens: &[Tok<'_>], pos: &mut usize, llp64: bool) -> Option<T
                 is_double = true;
             }
             if is_double {
-                TypeInfo { size: 16, align: 16, is_float: true, is_void: false, is_ptr: false }
+                TypeInfo {
+                    size: 16,
+                    align: 16,
+                    is_float: true,
+                    is_void: false,
+                    is_ptr: false,
+                }
             } else {
                 let sz = if long_long || !llp64 { 8 } else { 4 };
-                TypeInfo { size: sz, align: sz, is_float: false, is_void: false, is_ptr: false }
+                TypeInfo {
+                    size: sz,
+                    align: sz,
+                    is_float: false,
+                    is_void: false,
+                    is_ptr: false,
+                }
             }
         }
         Tok::Ident(base) => {
             *pos += 1;
             match *base {
-                "void" => TypeInfo { size: 0, align: 1, is_float: false, is_void: true, is_ptr: false },
-                "bool" | "_Bool" | "char" | "int8_t" | "uint8_t" => {
-                    TypeInfo { size: 1, align: 1, is_float: false, is_void: false, is_ptr: false }
-                }
-                "int16_t" | "uint16_t" => {
-                    TypeInfo { size: 2, align: 2, is_float: false, is_void: false, is_ptr: false }
-                }
-                "int" | "int32_t" | "uint32_t" => {
-                    TypeInfo { size: 4, align: 4, is_float: false, is_void: false, is_ptr: false }
-                }
-                "float" => {
-                    TypeInfo { size: 4, align: 4, is_float: true, is_void: false, is_ptr: false }
-                }
-                "double" => {
-                    TypeInfo { size: 8, align: 8, is_float: true, is_void: false, is_ptr: false }
-                }
+                "void" => TypeInfo {
+                    size: 0,
+                    align: 1,
+                    is_float: false,
+                    is_void: true,
+                    is_ptr: false,
+                },
+                "bool" | "_Bool" | "char" | "int8_t" | "uint8_t" => TypeInfo {
+                    size: 1,
+                    align: 1,
+                    is_float: false,
+                    is_void: false,
+                    is_ptr: false,
+                },
+                "int16_t" | "uint16_t" => TypeInfo {
+                    size: 2,
+                    align: 2,
+                    is_float: false,
+                    is_void: false,
+                    is_ptr: false,
+                },
+                "int" | "int32_t" | "uint32_t" => TypeInfo {
+                    size: 4,
+                    align: 4,
+                    is_float: false,
+                    is_void: false,
+                    is_ptr: false,
+                },
+                "float" => TypeInfo {
+                    size: 4,
+                    align: 4,
+                    is_float: true,
+                    is_void: false,
+                    is_ptr: false,
+                },
+                "double" => TypeInfo {
+                    size: 8,
+                    align: 8,
+                    is_float: true,
+                    is_void: false,
+                    is_ptr: false,
+                },
                 "int64_t" | "uint64_t" | "size_t" | "ssize_t" | "intptr_t" | "uintptr_t"
-                | "ptrdiff_t" => {
-                    TypeInfo { size: 8, align: 8, is_float: false, is_void: false, is_ptr: false }
-                }
-                _ => TypeInfo { size: 8, align: 8, is_float: false, is_void: false, is_ptr: false },
+                | "ptrdiff_t" => TypeInfo {
+                    size: 8,
+                    align: 8,
+                    is_float: false,
+                    is_void: false,
+                    is_ptr: false,
+                },
+                _ => TypeInfo {
+                    size: 8,
+                    align: 8,
+                    is_float: false,
+                    is_void: false,
+                    is_ptr: false,
+                },
             }
         }
         _ => return None,
@@ -685,8 +769,7 @@ fn analyze_live_in_x86(func: &Function, abi: Abi) -> LiveInArgs {
         let mut used_fp = 0u16;
 
         for insn in &blk.insns {
-            let mut decoder =
-                IcedDecoder::with_ip(64, insn.raw(), insn.va, DecoderOptions::NONE);
+            let mut decoder = IcedDecoder::with_ip(64, insn.raw(), insn.va, DecoderOptions::NONE);
             let ins = decoder.decode();
             if ins.is_invalid() {
                 continue;
@@ -713,11 +796,17 @@ fn analyze_live_in_x86(func: &Function, abi: Abi) -> LiveInArgs {
                 let acc = ur.access();
                 let is_read = matches!(
                     acc,
-                    OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+                    OpAccess::Read
+                        | OpAccess::CondRead
+                        | OpAccess::ReadWrite
+                        | OpAccess::ReadCondWrite
                 );
                 let is_write = matches!(
                     acc,
-                    OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
+                    OpAccess::Write
+                        | OpAccess::ReadWrite
+                        | OpAccess::CondWrite
+                        | OpAccess::ReadCondWrite
                 );
                 if let Some(idx) = x86_int_arg_index(ur.register(), abi) {
                     if is_read {
@@ -790,9 +879,7 @@ fn analyze_live_in_x86(func: &Function, abi: Abi) -> LiveInArgs {
     res
 }
 
-fn arm64_op_reads_writes(
-    decoded: &yaxpeax_arm::armv8::a64::Instruction,
-) -> (u16, u16, u16, u16) {
+fn arm64_op_reads_writes(decoded: &yaxpeax_arm::armv8::a64::Instruction) -> (u16, u16, u16, u16) {
     let mut read_int = 0u16;
     let mut read_fp = 0u16;
     let mut write_int = 0u16;
@@ -871,8 +958,10 @@ fn arm64_op_reads_writes(
     };
 
     // Self-zeroing `eor rd, rn, rn` or `sub rd, rn, rn`
-    if matches!(decoded.opcode, ArmOpcode::EOR | ArmOpcode::SUB | ArmOpcode::SUBS)
-        && decoded.operands[1] == decoded.operands[2]
+    if matches!(
+        decoded.opcode,
+        ArmOpcode::EOR | ArmOpcode::SUB | ArmOpcode::SUBS
+    ) && decoded.operands[1] == decoded.operands[2]
         && matches!(decoded.operands[1], ArmOperand::Register(_, _))
     {
         add_op_write(decoded.operands[0], &mut write_int, &mut write_fp);
@@ -908,7 +997,10 @@ fn arm64_op_reads_writes(
             | ArmOpcode::BLR
     );
 
-    let is_pair_load = matches!(decoded.opcode, ArmOpcode::LDP | ArmOpcode::LDNP | ArmOpcode::LDPSW);
+    let is_pair_load = matches!(
+        decoded.opcode,
+        ArmOpcode::LDP | ArmOpcode::LDNP | ArmOpcode::LDPSW
+    );
 
     if is_store || is_read_all {
         for op in decoded.operands {
@@ -926,8 +1018,10 @@ fn arm64_op_reads_writes(
             }
             add_op_read(*op, &mut read_int, &mut read_fp);
         }
-    } else if matches!(decoded.opcode, ArmOpcode::RET | ArmOpcode::B | ArmOpcode::BL | ArmOpcode::HINT)
-    {
+    } else if matches!(
+        decoded.opcode,
+        ArmOpcode::RET | ArmOpcode::B | ArmOpcode::BL | ArmOpcode::HINT
+    ) {
         // Handled separately by control-flow / return rules.
     } else {
         // Standard ARM64 instruction: operand 0 is destination (note CMP/CMN/TST are
@@ -1325,7 +1419,9 @@ struct ObservedMemAccess {
     size: Option<u8>,
 }
 
-fn collect_mem_accesses_x86(func: &Function) -> (BTreeMap<u16, Vec<ObservedMemAccess>>, BTreeSet<i64>) {
+fn collect_mem_accesses_x86(
+    func: &Function,
+) -> (BTreeMap<u16, Vec<ObservedMemAccess>>, BTreeSet<i64>) {
     let mut by_base: BTreeMap<u16, Vec<ObservedMemAccess>> = BTreeMap::new();
     let mut imms: BTreeSet<i64> = BTreeSet::new();
 
@@ -1394,12 +1490,16 @@ fn collect_mem_accesses_x86(func: &Function) -> (BTreeMap<u16, Vec<ObservedMemAc
 
 fn arm64_access_size(op: ArmOpcode, dest: ArmOperand) -> Option<u8> {
     match op {
-        ArmOpcode::LDRB | ArmOpcode::STRB | ArmOpcode::LDRSB | ArmOpcode::LDURB | ArmOpcode::STURB => {
-            Some(1)
-        }
-        ArmOpcode::LDRH | ArmOpcode::STRH | ArmOpcode::LDRSH | ArmOpcode::LDURH | ArmOpcode::STURH => {
-            Some(2)
-        }
+        ArmOpcode::LDRB
+        | ArmOpcode::STRB
+        | ArmOpcode::LDRSB
+        | ArmOpcode::LDURB
+        | ArmOpcode::STURB => Some(1),
+        ArmOpcode::LDRH
+        | ArmOpcode::STRH
+        | ArmOpcode::LDRSH
+        | ArmOpcode::LDURH
+        | ArmOpcode::STURH => Some(2),
         ArmOpcode::LDRSW => Some(4),
         ArmOpcode::LDR | ArmOpcode::STR | ArmOpcode::LDUR | ArmOpcode::STUR => match dest {
             ArmOperand::Register(yaxpeax_arm::armv8::a64::SizeCode::W, _) => Some(4),
@@ -1415,7 +1515,9 @@ fn arm64_access_size(op: ArmOpcode, dest: ArmOperand) -> Option<u8> {
     }
 }
 
-fn collect_mem_accesses_arm64(func: &Function) -> (BTreeMap<u16, Vec<ObservedMemAccess>>, BTreeSet<i64>) {
+fn collect_mem_accesses_arm64(
+    func: &Function,
+) -> (BTreeMap<u16, Vec<ObservedMemAccess>>, BTreeSet<i64>) {
     let mut by_base: BTreeMap<u16, Vec<ObservedMemAccess>> = BTreeMap::new();
     let mut imms: BTreeSet<i64> = BTreeSet::new();
 
@@ -1629,8 +1731,11 @@ mod tests {
 
     #[test]
     fn parses_sig_parameter_classes() {
-        let p = parse_sig_claim("int compute(const char *buf, size_t len, double scale)", false)
-            .unwrap();
+        let p = parse_sig_claim(
+            "int compute(const char *buf, size_t len, double scale)",
+            false,
+        )
+        .unwrap();
         assert!(!p.returns_void);
         assert!(!p.returns_float);
         assert!(!p.variadic);

@@ -413,7 +413,7 @@ fn marker_never_leaks_from_hostile_ipsw() {
         &dir.0,
         "hang",
         &format!(
-            "#!/bin/sh\nif [ \"$1\" = version ]; then echo 3.1.758; exit 0; fi\necho {mk}; exec sleep 30\n"
+            "#!/bin/sh\nif [ \"$1\" = version ]; then echo 3.1.758; exit 0; fi\necho {mk}; while :; do :; done\n"
         ),
     );
     let (out, _) = run(&[

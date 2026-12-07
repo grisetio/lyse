@@ -9,6 +9,7 @@
 //!   `configurationDone`, the event loop, `continue`, `stepIn`, `next`,
 //!   `readMemory`, `terminate`, `disconnect`) and [`run_trace`], which runs one
 //!   closed [`TraceScript`](lyse_proto::wire::TraceScript) to completion (NG-5).
+//!   [`run_trace_with_hook`] also runs a caller hook once after the attach stop.
 //! - [`redacted`]: target output captured only into SHA-256 content-addressed
 //!   [`CapturedBlob`]s, never returned as text.
 //! - [`script`]: the bounded text form of a trace script.
@@ -26,7 +27,7 @@ pub mod mock;
 
 pub use client::{
     Capabilities, DapClient, DapIo, LaunchConfig, StopOrEnd, TraceOutcome, map_stop_reason,
-    run_trace,
+    run_trace, run_trace_with_hook,
 };
 pub use dap::{DapCommand, DapError, Json, JsonErrorCode};
 pub use redacted::{CapturedBlob, DEFAULT_CAPTURE_CAP, OutputCapture};

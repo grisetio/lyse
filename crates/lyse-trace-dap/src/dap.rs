@@ -82,6 +82,7 @@ impl From<io::Error> for DapError {
 pub enum DapCommand {
     Initialize,
     Launch,
+    Attach,
     SetBreakpoints,
     SetFunctionBreakpoints,
     SetInstructionBreakpoints,
@@ -102,6 +103,7 @@ impl DapCommand {
         match self {
             Self::Initialize => "initialize",
             Self::Launch => "launch",
+            Self::Attach => "attach",
             Self::SetBreakpoints => "setBreakpoints",
             Self::SetFunctionBreakpoints => "setFunctionBreakpoints",
             Self::SetInstructionBreakpoints => "setInstructionBreakpoints",

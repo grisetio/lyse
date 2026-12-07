@@ -10,6 +10,8 @@
 //! - [`entitlements`]: clean-room `CS_SuperBlob`, CodeDirectory, and XML/DER
 //!   entitlements reader (§8.3 component 4; no `apple-codesign`).
 //! - [`ipsw`]: pinned `ipsw class-dump` subprocess adapter.
+//! - [`ipa`]: clean-room `.ipa` ZIP reader, FairPlay fail-closed check, and
+//!   bounded native Mach-O extraction for the Zone 2A wire mode.
 //!
 //! Every class, method, selector, type, field, protocol, key, and string
 //! value is a canonical handle. Reports go through [`out::JsonOut`], which
@@ -18,6 +20,7 @@
 pub mod entitlements;
 #[doc(hidden)]
 pub mod fixture;
+pub mod ipa;
 pub mod ipsw;
 pub mod macho;
 pub mod objc;
@@ -143,6 +146,10 @@ pub struct ImageReport {
     pub big_endian: bool,
     pub cputype: u32,
     pub filetype: u32,
+    /// `LC_ENCRYPTION_INFO{,_64}` with a nonzero `cryptid`.
+    pub fairplay_encrypted: bool,
+    /// `cryptid` of the encryption command, or 0 when there is none.
+    pub cryptid: u32,
     pub segments: u64,
     pub sections: u64,
     pub known_sections: Vec<&'static str>,
@@ -179,6 +186,8 @@ fn image_report(img: &macho::Image<'_>) -> ImageReport {
         big_endian: img.big_endian,
         cputype: img.cputype,
         filetype: img.filetype,
+        fairplay_encrypted: img.encryption_info.is_some_and(|e| e.is_encrypted()),
+        cryptid: img.encryption_info.map_or(0, |e| e.cryptid),
         segments: img.segments.len() as u64,
         sections: img.sections.len() as u64,
         known_sections: known,
@@ -199,6 +208,8 @@ impl ImageReport {
         j.field_name("cpu", cpu_name(self.cputype));
         j.field_u64("cputype", u64::from(self.cputype));
         j.field_name("filetype", filetype_name(self.filetype));
+        j.field_bool("fairplay_encrypted", self.fairplay_encrypted);
+        j.field_u64("cryptid", u64::from(self.cryptid));
         j.field_u64("segments", self.segments);
         j.field_u64("sections", self.sections);
         j.key("known_sections");
@@ -416,5 +427,26 @@ mod tests {
         let r = analyze(&ent);
         assert_eq!(r.kind, Kind::Entitlements);
         assert!(r.to_json().contains("\"get_task_allow\""));
+    }
+
+    #[test]
+    fn reports_fairplay_state() {
+        use macho::testutil::{encryption_command, push_load_command};
+        let plain = objc::fixture(b"Cls", &[b"run"], b"v16@0:8", false);
+        let r = analyze(&plain);
+        assert!(!r.images[0].fairplay_encrypted);
+        assert!(
+            r.to_json()
+                .contains("\"fairplay_encrypted\":false,\"cryptid\":0")
+        );
+        let mut enc = plain.clone();
+        push_load_command(&mut enc, &encryption_command(true, 3));
+        let r = analyze(&enc);
+        assert!(r.images[0].fairplay_encrypted);
+        assert_eq!(r.images[0].cryptid, 3);
+        assert!(
+            r.to_json()
+                .contains("\"fairplay_encrypted\":true,\"cryptid\":3")
+        );
     }
 }

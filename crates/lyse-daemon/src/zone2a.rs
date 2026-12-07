@@ -444,6 +444,8 @@ pub struct LocalGuestConfig {
     pub w_native_bin: PathBuf,
     pub w_kuna_bin: Option<PathBuf>,
     pub w_ghidra_bin: Option<PathBuf>,
+    pub w_dex_bin: Option<PathBuf>,
+    pub w_apple_bin: Option<PathBuf>,
     isolation_tier: IsolationTier,
     pub max_live_vms: usize,
     pub idle_timeout: Duration,
@@ -464,6 +466,8 @@ impl LocalGuestConfig {
             w_native_bin,
             w_kuna_bin: None,
             w_ghidra_bin: None,
+            w_dex_bin: None,
+            w_apple_bin: None,
             isolation_tier: IsolationTier::ProcessJailedDegraded,
             max_live_vms: DEFAULT_MAX_LIVE_VMS,
             idle_timeout: DEFAULT_VM_IDLE_TIMEOUT,
@@ -602,6 +606,26 @@ impl LocalGuestZone2A {
                 Self::write_worker_wrapper(&session_dir, "run-w-ghidra.sh", w_ghidra, sample_path)
                     .map_err(|_| TypedError::new(ErrorCode::Internal, 34))?;
             cmd.arg("--w-ghidra").arg(wrap);
+        }
+        if let Some(ref w_dex) = self.config.w_dex_bin {
+            cmd.arg("--w-dex")
+                .arg(w_dex)
+                .arg("--w-dex-arg")
+                .arg("--wire")
+                .arg("--w-dex-arg")
+                .arg("--sample")
+                .arg("--w-dex-arg")
+                .arg(sample_path);
+        }
+        if let Some(ref w_apple) = self.config.w_apple_bin {
+            cmd.arg("--w-apple")
+                .arg(w_apple)
+                .arg("--w-apple-arg")
+                .arg("--wire")
+                .arg("--w-apple-arg")
+                .arg("--sample")
+                .arg("--w-apple-arg")
+                .arg(sample_path);
         }
 
         // INV-RED-5: never forward guest console/stderr to host output.

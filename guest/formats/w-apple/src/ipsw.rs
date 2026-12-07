@@ -409,7 +409,7 @@ mod tests {
         let cfg = Config {
             bin: script(
                 &wd2.0,
-                "#!/bin/sh\nif [ \"$1\" = version ]; then echo 3.1.758; exit 0; fi\nexec sleep 30\n",
+                "#!/bin/sh\nif [ \"$1\" = version ]; then echo 3.1.758; exit 0; fi\nwhile :; do :; done\n",
             ),
             timeout: Duration::from_millis(200),
             ..Config::default()

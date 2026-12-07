@@ -7,6 +7,8 @@
 //! - Mach-O `LC_FUNCTION_STARTS` ULEB128 function-start decoder.
 //! - Mach-O `LC_CODE_SIGNATURE` `CS_SuperBlob`, `CS_BlobIndex`, `CS_CodeDirectory`, and
 //!   entitlement presence parser.
+//! - Mach-O `LC_ENCRYPTION_INFO` / `LC_ENCRYPTION_INFO_64` FairPlay detection for 32-bit and
+//!   64-bit, little- and big-endian thin slices (fail-closed gate, `E_FAIRPLAY_ENCRYPTED`).
 //!
 //! Redaction guarantee (`INV-RED-1..7`): raw symbol names, code-directory identifiers, and
 //! entitlement payloads NEVER leave this module as raw text. Only canonical `Handle`s,
@@ -15,12 +17,23 @@
 use std::collections::BTreeSet;
 
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
+use lyse_proto::wire::{ErrorCode, TypedError};
 
 use crate::demangle::{Demangler, canonical_sym_handle, is_known_noreturn, match_safe_token};
 
 // Public Mach-O load command constants (`mach-o/loader.h`).
+const MH_MAGIC: u32 = 0xfeed_face;
+const MH_CIGAM: u32 = 0xcefa_edfe;
 const MH_MAGIC_64: u32 = 0xfeed_facf;
 const MH_CIGAM_64: u32 = 0xcffa_edfe;
+const MACH_HEADER_SIZE: usize = 28;
+const MACH_HEADER_64_SIZE: usize = 32;
+const LC_ENCRYPTION_INFO: u32 = 0x21;
+const LC_ENCRYPTION_INFO_64: u32 = 0x2c;
+/// `sizeof(struct encryption_info_command)`.
+const ENCRYPTION_INFO_SIZE: usize = 20;
+/// `sizeof(struct encryption_info_command_64)` (includes trailing `pad`).
+const ENCRYPTION_INFO_64_SIZE: usize = 24;
 const LC_SEGMENT_64: u32 = 0x19;
 const LC_CODE_SIGNATURE: u32 = 0x1d;
 const LC_FUNCTION_STARTS: u32 = 0x26;
@@ -59,6 +72,16 @@ const MAX_FUNCTION_STARTS: usize = 262_144;
 const MAX_SUPERBLOB_SLOTS: u32 = 1024;
 /// Cap on chained import table entries.
 const MAX_CHAINED_IMPORTS: u32 = 131_072;
+/// Cap on load commands walked by the strict FairPlay gate (larger `ncmds` fails closed).
+const MAX_LOAD_COMMANDS: u32 = 4096;
+
+// `E_VALIDATION_FAILED` details for the strict encryption load-command walker.
+const ENC_DETAIL_TRUNCATED_HEADER: u64 = 0x2c01;
+const ENC_DETAIL_TOO_MANY_CMDS: u64 = 0x2c02;
+const ENC_DETAIL_CMDS_OUT_OF_BOUNDS: u64 = 0x2c03;
+const ENC_DETAIL_BAD_CMDSIZE: u64 = 0x2c04;
+const ENC_DETAIL_TRUNCATED_ENCRYPTION_CMD: u64 = 0x2c05;
+const ENC_DETAIL_ENCRYPTED_RANGE_OUT_OF_BOUNDS: u64 = 0x2c06;
 
 /// Chained pointer format (`mach-o/fixup-chains.h`).
 #[repr(u16)]
@@ -87,10 +110,7 @@ impl ChainedPtrFormat {
     pub const fn stride(self) -> u64 {
         match self {
             Self::Arm64e => 8,
-            Self::Ptr64
-            | Self::Ptr64Offset
-            | Self::Arm64eUserland
-            | Self::Arm64eUserland24 => 4,
+            Self::Ptr64 | Self::Ptr64Offset | Self::Arm64eUserland | Self::Arm64eUserland24 => 4,
         }
     }
 }
@@ -240,6 +260,21 @@ pub struct MachoCleanroomFacts {
     pub function_starts: Vec<u64>,
     pub chained_fixups: Option<ChainedFixupsInfo>,
     pub code_signature: Option<CodeSignatureInfo>,
+    /// `LC_ENCRYPTION_INFO{,_64}` summary (first with `cryptid != 0`, else first seen).
+    pub encryption_info: Option<EncryptionInfo>,
+}
+
+/// Typed `LC_ENCRYPTION_INFO` / `LC_ENCRYPTION_INFO_64` contents (numeric fields only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncryptionInfo {
+    /// File offset of the encrypted range, relative to the slice start.
+    pub cryptoff: u32,
+    /// Length of the encrypted range in bytes.
+    pub cryptsize: u32,
+    /// FairPlay encryption system id; `0` means not encrypted (or already decrypted).
+    pub cryptid: u32,
+    /// `true` for `LC_ENCRYPTION_INFO_64`, `false` for `LC_ENCRYPTION_INFO`.
+    pub is_64: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -502,7 +537,12 @@ fn parse_chained_imports(
                 let lib_ordinal = i16::from((word & 0xff) as i8);
                 let weak_import = ((word >> 8) & 1) != 0;
                 let name_offset = (word >> 9) as usize;
-                (lib_ordinal, weak_import, name_offset, i64::from(addend_u as i32))
+                (
+                    lib_ordinal,
+                    weak_import,
+                    name_offset,
+                    i64::from(addend_u as i32),
+                )
             }
             DYLD_CHAINED_IMPORT_ADDEND64 => {
                 let Some(off) = imp_base.checked_add(i.saturating_mul(16)) else {
@@ -684,7 +724,10 @@ fn walk_chain(ctx: &ChainWalkCtx<'_>, start_file_off: u64, info: &mut ChainedFix
     let imports = ctx.imports;
     let stride = format.stride();
     let mut cur_file_off = start_file_off;
-    let seg_file_end = seg.fileoff.saturating_add(seg.filesize).min(slice_bytes.len() as u64);
+    let seg_file_end = seg
+        .fileoff
+        .saturating_add(seg.filesize)
+        .min(slice_bytes.len() as u64);
 
     while info.fixup_ranges.len() < MAX_CHAINED_FIXUPS {
         if cur_file_off < seg.fileoff || cur_file_off.saturating_add(8) > seg_file_end {
@@ -930,7 +973,10 @@ fn parse_chained_fixups(
 /// Parse an `LC_CODE_SIGNATURE` SuperBlob (`0xfade0cc0`) into typed, redacted metadata.
 ///
 /// Never emits raw identifier text or raw entitlement XML/DER bytes.
-pub fn parse_code_signature_superblob(blob: &[u8], blob_file_off: u64) -> Option<CodeSignatureInfo> {
+pub fn parse_code_signature_superblob(
+    blob: &[u8],
+    blob_file_off: u64,
+) -> Option<CodeSignatureInfo> {
     if blob.len() < 12 {
         return None;
     }
@@ -1005,7 +1051,8 @@ pub fn parse_code_signature_superblob(blob: &[u8], blob_file_off: u64) -> Option
             _ => {
                 if slot_magic == CSMAGIC_EMBEDDED_ENTITLEMENTS {
                     has_entitlements = true;
-                    entitlements_len = u32::try_from(slot_len.saturating_sub(8)).unwrap_or(u32::MAX);
+                    entitlements_len =
+                        u32::try_from(slot_len.saturating_sub(8)).unwrap_or(u32::MAX);
                 } else if slot_magic == CSMAGIC_EMBEDDED_DER_ENTITLEMENTS {
                     has_der_entitlements = true;
                 }
@@ -1068,6 +1115,126 @@ pub fn parse_code_signature_superblob(blob: &[u8], blob_file_off: u64) -> Option
     })
 }
 
+/// Strictly walk every load command of a thin Mach-O (32/64-bit, either endianness) and
+/// collect all `LC_ENCRYPTION_INFO{,_64}` commands.
+///
+/// Returns `Ok(vec![])` if `bytes` does not start with a thin Mach-O magic. Any structural
+/// defect that prevents a complete walk fails closed with `E_VALIDATION_FAILED`, because an
+/// incomplete walk cannot prove the absence of an encryption command.
+fn collect_encryption_commands(bytes: &[u8]) -> Result<Vec<EncryptionInfo>, TypedError> {
+    let invalid = |detail| TypedError::new(ErrorCode::ValidationFailed, detail);
+
+    let Some(magic) = bytes.get(0..4) else {
+        return Ok(Vec::new());
+    };
+    let (big_endian, header_size) =
+        match u32::from_le_bytes([magic[0], magic[1], magic[2], magic[3]]) {
+            MH_MAGIC => (false, MACH_HEADER_SIZE),
+            MH_CIGAM => (true, MACH_HEADER_SIZE),
+            MH_MAGIC_64 => (false, MACH_HEADER_64_SIZE),
+            MH_CIGAM_64 => (true, MACH_HEADER_64_SIZE),
+            _ => return Ok(Vec::new()),
+        };
+    if bytes.len() < header_size {
+        return Err(invalid(ENC_DETAIL_TRUNCATED_HEADER));
+    }
+
+    let ncmds =
+        read_u32(bytes, 16, big_endian).ok_or_else(|| invalid(ENC_DETAIL_TRUNCATED_HEADER))?;
+    let sizeofcmds =
+        read_u32(bytes, 20, big_endian).ok_or_else(|| invalid(ENC_DETAIL_TRUNCATED_HEADER))?;
+    if ncmds > MAX_LOAD_COMMANDS {
+        return Err(invalid(ENC_DETAIL_TOO_MANY_CMDS));
+    }
+    let cmds_end = usize::try_from(sizeofcmds)
+        .ok()
+        .and_then(|n| header_size.checked_add(n))
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| invalid(ENC_DETAIL_CMDS_OUT_OF_BOUNDS))?;
+
+    let mut out = Vec::new();
+    let mut pos = header_size;
+    for _ in 0..ncmds {
+        let hdr_end = pos
+            .checked_add(8)
+            .filter(|&end| end <= cmds_end)
+            .ok_or_else(|| invalid(ENC_DETAIL_CMDS_OUT_OF_BOUNDS))?;
+        let cmd = read_u32(bytes, pos, big_endian)
+            .ok_or_else(|| invalid(ENC_DETAIL_CMDS_OUT_OF_BOUNDS))?;
+        let cmdsize = read_u32(bytes, pos + 4, big_endian)
+            .ok_or_else(|| invalid(ENC_DETAIL_CMDS_OUT_OF_BOUNDS))?;
+        let cmd_end = usize::try_from(cmdsize)
+            .ok()
+            .filter(|&n| n >= 8)
+            .and_then(|n| pos.checked_add(n))
+            .filter(|&end| end >= hdr_end && end <= cmds_end)
+            .ok_or_else(|| invalid(ENC_DETAIL_BAD_CMDSIZE))?;
+
+        let min_size = match cmd {
+            LC_ENCRYPTION_INFO => Some(ENCRYPTION_INFO_SIZE),
+            LC_ENCRYPTION_INFO_64 => Some(ENCRYPTION_INFO_64_SIZE),
+            _ => None,
+        };
+        if let Some(min_size) = min_size {
+            if cmd_end - pos < min_size {
+                return Err(invalid(ENC_DETAIL_TRUNCATED_ENCRYPTION_CMD));
+            }
+            let field = |off: usize| {
+                read_u32(bytes, pos + off, big_endian)
+                    .ok_or_else(|| invalid(ENC_DETAIL_TRUNCATED_ENCRYPTION_CMD))
+            };
+            let info = EncryptionInfo {
+                cryptoff: field(8)?,
+                cryptsize: field(12)?,
+                cryptid: field(16)?,
+                is_64: cmd == LC_ENCRYPTION_INFO_64,
+            };
+            let range_end = u64::from(info.cryptoff) + u64::from(info.cryptsize);
+            if range_end > bytes.len() as u64 {
+                return Err(invalid(ENC_DETAIL_ENCRYPTED_RANGE_OUT_OF_BOUNDS));
+            }
+            out.push(info);
+        }
+
+        pos = cmd_end;
+    }
+
+    Ok(out)
+}
+
+/// Inspect a thin Mach-O slice for `LC_ENCRYPTION_INFO{,_64}`.
+///
+/// Returns the first command with `cryptid != 0`, else the first command seen. Returns `None`
+/// if the slice is not a thin Mach-O, has no encryption command, or its load commands are
+/// malformed (use [`check_macho_not_fairplay_encrypted`] for the fail-closed gate).
+pub fn inspect_macho_encryption(slice_bytes: &[u8]) -> Option<EncryptionInfo> {
+    let infos = collect_encryption_commands(slice_bytes).ok()?;
+    infos
+        .iter()
+        .find(|i| i.cryptid != 0)
+        .or_else(|| infos.first())
+        .copied()
+}
+
+/// Fail-closed FairPlay gate for a thin Mach-O slice.
+///
+/// - Any `LC_ENCRYPTION_INFO{,_64}` with `cryptid != 0` -> `E_FAIRPLAY_ENCRYPTED` (detail =
+///   `cryptid`).
+/// - Malformed header or load commands (`ncmds > 4096`, `cmdsize < 8`, overflowing or
+///   out-of-bounds `cmdsize`, truncated encryption command, out-of-file encrypted range) ->
+///   `E_VALIDATION_FAILED`.
+/// - Non-Mach-O input passes (there is nothing to check).
+pub fn check_macho_not_fairplay_encrypted(slice_bytes: &[u8]) -> Result<(), TypedError> {
+    let infos = collect_encryption_commands(slice_bytes)?;
+    match infos.iter().find(|i| i.cryptid != 0) {
+        Some(enc) => Err(TypedError::new(
+            ErrorCode::FairplayEncrypted,
+            u64::from(enc.cryptid),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Extract all Clean-room #3 Mach-O facts from a 64-bit Mach-O slice.
 /// Returns `None` if `slice_bytes` is not a 64-bit Mach-O binary.
 pub fn parse_macho_cleanroom(
@@ -1077,6 +1244,7 @@ pub fn parse_macho_cleanroom(
     let layout = parse_layout(slice_bytes)?;
     let mut facts = MachoCleanroomFacts {
         text_vmaddr: layout.text_vmaddr,
+        encryption_info: inspect_macho_encryption(slice_bytes),
         ..MachoCleanroomFacts::default()
     };
 
@@ -1115,10 +1283,7 @@ mod tests {
         // Deltas: 0x400 (0x80 0x08), 0x40 (0x40), 0x100 (0x80 0x02), terminator 0x00
         let blob = [0x80, 0x08, 0x40, 0x80, 0x02, 0x00, 0x20];
         let starts = parse_function_starts(&blob, 0x1_0000_0000);
-        assert_eq!(
-            starts,
-            vec![0x1_0000_0400, 0x1_0000_0440, 0x1_0000_0540]
-        );
+        assert_eq!(starts, vec![0x1_0000_0400, 0x1_0000_0440, 0x1_0000_0540]);
     }
 
     #[test]
@@ -1159,7 +1324,9 @@ mod tests {
         // 2. DYLD_CHAINED_PTR_64_OFFSET rebase
         let ptr64_off_rebase: u64 = (1u64 << 51) | 0x2000;
         match decode_chained_ptr(ptr64_off_rebase, ChainedPtrFormat::Ptr64Offset, base) {
-            DecodedChainedPtr::Rebase { target_va, next, .. } => {
+            DecodedChainedPtr::Rebase {
+                target_va, next, ..
+            } => {
                 assert_eq!(target_va, base + 0x2000);
                 assert_eq!(next, 1);
             }
@@ -1196,7 +1363,11 @@ mod tests {
         // 4. DYLD_CHAINED_PTR_ARM64E_USERLAND unauth rebase (offset from base)
         let userland_rebase: u64 = (2u64 << 51) | 0x3400;
         match decode_chained_ptr(userland_rebase, ChainedPtrFormat::Arm64eUserland, base) {
-            DecodedChainedPtr::Rebase { target_va, pac, next } => {
+            DecodedChainedPtr::Rebase {
+                target_va,
+                pac,
+                next,
+            } => {
                 assert_eq!(target_va, base + 0x3400);
                 assert!(pac.is_none());
                 assert_eq!(next, 2);
@@ -1217,10 +1388,7 @@ mod tests {
             base,
         ) {
             DecodedChainedPtr::Bind {
-                ordinal,
-                pac,
-                next,
-                ..
+                ordinal, pac, next, ..
             } => {
                 assert_eq!(ordinal, 0x0012_3456);
                 assert_eq!(next, 1);

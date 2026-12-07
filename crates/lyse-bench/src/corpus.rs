@@ -2242,6 +2242,9 @@ fn kind_of(r: &WorkerResponse) -> &'static str {
         WorkerResponse::MechCheckResult(_) => "MechCheckResult",
         WorkerResponse::TypedVerdict(_) => "TypedVerdict",
         WorkerResponse::Error(_) => "Error",
+        WorkerResponse::ZipContainerDetected => "ZipContainerDetected",
+        WorkerResponse::MobileContainerResult(_) => "MobileContainerResult",
+        WorkerResponse::SliceChunk { .. } => "SliceChunk",
     }
 }
 

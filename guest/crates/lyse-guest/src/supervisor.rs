@@ -5,6 +5,8 @@
 //! | `SliceScan`, `AnalyzeT0T1`, `MechCheck` | `w-native` | `strict-rust` | 2A |
 //! | `DecompileT2` | `w-kuna` | started directly; each `kuna` under `strict-rust` | 2A |
 //! | `DecompileT3` | `w-ghidra` | `jvm-decompiler` | 2A |
+//! | `InspectApk`, `ExtractContainerSlice` of an APK | `w-dex` | `strict-rust` | 2A |
+//! | `InspectIpa`, `ExtractContainerSlice` of an IPA | `w-apple` | `strict-rust` | 2A |
 //! | `VerifyCheck` | `w-verify` | own jails (INV-2B-5) | 2B |
 //!
 //! A request for the other zone is refused with `Unauthorized` and never
@@ -16,7 +18,9 @@
 use std::io::{Read, Write};
 
 use lyse_proto::manifest::RenderEngine;
-use lyse_proto::wire::{ErrorCode, TypedError, WireCodec, WorkerRequest, WorkerResponse};
+use lyse_proto::wire::{
+    ContainerKind, ErrorCode, TypedError, WireCodec, WorkerRequest, WorkerResponse,
+};
 
 use crate::config::{Config, Launch, WorkerKind, Zone, request_tag};
 use crate::frame::{self, Incoming};
@@ -45,6 +49,10 @@ pub mod mismatch {
     pub const ENGINE: u64 = 3;
     /// `TypedVerdict.nonce` does not echo the request nonce (INV-2B-2).
     pub const NONCE: u64 = 4;
+    /// `MobileContainerResult.kind` is not the container kind of the request.
+    pub const CONTAINER_KIND: u64 = 5;
+    /// `SliceChunk.bytes` is longer than the request's `max_len`.
+    pub const CHUNK_LEN: u64 = 6;
 }
 
 /// The guest supervisor.
@@ -137,7 +145,26 @@ pub fn check_response(req: &WorkerRequest, resp: &WorkerResponse) -> Result<(), 
     use WorkerResponse as R;
     match (req, resp) {
         (_, R::Error(_)) => Ok(()),
-        (Q::SliceScan { .. }, R::SliceTable { .. }) => Ok(()),
+        (Q::SliceScan { .. }, R::SliceTable { .. } | R::ZipContainerDetected) => Ok(()),
+        (Q::InspectApk { .. } | Q::InspectIpa { .. }, R::MobileContainerResult(facts)) => {
+            let want = if matches!(req, Q::InspectApk { .. }) {
+                ContainerKind::Apk
+            } else {
+                ContainerKind::Ipa
+            };
+            if facts.kind != want {
+                Err(mismatch::CONTAINER_KIND)
+            } else {
+                Ok(())
+            }
+        }
+        (Q::ExtractContainerSlice { max_len, .. }, R::SliceChunk { bytes, .. }) => {
+            if bytes.len() > *max_len as usize {
+                Err(mismatch::CHUNK_LEN)
+            } else {
+                Ok(())
+            }
+        }
         (Q::AnalyzeT0T1 { .. }, R::T0T1Result(_)) => Ok(()),
         (Q::MechCheck { .. }, R::MechCheckResult(_)) => Ok(()),
         (

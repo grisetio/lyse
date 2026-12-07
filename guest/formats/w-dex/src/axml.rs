@@ -7,6 +7,7 @@
 //! `str@fo:0x<off>#<hash12>` [`Handle`] (INV-RED-1..7).
 
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
+use lyse_proto::id::Sha256;
 use lyse_proto::wire::{ErrorCode, TypedError};
 
 use crate::DexLimits;
@@ -26,6 +27,13 @@ pub const RES_TABLE_TYPE_TYPE: u16 = 0x0201;
 pub const RES_TABLE_TYPE_SPEC_TYPE: u16 = 0x0202;
 
 const UTF8_FLAG: u32 = 1 << 8;
+
+/// `ResXMLTree_attribute` index meaning "no string" (no namespace, no raw value).
+const NO_INDEX: u32 = u32::MAX;
+/// `Res_value::dataType` for a string-pool reference.
+const RES_VALUE_TYPE_STRING: u8 = 0x03;
+/// Fixed `ResXMLTree_attribute` prefix read here: ns, name, rawValue, `Res_value`.
+const XML_ATTRIBUTE_LEN: usize = 20;
 
 /// Redacted start-element fact from an AXML stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +56,9 @@ pub struct AxmlReport {
     pub namespace_count: u32,
     pub attribute_count: u32,
     pub cdata_count: u32,
+    /// SHA-256 of the root `<manifest package="...">` value. The name itself is decoded
+    /// and validated only inside this parser and never stored or returned as text.
+    pub package_name_sha256: Option<Sha256>,
 }
 
 /// Closed report for one `ResTable_package` inside an `ARSC` resource table.
@@ -181,6 +192,112 @@ fn read_axml_utf16_string(data: &[u8], off: usize, end: usize) -> Option<(usize,
     Some((start, &data[start..stop]))
 }
 
+/// Decode string `idx` of the `ResStringPool` chunk at `pool_off` to UTF-8 text. The
+/// result is used only for in-parser comparisons and hashing; it never leaves this module.
+fn pool_string(data: &[u8], pool_off: usize, pool_size: usize, idx: u32) -> Option<String> {
+    let header_size = usize::from(u16_le(data, pool_off + 2)?);
+    let string_count = u32_le(data, pool_off + 8)?;
+    let flags = u32_le(data, pool_off + 16)?;
+    let strings_start = u32_le(data, pool_off + 20)? as usize;
+    if idx >= string_count {
+        return None;
+    }
+    let chunk_end = pool_off.checked_add(pool_size)?;
+    let offsets_base = pool_off.checked_add(header_size)?;
+    let slot = offsets_base.checked_add((idx as usize).checked_mul(4)?)?;
+    if slot.checked_add(4)? > chunk_end {
+        return None;
+    }
+    let rel_off = u32_le(data, slot)? as usize;
+    let entry_off = pool_off.checked_add(strings_start)?.checked_add(rel_off)?;
+    if entry_off >= chunk_end {
+        return None;
+    }
+    if flags & UTF8_FLAG != 0 {
+        let (_, raw) = read_axml_utf8_string(data, entry_off, chunk_end)?;
+        core::str::from_utf8(raw).ok().map(str::to_owned)
+    } else {
+        let (_, raw) = read_axml_utf16_string(data, entry_off, chunk_end)?;
+        let units = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&u| u16::from_le_bytes(u));
+        char::decode_utf16(units)
+            .collect::<Result<String, _>>()
+            .ok()
+    }
+}
+
+/// `true` for a package name Android's `PackageParser` accepts: two or more `.`-separated
+/// segments, each an ASCII letter followed by ASCII letters, digits, or `_`.
+fn is_valid_package_name(name: &str) -> bool {
+    let mut segments = 0usize;
+    for seg in name.split('.') {
+        let mut bytes = seg.bytes();
+        let Some(first) = bytes.next() else {
+            return false;
+        };
+        if !first.is_ascii_alphabetic() || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return false;
+        }
+        segments += 1;
+    }
+    segments >= 2
+}
+
+/// SHA-256 of the `package` attribute on a root `<manifest>` start element whose
+/// attribute extension begins at `ext` and whose chunk ends at `chunk_end`.
+///
+/// The tag and attribute must both be un-namespaced, as `PackageParser` reads them. The
+/// value is the attribute's raw string, or its typed value when that is a string
+/// reference.
+fn manifest_package_sha256(
+    data: &[u8],
+    ext: usize,
+    chunk_end: usize,
+    pool: Option<(usize, usize)>,
+) -> Option<Sha256> {
+    let (pool_off, pool_size) = pool?;
+    let tag_ns = u32_le(data, ext)?;
+    let tag_name = u32_le(data, ext + 4)?;
+    if tag_ns != NO_INDEX || pool_string(data, pool_off, pool_size, tag_name)? != "manifest" {
+        return None;
+    }
+    let attr_start = usize::from(u16_le(data, ext + 8)?);
+    let attr_size = usize::from(u16_le(data, ext + 10)?);
+    let attr_count = usize::from(u16_le(data, ext + 12)?);
+    if attr_size < XML_ATTRIBUTE_LEN {
+        return None;
+    }
+    for i in 0..attr_count {
+        let a = ext
+            .checked_add(attr_start)?
+            .checked_add(i.checked_mul(attr_size)?)?;
+        if a.checked_add(XML_ATTRIBUTE_LEN)? > chunk_end {
+            return None;
+        }
+        let ns = u32_le(data, a)?;
+        let name = u32_le(data, a + 4)?;
+        if ns != NO_INDEX
+            || pool_string(data, pool_off, pool_size, name).as_deref() != Some("package")
+        {
+            continue;
+        }
+        let raw_value = u32_le(data, a + 8)?;
+        let value_idx = if raw_value != NO_INDEX {
+            raw_value
+        } else if *data.get(a + 15)? == RES_VALUE_TYPE_STRING {
+            u32_le(data, a + 16)?
+        } else {
+            return None;
+        };
+        let pkg = pool_string(data, pool_off, pool_size, value_idx)?;
+        return is_valid_package_name(&pkg).then(|| Sha256::digest(pkg.as_bytes()));
+    }
+    None
+}
+
 /// Walk an Android Binary XML (`AXML`) stream and emit strictly redacted handles.
 pub fn parse_axml(data: &[u8], limits: &DexLimits) -> Result<AxmlReport, TypedError> {
     if data.len() < 8 {
@@ -196,6 +313,8 @@ pub fn parse_axml(data: &[u8], limits: &DexLimits) -> Result<AxmlReport, TypedEr
 
     let mut is_utf8_pool = false;
     let mut string_handles = Vec::new();
+    let mut pool_loc: Option<(usize, usize)> = None;
+    let mut package_name_sha256 = None;
     let mut resource_ids = Vec::new();
     let mut elements = Vec::new();
     let mut namespace_count = 0u32;
@@ -218,10 +337,10 @@ pub fn parse_axml(data: &[u8], limits: &DexLimits) -> Result<AxmlReport, TypedEr
 
         match ctype {
             RES_STRING_POOL_TYPE => {
-                let (utf8, pool) =
-                    parse_string_pool(data, pos, csize, limits.max_dex_strings)?;
+                let (utf8, pool) = parse_string_pool(data, pos, csize, limits.max_dex_strings)?;
                 is_utf8_pool = utf8;
                 string_handles = pool;
+                pool_loc = Some((pos, csize));
             }
             RES_XML_RESOURCE_MAP_TYPE => {
                 let mut rpos = pos + chdr;
@@ -244,6 +363,11 @@ pub fn parse_axml(data: &[u8], limits: &DexLimits) -> Result<AxmlReport, TypedEr
                     let name_idx = u32_le(data, ext + 4).unwrap_or(u32::MAX);
                     let attr_cnt = u16_le(data, ext + 12).unwrap_or(0);
                     attribute_count = attribute_count.saturating_add(u32::from(attr_cnt));
+                    // Only the root element can be the manifest, as on device.
+                    if elements.is_empty() {
+                        package_name_sha256 =
+                            manifest_package_sha256(data, ext, pos + csize, pool_loc);
+                    }
                     elements.push(AxmlElementFact {
                         file_off: pos as u64,
                         line_number,
@@ -270,6 +394,7 @@ pub fn parse_axml(data: &[u8], limits: &DexLimits) -> Result<AxmlReport, TypedEr
         namespace_count,
         attribute_count,
         cdata_count,
+        package_name_sha256,
     })
 }
 

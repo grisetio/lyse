@@ -1435,6 +1435,8 @@ fn format_word(f: TargetFormatIsa) -> &'static str {
         TargetFormatIsa::MachoArm64e => "macho-arm64e",
         TargetFormatIsa::PeX86_64 => "pe-x86_64",
         TargetFormatIsa::Other => "other",
+        TargetFormatIsa::AndroidApk => "android-apk",
+        TargetFormatIsa::IosIpa => "ios-ipa",
     }
 }
 
@@ -1445,7 +1447,8 @@ fn isa_word(f: TargetFormatIsa) -> &'static str {
         }
         TargetFormatIsa::ElfAarch64 | TargetFormatIsa::MachoArm64 => "aarch64",
         TargetFormatIsa::MachoArm64e => "arm64e",
-        TargetFormatIsa::Other => "other",
+        // Containers carry no single ISA; their native entries are analyzed separately.
+        TargetFormatIsa::Other | TargetFormatIsa::AndroidApk | TargetFormatIsa::IosIpa => "other",
     }
 }
 

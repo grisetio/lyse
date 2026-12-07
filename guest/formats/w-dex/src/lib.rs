@@ -13,7 +13,12 @@ pub mod decompile;
 pub mod dex;
 
 use lyse_proto::hash::sha256;
-use lyse_proto::wire::{ErrorCode, TypedError};
+use lyse_proto::id::BinarySha256;
+use lyse_proto::wire::{ContainerKind, ErrorCode, TypedError, WorkerRequest, WorkerResponse};
+
+/// Cap on one Zone 2A request frame read by `w-dex --wire`. The requests `w-dex` serves
+/// are a few dozen bytes; anything larger is refused before allocation.
+pub const MAX_WIRE_REQUEST_LEN: usize = 64 * 1024;
 
 /// Closed summary of an analyzed Android APK or standalone DEX sample.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +72,43 @@ pub fn analyze_bytes(data: &[u8], limits: &DexLimits) -> Result<DexWorkerReport,
         return Ok(DexWorkerReport::Arsc(axml::parse_arsc(data, limits)?));
     }
     Err(TypedError::new(ErrorCode::Unsupported, 100))
+}
+
+/// Answer one Zone 2A [`WorkerRequest`] about `sample` with exactly one closed
+/// [`WorkerResponse`] (counts, bitmasks, handles, or verified native slice bytes only).
+///
+/// `InspectApk` first checks that `sample` is the file `lysed` named: a length or
+/// SHA-256 mismatch yields `SampleHashMismatch`. Requests other than `InspectApk` and
+/// APK `ExtractContainerSlice` yield `Unsupported`.
+pub fn handle_wire_request(
+    req: &WorkerRequest,
+    sample: &[u8],
+    limits: &DexLimits,
+) -> WorkerResponse {
+    let result = match *req {
+        WorkerRequest::InspectApk {
+            binary_sha256,
+            file_size,
+        } => {
+            if sample.len() as u64 != file_size {
+                Err(TypedError::new(ErrorCode::SampleHashMismatch, 1))
+            } else if BinarySha256::digest(sample) != binary_sha256 {
+                Err(TypedError::new(ErrorCode::SampleHashMismatch, 2))
+            } else {
+                apk::inspect_apk_facts(sample, limits)
+                    .map(|facts| WorkerResponse::MobileContainerResult(Box::new(facts)))
+            }
+        }
+        WorkerRequest::ExtractContainerSlice {
+            kind: ContainerKind::Apk,
+            entry_index,
+            offset,
+            max_len,
+        } => apk::extract_apk_slice_chunk(sample, entry_index, offset, max_len, limits)
+            .map(|(bytes, eof)| WorkerResponse::SliceChunk { bytes, eof }),
+        _ => Err(TypedError::new(ErrorCode::Unsupported, 1)),
+    };
+    result.unwrap_or_else(WorkerResponse::Error)
 }
 
 /// Format a report as closed tab-separated lines containing strictly enums,

@@ -14,7 +14,7 @@ use lyse_proto::wire::{
 
 use crate::flirt::FlirtBank;
 use crate::mech_check::run_mech_check;
-use crate::slice::scan_slices;
+use crate::slice::{is_zip_container, scan_slices};
 use crate::t0::{T0Output, index_t0};
 use crate::t1::analyze_t1;
 
@@ -87,17 +87,16 @@ impl NativeWorker {
             } => self.handle_mech_check(*slice_sha256, *entry_va, *claim_kind, value),
             WorkerRequest::DecompileT2 { .. }
             | WorkerRequest::DecompileT3 { .. }
-            | WorkerRequest::VerifyCheck { .. } => {
+            | WorkerRequest::VerifyCheck { .. }
+            | WorkerRequest::InspectApk { .. }
+            | WorkerRequest::InspectIpa { .. }
+            | WorkerRequest::ExtractContainerSlice { .. } => {
                 WorkerResponse::Error(TypedError::new(ErrorCode::Unsupported, 0))
             }
         }
     }
 
-    fn handle_slice_scan(
-        &self,
-        binary_sha256: BinarySha256,
-        file_size: u64,
-    ) -> WorkerResponse {
+    fn handle_slice_scan(&self, binary_sha256: BinarySha256, file_size: u64) -> WorkerResponse {
         let Some(sample) = self.samples_by_hash.get(binary_sha256.as_bytes()) else {
             return WorkerResponse::Error(TypedError::new(
                 if self.samples.is_empty() {
@@ -113,6 +112,11 @@ impl NativeWorker {
                 ErrorCode::SampleHashMismatch,
                 sample.len() as u64,
             ));
+        }
+        // APK/IPA hint: ZIP containers are not native slices; the host follows up with
+        // `InspectApk` / `InspectIpa` instead of failing with `E_UNSUPPORTED`.
+        if is_zip_container(sample) {
+            return WorkerResponse::ZipContainerDetected;
         }
         match scan_slices(sample) {
             Ok(res) => res.into_response(),
@@ -138,10 +142,10 @@ impl NativeWorker {
         }
 
         // Case 2: Extract `[slice_offset..slice_offset + slice_len]` from a loaded container sample.
-        let start =
-            usize::try_from(slice_offset).map_err(|_| TypedError::new(ErrorCode::InvalidRequest, 1))?;
-        let len =
-            usize::try_from(slice_len).map_err(|_| TypedError::new(ErrorCode::InvalidRequest, 2))?;
+        let start = usize::try_from(slice_offset)
+            .map_err(|_| TypedError::new(ErrorCode::InvalidRequest, 1))?;
+        let len = usize::try_from(slice_len)
+            .map_err(|_| TypedError::new(ErrorCode::InvalidRequest, 2))?;
         let end = start
             .checked_add(len)
             .ok_or_else(|| TypedError::new(ErrorCode::InvalidRequest, 3))?;

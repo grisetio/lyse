@@ -8,7 +8,8 @@
 #   guest-bins      the guest workspace, statically linked against musl
 #   kuna            kuna CLI for w-kuna (nix/kuna.nix)
 #   ghidra          headless Ghidra for w-ghidra (nix/ghidra.nix)
-#   image-zone2a    Zone 2A analysis root filesystem (SquashFS): w-native, w-kuna
+#   image-zone2a    Zone 2A analysis root filesystem (SquashFS): w-native,
+#                   w-kuna, w-dex, w-apple
 #   image-w-ghidra  Zone 2A T3 root filesystem (SquashFS): w-ghidra, Ghidra, JDK
 #   image-zone2b    Zone 2B verifier root filesystem (SquashFS)
 #
@@ -136,7 +137,7 @@ let
     };
 
     # `cargo build` in guest/ builds the default members: lyse-jail,
-    # lyse-guest, w-native, w-kuna, w-verify, w-ghidra.
+    # lyse-guest, w-native, w-kuna, w-verify, w-ghidra, w-dex, w-apple.
     #
     # All guest tests run. The w-verify end-to-end tests compile fixtures
     # with clang and ld.lld and run them in icicle-vm, so they get the same
@@ -293,8 +294,19 @@ let
           ${manifestBase} > manifest.json
       '';
 
-  # Zone 2A analysis image: w-native (T0, T1, mechanical checks) and w-kuna
-  # (T2). Every worker reads the sample from the read-only /dev/vdb.
+  # Zone 2A analysis image: w-native (T0, T1, mechanical checks, and ZIP
+  # detection), w-kuna (T2), w-dex (APK containers), and w-apple (IPA
+  # containers). Every worker reads the sample from the read-only /dev/vdb.
+  #
+  # w-dex and w-apple parse the ZIP container and its entries themselves, so
+  # lyse-guest starts each like w-native, under
+  #   lyse-jail --profile strict-rust --ro /dev/vdb --rw /scratch ...
+  #     -- /bin/w-dex --wire --sample /dev/vdb
+  # They answer InspectApk/InspectIpa and ExtractContainerSlice with closed
+  # counts, handles, and bounded chunks only.
+  #
+  # The init arguments pass the kernel's limit of 32, so they are in
+  # /etc/lyse/init.args (argsFile).
   #
   # How w-kuna is jailed (INV-2A-5): `kuna` parses the target, so every
   # `kuna` process runs as
@@ -318,8 +330,11 @@ let
       "lyse-jail"
       "w-native"
       "w-kuna"
+      "w-dex"
+      "w-apple"
     ];
     storePaths = [ kuna ];
+    argsFile = true;
     setup = ''
       # /usr/bin/kuna (w-kuna's default) through /usr/bin -> ../bin. kuna
       # finds its compiled SLEIGH tree at ${kuna}/specs, next to its bin/.
@@ -346,10 +361,27 @@ let
       "--sample"
       "--w-kuna-arg"
       "/dev/vdb"
+      "--w-dex"
+      "/bin/w-dex"
+      "--w-dex-arg"
+      "--wire"
+      "--w-dex-arg"
+      "--sample"
+      "--w-dex-arg"
+      "/dev/vdb"
+      "--w-apple"
+      "/bin/w-apple"
+      "--w-apple-arg"
+      "--wire"
+      "--w-apple-arg"
+      "--sample"
+      "--w-apple-arg"
+      "/dev/vdb"
     ];
     notes = [
       "kuna ${kuna.version} (static musl) is at /usr/bin/kuna; its compiled SLEIGH specs (${lib.concatStringsSep ", " kuna.passthru.processors}) are at ${kuna}/specs."
       "w-kuna is a jail launcher: lyse-guest starts it directly and every kuna runs under lyse-jail --profile strict-rust."
+      "w-dex (APK) and w-apple (IPA) run under lyse-jail --profile strict-rust in wire mode (--wire --sample /dev/vdb); w-native only reports ZipContainerDetected."
       "kuna LICENSE and NOTICE (Apache-2.0) are at /usr/share/licenses/kuna."
       "w-ghidra (T3) ships in the separate image-w-ghidra."
     ];

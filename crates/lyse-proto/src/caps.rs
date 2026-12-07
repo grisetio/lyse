@@ -151,10 +151,16 @@ pub enum TargetFormatIsa {
     MachoArm64e = 5,
     PeX86_64 = 6,
     Other = 7,
+    /// Android application package container (ZIP). Embedded native slices are analyzed
+    /// under their own native ISA rows.
+    AndroidApk = 8,
+    /// iOS application archive container (ZIP). Embedded Mach-O slices are analyzed under
+    /// their own native ISA rows.
+    IosIpa = 9,
 }
 
 impl TargetFormatIsa {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::ElfX86_64,
         Self::ElfAarch64,
         Self::MachoX86_64,
@@ -162,6 +168,8 @@ impl TargetFormatIsa {
         Self::MachoArm64e,
         Self::PeX86_64,
         Self::Other,
+        Self::AndroidApk,
+        Self::IosIpa,
     ];
 
     pub const fn as_u8(self) -> u8 {
@@ -177,6 +185,8 @@ impl TargetFormatIsa {
             5 => Some(Self::MachoArm64e),
             6 => Some(Self::PeX86_64),
             7 => Some(Self::Other),
+            8 => Some(Self::AndroidApk),
+            9 => Some(Self::IosIpa),
             _ => None,
         }
     }
@@ -190,6 +200,8 @@ impl TargetFormatIsa {
             Self::MachoArm64e => "macho-arm64e",
             Self::PeX86_64 => "pe-x86_64",
             Self::Other => "other",
+            Self::AndroidApk => "android-apk",
+            Self::IosIpa => "ios-ipa",
         }
     }
 }
@@ -212,6 +224,8 @@ impl FromStr for TargetFormatIsa {
             "macho-arm64e" => Ok(Self::MachoArm64e),
             "pe-x86_64" => Ok(Self::PeX86_64),
             "other" => Ok(Self::Other),
+            "android-apk" => Ok(Self::AndroidApk),
+            "ios-ipa" => Ok(Self::IosIpa),
             _ => Err(CapsError::InvalidTarget(s.to_string())),
         }
     }
@@ -552,6 +566,18 @@ impl CapabilityMatrix {
                         op.as_str().replace('-', "_")
                     );
                     let cell = match (target, op) {
+                        // Mobile containers: only container indexing is supported. Embedded
+                        // native slices are analyzed under their native ISA rows, and `run`
+                        // stays unsupported until a mobile Zone 3 backend is provisioned.
+                        (TargetFormatIsa::AndroidApk, Operation::Index) => {
+                            CapabilityCell::supported("conformance::mobile_apk::index")
+                        }
+                        (TargetFormatIsa::IosIpa, Operation::Index) => {
+                            CapabilityCell::supported("conformance::mobile_ipa::index")
+                        }
+                        (TargetFormatIsa::AndroidApk | TargetFormatIsa::IosIpa, _) => {
+                            CapabilityCell::unsupported()
+                        }
                         (TargetFormatIsa::Other, _) | (_, Operation::Run) => {
                             CapabilityCell::unsupported()
                         }
@@ -687,7 +713,7 @@ mod tests {
     #[test]
     fn wave1_default_matches_section_8_1_and_roundtrips_tsv() {
         let m = CapabilityMatrix::wave1_default();
-        assert_eq!(m.len(), 3 * 7 * 8);
+        assert_eq!(m.len(), 3 * 9 * 8);
 
         for host in HostOsIsa::ALL {
             let guest = host.default_guest();
@@ -748,11 +774,60 @@ mod tests {
                 op: Operation::Index,
             });
             assert_eq!(c6.level, SupportLevel::Unsupported);
+
+            // mobile containers: index only, everything else unsupported
+            for (target, test) in [
+                (
+                    TargetFormatIsa::AndroidApk,
+                    "conformance::mobile_apk::index",
+                ),
+                (TargetFormatIsa::IosIpa, "conformance::mobile_ipa::index"),
+            ] {
+                for op in Operation::ALL {
+                    let c = m.lookup(CapabilityKey {
+                        host,
+                        guest,
+                        target,
+                        op,
+                    });
+                    if op == Operation::Index {
+                        assert_eq!(c, CapabilityCell::supported(test));
+                    } else {
+                        assert_eq!(c, CapabilityCell::unsupported(), "{target} {op}");
+                    }
+                }
+            }
         }
+
+        // per host: 6 native targets * 7 non-run ops supported/degraded + 2 mobile index
+        let non_unsupported = m
+            .iter()
+            .filter(|(_, c)| c.level != SupportLevel::Unsupported)
+            .count();
+        assert_eq!(non_unsupported, 3 * (6 * 7 + 2));
 
         let tsv = m.to_tsv();
         let parsed = CapabilityMatrix::from_tsv(&tsv).unwrap();
         assert_eq!(parsed, m);
+    }
+
+    #[test]
+    fn target_format_isa_codes_and_strings_roundtrip() {
+        assert_eq!(TargetFormatIsa::ALL.len(), 9);
+        for (i, t) in TargetFormatIsa::ALL.into_iter().enumerate() {
+            assert_eq!(t.as_u8() as usize, i + 1);
+            assert_eq!(TargetFormatIsa::from_u8(t.as_u8()), Some(t));
+            assert_eq!(t.as_str().parse::<TargetFormatIsa>(), Ok(t));
+            assert_eq!(t.to_string(), t.as_str());
+        }
+        assert_eq!(TargetFormatIsa::AndroidApk.as_str(), "android-apk");
+        assert_eq!(TargetFormatIsa::IosIpa.as_str(), "ios-ipa");
+        assert_eq!(TargetFormatIsa::from_u8(0), None);
+        assert_eq!(TargetFormatIsa::from_u8(10), None);
+        assert_eq!(
+            "apk".parse::<TargetFormatIsa>(),
+            Err(CapsError::InvalidTarget("apk".to_string()))
+        );
     }
 
     #[test]

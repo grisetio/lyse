@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! `lyse run [--bp 0xVA]... [--entry] [--mem 0xVA:LEN]... [--regs N] [--max-stops N]
-//! [--timeout-ms N] [--backend auto|firecracker|lume|cold-linux] [--wait]`
+//! [--timeout-ms N] [--backend auto|firecracker|lume|cold-linux|vphone|ios-device|android-emu|android-device] [--wait]`
 //! (§3.1, §3.8, §5.7, §8.2 T4, INV-3-1, INV-OUT-1, INV-OUT-3).
 //!
 //! `lyse run` first reads the published capability matrix (`pub/caps.tsv`). When no
@@ -33,7 +33,7 @@ use crate::env::LyseEnv;
 use crate::error::CliError;
 use crate::output::BoundedSpillWriter;
 
-const USAGE: &str = "E_INVALID_REQUEST: usage: lyse run [--bp 0xVA]... [--entry] [--mem 0xVA:LEN]... [--regs N] [--max-stops N] [--timeout-ms N] [--backend auto|firecracker|lume|cold-linux] [--wait]";
+const USAGE: &str = "E_INVALID_REQUEST: usage: lyse run [--bp 0xVA]... [--entry] [--mem 0xVA:LEN]... [--regs N] [--max-stops N] [--timeout-ms N] [--backend auto|firecracker|lume|cold-linux|vphone|ios-device|android-emu|android-device] [--wait]";
 
 /// Parsed `lyse run` arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,7 +154,7 @@ pub fn parse_args(
                 let v = arg_string(parser)?;
                 backend = v.parse::<TraceBackendKind>().map_err(|_| {
                     CliError::usage(format!(
-                        "E_INVALID_REQUEST: invalid --backend '{v}' (expected auto|firecracker|lume|cold-linux)"
+                        "E_INVALID_REQUEST: invalid --backend '{v}' (expected auto|firecracker|lume|cold-linux|vphone|ios-device|android-emu|android-device)"
                     ))
                 })?;
             }
@@ -367,6 +367,20 @@ mod tests {
             "no breakpoint implies the entry stop"
         );
         assert_eq!(d.backend, TraceBackendKind::Auto);
+    }
+
+    #[test]
+    fn parses_mobile_zone3_backends() {
+        for (flag, expected) in [
+            ("vphone", TraceBackendKind::Vphone),
+            ("ios-device", TraceBackendKind::IosDevice),
+            ("android-emu", TraceBackendKind::AndroidEmulator),
+            ("android-device", TraceBackendKind::AndroidDevice),
+        ] {
+            let parsed = parse(&["--backend", flag]).unwrap();
+            assert_eq!(parsed.backend, expected, "--backend {flag}");
+            assert!(parsed.script.stop_on_entry);
+        }
     }
 
     #[test]

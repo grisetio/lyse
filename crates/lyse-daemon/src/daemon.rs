@@ -29,11 +29,14 @@ use lyse_proto::id::{
 use lyse_proto::manifest::{FnRenderKind, RenderEngine};
 use lyse_proto::scm::recv_with_fd;
 use lyse_proto::wire::{
-    DaemonRequest, DaemonResponse, ErrorCode, MAX_FRAME_LEN, RunTraceResponse, SubmitClaimRequest,
+    ContainerKind, DaemonRequest, DaemonResponse, ErrorCode, MAX_FRAME_LEN, MAX_SLICE_CHUNK_BYTES,
+    MobileContainerFacts, RunTraceResponse, SliceRecord, SubmitClaimRequest, TraceBackendKind,
     TransferClaimsDaemonResponse, TransferClaimsRequest, TransferFnEntry, TrustRequest,
     TrustResponse, TypedError, WireCodec, WorkerRequest, WorkerResponse, Zone3TraceRequest,
     read_frame, write_frame,
 };
+
+use lyse_vmm::zone3::Zone3Refusal;
 
 use crate::claims_reader::{load_claims_overlay, lookup_claim_target, wait_for_claims_seq};
 use crate::facts::{DEFAULT_FACTS_PUBLISH_INTERVAL, WorkspaceStore};
@@ -176,6 +179,40 @@ impl SharedState {
         let ws_arc = self.get_or_open_workspace(slice_sha256).ok()?;
         let ws = ws_arc.lock().ok()?;
         ws.target_format()
+    }
+
+    /// Return the originating mobile container `(kind, binary_sha256)` of an existing workspace
+    /// without creating one.
+    fn workspace_container_info(
+        &self,
+        slice_sha256: SliceSha256,
+    ) -> Option<(ContainerKind, BinarySha256)> {
+        if !self.workspace_exists_on_disk(slice_sha256) {
+            return None;
+        }
+        let ws_arc = self.get_or_open_workspace(slice_sha256).ok()?;
+        let ws = ws_arc.lock().ok()?;
+        ws.container_info().ok().flatten()
+    }
+
+    /// Return `(slice_basename_sha256, container_package_sha256)` of an existing workspace
+    /// without creating one.
+    fn workspace_mobile_trace_hashes(
+        &self,
+        slice_sha256: SliceSha256,
+    ) -> (Option<Sha256>, Option<Sha256>) {
+        if !self.workspace_exists_on_disk(slice_sha256) {
+            return (None, None);
+        }
+        let Ok(ws_arc) = self.get_or_open_workspace(slice_sha256) else {
+            return (None, None);
+        };
+        let Ok(ws) = ws_arc.lock() else {
+            return (None, None);
+        };
+        let basename = ws.slice_basename_sha256().ok().flatten();
+        let pkg = ws.container_package_sha256().ok().flatten();
+        (basename, pkg)
     }
 
     /// Enforce the effective [`CapabilityMatrix`] derived from `Sandbox::prove()` at startup
@@ -591,20 +628,104 @@ fn run_trace_request(shared: &SharedState, req: &Zone3TraceRequest) -> RunTraceR
         }
         return RunTraceResponse::Error(TypedError::new(ErrorCode::NotFound, 14));
     }
-    let Some(target) = shared.workspace_target_format(req.slice_sha256) else {
+    let Some(ws_format) = shared.workspace_target_format(req.slice_sha256) else {
         return RunTraceResponse::Error(TypedError::new(ErrorCode::NotFound, 15));
     };
+    let container_info = shared.workspace_container_info(req.slice_sha256);
+    let is_mobile_backend = matches!(
+        req.backend,
+        TraceBackendKind::Vphone
+            | TraceBackendKind::IosDevice
+            | TraceBackendKind::AndroidEmulator
+            | TraceBackendKind::AndroidDevice
+    );
+    let (target, sample_path, sample_sha256, use_container_sample) =
+        if let Some((kind, container_sha)) = container_info {
+            match kind {
+                ContainerKind::Ipa => {
+                    // S15 & S25: Refuse container-only IPAs with zero extracted native Mach-O slices.
+                    // When a native slice exists and an iOS target is selected, pass the full `.ipa`
+                    // (`samples/<container_sha>`) so Vphone/IosDevice install the full `.app` bundle.
+                    if req.slice_sha256 == SliceSha256(*container_sha.as_sha256()) {
+                        return RunTraceResponse::Error(TypedError::new(
+                            ErrorCode::Unsupported,
+                            Zone3Refusal::UnsupportedTarget.code(),
+                        ));
+                    }
+                    let use_ios_target = matches!(ws_format, TargetFormatIsa::IosIpa)
+                        || is_mobile_backend
+                        || (req.backend == TraceBackendKind::Auto
+                            && shared
+                                .check_capability(Operation::Run, Some(TargetFormatIsa::IosIpa))
+                                .is_ok());
+                    if use_ios_target {
+                        (
+                            TargetFormatIsa::IosIpa,
+                            shared.samples.binary_path(&container_sha),
+                            *container_sha.as_sha256(),
+                            true,
+                        )
+                    } else {
+                        (
+                            ws_format,
+                            shared.samples.slice_path(&req.slice_sha256),
+                            *req.slice_sha256.as_sha256(),
+                            false,
+                        )
+                    }
+                }
+                ContainerKind::Apk => {
+                    let use_container = matches!(ws_format, TargetFormatIsa::AndroidApk)
+                        || is_mobile_backend
+                        || (req.backend == TraceBackendKind::Auto
+                            && shared
+                                .check_capability(Operation::Run, Some(TargetFormatIsa::AndroidApk))
+                                .is_ok());
+                    if use_container {
+                        (
+                            TargetFormatIsa::AndroidApk,
+                            shared.samples.binary_path(&container_sha),
+                            *container_sha.as_sha256(),
+                            true,
+                        )
+                    } else {
+                        (
+                            ws_format,
+                            shared.samples.slice_path(&req.slice_sha256),
+                            *req.slice_sha256.as_sha256(),
+                            false,
+                        )
+                    }
+                }
+            }
+        } else {
+            (
+                ws_format,
+                shared.samples.slice_path(&req.slice_sha256),
+                *req.slice_sha256.as_sha256(),
+                false,
+            )
+        };
     if let Err(reasons) = shared.check_capability(Operation::Run, Some(target)) {
         return RunTraceResponse::Unsupported { reasons };
     }
+    // S33: Pass `module_basename_sha256` and `expected_package_sha256` only when running
+    // the container sample; on the native fallback path the slice is staged as `/run/lyse/target`.
+    let (module_basename_sha256, expected_package_sha256) = if use_container_sample {
+        shared.workspace_mobile_trace_hashes(req.slice_sha256)
+    } else {
+        (None, None)
+    };
     let slice_hex = req.slice_sha256.to_string();
     let ws_pub = shared.config.state_dir.join("ws").join(&slice_hex);
     let ctx = TraceContext {
-        sample_path: shared.samples.slice_path(&req.slice_sha256),
-        sample_sha256: *req.slice_sha256.as_sha256(),
+        sample_path,
+        sample_sha256,
         target,
         image_base: image_base_from_facts(&ws_pub.join("facts.db")),
         blob_dir: ws_pub.join("blob"),
+        module_basename_sha256,
+        expected_package_sha256,
     };
     match shared.zone3.run(&ctx, req) {
         Ok(resp) => RunTraceResponse::TraceCompleted(resp),
@@ -1202,6 +1323,15 @@ fn run_open_sample(
     )?;
 
     let (scan_format, slices) = match scan_resp {
+        WorkerResponse::ZipContainerDetected => {
+            return run_open_mobile_container(
+                shared,
+                job_id,
+                binary_sha256,
+                file_size,
+                &sample_path,
+            );
+        }
         WorkerResponse::SliceTable { format, slices } => {
             if slices.is_empty() {
                 return Err(TypedError::new(ErrorCode::Unsupported, 1));
@@ -1212,6 +1342,34 @@ fn run_open_sample(
         _ => return Err(TypedError::new(ErrorCode::WorkerFailed, 100)),
     };
 
+    let mut job_slice_set = false;
+    index_native_slices(
+        shared,
+        job_id,
+        binary_sha256,
+        &sample_path,
+        file_size,
+        scan_format,
+        slices,
+        None,
+        &mut job_slice_set,
+    )?;
+
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn index_native_slices(
+    shared: &SharedState,
+    job_id: JobId,
+    binary_sha256: BinarySha256,
+    sample_path: &Path,
+    file_size: u64,
+    scan_format: TargetFormatIsa,
+    slices: Vec<SliceRecord>,
+    mobile_container: Option<(BinarySha256, &MobileContainerFacts, Option<Sha256>)>,
+    job_slice_set: &mut bool,
+) -> Result<(), TypedError> {
     if shared
         .check_capability(Operation::Index, Some(scan_format))
         .is_err()
@@ -1227,7 +1385,6 @@ fn run_open_sample(
 
     let tier = shared.transport.isolation_tier();
     let claims_db = shared.config.claims_db_path();
-    let mut primary_slice: Option<SliceSha256> = None;
 
     // Step 2: Validate every slice range with checked arithmetic, store immutable slice copies,
     // run AnalyzeT0T1 in Zone 2A, populate `facts.db`, render `idx/` + `.asm`, and publish!
@@ -1237,8 +1394,8 @@ fn run_open_sample(
             .extract_slice(binary_sha256, file_size, slice_rec.offset, slice_rec.length)
             .map_err(|e| e.to_typed_error())?;
 
-        if primary_slice.is_none() {
-            primary_slice = Some(stored_slice.slice_sha256);
+        if !*job_slice_set {
+            *job_slice_set = true;
             if let Ok(mut jobs) = shared.jobs.lock() {
                 let _ = jobs.update_slice(job_id, stored_slice.slice_sha256);
             }
@@ -1246,7 +1403,7 @@ fn run_open_sample(
 
         let t0t1_resp = shared.transport.send_request(
             binary_sha256,
-            &sample_path,
+            sample_path,
             &WorkerRequest::AnalyzeT0T1 {
                 slice_sha256: stored_slice.slice_sha256,
                 slice_id: slice_rec.slice_id,
@@ -1291,6 +1448,19 @@ fn run_open_sample(
             )
             .map_err(|_| TypedError::new(ErrorCode::Internal, 103))?;
 
+            if let Some((container_sha256, container_facts, slice_basename_sha256)) =
+                mobile_container
+            {
+                ws.record_mobile_container_facts(
+                    container_sha256,
+                    container_facts,
+                    slice_basename_sha256,
+                    effective_claims_seq,
+                    tier,
+                )
+                .map_err(|_| TypedError::new(ErrorCode::Internal, 104))?;
+            }
+
             if shared.config.enable_background_t3
                 && shared
                     .check_capability(Operation::DecompDeep, Some(facts.format))
@@ -1327,6 +1497,209 @@ fn run_open_sample(
             }
             shared.wake_workers();
         }
+    }
+
+    Ok(())
+}
+
+fn run_open_mobile_container(
+    shared: &SharedState,
+    job_id: JobId,
+    binary_sha256: BinarySha256,
+    file_size: u64,
+    sample_path: &Path,
+) -> Result<Option<u64>, TypedError> {
+    // Step 1: Try InspectApk first; on `Unsupported` or `SizeLimitExceeded`, fall back to
+    // InspectIpa. Any other error (including FairplayEncrypted, SampleHashMismatch, etc.)
+    // fails closed immediately.
+    let apk_res = shared.transport.send_request(
+        binary_sha256,
+        sample_path,
+        &WorkerRequest::InspectApk {
+            binary_sha256,
+            file_size,
+        },
+    );
+    let fallback_to_ipa = |err: TypedError| {
+        matches!(
+            err.code,
+            ErrorCode::Unsupported | ErrorCode::SizeLimitExceeded
+        )
+    };
+    let facts = match apk_res {
+        Ok(WorkerResponse::MobileContainerResult(f)) => {
+            if f.kind != ContainerKind::Apk {
+                return Err(TypedError::new(ErrorCode::WorkerFailed, 105));
+            }
+            *f
+        }
+        Ok(WorkerResponse::Error(err)) | Err(err) if fallback_to_ipa(err) => {
+            let ipa_resp = shared.transport.send_request(
+                binary_sha256,
+                sample_path,
+                &WorkerRequest::InspectIpa {
+                    binary_sha256,
+                    file_size,
+                },
+            )?;
+            match ipa_resp {
+                WorkerResponse::MobileContainerResult(f) => {
+                    if f.kind != ContainerKind::Ipa {
+                        return Err(TypedError::new(ErrorCode::WorkerFailed, 106));
+                    }
+                    *f
+                }
+                WorkerResponse::Error(err) => return Err(err),
+                _ => return Err(TypedError::new(ErrorCode::WorkerFailed, 107)),
+            }
+        }
+        Ok(WorkerResponse::Error(err)) | Err(err) => return Err(err),
+        Ok(_) => return Err(TypedError::new(ErrorCode::WorkerFailed, 108)),
+    };
+
+    // Step 2: Enforce container indexing capability.
+    let container_target = match facts.kind {
+        ContainerKind::Apk => TargetFormatIsa::AndroidApk,
+        ContainerKind::Ipa => TargetFormatIsa::IosIpa,
+    };
+    if shared
+        .check_capability(Operation::Index, Some(container_target))
+        .is_err()
+    {
+        return Err(TypedError::new(
+            ErrorCode::Unsupported,
+            container_target.as_u8() as u64,
+        ));
+    }
+
+    let tier = shared.transport.isolation_tier();
+    let claims_db = shared.config.claims_db_path();
+
+    // Step 3: Container with zero embedded native slices (e.g. pure DEX/Kotlin APK).
+    if facts.embedded_slices.is_empty() {
+        let container_slice = SliceSha256(*binary_sha256.as_sha256());
+        if let Ok(mut jobs) = shared.jobs.lock() {
+            let _ = jobs.update_slice(job_id, container_slice);
+        }
+        let ws_arc = shared.get_or_open_workspace(container_slice)?;
+        let mut ws = ws_arc
+            .lock()
+            .map_err(|_| TypedError::new(ErrorCode::Internal, 105))?;
+        let (claims_seq, overlay) = load_claims_overlay_checked(
+            &claims_db,
+            &container_slice,
+            lyse_render::DataModel::Lp64,
+            105,
+        )?;
+        let effective_claims_seq = claims_seq.max(ws.current_claims_seq());
+        ws.ingest_mobile_container_only_and_publish(
+            binary_sha256,
+            &facts,
+            &overlay,
+            effective_claims_seq,
+            tier,
+        )
+        .map_err(|_| TypedError::new(ErrorCode::Internal, 106))?;
+        return Ok(None);
+    }
+
+    // Step 4: Extract each embedded native slice (primary FIRST so `job.slice_sha256` points at
+    // the primary native slice), verify its SHA-256 in `SampleStore`, and run standard native
+    // SliceScan + AnalyzeT0T1 + mobile container fact recording.
+    let mut ordered_slices = facts.embedded_slices.clone();
+    ordered_slices.sort_by_key(|s| !s.is_primary);
+
+    let max_sample_bytes = shared.samples.max_sample_bytes();
+    let chunk_max = MAX_SLICE_CHUNK_BYTES as u32;
+    let mut primary_job_slice_set = false;
+
+    for slice_meta in &ordered_slices {
+        if slice_meta.uncompressed_size == 0 {
+            return Err(TypedError::new(ErrorCode::InvalidRequest, 109));
+        }
+        if slice_meta.uncompressed_size > max_sample_bytes {
+            return Err(TypedError::new(
+                ErrorCode::SizeLimitExceeded,
+                max_sample_bytes,
+            ));
+        }
+        let hard_cap = slice_meta.uncompressed_size.min(max_sample_bytes);
+        let mut buf = Vec::with_capacity((hard_cap as usize).min(1024 * 1024));
+        let mut offset: u64 = 0;
+
+        loop {
+            let resp = shared.transport.send_request(
+                binary_sha256,
+                sample_path,
+                &WorkerRequest::ExtractContainerSlice {
+                    kind: facts.kind,
+                    entry_index: slice_meta.entry_index,
+                    offset,
+                    max_len: chunk_max,
+                },
+            )?;
+            let (bytes, eof) = match resp {
+                WorkerResponse::SliceChunk { bytes, eof } => (bytes, eof),
+                WorkerResponse::Error(err) => return Err(err),
+                _ => return Err(TypedError::new(ErrorCode::WorkerFailed, 109)),
+            };
+            if bytes.is_empty() && !eof {
+                // Guard against infinite loop from a non-advancing worker.
+                return Err(TypedError::new(ErrorCode::WorkerFailed, 110));
+            }
+            let next_offset = offset
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| TypedError::new(ErrorCode::SizeLimitExceeded, hard_cap))?;
+            if next_offset > hard_cap {
+                return Err(TypedError::new(ErrorCode::SizeLimitExceeded, hard_cap));
+            }
+            buf.extend_from_slice(&bytes);
+            offset = next_offset;
+            if eof {
+                break;
+            }
+        }
+
+        if offset != slice_meta.uncompressed_size {
+            return Err(TypedError::new(ErrorCode::WorkerFailed, 111));
+        }
+
+        let stored = shared
+            .samples
+            .store_extracted_slice(&buf, slice_meta.sha256)
+            .map_err(|e| e.to_typed_error())?;
+
+        let extracted_bin = BinarySha256(*stored.slice_sha256.as_sha256());
+        let native_scan = shared.transport.send_request(
+            extracted_bin,
+            &stored.path,
+            &WorkerRequest::SliceScan {
+                binary_sha256: extracted_bin,
+                file_size: stored.size,
+            },
+        )?;
+        let (native_format, native_slices) = match native_scan {
+            WorkerResponse::SliceTable { format, slices } => {
+                if slices.is_empty() {
+                    return Err(TypedError::new(ErrorCode::Unsupported, 2));
+                }
+                (format, slices)
+            }
+            WorkerResponse::Error(err) => return Err(err),
+            _ => return Err(TypedError::new(ErrorCode::WorkerFailed, 112)),
+        };
+
+        index_native_slices(
+            shared,
+            job_id,
+            extracted_bin,
+            &stored.path,
+            stored.size,
+            native_format,
+            native_slices,
+            Some((binary_sha256, &facts, Some(slice_meta.basename_sha256))),
+            &mut primary_job_slice_set,
+        )?;
     }
 
     Ok(None)

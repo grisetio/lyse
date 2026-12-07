@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lyse_proto::hash::Sha256Hasher;
-use lyse_proto::id::{BinarySha256, SliceSha256};
+use lyse_proto::id::{BinarySha256, Sha256, SliceSha256};
 use lyse_proto::wire::{ErrorCode, TypedError};
 
 use crate::util::{ensure_dir_mode, is_regular_file_fd, sync_dir};
@@ -44,6 +44,10 @@ pub enum SampleError {
         file_size: u64,
     },
     MissingSample(BinarySha256),
+    HashMismatch {
+        expected: Sha256,
+        actual: Sha256,
+    },
 }
 
 impl fmt::Display for SampleError {
@@ -64,6 +68,12 @@ impl fmt::Display for SampleError {
                 "invalid slice range offset={offset} length={length} for file_size={file_size}"
             ),
             Self::MissingSample(h) => write!(f, "sample {h} not found in store"),
+            Self::HashMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "extracted slice hash mismatch: expected {expected}, got {actual}"
+                )
+            }
         }
     }
 }
@@ -87,6 +97,7 @@ impl SampleError {
                 TypedError::new(ErrorCode::InvalidRequest, 0)
             }
             Self::MissingSample(_) => TypedError::new(ErrorCode::NotFound, 0),
+            Self::HashMismatch { .. } => TypedError::new(ErrorCode::SampleHashMismatch, 0),
             Self::Io(_) => TypedError::new(ErrorCode::Internal, 0),
         }
     }
@@ -342,6 +353,74 @@ impl SampleStore {
         }
         res
     }
+
+    /// Store uncompressed bytes extracted from a container entry (e.g. `.so` from an `.apk` or
+    /// Mach-O from an `.ipa`) into `<state>/samples/<slice_sha256>` (`0444`), failing closed if
+    /// the bytes are empty, exceed `max_sample_bytes`, or do not match `expected_sha256`.
+    pub fn store_extracted_slice(
+        &self,
+        bytes: &[u8],
+        expected_sha256: Sha256,
+    ) -> Result<StoredSlice, SampleError> {
+        if bytes.is_empty() {
+            return Err(SampleError::EmptySample);
+        }
+        let size = bytes.len() as u64;
+        if size > self.max_sample_bytes {
+            return Err(SampleError::SizeLimitExceeded {
+                limit: self.max_sample_bytes,
+            });
+        }
+
+        let actual = Sha256::digest(bytes);
+        if actual != expected_sha256 {
+            return Err(SampleError::HashMismatch {
+                expected: expected_sha256,
+                actual,
+            });
+        }
+
+        let slice_sha256 = SliceSha256(actual);
+        let final_path = self.slice_path(&slice_sha256);
+
+        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self
+            .samples_dir
+            .join(format!(".extracted.tmp.{}.{n}", std::process::id()));
+
+        let res = (|| -> Result<StoredSlice, SampleError> {
+            let mut dst = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+
+            dst.write_all(bytes)?;
+            dst.sync_all()?;
+            dst.set_permissions(Permissions::from_mode(0o444))?;
+            drop(dst);
+
+            if final_path.is_file() {
+                // Identical content already stored immutably; discard temp file cleanly.
+                let _ = fs::remove_file(&tmp_path);
+            } else {
+                fs::rename(&tmp_path, &final_path)?;
+                sync_dir(&self.samples_dir)?;
+            }
+
+            Ok(StoredSlice {
+                slice_sha256,
+                size,
+                path: final_path,
+                reused_whole_file: false,
+            })
+        })();
+
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        res
+    }
 }
 
 #[cfg(test)]
@@ -363,6 +442,62 @@ mod tests {
         assert!(matches!(err, SampleError::NotRegularFile), "got {err:?}");
         assert_eq!(err.to_typed_error().code, ErrorCode::InvalidRequest);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_extracted_slice_validates_size_hash_and_immutability() {
+        let dir = std::env::temp_dir().join(format!(
+            "lyse-samples-extracted-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = SampleStore::open(&dir, 64).unwrap();
+
+        // Empty slice fails closed.
+        let err = store.store_extracted_slice(&[], Sha256::ZERO).unwrap_err();
+        assert!(matches!(err, SampleError::EmptySample));
+        assert_eq!(err.to_typed_error().code, ErrorCode::InvalidRequest);
+
+        // Oversized slice fails closed.
+        let big = vec![0x41u8; 65];
+        let err = store
+            .store_extracted_slice(&big, Sha256::digest(&big))
+            .unwrap_err();
+        assert!(matches!(err, SampleError::SizeLimitExceeded { limit: 64 }));
+        assert_eq!(err.to_typed_error().code, ErrorCode::SizeLimitExceeded);
+
+        // Hash mismatch fails closed without leaving any file behind.
+        let payload = b"\x7fELFextracted-native-slice";
+        let wrong_hash = Sha256::digest(b"different-bytes");
+        let err = store
+            .store_extracted_slice(payload, wrong_hash)
+            .unwrap_err();
+        assert!(matches!(err, SampleError::HashMismatch { .. }));
+        assert_eq!(err.to_typed_error().code, ErrorCode::SampleHashMismatch);
+        assert!(
+            !store
+                .slice_path(&SliceSha256(Sha256::digest(payload)))
+                .exists()
+        );
+
+        // Valid slice stores atomically with mode 0444 and reuses cleanly on repeat.
+        let expected = Sha256::digest(payload);
+        let stored = store.store_extracted_slice(payload, expected).unwrap();
+        assert_eq!(stored.slice_sha256, SliceSha256(expected));
+        assert_eq!(stored.size, payload.len() as u64);
+        assert_eq!(fs::read(&stored.path).unwrap(), payload);
+        assert_eq!(
+            fs::metadata(&stored.path).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+
+        let stored2 = store.store_extracted_slice(payload, expected).unwrap();
+        assert_eq!(stored2, stored);
+
+        let _ = fs::set_permissions(&stored.path, Permissions::from_mode(0o600));
         let _ = fs::remove_dir_all(&dir);
     }
 }

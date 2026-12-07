@@ -42,6 +42,11 @@ pub const MAX_IMPS: usize = 65_536;
 pub const MAX_FN_TOKEN_STREAMS: usize = 65_536;
 pub const MAX_TOKENS_PER_STREAM: usize = 65_536;
 pub const MAX_DEGRADED_REASONS: usize = 8;
+/// Cap on opaque fact handles in one [`MobileContainerFacts`].
+pub const MAX_MOBILE_FACT_HANDLES: usize = 4096;
+/// Cap on bytes in one [`WorkerResponse::SliceChunk`] and on
+/// [`WorkerRequest::ExtractContainerSlice`] `max_len`.
+pub const MAX_SLICE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Errors produced by the closed binary wire codec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +104,9 @@ pub enum ErrorCode {
     WorkerFailed = 17,
     TierUnavailable = 18,
     IntegrityFailure = 19,
+    /// The container's main executable is FairPlay-encrypted (`cryptid != 0`); the bytes
+    /// are ciphertext and cannot be analyzed.
+    FairplayEncrypted = 20,
 }
 
 impl ErrorCode {
@@ -127,6 +135,7 @@ impl ErrorCode {
             17 => Some(Self::WorkerFailed),
             18 => Some(Self::TierUnavailable),
             19 => Some(Self::IntegrityFailure),
+            20 => Some(Self::FairplayEncrypted),
             _ => None,
         }
     }
@@ -152,6 +161,7 @@ impl ErrorCode {
             Self::WorkerFailed => "E_WORKER_FAILED",
             Self::TierUnavailable => "E_TIER_UNAVAILABLE",
             Self::IntegrityFailure => "E_INTEGRITY_FAILURE",
+            Self::FairplayEncrypted => "E_FAIRPLAY_ENCRYPTED",
         }
     }
 }
@@ -377,6 +387,132 @@ pub struct TypedVerdict {
     pub fail_feedback: Option<FailFeedback>,
 }
 
+/// Mobile application container kind (both are ZIP archives).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ContainerKind {
+    /// Android application package.
+    Apk = 1,
+    /// iOS application archive.
+    Ipa = 2,
+}
+
+impl ContainerKind {
+    pub const ALL: [Self; 2] = [Self::Apk, Self::Ipa];
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Apk),
+            2 => Some(Self::Ipa),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Apk => "apk",
+            Self::Ipa => "ipa",
+        }
+    }
+}
+
+impl fmt::Display for ContainerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One native code entry embedded in a mobile container (an APK `lib/<abi>/*.so` or an
+/// IPA Mach-O). The entry is analyzed as its own sample under its native ISA row.
+///
+/// Wire rules: `name_handle` is a `Str` handle (the entry name never travels as text),
+/// `format` is never a container format, and `entry_index < entry_count`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddedSliceMeta {
+    /// Index of the entry in the container's central directory.
+    pub entry_index: u32,
+    pub name_handle: Handle,
+    pub format: TargetFormatIsa,
+    pub uncompressed_size: u64,
+    /// SHA-256 of the uncompressed entry bytes.
+    pub sha256: Sha256,
+    pub is_primary: bool,
+    /// SHA-256 of the entry's basename (the bytes after the last `/`, e.g. `libdemo.so`).
+    /// Lets Zone 3 match a slide-loaded module by hash without the soname leaving Zone 2A.
+    pub basename_sha256: Sha256,
+}
+
+/// Closed structural facts about a mobile container from Zone 2A (counts, bitmasks, and
+/// handles only; INV-RED-1).
+///
+/// Wire rules: at most [`MAX_MOBILE_FACT_HANDLES`] handles, at most
+/// [`MAX_SLICES_PER_BINARY`] embedded slices sorted by strictly increasing `entry_index`,
+/// and at most one slice marked `is_primary`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MobileContainerFacts {
+    pub kind: ContainerKind,
+    pub entry_count: u32,
+    pub badpack_flags: u32,
+    pub signing_scheme_mask: u32,
+    pub dex_count: u32,
+    pub dex_class_count: u32,
+    pub dex_method_count: u32,
+    pub axml_permission_count: u32,
+    pub axml_component_count: u32,
+    pub arsc_entry_count: u32,
+    pub info_plist_present: bool,
+    pub entitlements_count: u32,
+    pub objc_class_count: u32,
+    pub objc_method_count: u32,
+    pub swift_type_count: u32,
+    pub code_sig_flags: u32,
+    pub fact_handles: Vec<Handle>,
+    pub embedded_slices: Vec<EmbeddedSliceMeta>,
+    /// SHA-256 of the APK manifest `package` attribute, so Zone 3 can verify the installed
+    /// package without the name leaving Zone 2A. `None` when absent and for IPAs.
+    pub package_name_sha256: Option<Sha256>,
+}
+
+impl MobileContainerFacts {
+    /// Check the wire rules documented on [`MobileContainerFacts`] and [`EmbeddedSliceMeta`].
+    fn validate(&self) -> Result<(), WireError> {
+        if self.fact_handles.len() > MAX_MOBILE_FACT_HANDLES
+            || self.embedded_slices.len() > MAX_SLICES_PER_BINARY
+        {
+            return Err(WireError::SizeLimitExceeded);
+        }
+        let mut primaries = 0usize;
+        let mut prev_index: Option<u32> = None;
+        for s in &self.embedded_slices {
+            if s.name_handle.kind != HandleKind::Str
+                || matches!(
+                    s.format,
+                    TargetFormatIsa::AndroidApk | TargetFormatIsa::IosIpa
+                )
+                || s.entry_index >= self.entry_count
+                || prev_index.is_some_and(|p| s.entry_index <= p)
+            {
+                return Err(WireError::InvalidField);
+            }
+            prev_index = Some(s.entry_index);
+            primaries += usize::from(s.is_primary);
+        }
+        if primaries > 1 {
+            return Err(WireError::InvalidField);
+        }
+        Ok(())
+    }
+}
+
+/// `true` when `max_len` is a valid [`WorkerRequest::ExtractContainerSlice`] chunk size.
+const fn valid_slice_chunk_len(max_len: u32) -> bool {
+    max_len > 0 && (max_len as usize) <= MAX_SLICE_CHUNK_BYTES
+}
+
 // ===========================================================================
 // Protocol 1: `lysed.sock` (Agent CLI <-> Daemon)
 // ===========================================================================
@@ -594,6 +730,24 @@ pub enum WorkerRequest {
         min_block_coverage_bps: u32,
         max_cases: u32,
     },
+    /// Parse a sample already identified as an APK (after `ZipContainerDetected`).
+    InspectApk {
+        binary_sha256: BinarySha256,
+        file_size: u64,
+    },
+    /// Parse a sample already identified as an IPA (after `ZipContainerDetected`).
+    InspectIpa {
+        binary_sha256: BinarySha256,
+        file_size: u64,
+    },
+    /// Read up to `max_len` uncompressed bytes of container entry `entry_index`, starting
+    /// at `offset`. `max_len` is in `1..=MAX_SLICE_CHUNK_BYTES`.
+    ExtractContainerSlice {
+        kind: ContainerKind,
+        entry_index: u32,
+        offset: u64,
+        max_len: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -611,6 +765,15 @@ pub enum WorkerResponse {
     MechCheckResult(MechCheckResult),
     TypedVerdict(TypedVerdict),
     Error(TypedError),
+    /// `SliceScan` found a ZIP archive. `lysed` routes the sample to `InspectApk` or
+    /// `InspectIpa`; neither `lysed` nor `w-native` parses ZIP.
+    ZipContainerDetected,
+    MobileContainerResult(Box<MobileContainerFacts>),
+    /// One chunk of an embedded entry. An empty chunk must set `eof`.
+    SliceChunk {
+        bytes: Vec<u8>,
+        eof: bool,
+    },
 }
 
 // ===========================================================================
@@ -1943,6 +2106,37 @@ impl WireCodec for WorkerRequest {
                 enc.put_u32(*min_block_coverage_bps);
                 enc.put_u32(*max_cases);
             }
+            Self::InspectApk {
+                binary_sha256,
+                file_size,
+            } => {
+                enc.put_u8(7);
+                enc.put_raw(binary_sha256.as_bytes());
+                enc.put_u64(*file_size);
+            }
+            Self::InspectIpa {
+                binary_sha256,
+                file_size,
+            } => {
+                enc.put_u8(8);
+                enc.put_raw(binary_sha256.as_bytes());
+                enc.put_u64(*file_size);
+            }
+            Self::ExtractContainerSlice {
+                kind,
+                entry_index,
+                offset,
+                max_len,
+            } => {
+                if !valid_slice_chunk_len(*max_len) {
+                    return Err(WireError::InvalidField);
+                }
+                enc.put_u8(9);
+                enc.put_u8(kind.as_u8());
+                enc.put_u32(*entry_index);
+                enc.put_u64(*offset);
+                enc.put_u32(*max_len);
+            }
         }
         Ok(())
     }
@@ -1992,6 +2186,29 @@ impl WireCodec for WorkerRequest {
                 min_block_coverage_bps: dec.u32()?,
                 max_cases: dec.u32()?,
             }),
+            7 => Ok(Self::InspectApk {
+                binary_sha256: BinarySha256::from_bytes(dec.fixed::<32>()?),
+                file_size: dec.u64()?,
+            }),
+            8 => Ok(Self::InspectIpa {
+                binary_sha256: BinarySha256::from_bytes(dec.fixed::<32>()?),
+                file_size: dec.u64()?,
+            }),
+            9 => {
+                let kind = ContainerKind::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
+                let entry_index = dec.u32()?;
+                let offset = dec.u64()?;
+                let max_len = dec.u32()?;
+                if !valid_slice_chunk_len(max_len) {
+                    return Err(WireError::InvalidField);
+                }
+                Ok(Self::ExtractContainerSlice {
+                    kind,
+                    entry_index,
+                    offset,
+                    max_len,
+                })
+            }
             t => Err(WireError::UnknownTag(t)),
         }
     }
@@ -2166,6 +2383,56 @@ impl WireCodec for WorkerResponse {
             Self::Error(err) => {
                 enc.put_u8(6);
                 enc.put_typed_error(*err);
+            }
+            Self::ZipContainerDetected => enc.put_u8(7),
+            Self::MobileContainerResult(facts) => {
+                facts.validate()?;
+                enc.put_u8(8);
+                enc.put_u8(facts.kind.as_u8());
+                enc.put_u32(facts.entry_count);
+                enc.put_u32(facts.badpack_flags);
+                enc.put_u32(facts.signing_scheme_mask);
+                enc.put_u32(facts.dex_count);
+                enc.put_u32(facts.dex_class_count);
+                enc.put_u32(facts.dex_method_count);
+                enc.put_u32(facts.axml_permission_count);
+                enc.put_u32(facts.axml_component_count);
+                enc.put_u32(facts.arsc_entry_count);
+                enc.put_bool(facts.info_plist_present);
+                enc.put_u32(facts.entitlements_count);
+                enc.put_u32(facts.objc_class_count);
+                enc.put_u32(facts.objc_method_count);
+                enc.put_u32(facts.swift_type_count);
+                enc.put_u32(facts.code_sig_flags);
+                enc.put_u32(facts.fact_handles.len() as u32);
+                for &h in &facts.fact_handles {
+                    enc.put_handle(h);
+                }
+                enc.put_u32(facts.embedded_slices.len() as u32);
+                for s in &facts.embedded_slices {
+                    enc.put_u32(s.entry_index);
+                    enc.put_handle(s.name_handle);
+                    enc.put_u8(s.format.as_u8());
+                    enc.put_u64(s.uncompressed_size);
+                    enc.put_raw(s.sha256.as_bytes());
+                    enc.put_bool(s.is_primary);
+                    enc.put_raw(s.basename_sha256.as_bytes());
+                }
+                match facts.package_name_sha256 {
+                    None => enc.put_u8(0),
+                    Some(h) => {
+                        enc.put_u8(1);
+                        enc.put_raw(h.as_bytes());
+                    }
+                }
+            }
+            Self::SliceChunk { bytes, eof } => {
+                if bytes.is_empty() && !*eof {
+                    return Err(WireError::InvalidField);
+                }
+                enc.put_u8(9);
+                enc.put_bytes(bytes, MAX_SLICE_CHUNK_BYTES)?;
+                enc.put_bool(*eof);
             }
         }
         Ok(())
@@ -2411,6 +2678,89 @@ impl WireCodec for WorkerResponse {
                 }))
             }
             6 => Ok(Self::Error(dec.typed_error()?)),
+            7 => Ok(Self::ZipContainerDetected),
+            8 => {
+                let kind = ContainerKind::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
+                let entry_count = dec.u32()?;
+                let badpack_flags = dec.u32()?;
+                let signing_scheme_mask = dec.u32()?;
+                let dex_count = dec.u32()?;
+                let dex_class_count = dec.u32()?;
+                let dex_method_count = dec.u32()?;
+                let axml_permission_count = dec.u32()?;
+                let axml_component_count = dec.u32()?;
+                let arsc_entry_count = dec.u32()?;
+                let info_plist_present = dec.bool()?;
+                let entitlements_count = dec.u32()?;
+                let objc_class_count = dec.u32()?;
+                let objc_method_count = dec.u32()?;
+                let swift_type_count = dec.u32()?;
+                let code_sig_flags = dec.u32()?;
+
+                let handle_count = dec.u32()? as usize;
+                if handle_count > MAX_MOBILE_FACT_HANDLES {
+                    return Err(WireError::SizeLimitExceeded);
+                }
+                let mut fact_handles = Vec::with_capacity(handle_count.min(256));
+                for _ in 0..handle_count {
+                    fact_handles.push(dec.handle()?);
+                }
+
+                let slice_count = dec.u32()? as usize;
+                if slice_count > MAX_SLICES_PER_BINARY {
+                    return Err(WireError::SizeLimitExceeded);
+                }
+                let mut embedded_slices = Vec::with_capacity(slice_count);
+                for _ in 0..slice_count {
+                    embedded_slices.push(EmbeddedSliceMeta {
+                        entry_index: dec.u32()?,
+                        name_handle: dec.handle()?,
+                        format: TargetFormatIsa::from_u8(dec.u8()?)
+                            .ok_or(WireError::InvalidEnum)?,
+                        uncompressed_size: dec.u64()?,
+                        sha256: Sha256::from_bytes(dec.fixed::<32>()?),
+                        is_primary: dec.bool()?,
+                        basename_sha256: Sha256::from_bytes(dec.fixed::<32>()?),
+                    });
+                }
+                let package_name_sha256 = match dec.u8()? {
+                    0 => None,
+                    1 => Some(Sha256::from_bytes(dec.fixed::<32>()?)),
+                    _ => return Err(WireError::InvalidEnum),
+                };
+
+                let facts = MobileContainerFacts {
+                    kind,
+                    entry_count,
+                    badpack_flags,
+                    signing_scheme_mask,
+                    dex_count,
+                    dex_class_count,
+                    dex_method_count,
+                    axml_permission_count,
+                    axml_component_count,
+                    arsc_entry_count,
+                    info_plist_present,
+                    entitlements_count,
+                    objc_class_count,
+                    objc_method_count,
+                    swift_type_count,
+                    code_sig_flags,
+                    fact_handles,
+                    embedded_slices,
+                    package_name_sha256,
+                };
+                facts.validate()?;
+                Ok(Self::MobileContainerResult(Box::new(facts)))
+            }
+            9 => {
+                let bytes = dec.bytes(MAX_SLICE_CHUNK_BYTES)?;
+                let eof = dec.bool()?;
+                if bytes.is_empty() && !eof {
+                    return Err(WireError::InvalidField);
+                }
+                Ok(Self::SliceChunk { bytes, eof })
+            }
             t => Err(WireError::UnknownTag(t)),
         }
     }
@@ -2468,10 +2818,27 @@ pub enum TraceBackendKind {
     Lume = 3,
     /// Cold `libkrun` or Apple `container` VM (ELF targets on macOS or Linux hosts).
     ColdLinux = 4,
+    /// Virtualized iPhone (IPA targets).
+    Vphone = 5,
+    /// User-provisioned physical iOS device (IPA targets).
+    IosDevice = 6,
+    /// Android emulator (APK targets).
+    AndroidEmulator = 7,
+    /// User-provisioned physical Android device (APK targets).
+    AndroidDevice = 8,
 }
 
 impl TraceBackendKind {
-    pub const ALL: [Self; 4] = [Self::Auto, Self::Firecracker, Self::Lume, Self::ColdLinux];
+    pub const ALL: [Self; 8] = [
+        Self::Auto,
+        Self::Firecracker,
+        Self::Lume,
+        Self::ColdLinux,
+        Self::Vphone,
+        Self::IosDevice,
+        Self::AndroidEmulator,
+        Self::AndroidDevice,
+    ];
 
     pub const fn as_u8(self) -> u8 {
         self as u8
@@ -2483,6 +2850,10 @@ impl TraceBackendKind {
             2 => Some(Self::Firecracker),
             3 => Some(Self::Lume),
             4 => Some(Self::ColdLinux),
+            5 => Some(Self::Vphone),
+            6 => Some(Self::IosDevice),
+            7 => Some(Self::AndroidEmulator),
+            8 => Some(Self::AndroidDevice),
             _ => None,
         }
     }
@@ -2493,6 +2864,10 @@ impl TraceBackendKind {
             Self::Firecracker => "firecracker",
             Self::Lume => "lume",
             Self::ColdLinux => "cold-linux",
+            Self::Vphone => "vphone",
+            Self::IosDevice => "ios-device",
+            Self::AndroidEmulator => "android-emu",
+            Self::AndroidDevice => "android-device",
         }
     }
 
@@ -2517,6 +2892,10 @@ impl core::str::FromStr for TraceBackendKind {
             "firecracker" => Ok(Self::Firecracker),
             "lume" => Ok(Self::Lume),
             "cold-linux" => Ok(Self::ColdLinux),
+            "vphone" => Ok(Self::Vphone),
+            "ios-device" => Ok(Self::IosDevice),
+            "android-emu" => Ok(Self::AndroidEmulator),
+            "android-device" => Ok(Self::AndroidDevice),
             _ => Err(WireError::InvalidEnum),
         }
     }
@@ -4141,12 +4520,64 @@ mod zone3_trace_tests {
 
     #[test]
     fn backend_kind_parses_closed_names() {
-        for k in TraceBackendKind::ALL {
+        assert_eq!(TraceBackendKind::ALL.len(), 8);
+        for (i, k) in TraceBackendKind::ALL.into_iter().enumerate() {
+            assert_eq!(k.as_u8() as usize, i + 1);
             assert_eq!(k.as_str().parse::<TraceBackendKind>().unwrap(), k);
             assert_eq!(TraceBackendKind::from_u8(k.as_u8()), Some(k));
+            assert_eq!(k.to_string(), k.as_str());
+            assert_eq!(k.is_concrete(), k != TraceBackendKind::Auto);
         }
+        let names: Vec<_> = TraceBackendKind::ALL[4..]
+            .iter()
+            .map(|k| k.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["vphone", "ios-device", "android-emu", "android-device"]
+        );
         assert!("gdb".parse::<TraceBackendKind>().is_err());
+        assert!("android-emulator".parse::<TraceBackendKind>().is_err());
         assert!(TraceBackendKind::from_u8(0).is_none());
+        assert!(TraceBackendKind::from_u8(9).is_none());
+    }
+
+    #[test]
+    fn every_backend_kind_roundtrips_on_the_wire() {
+        let ws = SliceSha256::digest(b"slice");
+        for backend in TraceBackendKind::ALL {
+            roundtrip(&DaemonRequest::RunTrace(Zone3TraceRequest {
+                slice_sha256: ws,
+                backend,
+                script: script(),
+                wait: false,
+            }));
+            if backend.is_concrete() {
+                let mut s = summary();
+                s.backend = backend;
+                roundtrip(&s);
+                roundtrip(&RunTraceResponse::TraceCompleted(Zone3TraceResponse {
+                    slice_sha256: ws,
+                    summary: s,
+                }));
+            }
+        }
+
+        // Unknown backend byte 9 is rejected. Request body: tag(1) + slice(32) + backend.
+        let req = DaemonRequest::RunTrace(Zone3TraceRequest {
+            slice_sha256: ws,
+            backend: TraceBackendKind::AndroidDevice,
+            script: script(),
+            wait: false,
+        });
+        let frame = reencode_body(&req, |b| {
+            assert_eq!(b[33], TraceBackendKind::AndroidDevice.as_u8());
+            b[33] = 9;
+        });
+        assert_eq!(
+            DaemonRequest::decode_frame(&frame, MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidEnum
+        );
     }
 }
 
@@ -4272,5 +4703,510 @@ mod transfer_wire_tests {
             );
             assert_eq!(TransferClaimsDaemonResponse::from(generic), transfer);
         }
+    }
+}
+
+#[cfg(test)]
+mod mobile_container_tests {
+    use super::*;
+
+    fn roundtrip<T: WireCodec + PartialEq + fmt::Debug>(msg: &T) -> Vec<u8> {
+        let bytes = msg.encode_frame().unwrap();
+        let decoded = T::decode_frame(&bytes, MAX_FRAME_LEN).unwrap();
+        assert_eq!(&decoded, msg);
+        for cut in [0, 3, 4, bytes.len() - 1] {
+            assert!(T::decode_frame(&bytes[..cut], MAX_FRAME_LEN).is_err());
+        }
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert_eq!(
+            T::decode_frame(&extra, MAX_FRAME_LEN).unwrap_err(),
+            WireError::TrailingBytes
+        );
+        bytes
+    }
+
+    /// Build a frame from a raw body, bypassing encoder-side validation.
+    fn frame(body: &[u8]) -> Vec<u8> {
+        let mut f = (body.len() as u32).to_le_bytes().to_vec();
+        f.extend_from_slice(body);
+        f
+    }
+
+    /// Encode with `patch` applied to the in-memory value only after a valid encode,
+    /// so the decoder sees bytes the encoder would refuse to produce.
+    fn forged_facts_frame(
+        facts: &MobileContainerFacts,
+        patch: impl FnOnce(&mut Vec<u8>),
+    ) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        WorkerResponse::MobileContainerResult(Box::new(facts.clone()))
+            .encode_body(&mut enc)
+            .unwrap();
+        let mut body = enc.into_bytes();
+        patch(&mut body);
+        frame(&body)
+    }
+
+    fn slice(entry_index: u32, format: TargetFormatIsa, is_primary: bool) -> EmbeddedSliceMeta {
+        EmbeddedSliceMeta {
+            entry_index,
+            name_handle: Handle::from_raw_bytes(
+                HandleKind::Str,
+                HandleLoc::FileOff(u64::from(entry_index) * 0x40),
+                b"lib/arm64-v8a/libnative.so",
+            ),
+            format,
+            uncompressed_size: 0x1_0000,
+            sha256: Sha256::digest(&entry_index.to_le_bytes()),
+            is_primary,
+            basename_sha256: Sha256::digest(b"libnative.so"),
+        }
+    }
+
+    fn apk_facts() -> MobileContainerFacts {
+        MobileContainerFacts {
+            kind: ContainerKind::Apk,
+            entry_count: 12,
+            badpack_flags: 0b101,
+            signing_scheme_mask: 0b110,
+            dex_count: 2,
+            dex_class_count: 1500,
+            dex_method_count: 12_000,
+            axml_permission_count: 7,
+            axml_component_count: 9,
+            arsc_entry_count: 340,
+            info_plist_present: false,
+            entitlements_count: 0,
+            objc_class_count: 0,
+            objc_method_count: 0,
+            swift_type_count: 0,
+            code_sig_flags: 0,
+            fact_handles: vec![
+                Handle::from_raw_bytes(HandleKind::Str, HandleLoc::FileOff(0x10), b"perm"),
+                Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::ConstPool(4), b"Lcom/a;"),
+            ],
+            embedded_slices: vec![
+                slice(3, TargetFormatIsa::ElfAarch64, true),
+                slice(5, TargetFormatIsa::ElfX86_64, false),
+                slice(6, TargetFormatIsa::Other, false),
+            ],
+            package_name_sha256: Some(Sha256::digest(b"com.example.demo")),
+        }
+    }
+
+    fn ipa_facts() -> MobileContainerFacts {
+        MobileContainerFacts {
+            kind: ContainerKind::Ipa,
+            entry_count: 40,
+            badpack_flags: 0,
+            signing_scheme_mask: 0,
+            dex_count: 0,
+            dex_class_count: 0,
+            dex_method_count: 0,
+            axml_permission_count: 0,
+            axml_component_count: 0,
+            arsc_entry_count: 0,
+            info_plist_present: true,
+            entitlements_count: 4,
+            objc_class_count: 210,
+            objc_method_count: 3100,
+            swift_type_count: 88,
+            code_sig_flags: 0x2_0000,
+            fact_handles: Vec::new(),
+            embedded_slices: vec![
+                slice(1, TargetFormatIsa::MachoArm64, true),
+                slice(39, TargetFormatIsa::MachoArm64e, false),
+            ],
+            package_name_sha256: None,
+        }
+    }
+
+    /// Body offset of the `fact_handles` count: tag(1) + kind(1) + 9*u32 + bool(1) + 5*u32.
+    const FACT_HANDLES_COUNT_OFF: usize = 1 + 1 + 9 * 4 + 1 + 5 * 4;
+
+    #[test]
+    fn container_kind_is_closed() {
+        for (i, k) in ContainerKind::ALL.into_iter().enumerate() {
+            assert_eq!(k.as_u8() as usize, i + 1);
+            assert_eq!(ContainerKind::from_u8(k.as_u8()), Some(k));
+            assert_eq!(k.to_string(), k.as_str());
+        }
+        assert_eq!(ContainerKind::from_u8(0), None);
+        assert_eq!(ContainerKind::from_u8(3), None);
+    }
+
+    #[test]
+    fn fairplay_error_code_is_closed() {
+        assert_eq!(ErrorCode::FairplayEncrypted.as_u16(), 20);
+        assert_eq!(ErrorCode::from_u16(20), Some(ErrorCode::FairplayEncrypted));
+        assert_eq!(
+            ErrorCode::FairplayEncrypted.as_str(),
+            "E_FAIRPLAY_ENCRYPTED"
+        );
+        assert_eq!(ErrorCode::from_u16(21), None);
+        for v in 1..=20u16 {
+            let c = ErrorCode::from_u16(v).unwrap();
+            assert_eq!(c.as_u16(), v);
+        }
+        let err = TypedError::new(ErrorCode::FairplayEncrypted, 1);
+        roundtrip(&WorkerResponse::Error(err));
+        roundtrip(&DaemonResponse::Error(err));
+    }
+
+    #[test]
+    fn mobile_worker_requests_roundtrip() {
+        let bin = BinarySha256::digest(b"app.apk");
+        let cases = [
+            (
+                7u8,
+                WorkerRequest::InspectApk {
+                    binary_sha256: bin,
+                    file_size: 1 << 20,
+                },
+            ),
+            (
+                8,
+                WorkerRequest::InspectIpa {
+                    binary_sha256: bin,
+                    file_size: 1 << 21,
+                },
+            ),
+            (
+                9,
+                WorkerRequest::ExtractContainerSlice {
+                    kind: ContainerKind::Apk,
+                    entry_index: 3,
+                    offset: 0,
+                    max_len: 1,
+                },
+            ),
+            (
+                9,
+                WorkerRequest::ExtractContainerSlice {
+                    kind: ContainerKind::Ipa,
+                    entry_index: 39,
+                    offset: 8 << 20,
+                    max_len: MAX_SLICE_CHUNK_BYTES as u32,
+                },
+            ),
+        ];
+        for (tag, req) in &cases {
+            let bytes = roundtrip(req);
+            assert_eq!(bytes[4], *tag);
+        }
+    }
+
+    #[test]
+    fn extract_container_slice_rejects_bad_max_len_and_kind() {
+        for max_len in [0u32, MAX_SLICE_CHUNK_BYTES as u32 + 1, u32::MAX] {
+            let req = WorkerRequest::ExtractContainerSlice {
+                kind: ContainerKind::Apk,
+                entry_index: 0,
+                offset: 0,
+                max_len,
+            };
+            assert_eq!(req.encode_frame().unwrap_err(), WireError::InvalidField);
+
+            // body: tag(1) + kind(1) + entry_index(4) + offset(8) + max_len(4)
+            let mut body = vec![9u8, ContainerKind::Apk.as_u8()];
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&0u64.to_le_bytes());
+            body.extend_from_slice(&max_len.to_le_bytes());
+            assert_eq!(
+                WorkerRequest::decode_frame(&frame(&body), MAX_FRAME_LEN).unwrap_err(),
+                WireError::InvalidField
+            );
+        }
+
+        let mut body = vec![9u8, 3];
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&0u64.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            WorkerRequest::decode_frame(&frame(&body), MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidEnum
+        );
+
+        assert_eq!(
+            WorkerRequest::decode_frame(&frame(&[10]), MAX_FRAME_LEN).unwrap_err(),
+            WireError::UnknownTag(10)
+        );
+    }
+
+    #[test]
+    fn mobile_worker_responses_roundtrip() {
+        let bytes = roundtrip(&WorkerResponse::ZipContainerDetected);
+        assert_eq!(&bytes, &[1, 0, 0, 0, 7]);
+
+        for facts in [apk_facts(), ipa_facts()] {
+            let bytes = roundtrip(&WorkerResponse::MobileContainerResult(Box::new(
+                facts.clone(),
+            )));
+            assert_eq!(bytes[4], 8);
+            // The package hash is the trailing field: presence tag plus 32 raw bytes.
+            match facts.package_name_sha256 {
+                Some(h) => {
+                    assert_eq!(bytes[bytes.len() - 33], 1);
+                    assert_eq!(&bytes[bytes.len() - 32..], h.as_bytes());
+                }
+                None => assert_eq!(bytes[bytes.len() - 1], 0),
+            }
+            // Each slice carries its basename hash as 32 raw bytes, never the name.
+            for s in &facts.embedded_slices {
+                let h = s.basename_sha256.as_bytes();
+                assert!(bytes.windows(32).any(|w| w == h));
+            }
+            assert!(!bytes.windows(12).any(|w| w == b"libnative.so"));
+            assert!(!bytes.windows(16).any(|w| w == b"com.example.demo"));
+        }
+
+        let mut full = apk_facts();
+        full.entry_count = u32::MAX;
+        full.fact_handles = (0..MAX_MOBILE_FACT_HANDLES as u64)
+            .map(|i| Handle::from_raw_bytes(HandleKind::Str, HandleLoc::FileOff(i), b"h"))
+            .collect();
+        full.embedded_slices = (0..MAX_SLICES_PER_BINARY as u32)
+            .map(|i| slice(i, TargetFormatIsa::ElfAarch64, i == 0))
+            .collect();
+        roundtrip(&WorkerResponse::MobileContainerResult(Box::new(full)));
+
+        for chunk in [
+            WorkerResponse::SliceChunk {
+                bytes: vec![0x7f, b'E', b'L', b'F'],
+                eof: false,
+            },
+            WorkerResponse::SliceChunk {
+                bytes: Vec::new(),
+                eof: true,
+            },
+            WorkerResponse::SliceChunk {
+                bytes: vec![0xab; MAX_SLICE_CHUNK_BYTES],
+                eof: true,
+            },
+        ] {
+            let bytes = roundtrip(&chunk);
+            assert_eq!(bytes[4], 9);
+        }
+    }
+
+    #[test]
+    fn mobile_container_result_enforces_caps_and_rules_on_encode() {
+        let mut too_many_handles = apk_facts();
+        too_many_handles.fact_handles =
+            vec![too_many_handles.fact_handles[0]; MAX_MOBILE_FACT_HANDLES + 1];
+        let mut too_many_slices = apk_facts();
+        too_many_slices.entry_count = u32::MAX;
+        too_many_slices.embedded_slices = (0..=MAX_SLICES_PER_BINARY as u32)
+            .map(|i| slice(i, TargetFormatIsa::ElfAarch64, false))
+            .collect();
+        for facts in [too_many_handles, too_many_slices] {
+            assert_eq!(
+                WorkerResponse::MobileContainerResult(Box::new(facts))
+                    .encode_frame()
+                    .unwrap_err(),
+                WireError::SizeLimitExceeded
+            );
+        }
+
+        let mut sym_name = apk_facts();
+        sym_name.embedded_slices[0].name_handle.kind = HandleKind::Sym;
+        let mut nested_container = apk_facts();
+        nested_container.embedded_slices[1].format = TargetFormatIsa::AndroidApk;
+        let mut nested_ipa = ipa_facts();
+        nested_ipa.embedded_slices[1].format = TargetFormatIsa::IosIpa;
+        let mut index_out_of_range = apk_facts();
+        index_out_of_range.embedded_slices[2].entry_index = index_out_of_range.entry_count;
+        let mut duplicate_index = apk_facts();
+        duplicate_index.embedded_slices[1].entry_index = 3;
+        let mut unsorted = apk_facts();
+        unsorted.embedded_slices.swap(0, 1);
+        let mut two_primaries = apk_facts();
+        two_primaries.embedded_slices[2].is_primary = true;
+        for facts in [
+            sym_name,
+            nested_container,
+            nested_ipa,
+            index_out_of_range,
+            duplicate_index,
+            unsorted,
+            two_primaries,
+        ] {
+            assert_eq!(
+                WorkerResponse::MobileContainerResult(Box::new(facts))
+                    .encode_frame()
+                    .unwrap_err(),
+                WireError::InvalidField
+            );
+        }
+    }
+
+    #[test]
+    fn mobile_container_result_rejects_forged_bytes_on_decode() {
+        let base = apk_facts();
+
+        // Unknown container kind.
+        let f = forged_facts_frame(&base, |b| b[1] = 3);
+        assert_eq!(
+            WorkerResponse::decode_frame(&f, MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidEnum
+        );
+
+        // Non-canonical bool for info_plist_present.
+        let f = forged_facts_frame(&base, |b| b[1 + 1 + 9 * 4] = 2);
+        assert!(WorkerResponse::decode_frame(&f, MAX_FRAME_LEN).is_err());
+
+        // fact_handles count above the cap is rejected before reading handles.
+        let f = forged_facts_frame(&base, |b| {
+            let off = FACT_HANDLES_COUNT_OFF;
+            assert_eq!(&b[off..off + 4], &2u32.to_le_bytes());
+            b[off..off + 4].copy_from_slice(&(MAX_MOBILE_FACT_HANDLES as u32 + 1).to_le_bytes());
+        });
+        assert_eq!(
+            WorkerResponse::decode_frame(&f, MAX_FRAME_LEN).unwrap_err(),
+            WireError::SizeLimitExceeded
+        );
+
+        // embedded_slices count above the cap. Locate it right after the encoded handles.
+        let mut no_handles = base.clone();
+        no_handles.fact_handles.clear();
+        let slices_off = FACT_HANDLES_COUNT_OFF + 4;
+        let f = forged_facts_frame(&no_handles, |b| {
+            assert_eq!(&b[slices_off..slices_off + 4], &3u32.to_le_bytes());
+            b[slices_off..slices_off + 4]
+                .copy_from_slice(&(MAX_SLICES_PER_BINARY as u32 + 1).to_le_bytes());
+        });
+        assert_eq!(
+            WorkerResponse::decode_frame(&f, MAX_FRAME_LEN).unwrap_err(),
+            WireError::SizeLimitExceeded
+        );
+
+        // First embedded slice: entry_index(4) + handle(kind 1 + loc tag 1 + u64 8 + hash 6)
+        // then format(1), size(8), sha256(32), is_primary(1), basename_sha256(32).
+        let first = slices_off + 4;
+        let format_off = first + 4 + 16;
+        let primary_off = format_off + 1 + 8 + 32;
+
+        // Unknown target format byte.
+        let f = forged_facts_frame(&no_handles, |b| {
+            assert_eq!(b[format_off], TargetFormatIsa::ElfAarch64.as_u8());
+            b[format_off] = 10;
+        });
+        assert_eq!(
+            WorkerResponse::decode_frame(&f, MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidEnum
+        );
+
+        // Container format inside a container.
+        let f = forged_facts_frame(&no_handles, |b| {
+            b[format_off] = TargetFormatIsa::IosIpa.as_u8();
+        });
+        assert_eq!(
+            WorkerResponse::decode_frame(&f, MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidField
+        );
+
+        // Name handle forged as a symbol handle.
+        let f = forged_facts_frame(&no_handles, |b| {
+            assert_eq!(b[first + 4], HandleKind::Str.as_u8());
+            b[first + 4] = HandleKind::Sym.as_u8();
+        });
+        assert_eq!(
+            WorkerResponse::decode_frame(&f, MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidField
+        );
+
+        // Second primary slice (slice 0 is already primary; flip slice 1).
+        let stride = 4 + 16 + 1 + 8 + 32 + 1 + 32;
+        let f = forged_facts_frame(&no_handles, |b| {
+            assert_eq!(b[primary_off], 1);
+            assert_eq!(b[primary_off + stride], 0);
+            b[primary_off + stride] = 1;
+        });
+        assert_eq!(
+            WorkerResponse::decode_frame(&f, MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidField
+        );
+
+        // entry_index out of range.
+        let f = forged_facts_frame(&no_handles, |b| {
+            b[first..first + 4].copy_from_slice(&base.entry_count.to_le_bytes());
+        });
+        assert_eq!(
+            WorkerResponse::decode_frame(&f, MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidField
+        );
+
+        // package_name_sha256 presence tag outside 0..=1 (present case: tag precedes 32 bytes).
+        let f = forged_facts_frame(&base, |b| {
+            let off = b.len() - 33;
+            assert_eq!(b[off], 1);
+            b[off] = 2;
+        });
+        assert_eq!(
+            WorkerResponse::decode_frame(&f, MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidEnum
+        );
+        let mut no_pkg = base.clone();
+        no_pkg.package_name_sha256 = None;
+        let f = forged_facts_frame(&no_pkg, |b| {
+            let last = b.len() - 1;
+            assert_eq!(b[last], 0);
+            b[last] = 0xff;
+        });
+        assert_eq!(
+            WorkerResponse::decode_frame(&f, MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidEnum
+        );
+
+        // Tag claims a hash but the 32 bytes are missing.
+        let f = forged_facts_frame(&no_pkg, |b| {
+            let last = b.len() - 1;
+            b[last] = 1;
+        });
+        assert_eq!(
+            WorkerResponse::decode_frame(&f, MAX_FRAME_LEN).unwrap_err(),
+            WireError::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn slice_chunk_rejects_oversize_and_empty_non_eof() {
+        let too_big = WorkerResponse::SliceChunk {
+            bytes: vec![0; MAX_SLICE_CHUNK_BYTES + 1],
+            eof: true,
+        };
+        assert_eq!(
+            too_big.encode_frame().unwrap_err(),
+            WireError::SizeLimitExceeded
+        );
+        let stall = WorkerResponse::SliceChunk {
+            bytes: Vec::new(),
+            eof: false,
+        };
+        assert_eq!(stall.encode_frame().unwrap_err(), WireError::InvalidField);
+
+        // Decoder rejects an oversized length prefix without reading the payload.
+        let mut body = vec![9u8];
+        body.extend_from_slice(&(MAX_SLICE_CHUNK_BYTES as u32 + 1).to_le_bytes());
+        assert_eq!(
+            WorkerResponse::decode_frame(&frame(&body), MAX_FRAME_LEN).unwrap_err(),
+            WireError::SizeLimitExceeded
+        );
+
+        // Decoder rejects an empty chunk that does not mark eof.
+        let mut body = vec![9u8];
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.push(0);
+        assert_eq!(
+            WorkerResponse::decode_frame(&frame(&body), MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidField
+        );
+
+        // Unknown response tag.
+        assert_eq!(
+            WorkerResponse::decode_frame(&frame(&[10]), MAX_FRAME_LEN).unwrap_err(),
+            WireError::UnknownTag(10)
+        );
     }
 }

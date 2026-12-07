@@ -18,8 +18,8 @@ use lyse_proto::id::{BinarySha256, FnContentHash, FnHashAlg, Sha256, SliceId, Sl
 use lyse_proto::manifest::{FnFileHeader, FnRenderKind, MANIFEST_VERSION, Manifest, RenderEngine};
 use lyse_proto::token::{SAFE_TOKENS, Token, safe_token_name};
 use lyse_proto::wire::{
-    CallKind, MAX_FRAME_LEN, SegKind as WireSegKind, T0T1Facts, WireCodec, WorkerResponse,
-    XrefKind as WireXrefKind,
+    CallKind, ContainerKind, MAX_FRAME_LEN, MobileContainerFacts, SegKind as WireSegKind,
+    T0T1Facts, WireCodec, WorkerResponse, XrefKind as WireXrefKind,
 };
 use lyse_render::{
     CallRow, CallTarget, ClaimsOverlay, DataModel, FnOrigin, FunctionRow, IdxFile, ImportRow,
@@ -140,6 +140,12 @@ CREATE TABLE IF NOT EXISTS type (
 
 CREATE INDEX IF NOT EXISTS idx_type_name
     ON type(name);
+
+CREATE TABLE IF NOT EXISTS mobile_fact (
+    idx INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    handle TEXT NOT NULL
+);
 "#;
 
 /// Private token-stream cache DDL (stored strictly in `<state>/daemon/ws/<slice>/tokens.db`,
@@ -265,6 +271,32 @@ fn is_allowed_enum_or_meta_key(val: &str) -> bool {
             | "format"
             | "claims_seq"
             | "tier"
+            // mobile container meta keys
+            | "container_kind"
+            | "container_sha256"
+            | "container_entries"
+            | "container_badpack_flags"
+            | "container_signing_mask"
+            | "dex_count"
+            | "dex_classes"
+            | "dex_methods"
+            | "axml_permissions"
+            | "axml_components"
+            | "arsc_entries"
+            | "info_plist_present"
+            | "entitlements_count"
+            | "objc_classes"
+            | "objc_methods"
+            | "swift_types"
+            | "code_sig_flags"
+            | "embedded_slice_count"
+            | "container_package_sha256"
+            | "slice_basename_sha256"
+            // mobile container closed enum values & mobile_fact kinds
+            | "apk"
+            | "ipa"
+            | "mobile_handle"
+            | "embedded_slice"
             // seg kinds
             | "code"
             | "text"
@@ -313,6 +345,8 @@ fn is_allowed_enum_or_meta_key(val: &str) -> bool {
             | "macho-arm64"
             | "macho-arm64e"
             | "pe-x86_64"
+            | "android-apk"
+            | "ios-ipa"
     ) {
         return true;
     }
@@ -547,6 +581,42 @@ impl WorkspaceStore {
         Ok(self
             .lookup_meta("slice_id")?
             .and_then(|s| s.parse::<SliceId>().ok()))
+    }
+
+    /// Return the originating mobile container `(kind, binary_sha256)` stored in `meta`, if
+    /// this workspace was ingested from an `.apk` or `.ipa`.
+    pub fn container_info(&self) -> Result<Option<(ContainerKind, BinarySha256)>, FactsError> {
+        let Some(kind_s) = self.lookup_meta("container_kind")? else {
+            return Ok(None);
+        };
+        let kind = match kind_s.as_str() {
+            "apk" => ContainerKind::Apk,
+            "ipa" => ContainerKind::Ipa,
+            _ => return Ok(None),
+        };
+        let Some(sha_s) = self.lookup_meta("container_sha256")? else {
+            return Ok(None);
+        };
+        let Ok(sha) = sha_s.parse::<BinarySha256>() else {
+            return Ok(None);
+        };
+        Ok(Some((kind, sha)))
+    }
+
+    /// Return the SHA-256 of the mobile container's package name (`meta.container_package_sha256`),
+    /// if recorded for this workspace.
+    pub fn container_package_sha256(&self) -> Result<Option<Sha256>, FactsError> {
+        Ok(self
+            .lookup_meta("container_package_sha256")?
+            .and_then(|s| s.parse::<Sha256>().ok()))
+    }
+
+    /// Return the SHA-256 of the extracted native slice's basename (`meta.slice_basename_sha256`),
+    /// if recorded for this workspace.
+    pub fn slice_basename_sha256(&self) -> Result<Option<Sha256>, FactsError> {
+        Ok(self
+            .lookup_meta("slice_basename_sha256")?
+            .and_then(|s| s.parse::<Sha256>().ok()))
     }
 
     /// Return the authoritative `(binary_sha256, slice_id, slice_sha256)` stored in this
@@ -872,6 +942,155 @@ impl WorkspaceStore {
         }
 
         self.publish_generation_inner(next_gen, overlay, effective_claims_seq, tier, true)
+    }
+
+    /// Record closed mobile container metadata and handle facts (`meta` + `mobile_fact`) on an
+    /// existing workspace (e.g. an extracted native `.so` or Mach-O slice from an `.apk` or `.ipa`)
+    /// and atomically publish `facts.db` and `MANIFEST` (`INV-DB-5`, `INV-GEN-1`).
+    pub fn record_mobile_container_facts(
+        &mut self,
+        container_sha256: BinarySha256,
+        facts: &MobileContainerFacts,
+        slice_basename_sha256: Option<Sha256>,
+        claims_seq: u64,
+        tier: IsolationTier,
+    ) -> Result<(), FactsError> {
+        let next_gen = self.generation + 1;
+        let effective_claims_seq = claims_seq.max(self.claims_seq);
+        let gen_str = next_gen.to_string();
+        let cseq_str = effective_claims_seq.to_string();
+        let tier_str = tier.as_str();
+        validate_facts_text_cell(&gen_str)?;
+        validate_facts_text_cell(&cseq_str)?;
+        validate_facts_text_cell(tier_str)?;
+
+        {
+            let tx = self.conn.unchecked_transaction()?;
+            set_meta_in_tx(&tx, "gen", &gen_str)?;
+            set_meta_in_tx(&tx, "claims_seq", &cseq_str)?;
+            set_meta_in_tx(&tx, "tier", tier_str)?;
+            write_mobile_container_facts_in_tx(
+                &tx,
+                container_sha256,
+                facts,
+                slice_basename_sha256,
+            )?;
+            tx.commit()?;
+        }
+        self.generation = next_gen;
+        self.claims_seq = effective_claims_seq;
+
+        // Preserve previously published `idx/*.tsv` manifest entries (which may include active
+        // claims overlays); if no `MANIFEST` exists yet, render and publish `idx/` first.
+        let idx_entries = match fs::read_to_string(self.manifest_path())
+            .ok()
+            .and_then(|s| Manifest::parse(&s).ok())
+        {
+            Some(existing) if !existing.idx_files.is_empty() => existing.idx_files,
+            _ => {
+                let ws_facts = self.load_workspace_facts()?;
+                let overlay = ClaimsOverlay::new(self.data_model().unwrap_or_default());
+                let idx_files: Vec<IdxFile> = render_idx_files(&ws_facts, &overlay)?;
+                publish_idx_files(&self.idx_dir(), &idx_files)?;
+                idx_manifest_entries(&idx_files, next_gen)
+            }
+        };
+
+        let (app_fns, lib_fns, pseudocode_fns, asm_fns) = self.select_coverage_counts()?;
+        let manifest = Manifest {
+            manifest_version: MANIFEST_VERSION,
+            slice_sha256: self.slice_sha256,
+            generation: next_gen,
+            claims_seq: effective_claims_seq,
+            tier,
+            app_fns,
+            lib_fns,
+            pseudocode_fns,
+            asm_fns,
+            idx_files: idx_entries,
+        };
+
+        // INV-GEN-1 Step 2: atomically publish `ws/<slice>/facts.db`.
+        publish_sqlite_snapshot(&self.conn, &self.pub_dir, "facts.db")?;
+
+        // INV-GEN-1 Step 3: atomically publish `ws/<slice>/MANIFEST`.
+        let manifest_kv = manifest.to_kv_string()?;
+        write_atomic(
+            &self.pub_dir,
+            "MANIFEST",
+            manifest_kv.as_bytes(),
+            PublishMode::ReadOnly,
+        )?;
+
+        self.last_published_at = Some(Instant::now());
+        self.pending_publish = false;
+        Ok(())
+    }
+
+    /// Populate and publish a container-only workspace (e.g. a pure-DEX `.apk` with zero embedded
+    /// native `.so` slices) with empty native tables, closed `mobile_fact` + `meta` rows, `idx/`
+    /// files, `facts.db`, and atomic `MANIFEST` (`INV-DB-5`, `INV-GEN-1`).
+    pub fn ingest_mobile_container_only_and_publish(
+        &mut self,
+        binary_sha256: BinarySha256,
+        facts: &MobileContainerFacts,
+        overlay: &ClaimsOverlay,
+        claims_seq: u64,
+        tier: IsolationTier,
+    ) -> Result<(), FactsError> {
+        let next_gen = self.generation + 1;
+        let effective_claims_seq = claims_seq.max(self.claims_seq);
+        let format = match facts.kind {
+            ContainerKind::Apk => TargetFormatIsa::AndroidApk,
+            ContainerKind::Ipa => TargetFormatIsa::IosIpa,
+        };
+
+        let slice_hex = self.slice_sha256.to_string();
+        let bin_hex = binary_sha256.to_string();
+        let slice_id_str = SliceId::Thin.to_string();
+        let format_str = format.as_str();
+        let tier_str = tier.as_str();
+        let gen_str = next_gen.to_string();
+        let cseq_str = effective_claims_seq.to_string();
+
+        for s in [
+            slice_hex.as_str(),
+            bin_hex.as_str(),
+            slice_id_str.as_str(),
+            format_str,
+            tier_str,
+            gen_str.as_str(),
+            cseq_str.as_str(),
+        ] {
+            validate_facts_text_cell(s)?;
+        }
+
+        {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "DELETE FROM seg; DELETE FROM fn; DELETE FROM call;
+                 DELETE FROM xref; DELETE FROM str; DELETE FROM imp;",
+            )?;
+            set_meta_in_tx(&tx, "gen", &gen_str)?;
+            set_meta_in_tx(&tx, "slice_sha256", &slice_hex)?;
+            set_meta_in_tx(&tx, "binary_sha256", &bin_hex)?;
+            set_meta_in_tx(&tx, "slice_id", &slice_id_str)?;
+            set_meta_in_tx(&tx, "format", format_str)?;
+            set_meta_in_tx(&tx, "claims_seq", &cseq_str)?;
+            set_meta_in_tx(&tx, "tier", tier_str)?;
+            write_mobile_container_facts_in_tx(&tx, binary_sha256, facts, None)?;
+            tx.commit()?;
+        }
+        self.target_format = Some(format);
+
+        {
+            let tx = self.tokens_conn.unchecked_transaction()?;
+            tx.execute("DELETE FROM fn_tokens WHERE kind = 'asm'", [])?;
+            tx.commit()?;
+        }
+
+        self.publish_generation_inner(next_gen, overlay, effective_claims_seq, tier, true)?;
+        Ok(())
     }
 
     /// Store a decompiled C token stream (T2 `Kuna` or T3 `Ghidra`), render `fn/0x<va>.c`,
@@ -1463,7 +1682,7 @@ impl WorkspaceStore {
     /// Helper to validate every `TEXT` cell in a published `facts.db` snapshot (`INV-DB-5`).
     pub fn audit_published_text_cells(facts_db_path: &Path) -> Result<usize, FactsError> {
         let conn = crate::util::open_immutable_ro(facts_db_path)?;
-        let tables: [(&str, &[&str]); 8] = [
+        let tables: [(&str, &[&str]); 9] = [
             ("meta", &["key", "value"]),
             ("seg", &["perm", "kind", "name"]),
             (
@@ -1481,6 +1700,7 @@ impl WorkspaceStore {
             ("str", &["enc", "handle", "blob_rel"]),
             ("imp", &["lib", "sym", "handle", "safe_token"]),
             ("type", &["kind", "name"]),
+            ("mobile_fact", &["kind", "handle"]),
         ];
         let mut checked = 0usize;
         for (table, cols) in tables {
@@ -1511,6 +1731,87 @@ fn set_meta_in_tx(
         "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
         params![key, value],
     )?;
+    Ok(())
+}
+
+fn write_mobile_container_facts_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    container_sha256: BinarySha256,
+    facts: &MobileContainerFacts,
+    slice_basename_sha256: Option<Sha256>,
+) -> Result<(), FactsError> {
+    let container_sha_hex = container_sha256.to_string();
+    let entries_s = facts.entry_count.to_string();
+    let badpack_s = facts.badpack_flags.to_string();
+    let signing_s = facts.signing_scheme_mask.to_string();
+    let dex_count_s = facts.dex_count.to_string();
+    let dex_classes_s = facts.dex_class_count.to_string();
+    let dex_methods_s = facts.dex_method_count.to_string();
+    let axml_perms_s = facts.axml_permission_count.to_string();
+    let axml_comps_s = facts.axml_component_count.to_string();
+    let arsc_s = facts.arsc_entry_count.to_string();
+    let info_plist_s = if facts.info_plist_present { "1" } else { "0" };
+    let entitlements_s = facts.entitlements_count.to_string();
+    let objc_classes_s = facts.objc_class_count.to_string();
+    let objc_methods_s = facts.objc_method_count.to_string();
+    let swift_types_s = facts.swift_type_count.to_string();
+    let code_sig_s = facts.code_sig_flags.to_string();
+    let embedded_count_s = facts.embedded_slices.len().to_string();
+
+    set_meta_in_tx(tx, "container_kind", facts.kind.as_str())?;
+    set_meta_in_tx(tx, "container_sha256", &container_sha_hex)?;
+    set_meta_in_tx(tx, "container_entries", &entries_s)?;
+    set_meta_in_tx(tx, "container_badpack_flags", &badpack_s)?;
+    set_meta_in_tx(tx, "container_signing_mask", &signing_s)?;
+    set_meta_in_tx(tx, "dex_count", &dex_count_s)?;
+    set_meta_in_tx(tx, "dex_classes", &dex_classes_s)?;
+    set_meta_in_tx(tx, "dex_methods", &dex_methods_s)?;
+    set_meta_in_tx(tx, "axml_permissions", &axml_perms_s)?;
+    set_meta_in_tx(tx, "axml_components", &axml_comps_s)?;
+    set_meta_in_tx(tx, "arsc_entries", &arsc_s)?;
+    set_meta_in_tx(tx, "info_plist_present", info_plist_s)?;
+    set_meta_in_tx(tx, "entitlements_count", &entitlements_s)?;
+    set_meta_in_tx(tx, "objc_classes", &objc_classes_s)?;
+    set_meta_in_tx(tx, "objc_methods", &objc_methods_s)?;
+    set_meta_in_tx(tx, "swift_types", &swift_types_s)?;
+    set_meta_in_tx(tx, "code_sig_flags", &code_sig_s)?;
+    set_meta_in_tx(tx, "embedded_slice_count", &embedded_count_s)?;
+
+    if let Some(pkg_sha) = facts.package_name_sha256 {
+        let pkg_hex = pkg_sha.to_hex();
+        set_meta_in_tx(tx, "container_package_sha256", &pkg_hex)?;
+    } else {
+        tx.execute(
+            "DELETE FROM meta WHERE key = 'container_package_sha256'",
+            [],
+        )?;
+    }
+    if let Some(base_sha) = slice_basename_sha256 {
+        let base_hex = base_sha.to_hex();
+        set_meta_in_tx(tx, "slice_basename_sha256", &base_hex)?;
+    } else {
+        tx.execute("DELETE FROM meta WHERE key = 'slice_basename_sha256'", [])?;
+    }
+
+    tx.execute("DELETE FROM mobile_fact", [])?;
+    let mut stmt = tx.prepare("INSERT INTO mobile_fact(idx, kind, handle) VALUES (?1, ?2, ?3)")?;
+    let mut idx: i64 = 0;
+    for h in &facts.fact_handles {
+        let kind = "mobile_handle";
+        let handle_str = h.to_string();
+        validate_facts_text_cell(kind)?;
+        validate_facts_text_cell(&handle_str)?;
+        stmt.execute(params![idx, kind, &handle_str])?;
+        idx += 1;
+    }
+    for s in &facts.embedded_slices {
+        let kind = "embedded_slice";
+        let handle_str = s.name_handle.to_string();
+        validate_facts_text_cell(kind)?;
+        validate_facts_text_cell(&handle_str)?;
+        stmt.execute(params![idx, kind, &handle_str])?;
+        idx += 1;
+    }
     Ok(())
 }
 
