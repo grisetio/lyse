@@ -16,7 +16,10 @@ use crate::db::{CheckRow, load_attested_checks_for_request, open_immutable_ro, r
 use crate::env::LyseEnv;
 use crate::error::CliError;
 
-pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Result<ExitCode, CliError> {
+pub fn execute(
+    parser: &mut lexopt::Parser,
+    ws_flag: &mut Option<String>,
+) -> Result<ExitCode, CliError> {
     let mut claim_arg: Option<String> = None;
     let mut mode: Option<CheckMode> = None;
     let mut wait = false;
@@ -123,12 +126,17 @@ pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Res
                         Err(CliError::job_failed(format!("job {job_id} failed")))
                     }
                 }
-                _ => Err(CliError::internal("E_INTERNAL: non-terminal state after wait")),
+                _ => Err(CliError::internal(
+                    "E_INTERNAL: non-terminal state after wait",
+                )),
             }
         }
         DaemonResponse::Unsupported { reasons } => {
             let rs: Vec<&str> = reasons.iter().map(|r| r.as_str()).collect();
-            Err(CliError::unsupported(format!("E_UNSUPPORTED({})", rs.join(","))))
+            Err(CliError::unsupported(format!(
+                "E_UNSUPPORTED({})",
+                rs.join(",")
+            )))
         }
         DaemonResponse::Error(err) => Err(CliError::from_typed_error(err)),
         DaemonResponse::JobStatus { .. } => Err(CliError::internal(
@@ -138,7 +146,10 @@ pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Res
 }
 
 fn is_unsupported(err: TypedError) -> bool {
-    matches!(err.code, ErrorCode::Unsupported | ErrorCode::TierUnavailable)
+    matches!(
+        err.code,
+        ErrorCode::Unsupported | ErrorCode::TierUnavailable
+    )
 }
 
 fn claims_seq_now(env: &LyseEnv) -> u64 {

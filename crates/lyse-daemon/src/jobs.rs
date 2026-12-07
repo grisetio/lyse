@@ -570,7 +570,11 @@ impl JobStore {
     }
 
     /// Mark a job `done` with an optional numeric result ID (claim ID / check exit code).
-    pub fn mark_done(&mut self, job_id: JobId, result_id: Option<u64>) -> Result<(), JobStoreError> {
+    pub fn mark_done(
+        &mut self,
+        job_id: JobId,
+        result_id: Option<u64>,
+    ) -> Result<(), JobStoreError> {
         let now = now_unix_ms() as i64;
         self.conn.execute(
             "UPDATE job

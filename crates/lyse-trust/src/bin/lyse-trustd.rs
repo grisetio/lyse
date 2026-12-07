@@ -95,23 +95,34 @@ fn run() -> Result<(), (u8, String)> {
                 trust_pub_path = PathBuf::from(parser.value().map_err(|e| (2, e.to_string()))?);
             }
             Long("trust-sock") => {
-                trust_sock = Some(PathBuf::from(parser.value().map_err(|e| (2, e.to_string()))?));
+                trust_sock = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
             }
             Long("human-sock") => {
-                human_sock = Some(PathBuf::from(parser.value().map_err(|e| (2, e.to_string()))?));
+                human_sock = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
             }
             Long("samples-dir") => {
-                samples_src_dir = Some(PathBuf::from(parser.value().map_err(|e| (2, e.to_string()))?));
+                samples_src_dir = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
             }
             Long("kernel") => {
-                kernel_path = Some(PathBuf::from(parser.value().map_err(|e| (2, e.to_string()))?));
+                kernel_path = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
             }
             Long("verifier-image") => {
-                verifier_image_path =
-                    Some(PathBuf::from(parser.value().map_err(|e| (2, e.to_string()))?));
+                verifier_image_path = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
             }
             Long("v2b-sock-dir") => {
-                v2b_sock_dir = Some(PathBuf::from(parser.value().map_err(|e| (2, e.to_string()))?));
+                v2b_sock_dir = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
             }
             Long("sleigh-hash") => {
                 let s: String = parser
@@ -137,10 +148,14 @@ fn run() -> Result<(), (u8, String)> {
                 agent_uids.push(parse_u32(&mut parser)?);
             }
             Long("spawner-bin") => {
-                spawner_bin = Some(PathBuf::from(parser.value().map_err(|e| (2, e.to_string()))?));
+                spawner_bin = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
             }
             Long("vmm-bin") => {
-                vmm_bin = Some(PathBuf::from(parser.value().map_err(|e| (2, e.to_string()))?));
+                vmm_bin = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
             }
             Long("verify-uid") => {
                 verify_uid = Some(parse_u32(&mut parser)?);
@@ -149,21 +164,29 @@ fn run() -> Result<(), (u8, String)> {
                 verify_gid = Some(parse_u32(&mut parser)?);
             }
             Long("seatbelt-profile") => {
-                seatbelt_profile =
-                    Some(PathBuf::from(parser.value().map_err(|e| (2, e.to_string()))?));
+                seatbelt_profile = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
             }
             Long("libkrun-dir") => {
-                libkrun_dir = Some(PathBuf::from(parser.value().map_err(|e| (2, e.to_string()))?));
+                libkrun_dir = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
             }
             Long("libiconv-dir") => {
-                libiconv_dir = Some(PathBuf::from(parser.value().map_err(|e| (2, e.to_string()))?));
+                libiconv_dir = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
             }
             Long("probe-kernel") => {
-                probe_kernel = Some(PathBuf::from(parser.value().map_err(|e| (2, e.to_string()))?));
+                probe_kernel = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
             }
             Long("probe-initramfs") => {
-                probe_initramfs =
-                    Some(PathBuf::from(parser.value().map_err(|e| (2, e.to_string()))?));
+                probe_initramfs = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
             }
             Long("no-confinement") => {
                 no_confinement = true;
@@ -253,8 +276,12 @@ fn run() -> Result<(), (u8, String)> {
     }
 
     let trust_dir = state_dir.join("trust");
-    let secrets = HostSecrets::load(&trust_dir)
-        .map_err(|e| (1, format!("failed to load secrets from {}: {e}", trust_dir.display())))?;
+    let secrets = HostSecrets::load(&trust_dir).map_err(|e| {
+        (
+            1,
+            format!("failed to load secrets from {}: {e}", trust_dir.display()),
+        )
+    })?;
 
     let publish_interval = Duration::from_millis(publish_interval_ms);
     let mut store = if allow_rollback_locked {
@@ -397,8 +424,14 @@ fn run() -> Result<(), (u8, String)> {
         .map_err(|e| (1, format!("failed to bind sockets: {e}")))?;
 
     unsafe {
-        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
     }
 
     while !SIG_STOP.load(Ordering::Relaxed) {

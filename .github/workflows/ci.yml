@@ -58,6 +58,7 @@ jobs:
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
       - name: Configure aarch64-linux remote builder
+        id: linux_builder
         if: ${{ matrix.system == 'aarch64-darwin' }}
         env:
           LINUX_BUILDER_URI: ${{ secrets.LINUX_BUILDER_URI }}
@@ -65,8 +66,9 @@ jobs:
           LINUX_BUILDER_HOST_KEY: ${{ secrets.LINUX_BUILDER_HOST_KEY }}
         run: |
           if [[ -z "$LINUX_BUILDER_URI" ]]; then
-            echo "::error::guest images need an aarch64-linux builder: set the LINUX_BUILDER_URI, LINUX_BUILDER_SSH_KEY and LINUX_BUILDER_HOST_KEY secrets"
-            exit 1
+            echo "::notice::LINUX_BUILDER_URI is unset; running macOS host gates only (Linux guest-image closure and offline-build gates run natively on the Linux matrix jobs)"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           key=/var/root/.ssh/lyse-builder
           sudo mkdir -p /var/root/.ssh
@@ -77,6 +79,7 @@ jobs:
           echo "builders = $LINUX_BUILDER_URI aarch64-linux $key 8 1 big-parallel" | sudo tee -a /etc/nix/nix.custom.conf
           echo "builders-use-substitutes = true" | sudo tee -a /etc/nix/nix.custom.conf
           sudo launchctl kickstart -k system/systems.determinate.nix-daemon || sudo launchctl kickstart -k system/org.nixos.nix-daemon
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
 
       - name: nix flake check
         run: nix flake check --no-build --all-systems .
@@ -95,7 +98,12 @@ jobs:
         run: nix develop . --command just check
 
       - name: just license-audit --strict --check-closure
+        if: ${{ matrix.system != 'aarch64-darwin' || steps.linux_builder.outputs.enabled == 'true' }}
         run: nix develop . --command just license-audit --strict --check-closure
+
+      - name: just license-audit --strict (host-only, no Linux builder)
+        if: ${{ matrix.system == 'aarch64-darwin' && steps.linux_builder.outputs.enabled != 'true' }}
+        run: nix develop . --command just license-audit --strict
 
       - name: just perf
         run: nix develop . --command just perf
@@ -112,6 +120,7 @@ jobs:
         run: nix develop . --command just corpus
 
       - name: just offline-build (INV-NIX-1)
+        if: ${{ matrix.system != 'aarch64-darwin' || steps.linux_builder.outputs.enabled == 'true' }}
         run: nix develop . --command just offline-build
 
       - name: Upload gate logs

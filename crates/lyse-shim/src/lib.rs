@@ -254,7 +254,21 @@ fn verb_flag_takes_value(verb: &str, flag: &str) -> bool {
 fn is_unquoted_shell_meta(c: char) -> bool {
     matches!(
         c,
-        ';' | '|' | '&' | '$' | '`' | '<' | '>' | '(' | ')' | '{' | '}' | '*' | '?' | '~' | '!' | '\\'
+        ';' | '|'
+            | '&'
+            | '$'
+            | '`'
+            | '<'
+            | '>'
+            | '('
+            | ')'
+            | '{'
+            | '}'
+            | '*'
+            | '?'
+            | '~'
+            | '!'
+            | '\\'
     )
 }
 
@@ -396,12 +410,8 @@ pub fn execute_lyse(config: &ShimConfig, argv: &[String]) -> io::Result<ExecOutp
         }
     };
 
-    let (out_bytes, out_trunc) = out_handle
-        .join()
-        .unwrap_or_else(|_| (Vec::new(), false));
-    let (err_bytes, err_trunc) = err_handle
-        .join()
-        .unwrap_or_else(|_| (Vec::new(), false));
+    let (out_bytes, out_trunc) = out_handle.join().unwrap_or_else(|_| (Vec::new(), false));
+    let (err_bytes, err_trunc) = err_handle.join().unwrap_or_else(|_| (Vec::new(), false));
 
     let exit_code = if timed_out {
         ExitCode::Timeout.as_i32()
@@ -1052,15 +1062,15 @@ impl ShimServer {
             ),
             (
                 "capabilities".to_string(),
-                JsonValue::Object(vec![(
-                    "tools".to_string(),
-                    JsonValue::Object(Vec::new()),
-                )]),
+                JsonValue::Object(vec![("tools".to_string(), JsonValue::Object(Vec::new()))]),
             ),
             (
                 "serverInfo".to_string(),
                 JsonValue::Object(vec![
-                    ("name".to_string(), JsonValue::String("lyse-shim".to_string())),
+                    (
+                        "name".to_string(),
+                        JsonValue::String("lyse-shim".to_string()),
+                    ),
                     (
                         "version".to_string(),
                         JsonValue::String(env!("CARGO_PKG_VERSION").to_string()),
@@ -1124,7 +1134,11 @@ impl ShimServer {
             return jsonrpc_error(id, -32602, "Invalid params: missing tool name");
         };
         if tool_name != "lyse" {
-            return jsonrpc_error(id, -32602, "Invalid params: unknown tool (only 'lyse' exists)");
+            return jsonrpc_error(
+                id,
+                -32602,
+                "Invalid params: unknown tool (only 'lyse' exists)",
+            );
         }
         let Some(args) = params.get("arguments").and_then(JsonValue::as_object) else {
             return jsonrpc_error(id, -32602, "Invalid params: arguments must be an object");
@@ -1200,15 +1214,21 @@ fn tool_call_response(id: JsonValue, output: &ExecOutput) -> JsonValue {
     let exit_label = ExitCode::from_i32(output.exit_code)
         .map(ExitCode::name)
         .unwrap_or("unknown");
-    text.push_str(&format!(
-        "# exit_code={} ({exit_label})",
-        output.exit_code
-    ));
+    text.push_str(&format!("# exit_code={} ({exit_label})", output.exit_code));
 
     let structured = JsonValue::Object(vec![
-        ("exit_code".to_string(), JsonValue::int(i64::from(output.exit_code))),
-        ("stdout".to_string(), JsonValue::String(output.stdout.clone())),
-        ("stderr".to_string(), JsonValue::String(output.stderr.clone())),
+        (
+            "exit_code".to_string(),
+            JsonValue::int(i64::from(output.exit_code)),
+        ),
+        (
+            "stdout".to_string(),
+            JsonValue::String(output.stdout.clone()),
+        ),
+        (
+            "stderr".to_string(),
+            JsonValue::String(output.stderr.clone()),
+        ),
         ("truncated".to_string(), JsonValue::Bool(output.truncated)),
         ("timed_out".to_string(), JsonValue::Bool(output.timed_out)),
     ]);
@@ -1221,7 +1241,10 @@ fn tool_call_response(id: JsonValue, output: &ExecOutput) -> JsonValue {
                 ("text".to_string(), JsonValue::String(text)),
             ])]),
         ),
-        ("isError".to_string(), JsonValue::Bool(output.exit_code != 0)),
+        (
+            "isError".to_string(),
+            JsonValue::Bool(output.exit_code != 0),
+        ),
         ("structuredContent".to_string(), structured),
     ]);
     jsonrpc_result(id, result)
@@ -1243,7 +1266,10 @@ fn jsonrpc_error(id: JsonValue, code: i64, message: &str) -> JsonValue {
             "error".to_string(),
             JsonValue::Object(vec![
                 ("code".to_string(), JsonValue::int(code)),
-                ("message".to_string(), JsonValue::String(message.to_string())),
+                (
+                    "message".to_string(),
+                    JsonValue::String(message.to_string()),
+                ),
             ]),
         ),
     ])
@@ -1267,10 +1293,8 @@ mod tests {
     impl TempScript {
         fn new(label: &str, body: &str) -> Self {
             let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "lyse-shim-test-{label}-{}-{n}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("lyse-shim-test-{label}-{}-{n}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             let bin = dir.join("mock-lyse");
@@ -1339,7 +1363,10 @@ mod tests {
             .and_then(JsonValue::as_array)
             .unwrap();
         assert_eq!(tools.len(), 1, "must expose EXACTLY 1 tool");
-        assert_eq!(tools[0].get("name").and_then(JsonValue::as_str), Some("lyse"));
+        assert_eq!(
+            tools[0].get("name").and_then(JsonValue::as_str),
+            Some("lyse")
+        );
         let req_fields = tools[0]
             .get("inputSchema")
             .and_then(|s| s.get("required"))
@@ -1372,7 +1399,10 @@ mod tests {
             .and_then(JsonValue::as_array)
             .unwrap();
         assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].get("name").and_then(JsonValue::as_str), Some("lyse"));
+        assert_eq!(
+            tools[0].get("name").and_then(JsonValue::as_str),
+            Some("lyse")
+        );
     }
 
     #[test]
@@ -1397,7 +1427,13 @@ mod tests {
             ),
             (
                 "claim sig 0x401000 'int foo(const char *s, size_t n)' --wait",
-                vec!["claim", "sig", "0x401000", "int foo(const char *s, size_t n)", "--wait"],
+                vec![
+                    "claim",
+                    "sig",
+                    "0x401000",
+                    "int foo(const char *s, size_t n)",
+                    "--wait",
+                ],
             ),
             (
                 "claim type 0x401000 'struct hdr { uint32_t a; };'",
@@ -1405,7 +1441,15 @@ mod tests {
             ),
             (
                 "claim transfer --from aaaa --to bbbb --dry-run",
-                vec!["claim", "transfer", "--from", "aaaa", "--to", "bbbb", "--dry-run"],
+                vec![
+                    "claim",
+                    "transfer",
+                    "--from",
+                    "aaaa",
+                    "--to",
+                    "bbbb",
+                    "--dry-run",
+                ],
             ),
             (
                 "check 42 --mode equiv --wait",
@@ -1413,11 +1457,27 @@ mod tests {
             ),
             (
                 "run --bp 0x401000 --max-stops 4 --backend auto --wait",
-                vec!["run", "--bp", "0x401000", "--max-stops", "4", "--backend", "auto", "--wait"],
+                vec![
+                    "run",
+                    "--bp",
+                    "0x401000",
+                    "--max-stops",
+                    "4",
+                    "--backend",
+                    "auto",
+                    "--wait",
+                ],
             ),
             (
                 "claim note 0x401000 --tag crypto \"AES key schedule\"",
-                vec!["claim", "note", "0x401000", "--tag", "crypto", "AES key schedule"],
+                vec![
+                    "claim",
+                    "note",
+                    "0x401000",
+                    "--tag",
+                    "crypto",
+                    "AES key schedule",
+                ],
             ),
         ];
         for (cmd, expected) in valid {
@@ -1496,10 +1556,7 @@ mod tests {
 
     #[test]
     fn mock_binary_execution_returns_bounded_output_and_exit_code() {
-        let script = TempScript::new(
-            "echo-args",
-            "#!/bin/sh\necho \"argc=$# args=$*\"\nexit 3\n",
-        );
+        let script = TempScript::new("echo-args", "#!/bin/sh\necho \"argc=$# args=$*\"\nexit 3\n");
         let server = ShimServer::new(ShimConfig {
             lyse_bin: script.bin.clone(),
             timeout: Duration::from_secs(5),
@@ -1516,8 +1573,14 @@ mod tests {
             sc.get("stdout").and_then(JsonValue::as_str),
             Some("argc=3 args=view 0x401000 --c\n")
         );
-        assert_eq!(sc.get("truncated").and_then(JsonValue::as_bool), Some(false));
-        assert_eq!(sc.get("timed_out").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(
+            sc.get("truncated").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            sc.get("timed_out").and_then(JsonValue::as_bool),
+            Some(false)
+        );
 
         // Verify output truncation cap works on noisy subprocesses.
         let noisy = TempScript::new(
@@ -1537,9 +1600,16 @@ mod tests {
             .get("structuredContent")
             .unwrap();
         assert_eq!(cap_sc.get("exit_code").and_then(JsonValue::as_i64), Some(0));
-        assert_eq!(cap_sc.get("truncated").and_then(JsonValue::as_bool), Some(true));
         assert_eq!(
-            cap_sc.get("stdout").and_then(JsonValue::as_str).unwrap().len(),
+            cap_sc.get("truncated").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            cap_sc
+                .get("stdout")
+                .and_then(JsonValue::as_str)
+                .unwrap()
+                .len(),
             64
         );
 
@@ -1560,13 +1630,19 @@ mod tests {
             to_sc.get("exit_code").and_then(JsonValue::as_i64),
             Some(i64::from(ExitCode::Timeout.as_i32()))
         );
-        assert_eq!(to_sc.get("timed_out").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            to_sc.get("timed_out").and_then(JsonValue::as_bool),
+            Some(true)
+        );
 
         // Verify rejected tool call (shell injection) never spawns the binary and returns isError=true.
         let bad_call = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"lyse","arguments":{"command":"status; rm -rf /"}}}"#;
         let bad_reply = server.handle_raw_json(bad_call).unwrap();
         let bad_res = bad_reply.get("result").unwrap();
-        assert_eq!(bad_res.get("isError").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            bad_res.get("isError").and_then(JsonValue::as_bool),
+            Some(true)
+        );
         assert_eq!(
             bad_res
                 .get("structuredContent")

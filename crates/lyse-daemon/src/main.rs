@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use lexopt::prelude::*;
 use lyse_daemon::util::take_socket_activation_listener;
-#[cfg(any(debug_assertions, feature = "local-guest-test"))]
-use lyse_daemon::{LocalGuestConfig, LocalGuestZone2A};
 use lyse_daemon::{
     DEFAULT_MAX_SAMPLE_BYTES, DaemonConfig, LyseDaemon, VmmZone2A, VmmZone2AConfig,
     Zone2ATransport, default_state_dir,
 };
+#[cfg(any(debug_assertions, feature = "local-guest-test"))]
+use lyse_daemon::{LocalGuestConfig, LocalGuestZone2A};
 use lyse_proto::id::Sha256;
 use lyse_vmm::{
     KernelFormat, LibkrunConfig, LibkrunSandbox, ProcessJailConfig, ProcessJailedSandbox, Sandbox,
@@ -218,8 +218,12 @@ fn run() -> Result<(), (u8, String)> {
                         .into(),
                 ));
             }
-            let guest = lyse_guest_bin
-                .ok_or_else(|| (2u8, "--lyse-guest is required for local-guest backend".into()))?;
+            let guest = lyse_guest_bin.ok_or_else(|| {
+                (
+                    2u8,
+                    "--lyse-guest is required for local-guest backend".into(),
+                )
+            })?;
             let native = w_native_bin
                 .ok_or_else(|| (2u8, "--w-native is required for local-guest backend".into()))?;
             let mut lcfg = LocalGuestConfig::new(sock_dir, guest, native);
@@ -246,8 +250,10 @@ fn run() -> Result<(), (u8, String)> {
                 pj.guest_entrypoint = g;
             }
             let sandbox: Box<dyn Sandbox + Send + Sync> = Box::new(ProcessJailedSandbox::new(pj));
-            let mut vcfg =
-                VmmZone2AConfig::new(sock_dir, kernel_path.unwrap_or_else(|| PathBuf::from("/dev/null")));
+            let mut vcfg = VmmZone2AConfig::new(
+                sock_dir,
+                kernel_path.unwrap_or_else(|| PathBuf::from("/dev/null")),
+            );
             vcfg.kernel_format = kernel_format;
             vcfg.initramfs_path = initramfs_path;
             vcfg.rootfs_path = rootfs_path;
@@ -306,7 +312,10 @@ fn run() -> Result<(), (u8, String)> {
 
     // SAFETY: installing standard async-signal-safe atomic flag handler for SIGINT/SIGTERM.
     unsafe {
-        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
         libc::signal(
             libc::SIGTERM,
             handle_signal as *const () as libc::sighandler_t,
@@ -326,9 +335,7 @@ fn val(parser: &mut lexopt::Parser) -> Result<std::ffi::OsString, (u8, String)> 
 }
 
 fn val_str(parser: &mut lexopt::Parser) -> Result<String, (u8, String)> {
-    val(parser)?
-        .string()
-        .map_err(|e| (2u8, e.to_string()))
+    val(parser)?.string().map_err(|e| (2u8, e.to_string()))
 }
 
 fn val_parse<T: std::str::FromStr>(parser: &mut lexopt::Parser) -> Result<T, (u8, String)>

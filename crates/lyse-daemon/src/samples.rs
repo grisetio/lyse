@@ -33,10 +33,16 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug)]
 pub enum SampleError {
     Io(io::Error),
-    SizeLimitExceeded { limit: u64 },
+    SizeLimitExceeded {
+        limit: u64,
+    },
     EmptySample,
     NotRegularFile,
-    InvalidSliceRange { offset: u64, length: u64, file_size: u64 },
+    InvalidSliceRange {
+        offset: u64,
+        length: u64,
+        file_size: u64,
+    },
     MissingSample(BinarySha256),
 }
 
@@ -73,7 +79,9 @@ impl From<io::Error> for SampleError {
 impl SampleError {
     pub fn to_typed_error(&self) -> TypedError {
         match self {
-            Self::SizeLimitExceeded { limit } => TypedError::new(ErrorCode::SizeLimitExceeded, *limit),
+            Self::SizeLimitExceeded { limit } => {
+                TypedError::new(ErrorCode::SizeLimitExceeded, *limit)
+            }
             Self::NotRegularFile => TypedError::new(ErrorCode::InvalidRequest, 2),
             Self::EmptySample | Self::InvalidSliceRange { .. } => {
                 TypedError::new(ErrorCode::InvalidRequest, 0)
@@ -247,7 +255,8 @@ impl SampleStore {
         }
 
         let bin_path = self.binary_path(&binary_sha256);
-        let meta = fs::metadata(&bin_path).map_err(|_| SampleError::MissingSample(binary_sha256))?;
+        let meta =
+            fs::metadata(&bin_path).map_err(|_| SampleError::MissingSample(binary_sha256))?;
         if meta.len() != binary_size {
             return Err(SampleError::InvalidSliceRange {
                 offset,
@@ -341,10 +350,8 @@ mod tests {
 
     #[test]
     fn ingest_from_fd_rejects_pipe_immediately() {
-        let dir = std::env::temp_dir().join(format!(
-            "lyse-samples-pipe-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("lyse-samples-pipe-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

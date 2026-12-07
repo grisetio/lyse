@@ -297,8 +297,12 @@ mod tests {
 
     #[test]
     fn sha256_incremental_matches_single_shot_across_block_boundaries() {
-        for len in [0usize, 1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 255] {
-            let data: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        for len in [
+            0usize, 1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 255,
+        ] {
+            let data: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+                .collect();
             let direct = sha256(&data);
             for step in [1usize, 3, 7, 16, 63, 64, 65] {
                 let mut h = Sha256Hasher::new();
@@ -367,7 +371,10 @@ mod tests {
         assert!(lines[0].ends_with(">>"));
         assert!(!lines[1].contains('<'), "body must never contain '<'");
         assert!(!lines[1].contains('>'), "body must never contain '>'");
-        assert!(!lines[1].contains("<<lyse:end"), "body cannot contain end marker");
+        assert!(
+            !lines[1].contains("<<lyse:end"),
+            "body cannot contain end marker"
+        );
         assert_eq!(lines[2], format!("<<lyse:end {}>>", framed.sha12));
         assert_eq!(framed.rendered.matches("<<lyse:end ").count(), 1);
         assert_eq!(framed.rendered.matches("<<lyse:untrusted ").count(), 1);

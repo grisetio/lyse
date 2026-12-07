@@ -178,12 +178,7 @@ pub fn spec_to_cli_args(spec: &VmSpec) -> Vec<String> {
     args
 }
 
-fn push_file_source_args(
-    args: &mut Vec<String>,
-    path_flag: &str,
-    fd_flag: &str,
-    src: &FileSource,
-) {
+fn push_file_source_args(args: &mut Vec<String>, path_flag: &str, fd_flag: &str, src: &FileSource) {
     match src {
         FileSource::Path(p) => {
             args.push(path_flag.to_string());

@@ -76,9 +76,9 @@ fn validate_idx_name(name: &str) -> Result<(), ManifestError> {
         || name.len() > 32
         || name.contains("..")
         || name.starts_with('.')
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.'))
+        || !name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')
+        })
     {
         return Err(ManifestError::InvalidIdxName(name.to_string()));
     }
@@ -162,27 +162,35 @@ impl Manifest {
                     return Err(ManifestError::TooManyIdxEntries);
                 }
                 let mut parts = val.split(':');
-                let g_s = parts
-                    .next()
-                    .ok_or_else(|| ManifestError::InvalidValue { key: key.to_string() })?;
-                let r_s = parts
-                    .next()
-                    .ok_or_else(|| ManifestError::InvalidValue { key: key.to_string() })?;
-                let h_s = parts
-                    .next()
-                    .ok_or_else(|| ManifestError::InvalidValue { key: key.to_string() })?;
+                let g_s = parts.next().ok_or_else(|| ManifestError::InvalidValue {
+                    key: key.to_string(),
+                })?;
+                let r_s = parts.next().ok_or_else(|| ManifestError::InvalidValue {
+                    key: key.to_string(),
+                })?;
+                let h_s = parts.next().ok_or_else(|| ManifestError::InvalidValue {
+                    key: key.to_string(),
+                })?;
                 if parts.next().is_some() {
-                    return Err(ManifestError::InvalidValue { key: key.to_string() });
+                    return Err(ManifestError::InvalidValue {
+                        key: key.to_string(),
+                    });
                 }
                 let entry_gen = g_s
                     .parse::<u64>()
-                    .map_err(|_| ManifestError::InvalidValue { key: key.to_string() })?;
+                    .map_err(|_| ManifestError::InvalidValue {
+                        key: key.to_string(),
+                    })?;
                 let rows = r_s
                     .parse::<u64>()
-                    .map_err(|_| ManifestError::InvalidValue { key: key.to_string() })?;
+                    .map_err(|_| ManifestError::InvalidValue {
+                        key: key.to_string(),
+                    })?;
                 let sha256 = h_s
                     .parse::<Sha256>()
-                    .map_err(|_| ManifestError::InvalidValue { key: key.to_string() })?;
+                    .map_err(|_| ManifestError::InvalidValue {
+                        key: key.to_string(),
+                    })?;
                 idx_files.insert(
                     name.to_string(),
                     IdxEntry {
@@ -202,7 +210,9 @@ impl Manifest {
                     }
                     let v = val
                         .parse::<u32>()
-                        .map_err(|_| ManifestError::InvalidValue { key: key.to_string() })?;
+                        .map_err(|_| ManifestError::InvalidValue {
+                            key: key.to_string(),
+                        })?;
                     if v != MANIFEST_VERSION {
                         return Err(ManifestError::UnsupportedVersion(v));
                     }
@@ -212,73 +222,93 @@ impl Manifest {
                     if slice_sha256.is_some() {
                         return Err(ManifestError::DuplicateKey(key.to_string()));
                     }
-                    slice_sha256 = Some(
-                        val.parse::<SliceSha256>()
-                            .map_err(|_| ManifestError::InvalidValue { key: key.to_string() })?,
-                    );
+                    slice_sha256 = Some(val.parse::<SliceSha256>().map_err(|_| {
+                        ManifestError::InvalidValue {
+                            key: key.to_string(),
+                        }
+                    })?);
                 }
                 "gen" => {
                     if generation.is_some() {
                         return Err(ManifestError::DuplicateKey(key.to_string()));
                     }
-                    generation = Some(
-                        val.parse::<u64>()
-                            .map_err(|_| ManifestError::InvalidValue { key: key.to_string() })?,
-                    );
+                    generation =
+                        Some(
+                            val.parse::<u64>()
+                                .map_err(|_| ManifestError::InvalidValue {
+                                    key: key.to_string(),
+                                })?,
+                        );
                 }
                 "claims_seq" => {
                     if claims_seq.is_some() {
                         return Err(ManifestError::DuplicateKey(key.to_string()));
                     }
-                    claims_seq = Some(
-                        val.parse::<u64>()
-                            .map_err(|_| ManifestError::InvalidValue { key: key.to_string() })?,
-                    );
+                    claims_seq =
+                        Some(
+                            val.parse::<u64>()
+                                .map_err(|_| ManifestError::InvalidValue {
+                                    key: key.to_string(),
+                                })?,
+                        );
                 }
                 "tier" => {
                     if tier.is_some() {
                         return Err(ManifestError::DuplicateKey(key.to_string()));
                     }
-                    tier = Some(
-                        val.parse::<IsolationTier>()
-                            .map_err(|_| ManifestError::InvalidValue { key: key.to_string() })?,
-                    );
+                    tier = Some(val.parse::<IsolationTier>().map_err(|_| {
+                        ManifestError::InvalidValue {
+                            key: key.to_string(),
+                        }
+                    })?);
                 }
                 "app_fns" => {
                     if app_fns.is_some() {
                         return Err(ManifestError::DuplicateKey(key.to_string()));
                     }
-                    app_fns = Some(
-                        val.parse::<u64>()
-                            .map_err(|_| ManifestError::InvalidValue { key: key.to_string() })?,
-                    );
+                    app_fns =
+                        Some(
+                            val.parse::<u64>()
+                                .map_err(|_| ManifestError::InvalidValue {
+                                    key: key.to_string(),
+                                })?,
+                        );
                 }
                 "lib_fns" => {
                     if lib_fns.is_some() {
                         return Err(ManifestError::DuplicateKey(key.to_string()));
                     }
-                    lib_fns = Some(
-                        val.parse::<u64>()
-                            .map_err(|_| ManifestError::InvalidValue { key: key.to_string() })?,
-                    );
+                    lib_fns =
+                        Some(
+                            val.parse::<u64>()
+                                .map_err(|_| ManifestError::InvalidValue {
+                                    key: key.to_string(),
+                                })?,
+                        );
                 }
                 "pseudocode_fns" => {
                     if pseudocode_fns.is_some() {
                         return Err(ManifestError::DuplicateKey(key.to_string()));
                     }
-                    pseudocode_fns = Some(
-                        val.parse::<u64>()
-                            .map_err(|_| ManifestError::InvalidValue { key: key.to_string() })?,
-                    );
+                    pseudocode_fns =
+                        Some(
+                            val.parse::<u64>()
+                                .map_err(|_| ManifestError::InvalidValue {
+                                    key: key.to_string(),
+                                })?,
+                        );
                 }
                 "asm_fns" => {
                     if asm_fns.is_some() {
                         return Err(ManifestError::DuplicateKey(key.to_string()));
                     }
-                    asm_fns = Some(
-                        val.parse::<u64>()
-                            .map_err(|_| ManifestError::InvalidValue { key: key.to_string() })?,
-                    );
+                    asm_fns =
+                        Some(
+                            val.parse::<u64>()
+                                .map_err(|_| ManifestError::InvalidValue {
+                                    key: key.to_string(),
+                                })?,
+                        );
                 }
                 _ => return Err(ManifestError::UnknownKey(key.to_string())),
             }
@@ -452,8 +482,7 @@ impl FnFileHeader {
         let generation = gen_s
             .parse::<u64>()
             .map_err(|_| ManifestError::InvalidFnHeader)?;
-        let entry_va =
-            u64::from_str_radix(fn_s, 16).map_err(|_| ManifestError::InvalidFnHeader)?;
+        let entry_va = u64::from_str_radix(fn_s, 16).map_err(|_| ManifestError::InvalidFnHeader)?;
         let kind = kind_s.parse::<FnRenderKind>()?;
         let engine = eng_s.parse::<RenderEngine>()?;
 
@@ -533,10 +562,7 @@ mod tests {
             Err(ManifestError::DuplicateKey("gen".to_string()))
         );
 
-        let with_traversal = format!(
-            "{base}idx.../etc=1:1:{}\n",
-            Sha256::digest(b"x")
-        );
+        let with_traversal = format!("{base}idx.../etc=1:1:{}\n", Sha256::digest(b"x"));
         assert!(Manifest::parse(&with_traversal).is_err());
 
         let missing_tier = base
@@ -561,6 +587,9 @@ mod tests {
         let line = h.format_line();
         assert_eq!(line, "// lyse gen=42 fn=0x401230 kind=c engine=kuna");
         assert_eq!(FnFileHeader::parse_line(&line).unwrap(), h);
-        assert!(FnFileHeader::parse_line("// lyse gen=42 fn=0x401230 kind=c engine=kuna extra").is_err());
+        assert!(
+            FnFileHeader::parse_line("// lyse gen=42 fn=0x401230 kind=c engine=kuna extra")
+                .is_err()
+        );
     }
 }

@@ -18,7 +18,10 @@ use crate::db::WorkspaceSnapshot;
 use crate::env::LyseEnv;
 use crate::error::CliError;
 
-pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Result<ExitCode, CliError> {
+pub fn execute(
+    parser: &mut lexopt::Parser,
+    ws_flag: &mut Option<String>,
+) -> Result<ExitCode, CliError> {
     let mut path: Option<PathBuf> = None;
     let mut wait = false;
     let mut timeout_secs: Option<u32> = None;
@@ -64,7 +67,10 @@ pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Res
     // §3.6 step 1: CLI opens target with O_RDONLY and passes FD via SCM_RIGHTS.
     let file = File::open(&target_path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
-            CliError::not_found(format!("E_NOT_FOUND: target file {} not found", target_path.display()))
+            CliError::not_found(format!(
+                "E_NOT_FOUND: target file {} not found",
+                target_path.display()
+            ))
         } else {
             CliError::usage(format!(
                 "E_INVALID_REQUEST: cannot open target file {}: {}",
@@ -118,7 +124,9 @@ pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Res
                             )))
                         }
                     }
-                    _ => Err(CliError::internal("E_INTERNAL: non-terminal state after wait")),
+                    _ => Err(CliError::internal(
+                        "E_INTERNAL: non-terminal state after wait",
+                    )),
                 }
             } else {
                 writeln!(
@@ -131,7 +139,10 @@ pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Res
         }
         DaemonResponse::Unsupported { reasons } => {
             let rs: Vec<&str> = reasons.iter().map(|r| r.as_str()).collect();
-            Err(CliError::unsupported(format!("E_UNSUPPORTED({})", rs.join(","))))
+            Err(CliError::unsupported(format!(
+                "E_UNSUPPORTED({})",
+                rs.join(",")
+            )))
         }
         DaemonResponse::Error(err) => Err(CliError::from_typed_error(err)),
         DaemonResponse::JobStatus { .. } => Err(CliError::internal(

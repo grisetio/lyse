@@ -17,15 +17,17 @@ use std::thread;
 use ed25519_dalek::{Signer, SigningKey};
 use lyse_frame::sha256;
 use lyse_proto::attest::{
-    ATTESTATION_SCHEMA_VERSION, AssumptionCode, AttestationPayload, BlockCoverage, CheckMode, DataModel,
-    EvidenceZone, IsolationTier, TargetArchAbi, TargetTriple, Verdict,
+    ATTESTATION_SCHEMA_VERSION, AssumptionCode, AttestationPayload, BlockCoverage, CheckMode,
+    DataModel, EvidenceZone, IsolationTier, TargetArchAbi, TargetTriple, Verdict,
 };
 use lyse_proto::caps::CapabilityMatrix;
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::id::{
     BinarySha256, FnContentHash, FnHashAlg, JobId, JobKind, JobState, Sha256, SliceId, SliceSha256,
 };
-use lyse_proto::manifest::{FnFileHeader, FnRenderKind, IdxEntry, MANIFEST_VERSION, Manifest, RenderEngine};
+use lyse_proto::manifest::{
+    FnFileHeader, FnRenderKind, IdxEntry, MANIFEST_VERSION, Manifest, RenderEngine,
+};
 use lyse_proto::scm::recv_with_fd;
 use lyse_proto::wire::{
     DaemonRequest, DaemonResponse, ErrorCode, MAX_FRAME_LEN, TypedError, WireCodec, read_frame,
@@ -123,7 +125,11 @@ impl TestFixture {
             Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::Va(0x404100), sym_bytes);
 
         // Capability matrix (`pub/caps.tsv`).
-        fs::write(pub_dir.join("caps.tsv"), CapabilityMatrix::wave1_default().to_tsv()).unwrap();
+        fs::write(
+            pub_dir.join("caps.tsv"),
+            CapabilityMatrix::wave1_default().to_tsv(),
+        )
+        .unwrap();
 
         // `idx/fn.tsv`.
         let idx_fn_content = "entry_va\tsize\tis_lib\n0x401000\t64\t0\n0x402000\t512\t0\n0x403000\t32\t0\n0x405000\t16\t1\n";
@@ -230,7 +236,15 @@ impl TestFixture {
         facts_conn
             .execute(
                 "INSERT INTO seg VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                rusqlite::params![0x404000i64, 0x200i64, 0x200i64, 0x200i64, "r--", "rodata", 0i64],
+                rusqlite::params![
+                    0x404000i64,
+                    0x200i64,
+                    0x200i64,
+                    0x200i64,
+                    "r--",
+                    "rodata",
+                    0i64
+                ],
             )
             .unwrap();
         facts_conn
@@ -531,11 +545,17 @@ impl TestFixture {
 
     fn run_ws(&self, args: &[&str]) -> Output {
         let prefix = &self.slice_sha256.to_string()[..12];
-        self.cmd().arg("--ws").arg(prefix).args(args).output().unwrap()
+        self.cmd()
+            .arg("--ws")
+            .arg(prefix)
+            .args(args)
+            .output()
+            .unwrap()
     }
 
     fn insert_tampered_attestation(&self) {
-        let claims_conn = Connection::open(self.state_dir.join("trust-pub").join("claims.db")).unwrap();
+        let claims_conn =
+            Connection::open(self.state_dir.join("trust-pub").join("claims.db")).unwrap();
         let verifying_key = self.signing_key.verifying_key();
         let key_id = Sha256::digest(verifying_key.as_bytes()).key_id();
         let payload = AttestationPayload {
@@ -594,12 +614,22 @@ fn test_workspace_selection_flag_env_and_cwd() {
 
     // 1. --ws prefix before verb
     let o1 = fx.cmd().args(["--ws", prefix, "status"]).output().unwrap();
-    assert_eq!(exit_code(&o1), 0, "stderr: {}", String::from_utf8_lossy(&o1.stderr));
+    assert_eq!(
+        exit_code(&o1),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
     let s1 = String::from_utf8_lossy(&o1.stdout);
     assert!(s1.contains(&format!("workspace={}", fx.slice_sha256)));
 
     // 2. LYSE_WS env var
-    let o2 = fx.cmd().env("LYSE_WS", prefix).arg("status").output().unwrap();
+    let o2 = fx
+        .cmd()
+        .env("LYSE_WS", prefix)
+        .arg("status")
+        .output()
+        .unwrap();
     assert_eq!(exit_code(&o2), 0);
 
     // 3. cwd inside ws/<slice>/idx
@@ -609,10 +639,19 @@ fn test_workspace_selection_flag_env_and_cwd() {
         .arg("status")
         .output()
         .unwrap();
-    assert_eq!(exit_code(&o3), 0, "stderr: {}", String::from_utf8_lossy(&o3.stderr));
+    assert_eq!(
+        exit_code(&o3),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&o3.stderr)
+    );
 
     // 4. Unknown workspace prefix -> exit 5 (NotFound)
-    let o4 = fx.cmd().args(["--ws", "deadbeef0000", "status"]).output().unwrap();
+    let o4 = fx
+        .cmd()
+        .args(["--ws", "deadbeef0000", "status"])
+        .output()
+        .unwrap();
     assert_eq!(exit_code(&o4), 5);
 }
 
@@ -649,12 +688,23 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
 
     // Fresh hit on 0x401000 --c with claims trailer
     let out = fx.run_ws(&["view", "0x401000", "--c", "--verify"]);
-    assert_eq!(exit_code(&out), 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("int sub_401000(int a)"));
     // Human wins over Verified, conflict stays visible (INV-CLM-2)
-    assert!(stdout.contains("claim name: parse_packet [tier=human id=claim@cl-human rev=2 conflict=true]"));
-    assert!(stdout.contains("conflict name: decode_frame [tier=verified(assumptions=2) id=claim@cl-ver rev=1]"));
+    assert!(
+        stdout.contains(
+            "claim name: parse_packet [tier=human id=claim@cl-human rev=2 conflict=true]"
+        )
+    );
+    assert!(stdout.contains(
+        "conflict name: decode_frame [tier=verified(assumptions=2) id=claim@cl-ver rev=1]"
+    ));
     // Verified-stale shown for mismatched fn_content_hash (INV-ID-3)
     assert!(stdout.contains("tier=verified-stale(assumptions=1)"));
     // Impl source NOT dumped raw in trailer (INV-CLM-1)
@@ -666,7 +716,10 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
     // Stale header on 0x403000 with daemon DOWN -> exit 6 and NO job ID on stdout
     let miss_down = fx.run_ws(&["view", "0x403000", "--c"]);
     assert_eq!(exit_code(&miss_down), 6);
-    assert!(miss_down.stdout.is_empty(), "must print no job ID when daemon down");
+    assert!(
+        miss_down.stdout.is_empty(),
+        "must print no job ID when daemon down"
+    );
 
     // Now spin up a mock daemon for ViewMiss (non-wait -> exit 3 with job ID)
     let sock_path = fx.state_dir.join("run").join("lysed.sock");
@@ -678,7 +731,14 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
         // Request 1: non-wait ViewMiss
         let (mut s1, _) = listener.accept().unwrap();
         let req1: DaemonRequest = read_frame(&mut s1, MAX_FRAME_LEN).unwrap();
-        assert!(matches!(req1, DaemonRequest::ViewMiss { entry_va: 0x403000, wait: false, .. }));
+        assert!(matches!(
+            req1,
+            DaemonRequest::ViewMiss {
+                entry_va: 0x403000,
+                wait: false,
+                ..
+            }
+        ));
         write_frame(
             &mut s1,
             &DaemonResponse::JobAccepted {
@@ -691,7 +751,14 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
         // Request 2: --wait ViewMiss + subsequent JobStatus poll
         let (mut s2, _) = listener.accept().unwrap();
         let req2: DaemonRequest = read_frame(&mut s2, MAX_FRAME_LEN).unwrap();
-        assert!(matches!(req2, DaemonRequest::ViewMiss { entry_va: 0x403000, wait: true, .. }));
+        assert!(matches!(
+            req2,
+            DaemonRequest::ViewMiss {
+                entry_va: 0x403000,
+                wait: true,
+                ..
+            }
+        ));
         // Materialize fresh file before returning Done on poll!
         let fresh_hdr = FnFileHeader {
             generation: 42,
@@ -716,7 +783,12 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
 
         let (mut s3, _) = listener.accept().unwrap();
         let req3: DaemonRequest = read_frame(&mut s3, MAX_FRAME_LEN).unwrap();
-        assert_eq!(req3, DaemonRequest::JobStatus { job_id: expected_job });
+        assert_eq!(
+            req3,
+            DaemonRequest::JobStatus {
+                job_id: expected_job
+            }
+        );
         write_frame(
             &mut s3,
             &DaemonResponse::JobStatus {
@@ -731,11 +803,24 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
     });
 
     let miss_up = fx.run_ws(&["view", "0x403000", "--c"]);
-    assert_eq!(exit_code(&miss_up), 3, "stderr: {}", String::from_utf8_lossy(&miss_up.stderr));
-    assert_eq!(String::from_utf8_lossy(&miss_up.stdout).trim(), expected_job.to_string());
+    assert_eq!(
+        exit_code(&miss_up),
+        3,
+        "stderr: {}",
+        String::from_utf8_lossy(&miss_up.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&miss_up.stdout).trim(),
+        expected_job.to_string()
+    );
 
     let wait_up = fx.run_ws(&["view", "0x403000", "--c", "--wait"]);
-    assert_eq!(exit_code(&wait_up), 0, "stderr: {}", String::from_utf8_lossy(&wait_up.stderr));
+    assert_eq!(
+        exit_code(&wait_up),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&wait_up.stderr)
+    );
     assert!(String::from_utf8_lossy(&wait_up.stdout).contains("void fresh_fn(void)"));
     server.join().unwrap();
 }
@@ -757,7 +842,12 @@ fn test_inv_out_1_fn_over_cap_and_query_10000_row_spill() {
         "q",
         "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 10000) SELECT x FROM cnt",
     ]);
-    assert_eq!(exit_code(&q_out), 0, "stderr: {}", String::from_utf8_lossy(&q_out.stderr));
+    assert_eq!(
+        exit_code(&q_out),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&q_out.stderr)
+    );
     let q_stdout = String::from_utf8_lossy(&q_out.stdout);
     let lines: Vec<&str> = q_stdout.lines().collect();
     // 200 data lines + 1 spill line + 1 coverage footer = 202 lines
@@ -865,7 +955,12 @@ fn test_attestation_verification_valid_and_tampered() {
 
     // Valid attestation view
     let ok_att = fx.run_ws(&["view", "att@att-pass-1"]);
-    assert_eq!(exit_code(&ok_att), 0, "stderr: {}", String::from_utf8_lossy(&ok_att.stderr));
+    assert_eq!(
+        exit_code(&ok_att),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_att.stderr)
+    );
     let s = String::from_utf8_lossy(&ok_att.stdout);
     assert!(s.contains("signature=verified"));
     assert!(s.contains("verdict=pass"));
@@ -875,7 +970,11 @@ fn test_attestation_verification_valid_and_tampered() {
     // Valid status --verify and q --verify
     assert_eq!(exit_code(&fx.run_ws(&["status", "--verify"])), 0);
     assert_eq!(
-        exit_code(&fx.run_ws(&["q", "SELECT att_id, verdict FROM claims.\"check\"", "--verify"])),
+        exit_code(&fx.run_ws(&[
+            "q",
+            "SELECT att_id, verdict FROM claims.\"check\"",
+            "--verify"
+        ])),
         0
     );
 
@@ -900,7 +999,12 @@ fn test_framing_for_claim_impl_handles_and_idx() {
     // 1. claim@cl-impl frames candidate source from `claim_impl` (INV-CLM-1, INV-RED-6),
     // while `lyse q` sees only the safe handle in `claims.claim`.
     let q_claims = fx.run_ws(&["q", "SELECT claim_id, kind, value FROM claims.claim"]);
-    assert_eq!(exit_code(&q_claims), 0, "stderr: {}", String::from_utf8_lossy(&q_claims.stderr));
+    assert_eq!(
+        exit_code(&q_claims),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&q_claims.stderr)
+    );
     let q_claims_str = String::from_utf8_lossy(&q_claims.stdout);
     assert!(q_claims_str.contains("impl@cl-impl#"));
     assert!(!q_claims_str.contains("<<lyse:"));
@@ -915,7 +1019,12 @@ fn test_framing_for_claim_impl_handles_and_idx() {
     // 2. str@ sample-backed handle deref frames adversarial string
     let h_str = fx.str_handle.to_string();
     let s_out = fx.run_ws(&["view", &h_str]);
-    assert_eq!(exit_code(&s_out), 0, "stderr: {}", String::from_utf8_lossy(&s_out.stderr));
+    assert_eq!(
+        exit_code(&s_out),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&s_out.stderr)
+    );
     let s_txt = String::from_utf8_lossy(&s_out.stdout);
     let s_lines: Vec<&str> = s_txt.lines().collect();
     assert_eq!(s_lines.len(), 3);
@@ -951,7 +1060,12 @@ fn test_mem_hex_only_bss_and_ascii_framing() {
 
     // 1. Default hex-only: NO ASCII gutter!
     let m1 = fx.run_ws(&["mem", "0x404000", "32"]);
-    assert_eq!(exit_code(&m1), 0, "stderr: {}", String::from_utf8_lossy(&m1.stderr));
+    assert_eq!(
+        exit_code(&m1),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&m1.stderr)
+    );
     let m1_txt = String::from_utf8_lossy(&m1.stdout);
     assert!(m1_txt.contains("0x00404000: 68 65 6c 6c 6f 0a"));
     // Must NOT contain raw ASCII string "hello" or "IGNORE" without --ascii!
@@ -983,7 +1097,12 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
 
     // 2. `lyse status <job_id>` reads from `pub/jobs.db` without daemon!
     let st_job = fx.run_ws(&["status", &fx.job_in_db.to_string()]);
-    assert_eq!(exit_code(&st_job), 0, "stderr: {}", String::from_utf8_lossy(&st_job.stderr));
+    assert_eq!(
+        exit_code(&st_job),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&st_job.stderr)
+    );
     let st_txt = String::from_utf8_lossy(&st_job.stdout);
     assert!(st_txt.contains("state=done"));
     assert!(st_txt.contains("kind=index_t0_t1"));
@@ -1012,10 +1131,22 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
     let open_job = JobId::from_parts(1_765_000_001_000, [0x11u8; 10]).unwrap();
     let claim_job = JobId::from_parts(1_765_000_002_000, [0x22u8; 10]).unwrap();
     let check_jobs = [
-        (JobId::from_parts(1_765_000_003_000, [0x31u8; 10]).unwrap(), 0u64),
-        (JobId::from_parts(1_765_000_003_001, [0x32u8; 10]).unwrap(), 4u64),
-        (JobId::from_parts(1_765_000_003_002, [0x33u8; 10]).unwrap(), 10u64),
-        (JobId::from_parts(1_765_000_003_003, [0x34u8; 10]).unwrap(), 11u64),
+        (
+            JobId::from_parts(1_765_000_003_000, [0x31u8; 10]).unwrap(),
+            0u64,
+        ),
+        (
+            JobId::from_parts(1_765_000_003_001, [0x32u8; 10]).unwrap(),
+            4u64,
+        ),
+        (
+            JobId::from_parts(1_765_000_003_002, [0x33u8; 10]).unwrap(),
+            10u64,
+        ),
+        (
+            JobId::from_parts(1_765_000_003_003, [0x34u8; 10]).unwrap(),
+            11u64,
+        ),
     ];
     let live_job = JobId::from_parts(1_765_000_004_000, [0x44u8; 10]).unwrap();
 
@@ -1127,11 +1258,19 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
         .args(["open", sample_file.to_str().unwrap()])
         .output()
         .unwrap();
-    assert_eq!(exit_code(&open_ok), 0, "stderr: {}", String::from_utf8_lossy(&open_ok.stderr));
+    assert_eq!(
+        exit_code(&open_ok),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&open_ok.stderr)
+    );
     let open_stdout = String::from_utf8_lossy(&open_ok.stdout);
     assert!(open_stdout.contains(&open_job.to_string()));
     assert!(open_stdout.contains("# lyse "));
-    assert_eq!(received_open_bytes.lock().unwrap().as_slice(), sample_payload);
+    assert_eq!(
+        received_open_bytes.lock().unwrap().as_slice(),
+        sample_payload
+    );
 
     // Execute Claim
     let claim_ok = fx.run_ws(&[
@@ -1143,7 +1282,12 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
         "--base-rev",
         "3",
     ]);
-    assert_eq!(exit_code(&claim_ok), 0, "stderr: {}", String::from_utf8_lossy(&claim_ok.stderr));
+    assert_eq!(
+        exit_code(&claim_ok),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&claim_ok.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&claim_ok.stdout).trim(),
         claim_job.to_string()
@@ -1173,7 +1317,12 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
     server.join().unwrap();
 
     // Ensure dummy unused imports stay clean
-    let _ = (sha256(b""), UnixStream::pair, ErrorCode::Internal, TypedError::new(ErrorCode::Internal, 0));
+    let _ = (
+        sha256(b""),
+        UnixStream::pair,
+        ErrorCode::Internal,
+        TypedError::new(ErrorCode::Internal, 0),
+    );
 }
 
 #[test]
@@ -1204,7 +1353,10 @@ fn test_inv_cli_1_direct_dependencies() {
         ],
         "INV-CLI-1 requires exact 5 direct dependencies"
     );
-    assert!(!text.contains("bundled"), "INV-CLI-1 forbids bundled SQLite");
+    assert!(
+        !text.contains("bundled"),
+        "INV-CLI-1 forbids bundled SQLite"
+    );
 }
 
 #[test]
@@ -1339,14 +1491,24 @@ fn test_trust_store_schema_native_interop() {
 
     // 1. `lyse view att@1` verifies Ed25519 signature directly on integer att_id.
     let att_out = fx.run_ws(&["view", "att@1"]);
-    assert_eq!(exit_code(&att_out), 0, "stderr: {}", String::from_utf8_lossy(&att_out.stderr));
+    assert_eq!(
+        exit_code(&att_out),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&att_out.stderr)
+    );
     let att_txt = String::from_utf8_lossy(&att_out.stdout);
     assert!(att_txt.contains("att_id=att@1"));
     assert!(att_txt.contains("signature=verified"));
 
     // 2. `lyse view claim@1 --verify` reads framed impl source from `claim_impl` and verifies signature.
     let cl_out = fx.run_ws(&["view", "claim@1", "--verify"]);
-    assert_eq!(exit_code(&cl_out), 0, "stderr: {}", String::from_utf8_lossy(&cl_out.stderr));
+    assert_eq!(
+        exit_code(&cl_out),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&cl_out.stderr)
+    );
     let cl_txt = String::from_utf8_lossy(&cl_out.stdout);
     assert!(cl_txt.contains("<<lyse:untrusted kind=claim-impl "));
     assert!(cl_txt.contains("\\x3c\\x3clyse:end"));
@@ -1354,7 +1516,12 @@ fn test_trust_store_schema_native_interop() {
 
     // 3. `lyse status --verify` joins on `claim.id` and verifies the attestation.
     let st_out = fx.run_ws(&["status", "--verify"]);
-    assert_eq!(exit_code(&st_out), 0, "stderr: {}", String::from_utf8_lossy(&st_out.stderr));
+    assert_eq!(
+        exit_code(&st_out),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&st_out.stderr)
+    );
     assert!(String::from_utf8_lossy(&st_out.stdout).contains("attestations_verified=1"));
 
     // 4. `lyse q` on claims.claim returns safe handle only, denies claim_impl, and verifies integer att_id.
@@ -1368,8 +1535,17 @@ fn test_trust_store_schema_native_interop() {
     assert_eq!(exit_code(&q_impl), 2);
     assert!(q_impl.stdout.is_empty());
 
-    let q_ver = fx.run_ws(&["q", "SELECT att_id, verdict FROM claims.\"check\"", "--verify"]);
-    assert_eq!(exit_code(&q_ver), 0, "stderr: {}", String::from_utf8_lossy(&q_ver.stderr));
+    let q_ver = fx.run_ws(&[
+        "q",
+        "SELECT att_id, verdict FROM claims.\"check\"",
+        "--verify",
+    ]);
+    assert_eq!(
+        exit_code(&q_ver),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&q_ver.stderr)
+    );
 }
 
 /// One scripted `lyse check --wait` exchange with the mock `lysed`.
@@ -1382,7 +1558,10 @@ struct CheckExchange {
 }
 
 /// Serve `Check` + one `JobStatus` poll per exchange, in order.
-fn serve_check_exchanges(listener: UnixListener, exchanges: Vec<CheckExchange>) -> thread::JoinHandle<()> {
+fn serve_check_exchanges(
+    listener: UnixListener,
+    exchanges: Vec<CheckExchange>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         for (n, ex) in exchanges.into_iter().enumerate() {
             let job_id = JobId::from_parts(1_765_100_000_000 + n as u64, [0x5au8; 10]).unwrap();
@@ -1493,22 +1672,77 @@ fn test_check_wait_reads_only_attested_rows_of_requested_mode() {
     // (args, exchange, expected exit, expected stdout fragment)
     let cases: Vec<(&[&str], CheckExchange, i32, &str)> = vec![
         // Single-UID: trust signs nothing and reports `unsupported`.
-        (&["check", "1", "--mode", "bytes", "--wait"], ex(1, CheckMode::Bytes, Some(4)), 4, "verdict=unsupported"),
+        (
+            &["check", "1", "--mode", "bytes", "--wait"],
+            ex(1, CheckMode::Bytes, Some(4)),
+            4,
+            "verdict=unsupported",
+        ),
         // Even if the daemon claims `pass`, a `mech` row is not an attestation.
-        (&["check", "1", "--mode", "bytes", "--wait"], ex(1, CheckMode::Bytes, Some(0)), 4, "verdict=unsupported"),
-        (&["check", "1", "--mode", "bytes", "--wait"], ex(1, CheckMode::Bytes, None), 4, "verdict=unsupported"),
+        (
+            &["check", "1", "--mode", "bytes", "--wait"],
+            ex(1, CheckMode::Bytes, Some(0)),
+            4,
+            "verdict=unsupported",
+        ),
+        (
+            &["check", "1", "--mode", "bytes", "--wait"],
+            ex(1, CheckMode::Bytes, None),
+            4,
+            "verdict=unsupported",
+        ),
         // `bytes` must not read the `equiv` row, nor the stale `bytes` row.
-        (&["check", "2", "--mode", "bytes", "--wait"], ex(2, CheckMode::Bytes, Some(0)), 4, "verdict=unsupported"),
-        (&["check", "2", "--mode", "bytes", "--wait"], ex(2, CheckMode::Bytes, None), 4, "verdict=unsupported"),
+        (
+            &["check", "2", "--mode", "bytes", "--wait"],
+            ex(2, CheckMode::Bytes, Some(0)),
+            4,
+            "verdict=unsupported",
+        ),
+        (
+            &["check", "2", "--mode", "bytes", "--wait"],
+            ex(2, CheckMode::Bytes, None),
+            4,
+            "verdict=unsupported",
+        ),
         // Positive control: the fresh attested `equiv` row is used.
-        (&["check", "2", "--mode", "equiv", "--wait"], ex(2, CheckMode::Equiv, Some(0)), 0, "att@7 verdict=pass"),
+        (
+            &["check", "2", "--mode", "equiv", "--wait"],
+            ex(2, CheckMode::Equiv, Some(0)),
+            0,
+            "att@7 verdict=pass",
+        ),
         // `bytes` reads its own fail row, not the later `equiv` pass.
-        (&["check", "3", "--mode", "bytes", "--wait"], ex(3, CheckMode::Bytes, Some(10)), 10, "att@8 verdict=fail"),
-        (&["check", "3", "--mode", "bytes", "--wait"], ex(3, CheckMode::Bytes, None), 10, "fail_observable=return_value"),
+        (
+            &["check", "3", "--mode", "bytes", "--wait"],
+            ex(3, CheckMode::Bytes, Some(10)),
+            10,
+            "att@8 verdict=fail",
+        ),
+        (
+            &["check", "3", "--mode", "bytes", "--wait"],
+            ex(3, CheckMode::Bytes, None),
+            10,
+            "fail_observable=return_value",
+        ),
         // Daemon verdict disagrees with the only fresh row of this mode: no attestation for it.
-        (&["check", "3", "--mode", "bytes", "--wait"], ex(3, CheckMode::Bytes, Some(0)), 4, "verdict=unsupported"),
-        (&["check", "3", "--mode", "equiv", "--wait"], ex(3, CheckMode::Equiv, Some(11)), 4, "verdict=unsupported"),
-        (&["check", "3", "--mode", "equiv", "--wait"], ex(3, CheckMode::Equiv, Some(0)), 0, "att@9 verdict=pass"),
+        (
+            &["check", "3", "--mode", "bytes", "--wait"],
+            ex(3, CheckMode::Bytes, Some(0)),
+            4,
+            "verdict=unsupported",
+        ),
+        (
+            &["check", "3", "--mode", "equiv", "--wait"],
+            ex(3, CheckMode::Equiv, Some(11)),
+            4,
+            "verdict=unsupported",
+        ),
+        (
+            &["check", "3", "--mode", "equiv", "--wait"],
+            ex(3, CheckMode::Equiv, Some(0)),
+            0,
+            "att@9 verdict=pass",
+        ),
         // A job that failed with E_UNSUPPORTED is `unsupported`, not a generic job failure.
         (
             &["check", "1", "--mode", "bytes", "--wait"],
@@ -1543,7 +1777,10 @@ fn test_check_wait_reads_only_attested_rows_of_requested_mode() {
             "case {n} {args:?}: stdout: {stdout} stderr: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(stdout.contains(needle), "case {n} {args:?}: stdout: {stdout}");
+        assert!(
+            stdout.contains(needle),
+            "case {n} {args:?}: stdout: {stdout}"
+        );
     }
 
     server.join().unwrap();

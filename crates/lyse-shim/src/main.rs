@@ -88,13 +88,11 @@ fn parse_cli_args() -> Result<Option<ShimConfig>, String> {
                 let v = args.next().ok_or_else(|| {
                     "E_INVALID_REQUEST: --timeout-secs requires an integer".to_string()
                 })?;
-                let secs: u64 = v.parse().map_err(|_| {
-                    format!("E_INVALID_REQUEST: invalid --timeout-secs '{v}'")
-                })?;
+                let secs: u64 = v
+                    .parse()
+                    .map_err(|_| format!("E_INVALID_REQUEST: invalid --timeout-secs '{v}'"))?;
                 if !(1..=600).contains(&secs) {
-                    return Err(
-                        "E_INVALID_REQUEST: --timeout-secs must be in 1..=600".to_string()
-                    );
+                    return Err("E_INVALID_REQUEST: --timeout-secs must be in 1..=600".to_string());
                 }
                 timeout = Duration::from_secs(secs);
             }
@@ -102,9 +100,9 @@ fn parse_cli_args() -> Result<Option<ShimConfig>, String> {
                 let v = args.next().ok_or_else(|| {
                     "E_INVALID_REQUEST: --max-output-bytes requires an integer".to_string()
                 })?;
-                let bytes: usize = v.parse().map_err(|_| {
-                    format!("E_INVALID_REQUEST: invalid --max-output-bytes '{v}'")
-                })?;
+                let bytes: usize = v
+                    .parse()
+                    .map_err(|_| format!("E_INVALID_REQUEST: invalid --max-output-bytes '{v}'"))?;
                 if !(256..=1_048_576).contains(&bytes) {
                     return Err(
                         "E_INVALID_REQUEST: --max-output-bytes must be in 256..=1048576"

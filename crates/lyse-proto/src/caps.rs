@@ -29,7 +29,9 @@ impl fmt::Display for CapsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidHeader => f.write_str("invalid caps.tsv header"),
-            Self::InvalidRowColumnCount(n) => write!(f, "expected 7 tab-separated columns, got {n}"),
+            Self::InvalidRowColumnCount(n) => {
+                write!(f, "expected 7 tab-separated columns, got {n}")
+            }
             Self::InvalidHost(s) => write!(f, "unknown host_os_isa: {s}"),
             Self::InvalidGuest(s) => write!(f, "unknown guest_os_isa: {s}"),
             Self::InvalidTarget(s) => write!(f, "unknown target_format_isa: {s}"),

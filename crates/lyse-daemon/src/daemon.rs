@@ -38,8 +38,8 @@ use lyse_proto::wire::{
 use crate::claims_reader::{load_claims_overlay, lookup_claim_target, wait_for_claims_seq};
 use crate::facts::{DEFAULT_FACTS_PUBLISH_INTERVAL, WorkspaceStore};
 use crate::jobs::{
-    DEFAULT_JOBS_PUBLISH_INTERVAL, JobPayload, JobStore, PRIORITY_BACKGROUND,
-    PRIORITY_INTERACTIVE, QueuedJob,
+    DEFAULT_JOBS_PUBLISH_INTERVAL, JobPayload, JobStore, PRIORITY_BACKGROUND, PRIORITY_INTERACTIVE,
+    QueuedJob,
 };
 use crate::samples::{DEFAULT_MAX_SAMPLE_BYTES, SampleStore};
 use crate::util::{ensure_dir_mode, fill_random, is_regular_file_fd, poll_listener_readable};
@@ -301,10 +301,7 @@ pub struct LyseDaemon {
 
 impl LyseDaemon {
     /// Start `lysed` by binding `config.sock_path` (`0660`).
-    pub fn start(
-        config: DaemonConfig,
-        transport: Arc<dyn Zone2ATransport>,
-    ) -> io::Result<Self> {
+    pub fn start(config: DaemonConfig, transport: Arc<dyn Zone2ATransport>) -> io::Result<Self> {
         if let Some(parent) = config.sock_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -807,7 +804,9 @@ fn dispatch_request(
         }
 
         // Answered by `run_trace_request` on the connection thread; never reaches here.
-        DaemonRequest::RunTrace(_) => DaemonResponse::Error(TypedError::new(ErrorCode::Internal, 9)),
+        DaemonRequest::RunTrace(_) => {
+            DaemonResponse::Error(TypedError::new(ErrorCode::Internal, 9))
+        }
 
         // Answered by `run_transfer_claims_request` on the connection thread; never reaches here.
         DaemonRequest::TransferClaims { .. } => {
@@ -884,9 +883,7 @@ fn dispatch_request(
                 }
             };
 
-            if !coalesced
-                && let Ok(mut map) = shared.pending_open_fds.lock()
-            {
+            if !coalesced && let Ok(mut map) = shared.pending_open_fds.lock() {
                 map.insert(job_id, fd);
             }
             shared.wake_workers();
@@ -1724,8 +1721,8 @@ fn run_check(
         wait_for_claims_seq(&claims_db, committed_seq, shared.config.claims_sync_timeout)
             .map_err(|_| TypedError::new(ErrorCode::Internal, 151))?;
 
-    if let Some((slice_sha256, _, _)) = claim_target
-        .or_else(|| lookup_claim_target(&claims_db, claim_id).ok().flatten())
+    if let Some((slice_sha256, _, _)) =
+        claim_target.or_else(|| lookup_claim_target(&claims_db, claim_id).ok().flatten())
         && shared.workspace_exists_on_disk(slice_sha256)
     {
         let ws_arc = shared.get_or_open_workspace(slice_sha256)?;
@@ -1736,12 +1733,8 @@ fn run_check(
         let (overlay_seq, overlay) =
             load_claims_overlay_checked(&claims_db, &slice_sha256, dm, 153)?;
         let effective_seq = overlay_seq.max(observed_seq).max(ws.current_claims_seq());
-        ws.sync_claims_seq_and_publish(
-            &overlay,
-            effective_seq,
-            shared.transport.isolation_tier(),
-        )
-        .map_err(|_| TypedError::new(ErrorCode::Internal, 154))?;
+        ws.sync_claims_seq_and_publish(&overlay, effective_seq, shared.transport.isolation_tier())
+            .map_err(|_| TypedError::new(ErrorCode::Internal, 154))?;
     }
 
     // Encode §3.8 check exit code in `result_id` for `lyse check --wait` fallback.
@@ -1911,7 +1904,8 @@ mod run_trace_tests {
 
     fn job_rows(state: &Path) -> i64 {
         let conn = rusqlite::Connection::open(state.join("daemon/jobs.db")).unwrap();
-        conn.query_row("SELECT COUNT(*) FROM job", [], |r| r.get(0)).unwrap()
+        conn.query_row("SELECT COUNT(*) FROM job", [], |r| r.get(0))
+            .unwrap()
     }
 
     #[test]
@@ -1930,8 +1924,9 @@ mod run_trace_tests {
         cfg.zone3 = Some(Arc::new(Zone3Service::new(vec![backend.clone()])));
         let daemon = LyseDaemon::start(cfg, Arc::new(StubZone2A)).unwrap();
 
-        let caps = CapabilityMatrix::from_tsv(&fs::read_to_string(state.join("pub/caps.tsv")).unwrap())
-            .unwrap();
+        let caps =
+            CapabilityMatrix::from_tsv(&fs::read_to_string(state.join("pub/caps.tsv")).unwrap())
+                .unwrap();
         let host = current_host_os_isa().unwrap();
         let run_cell = caps.lookup(CapabilityKey {
             host,
@@ -1989,8 +1984,9 @@ mod run_trace_tests {
         cfg.enable_background_t3 = false;
         let daemon = LyseDaemon::start(cfg, Arc::new(StubZone2A)).unwrap();
 
-        let caps = CapabilityMatrix::from_tsv(&fs::read_to_string(state.join("pub/caps.tsv")).unwrap())
-            .unwrap();
+        let caps =
+            CapabilityMatrix::from_tsv(&fs::read_to_string(state.join("pub/caps.tsv")).unwrap())
+                .unwrap();
         assert!(
             caps.iter()
                 .filter(|(k, _)| k.op == Operation::Run)
@@ -2123,7 +2119,9 @@ mod run_trace_tests {
         let daemon = LyseDaemon::start(cfg, Arc::new(StubZone2A)).unwrap();
 
         let mut stream = UnixStream::connect(daemon.sock_path()).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         write_frame(
             &mut stream,
             &DaemonRequest::TransferClaims {

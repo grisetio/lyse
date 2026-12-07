@@ -384,7 +384,9 @@ pub struct TypedVerdict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonRequest {
     /// Sample FD is passed alongside via `SCM_RIGHTS` (§3.6).
-    Open { expected_size: u64 },
+    Open {
+        expected_size: u64,
+    },
     ViewMiss {
         slice_sha256: SliceSha256,
         entry_va: u64,
@@ -415,7 +417,9 @@ pub enum DaemonRequest {
         slice_sha256: SliceSha256,
         entry_va: u64,
     },
-    JobStatus { job_id: JobId },
+    JobStatus {
+        job_id: JobId,
+    },
     /// Wave 2 Zone 3 scripted trace (`lyse run`, §5.7). Answered with [`RunTraceResponse`].
     RunTrace(Zone3TraceRequest),
     /// Wave 2 `fn_content_hash` claim transfer (`lyse claim transfer`, §4.3).
@@ -1536,9 +1540,7 @@ impl WireCodec for DaemonResponse {
                 }
                 let mut reasons = Vec::with_capacity(count);
                 for _ in 0..count {
-                    reasons.push(
-                        DegradedReason::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?,
-                    );
+                    reasons.push(DegradedReason::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?);
                 }
                 Ok(Self::Unsupported { reasons })
             }
@@ -2172,8 +2174,7 @@ impl WireCodec for WorkerResponse {
     fn decode_body(dec: &mut Decoder<'_>) -> Result<Self, WireError> {
         match dec.u8()? {
             1 => {
-                let format =
-                    TargetFormatIsa::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
+                let format = TargetFormatIsa::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
                 let count = dec.u32()? as usize;
                 if count > MAX_SLICES_PER_BINARY {
                     return Err(WireError::SizeLimitExceeded);
@@ -2189,8 +2190,7 @@ impl WireCodec for WorkerResponse {
                 Ok(Self::SliceTable { format, slices })
             }
             2 => {
-                let format =
-                    TargetFormatIsa::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
+                let format = TargetFormatIsa::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
 
                 let seg_count = dec.u32()? as usize;
                 if seg_count > MAX_SEGS {
@@ -2377,9 +2377,8 @@ impl WireCodec for WorkerResponse {
                 }
                 let mut assumptions = Vec::with_capacity(acount);
                 for _ in 0..acount {
-                    assumptions.push(
-                        AssumptionCode::from_u16(dec.u16()?).ok_or(WireError::InvalidEnum)?,
-                    );
+                    assumptions
+                        .push(AssumptionCode::from_u16(dec.u16()?).ok_or(WireError::InvalidEnum)?);
                 }
                 for pair in assumptions.windows(2) {
                     if pair[0] >= pair[1] {
@@ -2588,7 +2587,9 @@ impl TraceScript {
             }
         }
         for p in &self.mem_probes {
-            if p.len == 0 || p.len > MAX_TRACE_MEM_PROBE_LEN || p.va.checked_add(u64::from(p.len)).is_none()
+            if p.len == 0
+                || p.len > MAX_TRACE_MEM_PROBE_LEN
+                || p.va.checked_add(u64::from(p.len)).is_none()
             {
                 return Err(WireError::InvalidField);
             }
@@ -3149,9 +3150,7 @@ impl WireCodec for RunTraceResponse {
                 let count = get_count(dec, MAX_DEGRADED_REASONS)?;
                 let mut reasons = Vec::with_capacity(count);
                 for _ in 0..count {
-                    reasons.push(
-                        DegradedReason::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?,
-                    );
+                    reasons.push(DegradedReason::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?);
                 }
                 Ok(Self::Unsupported { reasons })
             }
@@ -3312,7 +3311,9 @@ fn put_transfer_claims_response(enc: &mut Encoder, resp: &TransferClaimsResponse
     enc.put_u32(resp.skipped_invalid_hash);
 }
 
-fn get_transfer_claims_response(dec: &mut Decoder<'_>) -> Result<TransferClaimsResponse, WireError> {
+fn get_transfer_claims_response(
+    dec: &mut Decoder<'_>,
+) -> Result<TransferClaimsResponse, WireError> {
     Ok(TransferClaimsResponse {
         src_slice_sha256: SliceSha256::from_bytes(dec.fixed::<32>()?),
         dst_slice_sha256: SliceSha256::from_bytes(dec.fixed::<32>()?),
@@ -3375,9 +3376,7 @@ impl WireCodec for TransferClaimsDaemonResponse {
                 let count = get_count(dec, MAX_DEGRADED_REASONS)?;
                 let mut reasons = Vec::with_capacity(count);
                 for _ in 0..count {
-                    reasons.push(
-                        DegradedReason::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?,
-                    );
+                    reasons.push(DegradedReason::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?);
                 }
                 Ok(Self::Unsupported { reasons })
             }
@@ -3796,7 +3795,10 @@ mod tests {
                 fp_simd_insns: 0,
                 unstubbed_calls: 0,
                 budget_exhausted: false,
-                assumptions: vec![AssumptionCode::BoundedCorpus, AssumptionCode::NoFloatingPoint],
+                assumptions: vec![
+                    AssumptionCode::BoundedCorpus,
+                    AssumptionCode::NoFloatingPoint,
+                ],
                 verdict: Verdict::Pass,
                 fail_feedback: None,
             }),
@@ -3904,10 +3906,16 @@ mod zone3_trace_tests {
     fn script() -> TraceScript {
         TraceScript {
             stop_on_entry: true,
-            breakpoints: vec![TraceBreakpoint { va: 0x401000 }, TraceBreakpoint { va: 0x401200 }],
+            breakpoints: vec![
+                TraceBreakpoint { va: 0x401000 },
+                TraceBreakpoint { va: 0x401200 },
+            ],
             max_stops: 8,
             max_wall_ms: 5_000,
-            mem_probes: vec![TraceMemProbe { va: 0x601000, len: 16 }],
+            mem_probes: vec![TraceMemProbe {
+                va: 0x601000,
+                len: 16,
+            }],
             max_reg_snapshots: 4,
         }
     }
@@ -3962,7 +3970,10 @@ mod zone3_trace_tests {
         roundtrip(&RunTraceResponse::Unsupported {
             reasons: vec![DegradedReason::ProcessJailed],
         });
-        roundtrip(&RunTraceResponse::Error(TypedError::new(ErrorCode::Unsupported, 3)));
+        roundtrip(&RunTraceResponse::Error(TypedError::new(
+            ErrorCode::Unsupported,
+            3,
+        )));
         roundtrip(&summary());
     }
 
@@ -3984,7 +3995,10 @@ mod zone3_trace_tests {
         ] {
             let a = generic.encode_frame().unwrap();
             assert_eq!(a, trace.encode_frame().unwrap());
-            assert_eq!(RunTraceResponse::decode_frame(&a, MAX_FRAME_LEN).unwrap(), trace);
+            assert_eq!(
+                RunTraceResponse::decode_frame(&a, MAX_FRAME_LEN).unwrap(),
+                trace
+            );
             assert_eq!(RunTraceResponse::from(generic), trace);
         }
         // Job replies never decode as a trace reply.
@@ -4061,7 +4075,10 @@ mod zone3_trace_tests {
         s.mem_probes[0].len = MAX_TRACE_MEM_PROBE_LEN + 1;
         assert!(s.validate().is_err());
         let mut s = script();
-        s.mem_probes[0] = TraceMemProbe { va: u64::MAX, len: 2 };
+        s.mem_probes[0] = TraceMemProbe {
+            va: u64::MAX,
+            len: 2,
+        };
         assert!(s.validate().is_err());
         let mut s = script();
         s.breakpoints = (0..=MAX_TRACE_BREAKPOINTS as u64)
@@ -4072,7 +4089,10 @@ mod zone3_trace_tests {
             stop_on_entry: false,
             ..TraceScript::default()
         };
-        assert!(s.validate().is_err(), "a script that can never stop is rejected");
+        assert!(
+            s.validate().is_err(),
+            "a script that can never stop is rejected"
+        );
 
         // A hostile frame with a breakpoint count above the cap is rejected before allocation.
         let req = Zone3TraceRequest {

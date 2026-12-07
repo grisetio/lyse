@@ -18,9 +18,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use lyse_proto::claim::{
-    ClaimCandidate, ClaimKind, ClaimTier, select_winning_claim,
-};
+use lyse_proto::claim::{ClaimCandidate, ClaimKind, ClaimTier, select_winning_claim};
 use lyse_proto::id::{FnContentHash, FnHashAlg, FnId, Sha256};
 use lyse_proto::wire::{
     ErrorCode, TransferClaimsRequest, TransferClaimsResponse, TransferFnEntry, TypedError,

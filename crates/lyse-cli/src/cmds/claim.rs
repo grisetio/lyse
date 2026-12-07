@@ -20,14 +20,15 @@ use lyse_proto::wire::{
 };
 
 use crate::cmds::{parse_claim_id_u64, parse_hex_va, parse_timeout_secs};
-use crate::daemon::{
-    DEFAULT_WAIT_TIMEOUT_SECS, send_request, send_transfer_claims, wait_for_job,
-};
+use crate::daemon::{DEFAULT_WAIT_TIMEOUT_SECS, send_request, send_transfer_claims, wait_for_job};
 use crate::db::WorkspaceSnapshot;
 use crate::env::LyseEnv;
 use crate::error::CliError;
 
-pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Result<ExitCode, CliError> {
+pub fn execute(
+    parser: &mut lexopt::Parser,
+    ws_flag: &mut Option<String>,
+) -> Result<ExitCode, CliError> {
     let mut retract_id: Option<u64> = None;
     let mut from_slice: Option<String> = None;
     let mut to_slice: Option<String> = None;
@@ -267,9 +268,8 @@ pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Res
             // or `lyse claim const 0x401000 4:deadbeef`
             // or `lyse claim const 0x401000 0x401000:4:deadbeef`.
             let (va, const_str) = if positional.len() == 2 && positional[1].contains(':') {
-                let parsed = parse_and_validate_const(&positional[1]).map_err(|e| {
-                    CliError::usage(format!("E_VALIDATION_FAILED: {e}"))
-                })?;
+                let parsed = parse_and_validate_const(&positional[1])
+                    .map_err(|e| CliError::usage(format!("E_VALIDATION_FAILED: {e}")))?;
                 return finish_claim_submit(
                     &env,
                     parsed.va,
@@ -427,7 +427,9 @@ fn dispatch_claim_request(
                             Err(CliError::job_failed(format!("job {job_id} failed")))
                         }
                     }
-                    _ => Err(CliError::internal("E_INTERNAL: non-terminal state after wait")),
+                    _ => Err(CliError::internal(
+                        "E_INTERNAL: non-terminal state after wait",
+                    )),
                 }
             } else {
                 Ok(ExitCode::Success)
@@ -435,7 +437,10 @@ fn dispatch_claim_request(
         }
         DaemonResponse::Unsupported { reasons } => {
             let rs: Vec<&str> = reasons.iter().map(|r| r.as_str()).collect();
-            Err(CliError::unsupported(format!("E_UNSUPPORTED({})", rs.join(","))))
+            Err(CliError::unsupported(format!(
+                "E_UNSUPPORTED({})",
+                rs.join(",")
+            )))
         }
         DaemonResponse::Error(err) => Err(CliError::from_typed_error(err)),
         DaemonResponse::JobStatus { .. } => Err(CliError::internal(

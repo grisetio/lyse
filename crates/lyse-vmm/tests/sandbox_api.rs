@@ -179,7 +179,10 @@ fn live_libkrun_sandbox_launch_and_prove_when_configured() {
     });
 
     let proof = sandbox.prove().expect("prove() must succeed");
-    assert!(proof.is_strict_complete(), "expected complete strict proof: {proof}");
+    assert!(
+        proof.is_strict_complete(),
+        "expected complete strict proof: {proof}"
+    );
 
     let spec = VmSpec {
         zone: VmZone::Zone2A,
@@ -215,7 +218,10 @@ fn live_libkrun_sandbox_launch_and_prove_when_configured() {
         stderr.read_to_string(&mut err_str).unwrap();
     }
     let status = handle.wait().expect("wait() must succeed");
-    assert!(status.success(), "VM exited with {status}\nstderr:\n{err_str}\nstdout:\n{out_str}");
+    assert!(
+        status.success(),
+        "VM exited with {status}\nstderr:\n{err_str}\nstdout:\n{out_str}"
+    );
     let _ = responder.join();
     assert!(err_str.contains("LYSE_HOST_CONFINEMENT_DONE failures=0"));
     assert!(out_str.contains("LYSE_SPIKE_BOOT_OK pid=1"));

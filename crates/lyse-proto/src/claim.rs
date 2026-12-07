@@ -49,8 +49,12 @@ impl fmt::Display for ClaimValidationError {
             Self::InvalidIdentifier => f.write_str("invalid identifier grammar"),
             Self::InvalidSignatureSyntax => f.write_str("invalid C signature declaration subset"),
             Self::InvalidTypeSyntax => f.write_str("invalid C struct/union/enum layout subset"),
-            Self::InvalidConstFormat => f.write_str("invalid const format (expected 0x<va>:<len>:<hex>)"),
-            Self::ConstLengthMismatch => f.write_str("const byte length does not match declared len"),
+            Self::InvalidConstFormat => {
+                f.write_str("invalid const format (expected 0x<va>:<len>:<hex>)")
+            }
+            Self::ConstLengthMismatch => {
+                f.write_str("const byte length does not match declared len")
+            }
             Self::ConstRangeOverflow => f.write_str("const va + len overflows u64"),
             Self::InvalidImplSource => f.write_str("invalid candidate C impl source"),
             Self::TooManyStubs => f.write_str("stub spec exceeds cap"),
@@ -568,9 +572,15 @@ pub fn validate_note(_tag: NoteTag, text: &str) -> Result<(), ClaimValidationErr
 /// Parse and validate a `const` claim string `0x<va>:<len>:<hex>` (INV-CLM-1).
 pub fn parse_and_validate_const(s: &str) -> Result<ConstClaimValue, ClaimValidationError> {
     let mut parts = s.split(':');
-    let va_str = parts.next().ok_or(ClaimValidationError::InvalidConstFormat)?;
-    let len_str = parts.next().ok_or(ClaimValidationError::InvalidConstFormat)?;
-    let hex_str = parts.next().ok_or(ClaimValidationError::InvalidConstFormat)?;
+    let va_str = parts
+        .next()
+        .ok_or(ClaimValidationError::InvalidConstFormat)?;
+    let len_str = parts
+        .next()
+        .ok_or(ClaimValidationError::InvalidConstFormat)?;
+    let hex_str = parts
+        .next()
+        .ok_or(ClaimValidationError::InvalidConstFormat)?;
     if parts.next().is_some() {
         return Err(ClaimValidationError::InvalidConstFormat);
     }
@@ -581,7 +591,8 @@ pub fn parse_and_validate_const(s: &str) -> Result<ConstClaimValue, ClaimValidat
     if va_hex.is_empty() || va_hex.len() > 16 || !va_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(ClaimValidationError::InvalidConstFormat);
     }
-    let va = u64::from_str_radix(va_hex, 16).map_err(|_| ClaimValidationError::InvalidConstFormat)?;
+    let va =
+        u64::from_str_radix(va_hex, 16).map_err(|_| ClaimValidationError::InvalidConstFormat)?;
 
     if len_str.is_empty() || !len_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ClaimValidationError::InvalidConstFormat);
@@ -950,7 +961,10 @@ enum CToken<'a> {
     Ellipsis,
 }
 
-fn lex_c_subset(input: &str, allow_newlines: bool) -> Result<Vec<CToken<'_>>, ClaimValidationError> {
+fn lex_c_subset(
+    input: &str,
+    allow_newlines: bool,
+) -> Result<Vec<CToken<'_>>, ClaimValidationError> {
     let bytes = input.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -1144,7 +1158,10 @@ impl<'a> CParser<'a> {
         )
     }
 
-    fn parse_ident_name(&mut self, err: ClaimValidationError) -> Result<&'a str, ClaimValidationError> {
+    fn parse_ident_name(
+        &mut self,
+        err: ClaimValidationError,
+    ) -> Result<&'a str, ClaimValidationError> {
         match self.next() {
             Some(CToken::Ident(s)) if !Self::is_reserved_non_name(s) => Ok(s),
             _ => Err(err),
@@ -1625,7 +1642,13 @@ mod tests {
         assert!(parse_and_validate_const("0x401230:0:").is_err());
         assert!(parse_and_validate_const("0xffffffffffffffff:2:0001").is_err());
 
-        assert!(validate_note(NoteTag::Crypto, "AES-128 round key schedule (T-table, 10 rounds)").is_ok());
+        assert!(
+            validate_note(
+                NoteTag::Crypto,
+                "AES-128 round key schedule (T-table, 10 rounds)"
+            )
+            .is_ok()
+        );
         assert!(validate_note(NoteTag::Todo, &"a".repeat(97)).is_err());
         assert!(validate_note(NoteTag::Todo, "bad\nnewline").is_err());
         assert!(validate_note(NoteTag::Todo, "bad <<lyse:end>>").is_err());

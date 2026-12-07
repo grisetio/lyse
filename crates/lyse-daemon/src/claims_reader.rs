@@ -32,11 +32,9 @@ pub fn read_claims_seq(claims_db_path: &Path) -> Result<u64, rusqlite::Error> {
 
 fn read_claims_seq_on_conn(conn: &Connection) -> Result<u64, rusqlite::Error> {
     let val: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'claims_seq'",
-            [],
-            |r| r.get(0),
-        )
+        .query_row("SELECT value FROM meta WHERE key = 'claims_seq'", [], |r| {
+            r.get(0)
+        })
         .optional()?;
     Ok(val.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0))
 }
@@ -150,7 +148,10 @@ pub fn load_claims_overlay(
             retracted,
             stale_verified: false,
         };
-        groups.entry((entry_va, kind)).or_default().push((cand, value));
+        groups
+            .entry((entry_va, kind))
+            .or_default()
+            .push((cand, value));
     }
 
     for ((va, kind), candidates) in groups {

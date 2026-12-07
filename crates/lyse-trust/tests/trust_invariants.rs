@@ -18,9 +18,9 @@ use lyse_proto::attest::{
     Verdict, compute_check_spec_hash, compute_seed_commitment, derive_check_seed,
 };
 use lyse_proto::claim::{
-    ClaimTier, ClaimValue, ConstClaimValue, DomainParamType, ImplClaimValue,
-    InputParamDomain, NoteClaimValue, NoteTag, StubBehavior, StubEntry, StubTarget,
-    SubmittableClaimTier, claim_idempotency_key,
+    ClaimTier, ClaimValue, ConstClaimValue, DomainParamType, ImplClaimValue, InputParamDomain,
+    NoteClaimValue, NoteTag, StubBehavior, StubEntry, StubTarget, SubmittableClaimTier,
+    claim_idempotency_key,
 };
 use lyse_proto::hash::hex_encode;
 use lyse_proto::id::{BinarySha256, FnContentHash, FnHashAlg, FnId, Sha256, SliceId, SliceSha256};
@@ -157,7 +157,11 @@ fn setup_trust_env(
     let bin_hex = BinarySha256::digest(sample_bytes).as_sha256().to_hex();
     fs::write(samples_dir.join(&bin_hex), sample_bytes).unwrap();
     fs::write(trust_dir.join("vmlinux"), b"fake-linux-kernel-bytes").unwrap();
-    fs::write(trust_dir.join("verifier.img"), b"fake-verifier-rootfs-bytes").unwrap();
+    fs::write(
+        trust_dir.join("verifier.img"),
+        b"fake-verifier-rootfs-bytes",
+    )
+    .unwrap();
 
     let mut cfg = TrustConfig::with_uids(
         root.to_path_buf(),
@@ -241,10 +245,17 @@ fn inv_db_4_rollback_detected_refuses_writes_and_crash_ahead_recovers() {
 
     // Commit 1, save a backup copy of claims.db (+ WAL checkpointed into main db).
     let mut store = TrustStore::open(tmp.path(), secrets.clone(), Duration::ZERO).unwrap();
-    let mut engine = TrustEngine::new(store, cfg.clone(), Arc::clone(&runner) as Arc<dyn Zone2BRunner>);
+    let mut engine = TrustEngine::new(
+        store,
+        cfg.clone(),
+        Arc::clone(&runner) as Arc<dyn Zone2BRunner>,
+    );
 
     let r1 = engine.handle_trust_request(1002, submit_name_req(fn_id, slice, "fn_one", 0));
-    assert!(matches!(r1, TrustResponse::ClaimCommitted { claims_seq: 1, .. }));
+    assert!(matches!(
+        r1,
+        TrustResponse::ClaimCommitted { claims_seq: 1, .. }
+    ));
 
     // Snapshot the older DB state at seq=1 (via published rollback-journal snapshot).
     let backup_db = tmp.path().join("backup-seq1.db");
@@ -254,9 +265,15 @@ fn inv_db_4_rollback_detected_refuses_writes_and_crash_ahead_recovers() {
 
     // Commit 2 and 3 so CHECKPOINT advances to seq=3.
     let r2 = engine.handle_trust_request(1002, submit_name_req(fn_id, slice, "fn_two", 1));
-    assert!(matches!(r2, TrustResponse::ClaimCommitted { claims_seq: 2, .. }));
+    assert!(matches!(
+        r2,
+        TrustResponse::ClaimCommitted { claims_seq: 2, .. }
+    ));
     let r3 = engine.handle_trust_request(1002, submit_name_req(fn_id, slice, "fn_three", 2));
-    assert!(matches!(r3, TrustResponse::ClaimCommitted { claims_seq: 3, .. }));
+    assert!(matches!(
+        r3,
+        TrustResponse::ClaimCommitted { claims_seq: 3, .. }
+    ));
 
     let cp_seq3 = CheckpointRecord::read_file(engine.store().checkpoint_path()).unwrap();
     assert_eq!(cp_seq3.seq, 3);
@@ -287,8 +304,11 @@ fn inv_db_4_rollback_detected_refuses_writes_and_crash_ahead_recovers() {
     let locked_store =
         TrustStore::open_allow_locked(tmp.path(), secrets.clone(), Duration::ZERO).unwrap();
     assert!(locked_store.is_rollback_locked());
-    let mut locked_engine =
-        TrustEngine::new(locked_store, cfg.clone(), Arc::clone(&runner) as Arc<dyn Zone2BRunner>);
+    let mut locked_engine = TrustEngine::new(
+        locked_store,
+        cfg.clone(),
+        Arc::clone(&runner) as Arc<dyn Zone2BRunner>,
+    );
     let resp =
         locked_engine.handle_trust_request(1002, submit_name_req(fn_id, slice, "fn_blocked", 1));
     match resp {
@@ -314,12 +334,8 @@ fn inv_db_4_rollback_detected_refuses_writes_and_crash_ahead_recovers() {
     assert_eq!(cp_after.head_hash, cp_seq3.head_hash);
 
     // Standalone verifier confirms chain + checkpoint integrity.
-    let ver = verify_database_chain(
-        &priv_db,
-        store.checkpoint_path(),
-        &secrets.verifying_key(),
-    )
-    .unwrap();
+    let ver =
+        verify_database_chain(&priv_db, store.checkpoint_path(), &secrets.verifying_key()).unwrap();
     assert_eq!(ver.db_head_seq, 3);
     assert_eq!(ver.checkpoint_seq, 3);
     assert!(!ver.recovered_ahead);
@@ -387,9 +403,7 @@ fn inv_db_1_and_2_concurrent_immutable_reader_during_200_publications() {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
             )
             .unwrap();
-            let qc: String = c
-                .query_row("PRAGMA quick_check", [], |r| r.get(0))
-                .unwrap();
+            let qc: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0)).unwrap();
             assert_eq!(qc, "ok");
             let _: i64 = c
                 .query_row("SELECT COUNT(*) FROM claim", [], |r| r.get(0))
@@ -699,7 +713,10 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
                 fail_feedback,
                 ..
             } => {
-                assert_eq!(attestation_id, 0, "must sign zero attestations in single-UID mode");
+                assert_eq!(
+                    attestation_id, 0,
+                    "must sign zero attestations in single-UID mode"
+                );
                 assert_eq!(verdict, Verdict::Unsupported);
                 assert!(fail_feedback.is_none());
             }
@@ -827,7 +844,8 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
         }
 
         // Human can retract via signed RetractAny.
-        let retract_sig = sign_human_retract(&loaded_sk, proposal_id, &stored_prop.claim.claim_hash);
+        let retract_sig =
+            sign_human_retract(&loaded_sk, proposal_id, &stored_prop.claim.claim_hash);
         assert!(matches!(
             engine.handle_human_request(
                 cur_uid,
@@ -939,7 +957,10 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
             verdict,
             ..
         } => {
-            assert_eq!(verdict, Verdict::Inconclusive(InconclusiveReason::LowCoverage));
+            assert_eq!(
+                verdict,
+                Verdict::Inconclusive(InconclusiveReason::LowCoverage)
+            );
             attestation_id
         }
         other => panic!("expected downgraded Inconclusive(LowCoverage), got {other:?}"),
@@ -949,12 +970,14 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
         ClaimTier::Evidenced
     );
     let low_att = engine.store().get_attestation(low_att_id).unwrap().unwrap();
-    assert!(verify_attestation(
-        &secrets.verifying_key(),
-        &low_att.payload_bytes,
-        &low_att.signature
-    )
-    .is_ok());
+    assert!(
+        verify_attestation(
+            &secrets.verifying_key(),
+            &low_att.payload_bytes,
+            &low_att.signature
+        )
+        .is_ok()
+    );
 
     // 2. Bogus Pass with fp_simd_insns > 0 -> downgraded to Inconclusive(FpSimd)!
     *mode_switch.lock().unwrap() = "fp_simd";
@@ -1037,7 +1060,14 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
         }
         other => panic!("expected Fail, got {other:?}"),
     }
-    assert!(engine.store().get_claim(claim_id).unwrap().unwrap().contradicted);
+    assert!(
+        engine
+            .store()
+            .get_claim(claim_id)
+            .unwrap()
+            .unwrap()
+            .contradicted
+    );
 
     // 7. Real Pass verdict -> signed, recorded, claim raised to Verified!
     *mode_switch.lock().unwrap() = "pass";
@@ -1064,7 +1094,11 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
     let stored_claim = engine.store().get_claim(claim_id).unwrap().unwrap();
     assert_eq!(stored_claim.tier, ClaimTier::Verified);
 
-    let pass_att = engine.store().get_attestation(pass_att_id).unwrap().unwrap();
+    let pass_att = engine
+        .store()
+        .get_attestation(pass_att_id)
+        .unwrap()
+        .unwrap();
     let decoded = verify_attestation(
         &secrets.verifying_key(),
         &pass_att.payload_bytes,
@@ -1128,24 +1162,101 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
     let vk = secrets.verifying_key();
     let sig = Signature::from_bytes(&pass_att.signature);
     let mutations: Vec<AttestationPayload> = vec![
-        { let mut p = decoded.clone(); p.key_id[0] ^= 1; p },
-        { let mut p = decoded.clone(); p.nonce[0] ^= 1; p },
-        { let mut p = decoded.clone(); p.binary_sha256 = BinarySha256::digest(b"x"); p },
-        { let mut p = decoded.clone(); p.slice_id = SliceId::MachO { cputype: 1, cpusubtype: 0 }; p },
-        { let mut p = decoded.clone(); p.entry_va += 4; p },
-        { let mut p = decoded.clone(); p.fn_content_hash.alg = FnHashAlg::RangeV1; p },
-        { let mut p = decoded.clone(); p.claim_hash = Sha256::digest(b"x"); p },
-        { let mut p = decoded.clone(); p.verifier_image_hash = Sha256::digest(b"x"); p },
-        { let mut p = decoded.clone(); p.sleigh_spec_hash = Sha256::digest(b"x"); p },
-        { let mut p = decoded.clone(); p.check_spec_hash = Sha256::digest(b"x"); p },
-        { let mut p = decoded.clone(); p.stub_spec_hash = Sha256::digest(b"x"); p },
-        { let mut p = decoded.clone(); p.input_domain_hash = Sha256::digest(b"x"); p },
-        { let mut p = decoded.clone(); p.seed_commitment = Sha256::digest(b"x"); p },
-        { let mut p = decoded.clone(); p.target_arch_abi.data_model = DataModel::Llp64; p },
-        { let mut p = decoded.clone(); p.isolation_tier = IsolationTier::ProcessJailedDegraded; p },
-        { let mut p = decoded.clone(); p.coverage.hit_blocks = 18; p },
-        { let mut p = decoded.clone(); p.assumptions.push(AssumptionCode::SingleThreaded); p.assumptions.sort(); p.assumptions.dedup(); p },
-        { let mut p = decoded.clone(); p.verdict = Verdict::Fail; p },
+        {
+            let mut p = decoded.clone();
+            p.key_id[0] ^= 1;
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.nonce[0] ^= 1;
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.binary_sha256 = BinarySha256::digest(b"x");
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.slice_id = SliceId::MachO {
+                cputype: 1,
+                cpusubtype: 0,
+            };
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.entry_va += 4;
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.fn_content_hash.alg = FnHashAlg::RangeV1;
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.claim_hash = Sha256::digest(b"x");
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.verifier_image_hash = Sha256::digest(b"x");
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.sleigh_spec_hash = Sha256::digest(b"x");
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.check_spec_hash = Sha256::digest(b"x");
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.stub_spec_hash = Sha256::digest(b"x");
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.input_domain_hash = Sha256::digest(b"x");
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.seed_commitment = Sha256::digest(b"x");
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.target_arch_abi.data_model = DataModel::Llp64;
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.isolation_tier = IsolationTier::ProcessJailedDegraded;
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.coverage.hit_blocks = 18;
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.assumptions.push(AssumptionCode::SingleThreaded);
+            p.assumptions.sort();
+            p.assumptions.dedup();
+            p
+        },
+        {
+            let mut p = decoded.clone();
+            p.verdict = Verdict::Fail;
+            p
+        },
     ];
     for (idx, mutated) in mutations.iter().enumerate() {
         let bytes = mutated.encode_signing_bytes().unwrap();
@@ -1252,8 +1363,15 @@ fn inv_clm_2_human_over_verified_and_failed_check_keeps_all_and_attestations_imm
     // Degraded tier automatically records AssumptionCode::ProcessJailedDegraded (INV-TIER-2).
     let att1_rec = engine.store().get_attestation(att1).unwrap().unwrap();
     let att1_payload = AttestationPayload::decode_signing_bytes(&att1_rec.payload_bytes).unwrap();
-    assert_eq!(att1_payload.isolation_tier, IsolationTier::ProcessJailedDegraded);
-    assert!(att1_payload.assumptions.contains(&AssumptionCode::ProcessJailedDegraded));
+    assert_eq!(
+        att1_payload.isolation_tier,
+        IsolationTier::ProcessJailedDegraded
+    );
+    assert!(
+        att1_payload
+            .assumptions
+            .contains(&AssumptionCode::ProcessJailedDegraded)
+    );
 
     // Also record a failed check on id1.
     *next_verdict.lock().unwrap() = Verdict::Fail;
@@ -1345,7 +1463,10 @@ fn inv_clm_2_human_over_verified_and_failed_check_keeps_all_and_attestations_imm
     let claim_count: i64 = pub_conn
         .query_row("SELECT COUNT(*) FROM claim", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(claim_count, 3, "Verified, proposed, and Human rows all remain visible");
+    assert_eq!(
+        claim_count, 3,
+        "Verified, proposed, and Human rows all remain visible"
+    );
 
     let att_count: i64 = pub_conn
         .query_row("SELECT COUNT(*) FROM attestation", [], |r| r.get(0))
@@ -1355,9 +1476,16 @@ fn inv_clm_2_human_over_verified_and_failed_check_keeps_all_and_attestations_imm
     assert!(engine.store().get_attestation(att2).unwrap().is_some());
 
     let check_count: i64 = pub_conn
-        .query_row("SELECT COUNT(*) FROM \"check\" WHERE claim_id = ?1", [id1 as i64], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM \"check\" WHERE claim_id = ?1",
+            [id1 as i64],
+            |r| r.get(0),
+        )
         .unwrap();
-    assert_eq!(check_count, 3, "mech check + pass check + fail check all remain visible");
+    assert_eq!(
+        check_count, 3,
+        "mech check + pass check + fail check all remain visible"
+    );
 }
 
 // ===========================================================================
@@ -1731,7 +1859,11 @@ sock.close()
     let _ = spawner_child.wait();
 
     // Also silence unused import if needed.
-    let _ = compute_check_spec_hash(CheckMode::Equiv, &EquivPolicy::default(), &ObservableKind::ALL);
+    let _ = compute_check_spec_hash(
+        CheckMode::Equiv,
+        &EquivPolicy::default(),
+        &ObservableKind::ALL,
+    );
     let _ = write_frame::<Vec<u8>, WorkerResponse>;
 }
 
@@ -1790,7 +1922,10 @@ fn inv_clm_1_impl_stored_only_in_claim_impl_and_check_holds_signed_attestation()
     };
 
     // 1. In published `claims.db`, `claim.value` has ONLY the safe handle and empty `value_blob`.
-    let pub_uri = format!("file:{}?mode=ro&immutable=1", engine.store().published_db_path().display());
+    let pub_uri = format!(
+        "file:{}?mode=ro&immutable=1",
+        engine.store().published_db_path().display()
+    );
     let pub_conn = Connection::open_with_flags(
         &pub_uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
@@ -1805,7 +1940,10 @@ fn inv_clm_1_impl_stored_only_in_claim_impl_and_check_holds_signed_attestation()
         .unwrap();
     assert_eq!(stored_val, format!("impl@{claim_id}#{expected_sha12}"));
     assert!(!stored_val.contains("<<lyse:"));
-    assert!(stored_blob.is_empty(), "claim.value_blob must not store raw impl source");
+    assert!(
+        stored_blob.is_empty(),
+        "claim.value_blob must not store raw impl source"
+    );
 
     // Raw source lives ONLY in `claim_impl`.
     let impl_src: String = pub_conn
@@ -1931,7 +2069,11 @@ fn s1_real_lyse_vmm_accepts_spawner_argv_and_trust_v2b_outside_trust_dir() {
         0o750
     );
     assert_eq!(
-        fs::metadata(store.trust_dir()).unwrap().permissions().mode() & 0o777,
+        fs::metadata(store.trust_dir())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
         0o700
     );
 
@@ -2026,8 +2168,8 @@ fn s1_real_lyse_vmm_accepts_spawner_argv_and_trust_v2b_outside_trust_dir() {
 
 #[test]
 fn s1_spawner_kill_vm_and_watchdog_timeout_destroy_runaway_children() {
-    use std::os::fd::AsFd;
     use lyse_proto::scm::send_with_fd;
+    use std::os::fd::AsFd;
 
     let tmp = TempDir::new("s1-kill-watchdog");
     let spawner_bin = env!("CARGO_BIN_EXE_lyse-trust-spawner");
@@ -2113,7 +2255,10 @@ fn s1_spawner_kill_vm_and_watchdog_timeout_destroy_runaway_children() {
         let pid: i32 = pid_str.trim().parse().expect("valid child pid");
         assert!(pid > 0);
         let alive = unsafe { libc::kill(pid, 0) } == 0;
-        assert!(!alive, "runaway child PID {pid} must be killed and reaped via KillVm");
+        assert!(
+            !alive,
+            "runaway child PID {pid} must be killed and reaped via KillVm"
+        );
 
         drop(runner);
         let _ = spawner_child.wait();
@@ -2174,7 +2319,10 @@ fn s1_spawner_kill_vm_and_watchdog_timeout_destroy_runaway_children() {
         while !pid_file.exists() && Instant::now() < start_deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(pid_file.exists(), "sleeper child must start and write pid_file");
+        assert!(
+            pid_file.exists(),
+            "sleeper child must start and write pid_file"
+        );
 
         // Do NOT send `KillVm`: verify the spawner's own watchdog kills & reaps it after ~1s!
         let kill_deadline = Instant::now() + Duration::from_secs(4);
@@ -2495,8 +2643,12 @@ fn s2_inv_id_3_recheck_updates_attested_fn_hash_and_first_check_uses_claimed_has
         Some(hash_v2)
     );
     let att2 = engine.store().get_attestation(att2_id).unwrap().unwrap();
-    let payload2 = verify_attestation(&secrets.verifying_key(), &att2.payload_bytes, &att2.signature)
-        .unwrap();
+    let payload2 = verify_attestation(
+        &secrets.verifying_key(),
+        &att2.payload_bytes,
+        &att2.signature,
+    )
+    .unwrap();
     assert_eq!(payload2.fn_content_hash, hash_v2);
 }
 
@@ -2542,7 +2694,13 @@ fn s4_non_authoritative_slice_map_cannot_block_zone2b_authoritative_report() {
     //    non-authoritative entry, upgrading it to `authoritative = true`!
     let nonce1 = [0x11u8; 32];
     store
-        .record_check_requested(nonce1, spoof_commit.claim_id, slice_real, CheckMode::Equiv, 1000)
+        .record_check_requested(
+            nonce1,
+            spoof_commit.claim_id,
+            slice_real,
+            CheckMode::Equiv,
+            1000,
+        )
         .unwrap();
     let payload1 = AttestationPayload {
         schema_version: lyse_proto::attest::ATTESTATION_SCHEMA_VERSION,
@@ -2959,7 +3117,10 @@ fn s14_has_dedicated_operator_uid_checks_all_agent_uids_and_group_membership() {
             .unwrap();
         assert!(is_uid_in_group(cur_uid, gname));
     }
-    assert!(!is_uid_in_group(cur_uid, "lyse-nonexistent-group-xyz-99999"));
+    assert!(!is_uid_in_group(
+        cur_uid,
+        "lyse-nonexistent-group-xyz-99999"
+    ));
 }
 
 // ===========================================================================
@@ -3846,7 +4007,12 @@ fn w2_transfer_unique_hash_downgrades_verified_and_human_without_copying_attesta
         }
     ));
     assert_eq!(
-        engine.store().get_claim(impl_claim_id).unwrap().unwrap().tier,
+        engine
+            .store()
+            .get_claim(impl_claim_id)
+            .unwrap()
+            .unwrap()
+            .tier,
         ClaimTier::Verified
     );
 
@@ -3881,7 +4047,12 @@ fn w2_transfer_unique_hash_downgrades_verified_and_human_without_copying_attesta
         other => panic!("expected ProposalConfirmed, got {other:?}"),
     };
     assert_eq!(
-        engine.store().get_claim(human_claim_id).unwrap().unwrap().tier,
+        engine
+            .store()
+            .get_claim(human_claim_id)
+            .unwrap()
+            .unwrap()
+            .tier,
         ClaimTier::Human
     );
 
@@ -3969,23 +4140,38 @@ fn w2_transfer_unique_hash_downgrades_verified_and_human_without_copying_attesta
             .unwrap();
         (a, ch, dch)
     };
-    assert_eq!(att_count_after, att_count_before, "ZERO attestations may be copied");
-    assert_eq!(check_count_after, check_count_before, "ZERO check rows may be copied");
-    assert_eq!(dst_check_count, 0, "transferred claims must have attestation_id = None");
+    assert_eq!(
+        att_count_after, att_count_before,
+        "ZERO attestations may be copied"
+    );
+    assert_eq!(
+        check_count_after, check_count_before,
+        "ZERO check rows may be copied"
+    );
+    assert_eq!(
+        dst_check_count, 0,
+        "transferred claims must have attestation_id = None"
+    );
 
     // 4. Re-running the same transfer is idempotent: skips existing claims and adds 0 rows.
     let seq_before_retry = engine.store().head_seq();
-    let retry = match engine.handle_trust_request(
-        1002,
-        TrustRequest::TransferClaims(Box::new(transfer_req)),
-    ) {
+    let retry = match engine
+        .handle_trust_request(1002, TrustRequest::TransferClaims(Box::new(transfer_req)))
+    {
         TrustResponse::TransferCompleted(r) => r,
         other => panic!("expected TransferCompleted on retry, got {other:?}"),
     };
     assert_eq!(retry.transferred_claims, 0);
     assert_eq!(retry.skipped_existing, 2);
     assert_eq!(retry.claims_seq, seq_before_retry);
-    assert_eq!(engine.store().list_claims_for_slice(&dst_slice).unwrap().len(), 2);
+    assert_eq!(
+        engine
+            .store()
+            .list_claims_for_slice(&dst_slice)
+            .unwrap()
+            .len(),
+        2
+    );
 
     // 5. Hash chain + CHECKPOINT verify cleanly after transfer.
     let priv_db = engine.store().private_db_path();
@@ -4060,31 +4246,62 @@ fn w2_transfer_refuses_duplicate_or_invalid_hashes_in_source_or_destination() {
         dst_slice_sha256: dst_slice,
         src_fns: vec![
             // Duplicate in source (appears twice in src, once in dst)
-            TransferFnEntry { fn_id: src_fn_a, fn_content_hash: dup_src_hash },
-            TransferFnEntry { fn_id: src_fn_b, fn_content_hash: dup_src_hash },
+            TransferFnEntry {
+                fn_id: src_fn_a,
+                fn_content_hash: dup_src_hash,
+            },
+            TransferFnEntry {
+                fn_id: src_fn_b,
+                fn_content_hash: dup_src_hash,
+            },
             // Duplicate in destination (appears once in src, twice in dst)
-            TransferFnEntry { fn_id: src_fn_c, fn_content_hash: dup_dst_hash },
+            TransferFnEntry {
+                fn_id: src_fn_c,
+                fn_content_hash: dup_dst_hash,
+            },
             // Zero hash (present in both, must NEVER match!)
-            TransferFnEntry { fn_id: src_fn_zero, fn_content_hash: zero_hash },
+            TransferFnEntry {
+                fn_id: src_fn_zero,
+                fn_content_hash: zero_hash,
+            },
             // RangeV1 hash (present in both, must NEVER match!)
-            TransferFnEntry { fn_id: src_fn_range, fn_content_hash: range_hash },
+            TransferFnEntry {
+                fn_id: src_fn_range,
+                fn_content_hash: range_hash,
+            },
             // Missing in destination
-            TransferFnEntry { fn_id: src_fn_unmatched, fn_content_hash: unmatched_hash },
+            TransferFnEntry {
+                fn_id: src_fn_unmatched,
+                fn_content_hash: unmatched_hash,
+            },
         ],
         dst_fns: vec![
-            TransferFnEntry { fn_id: dst_fn_a, fn_content_hash: dup_src_hash },
-            TransferFnEntry { fn_id: dst_fn_c1, fn_content_hash: dup_dst_hash },
-            TransferFnEntry { fn_id: dst_fn_c2, fn_content_hash: dup_dst_hash },
-            TransferFnEntry { fn_id: dst_fn_zero, fn_content_hash: zero_hash },
-            TransferFnEntry { fn_id: dst_fn_range, fn_content_hash: range_hash },
+            TransferFnEntry {
+                fn_id: dst_fn_a,
+                fn_content_hash: dup_src_hash,
+            },
+            TransferFnEntry {
+                fn_id: dst_fn_c1,
+                fn_content_hash: dup_dst_hash,
+            },
+            TransferFnEntry {
+                fn_id: dst_fn_c2,
+                fn_content_hash: dup_dst_hash,
+            },
+            TransferFnEntry {
+                fn_id: dst_fn_zero,
+                fn_content_hash: zero_hash,
+            },
+            TransferFnEntry {
+                fn_id: dst_fn_range,
+                fn_content_hash: range_hash,
+            },
         ],
         dry_run: false,
     };
 
-    let resp = match engine.handle_trust_request(
-        1002,
-        TrustRequest::TransferClaims(Box::new(req)),
-    ) {
+    let resp = match engine.handle_trust_request(1002, TrustRequest::TransferClaims(Box::new(req)))
+    {
         TrustResponse::TransferCompleted(r) => r,
         other => panic!("expected TransferCompleted, got {other:?}"),
     };
@@ -4095,7 +4312,13 @@ fn w2_transfer_refuses_duplicate_or_invalid_hashes_in_source_or_destination() {
     assert_eq!(resp.skipped_invalid_hash, 2, "zero hash + RangeV1 hash");
     assert_eq!(resp.skipped_unmatched, 1);
     assert_eq!(resp.claims_seq, seq_before);
-    assert!(engine.store().list_claims_for_slice(&dst_slice).unwrap().is_empty());
+    assert!(
+        engine
+            .store()
+            .list_claims_for_slice(&dst_slice)
+            .unwrap()
+            .is_empty()
+    );
 
     // Self-transfer (src == dst) is rejected with E_INVALID_REQUEST.
     let self_req = TransferClaimsRequest {
@@ -4131,7 +4354,8 @@ fn w2_transfer_preserves_guess_skips_refuted_verifies_chain_and_honors_dry_run()
     let mut engine = TrustEngine::new(store, cfg, runner);
 
     // 1. `Guess` Name claim -> must stay `Guess`.
-    let r_guess = engine.handle_trust_request(1002, submit_name_req(src_fn, src_slice, "guess_fn", 0));
+    let r_guess =
+        engine.handle_trust_request(1002, submit_name_req(src_fn, src_slice, "guess_fn", 0));
     assert!(matches!(r_guess, TrustResponse::ClaimCommitted { .. }));
 
     // 2. `Evidenced` Type claim -> must stay `Evidenced`.
@@ -4239,18 +4463,22 @@ fn w2_transfer_preserves_guess_skips_refuted_verifies_chain_and_honors_dry_run()
         CheckpointRecord::read_file(engine.store().checkpoint_path()).unwrap(),
         cp_before
     );
-    assert!(engine.store().list_claims_for_slice(&dst_slice).unwrap().is_empty());
+    assert!(
+        engine
+            .store()
+            .list_claims_for_slice(&dst_slice)
+            .unwrap()
+            .is_empty()
+    );
 
     // Real transfer commits exactly the 2 positive claims (`Guess` + `Evidenced`).
     let mut real_req = dry_req;
     real_req.dry_run = false;
-    let real_resp = match engine.handle_trust_request(
-        1002,
-        TrustRequest::TransferClaims(Box::new(real_req)),
-    ) {
-        TrustResponse::TransferCompleted(r) => r,
-        other => panic!("expected real TransferCompleted, got {other:?}"),
-    };
+    let real_resp =
+        match engine.handle_trust_request(1002, TrustRequest::TransferClaims(Box::new(real_req))) {
+            TrustResponse::TransferCompleted(r) => r,
+            other => panic!("expected real TransferCompleted, got {other:?}"),
+        };
     assert!(!real_resp.dry_run);
     assert_eq!(real_resp.transferred_claims, 2);
     assert_eq!(real_resp.skipped_refuted, 1);

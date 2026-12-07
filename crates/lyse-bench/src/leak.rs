@@ -25,21 +25,23 @@ use lyse_proto::claim::{
     NoteTag, StubBehavior, StubEntry, StubTarget, SubmittableClaimTier,
 };
 use lyse_proto::handle::{Handle, HandleLoc};
-use lyse_proto::id::{FnContentHash, FnHashAlg, JobId, JobKind, JobState, Sha256, SliceId, job_key};
+use lyse_proto::id::{
+    FnContentHash, FnHashAlg, JobId, JobKind, JobState, Sha256, SliceId, job_key,
+};
 use lyse_proto::manifest::{FnFileHeader, FnRenderKind, MANIFEST_VERSION, Manifest, RenderEngine};
 use lyse_proto::token::safe_token_name;
 use lyse_proto::wire::{
     CallKind, SegKind as WireSegKind, T0T1Facts, TrustResponse, TypedError, TypedVerdict,
     WireCodec, WorkerRequest, WorkerResponse, XrefKind as WireXrefKind,
 };
-use lyse_trust::engine::TrustEngine;
-use lyse_trust::spawner::{Zone2BCheckInput, Zone2BRunner};
 use lyse_render::{
     CallRow, CallTarget, ClaimSubject, ClaimsOverlay, DataModel as RenderDataModel, FnOrigin,
     FunctionRow, ImportRow, SegKind, SegPerms, SegmentRow, StrEncoding, StringRow, WorkspaceFacts,
     XrefKind, XrefRow, contains_tier_word, fn_file_name, idx_manifest_entries, render_function_asm,
     render_function_c, render_idx_files,
 };
+use lyse_trust::engine::TrustEngine;
+use lyse_trust::spawner::{Zone2BCheckInput, Zone2BRunner};
 use rusqlite::params;
 
 use crate::canary::{INPUT_CHANNELS, build_canaries};

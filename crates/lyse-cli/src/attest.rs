@@ -42,7 +42,9 @@ impl TrustVerifier {
             let hex_part = trimmed.strip_prefix("lyse-pub-v1:").unwrap_or(trimmed);
             let lower = hex_part.to_ascii_lowercase();
             hex_decode_lower_fixed::<32>(&lower).ok_or_else(|| {
-                CliError::integrity("E_INTEGRITY_FAILURE: trust.pub must be 32 raw bytes or 64 hex chars")
+                CliError::integrity(
+                    "E_INTEGRITY_FAILURE: trust.pub must be 32 raw bytes or 64 hex chars",
+                )
             })?
         };
 

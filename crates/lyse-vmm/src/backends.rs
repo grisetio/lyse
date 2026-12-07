@@ -182,10 +182,8 @@ impl LibkrunSandbox {
                 )
             })?;
 
-            let mut cmd = build_sandbox_exec_command(
-                &params,
-                &["--self-test-confinement".to_string()],
-            );
+            let mut cmd =
+                build_sandbox_exec_command(&params, &["--self-test-confinement".to_string()]);
             let output = cmd.output().map_err(|e| {
                 Refusal::new(
                     IsolationTier::MicrovmStrict,
@@ -277,7 +275,11 @@ impl Sandbox for LibkrunSandbox {
         })?;
 
         // 3. INV-LIC-4: verify zero `libkrunfw` references in process memory and on-disk linkage.
-        if !verify_zero_libkrunfw(&self.config.vmm_binary, self.config.libkrun_dir.as_deref(), already_confined) {
+        if !verify_zero_libkrunfw(
+            &self.config.vmm_binary,
+            self.config.libkrun_dir.as_deref(),
+            already_confined,
+        ) {
             return Err(Refusal::new(
                 IsolationTier::MicrovmStrict,
                 BackendKind::Libkrun,
@@ -307,7 +309,9 @@ impl Sandbox for LibkrunSandbox {
                 IsolationTier::MicrovmStrict,
                 BackendKind::Libkrun,
                 RefusalReason::LibkrunFeatureMismatch,
-                format!("unexpected libkrun features: blk={has_blk} (want true), net={has_net} (want false)"),
+                format!(
+                    "unexpected libkrun features: blk={has_blk} (want true), net={has_net} (want false)"
+                ),
             ));
         }
 
@@ -385,7 +389,8 @@ impl Sandbox for LibkrunSandbox {
             {
                 d.source = FileSource::Path(canonicalize_for_seatbelt(p)?);
             }
-            child_spec.vsock.unix_socket = canonicalize_for_seatbelt(&child_spec.vsock.unix_socket)?;
+            child_spec.vsock.unix_socket =
+                canonicalize_for_seatbelt(&child_spec.vsock.unix_socket)?;
         }
 
         let mut vmm_args = spec_to_cli_args(&child_spec);
@@ -914,7 +919,11 @@ pub fn verify_zero_libkrunfw(
             return false;
         }
         if let Some(dir) = libkrun_dir {
-            for rel in ["lib/libkrun.1.dylib", "lib/libkrun.dylib", "libkrun.1.dylib"] {
+            for rel in [
+                "lib/libkrun.1.dylib",
+                "lib/libkrun.dylib",
+                "libkrun.1.dylib",
+            ] {
                 let p = dir.join(rel);
                 if p.is_file() && !otool_has_no_krunfw(&p) {
                     return false;

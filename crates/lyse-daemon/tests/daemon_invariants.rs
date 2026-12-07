@@ -126,7 +126,11 @@ fn send_daemon_open(sock: &Path, file: &File) -> DaemonResponse {
     read_frame(&mut stream, MAX_FRAME_LEN).expect("read Open response")
 }
 
-fn wait_for_job_terminal(sock: &Path, job_id: JobId, timeout: Duration) -> (JobState, Option<u64>, Option<TypedError>) {
+fn wait_for_job_terminal(
+    sock: &Path,
+    job_id: JobId,
+    timeout: Duration,
+) -> (JobState, Option<u64>, Option<TypedError>) {
     let deadline = Instant::now() + timeout;
     loop {
         match send_daemon_req(sock, &DaemonRequest::JobStatus { job_id }) {
@@ -142,7 +146,10 @@ fn wait_for_job_terminal(sock: &Path, job_id: JobId, timeout: Duration) -> (JobS
             }
             other => panic!("unexpected JobStatus response: {other:?}"),
         }
-        assert!(Instant::now() < deadline, "timed out waiting for job {job_id}");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for job {job_id}"
+        );
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -413,11 +420,9 @@ impl Zone2ATransport for MockZone2A {
                     length: *file_size,
                 }],
             }),
-            WorkerRequest::AnalyzeT0T1 { .. } => {
-                Ok(WorkerResponse::T0T1Result(Box::new(synthetic_t0_t1_facts(
-                    self.base_va,
-                ))))
-            }
+            WorkerRequest::AnalyzeT0T1 { .. } => Ok(WorkerResponse::T0T1Result(Box::new(
+                synthetic_t0_t1_facts(self.base_va),
+            ))),
             WorkerRequest::DecompileT2 { entry_va, .. } => {
                 self.decomp_calls.fetch_add(1, Ordering::SeqCst);
                 if let Some(ref gate) = self.decomp_gate {
@@ -437,18 +442,14 @@ impl Zone2ATransport for MockZone2A {
                     tokens: sample_c_tokens(*entry_va),
                 })
             }
-            WorkerRequest::MechCheck { .. } => {
-                Ok(WorkerResponse::MechCheckResult(
-                    lyse_proto::wire::MechCheckResult {
-                        passed: true,
-                        reason_code: 0,
-                        checked_items: 1,
-                    },
-                ))
-            }
-            WorkerRequest::VerifyCheck { .. } => {
-                Err(TypedError::new(ErrorCode::Unauthorized, 0))
-            }
+            WorkerRequest::MechCheck { .. } => Ok(WorkerResponse::MechCheckResult(
+                lyse_proto::wire::MechCheckResult {
+                    passed: true,
+                    reason_code: 0,
+                    checked_items: 1,
+                },
+            )),
+            WorkerRequest::VerifyCheck { .. } => Err(TypedError::new(ErrorCode::Unauthorized, 0)),
         }
     }
 
@@ -493,7 +494,11 @@ fn inv_job_1_running_job_recovers_after_crash_and_finishes_done() {
     // Enqueue a ViewMiss job and claim it (`state = 'running'`), then drop JobStore
     // without completing it — simulating an abrupt `SIGKILL` mid-execution!
     let mut jstore = JobStore::open(state, Duration::from_millis(50)).unwrap();
-    let key = job_key(JobKind::DecompT2, Some(&slice_sha), &0x1000_4000u64.to_le_bytes());
+    let key = job_key(
+        JobKind::DecompT2,
+        Some(&slice_sha),
+        &0x1000_4000u64.to_le_bytes(),
+    );
     let (job_id, coalesced) = jstore
         .enqueue_or_coalesce(
             JobKind::DecompT2,
@@ -510,7 +515,10 @@ fn inv_job_1_running_job_recovers_after_crash_and_finishes_done() {
     assert!(!coalesced);
     let claimed = jstore.claim_next_queued().unwrap().expect("claimed job");
     assert_eq!(claimed.job_id, job_id);
-    assert_eq!(jstore.get_job(job_id).unwrap().unwrap().state, JobState::Running);
+    assert_eq!(
+        jstore.get_job(job_id).unwrap().unwrap().state,
+        JobState::Running
+    );
     drop(jstore); // simulates SIGKILL while state == 'running'!
 
     // Restart `LyseDaemon` on the same state directory: it MUST reset `running` -> `queued`
@@ -522,7 +530,11 @@ fn inv_job_1_running_job_recovers_after_crash_and_finishes_done() {
 
     let (final_state, _, err) =
         wait_for_job_terminal(daemon.sock_path(), job_id, Duration::from_secs(5));
-    assert_eq!(final_state, JobState::Done, "recovered job must finish done, err={err:?}");
+    assert_eq!(
+        final_state,
+        JobState::Done,
+        "recovered job must finish done, err={err:?}"
+    );
     assert!(
         state
             .join("ws")
@@ -572,7 +584,8 @@ fn inv_job_2_100_concurrent_view_misses_coalesce_to_single_job_row() {
     let transport = MockZone2A::with_decomp_gate(0x1000_4000, Arc::clone(&gate));
     let mut cfg = DaemonConfig::new(state.to_path_buf());
     cfg.enable_background_t3 = false;
-    let daemon = LyseDaemon::start(cfg, Arc::clone(&transport) as Arc<dyn Zone2ATransport>).unwrap();
+    let daemon =
+        LyseDaemon::start(cfg, Arc::clone(&transport) as Arc<dyn Zone2ATransport>).unwrap();
 
     const N: usize = 100;
     let barrier = Arc::new(Barrier::new(N));
@@ -604,7 +617,10 @@ fn inv_job_2_100_concurrent_view_misses_coalesce_to_single_job_row() {
     let results: Vec<(JobId, bool)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
     let first_id = results[0].0;
     for (jid, _) in &results {
-        assert_eq!(*jid, first_id, "all 100 concurrent identical requests must return the exact same job_id");
+        assert_eq!(
+            *jid, first_id,
+            "all 100 concurrent identical requests must return the exact same job_id"
+        );
     }
     let fresh_count = results.iter().filter(|(_, c)| !c).count();
     assert_eq!(fresh_count, 1, "exactly 1 request must be non-coalesced");
@@ -613,12 +629,18 @@ fn inv_job_2_100_concurrent_view_misses_coalesce_to_single_job_row() {
     gate.release();
     let (state_final, _, err) = wait_for_job_terminal(&sock, first_id, Duration::from_secs(5));
     assert_eq!(state_final, JobState::Done, "err={err:?}");
-    assert_eq!(transport.decomp_calls.load(Ordering::SeqCst), 1, "Zone 2A DecompileT2 must run exactly once");
+    assert_eq!(
+        transport.decomp_calls.load(Ordering::SeqCst),
+        1,
+        "Zone 2A DecompileT2 must run exactly once"
+    );
 
     // Verify `jobs.db` has EXACTLY ONE row (flush on stop ensures `pub/jobs.db` is up to date)!
     daemon.stop();
     let jconn = open_immutable_ro(&state.join("pub/jobs.db")).unwrap();
-    let row_count: i64 = jconn.query_row("SELECT COUNT(*) FROM job", [], |r| r.get(0)).unwrap();
+    let row_count: i64 = jconn
+        .query_row("SELECT COUNT(*) FROM job", [], |r| r.get(0))
+        .unwrap();
     assert_eq!(row_count, 1, "jobs.db must contain exactly 1 job row");
 }
 
@@ -689,7 +711,10 @@ fn inv_open_1_2_3_mutating_source_during_copy_hashes_stored_immutable_bytes() {
         .extract_slice(stored.binary_sha256, stored.size, 0, stored.size)
         .unwrap();
     assert!(thin.reused_whole_file);
-    assert_eq!(thin.slice_sha256, SliceSha256(*stored.binary_sha256.as_sha256()));
+    assert_eq!(
+        thin.slice_sha256,
+        SliceSha256(*stored.binary_sha256.as_sha256())
+    );
 
     let sub = samples
         .extract_slice(stored.binary_sha256, stored.size, 128, 4096)
@@ -747,8 +772,7 @@ fn inv_gen_1_200_rapid_publications_never_show_facts_behind_manifest() {
                 continue;
             };
             let manifest = Manifest::parse(&m_text).expect("MANIFEST must always parse cleanly");
-            let conn =
-                open_immutable_ro(&r_dir.join("facts.db")).expect("facts.db immutable open");
+            let conn = open_immutable_ro(&r_dir.join("facts.db")).expect("facts.db immutable open");
             let facts_gen: u64 = conn
                 .query_row("SELECT value FROM meta WHERE key = 'gen'", [], |r| {
                     r.get::<_, String>(0)
@@ -792,7 +816,8 @@ fn inv_gen_1_200_rapid_publications_never_show_facts_behind_manifest() {
         "concurrent reader must have completed reads during publication"
     );
 
-    let final_m = Manifest::parse(&fs::read_to_string(ws_pub_dir.join("MANIFEST")).unwrap()).unwrap();
+    let final_m =
+        Manifest::parse(&fs::read_to_string(ws_pub_dir.join("MANIFEST")).unwrap()).unwrap();
     assert_eq!(final_m.generation, 201);
 }
 
@@ -1021,8 +1046,7 @@ fn inv_gen_2_and_inv_gen_3_claim_updates_need_gen_and_rerenders_fn_c() {
 
     // 4. Verify INV-GEN-3 (MANIFEST.claims_seq >= 1) and INV-GEN-2 (c_need_gen > old header gen).
     let ws_pub = state.join("ws").join(slice_sha.to_string());
-    let manifest =
-        Manifest::parse(&fs::read_to_string(ws_pub.join("MANIFEST")).unwrap()).unwrap();
+    let manifest = Manifest::parse(&fs::read_to_string(ws_pub.join("MANIFEST")).unwrap()).unwrap();
     assert!(
         manifest.claims_seq >= 1,
         "INV-GEN-3: MANIFEST.claims_seq must cover committed claim"
@@ -1048,8 +1072,14 @@ fn inv_gen_2_and_inv_gen_3_claim_updates_need_gen_and_rerenders_fn_c() {
     let after_c = fs::read_to_string(&fn_c_path).unwrap();
     let after_hdr = FnFileHeader::parse_line(after_c.lines().next().unwrap()).unwrap();
     assert_eq!(after_hdr.generation, manifest.generation);
-    assert!(after_c.contains("decrypt_payload"), "re-rendered .c must contain new name: {after_c}");
-    assert!(!lyse_render::contains_tier_word(&after_c), "INV-CLM-3: no tier words in rendered .c");
+    assert!(
+        after_c.contains("decrypt_payload"),
+        "re-rendered .c must contain new name: {after_c}"
+    );
+    assert!(
+        !lyse_render::contains_tier_word(&after_c),
+        "INV-CLM-3: no tier words in rendered .c"
+    );
 
     let idx_fns = fs::read_to_string(ws_pub.join("idx/functions.tsv")).unwrap();
     assert!(idx_fns.contains("decrypt_payload"));
@@ -1087,7 +1117,10 @@ fn inv_db_1_2_5_snapshots_allowlist_queries_sql_and_fs_2() {
     let out_dir = ws.pub_dir().join("out");
     assert!(out_dir.is_dir());
     let out_mode = fs::metadata(&out_dir).unwrap().permissions().mode() & 0o7777;
-    assert_eq!(out_mode, 0o1770, "ws/<slice>/out/ must have sticky mode 1770");
+    assert_eq!(
+        out_mode, 0o1770,
+        "ws/<slice>/out/ must have sticky mode 1770"
+    );
 
     // INV-DB-2: hold an immutable=1&mode=ro reader open across 50 rapid publications.
     let held_reader = open_immutable_ro(&ws.published_facts_path()).unwrap();
@@ -1121,18 +1154,33 @@ fn inv_db_1_2_5_snapshots_allowlist_queries_sql_and_fs_2() {
         let mut f = File::open(&db_path).unwrap();
         let mut hdr = [0u8; 20];
         f.read_exact(&mut hdr).unwrap();
-        assert_eq!(&hdr[18..20], &[1, 1], "INV-DB-1: rollback-journal header required for {}", db_path.display());
+        assert_eq!(
+            &hdr[18..20],
+            &[1, 1],
+            "INV-DB-1: rollback-journal header required for {}",
+            db_path.display()
+        );
 
         let mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o444, "INV-DB-1: published snapshot must be 0444");
 
         let wal = PathBuf::from(format!("{}-wal", db_path.display()));
         let shm = PathBuf::from(format!("{}-shm", db_path.display()));
-        assert!(!wal.exists(), "INV-DB-1: no -wal file allowed beside {}", db_path.display());
-        assert!(!shm.exists(), "INV-DB-1: no -shm file allowed beside {}", db_path.display());
+        assert!(
+            !wal.exists(),
+            "INV-DB-1: no -wal file allowed beside {}",
+            db_path.display()
+        );
+        assert!(
+            !shm.exists(),
+            "INV-DB-1: no -shm file allowed beside {}",
+            db_path.display()
+        );
 
         let conn = open_immutable_ro(&db_path).unwrap();
-        let qc: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0)).unwrap();
+        let qc: String = conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(qc, "ok");
     }
 
@@ -1162,7 +1210,9 @@ fn inv_db_1_2_5_snapshots_allowlist_queries_sql_and_fs_2() {
         "SELECT id, kind, size, name FROM type WHERE id = 42",
     ];
     for sql in indexed_queries {
-        let mut stmt = fconn.prepare(sql).unwrap_or_else(|e| panic!("query failed `{sql}`: {e}"));
+        let mut stmt = fconn
+            .prepare(sql)
+            .unwrap_or_else(|e| panic!("query failed `{sql}`: {e}"));
         let mut rows = stmt.query([]).unwrap();
         while rows.next().unwrap().is_some() {}
 
@@ -1202,7 +1252,8 @@ fn inv_2a_1_two_binaries_get_isolated_sessions_and_bg_t3_orders_by_centrality() 
     let transport = MockZone2A::new(0x1000_4000);
     let mut cfg = DaemonConfig::new(state.to_path_buf());
     cfg.enable_background_t3 = true;
-    let daemon = LyseDaemon::start(cfg, Arc::clone(&transport) as Arc<dyn Zone2ATransport>).unwrap();
+    let daemon =
+        LyseDaemon::start(cfg, Arc::clone(&transport) as Arc<dyn Zone2ATransport>).unwrap();
 
     // Verify `lyse run` returns Unsupported and creates NO job (§3.4, §8.1).
     let run_resp = send_daemon_req(
@@ -1508,7 +1559,10 @@ int main(int argc, char **argv) {
     );
     let open_stdout = String::from_utf8_lossy(&open_out.stdout);
     let open_job_id = open_stdout.lines().next().unwrap().trim();
-    assert!(open_job_id.starts_with("j-"), "expected j-<ULID>, got {open_job_id}");
+    assert!(
+        open_job_id.starts_with("j-"),
+        "expected j-<ULID>, got {open_job_id}"
+    );
 
     // Verify `lyse status <job_id>` reads `state=done` (wait up to 200ms for 50ms rate-limited snapshot).
     let mut st_job_out = String::new();
@@ -1522,7 +1576,10 @@ int main(int argc, char **argv) {
         }
         thread::sleep(Duration::from_millis(15));
     }
-    assert!(st_job_out.contains("state=done"), "expected state=done: {st_job_out}");
+    assert!(
+        st_job_out.contains("state=done"),
+        "expected state=done: {st_job_out}"
+    );
 
     // 6. `lyse status`
     let status_out = run_cli(&["status"]);
@@ -1532,15 +1589,24 @@ int main(int argc, char **argv) {
         String::from_utf8_lossy(&status_out.stderr)
     );
     let status_text = String::from_utf8_lossy(&status_out.stdout);
-    assert!(status_text.contains("# lyse gen="), "missing INV-OUT-2 footer: {status_text}");
-    assert!(status_text.contains("caps: supported="), "missing caps summary: {status_text}");
+    assert!(
+        status_text.contains("# lyse gen="),
+        "missing INV-OUT-2 footer: {status_text}"
+    );
+    assert!(
+        status_text.contains("caps: supported="),
+        "missing caps summary: {status_text}"
+    );
     assert!(
         status_text.contains("tier=process-jailed-degraded"),
         "S10: local-guest must never report microvm-strict: {status_text}"
     );
 
     // 7. `lyse q` — discover a real disassembled function address from `facts.db`!
-    let q_out = run_cli(&["q", "SELECT entry_va, size, name, lib FROM fn ORDER BY entry_va LIMIT 10;"]);
+    let q_out = run_cli(&[
+        "q",
+        "SELECT entry_va, size, name, lib FROM fn ORDER BY entry_va LIMIT 10;",
+    ]);
     assert!(
         q_out.status.success(),
         "lyse q failed: {}",
@@ -1769,7 +1835,8 @@ fn s3_concurrent_claim_during_slow_view_miss_never_loses_claim_or_regresses_clai
     let mut cfg = DaemonConfig::new(state.to_path_buf());
     cfg.enable_background_t3 = false;
     cfg.worker_threads = 4;
-    let daemon = LyseDaemon::start(cfg, Arc::clone(&transport) as Arc<dyn Zone2ATransport>).unwrap();
+    let daemon =
+        LyseDaemon::start(cfg, Arc::clone(&transport) as Arc<dyn Zone2ATransport>).unwrap();
 
     // 1. Open binary and wait for T0+T1 workspace publication (claims_seq == 0).
     let open_job = match send_daemon_open(daemon.sock_path(), &File::open(&src_path).unwrap()) {
@@ -1937,7 +2004,10 @@ fn s4_and_s2_claim_validates_workspace_identity_and_reads_fn_content_hash() {
             alg: FnHashAlg::LyseFnHashV1,
             hash: Sha256::digest(&0x1000_4000u64.to_le_bytes()),
         };
-        assert_eq!(ws.fn_content_hash(0x1000_4000).unwrap(), Some(expected_hash));
+        assert_eq!(
+            ws.fn_content_hash(0x1000_4000).unwrap(),
+            Some(expected_hash)
+        );
         assert_eq!(ws.fn_content_hash(0xdead_beef).unwrap(), None);
     }
 
@@ -2248,7 +2318,12 @@ fn s9_unproven_tier_rejects_all_worker_ops_with_zero_job_rows() {
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM job", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(count, 0, "expected 0 job rows in {}, got {count}", db.display());
+        assert_eq!(
+            count,
+            0,
+            "expected 0 job rows in {}, got {count}",
+            db.display()
+        );
     }
 }
 
@@ -2316,7 +2391,10 @@ fn s9_target_specific_unsupported_operation_creates_zero_jobs() {
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM job", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(count, 1, "only the Open job should exist; ViewMiss must create 0 jobs");
+    assert_eq!(
+        count, 1,
+        "only the Open job should exist; ViewMiss must create 0 jobs"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2443,7 +2521,10 @@ fn s12_open_rejects_pipe_fd_over_scm_rights_without_stalling() {
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM job", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(count, 0, "pipe FD must be rejected before creating any job row");
+    assert_eq!(
+        count, 0,
+        "pipe FD must be rejected before creating any job row"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2470,7 +2551,11 @@ fn s19_corrupt_claims_db_fails_view_miss_instead_of_publishing_empty_overlay() {
         other => panic!("expected JobAccepted for Open, got {other:?}"),
     };
     let (st, _, err) = wait_for_job_terminal(daemon.sock_path(), open_job, Duration::from_secs(10));
-    assert_eq!(st, JobState::Done, "Open must succeed without claims.db: {err:?}");
+    assert_eq!(
+        st,
+        JobState::Done,
+        "Open must succeed without claims.db: {err:?}"
+    );
 
     let slice_sha = SliceSha256::digest(sample_bytes);
     let manifest_path = state
@@ -2501,7 +2586,8 @@ fn s19_corrupt_claims_db_fails_view_miss_instead_of_publishing_empty_overlay() {
             DaemonResponse::JobAccepted { job_id, .. } => job_id,
             other => panic!("expected JobAccepted for ViewMiss({kind:?}), got {other:?}"),
         };
-        let (st, _, err) = wait_for_job_terminal(daemon.sock_path(), vm_job, Duration::from_secs(10));
+        let (st, _, err) =
+            wait_for_job_terminal(daemon.sock_path(), vm_job, Duration::from_secs(10));
         assert_eq!(
             st,
             JobState::Failed,

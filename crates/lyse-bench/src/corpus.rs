@@ -2566,7 +2566,11 @@ fn inline_const_table(src: &str, sym: &str, bin: &[u8], sf: &SliceFacts) -> Stri
                         }
                     })
                     .collect();
-                let _ = writeln!(out, "static const {ty} {sym}[{count}] = {{ {} }};", vals.join(", "));
+                let _ = writeln!(
+                    out,
+                    "static const {ty} {sym}[{count}] = {{ {} }};",
+                    vals.join(", ")
+                );
                 replaced = true;
                 continue;
             }

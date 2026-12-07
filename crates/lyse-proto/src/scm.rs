@@ -178,7 +178,9 @@ fn set_cloexec(fd: RawFd) -> io::Result<()> {
         if flags < 0 {
             return Err(io::Error::last_os_error());
         }
-        if (flags & libc::FD_CLOEXEC) == 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+        if (flags & libc::FD_CLOEXEC) == 0
+            && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0
+        {
             return Err(io::Error::last_os_error());
         }
     }

@@ -129,7 +129,8 @@ impl LyseEnv {
         }
 
         // Handle symlinks such as `/var` -> `/private/var` on macOS.
-        if let (Ok(canon_root), Ok(canon_cwd)) = (fs::canonicalize(&ws_root), fs::canonicalize(&cwd))
+        if let (Ok(canon_root), Ok(canon_cwd)) =
+            (fs::canonicalize(&ws_root), fs::canonicalize(&cwd))
             && let Some((slice, _)) = extract_ws_from_cwd(&canon_root, &canon_cwd)
         {
             let dir = ws_root.join(slice.to_string());

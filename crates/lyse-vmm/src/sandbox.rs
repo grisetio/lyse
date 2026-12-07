@@ -463,7 +463,11 @@ impl fmt::Display for Proof {
         writeln!(f, "backend={}", self.backend)?;
         writeln!(f, "hypervisor_available={}", self.hypervisor_available)?;
         writeln!(f, "no_libkrunfw={}", self.no_libkrunfw)?;
-        writeln!(f, "host_confinement_active={}", self.host_confinement_active)?;
+        writeln!(
+            f,
+            "host_confinement_active={}",
+            self.host_confinement_active
+        )?;
         writeln!(f, "no_inet_in_guest={}", self.no_inet_in_guest)?;
         writeln!(f, "readonly_disks={}", self.readonly_disks)?;
         writeln!(f, "vsock_isolated={}", self.vsock_isolated)?;
@@ -736,7 +740,9 @@ mod tests {
             ram_mib: 256,
             kernel: FileSource::Path(PathBuf::from("/nix/store/kernel/Image")),
             kernel_format: KernelFormat::Raw,
-            initramfs: Some(FileSource::Path(PathBuf::from("/nix/store/initramfs.cpio.gz"))),
+            initramfs: Some(FileSource::Path(PathBuf::from(
+                "/nix/store/initramfs.cpio.gz",
+            ))),
             cmdline: "quiet panic=-1".to_string(),
             rootfs: Some(DiskAttachment {
                 block_id: "vda".to_string(),

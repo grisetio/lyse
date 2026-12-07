@@ -21,7 +21,9 @@ pub fn parse_hex_va(s: &str) -> Result<u64, CliError> {
     let hex = s
         .strip_prefix("0x")
         .or_else(|| s.strip_prefix("0X"))
-        .ok_or_else(|| CliError::usage(format!("E_INVALID_REQUEST: expected 0x<hex> VA, got '{s}'")))?;
+        .ok_or_else(|| {
+            CliError::usage(format!("E_INVALID_REQUEST: expected 0x<hex> VA, got '{s}'"))
+        })?;
     if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(CliError::usage(format!(
             "E_INVALID_REQUEST: invalid hex VA '{s}'"

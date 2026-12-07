@@ -158,6 +158,22 @@
           ++ lib.optional (builtins.pathExists ./tests/corpus) ./tests/corpus
         );
       };
+      # SLEIGH processor specs (x86 and AARCH64) extracted from the nixpkgs
+      # Ghidra source tarball so `w-verify` tests run hermetically in `nix develop`
+      # on every host without needing `/tmp/lyse-sleigh-specs` or a Linux builder.
+      sleighSpecsFor =
+        system: pkgs:
+        let
+          ghidra = pkgsFor.${guestSystemFor system}.ghidra;
+        in
+        pkgs.runCommand "ghidra-sleigh-specs-${ghidra.version}" { } ''
+          for proc in x86 AARCH64; do
+            mkdir -p "$out/Ghidra/Processors/$proc/data"
+            cp -R ${ghidra.src}/Ghidra/Processors/"$proc"/data/languages \
+              "$out/Ghidra/Processors/$proc/data/"
+          done
+          cp ${ghidra.src}/LICENSE "$out/LICENSE"
+        '';
     in
     {
       devShells = forAllSystems (
@@ -193,6 +209,7 @@
               SQLITE3_LIB_DIR = "${lib.getLib pkgs.sqlite}/lib";
               SQLITE3_INCLUDE_DIR = "${lib.getDev pkgs.sqlite}/include";
               RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+              LYSE_SLEIGH_DIR = "${sleighSpecsFor system pkgs}/Ghidra/Processors";
               # The Justfile runs recipes directly when this is set, and wraps
               # them in `nix develop` otherwise.
               LYSE_DEVSHELL = "1";

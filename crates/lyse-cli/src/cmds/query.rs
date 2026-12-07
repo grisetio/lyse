@@ -19,7 +19,10 @@ use crate::env::LyseEnv;
 use crate::error::CliError;
 use crate::output::BoundedSpillWriter;
 
-pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Result<ExitCode, CliError> {
+pub fn execute(
+    parser: &mut lexopt::Parser,
+    ws_flag: &mut Option<String>,
+) -> Result<ExitCode, CliError> {
     let mut sql: Option<String> = None;
     let mut verify = false;
 
@@ -52,12 +55,13 @@ pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Res
         }
     }
 
-    let sql = sql.ok_or_else(|| {
-        CliError::usage("E_INVALID_REQUEST: usage: lyse q '<sql>' [--verify]")
-    })?;
+    let sql =
+        sql.ok_or_else(|| CliError::usage("E_INVALID_REQUEST: usage: lyse q '<sql>' [--verify]"))?;
     let trimmed = sql.trim();
     if trimmed.is_empty() {
-        return Err(CliError::usage("E_INVALID_REQUEST: SQL query must not be empty"));
+        return Err(CliError::usage(
+            "E_INVALID_REQUEST: SQL query must not be empty",
+        ));
     }
     if has_multiple_statements(trimmed) {
         return Err(CliError::usage(
@@ -150,7 +154,8 @@ pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Res
                     "E_INTEGRITY_FAILURE: att@{att_id} referenced in query not found"
                 ))
             })?;
-            let (Some(payload), Some(sig)) = (ck.payload.as_deref(), ck.signature.as_deref()) else {
+            let (Some(payload), Some(sig)) = (ck.payload.as_deref(), ck.signature.as_deref())
+            else {
                 return Err(CliError::integrity(format!(
                     "E_INTEGRITY_FAILURE: att@{att_id} missing payload or signature"
                 )));

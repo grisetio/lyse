@@ -13,9 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::VerifyingKey;
-use lyse_proto::attest::{
-    AttestationPayload, CheckMode, FailFeedback, IsolationTier, Verdict,
-};
+use lyse_proto::attest::{AttestationPayload, CheckMode, FailFeedback, IsolationTier, Verdict};
 use lyse_proto::claim::{ClaimKind, ClaimTier, ClaimValue};
 use lyse_proto::hash::{Sha256Hasher, hex_decode_lower_fixed, hex_encode};
 use lyse_proto::id::{BinarySha256, FnContentHash, FnHashAlg, FnId, Sha256, SliceId, SliceSha256};
@@ -198,9 +196,15 @@ impl fmt::Display for StoreError {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Sqlite(e) => write!(f, "SQLite error: {e}"),
             Self::Crypto(e) => write!(f, "crypto error: {e}"),
-            Self::RollbackDetected => f.write_str("E_ROLLBACK: claims.db is behind or diverged from CHECKPOINT"),
-            Self::ChainCorrupted(seq) => write!(f, "E_INTEGRITY_FAILURE: hash chain broken at seq {seq}"),
-            Self::SliceMappingConflict => f.write_str("E_SLICE_MAPPING_CONFLICT: conflicting slice mapping"),
+            Self::RollbackDetected => {
+                f.write_str("E_ROLLBACK: claims.db is behind or diverged from CHECKPOINT")
+            }
+            Self::ChainCorrupted(seq) => {
+                write!(f, "E_INTEGRITY_FAILURE: hash chain broken at seq {seq}")
+            }
+            Self::SliceMappingConflict => {
+                f.write_str("E_SLICE_MAPPING_CONFLICT: conflicting slice mapping")
+            }
             Self::NotFound => f.write_str("E_NOT_FOUND"),
             Self::Conflict => f.write_str("E_CONFLICT"),
             Self::NonceInvalid => f.write_str("E_NONCE_INVALID"),
@@ -457,26 +461,23 @@ impl TrustStore {
         ensure_claim_schema_columns(&conn)?;
 
         let vk = secrets.verifying_key();
-        let (head_seq, head_hash, rollback_locked) = match verify_chain_on_conn(
-            &conn,
-            &checkpoint_path,
-            &vk,
-        ) {
-            Ok(ver) => {
-                // If CHECKPOINT was absent on a brand-new empty DB, or DB is ahead of CHECKPOINT
-                // (crash recovery after commit), write/advance CHECKPOINT now.
-                if !checkpoint_path.exists() || ver.recovered_ahead {
-                    let cp = secrets.sign_checkpoint(ver.db_head_seq, &ver.db_head_hash);
-                    cp.write_atomic(&checkpoint_path)?;
+        let (head_seq, head_hash, rollback_locked) =
+            match verify_chain_on_conn(&conn, &checkpoint_path, &vk) {
+                Ok(ver) => {
+                    // If CHECKPOINT was absent on a brand-new empty DB, or DB is ahead of CHECKPOINT
+                    // (crash recovery after commit), write/advance CHECKPOINT now.
+                    if !checkpoint_path.exists() || ver.recovered_ahead {
+                        let cp = secrets.sign_checkpoint(ver.db_head_seq, &ver.db_head_hash);
+                        cp.write_atomic(&checkpoint_path)?;
+                    }
+                    (ver.db_head_seq, ver.db_head_hash, false)
                 }
-                (ver.db_head_seq, ver.db_head_hash, false)
-            }
-            Err(StoreError::RollbackDetected) if allow_locked => {
-                let (seq, hash) = read_chain_head_unchecked(&conn)?;
-                (seq, hash, true)
-            }
-            Err(e) => return Err(e),
-        };
+                Err(StoreError::RollbackDetected) if allow_locked => {
+                    let (seq, hash) = read_chain_head_unchecked(&conn)?;
+                    (seq, hash, true)
+                }
+                Err(e) => return Err(e),
+            };
 
         let mut store = Self {
             conn,
@@ -580,7 +581,10 @@ impl TrustStore {
     }
 
     /// Commit a new claim (or return deduplicated result for an existing idempotency key, INV-ID-4).
-    pub fn submit_claim(&mut self, params: NewClaimParams<'_>) -> Result<ClaimCommitOutcome, StoreError> {
+    pub fn submit_claim(
+        &mut self,
+        params: NewClaimParams<'_>,
+    ) -> Result<ClaimCommitOutcome, StoreError> {
         self.ensure_writable()?;
         params
             .value
@@ -652,11 +656,10 @@ impl TrustStore {
         )?;
         let rev = (max_rev as u64) + 1;
 
-        let max_claim_id: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(id), 0) FROM claim",
-            [],
-            |row| row.get(0),
-        )?;
+        let max_claim_id: i64 =
+            tx.query_row("SELECT COALESCE(MAX(id), 0) FROM claim", [], |row| {
+                row.get(0)
+            })?;
         let claim_id = (max_claim_id as u64) + 1;
 
         let claim_hash = lyse_proto::claim::compute_claim_hash(
@@ -690,7 +693,11 @@ impl TrustStore {
             ClaimValue::Impl(_) => &[],
             _ => &full_value_blob,
         };
-        let origin = if params.origin_human { "human" } else { "agent" };
+        let origin = if params.origin_human {
+            "human"
+        } else {
+            "agent"
+        };
         let claimed_alg = params.claimed_fn_hash.map(|h| h.alg as i64);
         let claimed_hash_hex = params.claimed_fn_hash.map(|h| h.hash.to_hex());
 
@@ -861,7 +868,9 @@ impl TrustStore {
         confirmed_by_key_id: Option<[u8; 16]>,
     ) -> Result<ProposalConfirmOutcome, StoreError> {
         self.ensure_writable()?;
-        let proposal = self.get_proposal(proposal_id)?.ok_or(StoreError::NotFound)?;
+        let proposal = self
+            .get_proposal(proposal_id)?
+            .ok_or(StoreError::NotFound)?;
         if proposal.confirmed {
             return Err(StoreError::Conflict);
         }
@@ -883,11 +892,10 @@ impl TrustStore {
         )?;
         let new_rev = (max_rev as u64) + 1;
 
-        let max_claim_id: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(id), 0) FROM claim",
-            [],
-            |row| row.get(0),
-        )?;
+        let max_claim_id: i64 =
+            tx.query_row("SELECT COALESCE(MAX(id), 0) FROM claim", [], |row| {
+                row.get(0)
+            })?;
         let new_claim_id = (max_claim_id as u64) + 1;
 
         let new_claim_hash = lyse_proto::claim::compute_claim_hash(
@@ -1324,11 +1332,10 @@ impl TrustStore {
             let base_rev = max_rev as u64;
             let new_rev = base_rev + 1;
 
-            let max_claim_id: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(id), 0) FROM claim",
-                [],
-                |row| row.get(0),
-            )?;
+            let max_claim_id: i64 =
+                tx.query_row("SELECT COALESCE(MAX(id), 0) FROM claim", [], |row| {
+                    row.get(0)
+                })?;
             let new_claim_id = (max_claim_id as u64) + 1;
 
             let claim_hash = lyse_proto::claim::compute_claim_hash(
@@ -1501,8 +1508,8 @@ impl TrustStore {
         match row {
             None => Ok(None),
             Some((claim_id, created_seq, confirmed)) => {
-                let claim = query_claim(&self.conn, claim_id as u64)?
-                    .ok_or(StoreError::NotFound)?;
+                let claim =
+                    query_claim(&self.conn, claim_id as u64)?.ok_or(StoreError::NotFound)?;
                 Ok(Some(StoredProposal {
                     proposal_id,
                     claim,
@@ -1673,7 +1680,11 @@ impl TrustStore {
         res
     }
 
-    fn advance_head_and_checkpoint(&mut self, seq: u64, head_hash: Sha256) -> Result<(), StoreError> {
+    fn advance_head_and_checkpoint(
+        &mut self,
+        seq: u64,
+        head_hash: Sha256,
+    ) -> Result<(), StoreError> {
         self.head_seq = seq;
         self.head_hash = head_hash;
         let cp = self.secrets.sign_checkpoint(seq, &head_hash);
@@ -1751,8 +1762,8 @@ fn verify_chain_on_conn(
     checkpoint_path: &Path,
     vk: &VerifyingKey,
 ) -> Result<ChainVerification, StoreError> {
-    let mut stmt = conn
-        .prepare("SELECT seq, prev_hash, event_hash, payload FROM event ORDER BY seq ASC")?;
+    let mut stmt =
+        conn.prepare("SELECT seq, prev_hash, event_hash, payload FROM event ORDER BY seq ASC")?;
     let mut rows = stmt.query([])?;
 
     let mut expected_seq = 1u64;
@@ -1789,8 +1800,8 @@ fn verify_chain_on_conn(
             return Err(StoreError::ChainCorrupted(seq));
         }
         // Verify payload decodes cleanly and carries matching seq.
-        let (decoded_seq, _) = TrustEvent::decode_canonical(&payload)
-            .map_err(|_| StoreError::ChainCorrupted(seq))?;
+        let (decoded_seq, _) =
+            TrustEvent::decode_canonical(&payload).map_err(|_| StoreError::ChainCorrupted(seq))?;
         if decoded_seq != seq {
             return Err(StoreError::ChainCorrupted(seq));
         }
@@ -1906,7 +1917,10 @@ fn ensure_claim_schema_columns(conn: &Connection) -> Result<(), StoreError> {
     drop(stmt);
 
     if !cols.iter().any(|c| c == "claimed_fn_hash_alg") {
-        conn.execute("ALTER TABLE claim ADD COLUMN claimed_fn_hash_alg INTEGER", [])?;
+        conn.execute(
+            "ALTER TABLE claim ADD COLUMN claimed_fn_hash_alg INTEGER",
+            [],
+        )?;
     }
     if !cols.iter().any(|c| c == "claimed_fn_hash") {
         conn.execute("ALTER TABLE claim ADD COLUMN claimed_fn_hash TEXT", [])?;
@@ -2000,13 +2014,12 @@ fn query_claim(conn: &Connection, claim_id: u64) -> Result<Option<StoredClaim>, 
                 decode_claim_value(&value_blob).map_err(|_| StoreError::ChainCorrupted(0))?
             };
             let claim_hash = Sha256::from_bytes(
-                hex_decode_lower_fixed::<32>(&claim_hash_s)
-                    .ok_or(StoreError::ChainCorrupted(0))?,
+                hex_decode_lower_fixed::<32>(&claim_hash_s).ok_or(StoreError::ChainCorrupted(0))?,
             );
             let attested_fn_hash = match (fn_alg_opt, fn_hash_opt) {
                 (Some(alg_i), Some(h_s)) => {
-                    let alg = FnHashAlg::from_u8(alg_i as u8)
-                        .ok_or(StoreError::ChainCorrupted(0))?;
+                    let alg =
+                        FnHashAlg::from_u8(alg_i as u8).ok_or(StoreError::ChainCorrupted(0))?;
                     let hash = h_s
                         .parse::<Sha256>()
                         .map_err(|_| StoreError::ChainCorrupted(0))?;
@@ -2016,8 +2029,8 @@ fn query_claim(conn: &Connection, claim_id: u64) -> Result<Option<StoredClaim>, 
             };
             let claimed_fn_hash = match (claimed_alg_opt, claimed_hash_opt) {
                 (Some(alg_i), Some(h_s)) => {
-                    let alg = FnHashAlg::from_u8(alg_i as u8)
-                        .ok_or(StoreError::ChainCorrupted(0))?;
+                    let alg =
+                        FnHashAlg::from_u8(alg_i as u8).ok_or(StoreError::ChainCorrupted(0))?;
                     let hash = h_s
                         .parse::<Sha256>()
                         .map_err(|_| StoreError::ChainCorrupted(0))?;

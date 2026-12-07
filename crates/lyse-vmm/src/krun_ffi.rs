@@ -142,11 +142,7 @@ mod raw {
         ) -> i32;
         pub fn krun_disable_implicit_vsock(ctx_id: u32) -> i32;
         pub fn krun_add_vsock(ctx_id: u32, tsi_features: u32) -> i32;
-        pub fn krun_add_vsock_port(
-            ctx_id: u32,
-            port: u32,
-            c_filepath: *const c_char,
-        ) -> i32;
+        pub fn krun_add_vsock_port(ctx_id: u32, port: u32, c_filepath: *const c_char) -> i32;
         pub fn krun_add_vsock_port2(
             ctx_id: u32,
             port: u32,
@@ -195,7 +191,9 @@ struct KrunSymbols {
     set_kernel: unsafe extern "C" fn(u32, *const c_char, u32, *const c_char, *const c_char) -> i32,
     add_disk: unsafe extern "C" fn(u32, *const c_char, *const c_char, bool) -> i32,
     add_disk2: unsafe extern "C" fn(u32, *const c_char, *const c_char, u32, bool) -> i32,
-    add_disk3: Option<unsafe extern "C" fn(u32, *const c_char, *const c_char, u32, bool, bool, u32) -> i32>,
+    add_disk3: Option<
+        unsafe extern "C" fn(u32, *const c_char, *const c_char, u32, bool, bool, u32) -> i32,
+    >,
     disable_implicit_vsock: unsafe extern "C" fn(u32) -> i32,
     add_vsock: unsafe extern "C" fn(u32, u32) -> i32,
     add_vsock_port: unsafe extern "C" fn(u32, u32, *const c_char) -> i32,
@@ -206,12 +204,7 @@ struct KrunSymbols {
     add_virtio_console_default: unsafe extern "C" fn(u32, c_int, c_int, c_int) -> i32,
     set_workdir: Option<unsafe extern "C" fn(u32, *const c_char) -> i32>,
     set_exec: Option<
-        unsafe extern "C" fn(
-            u32,
-            *const c_char,
-            *const *const c_char,
-            *const *const c_char,
-        ) -> i32,
+        unsafe extern "C" fn(u32, *const c_char, *const *const c_char, *const *const c_char) -> i32,
     >,
     start_enter: unsafe extern "C" fn(u32) -> i32,
 }
@@ -702,7 +695,8 @@ mod dlopen_loader {
             // SAFETY: `c_path` is a valid NUL-terminated path; `RTLD_NOW | RTLD_LOCAL`
             // loads `libkrun` only (validated not to be `libkrunfw`). We intentionally
             // keep the Rust cdylib mapped for the lifetime of the process.
-            let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            let handle =
+                unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
             if handle.is_null() {
                 // SAFETY: `dlerror` returns a thread-local C string describing the last dlopen error.
                 let err_ptr = unsafe { libc::dlerror() };
@@ -718,7 +712,8 @@ mod dlopen_loader {
             }
 
             let syms = unsafe { resolve_symbols(handle)? };
-            let origin: &'static str = Box::leak(cand.to_string_lossy().into_owned().into_boxed_str());
+            let origin: &'static str =
+                Box::leak(cand.to_string_lossy().into_owned().into_boxed_str());
             let _ = CACHED.set((syms, origin));
             let (cached_syms, cached_origin) = CACHED.get().expect("OnceLock just populated");
             return Ok(KrunLib {
@@ -770,7 +765,10 @@ mod dlopen_loader {
         Ok(out)
     }
 
-    unsafe fn dlsym_req<T: Copy>(handle: *mut c_void, name: &'static str) -> Result<T, KrunLoadError> {
+    unsafe fn dlsym_req<T: Copy>(
+        handle: *mut c_void,
+        name: &'static str,
+    ) -> Result<T, KrunLoadError> {
         let c_name = CString::new(name).map_err(|_| KrunLoadError::MissingSymbol(name))?;
         let ptr = unsafe { libc::dlsym(handle, c_name.as_ptr()) };
         if ptr.is_null() {
@@ -810,7 +808,9 @@ mod dlopen_loader {
             add_vsock: unsafe { dlsym_req(handle, "krun_add_vsock")? },
             add_vsock_port: unsafe { dlsym_req(handle, "krun_add_vsock_port")? },
             add_vsock_port2: unsafe { dlsym_req(handle, "krun_add_vsock_port2")? },
-            disable_implicit_console: unsafe { dlsym_req(handle, "krun_disable_implicit_console")? },
+            disable_implicit_console: unsafe {
+                dlsym_req(handle, "krun_disable_implicit_console")?
+            },
             set_console_output: unsafe { dlsym_opt(handle, "krun_set_console_output") },
             add_serial_console_default: unsafe {
                 dlsym_req(handle, "krun_add_serial_console_default")?
@@ -847,9 +847,16 @@ mod tests {
 
     #[test]
     fn libkrunfw_candidate_is_always_rejected() {
-        let err = validate_libkrun_candidate(Path::new("/nix/store/abc-libkrunfw-5/lib/libkrunfw.5.dylib"))
-            .unwrap_err();
+        let err = validate_libkrun_candidate(Path::new(
+            "/nix/store/abc-libkrunfw-5/lib/libkrunfw.5.dylib",
+        ))
+        .unwrap_err();
         assert!(matches!(err, KrunLoadError::ForbiddenLibkrunfwPath(_)));
-        assert!(validate_libkrun_candidate(Path::new("/nix/store/abc-libkrun-1.19.8/lib/libkrun.1.dylib")).is_ok());
+        assert!(
+            validate_libkrun_candidate(Path::new(
+                "/nix/store/abc-libkrun-1.19.8/lib/libkrun.1.dylib"
+            ))
+            .is_ok()
+        );
     }
 }

@@ -25,7 +25,9 @@ impl fmt::Display for IdError {
             Self::InvalidHexHash => f.write_str("invalid 64-char lowercase hex sha256"),
             Self::InvalidSliceId => f.write_str("invalid canonical slice_id"),
             Self::InvalidFnHashAlg => f.write_str("unknown fn_content_hash algorithm"),
-            Self::InvalidJobId => f.write_str("invalid job id (expected j-<26-char Crockford ULID>)"),
+            Self::InvalidJobId => {
+                f.write_str("invalid job id (expected j-<26-char Crockford ULID>)")
+            }
             Self::InvalidJobKind => f.write_str("unknown job kind"),
             Self::InvalidJobState => f.write_str("unknown job state"),
             Self::UlidTimestampOverflow => f.write_str("ULID timestamp exceeds 48 bits"),
@@ -64,9 +66,9 @@ impl Sha256 {
     /// First 16 bytes, used as `key_id` in attestations (§7.1).
     pub const fn key_id(&self) -> [u8; 16] {
         [
-            self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], self.0[6],
-            self.0[7], self.0[8], self.0[9], self.0[10], self.0[11], self.0[12], self.0[13],
-            self.0[14], self.0[15],
+            self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], self.0[6], self.0[7],
+            self.0[8], self.0[9], self.0[10], self.0[11], self.0[12], self.0[13], self.0[14],
+            self.0[15],
         ]
     }
 

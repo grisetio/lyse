@@ -458,10 +458,7 @@ impl Zone3Service {
                 MAX_CONCURRENT_TRACES as u64,
             )),
         )?;
-        let backend_idx = self
-            .backends
-            .iter()
-            .position(|b| Arc::ptr_eq(b, &backend));
+        let backend_idx = self.backends.iter().position(|b| Arc::ptr_eq(b, &backend));
         let _backend_slot = match backend_idx {
             Some(idx) => {
                 let cap = backend.max_concurrency();
@@ -674,10 +671,7 @@ pub(crate) mod test_support {
             }
         }
 
-        pub(crate) fn with_post_launch_isolation(
-            mut self,
-            res: Result<(), Zone3Refusal>,
-        ) -> Self {
+        pub(crate) fn with_post_launch_isolation(mut self, res: Result<(), Zone3Refusal>) -> Self {
             self.post_launch_isolation = res;
             self
         }

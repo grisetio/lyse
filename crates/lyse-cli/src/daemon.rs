@@ -59,7 +59,10 @@ pub const RUN_TRACE_OVERHEAD_SECS: u64 = 120;
 ///
 /// The trace runs to completion in `lysed`, so the read timeout is the script's
 /// wall-clock budget plus [`RUN_TRACE_OVERHEAD_SECS`].
-pub fn send_run_trace(sock_path: &Path, req: Zone3TraceRequest) -> Result<RunTraceResponse, CliError> {
+pub fn send_run_trace(
+    sock_path: &Path,
+    req: Zone3TraceRequest,
+) -> Result<RunTraceResponse, CliError> {
     let budget = Duration::from_millis(u64::from(req.script.max_wall_ms))
         + Duration::from_secs(RUN_TRACE_OVERHEAD_SECS);
     let mut stream = connect_daemon(sock_path)?;
@@ -68,7 +71,10 @@ pub fn send_run_trace(sock_path: &Path, req: Zone3TraceRequest) -> Result<RunTra
         CliError::daemon_unavailable("E_DAEMON_UNAVAILABLE: failed to write request to lysed")
     })?;
     read_frame(&mut stream, MAX_FRAME_LEN).map_err(|e| {
-        if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ) {
             CliError::timeout("E_TIMEOUT: lysed did not finish the trace in time")
         } else {
             CliError::daemon_unavailable("E_DAEMON_UNAVAILABLE: failed to read trace from lysed")

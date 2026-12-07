@@ -19,7 +19,10 @@ use crate::db::{
 use crate::env::LyseEnv;
 use crate::error::CliError;
 
-pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Result<ExitCode, CliError> {
+pub fn execute(
+    parser: &mut lexopt::Parser,
+    ws_flag: &mut Option<String>,
+) -> Result<ExitCode, CliError> {
     let mut job_id_arg: Option<String> = None;
     let mut verify = false;
 
@@ -117,7 +120,10 @@ fn status_job(env: &LyseEnv, job_id: JobId) -> Result<ExitCode, CliError> {
         DaemonResponse::Error(err) => Err(CliError::from_typed_error(err)),
         DaemonResponse::Unsupported { reasons } => {
             let rs: Vec<&str> = reasons.iter().map(|r| r.as_str()).collect();
-            Err(CliError::unsupported(format!("E_UNSUPPORTED({})", rs.join(","))))
+            Err(CliError::unsupported(format!(
+                "E_UNSUPPORTED({})",
+                rs.join(",")
+            )))
         }
         DaemonResponse::JobAccepted { .. } => Err(CliError::internal(
             "E_INTERNAL: unexpected JobAccepted response to JobStatus",
@@ -195,7 +201,8 @@ fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
             let slice_str = snap.slice_sha256.to_string();
             let checks = load_all_signed_checks(&claims_conn, Some(&slice_str))?;
             for ck in checks {
-                let (Some(payload), Some(sig)) = (ck.payload.as_deref(), ck.signature.as_deref()) else {
+                let (Some(payload), Some(sig)) = (ck.payload.as_deref(), ck.signature.as_deref())
+                else {
                     return Err(CliError::integrity(format!(
                         "E_INTEGRITY_FAILURE: att@{} missing payload or signature",
                         ck.att_id

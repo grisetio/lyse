@@ -139,14 +139,8 @@ pub fn sha256_borrowed_fd(fd: RawFd) -> io::Result<Sha256> {
     loop {
         // SAFETY: `buf` is valid for writes of `buf.len()` bytes; `pread` does not close `fd`
         // or modify its seek offset.
-        let rc = unsafe {
-            libc::pread(
-                fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-                offset,
-            )
-        };
+        let rc =
+            unsafe { libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), offset) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -160,7 +154,10 @@ pub fn sha256_borrowed_fd(fd: RawFd) -> io::Result<Sha256> {
         let n = rc as usize;
         hasher.update(&buf[..n]);
         offset = offset.checked_add(rc as libc::off_t).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "file size overflow during pread")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file size overflow during pread",
+            )
         })?;
     }
 
@@ -224,12 +221,8 @@ mod tests {
         let mut ro_file = File::open(&path).unwrap();
         let fd = ro_file.as_raw_fd();
         assert_fd_readonly(fd, "rootfs").unwrap();
-        let actual = verify_source_hash(
-            &FileSource::InheritedFd(fd),
-            "rootfs",
-            Some(expected),
-        )
-        .unwrap();
+        let actual =
+            verify_source_hash(&FileSource::InheritedFd(fd), "rootfs", Some(expected)).unwrap();
         assert_eq!(actual, expected);
 
         // Offset must remain at 0 after pread hashing.
@@ -239,10 +232,17 @@ mod tests {
         assert_eq!(read_back, payload);
 
         // Writable FD must be rejected (INV-OPEN-2).
-        let mut rw_file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut rw_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
         rw_file.seek(SeekFrom::Start(0)).unwrap();
         let err = assert_fd_readonly(rw_file.as_raw_fd(), "sample").unwrap_err();
-        assert!(matches!(err, LaunchError::WritableFdRejected { label: "sample" }));
+        assert!(matches!(
+            err,
+            LaunchError::WritableFdRejected { label: "sample" }
+        ));
 
         let _ = std::fs::remove_file(&path);
     }
@@ -256,8 +256,8 @@ mod tests {
         drop(f);
 
         let wrong = Sha256::digest(b"wrong-bytes");
-        let err = verify_source_hash(&FileSource::Path(path.clone()), "rootfs", Some(wrong))
-            .unwrap_err();
+        let err =
+            verify_source_hash(&FileSource::Path(path.clone()), "rootfs", Some(wrong)).unwrap_err();
         assert!(matches!(
             err,
             LaunchError::HashMismatch {
@@ -271,7 +271,9 @@ mod tests {
     #[test]
     fn fast_sha256_matches_proto_sha256_across_chunk_boundaries() {
         for len in [0usize, 1, 63, 64, 65, 4096, HASH_BUF_LEN + 137] {
-            let data: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) ^ 0x5a) as u8).collect();
+            let data: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(31) ^ 0x5a) as u8)
+                .collect();
             let mut fast = FastSha256::new();
             fast.update(&data);
             let got = Sha256::from_bytes(fast.finalize());

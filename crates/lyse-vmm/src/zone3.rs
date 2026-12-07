@@ -917,10 +917,7 @@ pub fn parse_pf_anchors(parent: Option<&str>, anchors_stdout: &str) -> Option<Ve
 /// succeeds and contains zero `nat pass`, `rdr pass`, or `binat pass` rules.
 ///
 /// Bounded by depth 8 and 256 anchors; fails closed on any error or bound exceeded.
-pub fn verify_pf_nat_tree<FNat, FAnchors>(
-    mut fetch_nat: FNat,
-    mut fetch_anchors: FAnchors,
-) -> bool
+pub fn verify_pf_nat_tree<FNat, FAnchors>(mut fetch_nat: FNat, mut fetch_anchors: FAnchors) -> bool
 where
     FNat: FnMut(Option<&str>) -> Option<String>,
     FAnchors: FnMut(Option<&str>) -> Option<String>,
@@ -2674,7 +2671,8 @@ mod tests {
         // Clean nested anchor tree passes:
         assert!(verify_pf_nat_tree(
             |a| match a {
-                None => Some("nat-anchor \"com.apple/*\" all\nrdr-anchor \"com.apple/*\" all\n".into()),
+                None =>
+                    Some("nat-anchor \"com.apple/*\" all\nrdr-anchor \"com.apple/*\" all\n".into()),
                 Some("com.apple") => Some(String::new()),
                 Some("com.apple/internet-sharing") => {
                     Some("nat on en0 from 192.168.64.0/24 to any -> (en0)\n".into())

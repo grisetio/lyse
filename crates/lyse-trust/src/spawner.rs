@@ -140,12 +140,9 @@ impl SpawnerRequest {
                         "truncated path len",
                     ));
                 }
-                let path_len = u32::from_le_bytes([
-                    body[pos],
-                    body[pos + 1],
-                    body[pos + 2],
-                    body[pos + 3],
-                ]) as usize;
+                let path_len =
+                    u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]])
+                        as usize;
                 pos += 4;
                 // Remaining fixed tail: vsock_port(4) + bin_sha(32) + rootfs_sha(32)
                 // + vcpus(1) + ram_mib(4) + scratch_mib(4) + timeout_secs(4) = 81 bytes.
@@ -167,12 +164,8 @@ impl SpawnerRequest {
                 })?;
                 pos += path_len;
 
-                let vsock_port = u32::from_le_bytes([
-                    body[pos],
-                    body[pos + 1],
-                    body[pos + 2],
-                    body[pos + 3],
-                ]);
+                let vsock_port =
+                    u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
                 pos += 4;
                 let bin_arr: [u8; 32] = body[pos..pos + 32].try_into().expect("32 bytes");
                 pos += 32;
@@ -180,26 +173,14 @@ impl SpawnerRequest {
                 pos += 32;
                 let vcpus = body[pos];
                 pos += 1;
-                let ram_mib = u32::from_le_bytes([
-                    body[pos],
-                    body[pos + 1],
-                    body[pos + 2],
-                    body[pos + 3],
-                ]);
+                let ram_mib =
+                    u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
                 pos += 4;
-                let scratch_mib = u32::from_le_bytes([
-                    body[pos],
-                    body[pos + 1],
-                    body[pos + 2],
-                    body[pos + 3],
-                ]);
+                let scratch_mib =
+                    u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
                 pos += 4;
-                let timeout_secs = u32::from_le_bytes([
-                    body[pos],
-                    body[pos + 1],
-                    body[pos + 2],
-                    body[pos + 3],
-                ]);
+                let timeout_secs =
+                    u32::from_le_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
 
                 Ok(Some(Self::SpawnVmm(SpawnVmmRequest {
                     vsock_path: PathBuf::from(path_str),
@@ -495,8 +476,7 @@ impl Zone2BRunner for SpawnerZone2BRunner {
         if let Some(parent) = input.vsock_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)
-                .map_err(|_| TypedError::new(ErrorCode::Internal, 104))?;
+            fs::create_dir_all(parent).map_err(|_| TypedError::new(ErrorCode::Internal, 104))?;
         }
         let _ = fs::remove_file(&input.vsock_path);
         let listener = UnixListener::bind(&input.vsock_path)
@@ -802,15 +782,18 @@ fn discover_macos_lib_dirs(
         && !v.trim().is_empty()
     {
         normalize_store_root(Path::new(v.trim()))
-    } else if let Some(found) = ["lib/libkrun.1.dylib", "lib/libkrun.dylib", "libkrun.1.dylib"]
-        .iter()
-        .find_map(|rel| {
-            let cand = libkrun_dir.join(rel);
-            cand.exists()
-                .then(|| otool_find_dep_dir(&cand, "libiconv"))
-                .flatten()
-        })
-    {
+    } else if let Some(found) = [
+        "lib/libkrun.1.dylib",
+        "lib/libkrun.dylib",
+        "libkrun.1.dylib",
+    ]
+    .iter()
+    .find_map(|rel| {
+        let cand = libkrun_dir.join(rel);
+        cand.exists()
+            .then(|| otool_find_dep_dir(&cand, "libiconv"))
+            .flatten()
+    }) {
         found
     } else if let Some(found) = otool_find_dep_dir(vmm_bin, "libiconv") {
         found
@@ -872,8 +855,7 @@ fn reap_exited_tracked(state: &mut WatchdogState) {
         let mut status: libc::c_int = 0;
         // SAFETY: `pid` is a tracked child of this process.
         let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        if rc == pid
-            || (rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD))
+        if rc == pid || (rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD))
         {
             state.children.remove(&pid);
         }
@@ -988,8 +970,9 @@ pub fn run_spawner_loop(control_fd: RawFd, config: &SpawnerConfig) -> io::Result
                             drop(kernel_fd);
                             drop(rootfs_fd);
                             drop(sample_fd);
-                            let timeout =
-                                Duration::from_secs(u64::from(spawn_req.timeout_secs.clamp(1, 3600)));
+                            let timeout = Duration::from_secs(u64::from(
+                                spawn_req.timeout_secs.clamp(1, 3600),
+                            ));
                             if let Ok(mut st) = shared.0.lock() {
                                 st.children.insert(pid, Instant::now() + timeout);
                                 shared.1.notify_one();
@@ -1192,11 +1175,9 @@ fn spawn_vmm_child(
                 ("VSOCK_SOCK", vsock_for_vmm.to_string_lossy().into_owned()),
             ] {
                 args.push(CString::new("-D").expect("static cstr"));
-                args.push(
-                    CString::new(format!("{k}={v}")).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "NUL in Seatbelt param")
-                    })?,
-                );
+                args.push(CString::new(format!("{k}={v}")).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "NUL in Seatbelt param")
+                })?);
             }
             args.push(path_to_cstr(&canon_vmm)?);
         } else {

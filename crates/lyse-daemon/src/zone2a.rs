@@ -234,8 +234,8 @@ impl VmmZone2A {
     ) -> Result<LiveVmmSession, TypedError> {
         let sock_path = unique_vm_socket_path(&self.config.sock_dir, &binary_sha256);
         let _ = fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path)
-            .map_err(|_| TypedError::new(ErrorCode::Internal, 20))?;
+        let listener =
+            UnixListener::bind(&sock_path).map_err(|_| TypedError::new(ErrorCode::Internal, 20))?;
         let _ = fs::set_permissions(&sock_path, Permissions::from_mode(0o600));
 
         let rootfs = match (&self.config.rootfs_path, self.config.rootfs_sha256) {
@@ -278,9 +278,7 @@ impl VmmZone2A {
         let mut handle = self.sandbox.launch(&spec).map_err(|e| {
             let _ = fs::remove_file(&sock_path);
             match e {
-                lyse_vmm::LaunchError::Refused(_) => {
-                    TypedError::new(ErrorCode::TierUnavailable, 1)
-                }
+                lyse_vmm::LaunchError::Refused(_) => TypedError::new(ErrorCode::TierUnavailable, 1),
                 lyse_vmm::LaunchError::HashMismatch { .. } => {
                     TypedError::new(ErrorCode::SampleHashMismatch, 1)
                 }
@@ -552,7 +550,10 @@ impl LocalGuestZone2A {
         sample_path: &Path,
     ) -> Result<LiveLocalGuestSession, TypedError> {
         let seq = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let session_dir = self.config.sock_dir.join(format!("s{}-{seq}", std::process::id()));
+        let session_dir = self
+            .config
+            .sock_dir
+            .join(format!("s{}-{seq}", std::process::id()));
         ensure_dir_mode(&session_dir, 0o700)
             .map_err(|_| TypedError::new(ErrorCode::Internal, 30))?;
 

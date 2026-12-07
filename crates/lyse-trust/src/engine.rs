@@ -29,9 +29,7 @@ use crate::crypto::{
     verify_human_confirm, verify_human_retract,
 };
 use crate::spawner::{Zone2BCheckInput, Zone2BRunner};
-use crate::store::{
-    DEFAULT_PUBLISH_INTERVAL, NewClaimParams, StoreError, StoredClaim, TrustStore,
-};
+use crate::store::{DEFAULT_PUBLISH_INTERVAL, NewClaimParams, StoreError, StoredClaim, TrustStore};
 
 /// Default rate limit for Zone 2B checks per workspace per hour (§7.5).
 pub const DEFAULT_MAX_CHECKS_PER_HOUR: u32 = 60;
@@ -202,10 +200,7 @@ impl TrustEngine {
     /// Dispatch a `trustd.sock` request after verifying peer UID == `daemon_uid` (INV-AUTH-1).
     pub fn handle_trust_request(&mut self, peer_uid: u32, req: TrustRequest) -> TrustResponse {
         if peer_uid != self.config.daemon_uid {
-            return TrustResponse::Error(TypedError::new(
-                ErrorCode::Unauthorized,
-                peer_uid as u64,
-            ));
+            return TrustResponse::Error(TypedError::new(ErrorCode::Unauthorized, peer_uid as u64));
         }
 
         match req {
@@ -325,7 +320,9 @@ impl TrustEngine {
 
         let claim = match self.store.get_claim(claim_id) {
             Ok(Some(c)) => c,
-            Ok(None) => return TrustResponse::Error(TypedError::new(ErrorCode::NotFound, claim_id)),
+            Ok(None) => {
+                return TrustResponse::Error(TypedError::new(ErrorCode::NotFound, claim_id));
+            }
             Err(e) => return TrustResponse::Error(e.to_typed_error()),
         };
 
@@ -367,7 +364,9 @@ impl TrustEngine {
 
         let claim = match self.store.get_claim(claim_id) {
             Ok(Some(c)) => c,
-            Ok(None) => return TrustResponse::Error(TypedError::new(ErrorCode::NotFound, claim_id)),
+            Ok(None) => {
+                return TrustResponse::Error(TypedError::new(ErrorCode::NotFound, claim_id));
+            }
             Err(e) => return TrustResponse::Error(e.to_typed_error()),
         };
 
@@ -405,7 +404,10 @@ impl TrustEngine {
         // Rate-limit checks per workspace per hour (default 60, §7.5).
         let now_ms = current_time_ms();
         let window_start = now_ms.saturating_sub(self.config.rate_limit_window_ms);
-        let recent = match self.store.count_recent_checks(&claim.slice_sha256, window_start) {
+        let recent = match self
+            .store
+            .count_recent_checks(&claim.slice_sha256, window_start)
+        {
             Ok(n) => n,
             Err(e) => return TrustResponse::Error(e.to_typed_error()),
         };
@@ -771,10 +773,7 @@ impl TrustEngine {
             || peer_uid == self.config.trust_uid
             || (peer_uid == self.config.operator_uid && self.config.has_dedicated_operator_uid());
         if !authorized {
-            return HumanResponse::Error(TypedError::new(
-                ErrorCode::Unauthorized,
-                peer_uid as u64,
-            ));
+            return HumanResponse::Error(TypedError::new(ErrorCode::Unauthorized, peer_uid as u64));
         }
 
         let vk = match VerifyingKey::from_bytes(&public_key) {
@@ -887,7 +886,9 @@ impl TrustEngine {
 
         let claim = match self.store.get_claim(claim_id) {
             Ok(Some(c)) => c,
-            Ok(None) => return HumanResponse::Error(TypedError::new(ErrorCode::NotFound, claim_id)),
+            Ok(None) => {
+                return HumanResponse::Error(TypedError::new(ErrorCode::NotFound, claim_id));
+            }
             Err(e) => return HumanResponse::Error(e.to_typed_error()),
         };
 

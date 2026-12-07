@@ -51,8 +51,9 @@ pub fn open_immutable_ro(path: &Path) -> Result<Connection, CliError> {
         )));
     }
     let uri = sqlite_immutable_ro_uri(path)?;
-    let flags =
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     Connection::open_with_flags(&uri, flags).map_err(|e| {
         CliError::integrity(format!(
             "E_INTEGRITY_FAILURE: cannot open sqlite snapshot {}: {e}",
@@ -139,7 +140,11 @@ pub fn install_query_guards(conn: &mut Connection, timeout: Duration) -> Result<
             _ => Authorization::Deny,
         }
     }))
-    .map_err(|e| CliError::internal(format!("E_INTERNAL: failed to install SQLite authorizer: {e}")))?;
+    .map_err(|e| {
+        CliError::internal(format!(
+            "E_INTERNAL: failed to install SQLite authorizer: {e}"
+        ))
+    })?;
 
     let start = Instant::now();
     conn.progress_handler(1000, Some(move || start.elapsed() >= timeout))
@@ -250,10 +255,9 @@ impl WorkspaceSnapshot {
 
         // Fallback for `tests/perf/queries.sql` schema (`fn_hash_ver`, `fn_hash`).
         let fallback_sql = "SELECT entry_va, c_need_gen, asm_need_gen, fn_hash_ver, fn_hash FROM fn WHERE entry_va = ?1";
-        let mut stmt = self
-            .facts
-            .prepare(fallback_sql)
-            .map_err(|e| CliError::integrity(format!("E_INTEGRITY_FAILURE: fn schema error: {e}")))?;
+        let mut stmt = self.facts.prepare(fallback_sql).map_err(|e| {
+            CliError::integrity(format!("E_INTEGRITY_FAILURE: fn schema error: {e}"))
+        })?;
         stmt.query_row([va_i64], |row| {
             let alg = match row.get::<_, Option<i64>>(3)? {
                 Some(1) => Some("lyse-fnhash-v1".to_string()),
@@ -320,7 +324,9 @@ impl WorkspaceSnapshot {
                 let mut stmt = self
                     .facts
                     .prepare("SELECT file_off, len FROM str WHERE handle = ?1")
-                    .map_err(|e| CliError::integrity(format!("E_INTEGRITY_FAILURE: str schema: {e}")))?;
+                    .map_err(|e| {
+                        CliError::integrity(format!("E_INTEGRITY_FAILURE: str schema: {e}"))
+                    })?;
                 stmt.query_row([&h_str], |row| {
                     Ok(HandleRow {
                         file_off: row.get::<_, i64>(0)? as u64,
@@ -350,7 +356,9 @@ impl WorkspaceSnapshot {
                 let mut stmt = self
                     .facts
                     .prepare("SELECT file_off, len FROM imp WHERE sym = ?1")
-                    .map_err(|e| CliError::integrity(format!("E_INTEGRITY_FAILURE: imp schema: {e}")))?;
+                    .map_err(|e| {
+                        CliError::integrity(format!("E_INTEGRITY_FAILURE: imp schema: {e}"))
+                    })?;
                 stmt.query_row([&h_str], |row| {
                     Ok(HandleRow {
                         file_off: row.get::<_, i64>(0)? as u64,
@@ -387,13 +395,11 @@ fn read_meta_gen(facts: &Connection) -> Result<u64, CliError> {
             ))
         })?
         .flatten()
-        .ok_or_else(|| {
-            CliError::integrity("E_INTEGRITY_FAILURE: facts.db missing meta.gen row")
-        })?;
+        .ok_or_else(|| CliError::integrity("E_INTEGRITY_FAILURE: facts.db missing meta.gen row"))?;
 
-    raw.trim().parse::<u64>().map_err(|_| {
-        CliError::integrity("E_INTEGRITY_FAILURE: facts.meta.gen is not a valid u64")
-    })
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|_| CliError::integrity("E_INTEGRITY_FAILURE: facts.meta.gen is not a valid u64"))
 }
 
 pub fn value_ref_to_string(val: ValueRef<'_>) -> String {
@@ -494,7 +500,9 @@ fn map_full_claim_row(row: &Row<'_>) -> rusqlite::Result<ClaimRow> {
     Ok(ClaimRow {
         claim_id: value_ref_to_string(row.get_ref_unwrap(0)),
         binary_sha256: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-        slice_id: row.get::<_, Option<String>>(2)?.unwrap_or_else(|| "-".to_string()),
+        slice_id: row
+            .get::<_, Option<String>>(2)?
+            .unwrap_or_else(|| "-".to_string()),
         slice_sha256: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
         entry_va: row.get::<_, i64>(4)? as u64,
         kind: row.get::<_, String>(5)?,
@@ -514,7 +522,9 @@ fn map_light_claim_row(row: &Row<'_>) -> rusqlite::Result<ClaimRow> {
     Ok(ClaimRow {
         claim_id: value_ref_to_string(row.get_ref_unwrap(0)),
         binary_sha256: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-        slice_id: row.get::<_, Option<String>>(2)?.unwrap_or_else(|| "-".to_string()),
+        slice_id: row
+            .get::<_, Option<String>>(2)?
+            .unwrap_or_else(|| "-".to_string()),
         slice_sha256: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
         entry_va: row.get::<_, i64>(4)? as u64,
         kind: row.get::<_, String>(5)?,
@@ -577,7 +587,10 @@ pub fn load_fn_claims(
     Ok(out)
 }
 
-pub fn load_claim_by_id(claims_conn: &Connection, claim_id: &str) -> Result<Option<ClaimRow>, CliError> {
+pub fn load_claim_by_id(
+    claims_conn: &Connection,
+    claim_id: &str,
+) -> Result<Option<ClaimRow>, CliError> {
     let full_sql = "SELECT claim_id, binary_sha256, slice_id, slice_sha256, entry_va, kind, rev, value, tier, contradicted, retracted, fn_hash_alg, fn_content_hash, assumptions_count, isolation_tier \
                     FROM claim WHERE claim_id = ?1";
     if let Ok(mut stmt) = claims_conn.prepare(full_sql) {
@@ -656,7 +669,8 @@ pub fn load_checks_for_claim(
         return Ok(out);
     }
 
-    let light_sql = "SELECT att_id, claim_id, verdict FROM \"check\" WHERE claim_id = ?1 ORDER BY id ASC";
+    let light_sql =
+        "SELECT att_id, claim_id, verdict FROM \"check\" WHERE claim_id = ?1 ORDER BY id ASC";
     let mut stmt = claims_conn
         .prepare(light_sql)
         .map_err(|e| CliError::integrity(format!("E_INTEGRITY_FAILURE: check schema: {e}")))?;

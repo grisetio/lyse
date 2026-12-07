@@ -55,16 +55,24 @@ pub enum AttestError {
 impl fmt::Display for AttestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidDomainPrefix => f.write_str("missing or invalid lyse-attest-v1 domain prefix"),
-            Self::UnsupportedSchemaVersion(v) => write!(f, "unsupported attestation schema_version: {v}"),
+            Self::InvalidDomainPrefix => {
+                f.write_str("missing or invalid lyse-attest-v1 domain prefix")
+            }
+            Self::UnsupportedSchemaVersion(v) => {
+                write!(f, "unsupported attestation schema_version: {v}")
+            }
             Self::UnexpectedEof => f.write_str("unexpected EOF while decoding attestation"),
             Self::TrailingBytes => f.write_str("trailing bytes after attestation payload"),
             Self::InvalidEnum => f.write_str("out-of-range enum value in attestation"),
             Self::InvalidSliceId => f.write_str("invalid slice_id in attestation"),
             Self::InvalidCoverage => f.write_str("invalid coverage (hit_blocks > total_blocks)"),
             Self::EmptyEvidenceZones => f.write_str("evidence_zones must not be empty"),
-            Self::UnsortedOrDuplicateZones => f.write_str("evidence_zones must be strictly sorted and unique"),
-            Self::UnsortedOrDuplicateAssumptions => f.write_str("assumptions must be strictly sorted and unique"),
+            Self::UnsortedOrDuplicateZones => {
+                f.write_str("evidence_zones must be strictly sorted and unique")
+            }
+            Self::UnsortedOrDuplicateAssumptions => {
+                f.write_str("assumptions must be strictly sorted and unique")
+            }
             Self::SizeLimitExceeded => f.write_str("attestation field exceeds cap"),
             Self::InvalidFailFeedback => f.write_str("invalid FailFeedback payload"),
         }
@@ -684,7 +692,8 @@ impl AttestationPayload {
         let binary_sha256 = BinarySha256::from_bytes(r.fixed::<32>()?);
         // 5. slice_id
         let slice_bytes = r.len_bytes(64)?;
-        let slice_str = core::str::from_utf8(slice_bytes).map_err(|_| AttestError::InvalidSliceId)?;
+        let slice_str =
+            core::str::from_utf8(slice_bytes).map_err(|_| AttestError::InvalidSliceId)?;
         let slice_id = slice_str
             .parse::<SliceId>()
             .map_err(|_| AttestError::InvalidSliceId)?;
@@ -920,7 +929,9 @@ pub fn validate_equiv_verdict(
     if metrics.budget_exhausted {
         return Verdict::Inconclusive(InconclusiveReason::BudgetExhausted);
     }
-    if !metrics.coverage.meets_threshold_bps(policy.min_block_coverage_bps)
+    if !metrics
+        .coverage
+        .meets_threshold_bps(policy.min_block_coverage_bps)
         || metrics.cases_run < policy.min_corpus_cases
     {
         return Verdict::Inconclusive(InconclusiveReason::LowCoverage);
@@ -1062,46 +1073,121 @@ mod tests {
 
         let mutations: Vec<AttestationPayload> = vec![
             // field 2: key_id
-            { let mut p = base.clone(); p.key_id[0] ^= 1; p },
+            {
+                let mut p = base.clone();
+                p.key_id[0] ^= 1;
+                p
+            },
             // field 3: nonce
-            { let mut p = base.clone(); p.nonce[31] ^= 1; p },
+            {
+                let mut p = base.clone();
+                p.nonce[31] ^= 1;
+                p
+            },
             // field 4: binary_sha256
-            { let mut p = base.clone(); p.binary_sha256 = BinarySha256::digest(b"other"); p },
+            {
+                let mut p = base.clone();
+                p.binary_sha256 = BinarySha256::digest(b"other");
+                p
+            },
             // field 5: slice_id
-            { let mut p = base.clone(); p.slice_id = SliceId::Thin; p },
+            {
+                let mut p = base.clone();
+                p.slice_id = SliceId::Thin;
+                p
+            },
             // field 6: entry_va
-            { let mut p = base.clone(); p.entry_va += 4; p },
+            {
+                let mut p = base.clone();
+                p.entry_va += 4;
+                p
+            },
             // field 7: fn_content_hash
-            { let mut p = base.clone(); p.fn_content_hash.alg = FnHashAlg::RangeV1; p },
+            {
+                let mut p = base.clone();
+                p.fn_content_hash.alg = FnHashAlg::RangeV1;
+                p
+            },
             // field 8: claim_hash
-            { let mut p = base.clone(); p.claim_hash = Sha256::digest(b"claim2"); p },
+            {
+                let mut p = base.clone();
+                p.claim_hash = Sha256::digest(b"claim2");
+                p
+            },
             // field 9: verifier_image_hash
-            { let mut p = base.clone(); p.verifier_image_hash = Sha256::digest(b"vimg2"); p },
+            {
+                let mut p = base.clone();
+                p.verifier_image_hash = Sha256::digest(b"vimg2");
+                p
+            },
             // field 10: sleigh_spec_hash
-            { let mut p = base.clone(); p.sleigh_spec_hash = Sha256::digest(b"sleigh2"); p },
+            {
+                let mut p = base.clone();
+                p.sleigh_spec_hash = Sha256::digest(b"sleigh2");
+                p
+            },
             // field 11: check_spec_hash
-            { let mut p = base.clone(); p.check_spec_hash = Sha256::digest(b"cs2"); p },
+            {
+                let mut p = base.clone();
+                p.check_spec_hash = Sha256::digest(b"cs2");
+                p
+            },
             // field 12: stub_spec_hash
-            { let mut p = base.clone(); p.stub_spec_hash = Sha256::digest(b"ss2"); p },
+            {
+                let mut p = base.clone();
+                p.stub_spec_hash = Sha256::digest(b"ss2");
+                p
+            },
             // field 13: input_domain_hash
-            { let mut p = base.clone(); p.input_domain_hash = Sha256::digest(b"id2"); p },
+            {
+                let mut p = base.clone();
+                p.input_domain_hash = Sha256::digest(b"id2");
+                p
+            },
             // field 14: seed_commitment
-            { let mut p = base.clone(); p.seed_commitment = Sha256::digest(b"sc2"); p },
+            {
+                let mut p = base.clone();
+                p.seed_commitment = Sha256::digest(b"sc2");
+                p
+            },
             // field 15: target_arch_abi
-            { let mut p = base.clone(); p.target_arch_abi.data_model = DataModel::Llp64; p },
+            {
+                let mut p = base.clone();
+                p.target_arch_abi.data_model = DataModel::Llp64;
+                p
+            },
             // field 16: isolation_tier
-            { let mut p = base.clone(); p.isolation_tier = IsolationTier::ProcessJailedDegraded; p },
+            {
+                let mut p = base.clone();
+                p.isolation_tier = IsolationTier::ProcessJailedDegraded;
+                p
+            },
             // field 18: coverage
-            { let mut p = base.clone(); p.coverage.hit_blocks = 18; p },
+            {
+                let mut p = base.clone();
+                p.coverage.hit_blocks = 18;
+                p
+            },
             // field 19: assumptions
-            { let mut p = base.clone(); p.assumptions.push(AssumptionCode::SingleThreaded); p },
+            {
+                let mut p = base.clone();
+                p.assumptions.push(AssumptionCode::SingleThreaded);
+                p
+            },
             // field 20: verdict
-            { let mut p = base.clone(); p.verdict = Verdict::Inconclusive(InconclusiveReason::LowCoverage); p },
+            {
+                let mut p = base.clone();
+                p.verdict = Verdict::Inconclusive(InconclusiveReason::LowCoverage);
+                p
+            },
         ];
 
         for (i, mutated) in mutations.iter().enumerate() {
             let bytes = mutated.encode_signing_bytes().unwrap();
-            assert_ne!(bytes, base_bytes, "mutation #{i} did not alter signing bytes");
+            assert_ne!(
+                bytes, base_bytes,
+                "mutation #{i} did not alter signing bytes"
+            );
         }
     }
 
@@ -1121,7 +1207,10 @@ mod tests {
             fn_hash_matched: true,
             has_divergence: false,
         };
-        assert_eq!(validate_equiv_verdict(Verdict::Pass, &good, &policy), Verdict::Pass);
+        assert_eq!(
+            validate_equiv_verdict(Verdict::Pass, &good, &policy),
+            Verdict::Pass
+        );
 
         // Below 0.90 coverage -> Inconclusive(LowCoverage) even if worker claims Pass
         let mut low_cov = good.clone();
@@ -1205,10 +1294,7 @@ mod tests {
         );
 
         let mut unsorted_assump = sample_payload();
-        unsorted_assump.assumptions = vec![
-            AssumptionCode::NoSimd,
-            AssumptionCode::BoundedCorpus,
-        ];
+        unsorted_assump.assumptions = vec![AssumptionCode::NoSimd, AssumptionCode::BoundedCorpus];
         assert_eq!(
             unsorted_assump.encode_signing_bytes(),
             Err(AttestError::UnsortedOrDuplicateAssumptions)

@@ -36,7 +36,10 @@ use crate::output::{write_fn_file_bounded, write_idx_file_bounded};
 /// Hard safety cap when reading raw handle bytes from a sample or blob before hashing/framing.
 const MAX_HANDLE_READ_BYTES: u64 = 1024 * 1024;
 
-pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Result<ExitCode, CliError> {
+pub fn execute(
+    parser: &mut lexopt::Parser,
+    ws_flag: &mut Option<String>,
+) -> Result<ExitCode, CliError> {
     let mut target: Option<String> = None;
     let mut want_c = false;
     let mut want_asm = false;
@@ -154,7 +157,9 @@ fn view_function(
 ) -> Result<ExitCode, CliError> {
     let snap = WorkspaceSnapshot::open(env)?;
     let fn_row = snap.lookup_fn(va)?.ok_or_else(|| {
-        CliError::not_found(format!("E_NOT_FOUND: function 0x{va:x} not found in facts.db"))
+        CliError::not_found(format!(
+            "E_NOT_FOUND: function 0x{va:x} not found in facts.db"
+        ))
     })?;
 
     let need_gen = match kind {
@@ -218,12 +223,17 @@ fn view_function(
                         Err(CliError::job_failed(format!("job {job_id} failed")))
                     }
                 }
-                _ => Err(CliError::internal("E_INTERNAL: non-terminal job after wait")),
+                _ => Err(CliError::internal(
+                    "E_INTERNAL: non-terminal job after wait",
+                )),
             }
         }
         DaemonResponse::Unsupported { reasons } => {
             let rs: Vec<&str> = reasons.iter().map(|r| r.as_str()).collect();
-            Err(CliError::unsupported(format!("E_UNSUPPORTED({})", rs.join(","))))
+            Err(CliError::unsupported(format!(
+                "E_UNSUPPORTED({})",
+                rs.join(",")
+            )))
         }
         DaemonResponse::Error(err) => Err(CliError::from_typed_error(err)),
         DaemonResponse::JobStatus { .. } => Err(CliError::internal(
@@ -296,7 +306,8 @@ fn print_fn_claims_trailer<W: Write>(
         let checks = load_checks_for_claim(&claims_conn, &cl.claim_id)?;
         if let Some(ref v) = verifier {
             for ck in &checks {
-                if let (Some(payload), Some(sig)) = (ck.payload.as_deref(), ck.signature.as_deref()) {
+                if let (Some(payload), Some(sig)) = (ck.payload.as_deref(), ck.signature.as_deref())
+                {
                     v.verify_attestation(payload, sig)?;
                 }
             }
@@ -310,7 +321,12 @@ fn print_fn_claims_trailer<W: Write>(
         by_kind.entry(cl.kind.clone()).or_default().push(cl);
     }
 
-    writeln!(out, "// --- lyse claims trailer (fn=0x{:x}) ---", fn_row.entry_va).map_err(io_err)?;
+    writeln!(
+        out,
+        "// --- lyse claims trailer (fn=0x{:x}) ---",
+        fn_row.entry_va
+    )
+    .map_err(io_err)?;
 
     for (kind_name, group) in &by_kind {
         let mut candidates = Vec::with_capacity(group.len());
@@ -335,9 +351,7 @@ fn print_fn_claims_trailer<W: Write>(
             let effective_assumptions = if cl.assumptions_count > 0 {
                 cl.assumptions_count
             } else {
-                latest_pass
-                    .and_then(|ck| ck.assumptions_count)
-                    .unwrap_or(0)
+                latest_pass.and_then(|ck| ck.assumptions_count).unwrap_or(0)
             };
             stale_flags.push((stale_verified, effective_assumptions));
             candidates.push(ClaimCandidate {
@@ -381,7 +395,11 @@ fn print_fn_claims_trailer<W: Write>(
                 let (st, assump) = stale_flags[i];
                 let tier_label = format_claim_tier_label(&candidates[i], st, assump);
                 let val = safe_trailer_value(cl);
-                let contra = if cl.contradicted { " contradicted=true" } else { "" };
+                let contra = if cl.contradicted {
+                    " contradicted=true"
+                } else {
+                    ""
+                };
                 writeln!(
                     out,
                     "//   conflict {kind_name}: {val} [tier={tier_label} id=claim@{} rev={}{contra}]",
@@ -445,7 +463,11 @@ fn is_claim_verified_stale(
     false
 }
 
-fn format_claim_tier_label(cand: &ClaimCandidate, stale_verified: bool, assumptions: u32) -> String {
+fn format_claim_tier_label(
+    cand: &ClaimCandidate,
+    stale_verified: bool,
+    assumptions: u32,
+) -> String {
     match cand.tier {
         ClaimTier::Human => "human".to_string(),
         ClaimTier::Verified if stale_verified => {
@@ -490,7 +512,10 @@ fn view_idx(env: &LyseEnv, idx_name: &str) -> Result<ExitCode, CliError> {
         if e.kind() == io::ErrorKind::NotFound {
             CliError::not_found(format!("E_NOT_FOUND: idx/{idx_name} not found"))
         } else {
-            CliError::internal(format!("E_INTERNAL: cannot read idx/{idx_name}: {}", e.kind()))
+            CliError::internal(format!(
+                "E_INTERNAL: cannot read idx/{idx_name}: {}",
+                e.kind()
+            ))
         }
     })?;
 
@@ -551,12 +576,7 @@ fn view_claim(
     }
 
     for ck in &checks {
-        writeln!(
-            out,
-            "check att@{} verdict={}",
-            ck.att_id, ck.verdict
-        )
-        .map_err(io_err)?;
+        writeln!(out, "check att@{} verdict={}", ck.att_id, ck.verdict).map_err(io_err)?;
     }
 
     Ok(ExitCode::Success)
@@ -659,9 +679,9 @@ fn view_handle(env: &LyseEnv, raw_handle: &str, max_bytes: usize) -> Result<Exit
     }
 
     let snap = WorkspaceSnapshot::open(env)?;
-    let row = snap
-        .lookup_handle(&handle)?
-        .ok_or_else(|| CliError::not_found(format!("E_NOT_FOUND: handle {raw_handle} not found")))?;
+    let row = snap.lookup_handle(&handle)?.ok_or_else(|| {
+        CliError::not_found(format!("E_NOT_FOUND: handle {raw_handle} not found"))
+    })?;
 
     if row.byte_len > MAX_HANDLE_READ_BYTES {
         return Err(CliError::integrity(

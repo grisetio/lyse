@@ -1285,11 +1285,7 @@ impl WorkspaceStore {
                 out.functions.push(FunctionRow {
                     entry_va,
                     size,
-                    origin: if is_lib {
-                        FnOrigin::Lib
-                    } else {
-                        FnOrigin::App
-                    },
+                    origin: if is_lib { FnOrigin::Lib } else { FnOrigin::App },
                     lib_match,
                     sym: None,
                     content_hash,
@@ -1311,9 +1307,7 @@ impl WorkspaceStore {
                 let Ok(sym) = sym_s.parse::<Handle>() else {
                     continue;
                 };
-                let st_idx = st_opt
-                    .as_deref()
-                    .and_then(|n| safe_index.get(n).copied());
+                let st_idx = st_opt.as_deref().and_then(|n| safe_index.get(n).copied());
                 imp_by_va.insert(slot_va, (sym, st_idx));
                 out.imports.push(ImportRow {
                     slot_va,
@@ -1395,9 +1389,9 @@ impl WorkspaceStore {
 
         // Calls
         {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT caller_va, site_va, callee_va, kind FROM call ORDER BY caller_va, site_va")?;
+            let mut stmt = self.conn.prepare(
+                "SELECT caller_va, site_va, callee_va, kind FROM call ORDER BY caller_va, site_va",
+            )?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
                 let caller_va = r.get::<_, i64>(0)? as u64;
@@ -1472,7 +1466,16 @@ impl WorkspaceStore {
         let tables: [(&str, &[&str]); 8] = [
             ("meta", &["key", "value"]),
             ("seg", &["perm", "kind", "name"]),
-            ("fn", &["name", "fn_hash", "fn_hash_alg", "fn_content_hash", "engine"]),
+            (
+                "fn",
+                &[
+                    "name",
+                    "fn_hash",
+                    "fn_hash_alg",
+                    "fn_content_hash",
+                    "engine",
+                ],
+            ),
             ("call", &["kind"]),
             ("xref", &["kind"]),
             ("str", &["enc", "handle", "blob_rel"]),

@@ -44,7 +44,10 @@ fn main() -> ExitCode {
 
 fn run() -> Result<LyseExit, (LyseExit, String)> {
     let mut parser = lexopt::Parser::from_env();
-    let cmd = match parser.next().map_err(|e| (LyseExit::UsageError, e.to_string()))? {
+    let cmd = match parser
+        .next()
+        .map_err(|e| (LyseExit::UsageError, e.to_string()))?
+    {
         Some(Value(v)) => v
             .into_string()
             .map_err(|_| (LyseExit::UsageError, "non-UTF-8 subcommand".to_string()))?,
@@ -55,7 +58,10 @@ fn run() -> Result<LyseExit, (LyseExit, String)> {
         Some(other) => {
             return Err((
                 LyseExit::UsageError,
-                format!("unexpected argument before subcommand: {}", other.unexpected()),
+                format!(
+                    "unexpected argument before subcommand: {}",
+                    other.unexpected()
+                ),
             ));
         }
     };
@@ -97,7 +103,10 @@ fn cmd_init(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, String)> 
     let mut trust_pub = default_trust_pub_path();
     let mut force = false;
 
-    while let Some(arg) = parser.next().map_err(|e| (LyseExit::UsageError, e.to_string()))? {
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| (LyseExit::UsageError, e.to_string()))?
+    {
         match arg {
             Long("state") => {
                 state_dir = PathBuf::from(
@@ -126,12 +135,20 @@ fn cmd_init(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, String)> 
     let trust_dir = state_dir.join("trust");
     let secrets = HostSecrets::generate()
         .map_err(|e| (LyseExit::InternalError, format!("CSPRNG failure: {e}")))?;
-    secrets
-        .save(&trust_dir, &trust_pub, force)
-        .map_err(|e| (LyseExit::InternalError, format!("failed to write keys: {e}")))?;
+    secrets.save(&trust_dir, &trust_pub, force).map_err(|e| {
+        (
+            LyseExit::InternalError,
+            format!("failed to write keys: {e}"),
+        )
+    })?;
 
-    let store = TrustStore::open(&state_dir, secrets.clone(), DEFAULT_PUBLISH_INTERVAL)
-        .map_err(|e| (LyseExit::InternalError, format!("failed to initialize claims.db: {e}")))?;
+    let store =
+        TrustStore::open(&state_dir, secrets.clone(), DEFAULT_PUBLISH_INTERVAL).map_err(|e| {
+            (
+                LyseExit::InternalError,
+                format!("failed to initialize claims.db: {e}"),
+            )
+        })?;
 
     println!("initialized lyse-trust state at {}", state_dir.display());
     println!("trust_pub={}", trust_pub.display());
@@ -151,7 +168,10 @@ fn cmd_enroll_human(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, S
     let mut passphrase_env: Option<String> = None;
     let mut offline = false;
 
-    while let Some(arg) = parser.next().map_err(|e| (LyseExit::UsageError, e.to_string()))? {
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| (LyseExit::UsageError, e.to_string()))?
+    {
         match arg {
             Long("state") => {
                 state_dir = PathBuf::from(
@@ -211,10 +231,18 @@ fn cmd_enroll_human(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, S
     }
 
     let public_key: [u8; 32] = if let Some(hex_s) = pubkey_hex {
-        let bytes = hex_decode_lower_fixed::<32>(hex_s.trim())
-            .ok_or_else(|| (LyseExit::UsageError, "invalid 64-char hex --pubkey".to_string()))?;
-        VerifyingKey::from_bytes(&bytes)
-            .map_err(|_| (LyseExit::UsageError, "invalid Ed25519 public key".to_string()))?;
+        let bytes = hex_decode_lower_fixed::<32>(hex_s.trim()).ok_or_else(|| {
+            (
+                LyseExit::UsageError,
+                "invalid 64-char hex --pubkey".to_string(),
+            )
+        })?;
+        VerifyingKey::from_bytes(&bytes).map_err(|_| {
+            (
+                LyseExit::UsageError,
+                "invalid Ed25519 public key".to_string(),
+            )
+        })?;
         bytes
     } else {
         let out_path = key_out.ok_or_else(|| {
@@ -237,8 +265,12 @@ fn cmd_enroll_human(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, S
         let sk = SigningKey::from_bytes(&raw);
         let save_res = save_human_key(&out_path, &sk, Some(&passphrase));
         passphrase.fill(0);
-        save_res
-            .map_err(|e| (LyseExit::InternalError, format!("failed to write human key: {e}")))?;
+        save_res.map_err(|e| {
+            (
+                LyseExit::InternalError,
+                format!("failed to write human key: {e}"),
+            )
+        })?;
         sk.verifying_key().to_bytes()
     };
 
@@ -246,10 +278,19 @@ fn cmd_enroll_human(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, S
     let key_id = compute_key_id(&vk);
 
     if offline {
-        let secrets = HostSecrets::load(&state_dir.join("trust"))
-            .map_err(|e| (LyseExit::InternalError, format!("failed to load host secrets: {e}")))?;
-        let mut store = TrustStore::open(&state_dir, secrets, DEFAULT_PUBLISH_INTERVAL)
-            .map_err(|e| (LyseExit::IntegrityFailure, format!("store open failed: {e}")))?;
+        let secrets = HostSecrets::load(&state_dir.join("trust")).map_err(|e| {
+            (
+                LyseExit::InternalError,
+                format!("failed to load host secrets: {e}"),
+            )
+        })?;
+        let mut store =
+            TrustStore::open(&state_dir, secrets, DEFAULT_PUBLISH_INTERVAL).map_err(|e| {
+                (
+                    LyseExit::IntegrityFailure,
+                    format!("store open failed: {e}"),
+                )
+            })?;
         store
             .enroll_human_key(key_id, public_key, &label)
             .map_err(|e| (LyseExit::InternalError, format!("enroll failed: {e}")))?;
@@ -259,7 +300,12 @@ fn cmd_enroll_human(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, S
     } else {
         let sock = human_sock.unwrap_or_else(|| state_dir.join("run/human.sock"));
         let resp = send_human_request(&sock, &HumanRequest::EnrollHuman { public_key, key_id })
-            .map_err(|e| (LyseExit::DaemonUnavailable, format!("human.sock error: {e}")))?;
+            .map_err(|e| {
+                (
+                    LyseExit::DaemonUnavailable,
+                    format!("human.sock error: {e}"),
+                )
+            })?;
         match resp {
             HumanResponse::HumanEnrolled { .. } => {}
             HumanResponse::Error(err) => {
@@ -288,7 +334,10 @@ fn cmd_confirm(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, String
     let mut proposal_id: Option<u64> = None;
     let mut auto_yes = false;
 
-    while let Some(arg) = parser.next().map_err(|e| (LyseExit::UsageError, e.to_string()))? {
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| (LyseExit::UsageError, e.to_string()))?
+    {
         match arg {
             Long("state") => {
                 state_dir = PathBuf::from(
@@ -327,11 +376,10 @@ fn cmd_confirm(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, String
                     .into_string()
                     .map_err(|_| (LyseExit::UsageError, "non-UTF-8 proposal_id".to_string()))?;
                 let digits = s.strip_prefix("p-").unwrap_or(&s);
-                proposal_id = Some(
-                    digits
-                        .parse::<u64>()
-                        .map_err(|_| (LyseExit::UsageError, format!("invalid proposal_id: {s}")))?,
-                );
+                proposal_id =
+                    Some(digits.parse::<u64>().map_err(|_| {
+                        (LyseExit::UsageError, format!("invalid proposal_id: {s}"))
+                    })?);
             }
             _ => {
                 return Err((
@@ -342,8 +390,8 @@ fn cmd_confirm(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, String
         }
     }
 
-    let pid = proposal_id
-        .ok_or_else(|| (LyseExit::UsageError, "missing <proposal_id>".to_string()))?;
+    let pid =
+        proposal_id.ok_or_else(|| (LyseExit::UsageError, "missing <proposal_id>".to_string()))?;
 
     let pub_db = state_dir.join("trust-pub/claims.db");
     let priv_db = state_dir.join("trust/claims.db");
@@ -352,7 +400,12 @@ fn cmd_confirm(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, String
     } else {
         read_proposal_readonly(&priv_db, pid, false)
     }
-    .map_err(|e| (LyseExit::InternalError, format!("failed to read proposal: {e}")))?
+    .map_err(|e| {
+        (
+            LyseExit::InternalError,
+            format!("failed to read proposal: {e}"),
+        )
+    })?
     .ok_or_else(|| (LyseExit::NotFound, format!("proposal {pid} not found")))?;
 
     // INV-AUTH-3: Always display the canonical proposed claim inside untrusted framing!
@@ -375,16 +428,18 @@ fn cmd_confirm(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, String
 
     let signature = if let Some(ref kf) = key_file {
         #[cfg(any(test, debug_assertions))]
-        let mut passphrase = read_human_passphrase(
-            passphrase_env.as_deref(),
-            "Enter human key passphrase: ",
-        )?;
+        let mut passphrase =
+            read_human_passphrase(passphrase_env.as_deref(), "Enter human key passphrase: ")?;
         #[cfg(not(any(test, debug_assertions)))]
         let mut passphrase = read_human_passphrase("Enter human key passphrase: ")?;
         let load_res = load_human_key(kf, Some(&passphrase));
         passphrase.fill(0);
-        let sk = load_res
-            .map_err(|e| (LyseExit::InternalError, format!("failed to load human key: {e}")))?;
+        let sk = load_res.map_err(|e| {
+            (
+                LyseExit::InternalError,
+                format!("failed to load human key: {e}"),
+            )
+        })?;
         Some(sign_human_confirm(&sk, pid, &proposal.claim.claim_hash))
     } else {
         None
@@ -398,7 +453,12 @@ fn cmd_confirm(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, String
             signature,
         },
     )
-    .map_err(|e| (LyseExit::DaemonUnavailable, format!("human.sock error: {e}")))?;
+    .map_err(|e| {
+        (
+            LyseExit::DaemonUnavailable,
+            format!("human.sock error: {e}"),
+        )
+    })?;
 
     match resp {
         HumanResponse::ProposalConfirmed {
@@ -428,7 +488,10 @@ fn cmd_retract(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, String
     let mut passphrase_env: Option<String> = None;
     let mut claim_id: Option<u64> = None;
 
-    while let Some(arg) = parser.next().map_err(|e| (LyseExit::UsageError, e.to_string()))? {
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| (LyseExit::UsageError, e.to_string()))?
+    {
         match arg {
             Long("state") => {
                 state_dir = PathBuf::from(
@@ -481,8 +544,7 @@ fn cmd_retract(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, String
         }
     }
 
-    let cid =
-        claim_id.ok_or_else(|| (LyseExit::UsageError, "missing <claim_id>".to_string()))?;
+    let cid = claim_id.ok_or_else(|| (LyseExit::UsageError, "missing <claim_id>".to_string()))?;
 
     let signature = if let Some(ref kf) = key_file {
         let pub_db = state_dir.join("trust-pub/claims.db");
@@ -492,19 +554,26 @@ fn cmd_retract(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, String
         } else {
             read_claim_readonly(&priv_db, cid, false)
         }
-        .map_err(|e| (LyseExit::InternalError, format!("failed to read claim: {e}")))?
+        .map_err(|e| {
+            (
+                LyseExit::InternalError,
+                format!("failed to read claim: {e}"),
+            )
+        })?
         .ok_or_else(|| (LyseExit::NotFound, format!("claim {cid} not found")))?;
         #[cfg(any(test, debug_assertions))]
-        let mut passphrase = read_human_passphrase(
-            passphrase_env.as_deref(),
-            "Enter human key passphrase: ",
-        )?;
+        let mut passphrase =
+            read_human_passphrase(passphrase_env.as_deref(), "Enter human key passphrase: ")?;
         #[cfg(not(any(test, debug_assertions)))]
         let mut passphrase = read_human_passphrase("Enter human key passphrase: ")?;
         let load_res = load_human_key(kf, Some(&passphrase));
         passphrase.fill(0);
-        let sk = load_res
-            .map_err(|e| (LyseExit::InternalError, format!("failed to load human key: {e}")))?;
+        let sk = load_res.map_err(|e| {
+            (
+                LyseExit::InternalError,
+                format!("failed to load human key: {e}"),
+            )
+        })?;
         Some(sign_human_retract(&sk, cid, &claim.claim_hash))
     } else {
         None
@@ -518,7 +587,12 @@ fn cmd_retract(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, String
             signature,
         },
     )
-    .map_err(|e| (LyseExit::DaemonUnavailable, format!("human.sock error: {e}")))?;
+    .map_err(|e| {
+        (
+            LyseExit::DaemonUnavailable,
+            format!("human.sock error: {e}"),
+        )
+    })?;
 
     match resp {
         HumanResponse::ClaimRetracted {
@@ -543,7 +617,10 @@ fn cmd_verify_chain(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, S
     let mut state_dir = default_state_dir();
     let mut trust_pub = default_trust_pub_path();
 
-    while let Some(arg) = parser.next().map_err(|e| (LyseExit::UsageError, e.to_string()))? {
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| (LyseExit::UsageError, e.to_string()))?
+    {
         match arg {
             Long("state") => {
                 state_dir = PathBuf::from(
@@ -568,13 +645,21 @@ fn cmd_verify_chain(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, S
         }
     }
 
-    let vk = read_trust_pub(&trust_pub)
-        .map_err(|e| (LyseExit::IntegrityFailure, format!("failed to read trust.pub: {e}")))?;
+    let vk = read_trust_pub(&trust_pub).map_err(|e| {
+        (
+            LyseExit::IntegrityFailure,
+            format!("failed to read trust.pub: {e}"),
+        )
+    })?;
     let db_path = state_dir.join("trust/claims.db");
     let cp_path = state_dir.join("trust/CHECKPOINT");
 
-    let ver = verify_database_chain(&db_path, &cp_path, &vk)
-        .map_err(|e| (LyseExit::IntegrityFailure, format!("verification failed: {e}")))?;
+    let ver = verify_database_chain(&db_path, &cp_path, &vk).map_err(|e| {
+        (
+            LyseExit::IntegrityFailure,
+            format!("verification failed: {e}"),
+        )
+    })?;
 
     println!(
         "ok db_head_seq={} checkpoint_seq={} head_hash={} recovered_ahead={}",
@@ -587,7 +672,10 @@ fn cmd_pubkey(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, String)
     let mut state_dir = default_state_dir();
     let mut trust_pub = default_trust_pub_path();
 
-    while let Some(arg) = parser.next().map_err(|e| (LyseExit::UsageError, e.to_string()))? {
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| (LyseExit::UsageError, e.to_string()))?
+    {
         match arg {
             Long("state") => {
                 state_dir = PathBuf::from(
@@ -613,11 +701,20 @@ fn cmd_pubkey(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, String)
     }
 
     let vk = if trust_pub.exists() {
-        read_trust_pub(&trust_pub)
-            .map_err(|e| (LyseExit::IntegrityFailure, format!("failed to read trust.pub: {e}")))?
+        read_trust_pub(&trust_pub).map_err(|e| {
+            (
+                LyseExit::IntegrityFailure,
+                format!("failed to read trust.pub: {e}"),
+            )
+        })?
     } else {
         HostSecrets::load(&state_dir.join("trust"))
-            .map_err(|e| (LyseExit::NotFound, format!("failed to load signing key: {e}")))?
+            .map_err(|e| {
+                (
+                    LyseExit::NotFound,
+                    format!("failed to load signing key: {e}"),
+                )
+            })?
             .verifying_key()
     };
 
@@ -677,7 +774,6 @@ fn read_human_passphrase(prompt: &str) -> Result<Vec<u8>, (LyseExit, String)> {
 }
 
 fn read_human_passphrase_tty(prompt: &str) -> Result<Vec<u8>, (LyseExit, String)> {
-
     let mut tty = OpenOptions::new()
         .read(true)
         .write(true)

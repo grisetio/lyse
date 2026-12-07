@@ -76,7 +76,11 @@ impl fmt::Display for ConfinementReport {
             } else {
                 "UNEXPECTED_SUCCESS"
             };
-            writeln!(f, "LYSE_HOST_CHECK {}={} errno={}", p.label, status, p.errno)
+            writeln!(
+                f,
+                "LYSE_HOST_CHECK {}={} errno={}",
+                p.label, status, p.errno
+            )
         }
 
         write_probe(f, &self.open_etc_passwd)?;
@@ -480,7 +484,11 @@ fn normalize_store_root(p: &Path) -> PathBuf {
 
 #[cfg(target_os = "macos")]
 fn find_libiconv_from_libkrun(libkrun_dir: &Path) -> Option<PathBuf> {
-    for rel in ["lib/libkrun.1.dylib", "lib/libkrun.dylib", "libkrun.1.dylib"] {
+    for rel in [
+        "lib/libkrun.1.dylib",
+        "lib/libkrun.dylib",
+        "libkrun.1.dylib",
+    ] {
         let candidate = libkrun_dir.join(rel);
         if candidate.exists()
             && let Some(dir) = otool_find_dep_dir(&candidate, "libiconv")
@@ -618,8 +626,8 @@ pub fn apply_linux_confinement(params: &LinuxConfinementParams) -> Result<(), St
 
     // Explicit read-only guest payload files (kernel, initramfs, rootfs, sample).
     for p in &params.read_only_paths {
-        let fd = PathFd::new(p)
-            .map_err(|e| format!("landlock PathFd({}) failed: {e}", p.display()))?;
+        let fd =
+            PathFd::new(p).map_err(|e| format!("landlock PathFd({}) failed: {e}", p.display()))?;
         let rights = if p.is_dir() {
             ro_dir_rights
         } else {

@@ -427,11 +427,7 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 
 /// Save a human Ed25519 signing key (`0400`), ALWAYS encrypted with a non-empty passphrase
 /// (`INV-AUTH-3`). Plaintext key generation (`None` or empty passphrase) is unconditionally refused.
-pub fn save_human_key(
-    path: &Path,
-    sk: &SigningKey,
-    passphrase: Option<&[u8]>,
-) -> io::Result<()> {
+pub fn save_human_key(path: &Path, sk: &SigningKey, passphrase: Option<&[u8]>) -> io::Result<()> {
     let pass = match passphrase {
         Some(p) if !p.is_empty() => p,
         _ => {
@@ -467,10 +463,7 @@ pub fn save_human_key(
 /// Load a passphrase-encrypted human Ed25519 signing key from disk (`INV-AUTH-3`).
 ///
 /// Plaintext 32-byte key files and missing/empty passphrases are unconditionally refused.
-pub fn load_human_key(
-    path: &Path,
-    passphrase: Option<&[u8]>,
-) -> Result<SigningKey, CryptoError> {
+pub fn load_human_key(path: &Path, passphrase: Option<&[u8]>) -> Result<SigningKey, CryptoError> {
     let data = fs::read(path)?;
     if data.len() == 32 {
         return Err(CryptoError::PlaintextKeyRefused);
@@ -878,13 +871,8 @@ pub fn set_group_and_mode(path: &Path, gid: Option<u32>, mode: u32) -> io::Resul
         let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
         // SAFETY: `c_path` is NUL-terminated; `libc::uid_t::MAX` (`(uid_t)-1`) leaves owner UID unchanged.
-        let rc = unsafe {
-            libc::chown(
-                c_path.as_ptr(),
-                libc::uid_t::MAX,
-                target_gid as libc::gid_t,
-            )
-        };
+        let rc =
+            unsafe { libc::chown(c_path.as_ptr(), libc::uid_t::MAX, target_gid as libc::gid_t) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -911,10 +899,7 @@ pub fn write_file_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> 
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{n}", std::process::id()));
 
@@ -975,10 +960,7 @@ pub fn copy_opaque_and_hash(
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
-    let file_name = dst
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("sample");
+    let file_name = dst.file_name().and_then(|s| s.to_str()).unwrap_or("sample");
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{n}", std::process::id()));
 
@@ -1033,7 +1015,10 @@ mod tests {
         assert!(is_uid_in_group(cur_uid, "bad\0group"));
 
         // Non-existent group -> genuinely not found (`false`).
-        assert!(!is_uid_in_group(cur_uid, "lyse-nonexistent-group-s20-99999"));
+        assert!(!is_uid_in_group(
+            cur_uid,
+            "lyse-nonexistent-group-s20-99999"
+        ));
 
         // Real existing group with a tiny 4-byte cap -> hits ERANGE at cap -> fails closed (`true`)
         // even for a synthetic UID that does not belong to the group.

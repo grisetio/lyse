@@ -19,7 +19,10 @@ use crate::output::BoundedSpillWriter;
 const DEFAULT_MEM_LEN: usize = 64;
 const MAX_MEM_LEN: usize = 64 * 1024;
 
-pub fn execute(parser: &mut lexopt::Parser, ws_flag: &mut Option<String>) -> Result<ExitCode, CliError> {
+pub fn execute(
+    parser: &mut lexopt::Parser,
+    ws_flag: &mut Option<String>,
+) -> Result<ExitCode, CliError> {
     let mut va_arg: Option<String> = None;
     let mut len_arg: Option<String> = None;
     let mut show_ascii = false;
