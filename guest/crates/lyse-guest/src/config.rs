@@ -44,7 +44,9 @@ workers:
   --w-native <path>       SliceScan, AnalyzeT0T1, MechCheck (strict-rust)
   --w-kuna <path>         DecompileT2. A jail launcher: started directly with
                           `--jail-bin` and `--jail-arg` options that run every
-                          pooled kuna under strict-rust
+                          pooled kuna under strict-rust. Resident: started on
+                          the first T2 request, reused for the next ones, and
+                          restarted after any failure
   --w-ghidra <path>       DecompileT3 (jvm-decompiler)
   --w-verify <path>       VerifyCheck, Zone 2B only (starts its own jailed
                           processes, INV-2B-5)
@@ -200,6 +202,19 @@ impl WorkerKind {
         }
     }
 
+    /// `true` for a worker that stays resident for the life of the VM and
+    /// serves many requests over its framed stdin/stdout loop
+    /// ([`crate::resident`]).
+    ///
+    /// Only `w-kuna`: it hashes the sample and builds its handle index once at
+    /// start, and Zone 2A serves one immutable sample per VM (INV-2A-1), so
+    /// that work is the same for every T2 request. Every other worker stays a
+    /// fresh process per request; `w-verify` must, because each Zone 2B VM
+    /// serves exactly one check (INV-2B-1).
+    pub const fn is_resident(self) -> bool {
+        matches!(self, WorkerKind::Kuna)
+    }
+
     /// The zone that may run this worker.
     pub const fn zone(self) -> Zone {
         match self {
@@ -328,7 +343,8 @@ pub struct Config {
     pub launch: Launch,
     /// Writable scratch directory passed to `lyse-jail --rw`.
     pub scratch: PathBuf,
-    /// Per-request timeout, from spawn to worker exit.
+    /// Per-request timeout: from spawn to worker exit for a one-shot worker,
+    /// and from request to response for a resident one.
     pub timeout: Duration,
     /// Cap on one request frame from the host.
     pub max_request_bytes: usize,

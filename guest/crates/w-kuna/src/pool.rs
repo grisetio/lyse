@@ -254,6 +254,15 @@ impl KunaPool {
         self.slots.lock().unwrap_or_else(|e| e.into_inner()).peak
     }
 
+    /// Processes running right now. Zero whenever no request is in progress:
+    /// every slot is released when its request ends, however it ends.
+    pub fn in_flight(&self) -> usize {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+    }
+
     /// Decompile one function of `sample` at `entry_va`.
     pub fn decompile(&self, sample: &Path, entry_va: u64) -> Result<KunaOutput, TypedError> {
         self.run(&kuna_decompile_args(sample, entry_va, self.cfg.timeout))

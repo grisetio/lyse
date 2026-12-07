@@ -1,0 +1,13 @@
+{
+  "arm": "plain-cli",
+  "charged_tokens": 70227,
+  "false_positive": false,
+  "is_negative_decoy": false,
+  "oracle_detail": "driver outcome: turn_budget_exceeded",
+  "parsed_candidate": null,
+  "score": 0.0,
+  "seed": 1,
+  "solved": false,
+  "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+  "task_ms": 35936
+}

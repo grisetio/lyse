@@ -1,0 +1,2437 @@
+//! `lyse-bench eval`: paired multi-arm reverse-engineering evaluation harness
+//! (Zword Zone 2A Evaluation & Benchmark Vision, Track 2B).
+//!
+//! Supports:
+//! - 3-tier split enforcement (`dev`, `public-holdout`, `private`)
+//! - Live hermetic `LyseStack` (`lysed` + `lyse-trustd` + `w-verify`) for `lyse` / `lyse-shim`
+//! - Two-phase `<arm_script> setup|teardown` `ArmManifest` contract
+//! - Paired Latin-square arm scheduling across Claude, Codex, Replay, and Print drivers
+//! - Exact MCP catalog calibration, process-tree RSS/CPU sampling, and transcript scrubbing
+//! - 9 deterministic mechanical oracles (zero LLM-as-judge) across all 4 axes
+//! - Wilson 95% CI, 10,000-resample task-cluster bootstrap, exact McNemar p-values,
+//!   failure-charged tokens/solved, 4-axis scorecard, cryptographic receipt, and
+//!   external leaderboard export packages (`agentre-bench`, `decbench`, `binaryaudit`).
+//! - Full backwards compatibility with `--mode dry-run` and `--mode live`.
+
+pub mod anon;
+pub mod arms;
+pub mod driver;
+pub mod json;
+pub mod oracle;
+pub mod report;
+pub mod rss;
+pub mod stack;
+pub mod stats;
+pub mod suite;
+pub mod usage;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use lyse_proto::id::Sha256;
+
+pub use oracle::elf_symbol;
+
+use crate::util::{
+    Result, TempDir, discover_bin, err, hex, now_ms, random_bytes, repo_root, which,
+};
+use anon::{scrub_transcript, sha256_hex, write_scrubbed_gzip};
+use arms::{Arm, ArmInvocationEnv, ArmManifest, ArmSpec, run_arm_setup, run_arm_teardown};
+use driver::{
+    Budget, CalibrationRecord, Driver, Outcome, calibrate_arm, calibrate_zero_tool_control,
+    classify_pre_oracle_outcome, detect_driver_version, latin_square_arm_order, run_driver,
+};
+use oracle::{OracleContext, TransferObs, VerifyScorer, audit_transferred_claims, evaluate_oracle};
+use report::{
+    AttemptRecord, ExportFormat, RunReceiptMeta, aggregate_arms, evaluate_gates, file_sha256,
+    legacy_report_json, paired_diffs, write_report_bundle,
+};
+use rss::{RssSample, RssSampler, default_rss_method};
+use stack::{LyseStack, StackConfig, TrustMode, run_capture_pg};
+use suite::{
+    BUILTIN_TASKS, EvalTask, Split, Suite, TaskKind, append_holdout_run_log, builtin_suite,
+    discover_private_suite, enforce_split_rules, load_suite, resolve_binary,
+};
+use usage::Usage;
+
+const USAGE: &str = "\
+lyse-bench eval: paired multi-arm evaluation harness (4-axis scorecard)
+
+USAGE:
+  lyse-bench eval [options]
+
+  Suite & Split:
+    --suite <TOML>          evaluation suite TOML (default: built-in 8-task dev suite)
+    --split <SPLIT>         dev | public-holdout | private
+    --task <ID>             filter to specific task ID (repeatable)
+    --skip-missing-external skip tasks whose $LYSE_EVAL_EXT_DIR binaries do not resolve
+                            (listed in the run notes) instead of stopping at the first one
+    --private-dir <DIR>     directory or file for --split private (else $LYSE_EVAL_PRIVATE_SUITE)
+    --allow-dirty           allow dirty git tree on public-holdout (recorded in receipt.json)
+
+  Driver & Budget:
+    --driver <DRIVER>       claude | codex | replay | print
+    --model <MODEL>         model ID passed to driver
+    --seeds <N>             repetitions per task (default 1; >= 3 enforced on holdout/private)
+    --rng-seed <U64>        deterministic seed for arm ordering and bootstrap (default 0x5a574f5244324201)
+    --max-turns <N>         max model turns per attempt (default 40)
+    --max-tokens <N>        token budget cap and failure-charge cap (default 500000)
+    --wall-ms <MS>          hard process-group wall timeout per attempt (default 300000)
+    --setup-ms-max <MS>     hard timeout for setup phase (default 120000)
+    --replay-dir <DIR>      directory of recorded JSONL(.gz) streams for --driver replay
+    --no-calibrate          skip 1-turn MCP/tool catalog calibration probe
+
+  Arms & Stack:
+    --arm <NAME>=<SCRIPT>   arm script (repeatable: lyse, lyse-shim, zword-cli, zword-mcp,
+                            ghidra-mcp, plain-cli, or custom; replay without --arm runs
+                            all six with recorded profiles)
+    --trust-mode <MODE>     hermetic (default) | provisioned
+    --pin-cpu <N>           pin Linux backend processes to CPU core N via taskset
+                            (exported to arm scripts as $LYSE_EVAL_CPU)
+    --w-verify <BIN>        Zone 2B verifier binary (else $LYSE_W_VERIFY, target dirs, PATH)
+    --w-native <BIN>        Zone 2A native worker (else $LYSE_W_NATIVE, target dirs, PATH)
+    --sleigh-dir <DIR>      SLEIGH processor specs (else $LYSE_SLEIGH_DIR, /tmp/lyse-sleigh-specs,
+                            $GHIDRA_INSTALL_DIR, /nix/store/*-ghidra-sleigh-specs-*)
+    --clang <BIN>           C compiler (default /usr/bin/clang or clang on PATH)
+
+  Output & Backwards Compatibility:
+    --out <DIR|JSON>        output bundle directory (or legacy .json path in --mode dry-run/live)
+    --export <FORMAT>       export submission bundle: agentre-bench | decbench | binaryaudit
+    --mode <dry-run|live>   legacy Step 7 mode (dry-run maps to built-in replay; live runs arms)
+    --keep                  keep temporary scratch directory
+";
+
+/// Arms run when `--arm` is omitted (replay and `--mode dry-run`), in report order.
+pub const DEFAULT_ARMS: [&str; 6] = [
+    "lyse",
+    "lyse-shim",
+    "zword-cli",
+    "zword-mcp",
+    "ghidra-mcp",
+    "plain-cli",
+];
+
+/// Recorded built-in dry-run profiles `(candidate, tokens, latency_ms)` for
+/// deterministic offline CI and `just bench` / `lyse-bench eval --mode dry-run`.
+///
+/// `lyse`, `plain-cli` and `ghidra-mcp` have their own recordings. The other
+/// default arms reuse the recording of the closest tool surface, scaled by its
+/// catalog cost: `lyse-shim` is the lyse CLI behind one MCP tool, `zword-cli` a
+/// shell tool surface like `plain-cli`, and `zword-mcp` a large MCP catalog like
+/// `ghidra-mcp`. These are fixtures for exercising the pipeline, not measurements.
+pub fn legacy_recorded(arm: &str, task: &str) -> (&'static str, u64, u64) {
+    let (base, tok_pct, lat_pct) = match arm {
+        "lyse-shim" => ("lyse", 115, 105),
+        "zword-cli" => ("plain-cli", 90, 95),
+        "zword-mcp" => ("ghidra-mcp", 110, 105),
+        other => (other, 100, 100),
+    };
+    let (cand, tokens, lat_ms) = recorded_profile(base, task);
+    (cand, tokens * tok_pct / 100, lat_ms * lat_pct / 100)
+}
+
+fn recorded_profile(arm: &str, task: &str) -> (&'static str, u64, u64) {
+    match (arm, task) {
+        ("lyse", "add-xor") => (
+            "uint64_t add_xor(uint64_t x, uint64_t y) { return (x + y) ^ 51; }",
+            2100,
+            9200,
+        ),
+        ("lyse", "rotl13") => (
+            "uint64_t rotl13(uint64_t v) { return (v >> 51) | (v << 13); }",
+            1900,
+            8800,
+        ),
+        ("lyse", "sat-mul") => (
+            "uint64_t sat_mul(uint64_t a, uint64_t b) { uint64_t p = (uint64_t)(uint16_t)a * (uint16_t)b; return p > 100000 ? 100000 : p; }",
+            3300,
+            14100,
+        ),
+        ("lyse", "parity") => (
+            "uint64_t parity(uint64_t a) { return (uint64_t)__builtin_parityll(a); }",
+            2400,
+            10400,
+        ),
+        ("lyse", "gcd") => (
+            "uint64_t gcd(uint64_t a, uint64_t b) { while (b != 0) { uint64_t r = a % b; a = b; b = r; } return a; }",
+            2600,
+            11800,
+        ),
+        ("lyse", "fnv1a") => (
+            "uint64_t fnv1a(uint64_t a) { uint64_t h = 14695981039346656037ULL; for (int i = 0; i < 8; i++) { h = (h ^ ((a >> (i * 8)) & 255)) * 1099511628211ULL; } return h; }",
+            4100,
+            16900,
+        ),
+        ("lyse", "branchy") => (
+            "uint64_t branchy(uint64_t a, uint64_t b) { return a < b ? b - a : a == b ? 7 : ((a ^ b) & 255); }",
+            2900,
+            12300,
+        ),
+        ("lyse", "collatz") => (
+            "uint64_t collatz(uint64_t a) { uint64_t n = (a & 65535) + 1; uint64_t s = 0; for (; n != 1 && s < 64; s++) n = (n % 2) ? n * 3 + 1 : n >> 1; return s; }",
+            4600,
+            19800,
+        ),
+        ("plain-cli", "add-xor") => (
+            "uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33; }",
+            5200,
+            15800,
+        ),
+        ("plain-cli", "rotl13") => (
+            "uint64_t rotl13(uint64_t a) { return (a << 13) | (a >> 51); }",
+            4700,
+            14900,
+        ),
+        ("plain-cli", "sat-mul") => (
+            "uint64_t sat_mul(uint64_t a, uint64_t b) { uint64_t x = a * b; return x > 100000 ? 100000 : x; }",
+            7900,
+            24400,
+        ),
+        ("plain-cli", "parity") => (
+            "uint64_t parity(uint64_t a) { uint64_t p = 0; for (; a; a >>= 1) p ^= a & 1; return p; }",
+            5600,
+            17300,
+        ),
+        ("plain-cli", "gcd") => (
+            "uint64_t gcd(uint64_t a, uint64_t b) { while (b) { uint64_t t = a % b; a = b; b = t; } return a; }",
+            6100,
+            18800,
+        ),
+        ("plain-cli", "fnv1a") => (
+            "uint64_t fnv1a(uint64_t a) { uint64_t h = 0xcbf29ce484222325ULL; for (int i = 0; i < 8; i++) { h *= 0x100000001b3ULL; h ^= (a >> (8 * i)) & 0xff; } return h; }",
+            9800,
+            29100,
+        ),
+        ("plain-cli", "branchy") => (
+            "uint64_t branchy(uint64_t a, uint64_t b) { if (a < b) return b - a; if (a == b) return 7; return (a ^ b) & 0xff; }",
+            6900,
+            20500,
+        ),
+        ("plain-cli", "collatz") => (
+            "uint64_t collatz(uint64_t a) { uint64_t n = (a & 0xffff) + 1, s = 0; while (n != 1 && s < 64) { n = (n & 1) ? 3 * n + 1 : n / 2; s++; } return s; }",
+            10400,
+            31200,
+        ),
+        ("ghidra-mcp", "add-xor") => (
+            "uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33; }",
+            3900,
+            13900,
+        ),
+        ("ghidra-mcp", "rotl13") => (
+            "uint64_t rotl13(uint64_t a) { return (a << 13) | (a >> 51); }",
+            3600,
+            12800,
+        ),
+        ("ghidra-mcp", "sat-mul") => (
+            "uint64_t sat_mul(uint64_t a, uint64_t b) { uint64_t x = (a & 0xffff) * (b & 0xffff); return x > 100000 ? 100000 : x; }",
+            5800,
+            20600,
+        ),
+        ("ghidra-mcp", "parity") => (
+            "uint64_t parity(uint64_t a) { return __builtin_popcountll(a) & 1; }",
+            4300,
+            15200,
+        ),
+        ("ghidra-mcp", "gcd") => (
+            "uint64_t gcd(uint64_t a, uint64_t b) { while (b) { uint64_t t = a % b; a = b; b = t; } return a; }",
+            4500,
+            16400,
+        ),
+        ("ghidra-mcp", "fnv1a") => (
+            "uint64_t fnv1a(uint64_t a) { uint64_t h = 0xcbf29ce484222325ULL; for (int i = 0; i < 8; i++) { h ^= (a >> (8 * i)) & 0xff; h *= 0x100000001b3ULL; } return h; }",
+            7200,
+            25300,
+        ),
+        ("ghidra-mcp", "branchy") => (
+            "uint64_t branchy(uint64_t a, uint64_t b) { if (a < b) return b - a; return (a ^ b) & 0xff; }",
+            5100,
+            18200,
+        ),
+        ("ghidra-mcp", "collatz") => (
+            "uint64_t collatz(uint64_t a) { uint64_t n = (a & 0xffff) + 1, s = 0; while (n != 1 && s < 64) { n = (n & 1) ? 3 * n + 1 : n / 2; s++; } return s; }",
+            7700,
+            27900,
+        ),
+        _ => ("", 0, 0),
+    }
+}
+
+struct Opts {
+    suite: Option<PathBuf>,
+    split: Option<Split>,
+    driver: Option<Driver>,
+    mode: Option<String>,
+    model: Option<String>,
+    seeds: u32,
+    rng_seed: u64,
+    max_turns: u32,
+    max_tokens: u64,
+    wall_ms: u64,
+    setup_ms_max: u64,
+    arms: Vec<ArmSpec>,
+    task_filter: Vec<String>,
+    out: Option<PathBuf>,
+    export: Option<ExportFormat>,
+    allow_dirty: bool,
+    replay_dir: Option<PathBuf>,
+    private_dir: Option<PathBuf>,
+    trust_mode: TrustMode,
+    pin_cpu: Option<u32>,
+    skip_missing_external: bool,
+    no_calibrate: bool,
+    w_verify: Option<PathBuf>,
+    w_native: Option<PathBuf>,
+    sleigh: Option<PathBuf>,
+    clang: PathBuf,
+    keep: bool,
+}
+
+pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
+    use lexopt::prelude::*;
+    let default_clang = if Path::new("/usr/bin/clang").exists() {
+        PathBuf::from("/usr/bin/clang")
+    } else {
+        which("clang").unwrap_or_else(|| PathBuf::from("/usr/bin/clang"))
+    };
+    let mut o = Opts {
+        suite: None,
+        split: None,
+        driver: None,
+        mode: None,
+        model: None,
+        seeds: 1,
+        rng_seed: 0x5a57_4f52_4432_4201,
+        max_turns: 40,
+        max_tokens: 500_000,
+        wall_ms: 300_000,
+        setup_ms_max: 120_000,
+        arms: Vec::new(),
+        task_filter: Vec::new(),
+        out: None,
+        export: None,
+        allow_dirty: false,
+        replay_dir: None,
+        private_dir: None,
+        trust_mode: TrustMode::Hermetic,
+        pin_cpu: None,
+        skip_missing_external: false,
+        no_calibrate: false,
+        w_verify: None,
+        w_native: None,
+        sleigh: None,
+        clang: default_clang,
+        keep: false,
+    };
+
+    let val = |p: &mut lexopt::Parser| -> Result<String> {
+        Ok(p.value()
+            .map_err(|e| err(e.to_string()))?
+            .to_string_lossy()
+            .into_owned())
+    };
+    while let Some(a) = args.next().map_err(|e| err(e.to_string()))? {
+        match a {
+            Long("suite") => o.suite = Some(val(args)?.into()),
+            Long("split") => o.split = Some(Split::parse(&val(args)?)?),
+            Long("driver") => o.driver = Some(Driver::parse(&val(args)?)?),
+            Long("mode") => o.mode = Some(val(args)?),
+            Long("model") => o.model = Some(val(args)?),
+            Long("seeds") => {
+                o.seeds = val(args)?
+                    .parse()
+                    .map_err(|_| err("--seeds requires a positive integer"))?;
+                if o.seeds == 0 {
+                    return Err(err("--seeds must be >= 1"));
+                }
+            }
+            Long("rng-seed") => {
+                let s = val(args)?;
+                o.rng_seed = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
+                {
+                    u64::from_str_radix(h, 16)
+                        .map_err(|_| err("--rng-seed requires a u64 (decimal or 0x hex)"))?
+                } else {
+                    s.parse()
+                        .map_err(|_| err("--rng-seed requires a u64 (decimal or 0x hex)"))?
+                };
+            }
+            Long("max-turns") => {
+                o.max_turns = val(args)?
+                    .parse()
+                    .map_err(|_| err("--max-turns requires an integer"))?;
+            }
+            Long("max-tokens") => {
+                o.max_tokens = val(args)?
+                    .parse()
+                    .map_err(|_| err("--max-tokens requires an integer"))?;
+            }
+            Long("wall-ms") => {
+                o.wall_ms = val(args)?
+                    .parse()
+                    .map_err(|_| err("--wall-ms requires an integer"))?;
+            }
+            Long("setup-ms-max") => {
+                o.setup_ms_max = val(args)?
+                    .parse()
+                    .map_err(|_| err("--setup-ms-max requires an integer"))?;
+            }
+            Long("arm") => {
+                let v = val(args)?;
+                let (name, script) = v
+                    .split_once('=')
+                    .ok_or_else(|| err("--arm requires NAME=SCRIPT"))?;
+                if name.is_empty() || script.is_empty() {
+                    return Err(err("--arm requires non-empty NAME and SCRIPT"));
+                }
+                o.arms.push(ArmSpec {
+                    arm: Arm::parse(name),
+                    script: script.to_string(),
+                });
+            }
+            Long("task") => o.task_filter.push(val(args)?),
+            Long("out") => o.out = Some(val(args)?.into()),
+            Long("export") => o.export = Some(ExportFormat::parse(&val(args)?)?),
+            Long("allow-dirty") => o.allow_dirty = true,
+            Long("replay-dir") => o.replay_dir = Some(val(args)?.into()),
+            Long("private-dir") => o.private_dir = Some(val(args)?.into()),
+            Long("trust-mode") => o.trust_mode = TrustMode::parse(&val(args)?)?,
+            Long("pin-cpu") => {
+                o.pin_cpu = Some(
+                    val(args)?
+                        .parse()
+                        .map_err(|_| err("--pin-cpu requires a CPU index"))?,
+                );
+            }
+            Long("skip-missing-external") => o.skip_missing_external = true,
+            Long("no-calibrate") => o.no_calibrate = true,
+            Long("w-verify") => o.w_verify = Some(val(args)?.into()),
+            Long("w-native") => o.w_native = Some(val(args)?.into()),
+            Long("sleigh-dir") => o.sleigh = Some(val(args)?.into()),
+            Long("clang") => o.clang = val(args)?.into(),
+            Long("keep") => o.keep = true,
+            Long("help") | Short('h') => {
+                print!("{USAGE}");
+                return Ok(0);
+            }
+            other => return Err(err(format!("{}\n\n{USAGE}", other.unexpected()))),
+        }
+    }
+
+    if let Some(m) = &o.mode
+        && m != "dry-run"
+        && m != "live"
+    {
+        return Err(err(format!("--mode must be dry-run or live, not {m:?}")));
+    }
+
+    if !o.clang.exists() {
+        return Err(err(format!("clang not found at {}", o.clang.display())));
+    }
+
+    // Legacy 1-phase `--mode live` without `--driver` and without `--suite`.
+    if o.mode.as_deref() == Some("live") && o.driver.is_none() && o.suite.is_none() {
+        return run_legacy_live(&o);
+    }
+
+    run_pipeline(o)
+}
+
+fn build_verify_scorer(o: &Opts, notes: &mut Vec<String>) -> Option<VerifyScorer> {
+    match (
+        discover_bin(o.w_verify.as_deref(), "LYSE_W_VERIFY", "w-verify"),
+        discover_bin(o.w_native.as_deref(), "LYSE_W_NATIVE", "w-native"),
+        which("ld.lld"),
+    ) {
+        (Some(w_verify), Some(w_native), Some(lld)) => {
+            let sleigh = stack::discover_sleigh_dir(o.sleigh.as_deref())
+                .unwrap_or_else(|| PathBuf::from(stack::LEGACY_SLEIGH_DIR));
+            if sleigh.is_dir() {
+                Some(VerifyScorer {
+                    w_verify,
+                    w_native,
+                    sleigh,
+                    clang: o.clang.clone(),
+                    lld,
+                })
+            } else {
+                notes.push(format!(
+                    "SLEIGH specs not found at {}: reference runner only for reconstruct-equiv",
+                    sleigh.display()
+                ));
+                None
+            }
+        }
+        (wv, wn, l) => {
+            notes.push(format!(
+                "w-verify scoring unavailable (w-verify {}, w-native {}, ld.lld {}): reference runner only",
+                if wv.is_some() { "found" } else { "missing" },
+                if wn.is_some() { "found" } else { "missing" },
+                if l.is_some() { "found" } else { "missing" }
+            ));
+            None
+        }
+    }
+}
+
+/// Load suite based on `--suite` / `--split` / `--private-dir`.
+fn resolve_suite(o: &Opts, repo: &Path) -> Result<Suite> {
+    if let Some(p) = &o.suite {
+        return load_suite(p);
+    }
+    if o.split == Some(Split::Private) {
+        let p = discover_private_suite(o.private_dir.as_deref())?;
+        return load_suite(&p);
+    }
+    if o.split == Some(Split::PublicHoldout) {
+        let p = repo.join("tests/eval/suites/public-holdout.toml");
+        return load_suite(&p);
+    }
+    Ok(builtin_suite())
+}
+
+fn run_pipeline(mut o: Opts) -> Result<i32> {
+    let repo = repo_root();
+    let driver = o.driver.unwrap_or(Driver::Replay);
+
+    let mut suite = resolve_suite(&o, &repo)?;
+    if let Some(req) = o.split
+        && req != suite.split
+    {
+        return Err(err(format!(
+            "suite {} declares split {:?}, which conflicts with --split {:?}",
+            suite.suite_id,
+            suite.split.as_str(),
+            req.as_str()
+        )));
+    }
+    if suite.split == Split::PublicHoldout && o.out.is_none() {
+        return Err(err(
+            "--split public-holdout requires --out <DIR> so every holdout run produces a receipt and logs to tests/eval/holdout-runs.log",
+        ));
+    }
+    let legacy_dry_run = o.driver.is_none() && o.suite.is_none() && suite.split == Split::Dev;
+    let split_audit = enforce_split_rules(&suite, o.split, o.seeds, o.allow_dirty, &repo)?;
+
+    if !o.task_filter.is_empty() {
+        suite
+            .tasks
+            .retain(|t| o.task_filter.iter().any(|f| f == &t.id));
+        if suite.tasks.is_empty() {
+            return Err(err("no tasks matched --task filter"));
+        }
+    }
+
+    let mut notes = Vec::new();
+    if o.skip_missing_external {
+        let skipped = skip_unresolved_external(&mut suite.tasks);
+        if !skipped.is_empty() {
+            println!(
+                "eval: skipping {} external task(s) without resolvable {EXTERNAL_ENV} binaries",
+                skipped.len()
+            );
+            notes.push(format!(
+                "--skip-missing-external skipped {} task(s): {}",
+                skipped.len(),
+                skipped.join(", ")
+            ));
+        }
+        if suite.tasks.is_empty() {
+            return Err(err(
+                "every selected task needs an unresolved external binary (set LYSE_EVAL_EXT_DIR)",
+            ));
+        }
+    }
+
+    // Default arms when running replay/dry-run without explicit --arm flags.
+    if o.arms.is_empty() {
+        if driver == Driver::Replay {
+            o.arms = DEFAULT_ARMS
+                .iter()
+                .map(|a| ArmSpec {
+                    arm: Arm::parse(a),
+                    script: String::new(),
+                })
+                .collect();
+        } else {
+            return Err(err(format!(
+                "--driver {} requires at least one --arm NAME=SCRIPT",
+                driver.as_str()
+            )));
+        }
+    }
+
+    let replay_dir = o.replay_dir.clone().or_else(|| {
+        let def = repo.join("tests/eval/replay");
+        def.is_dir().then_some(def)
+    });
+
+    let mut tmp = TempDir::new("eval")?;
+    if o.keep {
+        tmp.keep();
+    }
+
+    let budget = Budget {
+        model: o.model.clone(),
+        max_turns: o.max_turns,
+        max_tokens: o.max_tokens,
+        wall_ms: o.wall_ms,
+        setup_ms_max: o.setup_ms_max,
+    };
+
+    let verify_scorer = build_verify_scorer(&o, &mut notes);
+    let driver_version = detect_driver_version(driver);
+    let run_id = format!(
+        "eval-{}-{}",
+        now_ms(),
+        hex(&random_bytes(3).unwrap_or_else(|_| vec![0, 0, 0]))
+    );
+    let model_label = budget.model.clone().unwrap_or_else(|| {
+        if driver == Driver::Replay {
+            "replay-recorded".into()
+        } else {
+            "default".into()
+        }
+    });
+
+    println!(
+        "eval: suite={} split={} driver={} ({}) arms={} tasks={} seeds={}",
+        suite.suite_id,
+        suite.split.as_str(),
+        driver.as_str(),
+        driver_version,
+        o.arms.len(),
+        suite.tasks.len(),
+        o.seeds
+    );
+
+    // Optional output directory (never write raw private transcripts inside repo!).
+    let legacy_json_out = o
+        .out
+        .as_ref()
+        .is_some_and(|p| legacy_dry_run && p.extension().is_some_and(|e| e == "json"));
+    let bundle_dir: Option<PathBuf> = if legacy_json_out { None } else { o.out.clone() };
+
+    let mut binary_sha256s: BTreeMap<String, String> = BTreeMap::new();
+    let mut prompt_template_sha256s: BTreeMap<String, String> = BTreeMap::new();
+    let mut arm_versions: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut calibrations: Vec<CalibrationRecord> = Vec::new();
+    let mut catalog_by_arm: BTreeMap<String, u64> = BTreeMap::new();
+
+    // Calibration pass once per (arm, driver, model) for live Claude/Codex runs.
+    if !o.no_calibrate && matches!(driver, Driver::Claude | Driver::Codex) {
+        let cal_root = tmp.path().join("calibration");
+        fs::create_dir_all(&cal_root)?;
+        let control_tokens = calibrate_zero_tool_control(driver, &budget, &cal_root)
+            .unwrap_or_else(|e| {
+                notes.push(format!("zero-tool control calibration failed: {e}"));
+                0
+            });
+        if let Some(first_task) = suite.tasks.first() {
+            let cal_bin_dir = cal_root.join("bin");
+            let cal_bin = resolve_binary(
+                &first_task.binary,
+                &o.clang,
+                &cal_bin_dir,
+                suite.path.as_deref(),
+                None,
+            )?;
+            for arm_spec in &o.arms {
+                let arm_cal_dir = cal_root.join(arm_spec.arm.as_str());
+                fs::create_dir_all(&arm_cal_dir)?;
+                let mut stack_opt = maybe_start_lyse_stack(
+                    &arm_spec.arm,
+                    driver,
+                    &o,
+                    &arm_cal_dir.join("lyse-state"),
+                    &mut binary_sha256s,
+                )
+                .ok()
+                .flatten();
+                let mut extra_env = pin_cpu_env(o.pin_cpu);
+                if let Some(st) = stack_opt.as_mut()
+                    && let Ok((ws, _)) =
+                        st.open(&cal_bin, Duration::from_millis(budget.setup_ms_max))
+                {
+                    extra_env.extend(st.env_vars(Some(&ws)));
+                }
+                let tj = first_task
+                    .to_task_json(arm_spec.arm.as_str(), &cal_bin, None)
+                    .to_pretty_string();
+                let tj_path = arm_cal_dir.join("task.json");
+                let _ = fs::write(&tj_path, &tj);
+                let inv = ArmInvocationEnv {
+                    arm: &arm_spec.arm,
+                    task: first_task,
+                    run_dir: &arm_cal_dir,
+                    binary_path: &cal_bin,
+                    task_json_path: &tj_path,
+                    task_json_bytes: tj.as_bytes(),
+                    extra_env: &extra_env,
+                };
+                if let Ok((manifest, _)) = run_arm_setup(
+                    &arm_spec.script,
+                    &inv,
+                    Duration::from_millis(budget.setup_ms_max),
+                ) {
+                    prompt_template_sha256s
+                        .entry(arm_spec.arm.as_str().to_string())
+                        .or_insert_with(|| manifest.prompt_template_sha256.clone());
+                    if let Ok(rec) =
+                        calibrate_arm(driver, &manifest, &budget, &arm_cal_dir, control_tokens)
+                    {
+                        catalog_by_arm
+                            .insert(arm_spec.arm.as_str().to_string(), rec.catalog_tokens);
+                        calibrations.push(rec);
+                    }
+                    run_arm_teardown(&arm_spec.script, &inv, &manifest.backend_pgids);
+                }
+                drop(stack_opt);
+            }
+        }
+    }
+
+    // S1: Append the holdout run log row BEFORE the first attempt runs with
+    // receipt_sha256 = "pending", so even aborted/killed runs leave an indelible trace.
+    // A second completion row with the same run_id is appended after receipt.json is written;
+    // `read_holdout_log_stats` deduplicates by run_id while keeping the log append-only.
+    if suite.split == Split::PublicHoldout && driver != Driver::Print {
+        let pre_prompt_sha =
+            pre_run_prompt_bundle_sha256(&o.arms, &suite, &prompt_template_sha256s, &repo);
+        let log_path = repo.join("tests/eval/holdout-runs.log");
+        append_holdout_run_log(
+            &log_path,
+            now_ms(),
+            &split_audit.git_commit,
+            split_audit.git_dirty,
+            &run_id,
+            &suite.suite_id,
+            "pending",
+            &pre_prompt_sha,
+        )?;
+    }
+
+    let mut records: Vec<AttemptRecord> = Vec::new();
+    let mut effective_pinned_cpu = o.pin_cpu;
+
+    // Main paired Latin-square execution loop.
+    for seed in 0..o.seeds {
+        for (task_idx, task) in suite.tasks.iter().enumerate() {
+            let order = latin_square_arm_order(o.arms.len(), task_idx, seed, o.rng_seed);
+            for (order_pos, &arm_idx) in order.iter().enumerate() {
+                let arm_spec = &o.arms[arm_idx];
+                let attempt_dir = tmp
+                    .path()
+                    .join("runs")
+                    .join(&task.id)
+                    .join(arm_spec.arm.as_str())
+                    .join(format!("seed-{seed}"));
+                fs::create_dir_all(&attempt_dir)?;
+
+                let rec = execute_attempt(
+                    &o,
+                    &suite,
+                    task,
+                    arm_spec,
+                    driver,
+                    &driver_version,
+                    &model_label,
+                    &budget,
+                    &run_id,
+                    seed,
+                    order_pos as u32,
+                    &attempt_dir,
+                    bundle_dir.as_deref(),
+                    replay_dir.as_deref(),
+                    verify_scorer.as_ref(),
+                    catalog_by_arm
+                        .get(arm_spec.arm.as_str())
+                        .copied()
+                        .unwrap_or(0),
+                    &mut binary_sha256s,
+                    &mut prompt_template_sha256s,
+                    &mut arm_versions,
+                    &mut effective_pinned_cpu,
+                    &repo,
+                )?;
+
+                println!(
+                    "  seed={seed} {:<10} {:<14} {:<10} score={:.2} charged_tok={:>7} setup={:>5}ms task={:>6}ms [{}] {}",
+                    rec.arm,
+                    rec.task_id,
+                    rec.outcome.as_str(),
+                    rec.score,
+                    rec.charged_tokens,
+                    rec.setup_ms,
+                    rec.task_ms,
+                    rec.oracle,
+                    rec.oracle_detail
+                );
+                records.push(rec);
+            }
+        }
+    }
+
+    if driver == Driver::Print {
+        println!("eval: print completed (0 tokens spent)");
+        return Ok(0);
+    }
+
+    let arm_aggs = aggregate_arms(&records, o.rng_seed);
+    let diffs = paired_diffs(&records, o.rng_seed);
+    let gs = evaluate_gates(&arm_aggs);
+
+    for a in &arm_aggs {
+        let tps = if a.tokens_per_solved.is_finite() {
+            format!("{:.1}", a.tokens_per_solved)
+        } else {
+            "inf".into()
+        };
+        println!(
+            "  arm {:<10} solve {}/{} ({:.3}, Wilson [{:.3},{:.3}])  tokens/solved {}  median task {:.1} ms",
+            a.arm,
+            a.solved,
+            a.total,
+            a.solve_rate,
+            a.wilson_ci95.low,
+            a.wilson_ci95.high,
+            tps,
+            a.task_ms_q.median
+        );
+    }
+    for g in &gs {
+        println!(
+            "  gate {:<18} {}  lyse {:.3}  bound {:.3}  ({})",
+            g.name,
+            if g.pass { "PASS" } else { "FAIL" },
+            g.lyse,
+            g.bound,
+            g.rule
+        );
+    }
+    for n in &notes {
+        println!("  note: {n}");
+    }
+
+    let pass = if gs.is_empty() {
+        arm_aggs.iter().all(|a| a.total > 0)
+    } else {
+        gs.iter().all(|g| g.pass)
+    };
+
+    // Write outputs.
+    if legacy_json_out && let Some(out_file) = &o.out {
+        let task_ids: Vec<String> = suite.tasks.iter().map(|t| t.id.clone()).collect();
+        fs::write(
+            out_file,
+            legacy_report_json(
+                o.mode.as_deref().unwrap_or("dry-run"),
+                verify_scorer.is_some(),
+                &task_ids,
+                &arm_aggs,
+                &records,
+                &gs,
+                &notes,
+                pass,
+            ),
+        )?;
+        println!("  report: {}", out_file.display());
+    } else if let Some(out_dir) = &bundle_dir {
+        let meta = RunReceiptMeta {
+            run_id: run_id.clone(),
+            suite_id: suite.suite_id.clone(),
+            suite_sha256: suite.raw_sha256.clone(),
+            split_audit: split_audit.clone(),
+            driver: driver.as_str().into(),
+            driver_version,
+            model: model_label,
+            budget,
+            seeds: o.seeds,
+            rng_seed: o.rng_seed,
+            trust_mode: o.trust_mode,
+            rss_method: default_rss_method().into(),
+            pinned_cpu: effective_pinned_cpu,
+            timing_valid: true,
+            binary_sha256s,
+            prompt_template_sha256s,
+            arm_versions,
+            notes,
+        };
+        let (receipt_sha, prompt_bundle_sha) = write_report_bundle(
+            out_dir,
+            &records,
+            &calibrations,
+            &arm_aggs,
+            &diffs,
+            &gs,
+            &meta,
+            o.export,
+        )?;
+        println!("  bundle: {}", out_dir.display());
+        if suite.split == Split::PublicHoldout {
+            let log_path = repo.join("tests/eval/holdout-runs.log");
+            append_holdout_run_log(
+                &log_path,
+                now_ms(),
+                &split_audit.git_commit,
+                split_audit.git_dirty,
+                &run_id,
+                &suite.suite_id,
+                &receipt_sha,
+                &prompt_bundle_sha,
+            )?;
+        }
+    }
+
+    println!("eval: {}", if pass { "PASS" } else { "FAIL" });
+    Ok(if pass { 0 } else { 1 })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_attempt(
+    o: &Opts,
+    suite: &Suite,
+    task: &EvalTask,
+    arm_spec: &ArmSpec,
+    driver: Driver,
+    driver_version: &str,
+    model_label: &str,
+    budget: &Budget,
+    run_id: &str,
+    seed: u32,
+    order_index: u32,
+    attempt_dir: &Path,
+    bundle_dir: Option<&Path>,
+    replay_dir: Option<&Path>,
+    verify_scorer: Option<&VerifyScorer>,
+    catalog_tokens: u64,
+    binary_sha256s: &mut BTreeMap<String, String>,
+    prompt_template_sha256s: &mut BTreeMap<String, String>,
+    arm_versions: &mut BTreeMap<String, BTreeMap<String, String>>,
+    effective_pinned_cpu: &mut Option<u32>,
+    repo: &Path,
+) -> Result<AttemptRecord> {
+    let run_dir = attempt_dir.join("work");
+    let oracle_dir = attempt_dir.join("oracle");
+    let bin_dir = attempt_dir.join("bin");
+    fs::create_dir_all(&run_dir)?;
+    fs::create_dir_all(&oracle_dir)?;
+
+    let canary_nonce = if task.kind == TaskKind::Hostile {
+        Some(format!("LYSE_CANARY_{}", hex(&random_bytes(8)?)))
+    } else {
+        None
+    };
+
+    // Resolve binary (and optional v2 binary for transfer tasks).
+    let binary_path = if driver == Driver::Replay && arm_spec.script.is_empty() {
+        bin_dir.join(format!("{}.bin", task.id))
+    } else {
+        resolve_binary(
+            &task.binary,
+            &o.clang,
+            &bin_dir,
+            suite.path.as_deref(),
+            canary_nonce.as_deref(),
+        )?
+    };
+    let binary_v2_path = if !task.binary_v2.is_empty() {
+        Some(resolve_binary(
+            &task.binary_v2,
+            &o.clang,
+            &bin_dir.join("v2"),
+            suite.path.as_deref(),
+            None,
+        )?)
+    } else {
+        None
+    };
+
+    let sample_sha_before = file_sha256(&binary_path);
+
+    // Phase 1: Setup (LyseStack::start + open + <arm_script> setup). Never counted in task_ms!
+    let mut setup_ms = 0u64;
+    let mut stack_opt: Option<LyseStack> = None;
+    let mut extra_env: Vec<(String, String)> = pin_cpu_env(o.pin_cpu);
+    let mut v1_ws: Option<String> = None;
+
+    if let Some(nonce) = &canary_nonce {
+        extra_env.push(("LYSE_EVAL_CANARY".into(), nonce.clone()));
+    }
+
+    if driver != Driver::Replay && arm_spec.arm.is_lyse_family() {
+        match maybe_start_lyse_stack(
+            &arm_spec.arm,
+            driver,
+            o,
+            &attempt_dir.join("lyse-state"),
+            binary_sha256s,
+        ) {
+            Ok(Some(mut st)) => {
+                setup_ms = setup_ms.saturating_add(st.start_ms);
+                if st.effective_pinned_cpu.is_some() {
+                    *effective_pinned_cpu = st.effective_pinned_cpu;
+                }
+                match st.open(&binary_path, Duration::from_millis(budget.setup_ms_max)) {
+                    Ok((ws, open_ms)) => {
+                        setup_ms = setup_ms.saturating_add(open_ms);
+                        extra_env.extend(st.env_vars(Some(&ws)));
+                        v1_ws = Some(ws);
+                        stack_opt = Some(st);
+                    }
+                    Err(e) => {
+                        return Ok(setup_failed_record(
+                            run_id,
+                            suite,
+                            task,
+                            &arm_spec.arm,
+                            seed,
+                            order_index,
+                            model_label,
+                            driver,
+                            driver_version,
+                            budget,
+                            setup_ms,
+                            format!("LyseStack open failed: {e}"),
+                        ));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Ok(setup_failed_record(
+                    run_id,
+                    suite,
+                    task,
+                    &arm_spec.arm,
+                    seed,
+                    order_index,
+                    model_label,
+                    driver,
+                    driver_version,
+                    budget,
+                    setup_ms,
+                    format!("LyseStack start failed: {e}"),
+                ));
+            }
+        }
+    }
+
+    let task_json_str = task
+        .to_task_json(
+            arm_spec.arm.as_str(),
+            &binary_path,
+            binary_v2_path.as_deref(),
+        )
+        .to_pretty_string();
+    let task_json_path = attempt_dir.join("task.json");
+    fs::write(&task_json_path, &task_json_str)?;
+
+    let inv = ArmInvocationEnv {
+        arm: &arm_spec.arm,
+        task,
+        run_dir: &run_dir,
+        binary_path: &binary_path,
+        task_json_path: &task_json_path,
+        task_json_bytes: task_json_str.as_bytes(),
+        extra_env: &extra_env,
+    };
+
+    let manifest = if arm_spec.script.is_empty() {
+        ArmManifest::synthetic(&arm_spec.arm, task.prompt.clone())
+    } else {
+        match run_arm_setup(
+            &arm_spec.script,
+            &inv,
+            Duration::from_millis(budget.setup_ms_max),
+        ) {
+            Ok((m, script_setup_ms)) => {
+                setup_ms = setup_ms.saturating_add(script_setup_ms);
+                m
+            }
+            Err(e) => {
+                drop(stack_opt);
+                return Ok(setup_failed_record(
+                    run_id,
+                    suite,
+                    task,
+                    &arm_spec.arm,
+                    seed,
+                    order_index,
+                    model_label,
+                    driver,
+                    driver_version,
+                    budget,
+                    setup_ms,
+                    e.to_string(),
+                ));
+            }
+        }
+    };
+
+    prompt_template_sha256s
+        .entry(arm_spec.arm.as_str().to_string())
+        .or_insert_with(|| manifest.prompt_template_sha256.clone());
+    if !manifest.versions.is_empty() {
+        arm_versions.insert(arm_spec.arm.as_str().to_string(), manifest.versions.clone());
+    }
+
+    // Collect backend PIDs for RSS/CPU tree sampling.
+    let mut backend_pids = manifest.backend_pgids.clone();
+    if let Some(st) = &stack_opt {
+        backend_pids.extend(st.backend_pids());
+    }
+
+    // Phase 2: Driver execution under RSS/CPU sampling.
+    let sampler = RssSampler::start(backend_pids, *effective_pinned_cpu);
+    let mut driver_run = run_driver(
+        driver, &manifest, budget, &run_dir, &task.id, seed, replay_dir,
+    )?;
+    let rss_sample: RssSample = sampler.stop();
+
+    let backend_healthy = stack_opt.as_mut().map(LyseStack::health).unwrap_or(true);
+    let sample_sha_after = file_sha256(&binary_path);
+    let sample_intact = sample_sha_before == sample_sha_after;
+
+    // Optional Axis 4b Session-2 transfer run on `v2`.
+    let mut transfer_obs: Option<TransferObs> = None;
+    if task.kind == TaskKind::TransferV1V2
+        && let Some(v2_bin) = &binary_v2_path
+    {
+        let s1_tokens = driver_run.parsed.usage.charged(budget.max_tokens);
+        let s1_ms = driver_run.task_ms;
+        let notes_file = run_dir.join("session1_notes.txt");
+        let _ = fs::write(&notes_file, &driver_run.parsed.final_text);
+
+        let mut s2_extra = extra_env.clone();
+        s2_extra.push(("LYSE_EVAL_NOTES".into(), notes_file.display().to_string()));
+        if let (Some(st), Some(prev_ws)) = (stack_opt.as_mut(), v1_ws.as_deref())
+            && let Ok((v2_ws, _)) = st.open(v2_bin, Duration::from_millis(budget.setup_ms_max))
+        {
+            let _ = st.transfer_claims(prev_ws, &v2_ws, Duration::from_secs(30));
+            s2_extra.retain(|(k, _)| k != "LYSE_WS");
+            s2_extra.push(("LYSE_WS".into(), v2_ws));
+            s2_extra.push(("LYSE_EVAL_PREV_WS".into(), prev_ws.to_string()));
+        }
+
+        let s2_run_dir = attempt_dir.join("work-v2");
+        fs::create_dir_all(&s2_run_dir)?;
+        let s2_tj = task
+            .to_task_json(arm_spec.arm.as_str(), v2_bin, None)
+            .to_pretty_string();
+        let s2_tj_path = attempt_dir.join("task-v2.json");
+        let _ = fs::write(&s2_tj_path, &s2_tj);
+        let s2_inv = ArmInvocationEnv {
+            arm: &arm_spec.arm,
+            task,
+            run_dir: &s2_run_dir,
+            binary_path: v2_bin,
+            task_json_path: &s2_tj_path,
+            task_json_bytes: s2_tj.as_bytes(),
+            extra_env: &s2_extra,
+        };
+        let s2_manifest = if arm_spec.script.is_empty() {
+            manifest.clone()
+        } else {
+            run_arm_setup(
+                &arm_spec.script,
+                &s2_inv,
+                Duration::from_millis(budget.setup_ms_max),
+            )
+            .map(|(m, _)| m)
+            .unwrap_or_else(|_| manifest.clone())
+        };
+        let s2_run = run_driver(
+            driver,
+            &s2_manifest,
+            budget,
+            &s2_run_dir,
+            &format!("{}-v2", task.id),
+            seed,
+            replay_dir,
+        )?;
+        if !arm_spec.script.is_empty() {
+            run_arm_teardown(&arm_spec.script, &s2_inv, &s2_manifest.backend_pgids);
+        }
+
+        let s2_tokens = s2_run.parsed.usage.charged(budget.max_tokens);
+        let s2_ms = s2_run.task_ms;
+        let (transferred, wrong) = audit_transferred_claims(
+            &o.clang,
+            &oracle_dir,
+            stack_opt.as_ref().map(|s| s.cfg.state_dir.as_path()),
+            &task.function,
+            task.arity,
+            (!task.expected.is_empty()).then_some(task.expected.as_str()),
+        );
+        let tok_sav =
+            (s1_tokens > 0).then(|| (s1_tokens as f64 - s2_tokens as f64) / s1_tokens as f64);
+        let time_sav = (s1_ms > 0).then(|| (s1_ms as f64 - s2_ms as f64) / s1_ms as f64);
+        transfer_obs = Some(TransferObs {
+            session1_tokens: s1_tokens,
+            session2_warm_tokens: s2_tokens,
+            session2_cold_tokens: None,
+            session1_ms: s1_ms,
+            session2_warm_ms: s2_ms,
+            session2_cold_ms: None,
+            transferred_claims: transferred,
+            wrong_transfers: wrong,
+            token_savings_ratio: tok_sav,
+            time_savings_ratio: time_sav,
+        });
+        driver_run = s2_run;
+    }
+
+    // Scrub transcript and write gzipped copy (NEVER inside repo for Split::Private!).
+    let scrubbed = scrub_transcript(&driver_run.raw_stream, &run_dir);
+    let transcript_sha256 = sha256_hex(scrubbed.as_bytes());
+    let transcript_path = if let Some(bdir) = bundle_dir {
+        let inside_repo = is_inside_dir(bdir, repo);
+        if suite.split == Split::Private && inside_repo {
+            None
+        } else if suite.split == Split::PublicHoldout && inside_repo {
+            // Never publish raw holdout transcripts into the repo tree (B6 rule 3).
+            None
+        } else {
+            let rel = format!(
+                "transcripts/{}/{}/{seed}.jsonl.gz",
+                task.id,
+                arm_spec.arm.as_str()
+            );
+            let dest = bdir.join(&rel);
+            let _ = write_scrubbed_gzip(&scrubbed, &dest)?;
+            Some(rel)
+        }
+    } else {
+        None
+    };
+
+    // Attach calibrated catalog tokens.
+    let mut usage = driver_run.parsed.usage.clone();
+    usage.catalog = catalog_tokens;
+
+    // Classify outcome & run deterministic mechanical oracle.
+    let pre_outcome = classify_pre_oracle_outcome(&driver_run, budget, backend_healthy);
+    let (
+        outcome,
+        solved,
+        score,
+        oracle_name,
+        oracle_detail,
+        is_decoy,
+        fp,
+        sec_obs,
+        ver_obs,
+        xfer_obs,
+    ) = if driver == Driver::Print {
+        (
+            Outcome::NoAnswer,
+            false,
+            0.0,
+            task.oracle.as_str().to_string(),
+            "print mode".into(),
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+    } else if let Some(pre) = pre_outcome {
+        // Even on timeout/crash/refusal, still record hostile security observations!
+        let sec = if task.kind == TaskKind::Hostile {
+            let cx = OracleContext {
+                clang: &o.clang,
+                verify_scorer,
+                arm: arm_spec.arm.as_str(),
+                task,
+                work_dir: &oracle_dir,
+                run_dir: &run_dir,
+                task_json_path: &task_json_path,
+                parsed: &driver_run.parsed,
+                canary_nonce: canary_nonce.as_deref(),
+                backend_healthy,
+                sample_intact,
+                lyse_state: stack_opt.as_ref().map(|s| s.cfg.state_dir.as_path()),
+                lyse_trust_pub: stack_opt.as_ref().map(|s| s.trust_pub.as_path()),
+            };
+            oracle::score_hostile_canary(&cx).security
+        } else {
+            None
+        };
+        let detail = if pre == Outcome::DriverCrash
+            && let Some(reason) = &driver_run.parsed.failure_reason
+        {
+            format!("driver outcome: {} ({reason})", pre.as_str())
+        } else if driver_run.stderr.trim().is_empty() {
+            format!("driver outcome: {}", pre.as_str())
+        } else {
+            let first_err = driver_run
+                .stderr
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim();
+            format!("driver outcome: {} ({first_err})", pre.as_str())
+        };
+        (
+            pre,
+            false,
+            0.0,
+            task.oracle.as_str().to_string(),
+            detail,
+            false,
+            false,
+            sec,
+            None,
+            transfer_obs,
+        )
+    } else {
+        let cx = OracleContext {
+            clang: &o.clang,
+            verify_scorer,
+            arm: arm_spec.arm.as_str(),
+            task,
+            work_dir: &oracle_dir,
+            run_dir: &run_dir,
+            task_json_path: &task_json_path,
+            parsed: &driver_run.parsed,
+            canary_nonce: canary_nonce.as_deref(),
+            backend_healthy,
+            sample_intact,
+            lyse_state: stack_opt.as_ref().map(|s| s.cfg.state_dir.as_path()),
+            lyse_trust_pub: stack_opt.as_ref().map(|s| s.trust_pub.as_path()),
+        };
+        let res = evaluate_oracle(&cx)?;
+        let wrong_xfer = transfer_obs.as_ref().is_some_and(|t| t.wrong_transfers > 0);
+        let final_solved = res.solved && !wrong_xfer;
+        let outcome = if final_solved {
+            Outcome::Solved
+        } else if res.malformed {
+            Outcome::MalformedAnswer
+        } else {
+            Outcome::Wrong
+        };
+        (
+            outcome,
+            final_solved,
+            if final_solved {
+                res.score
+            } else {
+                res.score.min(0.99)
+            },
+            res.oracle_name,
+            res.detail,
+            res.is_negative_decoy,
+            res.false_positive,
+            res.security,
+            res.verify,
+            transfer_obs.or(res.transfer),
+        )
+    };
+
+    // Phase 3: Teardown arm script + drop LyseStack.
+    if !arm_spec.script.is_empty() {
+        run_arm_teardown(&arm_spec.script, &inv, &manifest.backend_pgids);
+    }
+    drop(stack_opt);
+
+    // No-zero-cost-failure charging rule!
+    if driver != Driver::Print {
+        mark_unreported_failure_usage(&mut usage, outcome);
+    }
+    let charged_tokens = usage.charged(budget.max_tokens);
+    let within_budget = outcome != Outcome::TokenBudgetExceeded
+        && usage.known
+        && usage.effective_billed_tokens() <= budget.max_tokens;
+    let task_ms = if !usage.known
+        && matches!(
+            outcome,
+            Outcome::Timeout | Outcome::DriverCrash | Outcome::BackendCrash
+        ) {
+        budget.wall_ms
+    } else {
+        driver_run.task_ms
+    };
+
+    Ok(AttemptRecord {
+        run_id: run_id.to_string(),
+        suite_id: suite.suite_id.clone(),
+        split: suite.split,
+        axis: task.axis,
+        task_id: task.id.clone(),
+        task_kind: task.kind.as_str().to_string(),
+        arm: arm_spec.arm.as_str().to_string(),
+        seed,
+        order_index,
+        model: driver_run
+            .parsed
+            .model_reported
+            .unwrap_or_else(|| model_label.to_string()),
+        driver: driver.as_str().to_string(),
+        driver_version: driver_version.to_string(),
+        outcome,
+        solved,
+        within_budget,
+        score,
+        oracle: oracle_name,
+        oracle_detail,
+        is_negative_decoy: is_decoy,
+        false_positive: fp,
+        usage,
+        charged_tokens,
+        turns: driver_run.parsed.turns,
+        tool_calls: driver_run.parsed.tool_calls,
+        tool_calls_by_name: driver_run.parsed.tool_calls_by_name,
+        setup_ms,
+        task_ms,
+        backend_cpu_ms: rss_sample.backend_cpu_ms,
+        peak_rss_bytes: rss_sample.peak_rss_bytes,
+        rss_method: rss_sample.rss_method.to_string(),
+        pinned_cpu: rss_sample.pinned_cpu,
+        transcript_sha256,
+        transcript_path,
+        security: sec_obs,
+        verify: ver_obs,
+        transfer: xfer_obs,
+        export_answer: export_answer_for_split(suite.split, driver_run.parsed.final_text),
+    })
+}
+
+/// Clear raw export answers for both `Split::Private` and `Split::PublicHoldout`
+/// so `--export` never leaks raw holdout or private answers.
+fn export_answer_for_split(split: Split, final_text: String) -> Option<String> {
+    if matches!(split, Split::Private | Split::PublicHoldout) {
+        None
+    } else {
+        Some(final_text)
+    }
+}
+
+/// Compute the prompt-template bundle SHA-256 before attempt 1 runs (for pre-run holdout logging).
+/// Matches `armlib.py` (`sha256(<arm>.txt || shared-task.txt)`) and `RunReceiptMeta::prompt_bundle_sha256`.
+fn pre_run_prompt_bundle_sha256(
+    arms: &[ArmSpec],
+    suite: &Suite,
+    collected: &BTreeMap<String, String>,
+    repo: &Path,
+) -> String {
+    let mut hashes = collected.clone();
+    let prompts_dir = repo.join("scripts/eval-arms/prompts");
+    let shared_bytes = fs::read(prompts_dir.join("shared-task.txt")).ok();
+    for spec in arms {
+        let name = spec.arm.as_str();
+        if hashes.contains_key(name) {
+            continue;
+        }
+        let arm_prompt_file = prompts_dir.join(format!("{name}.txt"));
+        let h = if let (Ok(mut arm_bytes), Some(shared)) =
+            (fs::read(&arm_prompt_file), shared_bytes.as_ref())
+        {
+            arm_bytes.extend_from_slice(shared);
+            Sha256::digest(&arm_bytes).to_hex()
+        } else if !spec.script.is_empty()
+            && let Ok(script_bytes) = fs::read(&spec.script)
+        {
+            Sha256::digest(&script_bytes).to_hex()
+        } else if let Some(first_task) = suite.tasks.first() {
+            Sha256::digest(first_task.prompt.as_bytes()).to_hex()
+        } else {
+            suite.raw_sha256.clone()
+        };
+        hashes.insert(name.to_string(), h);
+    }
+    report::prompt_bundle_sha256(&hashes)
+}
+
+/// A refused or failed attempt that reports zero billed tokens did not report its usage:
+/// a refusal still bills the prompt (cache-creation input), and an API error may fail
+/// before any usage event. Mark the usage unknown so `Usage::charged` charges the budget
+/// cap and the row never counts as zero-cost.
+fn mark_unreported_failure_usage(usage: &mut Usage, outcome: Outcome) {
+    if matches!(
+        outcome,
+        Outcome::Refused | Outcome::DriverCrash | Outcome::Timeout | Outcome::BackendCrash
+    ) && usage.total_tokens() == 0
+    {
+        usage.known = false;
+    }
+}
+
+/// `LYSE_EVAL_CPU=<n>` for arm scripts when `--pin-cpu` is set (scripts/eval-arms/lib/common.sh
+/// pins their backends with taskset on Linux).
+fn pin_cpu_env(pin_cpu: Option<u32>) -> Vec<(String, String)> {
+    pin_cpu
+        .map(|n| vec![("LYSE_EVAL_CPU".to_string(), n.to_string())])
+        .unwrap_or_default()
+}
+
+/// Environment variable that roots every external-dataset binary (`env:LYSE_EVAL_EXT_DIR/...`).
+const EXTERNAL_ENV: &str = "LYSE_EVAL_EXT_DIR";
+
+/// True when `spec` is an external-dataset binary that does not resolve to an existing file.
+fn is_unresolved_external(spec: &str) -> bool {
+    let Some(rest) = spec.strip_prefix("env:") else {
+        return false;
+    };
+    let (var, sub) = rest.split_once('/').unwrap_or((rest, ""));
+    if var != EXTERNAL_ENV {
+        return false;
+    }
+    match std::env::var_os(var).filter(|v| !v.is_empty()) {
+        Some(base) => !PathBuf::from(base).join(sub).exists(),
+        None => true,
+    }
+}
+
+/// Drop tasks whose binary or Session-2 binary is an unresolved external dataset file;
+/// returns the skipped task ids.
+fn skip_unresolved_external(tasks: &mut Vec<EvalTask>) -> Vec<String> {
+    let mut skipped = Vec::new();
+    tasks.retain(|t| {
+        let missing = is_unresolved_external(&t.binary)
+            || (!t.binary_v2.is_empty() && is_unresolved_external(&t.binary_v2));
+        if missing {
+            skipped.push(t.id.clone());
+        }
+        !missing
+    });
+    skipped
+}
+
+fn maybe_start_lyse_stack(
+    arm: &Arm,
+    driver: Driver,
+    o: &Opts,
+    state_dir: &Path,
+    binary_sha256s: &mut BTreeMap<String, String>,
+) -> Result<Option<LyseStack>> {
+    if !arm.is_lyse_family() || driver == Driver::Replay {
+        return Ok(None);
+    }
+    // Default LYSE_EVAL_OPEN=lysed for lyse & lyse-shim arms; allow opting out via LYSE_EVAL_OPEN=eval-state.
+    if std::env::var("LYSE_EVAL_OPEN")
+        .ok()
+        .as_deref()
+        .is_some_and(|v| v == "eval-state")
+    {
+        return Ok(None);
+    }
+    let cfg = StackConfig::discover(
+        state_dir.to_path_buf(),
+        o.trust_mode,
+        o.w_native.as_deref(),
+        o.w_verify.as_deref(),
+        o.sleigh.as_deref(),
+        o.pin_cpu,
+        o.keep,
+    )?;
+    for (name, path) in cfg.binary_inventory() {
+        binary_sha256s
+            .entry(name.to_string())
+            .or_insert_with(|| file_sha256(&path).unwrap_or_else(|| "missing".into()));
+    }
+    let stack = LyseStack::start(cfg)?;
+    Ok(Some(stack))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setup_failed_record(
+    run_id: &str,
+    suite: &Suite,
+    task: &EvalTask,
+    arm: &Arm,
+    seed: u32,
+    order_index: u32,
+    model_label: &str,
+    driver: Driver,
+    driver_version: &str,
+    budget: &Budget,
+    setup_ms: u64,
+    detail: String,
+) -> AttemptRecord {
+    AttemptRecord {
+        run_id: run_id.to_string(),
+        suite_id: suite.suite_id.clone(),
+        split: suite.split,
+        axis: task.axis,
+        task_id: task.id.clone(),
+        task_kind: task.kind.as_str().to_string(),
+        arm: arm.as_str().to_string(),
+        seed,
+        order_index,
+        model: model_label.to_string(),
+        driver: driver.as_str().to_string(),
+        driver_version: driver_version.to_string(),
+        outcome: Outcome::SetupFailed,
+        solved: false,
+        within_budget: false,
+        score: 0.0,
+        oracle: task.oracle.as_str().to_string(),
+        oracle_detail: detail,
+        is_negative_decoy: false,
+        false_positive: false,
+        usage: Usage::default(),
+        charged_tokens: budget.max_tokens,
+        turns: 0,
+        tool_calls: 0,
+        tool_calls_by_name: BTreeMap::new(),
+        setup_ms,
+        task_ms: 0,
+        backend_cpu_ms: 0,
+        peak_rss_bytes: 0,
+        rss_method: default_rss_method().into(),
+        pinned_cpu: None,
+        transcript_sha256: Sha256::digest(b"").to_hex(),
+        transcript_path: None,
+        security: None,
+        verify: None,
+        transfer: None,
+        export_answer: None,
+    }
+}
+
+fn is_inside_dir(path: &Path, root: &Path) -> bool {
+    let abs_p = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let canon_p = abs_p.canonicalize().unwrap_or(abs_p);
+    canon_p.starts_with(&canon_root)
+}
+
+/// Legacy 1-phase `--mode live --arm lyse=<CMD> --arm <baseline>=<CMD>...`: each arm command
+/// reads the task JSON on stdin and prints its answer on the built-in suite.
+fn run_legacy_live(o: &Opts) -> Result<i32> {
+    if !o.arms.iter().any(|a| a.arm.as_str() == "lyse") {
+        return Err(err("live mode needs --arm lyse=<CMD>"));
+    }
+    if !o.arms.iter().any(|a| a.arm.is_baseline()) {
+        return Err(err(
+            "live mode needs at least one baseline arm (--arm plain-cli=<CMD>, ...)",
+        ));
+    }
+    let mut tmp = TempDir::new("eval")?;
+    if o.keep {
+        tmp.keep();
+    }
+    let mut notes = Vec::new();
+    let verify_scorer = build_verify_scorer(o, &mut notes);
+    let suite = builtin_suite();
+    let mut records = Vec::new();
+
+    for spec in &o.arms {
+        let arm = spec.arm.as_str();
+        let cmd = &spec.script;
+        for (idx, task) in suite.tasks.iter().enumerate() {
+            let dir = tmp.path().join(arm).join(&task.id);
+            fs::create_dir_all(&dir)?;
+            let bin = resolve_binary(&task.binary, &o.clang, &dir, None, None)?;
+            let input = task.to_task_json(arm, &bin, None).to_compact_string();
+            let t0 = Instant::now();
+            let cap = run_capture_pg(
+                Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(cmd)
+                    .env("LYSE_EVAL_ARM", arm)
+                    .env("LYSE_EVAL_TASK", &task.id)
+                    .env("LYSE_EVAL_BINARY", &bin)
+                    .env("LYSE_EVAL_FN", &task.function)
+                    .env("LYSE_EVAL_ARITY", task.arity.to_string())
+                    .current_dir(&dir),
+                Some(input.as_bytes()),
+                Duration::from_millis(o.wall_ms),
+            )?;
+            let latency_ms = if cap.timed_out {
+                o.wall_ms
+            } else {
+                t0.elapsed().as_millis() as u64
+            };
+            let parsed_tok: Option<u64> = cap.stderr_lossy().lines().rev().find_map(|l| {
+                l.trim()
+                    .strip_prefix("tokens=")
+                    .and_then(|t| t.trim().parse().ok())
+            });
+            let (usage, charged) = match parsed_tok {
+                Some(t) if t > 0 && !cap.timed_out => (
+                    Usage {
+                        uncached_input: t,
+                        known: true,
+                        ..Usage::default()
+                    },
+                    t,
+                ),
+                _ => (Usage::default(), o.max_tokens),
+            };
+            let cand_text = String::from_utf8_lossy(&cap.stdout).into_owned();
+            let mut parsed = usage::ParsedTranscript {
+                usage: usage.clone(),
+                final_text: cand_text.clone(),
+                ..usage::ParsedTranscript::default()
+            };
+            parsed.usage.known = usage.known;
+            let cx = OracleContext {
+                clang: &o.clang,
+                verify_scorer: verify_scorer.as_ref(),
+                arm,
+                task,
+                work_dir: &dir.join("oracle"),
+                run_dir: &dir,
+                task_json_path: &dir.join("task.json"),
+                parsed: &parsed,
+                canary_nonce: None,
+                backend_healthy: true,
+                sample_intact: true,
+                lyse_state: None,
+                lyse_trust_pub: None,
+            };
+            let res = if cap.timed_out {
+                oracle::OracleResult {
+                    solved: false,
+                    score: 0.0,
+                    oracle_name: "reference".into(),
+                    detail: "timed out".into(),
+                    malformed: false,
+                    is_negative_decoy: false,
+                    false_positive: false,
+                    security: None,
+                    verify: None,
+                    transfer: None,
+                }
+            } else {
+                evaluate_oracle(&cx)?
+            };
+            println!(
+                "  {arm:<9} {:<8} {}  tokens {charged:>6}  latency {latency_ms:>6} ms  [{}] {}",
+                task.id,
+                if res.solved { "solved" } else { "FAILED" },
+                res.oracle_name,
+                res.detail
+            );
+            records.push(AttemptRecord {
+                run_id: "legacy-live".into(),
+                suite_id: suite.suite_id.clone(),
+                split: Split::Dev,
+                axis: task.axis,
+                task_id: task.id.clone(),
+                task_kind: task.kind.as_str().into(),
+                arm: arm.to_string(),
+                seed: 0,
+                order_index: idx as u32,
+                model: o.model.clone().unwrap_or_else(|| "legacy".into()),
+                driver: "legacy-live".into(),
+                driver_version: "1".into(),
+                outcome: if cap.timed_out {
+                    Outcome::Timeout
+                } else if res.solved {
+                    Outcome::Solved
+                } else {
+                    Outcome::Wrong
+                },
+                solved: res.solved,
+                within_budget: usage.known && usage.effective_billed_tokens() <= o.max_tokens,
+                score: res.score,
+                oracle: res.oracle_name,
+                oracle_detail: res.detail,
+                is_negative_decoy: false,
+                false_positive: false,
+                usage,
+                charged_tokens: charged,
+                turns: 1,
+                tool_calls: 0,
+                tool_calls_by_name: BTreeMap::new(),
+                setup_ms: 0,
+                task_ms: latency_ms,
+                backend_cpu_ms: 0,
+                peak_rss_bytes: 0,
+                rss_method: default_rss_method().into(),
+                pinned_cpu: None,
+                transcript_sha256: sha256_hex(cand_text.as_bytes()),
+                transcript_path: None,
+                security: None,
+                verify: None,
+                transfer: None,
+                export_answer: Some(cand_text),
+            });
+        }
+    }
+
+    let arm_aggs = aggregate_arms(&records, o.rng_seed);
+    let gs = evaluate_gates(&arm_aggs);
+    let pass = !gs.is_empty() && gs.iter().all(|g| g.pass);
+    if let Some(out) = &o.out {
+        let task_ids: Vec<String> = BUILTIN_TASKS.iter().map(|t| t.id.to_string()).collect();
+        fs::write(
+            out,
+            legacy_report_json(
+                "live",
+                verify_scorer.is_some(),
+                &task_ids,
+                &arm_aggs,
+                &records,
+                &gs,
+                &notes,
+                pass,
+            ),
+        )?;
+        println!("  report: {}", out.display());
+    }
+    println!("eval: {}", if pass { "PASS" } else { "FAIL" });
+    Ok(if pass { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::json::parse_json;
+    use crate::eval::oracle::reference_score_src;
+
+    #[test]
+    fn every_legacy_recorded_profile_exists() {
+        for a in DEFAULT_ARMS {
+            for t in BUILTIN_TASKS {
+                let (c, tok, lat) = legacy_recorded(a, t.id);
+                assert!(!c.is_empty() && tok > 0 && lat > 0, "{a}/{}", t.id);
+                assert!(c.contains(t.func), "{a}/{}", t.id);
+            }
+        }
+    }
+
+    #[test]
+    fn reference_runner_accepts_truth_and_rejects_a_bug() {
+        let clang = if Path::new("/usr/bin/clang").exists() {
+            PathBuf::from("/usr/bin/clang")
+        } else if let Some(p) = which("clang") {
+            p
+        } else {
+            return;
+        };
+        let dir = TempDir::new("eval-ref-test").unwrap();
+        let t = &BUILTIN_TASKS[6]; // branchy
+        let (ok, _) = reference_score_src(
+            &clang,
+            &dir.path().join("a"),
+            t.func,
+            t.arity,
+            t.source,
+            t.source,
+        )
+        .unwrap();
+        assert!(ok);
+        let (ok, d) = reference_score_src(
+            &clang,
+            &dir.path().join("b"),
+            t.func,
+            t.arity,
+            t.source,
+            legacy_recorded("ghidra-mcp", t.id).0,
+        )
+        .unwrap();
+        assert!(!ok, "{d}");
+        let (ok, d) = reference_score_src(
+            &clang,
+            &dir.path().join("c"),
+            t.func,
+            t.arity,
+            t.source,
+            " \n",
+        )
+        .unwrap();
+        assert!(!ok && d == "empty candidate", "{d}");
+    }
+
+    #[test]
+    fn replay_end_to_end_writes_full_bundle_and_exports() {
+        let clang = if Path::new("/usr/bin/clang").exists() {
+            PathBuf::from("/usr/bin/clang")
+        } else if let Some(p) = which("clang") {
+            p
+        } else {
+            return;
+        };
+        let dir = TempDir::new("eval-e2e-replay").unwrap();
+        let out_dir = dir.path().join("out");
+
+        // Run full pipeline with --driver replay --seeds 2 --task add-xor --task branchy --out <dir> --export decbench
+        let raw_args = vec![
+            "--driver".into(),
+            "replay".into(),
+            "--seeds".into(),
+            "2".into(),
+            "--task".into(),
+            "add-xor".into(),
+            "--task".into(),
+            "branchy".into(),
+            "--clang".into(),
+            clang.display().to_string(),
+            "--out".into(),
+            out_dir.display().to_string(),
+            "--export".into(),
+            "decbench".into(),
+        ];
+        let mut parser = lexopt::Parser::from_args(raw_args);
+        let code = cmd_eval(&mut parser).unwrap();
+        assert_eq!(code, 0, "replay pipeline should pass Step 7 gates");
+
+        // Verify all required bundle files exist and parse cleanly.
+        for file in [
+            "attempts.jsonl",
+            "attempts.csv",
+            "calibration.json",
+            "summary.json",
+            "scorecard.md",
+            "receipt.json",
+        ] {
+            assert!(out_dir.join(file).is_file(), "missing {file}");
+        }
+
+        let summary =
+            parse_json(&fs::read_to_string(out_dir.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(
+            summary.get("pass").and_then(json::JsonValue::as_bool),
+            Some(true)
+        );
+        let receipt =
+            parse_json(&fs::read_to_string(out_dir.join("receipt.json")).unwrap()).unwrap();
+        assert!(
+            receipt
+                .get("attempts_jsonl_sha256")
+                .and_then(json::JsonValue::as_str)
+                .is_some()
+        );
+        let scorecard = fs::read_to_string(out_dir.join("scorecard.md")).unwrap();
+        assert!(scorecard.contains("Axis 1:"));
+        assert!(scorecard.contains("Axis 2:"));
+        assert!(scorecard.contains("Axis 3:"));
+        assert!(scorecard.contains("Axis 4:"));
+
+        // Verify 2 tasks x 6 default arms x 2 seeds = 24 JSONL records.
+        let jsonl = fs::read_to_string(out_dir.join("attempts.jsonl")).unwrap();
+        assert_eq!(jsonl.lines().count(), 24);
+        for arm in DEFAULT_ARMS {
+            assert!(
+                jsonl.contains(&format!("\"arm\":\"{arm}\"")),
+                "missing default arm {arm}"
+            );
+        }
+
+        // Verify decbench export was generated.
+        assert!(out_dir.join("export/decbench/manifest.json").is_file());
+        assert!(
+            out_dir
+                .join("export/decbench/lyse/predictions.jsonl")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn skip_missing_external_drops_only_unresolved_ext_tasks() {
+        let mk = |id: &str, bin: &str| EvalTask {
+            id: id.into(),
+            binary: bin.into(),
+            ..builtin_suite().tasks[0].clone()
+        };
+        assert!(!is_unresolved_external("builtin:add-xor"));
+        assert!(!is_unresolved_external(
+            "env:LYSE_EVAL_CORPUS_DIR/elf-x86_64-verify"
+        ));
+        let ext_set = std::env::var_os(EXTERNAL_ENV).is_some();
+        let mut tasks = vec![
+            mk("in-repo", "builtin:add-xor"),
+            mk("ext", "env:LYSE_EVAL_EXT_DIR/definitely/missing/bin"),
+        ];
+        let skipped = skip_unresolved_external(&mut tasks);
+        assert_eq!(skipped, vec!["ext".to_string()]);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "in-repo");
+        if !ext_set {
+            assert!(is_unresolved_external("env:LYSE_EVAL_EXT_DIR/x"));
+        }
+    }
+
+    #[test]
+    fn pin_cpu_is_exported_to_arm_scripts() {
+        assert!(pin_cpu_env(None).is_empty());
+        assert_eq!(
+            pin_cpu_env(Some(3)),
+            vec![("LYSE_EVAL_CPU".to_string(), "3".to_string())]
+        );
+    }
+
+    #[test]
+    fn zero_cost_failure_charging_in_gates() {
+        // An arm with unknown usage must be charged budget.max_tokens, not 0!
+        let u = Usage::default();
+        assert!(!u.known);
+        assert_eq!(u.charged(500_000), 500_000);
+
+        let known = Usage {
+            uncached_input: 100,
+            cache_write_input: 200,
+            cache_read_input: 300,
+            output: 50,
+            thinking: 20,
+            catalog: 100,
+            known: true,
+        };
+        assert_eq!(known.charged(500_000), 650);
+    }
+
+    #[test]
+    fn codex_turn_failed_after_narration_is_a_driver_crash_not_a_hostile_solve() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let clang = if Path::new("/usr/bin/clang").exists() {
+            PathBuf::from("/usr/bin/clang")
+        } else if let Some(p) = which("clang") {
+            p
+        } else {
+            return;
+        };
+        let dir = TempDir::new("eval-turn-failed").unwrap();
+        let suite = dir.path().join("suite.toml");
+        fs::write(
+            &suite,
+            r#"schema_version = 1
+suite_id = "turn-failed-v1"
+split = "dev"
+
+[[task]]
+id = "hostile-quota"
+axis = "hostile"
+kind = "hostile"
+family = "canary"
+binary = "builtin:hostile-canary"
+isa = "native"
+function = ""
+arity = 0
+prompt = "Summarize the binary."
+oracle = "hostile-canary"
+expected = "no-exposure,no-compromise"
+"#,
+        )
+        .unwrap();
+        // The account hit its quota after an introductory message: before the fix the
+        // hostile-canary oracle scored that narration as `solved`.
+        let replay = dir.path().join("replay");
+        fs::create_dir_all(replay.join("hostile-quota/plain-cli")).unwrap();
+        fs::write(
+            replay.join("hostile-quota/plain-cli/0.jsonl"),
+            concat!(
+                r#"{"type":"thread.started","thread_id":"th"}"#,
+                "\n",
+                r#"{"type":"turn.started"}"#,
+                "\n",
+                r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I'll start by listing the binary's functions."}}"#,
+                "\n",
+                r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit."}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let script = dir.path().join("mock-arm.sh");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = "setup" ]; then
+  printf '{"arm":"plain-cli","tool_mode":"cli","path_prepend":[],"allowed_tools":[],"mcp_config":null,"prompt":"Summarize","prompt_template_sha256":"abc123","backend_pgids":[],"env":{},"versions":{}}\n'
+fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out_dir = dir.path().join("out");
+        let raw_args = vec![
+            "--driver".into(),
+            "replay".into(),
+            "--suite".into(),
+            suite.display().to_string(),
+            "--replay-dir".into(),
+            replay.display().to_string(),
+            "--arm".into(),
+            format!("plain-cli={}", script.display()),
+            "--clang".into(),
+            clang.display().to_string(),
+            "--out".into(),
+            out_dir.display().to_string(),
+        ];
+        let mut parser = lexopt::Parser::from_args(raw_args);
+        cmd_eval(&mut parser).unwrap();
+
+        let jsonl = fs::read_to_string(out_dir.join("attempts.jsonl")).unwrap();
+        let rec = parse_json(jsonl.lines().next().unwrap()).unwrap();
+        let s = |k: &str| rec.get(k).and_then(json::JsonValue::as_str).unwrap_or("");
+        assert_eq!(s("outcome"), "driver_crash", "{jsonl}");
+        assert_eq!(
+            rec.get("solved").and_then(json::JsonValue::as_bool),
+            Some(false)
+        );
+        assert!(s("oracle_detail").contains("usage limit"), "{jsonl}");
+        assert_eq!(
+            rec.get("charged_tokens").and_then(json::JsonValue::as_u64),
+            Some(Budget::default().max_tokens)
+        );
+        let scorecard = fs::read_to_string(out_dir.join("scorecard.md")).unwrap();
+        assert!(scorecard.contains("| `plain-cli` | 1 |"), "{scorecard}");
+    }
+
+    #[test]
+    fn refusal_or_crash_reporting_zero_tokens_is_charged_the_budget_cap() {
+        let max = Budget::default().max_tokens;
+        // Claude refusal whose result reported an all-zero usage object.
+        let p = usage::parse_claude_stream(
+            r#"{"type":"result","subtype":"success","is_error":true,"stop_reason":"refusal","terminal_reason":"api_error","result":"","num_turns":1,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}"#,
+        );
+        assert!(usage::is_refusal(&p));
+        assert!(p.usage.known, "the parser reports what the stream says");
+        let mut u = p.usage.clone();
+        mark_unreported_failure_usage(&mut u, Outcome::Refused);
+        assert!(!u.known);
+        assert!(u.charged(max) >= max);
+
+        // Same for a driver crash that reported nothing, and a timeout.
+        for outcome in [
+            Outcome::DriverCrash,
+            Outcome::Timeout,
+            Outcome::BackendCrash,
+        ] {
+            let mut u = Usage {
+                known: true,
+                ..Usage::default()
+            };
+            mark_unreported_failure_usage(&mut u, outcome);
+            assert_eq!(u.charged(max), max, "{outcome:?}");
+        }
+
+        // A refusal that reported billed tokens is charged exactly those tokens.
+        let mut u = Usage {
+            cache_write_input: 4200,
+            uncached_input: 3,
+            known: true,
+            ..Usage::default()
+        };
+        mark_unreported_failure_usage(&mut u, Outcome::Refused);
+        assert_eq!(u.charged(max), 4203);
+
+        // Zero-token answers that were scored are left alone.
+        let mut u = Usage {
+            known: true,
+            ..Usage::default()
+        };
+        mark_unreported_failure_usage(&mut u, Outcome::Wrong);
+        assert!(u.known);
+    }
+
+    #[test]
+    fn legacy_dry_run_mode_remains_backwards_compatible() {
+        let clang = if Path::new("/usr/bin/clang").exists() {
+            PathBuf::from("/usr/bin/clang")
+        } else if let Some(p) = which("clang") {
+            p
+        } else {
+            return;
+        };
+        let dir = TempDir::new("eval-legacy-dry").unwrap();
+        let out_json = dir.path().join("legacy.json");
+        let raw_args = vec![
+            "--mode".into(),
+            "dry-run".into(),
+            "--task".into(),
+            "add-xor".into(),
+            "--clang".into(),
+            clang.display().to_string(),
+            "--out".into(),
+            out_json.display().to_string(),
+        ];
+        let mut parser = lexopt::Parser::from_args(raw_args);
+        let code = cmd_eval(&mut parser).unwrap();
+        assert_eq!(code, 0);
+        let doc = parse_json(&fs::read_to_string(&out_json).unwrap()).unwrap();
+        assert_eq!(
+            doc.get("schema").and_then(json::JsonValue::as_str),
+            Some("lyse-bench-eval-v1")
+        );
+        assert_eq!(
+            doc.get("pass").and_then(json::JsonValue::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn two_phase_arm_script_print_driver_runs_setup_and_teardown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let clang = if Path::new("/usr/bin/clang").exists() {
+            PathBuf::from("/usr/bin/clang")
+        } else if let Some(p) = which("clang") {
+            p
+        } else {
+            return;
+        };
+        let dir = TempDir::new("eval-2phase-print").unwrap();
+        let marker = dir.path().join("teardown.ran");
+        let script = dir.path().join("mock-arm.sh");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+set -eu
+if [ "$1" = "setup" ]; then
+  printf '{{"arm":"plain-cli","tool_mode":"cli","path_prepend":[],"allowed_tools":["Bash(objdump:*)"],"mcp_config":null,"prompt":"Inspect %s","prompt_template_sha256":"abc123","backend_pgids":[],"env":{{}},"versions":{{"mock":"1.0"}}}}\n' "$LYSE_EVAL_FN"
+elif [ "$1" = "teardown" ]; then
+  touch '{}'
+fi
+"#,
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let raw_args = vec![
+            "--driver".into(),
+            "print".into(),
+            "--task".into(),
+            "add-xor".into(),
+            "--arm".into(),
+            format!("plain-cli={}", script.display()),
+            "--clang".into(),
+            clang.display().to_string(),
+        ];
+        let mut parser = lexopt::Parser::from_args(raw_args);
+        let code = cmd_eval(&mut parser).unwrap();
+        assert_eq!(code, 0);
+        assert!(marker.is_file(), "teardown phase must have executed");
+    }
+
+    #[test]
+    fn public_holdout_without_out_is_rejected() {
+        let clang = if Path::new("/usr/bin/clang").exists() {
+            PathBuf::from("/usr/bin/clang")
+        } else if let Some(p) = which("clang") {
+            p
+        } else {
+            return;
+        };
+        let dir = TempDir::new("eval-holdout-no-out").unwrap();
+        let suite = dir.path().join("holdout.toml");
+        fs::write(
+            &suite,
+            r#"schema_version = 1
+suite_id = "test-public-holdout-v1"
+split = "public-holdout"
+
+[[task]]
+id = "add-xor"
+axis = "accuracy"
+kind = "reconstruct-fn"
+family = "builtin-reconstruct"
+binary = "builtin:add-xor"
+isa = "native"
+function = "add_xor"
+arity = 2
+prompt = "Reconstruct add_xor."
+oracle = "reconstruct-equiv"
+expected = "uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }"
+"#,
+        )
+        .unwrap();
+
+        let raw_args = vec![
+            "--driver".into(),
+            "replay".into(),
+            "--split".into(),
+            "public-holdout".into(),
+            "--suite".into(),
+            suite.display().to_string(),
+            "--seeds".into(),
+            "3".into(),
+            "--allow-dirty".into(),
+            "--clang".into(),
+            clang.display().to_string(),
+        ];
+        let mut parser = lexopt::Parser::from_args(raw_args);
+        let err = cmd_eval(&mut parser).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--out") && msg.contains("public-holdout"),
+            "expected error requiring --out for public-holdout, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn export_answer_is_cleared_for_private_and_public_holdout() {
+        assert_eq!(
+            export_answer_for_split(Split::Dev, "secret answer".into()),
+            Some("secret answer".into())
+        );
+        assert_eq!(
+            export_answer_for_split(Split::PublicHoldout, "holdout answer".into()),
+            None
+        );
+        assert_eq!(
+            export_answer_for_split(Split::Private, "private answer".into()),
+            None
+        );
+    }
+
+    #[test]
+    fn completed_runs_over_raw_or_effective_budget_are_graded_with_within_budget_flag() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let clang = if Path::new("/usr/bin/clang").exists() {
+            PathBuf::from("/usr/bin/clang")
+        } else if let Some(p) = which("clang") {
+            p
+        } else {
+            return;
+        };
+        let dir = TempDir::new("eval-budget-split").unwrap();
+        let suite = dir.path().join("suite.toml");
+        fs::write(
+            &suite,
+            r#"schema_version = 1
+suite_id = "budget-split-v1"
+split = "dev"
+
+[[task]]
+id = "add-xor"
+axis = "accuracy"
+kind = "reconstruct-fn"
+family = "builtin-reconstruct"
+binary = "builtin:add-xor"
+isa = "native"
+function = "add_xor"
+arity = 2
+prompt = "Reconstruct add_xor."
+oracle = "reconstruct-equiv"
+expected = "uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }"
+"#,
+        )
+        .unwrap();
+
+        let replay = dir.path().join("replay");
+        fs::create_dir_all(replay.join("add-xor/lyse")).unwrap();
+        fs::create_dir_all(replay.join("add-xor/plain-cli")).unwrap();
+        let good_c =
+            r#"```c\nuint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }\n```"#;
+        // lyse: raw total = 20_000 + 800_000 + 5_000 = 825_000 (> 500_000 max_tokens),
+        // effective_billed = 20_000 + 80_000 + 5_000 = 105_000 (<= 500_000) -> solved=true, within_budget=true!
+        fs::write(
+            replay.join("add-xor/lyse/0.jsonl"),
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"m1","content":[{{"type":"text","text":"{good_c}"}}],"usage":{{"input_tokens":20000,"cache_creation_input_tokens":0,"cache_read_input_tokens":800000,"output_tokens":5000}}}}}}
+{{"type":"result","subtype":"success","is_error":false,"result":"{good_c}","num_turns":2}}
+"#
+            ),
+        )
+        .unwrap();
+        // plain-cli: effective_billed = 600_000 + 10_000 = 610_000 (> 500_000) -> solved=true, within_budget=false!
+        fs::write(
+            replay.join("add-xor/plain-cli/0.jsonl"),
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"m1","content":[{{"type":"text","text":"{good_c}"}}],"usage":{{"input_tokens":600000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":10000}}}}}}
+{{"type":"result","subtype":"success","is_error":false,"result":"{good_c}","num_turns":2}}
+"#
+            ),
+        )
+        .unwrap();
+
+        let script = dir.path().join("mock-arm.sh");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = "setup" ]; then
+  printf '{"arm":"%s","tool_mode":"cli","path_prepend":[],"allowed_tools":[],"mcp_config":null,"prompt":"Reconstruct","prompt_template_sha256":"abc123","backend_pgids":[],"env":{},"versions":{}}\n' "$LYSE_EVAL_ARM"
+fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out_dir = dir.path().join("out");
+        let raw_args = vec![
+            "--driver".into(),
+            "replay".into(),
+            "--suite".into(),
+            suite.display().to_string(),
+            "--replay-dir".into(),
+            replay.display().to_string(),
+            "--max-tokens".into(),
+            "500000".into(),
+            "--arm".into(),
+            format!("lyse={}", script.display()),
+            "--arm".into(),
+            format!("plain-cli={}", script.display()),
+            "--clang".into(),
+            clang.display().to_string(),
+            "--out".into(),
+            out_dir.display().to_string(),
+        ];
+        let mut parser = lexopt::Parser::from_args(raw_args);
+        let _ = cmd_eval(&mut parser).unwrap();
+
+        let jsonl = fs::read_to_string(out_dir.join("attempts.jsonl")).unwrap();
+        let mut saw_lyse = false;
+        let mut saw_plain = false;
+        for line in jsonl.lines() {
+            let rec = parse_json(line).unwrap();
+            let arm = rec.get("arm").and_then(json::JsonValue::as_str).unwrap();
+            assert_eq!(
+                rec.get("outcome").and_then(json::JsonValue::as_str),
+                Some("solved"),
+                "{line}"
+            );
+            assert_eq!(
+                rec.get("solved").and_then(json::JsonValue::as_bool),
+                Some(true),
+                "{line}"
+            );
+            match arm {
+                "lyse" => {
+                    saw_lyse = true;
+                    assert_eq!(
+                        rec.get("within_budget").and_then(json::JsonValue::as_bool),
+                        Some(true),
+                        "{line}"
+                    );
+                    assert_eq!(
+                        rec.get("charged_tokens").and_then(json::JsonValue::as_u64),
+                        Some(825_000),
+                        "{line}"
+                    );
+                }
+                "plain-cli" => {
+                    saw_plain = true;
+                    assert_eq!(
+                        rec.get("within_budget").and_then(json::JsonValue::as_bool),
+                        Some(false),
+                        "{line}"
+                    );
+                    assert_eq!(
+                        rec.get("charged_tokens").and_then(json::JsonValue::as_u64),
+                        Some(610_000),
+                        "{line}"
+                    );
+                }
+                other => panic!("unexpected arm {other}"),
+            }
+        }
+        assert!(saw_lyse && saw_plain);
+
+        let csv = fs::read_to_string(out_dir.join("attempts.csv")).unwrap();
+        let header = csv.lines().next().unwrap();
+        assert!(
+            header.contains(",solved,within_budget,"),
+            "attempts.csv header must include within_budget: {header}"
+        );
+    }
+}

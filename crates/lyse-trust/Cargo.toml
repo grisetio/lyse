@@ -29,3 +29,12 @@ rusqlite = { version = "0.43", default-features = false }
 ed25519-dalek = { version = "3.0.0", default-features = false }
 lexopt = "0.3"
 libc = "0.2"
+
+[features]
+# Compiles the test-only `LocalProcessZone2BRunner` and the `lyse-trustd` flags
+# `--zone2b local-process` and `--allow-single-uid-for-test` into release builds,
+# for rootless evaluation stacks only (`just eval-build`, separate target dir).
+# Debug and test builds always have them. Production builds never enable it, and
+# no other crate may enable it as a dependency feature: workspace feature
+# unification would then compile the test runner into the normal `lyse-trustd`.
+local-verify-test = []

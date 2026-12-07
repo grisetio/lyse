@@ -1,0 +1,304 @@
+{
+  "decompiler": {
+    "driver": "claude",
+    "model": "claude-sonnet-5-5",
+    "name": "lyse",
+    "version": "cc5df00650f4"
+  },
+  "kit_format_version": 1,
+  "provenance": {
+    "attempts_jsonl_sha256": "b824cca2bb46f8174e58d1a4b2d5e6b8cfcb3c562d4c93c51e9e17b0337f7e66",
+    "run_id": "eval-1796658123604-9542d6",
+    "suite_id": "lyse-eval-public-holdout-v1"
+  },
+  "results": {
+    "ghidra-mcp_decbench-bin-002-0xb4a2_seed0.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.0,
+          "solved": false
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 1677364,
+        "setup_ms": 1121,
+        "task_ms": 29825
+      }
+    },
+    "ghidra-mcp_decbench-bin-002-0xb4a2_seed1.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.0,
+          "solved": false
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 1679269,
+        "setup_ms": 1178,
+        "task_ms": 30808
+      }
+    },
+    "ghidra-mcp_decbench-bin-002-0xb4a2_seed2.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.0,
+          "solved": false
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 1697775,
+        "setup_ms": 1177,
+        "task_ms": 32053
+      }
+    },
+    "lyse-shim_decbench-bin-002-0xb4a2_seed0.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.5579,
+          "solved": true
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 9306,
+        "setup_ms": 6901,
+        "task_ms": 8562
+      }
+    },
+    "lyse-shim_decbench-bin-002-0xb4a2_seed1.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.5579,
+          "solved": true
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 9396,
+        "setup_ms": 7160,
+        "task_ms": 4811
+      }
+    },
+    "lyse-shim_decbench-bin-002-0xb4a2_seed2.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.5579,
+          "solved": true
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 9390,
+        "setup_ms": 7271,
+        "task_ms": 4240
+      }
+    },
+    "lyse_decbench-bin-002-0xb4a2_seed0.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.5579,
+          "solved": true
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 11376,
+        "setup_ms": 7531,
+        "task_ms": 4633
+      }
+    },
+    "lyse_decbench-bin-002-0xb4a2_seed1.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.5579,
+          "solved": true
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 17654,
+        "setup_ms": 6735,
+        "task_ms": 7622
+      }
+    },
+    "lyse_decbench-bin-002-0xb4a2_seed2.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.5579,
+          "solved": true
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 11380,
+        "setup_ms": 7135,
+        "task_ms": 5478
+      }
+    },
+    "plain-cli_decbench-bin-002-0xb4a2_seed0.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.5579,
+          "solved": true
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 19049,
+        "setup_ms": 495,
+        "task_ms": 9056
+      }
+    },
+    "plain-cli_decbench-bin-002-0xb4a2_seed1.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.5579,
+          "solved": true
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 19047,
+        "setup_ms": 369,
+        "task_ms": 7938
+      }
+    },
+    "plain-cli_decbench-bin-002-0xb4a2_seed2.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.5579,
+          "solved": true
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 24059,
+        "setup_ms": 385,
+        "task_ms": 10025
+      }
+    },
+    "zword-cli_decbench-bin-002-0xb4a2_seed0.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.5947,
+          "solved": true
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 10665,
+        "setup_ms": 286,
+        "task_ms": 5358
+      }
+    },
+    "zword-cli_decbench-bin-002-0xb4a2_seed1.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.5042,
+          "solved": false
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 10666,
+        "setup_ms": 301,
+        "task_ms": 6093
+      }
+    },
+    "zword-cli_decbench-bin-002-0xb4a2_seed2.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.5947,
+          "solved": true
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 10666,
+        "setup_ms": 275,
+        "task_ms": 6176
+      }
+    },
+    "zword-mcp_decbench-bin-002-0xb4a2_seed0.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.0,
+          "solved": false
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 388954,
+        "setup_ms": 312,
+        "task_ms": 9567
+      }
+    },
+    "zword-mcp_decbench-bin-002-0xb4a2_seed1.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.0,
+          "solved": false
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 258296,
+        "setup_ms": 344,
+        "task_ms": 6340
+      }
+    },
+    "zword-mcp_decbench-bin-002-0xb4a2_seed2.c": {
+      "binary": "decbench-bin-002-0xb4a2",
+      "functions": [
+        {
+          "address": "0x0",
+          "name": "decbench-bin-002-0xb4a2",
+          "score": 0.0,
+          "solved": false
+        }
+      ],
+      "metrics": {
+        "charged_tokens": 389091,
+        "setup_ms": 307,
+        "task_ms": 9194
+      }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "arm": "lyse",
+  "charged_tokens": 89446,
+  "false_positive": false,
+  "is_negative_decoy": false,
+  "oracle_detail": "driver outcome: turn_budget_exceeded",
+  "parsed_candidate": null,
+  "score": 0.0,
+  "seed": 1,
+  "solved": false,
+  "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+  "task_ms": 26606
+}

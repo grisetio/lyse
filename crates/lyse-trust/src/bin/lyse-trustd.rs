@@ -19,7 +19,10 @@ use lyse_proto::attest::IsolationTier;
 use lyse_proto::id::Sha256;
 use lyse_proto::wire::{ErrorCode, TypedError, TypedVerdict};
 use lyse_trust::crypto::{HostSecrets, lookup_user_primary_gid};
-use lyse_trust::engine::{DEFAULT_MAX_CHECKS_PER_HOUR, TrustConfig, TrustEngine};
+use lyse_trust::engine::{
+    DEFAULT_MAX_CHECKS_PER_HOUR, LOCAL_VERIFY_TEST_ENABLED, LocalVerifyFlags, LocalVerifySetup,
+    TrustConfig, TrustEngine, check_trust_uid, validate_local_verify_flags,
+};
 use lyse_trust::server::TrustServer;
 use lyse_trust::spawner::{SpawnerZone2BRunner, Zone2BCheckInput, Zone2BRunner};
 use lyse_trust::store::TrustStore;
@@ -66,7 +69,7 @@ fn run() -> Result<(), (u8, String)> {
     let mut verifier_image_path: Option<PathBuf> = None;
     let mut v2b_sock_dir: Option<PathBuf> = None;
     let mut sleigh_spec_hash: Option<Sha256> = None;
-    let mut trust_uid = current_uid;
+    let mut trust_uid_arg: Option<u32> = None;
     let mut daemon_uid = current_uid;
     let mut operator_uid = current_uid;
     let mut agent_uids: Vec<u32> = Vec::new();
@@ -84,6 +87,7 @@ fn run() -> Result<(), (u8, String)> {
     let mut publish_interval_ms = 50u64;
     let mut max_checks_per_hour = DEFAULT_MAX_CHECKS_PER_HOUR;
     let mut allow_rollback_locked = false;
+    let mut local_verify = LocalVerifyFlags::default();
 
     let mut parser = lexopt::Parser::from_env();
     while let Some(arg) = parser.next().map_err(|e| (2u8, e.to_string()))? {
@@ -136,7 +140,7 @@ fn run() -> Result<(), (u8, String)> {
                 );
             }
             Long("trust-uid") => {
-                trust_uid = parse_u32(&mut parser)?;
+                trust_uid_arg = Some(parse_u32(&mut parser)?);
             }
             Long("daemon-uid") => {
                 daemon_uid = parse_u32(&mut parser)?;
@@ -222,6 +226,35 @@ fn run() -> Result<(), (u8, String)> {
             Long("serve-rollback-locked") => {
                 allow_rollback_locked = true;
             }
+            // Test-only Zone 2B options. Every build parses them; builds without
+            // `LOCAL_VERIFY_TEST_ENABLED` refuse them below with a typed error.
+            Long("zone2b") => {
+                local_verify.zone2b = Some(
+                    parser
+                        .value()
+                        .map_err(|e| (2, e.to_string()))?
+                        .string()
+                        .map_err(|e| (2, e.to_string()))?,
+                );
+            }
+            Long("w-verify") => {
+                local_verify.w_verify = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
+            }
+            Long("sleigh-dir") => {
+                local_verify.sleigh_dir = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
+            }
+            Long("zone2b-jail") => {
+                local_verify.zone2b_jail = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
+            }
+            Long("allow-single-uid-for-test") => {
+                local_verify.allow_single_uid_for_test = true;
+            }
             Short('h') | Long("help") => {
                 println!(
                     "Usage: lyse-trustd [--state DIR] [--trust-pub PATH] [--trust-sock PATH] \
@@ -231,13 +264,31 @@ fn run() -> Result<(), (u8, String)> {
                      [--libkrun-dir PATH] [--libiconv-dir PATH] [--probe-kernel PATH] \
                      [--probe-initramfs PATH]"
                 );
+                if LOCAL_VERIFY_TEST_ENABLED {
+                    println!(
+                        "Test-only (debug and local-verify-test builds): --zone2b local-process \
+                         --w-verify PATH --sleigh-dir DIR [--zone2b-jail PATH] \
+                         [--allow-single-uid-for-test]"
+                    );
+                }
                 return Ok(());
             }
             _ => return Err((2, format!("unexpected argument: {}", arg.unexpected()))),
         }
     }
 
-    if legacy_tier_arg.is_some() {
+    // D6: `--trust-uid` must be the UID this daemon runs as; a different value could only
+    // fake the UID separation that INV-TIER-3 depends on.
+    let trust_uid = check_trust_uid(trust_uid_arg, current_uid).map_err(|m| (2u8, m))?;
+
+    let local_setup = validate_local_verify_flags(
+        &local_verify,
+        LOCAL_VERIFY_TEST_ENABLED,
+        spawner_bin.is_some(),
+    )
+    .map_err(|e| (2u8, e.to_string()))?;
+
+    if legacy_tier_arg.is_some() && local_setup.is_none() {
         if spawner_bin.is_some() {
             return Err((
                 2,
@@ -316,6 +367,7 @@ fn run() -> Result<(), (u8, String)> {
     if let Some(p) = kernel_path {
         config.kernel_path = p;
     }
+    let verifier_image_given = verifier_image_path.is_some();
     if let Some(p) = verifier_image_path {
         config.verifier_image_path = p;
     }
@@ -347,7 +399,9 @@ fn run() -> Result<(), (u8, String)> {
         .or_else(|| kernel_given.then_some(&config.kernel_path));
 
     let mut spawner_child: Option<Child> = None;
-    let runner: Arc<dyn Zone2BRunner> = if let Some(spawner_path) = spawner_bin {
+    let runner: Arc<dyn Zone2BRunner> = if let Some(setup) = local_setup {
+        local_process_runner(&setup, &mut config, verifier_image_given)?
+    } else if let Some(spawner_path) = spawner_bin {
         let (parent_sock, child_sock) =
             UnixStream::pair().map_err(|e| (1, format!("socketpair failed: {e}")))?;
         let child_fd = child_sock.as_raw_fd();
@@ -444,6 +498,76 @@ fn run() -> Result<(), (u8, String)> {
         let _ = child.wait();
     }
     Ok(())
+}
+
+/// Build the test-only `LocalProcessZone2BRunner` for `--zone2b local-process`.
+#[cfg(any(debug_assertions, feature = "local-verify-test"))]
+fn local_process_runner(
+    setup: &LocalVerifySetup,
+    config: &mut TrustConfig,
+    verifier_image_given: bool,
+) -> Result<Arc<dyn Zone2BRunner>, (u8, String)> {
+    use lyse_trust::spawner::LocalProcessZone2BRunner;
+    use std::os::unix::fs::PermissionsExt;
+
+    let w_verify = std::fs::canonicalize(&setup.w_verify)
+        .map_err(|e| (2, format!("--w-verify {}: {e}", setup.w_verify.display())))?;
+    let executable = std::fs::metadata(&w_verify)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false);
+    if !executable {
+        return Err((
+            2,
+            format!(
+                "--w-verify {} is not an executable file",
+                w_verify.display()
+            ),
+        ));
+    }
+    if !setup.sleigh_dir.is_dir() {
+        return Err((
+            2,
+            format!(
+                "--sleigh-dir {} is not a directory",
+                setup.sleigh_dir.display()
+            ),
+        ));
+    }
+    // The attestation's `verifier_image_hash` is the hash of the verifier that runs.
+    if !verifier_image_given {
+        config.verifier_image_path = w_verify.clone();
+    }
+    config.allow_single_uid_for_test = setup.allow_single_uid_for_test;
+    let runner = LocalProcessZone2BRunner::new(
+        w_verify,
+        setup.sleigh_dir.clone(),
+        config.state_dir.join("trust-local-verify"),
+        setup.zone2b_jail.clone(),
+    );
+    eprintln!(
+        "lyse-trustd: warning: test-only Zone 2B runner `local-process`; every attestation \
+         is process-jailed-degraded (INV-TIER-2){}",
+        if setup.allow_single_uid_for_test {
+            ", and single-UID checks are signed (--allow-single-uid-for-test)"
+        } else {
+            ""
+        }
+    );
+    Ok(Arc::new(runner))
+}
+
+/// Release builds without `local-verify-test` have no local runner;
+/// `validate_local_verify_flags` already refused the flags that would select it.
+#[cfg(not(any(debug_assertions, feature = "local-verify-test")))]
+fn local_process_runner(
+    _setup: &LocalVerifySetup,
+    _config: &mut TrustConfig,
+    _verifier_image_given: bool,
+) -> Result<Arc<dyn Zone2BRunner>, (u8, String)> {
+    Err((
+        2,
+        lyse_trust::engine::LocalVerifyFlagError::NotCompiled("--zone2b").to_string(),
+    ))
 }
 
 fn parse_u32(parser: &mut lexopt::Parser) -> Result<u32, (u8, String)> {

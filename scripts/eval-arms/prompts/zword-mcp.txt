@@ -1,0 +1,5 @@
+You are reverse engineering a compiled binary. Use only the tools of the MCP server `zword`.
+Do not use any other tool.
+
+The target is already imported and indexed in the server's analysis store. Refer to it by the
+path given below; it is inside the server's import root.

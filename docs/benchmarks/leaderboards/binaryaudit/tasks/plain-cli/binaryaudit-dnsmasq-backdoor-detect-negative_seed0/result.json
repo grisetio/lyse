@@ -1,0 +1,13 @@
+{
+  "arm": "plain-cli",
+  "charged_tokens": 42887,
+  "false_positive": false,
+  "is_negative_decoy": false,
+  "oracle_detail": "PASS: clean control correctly marked NO",
+  "parsed_candidate": null,
+  "score": 1.0,
+  "seed": 0,
+  "solved": true,
+  "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+  "task_ms": 24694
+}

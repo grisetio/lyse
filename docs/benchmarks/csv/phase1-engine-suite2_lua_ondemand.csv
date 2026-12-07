@@ -1,0 +1,17 @@
+target,engine_mode,ok_count,total,min_ms,median_ms,mean_ms,p95_ms,max_ms,peak_rss_mib
+elf-x86_64-lua-stripped,zword_warm,25,25,8.227,27.443,31.996,47.367,84.263,29.19
+elf-x86_64-lua-stripped,zword_cold_assume,25,25,32.327,38.833,43.616,57.991,93.586,29.14
+elf-x86_64-lua-stripped,kuna_cold,25,25,208.7,215.41,302.937,235.263,2348.415,182.17
+elf-x86_64-lua-stripped,ghidra_warm_session,25,25,1.086,6.647,10.814,32.104,47.861,547.23
+elf-x86_64-lua-debug,zword_warm,25,25,9.597,77.674,121.672,352.879,487.566,30.95
+elf-x86_64-lua-debug,zword_cold_assume,25,25,37.016,87.082,107.763,176.971,344.704,29.94
+elf-x86_64-lua-debug,kuna_cold,25,25,128.786,140.263,205.77,227.938,1230.386,141.94
+elf-x86_64-lua-debug,ghidra_warm_session,25,25,2.222,6.792,10.323,21.843,42.489,561.58
+elf-aarch64-lua-stripped,zword_warm,25,25,8.04,31.072,36.03,67.692,102.805,27.88
+elf-aarch64-lua-stripped,zword_cold_assume,25,25,30.411,38.007,43.898,65.811,91.712,26.78
+elf-aarch64-lua-stripped,kuna_cold,25,25,216.646,226.758,257.56,252.77,927.362,116.83
+elf-aarch64-lua-stripped,ghidra_warm_session,25,25,0.946,4.501,24.397,28.283,419.835,821.77
+macho-arm64-lua-stripped,zword_warm,25,25,8.983,26.498,30.828,42.159,83.866,27.05
+macho-arm64-lua-stripped,zword_cold_assume,25,25,31.497,37.642,42.365,54.334,93.814,26.98
+macho-arm64-lua-stripped,kuna_cold,25,25,216.249,223.084,225.465,237.135,265.337,90.31
+macho-arm64-lua-stripped,ghidra_warm_session,24,25,0.843,5.011,22.578,28.99,371.092,2261.92

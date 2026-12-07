@@ -1,0 +1,196 @@
+{
+  "attempts_jsonl_sha256": "b824cca2bb46f8174e58d1a4b2d5e6b8cfcb3c562d4c93c51e9e17b0337f7e66",
+  "driver": "claude",
+  "driver_version": "2.1.336 (Claude Code)",
+  "exported_at": "2026-12-07T16:55:27Z",
+  "git_commit": "cc5df00650f49373d200725d43780843c7a5935b",
+  "git_dirty": true,
+  "model": "claude-sonnet-5-5",
+  "run_id": "eval-1796658123604-9542d6",
+  "schema": "agentre-bench-submission-v1",
+  "split": "public-holdout",
+  "submissions": [
+    {
+      "arm": "ghidra-mcp",
+      "charged_tokens": 1763990,
+      "file": "agent_outputs/ghidra-mcp/agentre-v3-l19-s_seed0.json",
+      "score": 0.0,
+      "seed": 0,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 48151
+    },
+    {
+      "arm": "ghidra-mcp",
+      "charged_tokens": 1780572,
+      "file": "agent_outputs/ghidra-mcp/agentre-v3-l19-s_seed1.json",
+      "score": 0.0,
+      "seed": 1,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 40123
+    },
+    {
+      "arm": "ghidra-mcp",
+      "charged_tokens": 1741793,
+      "file": "agent_outputs/ghidra-mcp/agentre-v3-l19-s_seed2.json",
+      "score": 0.0,
+      "seed": 2,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 39231
+    },
+    {
+      "arm": "lyse",
+      "charged_tokens": 99077,
+      "file": "agent_outputs/lyse/agentre-v3-l19-s_seed0.json",
+      "score": 0.5253,
+      "seed": 0,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 24841
+    },
+    {
+      "arm": "lyse",
+      "charged_tokens": 129765,
+      "file": "agent_outputs/lyse/agentre-v3-l19-s_seed1.json",
+      "score": 0.4485,
+      "seed": 1,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 25520
+    },
+    {
+      "arm": "lyse",
+      "charged_tokens": 54070,
+      "file": "agent_outputs/lyse/agentre-v3-l19-s_seed2.json",
+      "score": 0.3754,
+      "seed": 2,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 15026
+    },
+    {
+      "arm": "lyse-shim",
+      "charged_tokens": 215404,
+      "file": "agent_outputs/lyse-shim/agentre-v3-l19-s_seed0.json",
+      "score": 0.0,
+      "seed": 0,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 34858
+    },
+    {
+      "arm": "lyse-shim",
+      "charged_tokens": 229237,
+      "file": "agent_outputs/lyse-shim/agentre-v3-l19-s_seed1.json",
+      "score": 0.0,
+      "seed": 1,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 40549
+    },
+    {
+      "arm": "lyse-shim",
+      "charged_tokens": 175671,
+      "file": "agent_outputs/lyse-shim/agentre-v3-l19-s_seed2.json",
+      "score": 0.0,
+      "seed": 2,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 29587
+    },
+    {
+      "arm": "plain-cli",
+      "charged_tokens": 127428,
+      "file": "agent_outputs/plain-cli/agentre-v3-l19-s_seed0.json",
+      "score": 0.0,
+      "seed": 0,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 33239
+    },
+    {
+      "arm": "plain-cli",
+      "charged_tokens": 22580,
+      "file": "agent_outputs/plain-cli/agentre-v3-l19-s_seed1.json",
+      "score": 0.0,
+      "seed": 1,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 12724
+    },
+    {
+      "arm": "plain-cli",
+      "charged_tokens": 22732,
+      "file": "agent_outputs/plain-cli/agentre-v3-l19-s_seed2.json",
+      "score": 0.0,
+      "seed": 2,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 12053
+    },
+    {
+      "arm": "zword-cli",
+      "charged_tokens": 96935,
+      "file": "agent_outputs/zword-cli/agentre-v3-l19-s_seed0.json",
+      "score": 0.0,
+      "seed": 0,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 23243
+    },
+    {
+      "arm": "zword-cli",
+      "charged_tokens": 106502,
+      "file": "agent_outputs/zword-cli/agentre-v3-l19-s_seed1.json",
+      "score": 0.0,
+      "seed": 1,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 24833
+    },
+    {
+      "arm": "zword-cli",
+      "charged_tokens": 94414,
+      "file": "agent_outputs/zword-cli/agentre-v3-l19-s_seed2.json",
+      "score": 0.0,
+      "seed": 2,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 23425
+    },
+    {
+      "arm": "zword-mcp",
+      "charged_tokens": 571269,
+      "file": "agent_outputs/zword-mcp/agentre-v3-l19-s_seed0.json",
+      "score": 0.0,
+      "seed": 0,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 20870
+    },
+    {
+      "arm": "zword-mcp",
+      "charged_tokens": 567634,
+      "file": "agent_outputs/zword-mcp/agentre-v3-l19-s_seed1.json",
+      "score": 0.0,
+      "seed": 1,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 22626
+    },
+    {
+      "arm": "zword-mcp",
+      "charged_tokens": 894672,
+      "file": "agent_outputs/zword-mcp/agentre-v3-l19-s_seed2.json",
+      "score": 0.0,
+      "seed": 2,
+      "solved": false,
+      "task_id": "agentre-v3-l19-s",
+      "task_ms": 30137
+    }
+  ],
+  "submissions_count": 18,
+  "suite_id": "lyse-eval-public-holdout-v1"
+}

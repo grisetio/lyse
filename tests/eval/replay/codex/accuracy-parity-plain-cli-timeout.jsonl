@@ -1,0 +1,8 @@
+{"type":"thread.started","thread_id":"88022242-7c7d-b353-3d97-8dd92222ed72"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"bash -lc \"objdump -d $RUN_DIR/in/target\"","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"bash -lc \"objdump -d $RUN_DIR/in/target\"","aggregated_output":"objdump: can't disassemble for architecture UNKNOWN!\n","exit_code":1,"status":"failed"}}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"bash -lc \"python3 -c \\\"import sys; d=open(sys.argv[1],'rb').read(); print(d[:64].hex())\\\" $RUN_DIR/in/target\"","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"bash -lc \"python3 -c \\\"import sys; d=open(sys.argv[1],'rb').read(); print(d[:64].hex())\\\" $RUN_DIR/in/target\"","aggregated_output":"7f454c460201010000000000000000000200b700010000005c032100000000004000000000000000\n","exit_code":0,"status":"completed"}}
+{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"bash -lc \"xxd -s 0x394 -l 64 $RUN_DIR/in/target\"","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"bash -lc \"xxd -s 0x394 -l 64 $RUN_DIR/in/target\"","aggregated_output":"00000394: 0800 00b4 0800 80d2 0900 0012 2801 0846  ...........(..F\n","exit_code":0,"status":"completed"}}

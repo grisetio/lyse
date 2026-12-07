@@ -128,6 +128,12 @@ jobs:
       - name: just corpus
         run: nix develop . --command just corpus
 
+      # Step 7 pipeline (arm manifests, usage parsing, oracles, statistics, report) on the
+      # recorded streams in tests/eval/replay: zero model calls and no backend. Without
+      # LYSE_EVAL_EXT_DIR it replays the in-repo dev tasks only.
+      - name: just eval-replay
+        run: nix develop . --command just eval-replay
+
       - name: just offline-build (INV-NIX-1)
         if: ${{ matrix.system != 'aarch64-darwin' || steps.linux_builder.outputs.enabled == 'true' }}
         run: nix develop . --command just offline-build
@@ -137,5 +143,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: just-logs-${{ matrix.system }}
-          path: target/just/
+          path: |
+            target/just/
+            target/eval/replay/
           if-no-files-found: ignore

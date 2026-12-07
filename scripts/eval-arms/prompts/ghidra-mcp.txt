@@ -1,0 +1,4 @@
+You are reverse engineering a compiled binary. Use only the tools of the MCP server `ghidra`.
+Do not use any other tool.
+
+{{GHIDRA_STATE}}

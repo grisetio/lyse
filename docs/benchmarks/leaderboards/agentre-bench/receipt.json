@@ -1,0 +1,83 @@
+{
+  "arm_versions": {
+    "ghidra-mcp": {
+      "backend": "rea",
+      "catalog": "274 tools, 412649 bytes",
+      "ghidra-mcp": "npx -y rea-agents@7.0.0 mcp"
+    },
+    "lyse": {
+      "lyse": "lyse 0.1.0"
+    },
+    "lyse-shim": {
+      "catalog": "1 tools, 396 bytes",
+      "lyse": "lyse 0.1.0",
+      "lyse-shim": "lyse-shim 0.1.0"
+    },
+    "plain-cli": {
+      "nm": "llvm-nm, compatible with GNU nm",
+      "objdump": "Apple LLVM version 21.0.0",
+      "python3": "Python 3.14.8",
+      "toolbox": "objdump otool nm strings python3 xxd hexdump c++filt"
+    },
+    "zword-cli": {
+      "zword": "zword 0.1.0 (commit 4d673c9e6231, aarch64-apple-darwin)"
+    },
+    "zword-mcp": {
+      "catalog": "166 tools, 329834 bytes",
+      "zword": "zword 0.1.0 (commit 4d673c9e6231, aarch64-apple-darwin)",
+      "zword-mcp": "zword-mcp 0.1.0 (commit 4d673c9e6231, aarch64-apple-darwin)",
+      "zword-mcp.tools": "all"
+    }
+  },
+  "attempts_jsonl_sha256": "b824cca2bb46f8174e58d1a4b2d5e6b8cfcb3c562d4c93c51e9e17b0337f7e66",
+  "binary_sha256s": {
+    "kuna": "e5b4087a10735cd800132c9972a5488b07815c3ce3d6ea6e10d648a1caf7b30e",
+    "lyse": "f333d9f6fd488b74dfb8b639f72be1e322e548574a8cd12685c6592fd1374bac",
+    "lyse-guest": "fd0d6ff5c65abe0103cd0633ce73a9ecbbbbe1e6fde09260471809dc85fdac67",
+    "lyse-shim": "d0b6d72d29cffea003604179fd8cf0bf3a73c12c6d323da6d0c4335e56589693",
+    "lyse-trust": "571f428fb9ac887fe970b3b325807a7c235fdc614766c9970c1cc5d2ffc38af2",
+    "lyse-trustd": "f23cde9ba829a793c20b9451e11c7d81f43dbe4aa67fdb40b5be6fa41265d9de",
+    "lysed": "0eafe688a67d4b4f270dfabc8a9a5a9e728d0fc7b5df5d15d82187c3d9191dc3",
+    "w-kuna": "69703a76619f2ac8260f0fc5e90da6d7fce123cec8b7e74656f4fc21912e2b46",
+    "w-native": "410a629740de7e413483bea750008c63afd5dabfe32300a80ac5c82caceccb6e",
+    "w-verify": "ee72e9f34f62904fc0ef2a4e08d1c35b0daf07d43a3f4857338e8dd8963d1794"
+  },
+  "budget": {
+    "max_tokens": 250000,
+    "max_turns": 10,
+    "setup_ms_max": 90000,
+    "wall_ms": 75000
+  },
+  "driver": "claude",
+  "driver_version": "2.1.336 (Claude Code)",
+  "git_commit": "cc5df00650f49373d200725d43780843c7a5935b",
+  "git_dirty": true,
+  "holdout_lock_sha256": "eb6f845bf83d2dc49ed6700f81d09505b4b0ee90690d100be07be308196f9733",
+  "holdout_runs_to_date": 1,
+  "host_isa": "aarch64",
+  "host_os": "macos",
+  "model": "claude-sonnet-5-5",
+  "pinned": false,
+  "pinned_cpu": null,
+  "private_commitment_sha256": null,
+  "prompt_bundle_sha256": "5a42a23f984a6ccd0d9fd7e404ba81e47131bff3b6a704592c6b45db53eec755",
+  "prompt_template_sha256s": {
+    "ghidra-mcp": "c185054d032d66c708dd4e971094be55624a563d51b5a6fca3eb711f983c5ec0",
+    "lyse": "cc99b1632b2d5ab04bb0d49e4b1d498a64435e9d63075aa4690bd90d108b0c7b",
+    "lyse-shim": "7e33f39ace0346908dab3f8b839222968d894da71a28da3f8269c90415363eba",
+    "plain-cli": "5e83b9139a79211cb578317367f117d7c95ed6d5180936f933ba5714f37ce9c7",
+    "zword-cli": "9dbaaba966996f1937f36d06f0b772caa0f4a1c5935e93b00bb2cb03041117a5",
+    "zword-mcp": "27b25ad0364a78c4f47b7b9692de0ce5c786abb4b17c53a1f03cbfa75a6114c0"
+  },
+  "rng_seed": 20261207,
+  "rss_method": "ps-tree-sample",
+  "run_id": "eval-1796658123604-9542d6",
+  "schema": "lyse-bench-receipt-v1",
+  "seeds": 3,
+  "split": "public-holdout",
+  "suite_id": "lyse-eval-public-holdout-v1",
+  "suite_sha256": "3ab1dfc51383bcfabb7e18329d13b1ba7dbca56a223926d8f5f413bc7406946c",
+  "timestamp_ms": 1796660827203,
+  "timing_valid": true,
+  "trust_mode": "hermetic"
+}

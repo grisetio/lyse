@@ -55,10 +55,43 @@ fn fixture() -> &'static Fixture {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             script
         };
-        let kuna = write("w-kuna", &decompiled());
+        let kuna = write_resident(&dir, &path, &decompiled());
         let verify = write("w-verify", &verdict());
         Fixture { dir, kuna, verify }
     })
+}
+
+/// A resident `w-kuna` mock: it serves frames until its stdin closes. Its
+/// first argument, when given, is a directory where it records each start
+/// (`spawns`) and its clean exit (`clean-exit`).
+fn write_resident(dir: &Path, path: &str, resp: &WorkerResponse) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let resp_path = dir.join("w-kuna.resp");
+    std::fs::write(&resp_path, resp.encode_frame().unwrap()).unwrap();
+    let script = dir.join("w-kuna");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+PATH='{path}'
+log=${{1:-}}
+[ -n "$log" ] && echo $$ >> "$log/spawns"
+while :; do
+  len=$(dd bs=1 count=4 2>/dev/null | od -An -tu4 | tr -d ' \n')
+  [ -n "$len" ] || break
+  dd bs=1 count="$len" of=/dev/null 2>/dev/null
+  printf '%s\n' {CANARY} >&2
+  cat '{}'
+done
+[ -n "$log" ] && : > "$log/clean-exit"
+exit 0
+"#,
+            resp_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
 }
 
 fn decompiled() -> WorkerResponse {
@@ -211,12 +244,16 @@ fn zone_2a_exits_cleanly_when_the_host_closes() {
     let f = fixture();
     let sock = f.dir.join("2a.sock");
     let _ = std::fs::remove_file(&sock);
+    let log = f.dir.join("2a-log");
+    std::fs::create_dir_all(&log).unwrap();
     let l = UnixListener::bind(&sock).unwrap();
     let child = Command::new(BIN)
         .args(["--zone", "2a", "--no-jail-for-test", "--unix-sock"])
         .arg(&sock)
         .arg("--w-kuna")
         .arg(&f.kuna)
+        .arg("--w-kuna-arg")
+        .arg(&log)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -228,10 +265,15 @@ fn zone_2a_exits_cleanly_when_the_host_closes() {
         write_frame(&mut host, &t2()).unwrap();
         assert_eq!(recv(&mut host), Some(decompiled()));
     }
+    // w-kuna is resident: one process answered all three T2 requests.
+    let spawns = std::fs::read_to_string(log.join("spawns")).unwrap();
+    assert_eq!(spawns.lines().count(), 1, "one w-kuna per VM");
     drop(host);
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert_quiet(&out);
+    // The guest shut its resident worker down before it exited.
+    assert!(log.join("clean-exit").exists());
 }
 
 #[test]

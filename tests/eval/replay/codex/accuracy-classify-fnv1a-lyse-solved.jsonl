@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"d6041319-886f-6ca0-d81f-9a862078f4d2"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"bash -lc \"lyse q \\\"SELECT src_fn, src_va FROM xref WHERE dst = 0x201420 AND kind = 'call'\\\"\"","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"bash -lc \"lyse q \\\"SELECT src_fn, src_va FROM xref WHERE dst = 0x201420 AND kind = 'call'\\\"\"","aggregated_output":"src_fn\tsrc_va\n0x201570\t0x20159c\n0x201750\t0x2017a8\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_1","type":"reasoning","text":"**Summarizing the result**"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Two functions call tiny_fnv1a directly.\n\n```json\n{\"answer\": \"yes\", \"addresses\": [\"0x201570\", \"0x201750\"]}\n```"}}
+{"type":"turn.completed","usage":{"input_tokens":23065,"cached_input_tokens":11359,"cache_write_input_tokens":0,"output_tokens":68,"reasoning_output_tokens":192}}

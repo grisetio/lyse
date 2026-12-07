@@ -317,6 +317,13 @@ pub trait Zone2BRunner: Send + Sync {
         false
     }
 
+    /// True only for the test-only `LocalProcessZone2BRunner`: the runner that a
+    /// rootless evaluation stack may use to sign checks on a single-UID install when
+    /// `--allow-single-uid-for-test` is given. Production runners keep INV-TIER-3.
+    fn permits_single_uid_for_test(&self) -> bool {
+        false
+    }
+
     /// Launch one ephemeral Zone 2B verifier, send `input.request` ONLY over its per-check
     /// channel, receive one `TypedVerdict`, and destroy the verifier (INV-2B-1, INV-2B-2).
     fn run_check(&self, input: &Zone2BCheckInput) -> Result<TypedVerdict, TypedError>;
@@ -1408,5 +1415,450 @@ fn close_fds_from(start_fd: RawFd) {
         unsafe {
             libc::close(fd);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test-only local Zone 2B runner
+// ---------------------------------------------------------------------------
+
+/// Test-only Zone 2B runner: one `w-verify` process per check on the local host, for
+/// rootless evaluation stacks (`lysed --backend local-guest` plus this runner).
+///
+/// - Its tier is always [`IsolationTier::ProcessJailedDegraded`], never strict
+///   (INV-TIER-2): every attestation it produces displays as `verified(degraded)`.
+/// - Each check gets a fresh scratch directory under `scratch_root`, removed when the
+///   check ends, and a fresh `w-verify` process that is killed with its whole process
+///   group afterwards, so no state survives between checks (INV-2B-1).
+/// - On Linux with `lyse_jail`, `w-verify` starts under `lyse-jail` and its harness and
+///   emulators apply their own `strict-rust` lockdown (INV-2B-5). On macOS (no Landlock/seccomp)
+///   or without `lyse_jail`, it runs unjailed with `--no-jail-for-test` (test/eval-only via
+///   `local-verify-test`).
+/// - `w-verify` gets an empty environment plus `PATH` (to find `clang`), and `TMPDIR` and
+///   `HOME` set to the fresh scratch directory. Its stderr is discarded (INV-RED-5).
+///
+/// Compiled only into unit tests, debug builds, and builds with the `local-verify-test`
+/// feature. It is the only runner for which
+/// [`Zone2BRunner::permits_single_uid_for_test`] is true.
+#[cfg(any(test, debug_assertions, feature = "local-verify-test"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalProcessZone2BRunner {
+    /// The `w-verify` binary.
+    pub w_verify: PathBuf,
+    /// The SLEIGH processor tree passed as `--sleigh-dir`.
+    pub sleigh_dir: PathBuf,
+    /// Parent of the per-check scratch directories.
+    pub scratch_root: PathBuf,
+    /// `lyse-jail`, used on Linux only.
+    pub lyse_jail: Option<PathBuf>,
+}
+
+#[cfg(any(test, debug_assertions, feature = "local-verify-test"))]
+mod local_process {
+    use std::ffi::OsString;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+
+    use lyse_proto::hash::hex_encode;
+
+    use super::*;
+
+    /// Grace for `w-verify` to exit after its verdict before its group is killed.
+    const EXIT_GRACE: Duration = Duration::from_secs(2);
+
+    static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
+
+    fn failed(detail: u64) -> TypedError {
+        TypedError::new(ErrorCode::WorkerFailed, detail)
+    }
+
+    /// A per-check scratch directory, removed on drop (INV-2B-1).
+    pub(super) struct FreshScratch(PathBuf);
+
+    impl FreshScratch {
+        pub(super) fn create(root: &Path, nonce: &[u8; 32]) -> io::Result<FreshScratch> {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(root)?;
+            let n = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
+            let dir = root.join(format!(
+                "check-{}-{}-{n}",
+                &hex_encode(nonce)[..16],
+                std::process::id()
+            ));
+            // `create`, not `create_dir_all`: a leftover directory is never reused.
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            Ok(FreshScratch(dir))
+        }
+
+        pub(super) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for FreshScratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn kill_group(pid: u32) {
+        let Ok(pid) = i32::try_from(pid) else { return };
+        if pid <= 1 {
+            return;
+        }
+        // SAFETY: plain syscalls on integer arguments. `pid > 1`, so `-pid` names one
+        // process group (the child was started with `process_group(0)`), never `-1`.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+
+    impl LocalProcessZone2BRunner {
+        /// A runner with the given paths.
+        pub fn new(
+            w_verify: impl Into<PathBuf>,
+            sleigh_dir: impl Into<PathBuf>,
+            scratch_root: impl Into<PathBuf>,
+            lyse_jail: Option<PathBuf>,
+        ) -> Self {
+            Self {
+                w_verify: w_verify.into(),
+                sleigh_dir: sleigh_dir.into(),
+                scratch_root: scratch_root.into(),
+                lyse_jail,
+            }
+        }
+
+        /// True when this host runs `w-verify` under `lyse-jail`.
+        pub fn jailed(&self) -> bool {
+            cfg!(target_os = "linux") && self.lyse_jail.is_some()
+        }
+
+        /// The program and arguments for one check.
+        pub fn command_argv(
+            &self,
+            sample: &Path,
+            scratch: &Path,
+            timeout: Duration,
+        ) -> (PathBuf, Vec<OsString>) {
+            let mut worker: Vec<OsString> = vec![
+                "--sample".into(),
+                sample.into(),
+                "--sleigh-dir".into(),
+                self.sleigh_dir.clone().into(),
+                "--scratch".into(),
+                scratch.into(),
+            ];
+            let Some(jail) = self.lyse_jail.as_ref().filter(|_| self.jailed()) else {
+                // macOS local-process runs unjailed (no Landlock/seccomp) and is test/eval-only (`local-verify-test`).
+                worker.push("--no-jail-for-test".into());
+                return (self.w_verify.clone(), worker);
+            };
+            // `w-verify` is a jail launcher: it execs itself for the harness and the two
+            // emulators (which then lock themselves down to `strict-rust`) and execs
+            // `clang` for `impl` claims. `jvm-decompiler` is the profile that permits
+            // `execve` of the `--exec` paths; writes stay confined to the scratch dir.
+            let cpu = timeout.as_secs() + u64::from(timeout.subsec_nanos() > 0);
+            let mut a: Vec<OsString> = vec![
+                "--profile".into(),
+                "jvm-decompiler".into(),
+                "--ro".into(),
+                sample.into(),
+                "--ro".into(),
+                self.sleigh_dir.clone().into(),
+                "--rw".into(),
+                scratch.into(),
+                "--exec".into(),
+                self.w_verify.clone().into(),
+            ];
+            if Path::new("/nix/store").is_dir() {
+                // The toolchain (`clang`, its resource dir, and libraries) lives here.
+                a.extend(["--exec".into(), "/nix/store".into()]);
+            }
+            a.extend([
+                "--cpu-s".into(),
+                cpu.max(1).to_string().into(),
+                "--".into(),
+                self.w_verify.clone().into(),
+            ]);
+            a.extend(worker);
+            (jail.clone(), a)
+        }
+    }
+
+    impl Zone2BRunner for LocalProcessZone2BRunner {
+        fn isolation_tier(&self) -> IsolationTier {
+            IsolationTier::ProcessJailedDegraded
+        }
+
+        fn permits_single_uid_for_test(&self) -> bool {
+            true
+        }
+
+        #[allow(
+            clippy::zombie_processes,
+            reason = "the child is always killed and waited on below"
+        )]
+        fn run_check(&self, input: &Zone2BCheckInput) -> Result<TypedVerdict, TypedError> {
+            let WorkerRequest::VerifyCheck { nonce, .. } = &input.request else {
+                return Err(TypedError::new(ErrorCode::InvalidRequest, 1));
+            };
+            if *nonce != input.expected_nonce {
+                return Err(TypedError::new(ErrorCode::NonceInvalid, 1));
+            }
+            let frame = {
+                let mut buf = Vec::new();
+                write_frame(&mut buf, &input.request)
+                    .map_err(|_| TypedError::new(ErrorCode::InvalidRequest, 2))?;
+                buf
+            };
+            let scratch = FreshScratch::create(&self.scratch_root, nonce)
+                .map_err(|e| failed(0x100 | u64::from(e.raw_os_error().unwrap_or(0) as u32)))?;
+            let (program, args) =
+                self.command_argv(&input.sample_copy_path, scratch.path(), input.timeout);
+            let mut cmd = Command::new(&program);
+            cmd.args(&args).env_clear();
+            if let Some(path) = std::env::var_os("PATH") {
+                cmd.env("PATH", path);
+            }
+            cmd.env("TMPDIR", scratch.path())
+                .env("HOME", scratch.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .process_group(0);
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| failed(0x200 | u64::from(e.raw_os_error().unwrap_or(0) as u32)))?;
+            let pid = child.id();
+            let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take())
+            else {
+                kill_group(pid);
+                let _ = child.wait();
+                return Err(failed(3));
+            };
+            // The request is written from its own thread so a worker that never reads
+            // stdin cannot block the check past its deadline.
+            let _ = thread::Builder::new()
+                .name("local-verify-stdin".into())
+                .spawn(move || {
+                    let _ = stdin.write_all(&frame);
+                    let _ = stdin.flush();
+                });
+            let (tx, rx) = mpsc::channel();
+            let _ = thread::Builder::new()
+                .name("local-verify-stdout".into())
+                .spawn(move || {
+                    let _ = tx.send(read_frame::<_, WorkerResponse>(&mut stdout, MAX_FRAME_LEN));
+                });
+            let outcome = rx.recv_timeout(input.timeout);
+            let mut reaped = false;
+            if outcome.is_ok() {
+                // Let a well-behaved worker finish its own cleanup first.
+                let deadline = Instant::now() + EXIT_GRACE;
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        reaped = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            // One check, one process tree: only kill the process group while the child is
+            // still unreaped (`try_wait() == Ok(None)`), never after reaping, to avoid
+            // PID-reuse races (INV-2B-1).
+            if !reaped && matches!(child.try_wait(), Ok(None)) {
+                kill_group(pid);
+                let _ = child.wait();
+            }
+            drop(scratch);
+            match outcome {
+                Ok(Ok(WorkerResponse::TypedVerdict(v))) if v.nonce == input.expected_nonce => Ok(v),
+                Ok(Ok(WorkerResponse::TypedVerdict(_))) => {
+                    Err(TypedError::new(ErrorCode::NonceInvalid, 2))
+                }
+                Ok(Ok(WorkerResponse::Error(e))) => Err(e),
+                Ok(Ok(_)) => Err(failed(4)),
+                Ok(Err(_)) => Err(failed(5)),
+                Err(_) => Err(TypedError::new(
+                    ErrorCode::Timeout,
+                    input.timeout.as_millis() as u64,
+                )),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod local_process_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn strs(v: &[OsString]) -> Vec<String> {
+        v.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn local_runner_is_always_degraded_and_the_only_single_uid_runner() {
+        for jail in [None, Some(PathBuf::from("/bin/lyse-jail"))] {
+            let r = LocalProcessZone2BRunner::new("/w-verify", "/sleigh", "/scratch", jail);
+            assert_eq!(r.isolation_tier(), IsolationTier::ProcessJailedDegraded);
+            assert!(r.permits_single_uid_for_test());
+            assert!(!r.requires_verify_uid_separation());
+        }
+    }
+
+    #[test]
+    fn unjailed_argv_passes_no_jail_for_test() {
+        let r = LocalProcessZone2BRunner::new("/w-verify", "/sleigh", "/root", None);
+        let (prog, args) = r.command_argv(
+            Path::new("/s/sample"),
+            Path::new("/root/check-1"),
+            Duration::from_secs(60),
+        );
+        assert_eq!(prog, PathBuf::from("/w-verify"));
+        assert_eq!(
+            strs(&args),
+            [
+                "--sample",
+                "/s/sample",
+                "--sleigh-dir",
+                "/sleigh",
+                "--scratch",
+                "/root/check-1",
+                "--no-jail-for-test"
+            ]
+        );
+    }
+
+    #[test]
+    fn jailed_argv_on_linux_only() {
+        let r = LocalProcessZone2BRunner::new(
+            "/w-verify",
+            "/sleigh",
+            "/root",
+            Some(PathBuf::from("/bin/lyse-jail")),
+        );
+        let (prog, args) = r.command_argv(
+            Path::new("/s/sample"),
+            Path::new("/root/check-1"),
+            Duration::from_millis(1500),
+        );
+        let args = strs(&args);
+        if cfg!(target_os = "linux") {
+            assert_eq!(prog, PathBuf::from("/bin/lyse-jail"));
+            assert_eq!(&args[..2], ["--profile", "jvm-decompiler"]);
+            assert!(args.windows(2).any(|w| w == ["--rw", "/root/check-1"]));
+            assert!(args.windows(2).any(|w| w == ["--ro", "/s/sample"]));
+            assert!(args.windows(2).any(|w| w == ["--exec", "/w-verify"]));
+            assert!(args.windows(2).any(|w| w == ["--cpu-s", "2"]));
+            let sep = args.iter().position(|a| a == "--").unwrap();
+            assert_eq!(args[sep + 1], "/w-verify");
+            assert!(!args.iter().any(|a| a == "--no-jail-for-test"));
+        } else {
+            assert_eq!(prog, PathBuf::from("/w-verify"));
+            assert_eq!(args.last().map(String::as_str), Some("--no-jail-for-test"));
+        }
+    }
+
+    #[test]
+    fn scratch_dirs_are_fresh_private_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("lt-scratch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let a = local_process::FreshScratch::create(&root, &[7; 32]).unwrap();
+        let b = local_process::FreshScratch::create(&root, &[7; 32]).unwrap();
+        assert_ne!(a.path(), b.path(), "never reused, even for one nonce");
+        let mode = fs::metadata(a.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        fs::write(a.path().join("marker"), b"x").unwrap();
+        let pa = a.path().to_path_buf();
+        drop(a);
+        assert!(!pa.exists(), "removed with its contents");
+        drop(b);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_hung_or_wrong_worker_is_typed() {
+        let dir = std::env::temp_dir().join(format!("lt-local-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir.join(name);
+            fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let input = |timeout| Zone2BCheckInput {
+            vsock_path: dir.join("unused.sock"),
+            vsock_gid: None,
+            kernel_path: dir.join("k"),
+            verifier_image_path: dir.join("i"),
+            sample_copy_path: dir.join("sample"),
+            binary_sha256: Sha256::ZERO,
+            rootfs_sha256: Sha256::ZERO,
+            request: WorkerRequest::SliceScan {
+                binary_sha256: lyse_proto::id::BinarySha256::digest(b"x"),
+                file_size: 1,
+            },
+            expected_nonce: [1; 32],
+            timeout,
+        };
+        let hang = script("hang", "exec sleep 30");
+        let r = LocalProcessZone2BRunner::new(&hang, &dir, dir.join("scratch"), None);
+        // Not a VerifyCheck: refused before any process starts.
+        assert_eq!(
+            r.run_check(&input(Duration::from_secs(5)))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+        let verify_req = |nonce| WorkerRequest::VerifyCheck {
+            nonce,
+            seed: [0; 32],
+            fn_id: lyse_proto::id::FnId {
+                binary_sha256: lyse_proto::id::BinarySha256::digest(b"x"),
+                slice_id: lyse_proto::id::SliceId::Thin,
+                entry_va: 0x1000,
+            },
+            expected_fn_hash: lyse_proto::id::FnContentHash {
+                alg: lyse_proto::id::FnHashAlg::RangeV1,
+                hash: Sha256::ZERO,
+            },
+            mode: lyse_proto::attest::CheckMode::Bytes,
+            claim_value: lyse_proto::claim::ClaimValue::Const(lyse_proto::claim::ConstClaimValue {
+                va: 0x1000,
+                len: 1,
+                bytes: vec![0x90],
+            }),
+            min_block_coverage_bps: 9000,
+            max_cases: 1024,
+        };
+        let mut inp = input(Duration::from_millis(300));
+        inp.request = verify_req([1; 32]);
+        let t = Instant::now();
+        assert_eq!(r.run_check(&inp).unwrap_err().code, ErrorCode::Timeout);
+        assert!(t.elapsed() < Duration::from_secs(10));
+        // A request whose nonce is not the channel's: refused.
+        inp.request = verify_req([2; 32]);
+        assert_eq!(r.run_check(&inp).unwrap_err().code, ErrorCode::NonceInvalid);
+        // Garbage on stdout.
+        let junk = script("junk", "cat >/dev/null; printf 'junk'");
+        let r = LocalProcessZone2BRunner::new(&junk, &dir, dir.join("scratch"), None);
+        inp.timeout = Duration::from_secs(5);
+        inp.request = verify_req([1; 32]);
+        assert_eq!(r.run_check(&inp).unwrap_err().code, ErrorCode::WorkerFailed);
+        // Every per-check scratch directory is gone.
+        let left: Vec<_> = fs::read_dir(dir.join("scratch")).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

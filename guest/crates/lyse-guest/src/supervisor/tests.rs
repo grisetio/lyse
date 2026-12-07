@@ -30,7 +30,20 @@ use crate::worker::detail;
 /// Unique marker every mock worker writes to stderr (INV-RED-5).
 const CANARY: &str = "LYSE_CANARY_b4c7e19a3f";
 
-const ECHO: &str = r#"cat > "$1/req.bin"
+/// Prepended to every mock: `read_req <file>` reads exactly one request
+/// frame from stdin into `<file>` and fails at end of input. Mocks must not
+/// read to end of stream, because a resident worker's stdin stays open.
+const PRELUDE: &str = r#"read_req() {
+  dd bs=1 count=4 of="$1.len" 2>/dev/null
+  if [ "$(wc -c < "$1.len" | tr -d ' ')" != 4 ]; then rm -f "$1.len"; return 1; fi
+  n=$(od -An -tu4 "$1.len" | tr -d ' \n')
+  { cat "$1.len"; dd bs=1 count="$n" 2>/dev/null; } > "$1.part"
+  rm -f "$1.len"
+  mv "$1.part" "$1"
+}
+"#;
+
+const ECHO: &str = r#"read_req "$1/req.bin"
 printf '%s\n' LYSE_CANARY_b4c7e19a3f >&2
 head -c 300000 /dev/zero >&2
 cat "$1/resp.bin"
@@ -256,7 +269,7 @@ impl Mock {
     fn new(root: &Path, name: &str, body: &str) -> Mock {
         let dir = root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("w.sh"), body).unwrap();
+        std::fs::write(dir.join("w.sh"), format!("{PRELUDE}{body}")).unwrap();
         Mock { dir }
     }
 
@@ -615,7 +628,7 @@ fn worker_failures_are_typed() {
     let typed = err(ErrorCode::NotFound, 7);
     assert_eq!(
         one_shot(
-            r#"cat >/dev/null; cat "$1/resp.bin"; exit 1"#,
+            r#"read_req "$1/skip.bin"; cat "$1/resp.bin"; exit 1"#,
             Some(&typed),
             &t2(5)
         ),
@@ -633,7 +646,7 @@ fn worker_failures_are_typed() {
 /// A mock that leaves `ran` in its directory as its first action, so a test
 /// can tell that it was never started.
 const MARK_ECHO: &str = r#": > "$1/ran"
-cat > "$1/req.bin"
+read_req "$1/req.bin"
 printf '%s\n' LYSE_CANARY_b4c7e19a3f >&2
 cat "$1/resp.bin"
 "#;
@@ -1041,7 +1054,7 @@ fn jail_argv_per_profile() {
 /// answers like [`ECHO`].
 const ARGV_ECHO: &str = r#"d="$1"; shift
 printf '%s\n' "$@" > "$d/argv"
-cat > "$d/req.bin"
+read_req "$d/req.bin"
 cat "$d/resp.bin"
 "#;
 
@@ -1182,4 +1195,244 @@ fn workers_start_through_the_jail_with_their_profile() {
         verdict([3; 32])
     );
     assert!(!jail_dir.join("args").exists());
+}
+
+// ---------------------------------------------------------------- resident w-kuna
+
+/// A resident mock: it records its PID in `spawns`, then serves frames until
+/// stdin closes. Request number `n` counts across restarts (`count`). It is
+/// saved as `req.<n>.bin` and answered with `resp.<n>.bin`. Marker files
+/// change request `n`: `crash.<n>` (SIGKILL before answering), `hang.<n>`
+/// (never answer), `exit.<n>` (exit after answering). `linger` makes the
+/// worker ignore the end of its input.
+const RESIDENT: &str = r#"echo $$ >> "$1/spawns"
+while read_req "$1/in.bin"; do
+  n=$(cat "$1/count" 2>/dev/null || echo 0)
+  mv "$1/in.bin" "$1/req.$n.bin"
+  echo $((n + 1)) > "$1/count"
+  printf '%s\n' LYSE_CANARY_b4c7e19a3f >&2
+  if [ -f "$1/crash.$n" ]; then kill -9 $$; fi
+  if [ -f "$1/hang.$n" ]; then exec sleep 30; fi
+  cat "$1/resp.$n.bin"
+  if [ -f "$1/exit.$n" ]; then exit 0; fi
+done
+: > "$1/clean-exit"
+if [ -f "$1/linger" ]; then exec sleep 30; fi
+"#;
+
+impl Mock {
+    /// Answer request number `n` with `resp`.
+    fn respond_nth(&self, n: u32, resp: &WorkerResponse) {
+        std::fs::write(
+            self.dir.join(format!("resp.{n}.bin")),
+            resp.encode_frame().unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Request number `n`, decoded.
+    fn nth_request(&self, n: u32) -> Option<WorkerRequest> {
+        let bytes = std::fs::read(self.dir.join(format!("req.{n}.bin"))).ok()?;
+        Some(WorkerRequest::decode_frame(&bytes, MAX_FRAME_LEN).unwrap())
+    }
+
+    /// Create the marker file `name`.
+    fn mark(&self, name: &str) {
+        std::fs::write(self.dir.join(name), b"").unwrap();
+    }
+
+    /// The PIDs of every process this mock started as, in order.
+    fn spawns(&self) -> Vec<i32> {
+        std::fs::read_to_string(self.dir.join("spawns"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect()
+    }
+}
+
+fn wait_gone(pid: i32) {
+    let t = Instant::now();
+    while !is_gone(pid) {
+        assert!(t.elapsed() < Duration::from_secs(10), "pid {pid} survived");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn only_w_kuna_is_resident() {
+    for kind in WorkerKind::ALL {
+        assert_eq!(kind.is_resident(), kind == WorkerKind::Kuna, "{kind:?}");
+    }
+}
+
+#[test]
+fn resident_w_kuna_serves_many_requests_from_one_process() {
+    let tmp = TempDir::new("res-many");
+    let kuna = Mock::new(tmp.path(), "kuna", RESIDENT);
+    let native = Mock::new(tmp.path(), "native", MARK_ECHO);
+    native.respond(&slice_table());
+    let vas = [0x401000u64, 0x401010, 0x401020, 0x401030, 0x401040];
+    for (n, va) in vas.iter().enumerate() {
+        kuna.respond_nth(n as u32, &decompiled(*va, RenderEngine::Kuna));
+    }
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.set_worker(WorkerKind::Kuna, kuna.cmd());
+    cfg.set_worker(WorkerKind::Native, native.cmd());
+    let mut host = Host::start(cfg);
+
+    // No request yet: nothing was started.
+    assert!(kuna.spawns().is_empty());
+    for (n, va) in vas.iter().enumerate() {
+        assert_eq!(host.call(&t2(*va)), decompiled(*va, RenderEngine::Kuna));
+        assert_eq!(kuna.nth_request(n as u32), Some(t2(*va)));
+        // Other kinds in between do not disturb the resident worker, and
+        // stay one process per request.
+        assert_eq!(host.call(&slice_scan()), slice_table());
+        assert_eq!(native.take_request(), Some(slice_scan()));
+    }
+    let spawns = kuna.spawns();
+    assert_eq!(spawns.len(), 1, "one w-kuna for every T2 request");
+
+    // The session ends: the supervisor closes the worker's stdin, and the
+    // worker leaves its serve loop on its own.
+    let (end, seen) = host.finish();
+    assert_eq!(end, ServeEnd::HostClosed);
+    assert!(kuna.dir.join("clean-exit").exists(), "clean shutdown");
+    wait_gone(spawns[0]);
+    assert_no_canary(&seen);
+}
+
+#[test]
+fn resident_w_kuna_restarts_after_it_dies() {
+    let tmp = TempDir::new("res-crash");
+    let kuna = Mock::new(tmp.path(), "kuna", RESIDENT);
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.set_worker(WorkerKind::Kuna, kuna.cmd());
+    let sup = Supervisor::new(cfg);
+
+    // #0 served, then the worker exits while idle. The next request starts
+    // a fresh worker without an error.
+    kuna.respond_nth(0, &decompiled(0x10, RenderEngine::Kuna));
+    kuna.mark("exit.0");
+    assert_eq!(sup.handle(&t2(0x10)), decompiled(0x10, RenderEngine::Kuna));
+    kuna.respond_nth(1, &decompiled(0x20, RenderEngine::Kuna));
+    assert_eq!(sup.handle(&t2(0x20)), decompiled(0x20, RenderEngine::Kuna));
+    assert_eq!(kuna.spawns().len(), 2);
+
+    // #2 crashes the reused worker before any answer: retried once on a
+    // fresh worker as #3, which answers.
+    kuna.mark("crash.2");
+    kuna.respond_nth(3, &decompiled(0x30, RenderEngine::Kuna));
+    assert_eq!(sup.handle(&t2(0x30)), decompiled(0x30, RenderEngine::Kuna));
+    assert_eq!(kuna.nth_request(2), Some(t2(0x30)));
+    assert_eq!(kuna.nth_request(3), Some(t2(0x30)));
+    assert_eq!(kuna.spawns().len(), 3);
+
+    // #4 and its retry #5 both crash: a typed error, and no third attempt.
+    kuna.mark("crash.4");
+    kuna.mark("crash.5");
+    assert_eq!(sup.handle(&t2(0x40)), wf(detail::SIGNAL, 9));
+    assert_eq!(kuna.spawns().len(), 4);
+    assert_eq!(sup.resident_pid(), None, "a failed worker is not kept");
+
+    // The next request starts a fresh worker, which then stays resident.
+    kuna.respond_nth(6, &decompiled(0x50, RenderEngine::Kuna));
+    kuna.respond_nth(7, &decompiled(0x60, RenderEngine::Kuna));
+    assert_eq!(sup.handle(&t2(0x50)), decompiled(0x50, RenderEngine::Kuna));
+    assert_eq!(sup.handle(&t2(0x60)), decompiled(0x60, RenderEngine::Kuna));
+    let spawns = kuna.spawns();
+    assert_eq!(spawns.len(), 5);
+    assert_eq!(sup.resident_pid(), spawns.last().copied());
+    for pid in &spawns[..4] {
+        wait_gone(*pid);
+    }
+    drop(sup);
+    wait_gone(spawns[4]);
+}
+
+#[test]
+fn resident_w_kuna_is_killed_and_replaced_after_a_timeout() {
+    let tmp = TempDir::new("res-tmo");
+    let kuna = Mock::new(tmp.path(), "kuna", RESIDENT);
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.timeout = Duration::from_millis(500);
+    cfg.set_worker(WorkerKind::Kuna, kuna.cmd());
+    let sup = Supervisor::new(cfg);
+
+    kuna.respond_nth(0, &decompiled(1, RenderEngine::Kuna));
+    assert_eq!(sup.handle(&t2(1)), decompiled(1, RenderEngine::Kuna));
+    kuna.mark("hang.1");
+    let t = Instant::now();
+    assert_eq!(sup.handle(&t2(2)), err(ErrorCode::Timeout, 500));
+    assert!(t.elapsed() < Duration::from_secs(10));
+    let first = kuna.spawns()[0];
+    wait_gone(first);
+
+    kuna.respond_nth(2, &decompiled(3, RenderEngine::Kuna));
+    assert_eq!(sup.handle(&t2(3)), decompiled(3, RenderEngine::Kuna));
+    assert_eq!(kuna.spawns().len(), 2);
+}
+
+#[test]
+fn resident_w_kuna_is_replaced_after_a_bad_response() {
+    let tmp = TempDir::new("res-bad");
+    let kuna = Mock::new(tmp.path(), "kuna", RESIDENT);
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.set_worker(WorkerKind::Kuna, kuna.cmd());
+    let sup = Supervisor::new(cfg);
+
+    // A response for another entry point: refused, and the worker whose
+    // stream answered the wrong request is not reused.
+    kuna.respond_nth(0, &decompiled(0x99, RenderEngine::Kuna));
+    assert_eq!(sup.handle(&t2(1)), wf(detail::MISMATCH, mismatch::ENTRY_VA));
+    // A frame that does not decode.
+    std::fs::write(kuna.dir.join("resp.1.bin"), [1, 0, 0, 0, 0xee]).unwrap();
+    assert_eq!(sup.handle(&t2(2)), wf(detail::MALFORMED, 0x3ee));
+    // An oversized length prefix.
+    std::fs::write(
+        kuna.dir.join("resp.2.bin"),
+        ((MAX_FRAME_LEN + 1) as u32).to_le_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        sup.handle(&t2(3)),
+        wf(detail::OUTPUT_TOO_LARGE, MAX_FRAME_LEN as u64)
+    );
+    // The worker's own typed error is an answer: the worker stays.
+    kuna.respond_nth(3, &err(ErrorCode::NotFound, 0));
+    assert_eq!(sup.handle(&t2(4)), err(ErrorCode::NotFound, 0));
+    kuna.respond_nth(4, &decompiled(5, RenderEngine::Kuna));
+    assert_eq!(sup.handle(&t2(5)), decompiled(5, RenderEngine::Kuna));
+    assert_eq!(kuna.spawns().len(), 4);
+}
+
+#[test]
+fn resident_w_kuna_is_killed_when_it_ignores_shutdown() {
+    let tmp = TempDir::new("res-linger");
+    let kuna = Mock::new(tmp.path(), "kuna", RESIDENT);
+    kuna.mark("linger");
+    kuna.respond_nth(0, &decompiled(1, RenderEngine::Kuna));
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.set_worker(WorkerKind::Kuna, kuna.cmd());
+    let sup = Supervisor::new(cfg);
+    assert_eq!(sup.handle(&t2(1)), decompiled(1, RenderEngine::Kuna));
+    let pid = sup.resident_pid().unwrap();
+    let t = Instant::now();
+    drop(sup);
+    assert!(t.elapsed() < Duration::from_secs(10));
+    assert!(kuna.dir.join("clean-exit").exists());
+    wait_gone(pid);
+}
+
+#[test]
+fn a_missing_resident_worker_is_a_spawn_error_every_time() {
+    let tmp = TempDir::new("res-miss");
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.set_worker(WorkerKind::Kuna, WorkerCmd::new("/nonexistent/w-kuna"));
+    let sup = Supervisor::new(cfg);
+    for _ in 0..2 {
+        assert_eq!(sup.handle(&t2(1)), wf(detail::SPAWN, libc::ENOENT as u64));
+        assert_eq!(sup.resident_pid(), None);
+    }
 }

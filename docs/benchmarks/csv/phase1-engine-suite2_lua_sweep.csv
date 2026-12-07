@@ -1,0 +1,13 @@
+target,engine,gt_funcs,recovered_funcs,decompiled_ok,failed,gt_hits,gt_recall,cold_ms,peak_rss_mib,peak_footprint_mib
+elf-x86_64-lua-stripped,zword,649,741,741,0,649,1.0,1280.359,38.58,23.98
+elf-x86_64-lua-stripped,kuna,649,740,740,0,649,1.0,6128.93,242.02,197.66
+elf-x86_64-lua-stripped,ghidra,649,696,696,0,513,0.7904,17290.425,538.33,506.16
+elf-x86_64-lua-debug,zword,649,741,741,0,649,1.0,1159.147,39.25,24.66
+elf-x86_64-lua-debug,kuna,649,740,740,0,649,1.0,63517.615,211.92,169.41
+elf-x86_64-lua-debug,ghidra,649,832,832,0,649,1.0,17358.79,564.77,532.58
+elf-aarch64-lua-stripped,zword,648,734,734,0,647,0.9985,1220.625,36.27,21.98
+elf-aarch64-lua-stripped,kuna,648,737,737,0,647,0.9985,7161.764,205.67,161.11
+elf-aarch64-lua-stripped,ghidra,648,798,798,0,618,0.9537,15379.959,823.16,791.11
+macho-arm64-lua-stripped,zword,643,729,729,0,643,1.0,1268.282,36.27,21.8
+macho-arm64-lua-stripped,kuna,643,752,752,0,643,1.0,20068.089,192.8,129.88
+macho-arm64-lua-stripped,ghidra,643,730,729,1,643,1.0,116198.599,2227.7,2234.0

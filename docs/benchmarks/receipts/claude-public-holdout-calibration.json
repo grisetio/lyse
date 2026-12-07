@@ -1,0 +1,84 @@
+{
+  "calibrations": [
+    {
+      "arm": "lyse",
+      "arm_input_tokens": 4636,
+      "catalog_tokens": 1575,
+      "control_input_tokens": 3061,
+      "driver": "claude",
+      "mcp_lazy_startup": false,
+      "mcp_tool_count": null,
+      "mcp_tools_list_bytes": null,
+      "model": "claude-sonnet-5-5",
+      "note": "1-turn calibration probe vs 0-tool control",
+      "tool_mode": "cli"
+    },
+    {
+      "arm": "lyse-shim",
+      "arm_input_tokens": 3619,
+      "catalog_tokens": 558,
+      "control_input_tokens": 3061,
+      "driver": "claude",
+      "mcp_lazy_startup": false,
+      "mcp_tool_count": 1,
+      "mcp_tools_list_bytes": 430,
+      "model": "claude-sonnet-5-5",
+      "note": "1-turn calibration probe vs 0-tool control",
+      "tool_mode": "mcp"
+    },
+    {
+      "arm": "zword-cli",
+      "arm_input_tokens": 4638,
+      "catalog_tokens": 1577,
+      "control_input_tokens": 3061,
+      "driver": "claude",
+      "mcp_lazy_startup": false,
+      "mcp_tool_count": null,
+      "mcp_tools_list_bytes": null,
+      "model": "claude-sonnet-5-5",
+      "note": "1-turn calibration probe vs 0-tool control",
+      "tool_mode": "cli"
+    },
+    {
+      "arm": "zword-mcp",
+      "arm_input_tokens": 128344,
+      "catalog_tokens": 125283,
+      "control_input_tokens": 3061,
+      "driver": "claude",
+      "mcp_lazy_startup": false,
+      "mcp_tool_count": 166,
+      "mcp_tools_list_bytes": 329868,
+      "model": "claude-sonnet-5-5",
+      "note": "1-turn calibration probe vs 0-tool control",
+      "tool_mode": "mcp"
+    },
+    {
+      "arm": "ghidra-mcp",
+      "arm_input_tokens": 161834,
+      "catalog_tokens": 158773,
+      "control_input_tokens": 3061,
+      "driver": "claude",
+      "mcp_lazy_startup": false,
+      "mcp_tool_count": 274,
+      "mcp_tools_list_bytes": 412683,
+      "model": "claude-sonnet-5-5",
+      "note": "1-turn calibration probe vs 0-tool control",
+      "tool_mode": "mcp"
+    },
+    {
+      "arm": "plain-cli",
+      "arm_input_tokens": 4638,
+      "catalog_tokens": 1577,
+      "control_input_tokens": 3061,
+      "driver": "claude",
+      "mcp_lazy_startup": false,
+      "mcp_tool_count": null,
+      "mcp_tools_list_bytes": null,
+      "model": "claude-sonnet-5-5",
+      "note": "1-turn calibration probe vs 0-tool control",
+      "tool_mode": "cli"
+    }
+  ],
+  "run_id": "eval-1796658123604-9542d6",
+  "schema": "lyse-bench-calibration-v1"
+}

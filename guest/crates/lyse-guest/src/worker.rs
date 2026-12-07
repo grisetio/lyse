@@ -1,8 +1,10 @@
 //! One worker run.
 //!
-//! A worker is a fresh process per request. The supervisor writes one
+//! A one-shot worker is a fresh process per request. The supervisor writes one
 //! `WorkerRequest` frame to its stdin and closes it, then reads exactly one
-//! `WorkerResponse` frame from its stdout until end of stream. The worker's
+//! `WorkerResponse` frame from its stdout until end of stream. (Resident
+//! workers, which serve many requests from one process, are in
+//! [`crate::resident`].) The worker's
 //! stderr is drained into a sink and never stored, logged, or forwarded
 //! (INV-RED-5). Every failure becomes a typed error with a numeric detail.
 //!
@@ -46,7 +48,7 @@ pub mod detail {
     }
 }
 
-fn failed(kind: u64, value: u64) -> TypedError {
+pub(crate) fn failed(kind: u64, value: u64) -> TypedError {
     TypedError::new(ErrorCode::WorkerFailed, detail::pack(kind, value))
 }
 
@@ -161,7 +163,7 @@ pub fn build_command(
     cmd
 }
 
-fn is_executable_file(p: &std::path::Path) -> Result<(), io::Error> {
+pub(crate) fn is_executable_file(p: &std::path::Path) -> Result<(), io::Error> {
     use std::os::unix::fs::PermissionsExt;
     let m = std::fs::metadata(p)?;
     if !m.is_file() {

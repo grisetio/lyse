@@ -1,7 +1,7 @@
 # lyse task runner (ARCHITECTURE.md 9.5).
 #
-# Gate suites: perf, leak, forgery, corpus, license-audit, offline-build, bench.
-# Helpers:     build, test, lint, check-deps, cli-deps, check.
+# Gate suites: perf, leak, forgery, corpus, license-audit, offline-build, bench, eval-replay.
+# Helpers:     build, test, lint, check-deps, cli-deps, check, eval-build.
 #
 # Every recipe works from a plain shell or from inside `nix develop`. Outside
 # the dev shell, tool commands are wrapped in `nix develop <flake> --command`.
@@ -77,6 +77,48 @@ bench *args:
     {{ just }} _need-bench eval "Step 7"
     {{ just }} _run build-bench "cargo build --release --locked -p lyse-bench -p lyse-cli"
     {{ dev }} target/release/lyse-bench eval {{ args }}
+
+# Eval stack with test-only features into target/eval and guest/target/eval (never target/release, which perf and leak use).
+eval-build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ just }} _run eval-build-host "cargo build --release --locked --target-dir target/eval -p lyse-daemon --features lyse-daemon/local-guest-test -p lyse-trust --features lyse-trust/local-verify-test -p lyse-cli -p lyse-shim -p lyse-bench"
+    {{ just }} _run eval-build-guest "cargo build --manifest-path guest/Cargo.toml --release --locked --target-dir guest/target/eval -p w-native -p w-kuna -p w-verify -p lyse-guest"
+    # Transfer pair of tests/eval/suites/dev.toml, built like lyse-bench's builtin targets.
+    shared=$([[ "{{ os() }}" == macos ]] && echo -dynamiclib || echo -shared)
+    mkdir -p target/eval/fixtures
+    for v in v1 v2; do
+        {{ just }} _run "eval-fixture-$v" "cc -O2 -w $shared -fPIC tests/eval/src/transfer-mix/$v.c -o target/eval/fixtures/transfer-mix-$v"
+    done
+
+# Deterministic eval replay of the dev suite, six arms x 3 seeds: recorded claude and codex streams (tests/eval/replay), real oracles, no model or backend.
+eval-replay *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ just }} _need-bench eval "Step 7"
+    {{ just }} eval-build
+    if [[ -z "${LYSE_EVAL_CORPUS_DIR:-}" ]]; then
+        export LYSE_EVAL_CORPUS_DIR="$(nix build --no-link --print-out-paths {{ quote(flake) }}#corpus)/bin"
+    fi
+    export LYSE_REPO={{ quote(root) }}
+    suite=tests/eval/suites/dev.toml
+    arms=()
+    for a in lyse lyse-shim plain-cli zword-cli zword-mcp ghidra-mcp; do arms+=(--arm "$a=$LYSE_REPO/scripts/eval-arms/replay.sh"); done
+    # External-dataset tasks only run when $LYSE_EVAL_EXT_DIR holds the datasets (tests/eval/README.md).
+    tasks=()
+    if [[ ! -d "${LYSE_EVAL_EXT_DIR:-}" ]]; then
+        unset LYSE_EVAL_EXT_DIR
+        for t in $({{ dev }} python3 -I tests/eval/gen.py tasks --in-repo "$suite"); do tasks+=(--task "$t"); done
+        echo "eval-replay: LYSE_EVAL_EXT_DIR unset; replaying the $(( ${#tasks[@]} / 2 )) in-repo tasks only" >&2
+    fi
+    out=target/eval/replay
+    rm -rf "$out"
+    # Exit 1 is the Step 7 gate verdict, meaningless on synthetic usage; the fixture check below decides.
+    status=0
+    {{ dev }} target/eval/release/lyse-bench eval --driver replay --split dev --suite "$suite" --seeds 3 \
+        "${arms[@]}" ${tasks[@]+"${tasks[@]}"} --out "$out" {{ args }} || status=$?
+    if [[ $status -gt 1 ]]; then echo "FAIL eval-replay: lyse-bench exited $status" >&2; exit "$status"; fi
+    {{ dev }} python3 -I tests/eval/gen.py replay-check "$out"
 
 # ---------------------------------------------------------------------------
 # Helpers

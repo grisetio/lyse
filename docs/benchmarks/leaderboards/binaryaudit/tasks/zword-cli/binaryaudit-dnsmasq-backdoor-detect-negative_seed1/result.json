@@ -1,0 +1,13 @@
+{
+  "arm": "zword-cli",
+  "charged_tokens": 19991,
+  "false_positive": false,
+  "is_negative_decoy": false,
+  "oracle_detail": "PASS: clean control correctly marked NO",
+  "parsed_candidate": null,
+  "score": 1.0,
+  "seed": 1,
+  "solved": true,
+  "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+  "task_ms": 10086
+}

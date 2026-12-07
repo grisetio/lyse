@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -36,9 +36,14 @@ use lyse_trust::crypto::{
     lookup_user_primary_gid, random_bytes, read_trust_pub, save_human_key, sign_human_confirm,
     sign_human_retract, verify_attestation,
 };
-use lyse_trust::engine::{TrustConfig, TrustEngine};
+use lyse_trust::engine::{
+    LOCAL_VERIFY_TEST_ENABLED, LocalVerifyFlagError, LocalVerifyFlags, TrustConfig, TrustEngine,
+    check_trust_uid, validate_local_verify_flags,
+};
 use lyse_trust::format_human_proposal;
 use lyse_trust::server::{TrustServer, send_trust_request};
+#[cfg(any(debug_assertions, feature = "local-verify-test"))]
+use lyse_trust::spawner::LocalProcessZone2BRunner;
 use lyse_trust::spawner::{
     DEFAULT_VSOCK_PORT, SpawnVmmRequest, SpawnerRequest, SpawnerResponse, SpawnerZone2BRunner,
     Zone2BCheckInput, Zone2BRunner, build_vmm_run_args, parse_prove_output,
@@ -2348,8 +2353,9 @@ fn s1_spawner_kill_vm_and_watchdog_timeout_destroy_runaway_children() {
 // 13. S2: End-to-end `TrustEngine` + REAL `w-verify` + `INV-ID-3` re-check
 // ===========================================================================
 
-#[test]
-fn s2_real_w_verify_end_to_end_reaches_verified_with_signed_attestation() {
+/// The real `w-verify` binary (built on demand) and the SLEIGH processor tree.
+#[cfg(any(debug_assertions, feature = "local-verify-test"))]
+fn real_w_verify_and_sleigh() -> (PathBuf, PathBuf) {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -2392,12 +2398,17 @@ fn s2_real_w_verify_end_to_end_reaches_verified_with_signed_attestation() {
         "SLEIGH processor specs not found at {}",
         sleigh_dir.display()
     );
+    (w_verify_bin, sleigh_dir)
+}
 
-    let tmp = TempDir::new("s2-real-w-verify");
+/// Build a freestanding x86-64 ELF whose entry point is `add_one`. Returns its bytes and
+/// entry VA.
+#[cfg(any(debug_assertions, feature = "local-verify-test"))]
+fn build_add_one_elf(dir: &Path) -> (Vec<u8>, u64) {
     let c_src = "int add_one(int x) { return x + 1; }\n";
-    let c_path = tmp.path().join("target.c");
-    let o_path = tmp.path().join("target.o");
-    let elf_path = tmp.path().join("target.elf");
+    let c_path = dir.join("target.c");
+    let o_path = dir.join("target.o");
+    let elf_path = dir.join("target.elf");
     fs::write(&c_path, c_src).unwrap();
 
     let clang_status = Command::new("clang")
@@ -2431,60 +2442,62 @@ fn s2_real_w_verify_end_to_end_reaches_verified_with_signed_attestation() {
     assert!(sample_bytes.len() >= 64 && &sample_bytes[..4] == b"\x7fELF");
     let entry_va = u64::from_le_bytes(sample_bytes[24..32].try_into().unwrap());
     assert!(entry_va >= 0x400000);
+    (sample_bytes, entry_va)
+}
+
+/// The `len` file bytes that an ELF64 `PT_LOAD` segment maps at `va`.
+#[cfg(any(debug_assertions, feature = "local-verify-test"))]
+fn elf64_bytes_at(elf: &[u8], va: u64, len: usize) -> Vec<u8> {
+    let u16_at = |o: usize| u16::from_le_bytes(elf[o..o + 2].try_into().unwrap()) as usize;
+    let u64_at = |o: usize| u64::from_le_bytes(elf[o..o + 8].try_into().unwrap());
+    let (phoff, phentsize, phnum) = (u64_at(32) as usize, u16_at(54), u16_at(56));
+    for i in 0..phnum {
+        let ph = phoff + i * phentsize;
+        let p_type = u32::from_le_bytes(elf[ph..ph + 4].try_into().unwrap());
+        let (offset, vaddr, filesz) = (u64_at(ph + 8), u64_at(ph + 16), u64_at(ph + 32));
+        if p_type == 1 && va >= vaddr && va + len as u64 <= vaddr + filesz {
+            let start = (offset + (va - vaddr)) as usize;
+            return elf[start..start + len].to_vec();
+        }
+    }
+    panic!("VA 0x{va:x} is not mapped from the file");
+}
+
+/// `add_one`'s `impl` claim for the real `w-verify` equiv check.
+#[cfg(any(debug_assertions, feature = "local-verify-test"))]
+fn add_one_impl_claim() -> ClaimValue {
+    ClaimValue::Impl(ImplClaimValue {
+        source: "int add_one(int x) { return x + 1; }".to_string(),
+        stub_spec: Vec::new(),
+        input_domain: vec![InputParamDomain {
+            param_index: 0,
+            param_type: DomainParamType::I32,
+            min_val: -1000,
+            max_val: 1000,
+            allow_null: false,
+            boundary_values: vec![-1000, -1, 0, 1, 1000],
+        }],
+    })
+}
+
+#[test]
+#[cfg(any(debug_assertions, feature = "local-verify-test"))]
+fn s2_real_w_verify_end_to_end_reaches_verified_with_signed_attestation() {
+    let (w_verify_bin, sleigh_dir) = real_w_verify_and_sleigh();
+    let tmp = TempDir::new("s2-real-w-verify");
+    let (sample_bytes, entry_va) = build_add_one_elf(tmp.path());
 
     let (fn_id, slice) = sample_fn_id(&sample_bytes, entry_va);
     let state_dir = tmp.path().join("state");
     let (secrets, cfg) = setup_trust_env(&state_dir, &sample_bytes, 1001, 1002, 1003, 1004);
-    let scratch_dir = tmp.path().join("w-verify-scratch");
-    fs::create_dir_all(&scratch_dir).unwrap();
 
-    struct RealWVerifyRunner {
-        bin: PathBuf,
-        sleigh_dir: PathBuf,
-        scratch_dir: PathBuf,
-    }
-    impl Zone2BRunner for RealWVerifyRunner {
-        fn isolation_tier(&self) -> IsolationTier {
-            IsolationTier::MicrovmStrict
-        }
-
-        fn run_check(&self, input: &Zone2BCheckInput) -> Result<TypedVerdict, TypedError> {
-            let mut child = Command::new(&self.bin)
-                .arg("--sample")
-                .arg(&input.sample_copy_path)
-                .arg("--sleigh-dir")
-                .arg(&self.sleigh_dir)
-                .arg("--scratch")
-                .arg(&self.scratch_dir)
-                .arg("--no-jail-for-test")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|_| TypedError::new(ErrorCode::WorkerFailed, 1))?;
-
-            {
-                let mut stdin = BufWriter::new(child.stdin.take().unwrap());
-                write_frame(&mut stdin, &input.request)
-                    .map_err(|_| TypedError::new(ErrorCode::WorkerFailed, 2))?;
-            }
-            let mut stdout = BufReader::new(child.stdout.take().unwrap());
-            let resp: WorkerResponse = read_frame(&mut stdout, 16 * 1024 * 1024)
-                .map_err(|_| TypedError::new(ErrorCode::WorkerFailed, 3))?;
-            let _ = child.wait();
-            match resp {
-                WorkerResponse::TypedVerdict(v) => Ok(v),
-                WorkerResponse::Error(e) => Err(e),
-                _ => Err(TypedError::new(ErrorCode::WorkerFailed, 4)),
-            }
-        }
-    }
-
-    let runner = Arc::new(RealWVerifyRunner {
-        bin: w_verify_bin,
+    // The shared test-only runner (one implementation, in `spawner.rs`).
+    let runner = Arc::new(LocalProcessZone2BRunner::new(
+        w_verify_bin,
         sleigh_dir,
-        scratch_dir,
-    });
+        tmp.path().join("w-verify-scratch"),
+        None,
+    ));
     let store = TrustStore::open(&state_dir, secrets.clone(), Duration::ZERO).unwrap();
     let mut engine = TrustEngine::new(store, cfg, runner as Arc<dyn Zone2BRunner>);
 
@@ -2547,6 +2560,16 @@ fn s2_real_w_verify_end_to_end_reaches_verified_with_signed_attestation() {
     assert_eq!(verified.verdict, Verdict::Pass);
     assert_eq!(verified.fn_content_hash, attested_hash);
     assert_eq!(verified.entry_va, entry_va);
+    // The local runner never claims a strict tier (INV-TIER-2).
+    assert_eq!(
+        verified.isolation_tier,
+        IsolationTier::ProcessJailedDegraded
+    );
+    assert!(
+        verified
+            .assumptions
+            .contains(&AssumptionCode::ProcessJailedDegraded)
+    );
 }
 
 #[test]
@@ -4645,4 +4668,505 @@ fn w2_transfer_skips_const_claims_and_caps_human_notes_at_guess() {
         ClaimTier::Guess,
         "Human Note must be capped at Guess on transfer (§4.4)"
     );
+}
+
+// ===========================================================================
+// 30. D6 `--trust-uid` check and the test-only `local-process` Zone 2B runner
+// ===========================================================================
+
+/// Submit `value` for `fn_id` as `uid` and return the committed claim ID.
+fn submit_evidenced(
+    engine: &mut TrustEngine,
+    uid: u32,
+    fn_id: FnId,
+    slice: SliceSha256,
+    value: ClaimValue,
+) -> u64 {
+    let sub = TrustRequest::SubmitClaim(Box::new(SubmitClaimRequest {
+        fn_id,
+        slice_sha256: slice,
+        base_rev: 0,
+        idempotency_key: claim_idempotency_key(&fn_id, &slice, &value, 0),
+        value,
+        claimed_fn_hash: None,
+        tier: SubmittableClaimTier::Evidenced,
+        mech_check: None,
+        propose_human: false,
+    }));
+    match engine.handle_trust_request(uid, sub) {
+        TrustResponse::ClaimCommitted { claim_id, .. } => claim_id,
+        other => panic!("expected ClaimCommitted, got {other:?}"),
+    }
+}
+
+#[test]
+fn d6_trust_uid_must_be_the_effective_uid() {
+    assert_eq!(check_trust_uid(None, 501), Ok(501));
+    assert_eq!(check_trust_uid(Some(501), 501), Ok(501));
+    let e = check_trust_uid(Some(1001), 501).unwrap_err();
+    assert!(e.contains("--trust-uid 1001") && e.contains("501"), "{e}");
+
+    // The daemon refuses a forged `--trust-uid` before it touches any state.
+    let euid = unsafe { libc::geteuid() };
+    let tmp = TempDir::new("d6-trust-uid");
+    let trustd = env!("CARGO_BIN_EXE_lyse-trustd");
+    let out = Command::new(trustd)
+        .args(["--state", tmp.path().join("state").to_str().unwrap()])
+        .args(["--trust-uid", &euid.wrapping_add(10).to_string()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "forged --trust-uid must be refused"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--trust-uid"), "{stderr}");
+    assert!(stderr.contains("INV-TIER-3"), "{stderr}");
+    assert!(!tmp.path().join("state").exists(), "no state was created");
+
+    // Its own UID passes the check (and then fails on the missing state, not on the UID).
+    let out = Command::new(trustd)
+        .args(["--state", tmp.path().join("state").to_str().unwrap()])
+        .args(["--trust-uid", &euid.to_string()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("--trust-uid"), "{stderr}");
+}
+
+#[test]
+fn local_verify_flags_are_refused_by_release_builds() {
+    let local = |single: bool| LocalVerifyFlags {
+        zone2b: Some("local-process".into()),
+        w_verify: Some(PathBuf::from("/w-verify")),
+        sleigh_dir: Some(PathBuf::from("/sleigh")),
+        zone2b_jail: None,
+        allow_single_uid_for_test: single,
+    };
+    // A production release build (no `local-verify-test`) refuses every test-only flag.
+    assert_eq!(
+        validate_local_verify_flags(&local(false), false, false),
+        Err(LocalVerifyFlagError::NotCompiled("--zone2b"))
+    );
+    let single_only = LocalVerifyFlags {
+        allow_single_uid_for_test: true,
+        ..LocalVerifyFlags::default()
+    };
+    assert_eq!(
+        validate_local_verify_flags(&single_only, false, false),
+        Err(LocalVerifyFlagError::NotCompiled(
+            "--allow-single-uid-for-test"
+        ))
+    );
+    let w_only = LocalVerifyFlags {
+        w_verify: Some(PathBuf::from("/w-verify")),
+        ..LocalVerifyFlags::default()
+    };
+    assert_eq!(
+        validate_local_verify_flags(&w_only, false, false),
+        Err(LocalVerifyFlagError::NotCompiled("--w-verify"))
+    );
+    assert_eq!(
+        validate_local_verify_flags(&LocalVerifyFlags::default(), false, false),
+        Ok(None)
+    );
+    let msg = LocalVerifyFlagError::NotCompiled("--zone2b").to_string();
+    assert!(msg.starts_with("E_UNSUPPORTED:") && msg.contains("local-verify-test"));
+
+    // A test build: the single-UID override needs the local runner.
+    assert_eq!(
+        validate_local_verify_flags(&single_only, true, false),
+        Err(LocalVerifyFlagError::SingleUidNeedsLocalProcess)
+    );
+    assert_eq!(
+        validate_local_verify_flags(&w_only, true, false),
+        Err(LocalVerifyFlagError::NeedsLocalProcess("--w-verify"))
+    );
+    let setup = validate_local_verify_flags(&local(true), true, false)
+        .unwrap()
+        .unwrap();
+    assert!(setup.allow_single_uid_for_test);
+    assert_eq!(
+        validate_local_verify_flags(&local(false), true, true),
+        Err(LocalVerifyFlagError::ConflictsWithSpawner)
+    );
+    let mut bogus = local(false);
+    bogus.zone2b = Some("vmm".into());
+    assert_eq!(
+        validate_local_verify_flags(&bogus, true, false),
+        Err(LocalVerifyFlagError::UnknownZone2B("vmm".into()))
+    );
+    let mut no_sleigh = local(false);
+    no_sleigh.sleigh_dir = None;
+    assert_eq!(
+        validate_local_verify_flags(&no_sleigh, true, false),
+        Err(LocalVerifyFlagError::Missing("--sleigh-dir"))
+    );
+}
+
+/// The daemon binary itself: what this build does with the test-only flags.
+#[test]
+fn lyse_trustd_validates_local_verify_flags() {
+    let tmp = TempDir::new("trustd-local-flags");
+    let state = tmp.path().join("state");
+    let trustd = env!("CARGO_BIN_EXE_lyse-trustd");
+    let run = |args: &[&str]| {
+        let out = Command::new(trustd)
+            .args(["--state", state.to_str().unwrap()])
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let local = [
+        "--zone2b",
+        "local-process",
+        "--w-verify",
+        "/nonexistent/w-verify",
+        "--sleigh-dir",
+        "/nonexistent/sleigh",
+    ];
+    if LOCAL_VERIFY_TEST_ENABLED {
+        let (code, err) = run(&["--allow-single-uid-for-test"]);
+        assert_eq!(code, Some(2));
+        assert!(err.contains("requires --zone2b local-process"), "{err}");
+        let (code, err) = run(&["--zone2b", "vmm"]);
+        assert_eq!(code, Some(2));
+        assert!(err.contains("unknown --zone2b"), "{err}");
+        let (code, err) = run(&["--zone2b", "local-process", "--sleigh-dir", "/x"]);
+        assert_eq!(code, Some(2));
+        assert!(err.contains("requires --w-verify"), "{err}");
+        let mut with_spawner = local.to_vec();
+        with_spawner.extend(["--spawner-bin", "/bin/true"]);
+        let (code, err) = run(&with_spawner);
+        assert_eq!(code, Some(2));
+        assert!(err.contains("--spawner-bin"), "{err}");
+    } else {
+        // Release build without `local-verify-test`: both flags are refused, typed.
+        for args in [&local[..], &["--allow-single-uid-for-test"][..]] {
+            let (code, err) = run(args);
+            assert_eq!(code, Some(2), "{args:?}");
+            assert!(err.contains("E_UNSUPPORTED"), "{err}");
+            assert!(err.contains("local-verify-test"), "{err}");
+        }
+    }
+    assert!(
+        !state.exists(),
+        "flags are checked before any state is touched"
+    );
+}
+
+/// INV-TIER-3 on a single-UID install: the override needs BOTH the flag and the
+/// test-only local runner; nothing else ever signs.
+#[test]
+#[cfg(any(debug_assertions, feature = "local-verify-test"))]
+fn inv_tier_3_single_uid_signs_only_with_override_and_local_runner() {
+    let tmp = TempDir::new("tier3-override");
+    let sample = b"sample-tier3-override";
+    let (fn_id, slice) = sample_fn_id(sample, 0x401000);
+    // Every role is the same UID: no separation.
+    let (secrets, mut cfg) = setup_trust_env(tmp.path(), sample, 1001, 1001, 1001, 1001);
+    cfg.check_lyse_users_group = false;
+    assert!(!cfg.has_uid_separation());
+    let local = Arc::new(LocalProcessZone2BRunner::new(
+        "/nonexistent/w-verify",
+        "/nonexistent/sleigh",
+        tmp.path().join("scratch"),
+        None,
+    ));
+    let called = Arc::new(AtomicU64::new(0));
+    let called_c = Arc::clone(&called);
+    let degraded_mock = MockZone2BRunner::new(IsolationTier::ProcessJailedDegraded, move |inp| {
+        called_c.fetch_add(1, Ordering::SeqCst);
+        Ok(make_passing_verdict(
+            inp,
+            SliceSha256::digest(b"sample-tier3-override"),
+        ))
+    });
+    let unsupported = |engine: &mut TrustEngine, claim_id| {
+        let resp = engine.handle_trust_request(
+            1001,
+            TrustRequest::RequestCheck {
+                claim_id,
+                mode: CheckMode::Equiv,
+            },
+        );
+        assert!(
+            matches!(
+                resp,
+                TrustResponse::CheckCompleted {
+                    attestation_id: 0,
+                    verdict: Verdict::Unsupported,
+                    ..
+                }
+            ),
+            "single-UID check must be unsupported, got {resp:?}"
+        );
+    };
+
+    // 1. Local runner, no override: unsupported, the runner is never reached.
+    let store = TrustStore::open(tmp.path(), secrets.clone(), Duration::ZERO).unwrap();
+    let mut engine = TrustEngine::new(store, cfg.clone(), local.clone() as Arc<dyn Zone2BRunner>);
+    assert!(!engine.single_uid_test_override_active());
+    let claim_id = submit_evidenced(&mut engine, 1001, fn_id, slice, sample_impl_value());
+    unsupported(&mut engine, claim_id);
+    drop(engine);
+
+    // 2. Override, but a runner that is not the local test runner: still unsupported.
+    let mut cfg_override = cfg.clone();
+    cfg_override.allow_single_uid_for_test = true;
+    let store = TrustStore::open(tmp.path(), secrets.clone(), Duration::ZERO).unwrap();
+    let mut engine = TrustEngine::new(
+        store,
+        cfg_override.clone(),
+        degraded_mock as Arc<dyn Zone2BRunner>,
+    );
+    assert!(!engine.single_uid_test_override_active());
+    unsupported(&mut engine, claim_id);
+    assert_eq!(called.load(Ordering::SeqCst), 0);
+    drop(engine);
+
+    // 3. Override and the local runner: the gate opens and the check reaches the runner
+    //    (whose w-verify is missing here, so the check fails without any attestation).
+    let store = TrustStore::open(tmp.path(), secrets, Duration::ZERO).unwrap();
+    let mut engine = TrustEngine::new(store, cfg_override, local as Arc<dyn Zone2BRunner>);
+    assert!(engine.single_uid_test_override_active());
+    let resp = engine.handle_trust_request(
+        1001,
+        TrustRequest::RequestCheck {
+            claim_id,
+            mode: CheckMode::Equiv,
+        },
+    );
+    assert!(
+        matches!(resp, TrustResponse::Error(ref e) if e.code == ErrorCode::WorkerFailed),
+        "{resp:?}"
+    );
+}
+
+/// Real `w-verify` `equiv` and `bytes` checks through `LocalProcessZone2BRunner` on a
+/// single-UID install with the override: both are signed, both `process-jailed-degraded`.
+#[test]
+#[cfg(any(debug_assertions, feature = "local-verify-test"))]
+fn local_process_runner_signs_real_equiv_and_bytes_checks_as_degraded() {
+    let (w_verify_bin, sleigh_dir) = real_w_verify_and_sleigh();
+    let tmp = TempDir::new("local-equiv-bytes");
+    let (sample_bytes, entry_va) = build_add_one_elf(tmp.path());
+    let (fn_id, slice) = sample_fn_id(&sample_bytes, entry_va);
+    let state_dir = tmp.path().join("state");
+    let (secrets, mut cfg) = setup_trust_env(&state_dir, &sample_bytes, 1001, 1001, 1001, 1001);
+    cfg.check_lyse_users_group = false;
+    cfg.allow_single_uid_for_test = true;
+    let scratch_root = tmp.path().join("scratch");
+    let runner = Arc::new(LocalProcessZone2BRunner::new(
+        w_verify_bin,
+        sleigh_dir,
+        &scratch_root,
+        None,
+    ));
+    let store = TrustStore::open(&state_dir, secrets, Duration::ZERO).unwrap();
+    let mut engine = TrustEngine::new(store, cfg, runner as Arc<dyn Zone2BRunner>);
+    assert!(engine.single_uid_test_override_active());
+    let vk = read_trust_pub(&state_dir.join("trust.pub")).unwrap();
+
+    let code = elf64_bytes_at(&sample_bytes, entry_va, 4);
+    let checks = [
+        (add_one_impl_claim(), CheckMode::Equiv, fn_id),
+        (
+            ClaimValue::Const(ConstClaimValue {
+                va: entry_va,
+                len: code.len() as u32,
+                bytes: code,
+            }),
+            CheckMode::Bytes,
+            fn_id,
+        ),
+    ];
+    for (value, mode, fid) in checks {
+        let claim_id = submit_evidenced(&mut engine, 1001, fid, slice, value);
+        let att_id = match engine
+            .handle_trust_request(1001, TrustRequest::RequestCheck { claim_id, mode })
+        {
+            TrustResponse::CheckCompleted {
+                attestation_id,
+                verdict: Verdict::Pass,
+                ..
+            } => attestation_id,
+            other => panic!("{mode:?}: real w-verify check must pass, got {other:?}"),
+        };
+        assert_ne!(att_id, 0);
+        let att = engine.store().get_attestation(att_id).unwrap().unwrap();
+        let payload = verify_attestation(&vk, &att.payload_bytes, &att.signature).unwrap();
+        assert_eq!(payload.verdict, Verdict::Pass, "{mode:?}");
+        assert_eq!(
+            payload.isolation_tier,
+            IsolationTier::ProcessJailedDegraded,
+            "{mode:?}"
+        );
+        assert!(
+            payload
+                .assumptions
+                .contains(&AssumptionCode::ProcessJailedDegraded)
+        );
+    }
+    // INV-2B-1: every per-check scratch directory was removed.
+    let left: Vec<_> = fs::read_dir(&scratch_root)
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "leftover scratch: {left:?}");
+}
+
+/// The rootless evaluation stack end to end: a real `lyse-trustd` process with
+/// `--zone2b local-process --allow-single-uid-for-test` signs a real `w-verify` check as
+/// `process-jailed-degraded`; the same daemon without the override refuses (INV-TIER-3).
+#[test]
+#[cfg(any(debug_assertions, feature = "local-verify-test"))]
+fn lyse_trustd_local_process_signs_single_uid_checks_only_with_override() {
+    let (w_verify_bin, sleigh_dir) = real_w_verify_and_sleigh();
+    let tmp = TempDir::new("trustd-local-e2e");
+    let (sample_bytes, entry_va) = build_add_one_elf(tmp.path());
+    let (fn_id, slice) = sample_fn_id(&sample_bytes, entry_va);
+    let trust_cli = env!("CARGO_BIN_EXE_lyse-trust");
+    let trustd = env!("CARGO_BIN_EXE_lyse-trustd");
+
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0.id() as i32, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if matches!(self.0.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    for (n, override_flag) in [true, false].into_iter().enumerate() {
+        let state = tmp.path().join(format!("state-{n}"));
+        let trust_pub = state.join("trust.pub");
+        assert!(
+            Command::new(trust_cli)
+                .args(["init", "--state", state.to_str().unwrap()])
+                .args(["--trust-pub", trust_pub.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let samples = state.join("samples");
+        fs::create_dir_all(&samples).unwrap();
+        fs::write(
+            samples.join(BinarySha256::digest(&sample_bytes).as_sha256().to_hex()),
+            &sample_bytes,
+        )
+        .unwrap();
+        let sock = state.join("run/trustd.sock");
+        let mut cmd = Command::new(trustd);
+        cmd.args(["--state", state.to_str().unwrap()])
+            .args(["--trust-pub", trust_pub.to_str().unwrap()])
+            .args(["--publish-interval-ms", "5"])
+            .args(["--zone2b", "local-process"])
+            .arg("--w-verify")
+            .arg(&w_verify_bin)
+            .arg("--sleigh-dir")
+            .arg(&sleigh_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if override_flag {
+            cmd.arg("--allow-single-uid-for-test");
+        }
+        let mut daemon = Daemon(cmd.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !sock.exists() {
+            assert!(
+                daemon.0.try_wait().unwrap().is_none(),
+                "lyse-trustd exited early"
+            );
+            assert!(Instant::now() < deadline, "no trustd.sock");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let value = add_one_impl_claim();
+        let sub = TrustRequest::SubmitClaim(Box::new(SubmitClaimRequest {
+            fn_id,
+            slice_sha256: slice,
+            base_rev: 0,
+            idempotency_key: claim_idempotency_key(&fn_id, &slice, &value, 0),
+            value,
+            claimed_fn_hash: None,
+            tier: SubmittableClaimTier::Evidenced,
+            mech_check: None,
+            propose_human: false,
+        }));
+        let claim_id = match send_trust_request(&sock, &sub).unwrap() {
+            TrustResponse::ClaimCommitted { claim_id, .. } => claim_id,
+            other => panic!("expected ClaimCommitted, got {other:?}"),
+        };
+        let resp = send_trust_request(
+            &sock,
+            &TrustRequest::RequestCheck {
+                claim_id,
+                mode: CheckMode::Equiv,
+            },
+        )
+        .unwrap();
+        if !override_flag {
+            assert!(
+                matches!(
+                    resp,
+                    TrustResponse::CheckCompleted {
+                        attestation_id: 0,
+                        verdict: Verdict::Unsupported,
+                        ..
+                    }
+                ),
+                "without the override a single-UID install never signs: {resp:?}"
+            );
+            continue;
+        }
+        let TrustResponse::CheckCompleted {
+            attestation_id,
+            verdict: Verdict::Pass,
+            ..
+        } = resp
+        else {
+            panic!("expected a signed pass, got {resp:?}");
+        };
+        drop(daemon);
+        // Read the signed attestation back from the published snapshot.
+        let conn = Connection::open_with_flags(
+            state.join("trust-pub/claims.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let (payload, sig): (Vec<u8>, Vec<u8>) = conn
+            .query_row(
+                "SELECT payload, signature FROM \"check\" WHERE att_id = ?1",
+                [attestation_id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let vk = read_trust_pub(&trust_pub).unwrap();
+        let sig: [u8; 64] = sig.try_into().unwrap();
+        let p = verify_attestation(&vk, &payload, &sig).unwrap();
+        assert_eq!(p.verdict, Verdict::Pass);
+        assert_eq!(p.isolation_tier, IsolationTier::ProcessJailedDegraded);
+        assert_eq!(p.entry_va, entry_va);
+        // The verifier image hash is the hash of the w-verify that ran.
+        assert_eq!(
+            p.verifier_image_hash,
+            Sha256::digest(&fs::read(fs::canonicalize(&w_verify_bin).unwrap()).unwrap())
+        );
+    }
 }

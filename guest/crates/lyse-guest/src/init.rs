@@ -170,6 +170,8 @@ pub fn run(cfg: Config, transport: &TransportSpec, opts: &InitOpts) -> ! {
         };
         match boot {
             Ok(()) => {
+                // The supervisor is dropped at the end of this statement,
+                // which shuts down the resident worker before power-off.
                 let _ = Supervisor::new(cfg).serve(&mut chan);
             }
             Err(c) => {

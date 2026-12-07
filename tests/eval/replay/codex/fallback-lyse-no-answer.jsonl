@@ -1,0 +1,8 @@
+{"type":"thread.started","thread_id":"13b1b4a2-39f3-e266-a51a-9245b7a87443"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"bash -lc \"lyse status\"","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"bash -lc \"lyse status\"","aggregated_output":"workspace=0e5f coverage=t0,t1\n","exit_code":0,"status":"completed"}}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"bash -lc \"lyse view idx/functions.tsv\"","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"bash -lc \"lyse view idx/functions.tsv\"","aggregated_output":"entry_va\tsize\torigin\tname\thash\n(rows elided)\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"reasoning","text":"**Summarizing the result**"}}
+{"type":"turn.completed","usage":{"input_tokens":34665,"cached_input_tokens":22898,"cache_write_input_tokens":0,"output_tokens":71,"reasoning_output_tokens":256}}

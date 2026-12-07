@@ -1,0 +1,2 @@
+suite_id	manifest_sha256	binaries_sha256	committed_at	notes
+tier3-private-v1	c69597f20908354e52e1333856dbf4fc6b56f81f81d42e763ef12fafec014d4b	9e9d8e78ab11c42c21b322e07ecb03807301e88db14c1abb4daa68b506dc7a5b	2026-12-07T14:35:46Z	Track 2D Tier 3 private holdout (post-cutoff OSS + clean-room); manifest_sha256 = SHA-256 of suite.toml

@@ -1,0 +1,10154 @@
+{
+  "elf-x86_64-tiny-debug": [
+    {
+      "va": "0x201460",
+      "type": "T",
+      "name": "tiny_strlen"
+    },
+    {
+      "va": "0x201480",
+      "type": "T",
+      "name": "tiny_fnv1a"
+    },
+    {
+      "va": "0x2014d0",
+      "type": "T",
+      "name": "tiny_op_add"
+    },
+    {
+      "va": "0x2014e0",
+      "type": "T",
+      "name": "tiny_op_xor"
+    },
+    {
+      "va": "0x201500",
+      "type": "T",
+      "name": "tiny_op_mul"
+    },
+    {
+      "va": "0x201520",
+      "type": "T",
+      "name": "tiny_op_mix"
+    },
+    {
+      "va": "0x201550",
+      "type": "T",
+      "name": "tiny_dispatch"
+    },
+    {
+      "va": "0x201570",
+      "type": "T",
+      "name": "tiny_switch"
+    },
+    {
+      "va": "0x201750",
+      "type": "T",
+      "name": "tiny_run"
+    },
+    {
+      "va": "0x201880",
+      "type": "T",
+      "name": "start"
+    },
+    {
+      "va": "0x2018a0",
+      "type": "T",
+      "name": "_start"
+    }
+  ],
+  "elf-aarch64-tiny-debug": [
+    {
+      "va": "0x21040c",
+      "type": "T",
+      "name": "tiny_strlen"
+    },
+    {
+      "va": "0x210424",
+      "type": "T",
+      "name": "tiny_fnv1a"
+    },
+    {
+      "va": "0x210468",
+      "type": "T",
+      "name": "tiny_op_add"
+    },
+    {
+      "va": "0x21047c",
+      "type": "T",
+      "name": "tiny_op_xor"
+    },
+    {
+      "va": "0x210498",
+      "type": "T",
+      "name": "tiny_op_mul"
+    },
+    {
+      "va": "0x2104c4",
+      "type": "T",
+      "name": "tiny_op_mix"
+    },
+    {
+      "va": "0x2104e8",
+      "type": "T",
+      "name": "tiny_dispatch"
+    },
+    {
+      "va": "0x210504",
+      "type": "T",
+      "name": "tiny_switch"
+    },
+    {
+      "va": "0x21073c",
+      "type": "T",
+      "name": "tiny_run"
+    },
+    {
+      "va": "0x210844",
+      "type": "T",
+      "name": "start"
+    },
+    {
+      "va": "0x210864",
+      "type": "T",
+      "name": "_start"
+    }
+  ],
+  "macho-x86_64-tiny-debug": [
+    {
+      "va": "0x100000000",
+      "type": "T",
+      "name": "__mh_execute_header"
+    },
+    {
+      "va": "0x100000a80",
+      "type": "T",
+      "name": "_tiny_strlen"
+    },
+    {
+      "va": "0x100000a90",
+      "type": "T",
+      "name": "_tiny_fnv1a"
+    },
+    {
+      "va": "0x100000ae0",
+      "type": "T",
+      "name": "_tiny_op_add"
+    },
+    {
+      "va": "0x100000af0",
+      "type": "T",
+      "name": "_tiny_op_xor"
+    },
+    {
+      "va": "0x100000b10",
+      "type": "T",
+      "name": "_tiny_op_mul"
+    },
+    {
+      "va": "0x100000b40",
+      "type": "T",
+      "name": "_tiny_op_mix"
+    },
+    {
+      "va": "0x100000b70",
+      "type": "T",
+      "name": "_tiny_dispatch"
+    },
+    {
+      "va": "0x100000b90",
+      "type": "T",
+      "name": "_tiny_switch"
+    },
+    {
+      "va": "0x100000dd0",
+      "type": "T",
+      "name": "_tiny_run"
+    },
+    {
+      "va": "0x100000f00",
+      "type": "T",
+      "name": "_main"
+    }
+  ],
+  "macho-arm64-tiny-debug": [
+    {
+      "va": "0x100000000",
+      "type": "T",
+      "name": "__mh_execute_header"
+    },
+    {
+      "va": "0x100003af0",
+      "type": "T",
+      "name": "_tiny_strlen"
+    },
+    {
+      "va": "0x100003af4",
+      "type": "T",
+      "name": "_tiny_fnv1a"
+    },
+    {
+      "va": "0x100003b34",
+      "type": "T",
+      "name": "_tiny_op_add"
+    },
+    {
+      "va": "0x100003b48",
+      "type": "T",
+      "name": "_tiny_op_xor"
+    },
+    {
+      "va": "0x100003b64",
+      "type": "T",
+      "name": "_tiny_op_mul"
+    },
+    {
+      "va": "0x100003b90",
+      "type": "T",
+      "name": "_tiny_op_mix"
+    },
+    {
+      "va": "0x100003bb4",
+      "type": "T",
+      "name": "_tiny_dispatch"
+    },
+    {
+      "va": "0x100003bd0",
+      "type": "T",
+      "name": "_tiny_switch"
+    },
+    {
+      "va": "0x100003e04",
+      "type": "T",
+      "name": "_tiny_run"
+    },
+    {
+      "va": "0x100003f0c",
+      "type": "T",
+      "name": "_main"
+    }
+  ],
+  "macho-arm64e-tiny-debug": [
+    {
+      "va": "0x100000000",
+      "type": "T",
+      "name": "__mh_execute_header"
+    },
+    {
+      "va": "0x100003a40",
+      "type": "T",
+      "name": "_tiny_strlen"
+    },
+    {
+      "va": "0x100003a44",
+      "type": "T",
+      "name": "_tiny_fnv1a"
+    },
+    {
+      "va": "0x100003a84",
+      "type": "T",
+      "name": "_tiny_op_add"
+    },
+    {
+      "va": "0x100003a98",
+      "type": "T",
+      "name": "_tiny_op_xor"
+    },
+    {
+      "va": "0x100003ab4",
+      "type": "T",
+      "name": "_tiny_op_mul"
+    },
+    {
+      "va": "0x100003ae0",
+      "type": "T",
+      "name": "_tiny_op_mix"
+    },
+    {
+      "va": "0x100003b04",
+      "type": "T",
+      "name": "_tiny_dispatch"
+    },
+    {
+      "va": "0x100003b20",
+      "type": "T",
+      "name": "_tiny_switch"
+    },
+    {
+      "va": "0x100003d58",
+      "type": "T",
+      "name": "_tiny_run"
+    },
+    {
+      "va": "0x100003e64",
+      "type": "T",
+      "name": "_main"
+    }
+  ],
+  "pe-x86_64-tiny-debug": [
+    {
+      "va": "0x140001000",
+      "type": "T",
+      "name": "tiny_strlen"
+    },
+    {
+      "va": "0x140001020",
+      "type": "T",
+      "name": "tiny_fnv1a"
+    },
+    {
+      "va": "0x140001070",
+      "type": "T",
+      "name": "tiny_op_add"
+    },
+    {
+      "va": "0x140001080",
+      "type": "T",
+      "name": "tiny_op_xor"
+    },
+    {
+      "va": "0x1400010a0",
+      "type": "T",
+      "name": "tiny_op_mul"
+    },
+    {
+      "va": "0x1400010c0",
+      "type": "T",
+      "name": "tiny_op_mix"
+    },
+    {
+      "va": "0x1400010f0",
+      "type": "T",
+      "name": "tiny_dispatch"
+    },
+    {
+      "va": "0x140001110",
+      "type": "T",
+      "name": "tiny_switch"
+    },
+    {
+      "va": "0x140001310",
+      "type": "T",
+      "name": "tiny_run"
+    },
+    {
+      "va": "0x140001440",
+      "type": "T",
+      "name": "start"
+    }
+  ],
+  "elf-x86_64-lua-debug": [
+    {
+      "va": "0x13c20",
+      "type": "T",
+      "name": "_start"
+    },
+    {
+      "va": "0x13c40",
+      "type": "t",
+      "name": "_start_c"
+    },
+    {
+      "va": "0x13c70",
+      "type": "T",
+      "name": "lua_checkstack"
+    },
+    {
+      "va": "0x13cd0",
+      "type": "T",
+      "name": "lua_xmove"
+    },
+    {
+      "va": "0x13d90",
+      "type": "T",
+      "name": "lua_atpanic"
+    },
+    {
+      "va": "0x13db0",
+      "type": "T",
+      "name": "lua_version"
+    },
+    {
+      "va": "0x13dc0",
+      "type": "T",
+      "name": "lua_absindex"
+    },
+    {
+      "va": "0x13de0",
+      "type": "T",
+      "name": "lua_gettop"
+    },
+    {
+      "va": "0x13e00",
+      "type": "T",
+      "name": "lua_settop"
+    },
+    {
+      "va": "0x13f00",
+      "type": "T",
+      "name": "lua_closeslot"
+    },
+    {
+      "va": "0x13f40",
+      "type": "T",
+      "name": "lua_rotate"
+    },
+    {
+      "va": "0x14040",
+      "type": "T",
+      "name": "lua_copy"
+    },
+    {
+      "va": "0x14180",
+      "type": "T",
+      "name": "lua_pushvalue"
+    },
+    {
+      "va": "0x14210",
+      "type": "T",
+      "name": "lua_type"
+    },
+    {
+      "va": "0x142b0",
+      "type": "T",
+      "name": "lua_typename"
+    },
+    {
+      "va": "0x142c0",
+      "type": "T",
+      "name": "lua_iscfunction"
+    },
+    {
+      "va": "0x14350",
+      "type": "T",
+      "name": "lua_isinteger"
+    },
+    {
+      "va": "0x143d0",
+      "type": "T",
+      "name": "lua_isnumber"
+    },
+    {
+      "va": "0x14470",
+      "type": "T",
+      "name": "lua_isstring"
+    },
+    {
+      "va": "0x14500",
+      "type": "T",
+      "name": "lua_isuserdata"
+    },
+    {
+      "va": "0x14590",
+      "type": "T",
+      "name": "lua_rawequal"
+    },
+    {
+      "va": "0x146e0",
+      "type": "T",
+      "name": "lua_arith"
+    },
+    {
+      "va": "0x14730",
+      "type": "T",
+      "name": "lua_compare"
+    },
+    {
+      "va": "0x148a0",
+      "type": "T",
+      "name": "lua_stringtonumber"
+    },
+    {
+      "va": "0x148c0",
+      "type": "T",
+      "name": "lua_tonumberx"
+    },
+    {
+      "va": "0x149a0",
+      "type": "T",
+      "name": "lua_tointegerx"
+    },
+    {
+      "va": "0x14a80",
+      "type": "T",
+      "name": "lua_toboolean"
+    },
+    {
+      "va": "0x14b10",
+      "type": "T",
+      "name": "lua_tolstring"
+    },
+    {
+      "va": "0x14ca0",
+      "type": "T",
+      "name": "lua_rawlen"
+    },
+    {
+      "va": "0x14d60",
+      "type": "T",
+      "name": "lua_tocfunction"
+    },
+    {
+      "va": "0x14e00",
+      "type": "T",
+      "name": "lua_touserdata"
+    },
+    {
+      "va": "0x14eb0",
+      "type": "T",
+      "name": "lua_tothread"
+    },
+    {
+      "va": "0x14f50",
+      "type": "T",
+      "name": "lua_topointer"
+    },
+    {
+      "va": "0x15030",
+      "type": "T",
+      "name": "lua_pushnil"
+    },
+    {
+      "va": "0x15040",
+      "type": "T",
+      "name": "lua_pushnumber"
+    },
+    {
+      "va": "0x15060",
+      "type": "T",
+      "name": "lua_pushinteger"
+    },
+    {
+      "va": "0x15080",
+      "type": "T",
+      "name": "lua_pushlstring"
+    },
+    {
+      "va": "0x150e0",
+      "type": "T",
+      "name": "lua_pushstring"
+    },
+    {
+      "va": "0x15140",
+      "type": "T",
+      "name": "lua_pushvfstring"
+    },
+    {
+      "va": "0x15170",
+      "type": "T",
+      "name": "lua_pushfstring"
+    },
+    {
+      "va": "0x15220",
+      "type": "T",
+      "name": "lua_pushcclosure"
+    },
+    {
+      "va": "0x15310",
+      "type": "T",
+      "name": "lua_pushboolean"
+    },
+    {
+      "va": "0x15330",
+      "type": "T",
+      "name": "lua_pushlightuserdata"
+    },
+    {
+      "va": "0x15350",
+      "type": "T",
+      "name": "lua_pushthread"
+    },
+    {
+      "va": "0x15380",
+      "type": "T",
+      "name": "lua_getglobal"
+    },
+    {
+      "va": "0x15420",
+      "type": "T",
+      "name": "lua_gettable"
+    },
+    {
+      "va": "0x15520",
+      "type": "T",
+      "name": "lua_getfield"
+    },
+    {
+      "va": "0x15640",
+      "type": "T",
+      "name": "lua_geti"
+    },
+    {
+      "va": "0x15780",
+      "type": "T",
+      "name": "lua_rawget"
+    },
+    {
+      "va": "0x15850",
+      "type": "T",
+      "name": "lua_rawgeti"
+    },
+    {
+      "va": "0x15910",
+      "type": "T",
+      "name": "lua_rawgetp"
+    },
+    {
+      "va": "0x159e0",
+      "type": "T",
+      "name": "lua_createtable"
+    },
+    {
+      "va": "0x15a40",
+      "type": "T",
+      "name": "lua_getmetatable"
+    },
+    {
+      "va": "0x15b20",
+      "type": "T",
+      "name": "lua_getiuservalue"
+    },
+    {
+      "va": "0x15c10",
+      "type": "T",
+      "name": "lua_setglobal"
+    },
+    {
+      "va": "0x15c30",
+      "type": "t",
+      "name": "auxsetstr"
+    },
+    {
+      "va": "0x15cf0",
+      "type": "T",
+      "name": "lua_settable"
+    },
+    {
+      "va": "0x15e20",
+      "type": "T",
+      "name": "lua_setfield"
+    },
+    {
+      "va": "0x15eb0",
+      "type": "T",
+      "name": "lua_seti"
+    },
+    {
+      "va": "0x16010",
+      "type": "T",
+      "name": "lua_rawset"
+    },
+    {
+      "va": "0x16020",
+      "type": "t",
+      "name": "aux_rawset"
+    },
+    {
+      "va": "0x16100",
+      "type": "T",
+      "name": "lua_rawsetp"
+    },
+    {
+      "va": "0x16130",
+      "type": "T",
+      "name": "lua_rawseti"
+    },
+    {
+      "va": "0x16210",
+      "type": "T",
+      "name": "lua_setmetatable"
+    },
+    {
+      "va": "0x16330",
+      "type": "T",
+      "name": "lua_setiuservalue"
+    },
+    {
+      "va": "0x16420",
+      "type": "T",
+      "name": "lua_callk"
+    },
+    {
+      "va": "0x16490",
+      "type": "T",
+      "name": "lua_pcallk"
+    },
+    {
+      "va": "0x16590",
+      "type": "t",
+      "name": "f_call"
+    },
+    {
+      "va": "0x165a0",
+      "type": "T",
+      "name": "lua_load"
+    },
+    {
+      "va": "0x16650",
+      "type": "T",
+      "name": "lua_dump"
+    },
+    {
+      "va": "0x16680",
+      "type": "T",
+      "name": "lua_status"
+    },
+    {
+      "va": "0x16690",
+      "type": "T",
+      "name": "lua_gc"
+    },
+    {
+      "va": "0x16a50",
+      "type": "T",
+      "name": "lua_error"
+    },
+    {
+      "va": "0x16a80",
+      "type": "T",
+      "name": "lua_next"
+    },
+    {
+      "va": "0x16b30",
+      "type": "T",
+      "name": "lua_toclose"
+    },
+    {
+      "va": "0x16b80",
+      "type": "T",
+      "name": "lua_concat"
+    },
+    {
+      "va": "0x16be0",
+      "type": "T",
+      "name": "lua_len"
+    },
+    {
+      "va": "0x16c70",
+      "type": "T",
+      "name": "lua_getallocf"
+    },
+    {
+      "va": "0x16c90",
+      "type": "T",
+      "name": "lua_setallocf"
+    },
+    {
+      "va": "0x16ca0",
+      "type": "T",
+      "name": "lua_setwarnf"
+    },
+    {
+      "va": "0x16cc0",
+      "type": "T",
+      "name": "lua_warning"
+    },
+    {
+      "va": "0x16cd0",
+      "type": "T",
+      "name": "lua_newuserdatauv"
+    },
+    {
+      "va": "0x16d20",
+      "type": "T",
+      "name": "lua_getupvalue"
+    },
+    {
+      "va": "0x16e30",
+      "type": "T",
+      "name": "lua_setupvalue"
+    },
+    {
+      "va": "0x16f70",
+      "type": "T",
+      "name": "lua_upvalueid"
+    },
+    {
+      "va": "0x170e0",
+      "type": "T",
+      "name": "lua_upvaluejoin"
+    },
+    {
+      "va": "0x17250",
+      "type": "T",
+      "name": "luaL_traceback"
+    },
+    {
+      "va": "0x17780",
+      "type": "T",
+      "name": "luaL_buffinit"
+    },
+    {
+      "va": "0x177a0",
+      "type": "T",
+      "name": "luaL_addstring"
+    },
+    {
+      "va": "0x177f0",
+      "type": "T",
+      "name": "luaL_prepbuffsize"
+    },
+    {
+      "va": "0x17800",
+      "type": "T",
+      "name": "luaL_addvalue"
+    },
+    {
+      "va": "0x17870",
+      "type": "T",
+      "name": "luaL_pushresult"
+    },
+    {
+      "va": "0x178d0",
+      "type": "T",
+      "name": "luaL_argerror"
+    },
+    {
+      "va": "0x179b0",
+      "type": "T",
+      "name": "luaL_error"
+    },
+    {
+      "va": "0x17ad0",
+      "type": "t",
+      "name": "pushglobalfuncname"
+    },
+    {
+      "va": "0x17be0",
+      "type": "T",
+      "name": "luaL_typeerror"
+    },
+    {
+      "va": "0x17cc0",
+      "type": "T",
+      "name": "luaL_getmetafield"
+    },
+    {
+      "va": "0x17d30",
+      "type": "T",
+      "name": "luaL_where"
+    },
+    {
+      "va": "0x17da0",
+      "type": "T",
+      "name": "luaL_fileresult"
+    },
+    {
+      "va": "0x17e40",
+      "type": "T",
+      "name": "luaL_execresult"
+    },
+    {
+      "va": "0x17f00",
+      "type": "T",
+      "name": "luaL_newmetatable"
+    },
+    {
+      "va": "0x17f90",
+      "type": "T",
+      "name": "luaL_setmetatable"
+    },
+    {
+      "va": "0x17fb0",
+      "type": "T",
+      "name": "luaL_testudata"
+    },
+    {
+      "va": "0x18030",
+      "type": "T",
+      "name": "luaL_checkudata"
+    },
+    {
+      "va": "0x180b0",
+      "type": "T",
+      "name": "luaL_checkoption"
+    },
+    {
+      "va": "0x18180",
+      "type": "T",
+      "name": "luaL_optlstring"
+    },
+    {
+      "va": "0x18200",
+      "type": "T",
+      "name": "luaL_checklstring"
+    },
+    {
+      "va": "0x18240",
+      "type": "T",
+      "name": "luaL_checkstack"
+    },
+    {
+      "va": "0x182a0",
+      "type": "T",
+      "name": "luaL_checktype"
+    },
+    {
+      "va": "0x182e0",
+      "type": "T",
+      "name": "luaL_checkany"
+    },
+    {
+      "va": "0x18320",
+      "type": "T",
+      "name": "luaL_checknumber"
+    },
+    {
+      "va": "0x18370",
+      "type": "T",
+      "name": "luaL_optnumber"
+    },
+    {
+      "va": "0x183e0",
+      "type": "T",
+      "name": "luaL_checkinteger"
+    },
+    {
+      "va": "0x18420",
+      "type": "t",
+      "name": "interror"
+    },
+    {
+      "va": "0x18470",
+      "type": "T",
+      "name": "luaL_optinteger"
+    },
+    {
+      "va": "0x184c0",
+      "type": "t",
+      "name": "prepbuffsize"
+    },
+    {
+      "va": "0x186a0",
+      "type": "T",
+      "name": "luaL_addlstring"
+    },
+    {
+      "va": "0x186e0",
+      "type": "T",
+      "name": "luaL_pushresultsize"
+    },
+    {
+      "va": "0x18740",
+      "type": "T",
+      "name": "luaL_buffinitsize"
+    },
+    {
+      "va": "0x18790",
+      "type": "T",
+      "name": "luaL_ref"
+    },
+    {
+      "va": "0x18870",
+      "type": "T",
+      "name": "luaL_unref"
+    },
+    {
+      "va": "0x188d0",
+      "type": "T",
+      "name": "luaL_loadfilex"
+    },
+    {
+      "va": "0x18ab0",
+      "type": "t",
+      "name": "errfile"
+    },
+    {
+      "va": "0x18b40",
+      "type": "t",
+      "name": "skipcomment"
+    },
+    {
+      "va": "0x18bd0",
+      "type": "t",
+      "name": "getF"
+    },
+    {
+      "va": "0x18c30",
+      "type": "T",
+      "name": "luaL_loadbufferx"
+    },
+    {
+      "va": "0x18c60",
+      "type": "t",
+      "name": "getS"
+    },
+    {
+      "va": "0x18c80",
+      "type": "T",
+      "name": "luaL_loadstring"
+    },
+    {
+      "va": "0x18cd0",
+      "type": "T",
+      "name": "luaL_callmeta"
+    },
+    {
+      "va": "0x18d80",
+      "type": "T",
+      "name": "luaL_len"
+    },
+    {
+      "va": "0x18de0",
+      "type": "T",
+      "name": "luaL_tolstring"
+    },
+    {
+      "va": "0x19010",
+      "type": "T",
+      "name": "luaL_setfuncs"
+    },
+    {
+      "va": "0x190f0",
+      "type": "T",
+      "name": "luaL_getsubtable"
+    },
+    {
+      "va": "0x19160",
+      "type": "T",
+      "name": "luaL_requiref"
+    },
+    {
+      "va": "0x192a0",
+      "type": "T",
+      "name": "luaL_addgsub"
+    },
+    {
+      "va": "0x193a0",
+      "type": "T",
+      "name": "luaL_gsub"
+    },
+    {
+      "va": "0x19470",
+      "type": "T",
+      "name": "luaL_newstate"
+    },
+    {
+      "va": "0x194b0",
+      "type": "t",
+      "name": "l_alloc"
+    },
+    {
+      "va": "0x194d0",
+      "type": "t",
+      "name": "warnfoff"
+    },
+    {
+      "va": "0x19540",
+      "type": "T",
+      "name": "luaL_checkversion_"
+    },
+    {
+      "va": "0x195b0",
+      "type": "t",
+      "name": "findfield"
+    },
+    {
+      "va": "0x196c0",
+      "type": "t",
+      "name": "boxgc"
+    },
+    {
+      "va": "0x19710",
+      "type": "t",
+      "name": "warnfon"
+    },
+    {
+      "va": "0x197d0",
+      "type": "t",
+      "name": "panic"
+    },
+    {
+      "va": "0x19830",
+      "type": "t",
+      "name": "warnfcont"
+    },
+    {
+      "va": "0x19890",
+      "type": "T",
+      "name": "luaopen_base"
+    },
+    {
+      "va": "0x19900",
+      "type": "t",
+      "name": "luaB_assert"
+    },
+    {
+      "va": "0x19970",
+      "type": "t",
+      "name": "luaB_collectgarbage"
+    },
+    {
+      "va": "0x19b60",
+      "type": "t",
+      "name": "luaB_dofile"
+    },
+    {
+      "va": "0x19bd0",
+      "type": "t",
+      "name": "luaB_error"
+    },
+    {
+      "va": "0x19c50",
+      "type": "t",
+      "name": "luaB_getmetatable"
+    },
+    {
+      "va": "0x19ca0",
+      "type": "t",
+      "name": "luaB_ipairs"
+    },
+    {
+      "va": "0x19ce0",
+      "type": "t",
+      "name": "luaB_loadfile"
+    },
+    {
+      "va": "0x19da0",
+      "type": "t",
+      "name": "luaB_load"
+    },
+    {
+      "va": "0x19ef0",
+      "type": "t",
+      "name": "luaB_next"
+    },
+    {
+      "va": "0x19f40",
+      "type": "t",
+      "name": "luaB_pairs"
+    },
+    {
+      "va": "0x19fc0",
+      "type": "t",
+      "name": "luaB_pcall"
+    },
+    {
+      "va": "0x1a040",
+      "type": "t",
+      "name": "luaB_print"
+    },
+    {
+      "va": "0x1a130",
+      "type": "t",
+      "name": "luaB_warn"
+    },
+    {
+      "va": "0x1a1f0",
+      "type": "t",
+      "name": "luaB_rawequal"
+    },
+    {
+      "va": "0x1a230",
+      "type": "t",
+      "name": "luaB_rawlen"
+    },
+    {
+      "va": "0x1a280",
+      "type": "t",
+      "name": "luaB_rawget"
+    },
+    {
+      "va": "0x1a2d0",
+      "type": "t",
+      "name": "luaB_rawset"
+    },
+    {
+      "va": "0x1a320",
+      "type": "t",
+      "name": "luaB_select"
+    },
+    {
+      "va": "0x1a3c0",
+      "type": "t",
+      "name": "luaB_setmetatable"
+    },
+    {
+      "va": "0x1a460",
+      "type": "t",
+      "name": "luaB_tonumber"
+    },
+    {
+      "va": "0x1a640",
+      "type": "t",
+      "name": "luaB_tostring"
+    },
+    {
+      "va": "0x1a670",
+      "type": "t",
+      "name": "luaB_type"
+    },
+    {
+      "va": "0x1a6c0",
+      "type": "t",
+      "name": "luaB_xpcall"
+    },
+    {
+      "va": "0x1a770",
+      "type": "t",
+      "name": "dofilecont"
+    },
+    {
+      "va": "0x1a780",
+      "type": "t",
+      "name": "ipairsaux"
+    },
+    {
+      "va": "0x1a7d0",
+      "type": "t",
+      "name": "generic_reader"
+    },
+    {
+      "va": "0x1a8a0",
+      "type": "t",
+      "name": "pairscont"
+    },
+    {
+      "va": "0x1a8b0",
+      "type": "t",
+      "name": "finishpcall"
+    },
+    {
+      "va": "0x1a8e0",
+      "type": "t",
+      "name": "luaK_semerror"
+    },
+    {
+      "va": "0x1a8f0",
+      "type": "t",
+      "name": "luaK_exp2const"
+    },
+    {
+      "va": "0x1a980",
+      "type": "t",
+      "name": "luaK_nil"
+    },
+    {
+      "va": "0x1aac0",
+      "type": "t",
+      "name": "luaK_codeABCk"
+    },
+    {
+      "va": "0x1ab50",
+      "type": "t",
+      "name": "luaK_concat"
+    },
+    {
+      "va": "0x1abe0",
+      "type": "t",
+      "name": "luaK_jump"
+    },
+    {
+      "va": "0x1ac50",
+      "type": "t",
+      "name": "luaK_ret"
+    },
+    {
+      "va": "0x1acf0",
+      "type": "t",
+      "name": "luaK_getlabel"
+    },
+    {
+      "va": "0x1ad00",
+      "type": "t",
+      "name": "luaK_patchlist"
+    },
+    {
+      "va": "0x1ad10",
+      "type": "t",
+      "name": "patchlistaux"
+    },
+    {
+      "va": "0x1ae60",
+      "type": "t",
+      "name": "luaK_patchtohere"
+    },
+    {
+      "va": "0x1ae80",
+      "type": "t",
+      "name": "luaK_code"
+    },
+    {
+      "va": "0x1aef0",
+      "type": "t",
+      "name": "savelineinfo"
+    },
+    {
+      "va": "0x1afd0",
+      "type": "t",
+      "name": "luaK_codeABx"
+    },
+    {
+      "va": "0x1b050",
+      "type": "t",
+      "name": "luaK_checkstack"
+    },
+    {
+      "va": "0x1b080",
+      "type": "t",
+      "name": "luaK_reserveregs"
+    },
+    {
+      "va": "0x1b0c0",
+      "type": "t",
+      "name": "luaK_int"
+    },
+    {
+      "va": "0x1b190",
+      "type": "t",
+      "name": "luaK_codek"
+    },
+    {
+      "va": "0x1b2c0",
+      "type": "t",
+      "name": "luaK_setreturns"
+    },
+    {
+      "va": "0x1b330",
+      "type": "t",
+      "name": "luaK_setoneret"
+    },
+    {
+      "va": "0x1b380",
+      "type": "t",
+      "name": "luaK_dischargevars"
+    },
+    {
+      "va": "0x1b5c0",
+      "type": "t",
+      "name": "luaK_exp2nextreg"
+    },
+    {
+      "va": "0x1b630",
+      "type": "t",
+      "name": "exp2reg"
+    },
+    {
+      "va": "0x1b980",
+      "type": "t",
+      "name": "luaK_exp2anyreg"
+    },
+    {
+      "va": "0x1b9f0",
+      "type": "t",
+      "name": "luaK_exp2anyregup"
+    },
+    {
+      "va": "0x1ba60",
+      "type": "t",
+      "name": "luaK_exp2val"
+    },
+    {
+      "va": "0x1bae0",
+      "type": "t",
+      "name": "luaK_storevar"
+    },
+    {
+      "va": "0x1bd10",
+      "type": "t",
+      "name": "luaK_self"
+    },
+    {
+      "va": "0x1be80",
+      "type": "t",
+      "name": "luaK_goiftrue"
+    },
+    {
+      "va": "0x1bfc0",
+      "type": "t",
+      "name": "jumponcond"
+    },
+    {
+      "va": "0x1c1e0",
+      "type": "t",
+      "name": "luaK_goiffalse"
+    },
+    {
+      "va": "0x1c2e0",
+      "type": "t",
+      "name": "luaK_indexed"
+    },
+    {
+      "va": "0x1c4c0",
+      "type": "t",
+      "name": "luaK_prefix"
+    },
+    {
+      "va": "0x1c8c0",
+      "type": "t",
+      "name": "constfolding"
+    },
+    {
+      "va": "0x1ca30",
+      "type": "t",
+      "name": "luaK_infix"
+    },
+    {
+      "va": "0x1cbb0",
+      "type": "t",
+      "name": "exp2RK"
+    },
+    {
+      "va": "0x1cc20",
+      "type": "t",
+      "name": "luaK_posfix"
+    },
+    {
+      "va": "0x1d9d0",
+      "type": "t",
+      "name": "finishbinexpneg"
+    },
+    {
+      "va": "0x1da60",
+      "type": "t",
+      "name": "codebinexpval"
+    },
+    {
+      "va": "0x1db00",
+      "type": "t",
+      "name": "luaK_fixline"
+    },
+    {
+      "va": "0x1db30",
+      "type": "t",
+      "name": "luaK_settablesize"
+    },
+    {
+      "va": "0x1dbb0",
+      "type": "t",
+      "name": "luaK_setlist"
+    },
+    {
+      "va": "0x1dcd0",
+      "type": "t",
+      "name": "luaK_finish"
+    },
+    {
+      "va": "0x1de20",
+      "type": "t",
+      "name": "addk"
+    },
+    {
+      "va": "0x1dfe0",
+      "type": "t",
+      "name": "discharge2reg"
+    },
+    {
+      "va": "0x1e260",
+      "type": "t",
+      "name": "luaK_exp2K"
+    },
+    {
+      "va": "0x1e3c0",
+      "type": "t",
+      "name": "finishbinexpval"
+    },
+    {
+      "va": "0x1e630",
+      "type": "T",
+      "name": "luaopen_coroutine"
+    },
+    {
+      "va": "0x1e670",
+      "type": "t",
+      "name": "luaB_cocreate"
+    },
+    {
+      "va": "0x1e6c0",
+      "type": "t",
+      "name": "luaB_coresume"
+    },
+    {
+      "va": "0x1e750",
+      "type": "t",
+      "name": "luaB_corunning"
+    },
+    {
+      "va": "0x1e770",
+      "type": "t",
+      "name": "luaB_costatus"
+    },
+    {
+      "va": "0x1e820",
+      "type": "t",
+      "name": "luaB_cowrap"
+    },
+    {
+      "va": "0x1e880",
+      "type": "t",
+      "name": "luaB_yield"
+    },
+    {
+      "va": "0x1e8a0",
+      "type": "t",
+      "name": "luaB_yieldable"
+    },
+    {
+      "va": "0x1e900",
+      "type": "t",
+      "name": "luaB_close"
+    },
+    {
+      "va": "0x1e9e0",
+      "type": "t",
+      "name": "auxresume"
+    },
+    {
+      "va": "0x1ea90",
+      "type": "t",
+      "name": "luaB_auxwrap"
+    },
+    {
+      "va": "0x1eb40",
+      "type": "T",
+      "name": "luaopen_debug"
+    },
+    {
+      "va": "0x1eb80",
+      "type": "t",
+      "name": "db_getuservalue"
+    },
+    {
+      "va": "0x1ebf0",
+      "type": "t",
+      "name": "db_gethook"
+    },
+    {
+      "va": "0x1ed70",
+      "type": "t",
+      "name": "db_getinfo"
+    },
+    {
+      "va": "0x1f210",
+      "type": "t",
+      "name": "db_getlocal"
+    },
+    {
+      "va": "0x1f360",
+      "type": "t",
+      "name": "db_getregistry"
+    },
+    {
+      "va": "0x1f380",
+      "type": "t",
+      "name": "db_getmetatable"
+    },
+    {
+      "va": "0x1f3b0",
+      "type": "t",
+      "name": "db_getupvalue"
+    },
+    {
+      "va": "0x1f420",
+      "type": "t",
+      "name": "db_upvaluejoin"
+    },
+    {
+      "va": "0x1f530",
+      "type": "t",
+      "name": "db_upvalueid"
+    },
+    {
+      "va": "0x1f590",
+      "type": "t",
+      "name": "db_setuservalue"
+    },
+    {
+      "va": "0x1f600",
+      "type": "t",
+      "name": "db_sethook"
+    },
+    {
+      "va": "0x1f7d0",
+      "type": "t",
+      "name": "db_setlocal"
+    },
+    {
+      "va": "0x1f900",
+      "type": "t",
+      "name": "db_setmetatable"
+    },
+    {
+      "va": "0x1f950",
+      "type": "t",
+      "name": "db_setupvalue"
+    },
+    {
+      "va": "0x1f9d0",
+      "type": "t",
+      "name": "db_traceback"
+    },
+    {
+      "va": "0x1fa70",
+      "type": "t",
+      "name": "db_setcstacklimit"
+    },
+    {
+      "va": "0x1faa0",
+      "type": "t",
+      "name": "hookf"
+    },
+    {
+      "va": "0x1fb30",
+      "type": "t",
+      "name": "db_debug"
+    },
+    {
+      "va": "0x1fc80",
+      "type": "t",
+      "name": "luaG_getfuncline"
+    },
+    {
+      "va": "0x1fda0",
+      "type": "T",
+      "name": "lua_sethook"
+    },
+    {
+      "va": "0x1fe00",
+      "type": "T",
+      "name": "lua_gethook"
+    },
+    {
+      "va": "0x1fe10",
+      "type": "T",
+      "name": "lua_gethookmask"
+    },
+    {
+      "va": "0x1fe20",
+      "type": "T",
+      "name": "lua_gethookcount"
+    },
+    {
+      "va": "0x1fe30",
+      "type": "T",
+      "name": "lua_getstack"
+    },
+    {
+      "va": "0x1fea0",
+      "type": "t",
+      "name": "luaG_findlocal"
+    },
+    {
+      "va": "0x1ff90",
+      "type": "T",
+      "name": "lua_getlocal"
+    },
+    {
+      "va": "0x200b0",
+      "type": "T",
+      "name": "lua_setlocal"
+    },
+    {
+      "va": "0x201a0",
+      "type": "T",
+      "name": "lua_getinfo"
+    },
+    {
+      "va": "0x20900",
+      "type": "t",
+      "name": "luaG_typeerror"
+    },
+    {
+      "va": "0x20930",
+      "type": "t",
+      "name": "typeerror"
+    },
+    {
+      "va": "0x20960",
+      "type": "t",
+      "name": "varinfo"
+    },
+    {
+      "va": "0x20a50",
+      "type": "t",
+      "name": "luaG_callerror"
+    },
+    {
+      "va": "0x20ab0",
+      "type": "t",
+      "name": "funcnamefromcall"
+    },
+    {
+      "va": "0x20bb0",
+      "type": "t",
+      "name": "luaG_forerror"
+    },
+    {
+      "va": "0x20be0",
+      "type": "t",
+      "name": "luaG_runerror"
+    },
+    {
+      "va": "0x20e70",
+      "type": "t",
+      "name": "luaG_concaterror"
+    },
+    {
+      "va": "0x20e90",
+      "type": "t",
+      "name": "luaG_opinterror"
+    },
+    {
+      "va": "0x20eb0",
+      "type": "t",
+      "name": "luaG_tointerror"
+    },
+    {
+      "va": "0x20f00",
+      "type": "t",
+      "name": "luaG_ordererror"
+    },
+    {
+      "va": "0x20f60",
+      "type": "t",
+      "name": "luaG_addinfo"
+    },
+    {
+      "va": "0x20fc0",
+      "type": "t",
+      "name": "luaG_errormsg"
+    },
+    {
+      "va": "0x21030",
+      "type": "t",
+      "name": "luaG_tracecall"
+    },
+    {
+      "va": "0x21080",
+      "type": "t",
+      "name": "luaG_traceexec"
+    },
+    {
+      "va": "0x215c0",
+      "type": "t",
+      "name": "getobjname"
+    },
+    {
+      "va": "0x217d0",
+      "type": "t",
+      "name": "basicgetobjname"
+    },
+    {
+      "va": "0x219f0",
+      "type": "t",
+      "name": "luaD_seterrorobj"
+    },
+    {
+      "va": "0x21a30",
+      "type": "t",
+      "name": "luaD_throw"
+    },
+    {
+      "va": "0x21ac0",
+      "type": "t",
+      "name": "luaD_rawrunprotected"
+    },
+    {
+      "va": "0x21b30",
+      "type": "t",
+      "name": "luaD_errerr"
+    },
+    {
+      "va": "0x21b70",
+      "type": "t",
+      "name": "luaD_reallocstack"
+    },
+    {
+      "va": "0x21d10",
+      "type": "t",
+      "name": "correctstack"
+    },
+    {
+      "va": "0x21d80",
+      "type": "t",
+      "name": "luaD_growstack"
+    },
+    {
+      "va": "0x21e10",
+      "type": "t",
+      "name": "luaD_shrinkstack"
+    },
+    {
+      "va": "0x21ea0",
+      "type": "t",
+      "name": "luaD_inctop"
+    },
+    {
+      "va": "0x21ee0",
+      "type": "t",
+      "name": "luaD_hook"
+    },
+    {
+      "va": "0x22000",
+      "type": "t",
+      "name": "luaD_hookcall"
+    },
+    {
+      "va": "0x22050",
+      "type": "t",
+      "name": "luaD_poscall"
+    },
+    {
+      "va": "0x222b0",
+      "type": "t",
+      "name": "rethook"
+    },
+    {
+      "va": "0x22360",
+      "type": "t",
+      "name": "luaD_pretailcall"
+    },
+    {
+      "va": "0x225d0",
+      "type": "t",
+      "name": "precallC"
+    },
+    {
+      "va": "0x226c0",
+      "type": "t",
+      "name": "tryfuncTM"
+    },
+    {
+      "va": "0x22780",
+      "type": "t",
+      "name": "luaD_precall"
+    },
+    {
+      "va": "0x22930",
+      "type": "t",
+      "name": "luaD_call"
+    },
+    {
+      "va": "0x229c0",
+      "type": "t",
+      "name": "luaD_callnoyield"
+    },
+    {
+      "va": "0x22a60",
+      "type": "T",
+      "name": "lua_resume"
+    },
+    {
+      "va": "0x22c60",
+      "type": "t",
+      "name": "resume"
+    },
+    {
+      "va": "0x22d60",
+      "type": "T",
+      "name": "lua_isyieldable"
+    },
+    {
+      "va": "0x22d70",
+      "type": "T",
+      "name": "lua_yieldk"
+    },
+    {
+      "va": "0x22de0",
+      "type": "t",
+      "name": "luaD_closeprotected"
+    },
+    {
+      "va": "0x22e70",
+      "type": "t",
+      "name": "closepaux"
+    },
+    {
+      "va": "0x22e80",
+      "type": "t",
+      "name": "luaD_pcall"
+    },
+    {
+      "va": "0x22f30",
+      "type": "t",
+      "name": "luaD_protectedparser"
+    },
+    {
+      "va": "0x230e0",
+      "type": "t",
+      "name": "f_parser"
+    },
+    {
+      "va": "0x231c0",
+      "type": "t",
+      "name": "unroll"
+    },
+    {
+      "va": "0x23300",
+      "type": "t",
+      "name": "luaU_dump"
+    },
+    {
+      "va": "0x23490",
+      "type": "t",
+      "name": "dumpFunction"
+    },
+    {
+      "va": "0x23ca0",
+      "type": "t",
+      "name": "dumpString"
+    },
+    {
+      "va": "0x23d70",
+      "type": "t",
+      "name": "luaF_newCclosure"
+    },
+    {
+      "va": "0x23d90",
+      "type": "t",
+      "name": "luaF_newLclosure"
+    },
+    {
+      "va": "0x23de0",
+      "type": "t",
+      "name": "luaF_initupvals"
+    },
+    {
+      "va": "0x23e60",
+      "type": "t",
+      "name": "luaF_findupval"
+    },
+    {
+      "va": "0x23f10",
+      "type": "t",
+      "name": "luaF_newtbcupval"
+    },
+    {
+      "va": "0x23fc0",
+      "type": "t",
+      "name": "luaF_unlinkupval"
+    },
+    {
+      "va": "0x23fe0",
+      "type": "t",
+      "name": "luaF_closeupval"
+    },
+    {
+      "va": "0x24070",
+      "type": "t",
+      "name": "luaF_close"
+    },
+    {
+      "va": "0x24220",
+      "type": "t",
+      "name": "luaF_newproto"
+    },
+    {
+      "va": "0x24260",
+      "type": "t",
+      "name": "luaF_freeproto"
+    },
+    {
+      "va": "0x24310",
+      "type": "t",
+      "name": "luaF_getlocalname"
+    },
+    {
+      "va": "0x24360",
+      "type": "t",
+      "name": "luaC_barrier_"
+    },
+    {
+      "va": "0x243c0",
+      "type": "t",
+      "name": "reallymarkobject"
+    },
+    {
+      "va": "0x24490",
+      "type": "t",
+      "name": "luaC_barrierback_"
+    },
+    {
+      "va": "0x24510",
+      "type": "t",
+      "name": "luaC_fix"
+    },
+    {
+      "va": "0x24540",
+      "type": "t",
+      "name": "luaC_newobjdt"
+    },
+    {
+      "va": "0x24590",
+      "type": "t",
+      "name": "luaC_newobj"
+    },
+    {
+      "va": "0x245d0",
+      "type": "t",
+      "name": "luaC_checkfinalizer"
+    },
+    {
+      "va": "0x24710",
+      "type": "t",
+      "name": "sweeptolive"
+    },
+    {
+      "va": "0x24790",
+      "type": "t",
+      "name": "luaC_changemode"
+    },
+    {
+      "va": "0x24870",
+      "type": "t",
+      "name": "entergen"
+    },
+    {
+      "va": "0x24910",
+      "type": "t",
+      "name": "luaC_freeallobjects"
+    },
+    {
+      "va": "0x24ac0",
+      "type": "t",
+      "name": "luaC_runtilstate"
+    },
+    {
+      "va": "0x24b00",
+      "type": "t",
+      "name": "singlestep"
+    },
+    {
+      "va": "0x25000",
+      "type": "t",
+      "name": "luaC_step"
+    },
+    {
+      "va": "0x25900",
+      "type": "t",
+      "name": "luaC_fullgc"
+    },
+    {
+      "va": "0x25b40",
+      "type": "t",
+      "name": "freeobj"
+    },
+    {
+      "va": "0x25c30",
+      "type": "t",
+      "name": "atomic"
+    },
+    {
+      "va": "0x26210",
+      "type": "t",
+      "name": "atomic2gen"
+    },
+    {
+      "va": "0x26450",
+      "type": "t",
+      "name": "markmt"
+    },
+    {
+      "va": "0x26550",
+      "type": "t",
+      "name": "clearbyvalues"
+    },
+    {
+      "va": "0x26720",
+      "type": "t",
+      "name": "propagatemark"
+    },
+    {
+      "va": "0x26f00",
+      "type": "t",
+      "name": "traverseephemeron"
+    },
+    {
+      "va": "0x271b0",
+      "type": "t",
+      "name": "finishgencycle"
+    },
+    {
+      "va": "0x272a0",
+      "type": "t",
+      "name": "correctgraylist"
+    },
+    {
+      "va": "0x27370",
+      "type": "t",
+      "name": "GCTM"
+    },
+    {
+      "va": "0x274b0",
+      "type": "t",
+      "name": "dothecall"
+    },
+    {
+      "va": "0x274c0",
+      "type": "T",
+      "name": "luaL_openlibs"
+    },
+    {
+      "va": "0x27660",
+      "type": "T",
+      "name": "luaopen_io"
+    },
+    {
+      "va": "0x27840",
+      "type": "t",
+      "name": "io_close"
+    },
+    {
+      "va": "0x278d0",
+      "type": "t",
+      "name": "io_flush"
+    },
+    {
+      "va": "0x27950",
+      "type": "t",
+      "name": "io_input"
+    },
+    {
+      "va": "0x27970",
+      "type": "t",
+      "name": "io_lines"
+    },
+    {
+      "va": "0x27a90",
+      "type": "t",
+      "name": "io_open"
+    },
+    {
+      "va": "0x27bc0",
+      "type": "t",
+      "name": "io_output"
+    },
+    {
+      "va": "0x27be0",
+      "type": "t",
+      "name": "io_popen"
+    },
+    {
+      "va": "0x27cc0",
+      "type": "t",
+      "name": "io_read"
+    },
+    {
+      "va": "0x27d30",
+      "type": "t",
+      "name": "io_tmpfile"
+    },
+    {
+      "va": "0x27db0",
+      "type": "t",
+      "name": "io_type"
+    },
+    {
+      "va": "0x27e10",
+      "type": "t",
+      "name": "io_write"
+    },
+    {
+      "va": "0x27e80",
+      "type": "t",
+      "name": "f_close"
+    },
+    {
+      "va": "0x27ef0",
+      "type": "t",
+      "name": "g_iofile"
+    },
+    {
+      "va": "0x27f90",
+      "type": "t",
+      "name": "opencheck"
+    },
+    {
+      "va": "0x28030",
+      "type": "t",
+      "name": "io_fclose"
+    },
+    {
+      "va": "0x28080",
+      "type": "t",
+      "name": "aux_lines"
+    },
+    {
+      "va": "0x28110",
+      "type": "t",
+      "name": "io_readline"
+    },
+    {
+      "va": "0x28280",
+      "type": "t",
+      "name": "g_read"
+    },
+    {
+      "va": "0x28810",
+      "type": "t",
+      "name": "read_line"
+    },
+    {
+      "va": "0x28940",
+      "type": "t",
+      "name": "io_pclose"
+    },
+    {
+      "va": "0x28980",
+      "type": "t",
+      "name": "g_write"
+    },
+    {
+      "va": "0x28a90",
+      "type": "t",
+      "name": "f_gc"
+    },
+    {
+      "va": "0x28af0",
+      "type": "t",
+      "name": "f_tostring"
+    },
+    {
+      "va": "0x28b40",
+      "type": "t",
+      "name": "f_read"
+    },
+    {
+      "va": "0x28b90",
+      "type": "t",
+      "name": "f_write"
+    },
+    {
+      "va": "0x28bf0",
+      "type": "t",
+      "name": "f_lines"
+    },
+    {
+      "va": "0x28c30",
+      "type": "t",
+      "name": "f_flush"
+    },
+    {
+      "va": "0x28ca0",
+      "type": "t",
+      "name": "f_seek"
+    },
+    {
+      "va": "0x28d70",
+      "type": "t",
+      "name": "f_setvbuf"
+    },
+    {
+      "va": "0x28e20",
+      "type": "t",
+      "name": "io_noclose"
+    },
+    {
+      "va": "0x28e60",
+      "type": "t",
+      "name": "luaX_init"
+    },
+    {
+      "va": "0x28ee0",
+      "type": "t",
+      "name": "luaX_token2str"
+    },
+    {
+      "va": "0x28f50",
+      "type": "t",
+      "name": "luaX_syntaxerror"
+    },
+    {
+      "va": "0x28f60",
+      "type": "t",
+      "name": "lexerror"
+    },
+    {
+      "va": "0x290b0",
+      "type": "t",
+      "name": "luaX_newstring"
+    },
+    {
+      "va": "0x29130",
+      "type": "t",
+      "name": "luaX_setinput"
+    },
+    {
+      "va": "0x291b0",
+      "type": "t",
+      "name": "luaX_next"
+    },
+    {
+      "va": "0x291f0",
+      "type": "t",
+      "name": "llex"
+    },
+    {
+      "va": "0x2a1f0",
+      "type": "t",
+      "name": "luaX_lookahead"
+    },
+    {
+      "va": "0x2a210",
+      "type": "t",
+      "name": "save"
+    },
+    {
+      "va": "0x2a280",
+      "type": "t",
+      "name": "inclinenumber"
+    },
+    {
+      "va": "0x2a310",
+      "type": "t",
+      "name": "skip_sep"
+    },
+    {
+      "va": "0x2a470",
+      "type": "t",
+      "name": "read_long_string"
+    },
+    {
+      "va": "0x2a780",
+      "type": "t",
+      "name": "check_next1"
+    },
+    {
+      "va": "0x2a7c0",
+      "type": "t",
+      "name": "read_numeral"
+    },
+    {
+      "va": "0x2aa90",
+      "type": "t",
+      "name": "gethexa"
+    },
+    {
+      "va": "0x2ab90",
+      "type": "t",
+      "name": "check_next2"
+    },
+    {
+      "va": "0x2ac50",
+      "type": "T",
+      "name": "luaopen_math"
+    },
+    {
+      "va": "0x2ad80",
+      "type": "t",
+      "name": "math_abs"
+    },
+    {
+      "va": "0x2add0",
+      "type": "t",
+      "name": "math_acos"
+    },
+    {
+      "va": "0x2ae00",
+      "type": "t",
+      "name": "math_asin"
+    },
+    {
+      "va": "0x2ae30",
+      "type": "t",
+      "name": "math_atan"
+    },
+    {
+      "va": "0x2ae80",
+      "type": "t",
+      "name": "math_ceil"
+    },
+    {
+      "va": "0x2aef0",
+      "type": "t",
+      "name": "math_cos"
+    },
+    {
+      "va": "0x2af20",
+      "type": "t",
+      "name": "math_deg"
+    },
+    {
+      "va": "0x2af50",
+      "type": "t",
+      "name": "math_exp"
+    },
+    {
+      "va": "0x2af80",
+      "type": "t",
+      "name": "math_toint"
+    },
+    {
+      "va": "0x2afd0",
+      "type": "t",
+      "name": "math_floor"
+    },
+    {
+      "va": "0x2b040",
+      "type": "t",
+      "name": "math_fmod"
+    },
+    {
+      "va": "0x2b120",
+      "type": "t",
+      "name": "math_ult"
+    },
+    {
+      "va": "0x2b160",
+      "type": "t",
+      "name": "math_log"
+    },
+    {
+      "va": "0x2b210",
+      "type": "t",
+      "name": "math_max"
+    },
+    {
+      "va": "0x2b2b0",
+      "type": "t",
+      "name": "math_min"
+    },
+    {
+      "va": "0x2b350",
+      "type": "t",
+      "name": "math_modf"
+    },
+    {
+      "va": "0x2b400",
+      "type": "t",
+      "name": "math_rad"
+    },
+    {
+      "va": "0x2b430",
+      "type": "t",
+      "name": "math_sin"
+    },
+    {
+      "va": "0x2b460",
+      "type": "t",
+      "name": "math_sqrt"
+    },
+    {
+      "va": "0x2b490",
+      "type": "t",
+      "name": "math_tan"
+    },
+    {
+      "va": "0x2b4c0",
+      "type": "t",
+      "name": "math_type"
+    },
+    {
+      "va": "0x2b520",
+      "type": "t",
+      "name": "setseed"
+    },
+    {
+      "va": "0x2b700",
+      "type": "t",
+      "name": "math_random"
+    },
+    {
+      "va": "0x2b8e0",
+      "type": "t",
+      "name": "math_randomseed"
+    },
+    {
+      "va": "0x2b960",
+      "type": "t",
+      "name": "luaM_growaux_"
+    },
+    {
+      "va": "0x2ba50",
+      "type": "t",
+      "name": "luaM_saferealloc_"
+    },
+    {
+      "va": "0x2bad0",
+      "type": "t",
+      "name": "luaM_shrinkvector_"
+    },
+    {
+      "va": "0x2bb70",
+      "type": "t",
+      "name": "luaM_toobig"
+    },
+    {
+      "va": "0x2bb80",
+      "type": "t",
+      "name": "luaM_free_"
+    },
+    {
+      "va": "0x2bba0",
+      "type": "t",
+      "name": "luaM_realloc_"
+    },
+    {
+      "va": "0x2bc00",
+      "type": "t",
+      "name": "tryagain"
+    },
+    {
+      "va": "0x2bc60",
+      "type": "t",
+      "name": "luaM_malloc_"
+    },
+    {
+      "va": "0x2bcd0",
+      "type": "T",
+      "name": "luaopen_package"
+    },
+    {
+      "va": "0x2bf40",
+      "type": "t",
+      "name": "setpath"
+    },
+    {
+      "va": "0x2c100",
+      "type": "t",
+      "name": "gctm"
+    },
+    {
+      "va": "0x2c170",
+      "type": "t",
+      "name": "ll_loadlib"
+    },
+    {
+      "va": "0x2c200",
+      "type": "t",
+      "name": "ll_searchpath"
+    },
+    {
+      "va": "0x2c2b0",
+      "type": "t",
+      "name": "lookforfunc"
+    },
+    {
+      "va": "0x2c410",
+      "type": "t",
+      "name": "searchpath"
+    },
+    {
+      "va": "0x2c5b0",
+      "type": "t",
+      "name": "searcher_preload"
+    },
+    {
+      "va": "0x2c630",
+      "type": "t",
+      "name": "searcher_Lua"
+    },
+    {
+      "va": "0x2c730",
+      "type": "t",
+      "name": "searcher_C"
+    },
+    {
+      "va": "0x2c830",
+      "type": "t",
+      "name": "searcher_Croot"
+    },
+    {
+      "va": "0x2c9a0",
+      "type": "t",
+      "name": "loadfunc"
+    },
+    {
+      "va": "0x2ca60",
+      "type": "t",
+      "name": "ll_require"
+    },
+    {
+      "va": "0x2cce0",
+      "type": "t",
+      "name": "luaO_ceillog2"
+    },
+    {
+      "va": "0x2cd20",
+      "type": "t",
+      "name": "luaO_rawarith"
+    },
+    {
+      "va": "0x2cf30",
+      "type": "t",
+      "name": "intarith"
+    },
+    {
+      "va": "0x2cfb0",
+      "type": "t",
+      "name": "luaO_arith"
+    },
+    {
+      "va": "0x2d000",
+      "type": "t",
+      "name": "luaO_hexavalue"
+    },
+    {
+      "va": "0x2d020",
+      "type": "t",
+      "name": "luaO_str2num"
+    },
+    {
+      "va": "0x2d290",
+      "type": "t",
+      "name": "luaO_utf8esc"
+    },
+    {
+      "va": "0x2d310",
+      "type": "t",
+      "name": "luaO_tostring"
+    },
+    {
+      "va": "0x2d3c0",
+      "type": "t",
+      "name": "luaO_pushvfstring"
+    },
+    {
+      "va": "0x2d8d0",
+      "type": "t",
+      "name": "addstr2buff"
+    },
+    {
+      "va": "0x2da20",
+      "type": "t",
+      "name": "addnum2buff"
+    },
+    {
+      "va": "0x2db10",
+      "type": "t",
+      "name": "luaO_pushfstring"
+    },
+    {
+      "va": "0x2dba0",
+      "type": "t",
+      "name": "luaO_chunkid"
+    },
+    {
+      "va": "0x2dcd0",
+      "type": "T",
+      "name": "luaopen_os"
+    },
+    {
+      "va": "0x2dd10",
+      "type": "t",
+      "name": "os_clock"
+    },
+    {
+      "va": "0x2dd40",
+      "type": "t",
+      "name": "os_date"
+    },
+    {
+      "va": "0x2dfb0",
+      "type": "t",
+      "name": "os_difftime"
+    },
+    {
+      "va": "0x2e000",
+      "type": "t",
+      "name": "os_execute"
+    },
+    {
+      "va": "0x2e060",
+      "type": "t",
+      "name": "os_exit"
+    },
+    {
+      "va": "0x2e0d0",
+      "type": "t",
+      "name": "os_getenv"
+    },
+    {
+      "va": "0x2e100",
+      "type": "t",
+      "name": "os_remove"
+    },
+    {
+      "va": "0x2e150",
+      "type": "t",
+      "name": "os_rename"
+    },
+    {
+      "va": "0x2e1b0",
+      "type": "t",
+      "name": "os_setlocale"
+    },
+    {
+      "va": "0x2e210",
+      "type": "t",
+      "name": "os_time"
+    },
+    {
+      "va": "0x2e390",
+      "type": "t",
+      "name": "os_tmpname"
+    },
+    {
+      "va": "0x2e3e0",
+      "type": "t",
+      "name": "setallfields"
+    },
+    {
+      "va": "0x2e530",
+      "type": "t",
+      "name": "getfield"
+    },
+    {
+      "va": "0x2e5f0",
+      "type": "t",
+      "name": "luaY_nvarstack"
+    },
+    {
+      "va": "0x2e640",
+      "type": "t",
+      "name": "luaY_parser"
+    },
+    {
+      "va": "0x2ea80",
+      "type": "t",
+      "name": "close_func"
+    },
+    {
+      "va": "0x2ec10",
+      "type": "t",
+      "name": "errorlimit"
+    },
+    {
+      "va": "0x2ec80",
+      "type": "t",
+      "name": "statement"
+    },
+    {
+      "va": "0x307b0",
+      "type": "t",
+      "name": "check_match"
+    },
+    {
+      "va": "0x30820",
+      "type": "t",
+      "name": "leaveblock"
+    },
+    {
+      "va": "0x30a50",
+      "type": "t",
+      "name": "subexpr"
+    },
+    {
+      "va": "0x30de0",
+      "type": "t",
+      "name": "constructor"
+    },
+    {
+      "va": "0x31020",
+      "type": "t",
+      "name": "body"
+    },
+    {
+      "va": "0x314b0",
+      "type": "t",
+      "name": "suffixedexp"
+    },
+    {
+      "va": "0x316a0",
+      "type": "t",
+      "name": "recfield"
+    },
+    {
+      "va": "0x317b0",
+      "type": "t",
+      "name": "adjustlocalvars"
+    },
+    {
+      "va": "0x319c0",
+      "type": "t",
+      "name": "funcargs"
+    },
+    {
+      "va": "0x31b50",
+      "type": "t",
+      "name": "singlevar"
+    },
+    {
+      "va": "0x31bf0",
+      "type": "t",
+      "name": "singlevaraux"
+    },
+    {
+      "va": "0x31ef0",
+      "type": "t",
+      "name": "explist"
+    },
+    {
+      "va": "0x31f50",
+      "type": "t",
+      "name": "createlabel"
+    },
+    {
+      "va": "0x32170",
+      "type": "t",
+      "name": "undefgoto"
+    },
+    {
+      "va": "0x321e0",
+      "type": "t",
+      "name": "jumpscopeerror"
+    },
+    {
+      "va": "0x32240",
+      "type": "t",
+      "name": "error_expected"
+    },
+    {
+      "va": "0x32270",
+      "type": "t",
+      "name": "forbody"
+    },
+    {
+      "va": "0x324c0",
+      "type": "t",
+      "name": "restassign"
+    },
+    {
+      "va": "0x327f0",
+      "type": "t",
+      "name": "luaE_setdebt"
+    },
+    {
+      "va": "0x32820",
+      "type": "T",
+      "name": "lua_setcstacklimit"
+    },
+    {
+      "va": "0x32830",
+      "type": "t",
+      "name": "luaE_extendCI"
+    },
+    {
+      "va": "0x32870",
+      "type": "t",
+      "name": "luaE_shrinkCI"
+    },
+    {
+      "va": "0x328d0",
+      "type": "t",
+      "name": "luaE_checkcstack"
+    },
+    {
+      "va": "0x32900",
+      "type": "t",
+      "name": "luaE_incCstack"
+    },
+    {
+      "va": "0x32920",
+      "type": "T",
+      "name": "lua_newthread"
+    },
+    {
+      "va": "0x32ad0",
+      "type": "t",
+      "name": "luaE_freethread"
+    },
+    {
+      "va": "0x32b80",
+      "type": "t",
+      "name": "luaE_resetthread"
+    },
+    {
+      "va": "0x32c20",
+      "type": "T",
+      "name": "lua_closethread"
+    },
+    {
+      "va": "0x32ce0",
+      "type": "T",
+      "name": "lua_resetthread"
+    },
+    {
+      "va": "0x32d90",
+      "type": "T",
+      "name": "lua_newstate"
+    },
+    {
+      "va": "0x32fa0",
+      "type": "t",
+      "name": "f_luaopen"
+    },
+    {
+      "va": "0x330e0",
+      "type": "t",
+      "name": "close_state"
+    },
+    {
+      "va": "0x331e0",
+      "type": "T",
+      "name": "lua_close"
+    },
+    {
+      "va": "0x331f0",
+      "type": "t",
+      "name": "luaE_warning"
+    },
+    {
+      "va": "0x33210",
+      "type": "t",
+      "name": "luaE_warnerror"
+    },
+    {
+      "va": "0x33300",
+      "type": "t",
+      "name": "luaS_eqlngstr"
+    },
+    {
+      "va": "0x33340",
+      "type": "t",
+      "name": "luaS_hash"
+    },
+    {
+      "va": "0x333d0",
+      "type": "t",
+      "name": "luaS_hashlongstr"
+    },
+    {
+      "va": "0x33460",
+      "type": "t",
+      "name": "luaS_resize"
+    },
+    {
+      "va": "0x335b0",
+      "type": "t",
+      "name": "tablerehash"
+    },
+    {
+      "va": "0x33640",
+      "type": "t",
+      "name": "luaS_clearcache"
+    },
+    {
+      "va": "0x336a0",
+      "type": "t",
+      "name": "luaS_init"
+    },
+    {
+      "va": "0x33750",
+      "type": "t",
+      "name": "luaS_newlstr"
+    },
+    {
+      "va": "0x339c0",
+      "type": "t",
+      "name": "luaS_createlngstrobj"
+    },
+    {
+      "va": "0x33a00",
+      "type": "t",
+      "name": "luaS_remove"
+    },
+    {
+      "va": "0x33a40",
+      "type": "t",
+      "name": "luaS_new"
+    },
+    {
+      "va": "0x33af0",
+      "type": "t",
+      "name": "luaS_newudata"
+    },
+    {
+      "va": "0x33bd0",
+      "type": "T",
+      "name": "luaopen_string"
+    },
+    {
+      "va": "0x33ca0",
+      "type": "t",
+      "name": "str_byte"
+    },
+    {
+      "va": "0x33da0",
+      "type": "t",
+      "name": "str_char"
+    },
+    {
+      "va": "0x33e40",
+      "type": "t",
+      "name": "str_dump"
+    },
+    {
+      "va": "0x33ed0",
+      "type": "t",
+      "name": "str_find"
+    },
+    {
+      "va": "0x33ee0",
+      "type": "t",
+      "name": "str_format"
+    },
+    {
+      "va": "0x349a0",
+      "type": "t",
+      "name": "gmatch"
+    },
+    {
+      "va": "0x34aa0",
+      "type": "t",
+      "name": "str_gsub"
+    },
+    {
+      "va": "0x350e0",
+      "type": "t",
+      "name": "str_len"
+    },
+    {
+      "va": "0x35110",
+      "type": "t",
+      "name": "str_lower"
+    },
+    {
+      "va": "0x351a0",
+      "type": "t",
+      "name": "str_match"
+    },
+    {
+      "va": "0x351b0",
+      "type": "t",
+      "name": "str_rep"
+    },
+    {
+      "va": "0x35310",
+      "type": "t",
+      "name": "str_reverse"
+    },
+    {
+      "va": "0x35390",
+      "type": "t",
+      "name": "str_sub"
+    },
+    {
+      "va": "0x35460",
+      "type": "t",
+      "name": "str_upper"
+    },
+    {
+      "va": "0x354f0",
+      "type": "t",
+      "name": "str_pack"
+    },
+    {
+      "va": "0x35c40",
+      "type": "t",
+      "name": "str_packsize"
+    },
+    {
+      "va": "0x35d40",
+      "type": "t",
+      "name": "str_unpack"
+    },
+    {
+      "va": "0x36400",
+      "type": "t",
+      "name": "writer"
+    },
+    {
+      "va": "0x36440",
+      "type": "t",
+      "name": "str_find_aux"
+    },
+    {
+      "va": "0x36790",
+      "type": "t",
+      "name": "match"
+    },
+    {
+      "va": "0x36e90",
+      "type": "t",
+      "name": "singlematch"
+    },
+    {
+      "va": "0x36f80",
+      "type": "t",
+      "name": "match_class"
+    },
+    {
+      "va": "0x37040",
+      "type": "t",
+      "name": "push_onecapture"
+    },
+    {
+      "va": "0x37110",
+      "type": "t",
+      "name": "gmatch_aux"
+    },
+    {
+      "va": "0x371f0",
+      "type": "t",
+      "name": "getdetails"
+    },
+    {
+      "va": "0x372d0",
+      "type": "t",
+      "name": "getoption"
+    },
+    {
+      "va": "0x37630",
+      "type": "t",
+      "name": "arith_add"
+    },
+    {
+      "va": "0x37650",
+      "type": "t",
+      "name": "arith_sub"
+    },
+    {
+      "va": "0x37670",
+      "type": "t",
+      "name": "arith_mul"
+    },
+    {
+      "va": "0x37690",
+      "type": "t",
+      "name": "arith_mod"
+    },
+    {
+      "va": "0x376b0",
+      "type": "t",
+      "name": "arith_pow"
+    },
+    {
+      "va": "0x376d0",
+      "type": "t",
+      "name": "arith_div"
+    },
+    {
+      "va": "0x376f0",
+      "type": "t",
+      "name": "arith_idiv"
+    },
+    {
+      "va": "0x37710",
+      "type": "t",
+      "name": "arith_unm"
+    },
+    {
+      "va": "0x37730",
+      "type": "t",
+      "name": "arith"
+    },
+    {
+      "va": "0x378a0",
+      "type": "t",
+      "name": "luaH_realasize"
+    },
+    {
+      "va": "0x378e0",
+      "type": "t",
+      "name": "luaH_next"
+    },
+    {
+      "va": "0x37a60",
+      "type": "t",
+      "name": "luaH_resize"
+    },
+    {
+      "va": "0x37f30",
+      "type": "t",
+      "name": "luaH_setint"
+    },
+    {
+      "va": "0x38050",
+      "type": "t",
+      "name": "freehash"
+    },
+    {
+      "va": "0x38080",
+      "type": "t",
+      "name": "luaH_resizearray"
+    },
+    {
+      "va": "0x380a0",
+      "type": "t",
+      "name": "luaH_new"
+    },
+    {
+      "va": "0x380e0",
+      "type": "t",
+      "name": "luaH_free"
+    },
+    {
+      "va": "0x38170",
+      "type": "t",
+      "name": "luaH_getint"
+    },
+    {
+      "va": "0x38230",
+      "type": "t",
+      "name": "luaH_getshortstr"
+    },
+    {
+      "va": "0x38290",
+      "type": "t",
+      "name": "luaH_getstr"
+    },
+    {
+      "va": "0x38320",
+      "type": "t",
+      "name": "getgeneric"
+    },
+    {
+      "va": "0x383e0",
+      "type": "t",
+      "name": "luaH_get"
+    },
+    {
+      "va": "0x38620",
+      "type": "t",
+      "name": "luaH_finishset"
+    },
+    {
+      "va": "0x38640",
+      "type": "t",
+      "name": "luaH_newkey"
+    },
+    {
+      "va": "0x38b40",
+      "type": "t",
+      "name": "luaH_set"
+    },
+    {
+      "va": "0x38ba0",
+      "type": "t",
+      "name": "luaH_getn"
+    },
+    {
+      "va": "0x39110",
+      "type": "t",
+      "name": "mainpositionTV"
+    },
+    {
+      "va": "0x39280",
+      "type": "T",
+      "name": "luaopen_table"
+    },
+    {
+      "va": "0x392c0",
+      "type": "t",
+      "name": "tconcat"
+    },
+    {
+      "va": "0x39450",
+      "type": "t",
+      "name": "tinsert"
+    },
+    {
+      "va": "0x39540",
+      "type": "t",
+      "name": "tpack"
+    },
+    {
+      "va": "0x395d0",
+      "type": "t",
+      "name": "tunpack"
+    },
+    {
+      "va": "0x39690",
+      "type": "t",
+      "name": "tremove"
+    },
+    {
+      "va": "0x39780",
+      "type": "t",
+      "name": "tmove"
+    },
+    {
+      "va": "0x39950",
+      "type": "t",
+      "name": "sort"
+    },
+    {
+      "va": "0x399f0",
+      "type": "t",
+      "name": "checktab"
+    },
+    {
+      "va": "0x39ae0",
+      "type": "t",
+      "name": "auxsort"
+    },
+    {
+      "va": "0x39f00",
+      "type": "t",
+      "name": "sort_comp"
+    },
+    {
+      "va": "0x39fa0",
+      "type": "t",
+      "name": "luaT_init"
+    },
+    {
+      "va": "0x3a000",
+      "type": "t",
+      "name": "luaT_gettm"
+    },
+    {
+      "va": "0x3a030",
+      "type": "t",
+      "name": "luaT_gettmbyobj"
+    },
+    {
+      "va": "0x3a090",
+      "type": "t",
+      "name": "luaT_objtypename"
+    },
+    {
+      "va": "0x3a110",
+      "type": "t",
+      "name": "luaT_callTM"
+    },
+    {
+      "va": "0x3a170",
+      "type": "t",
+      "name": "luaT_callTMres"
+    },
+    {
+      "va": "0x3a210",
+      "type": "t",
+      "name": "luaT_trybinTM"
+    },
+    {
+      "va": "0x3a290",
+      "type": "t",
+      "name": "callbinTM"
+    },
+    {
+      "va": "0x3a410",
+      "type": "t",
+      "name": "luaT_tryconcatTM"
+    },
+    {
+      "va": "0x3a450",
+      "type": "t",
+      "name": "luaT_trybinassocTM"
+    },
+    {
+      "va": "0x3a550",
+      "type": "t",
+      "name": "luaT_trybiniTM"
+    },
+    {
+      "va": "0x3a570",
+      "type": "t",
+      "name": "luaT_callorderTM"
+    },
+    {
+      "va": "0x3a5c0",
+      "type": "t",
+      "name": "luaT_callorderiTM"
+    },
+    {
+      "va": "0x3a650",
+      "type": "t",
+      "name": "luaT_adjustvarargs"
+    },
+    {
+      "va": "0x3a7b0",
+      "type": "t",
+      "name": "luaT_getvarargs"
+    },
+    {
+      "va": "0x3a950",
+      "type": "T",
+      "name": "main"
+    },
+    {
+      "va": "0x3aa40",
+      "type": "t",
+      "name": "pmain"
+    },
+    {
+      "va": "0x3b110",
+      "type": "t",
+      "name": "doREPL"
+    },
+    {
+      "va": "0x3b4a0",
+      "type": "t",
+      "name": "dostring"
+    },
+    {
+      "va": "0x3b530",
+      "type": "t",
+      "name": "docall"
+    },
+    {
+      "va": "0x3b620",
+      "type": "t",
+      "name": "msghandler"
+    },
+    {
+      "va": "0x3b6b0",
+      "type": "t",
+      "name": "laction"
+    },
+    {
+      "va": "0x3b710",
+      "type": "t",
+      "name": "lstop"
+    },
+    {
+      "va": "0x3b740",
+      "type": "t",
+      "name": "pushline"
+    },
+    {
+      "va": "0x3b870",
+      "type": "t",
+      "name": "l_message"
+    },
+    {
+      "va": "0x3b8d0",
+      "type": "t",
+      "name": "print_usage"
+    },
+    {
+      "va": "0x3b960",
+      "type": "t",
+      "name": "luaU_undump"
+    },
+    {
+      "va": "0x3bc80",
+      "type": "t",
+      "name": "loadFunction"
+    },
+    {
+      "va": "0x3c7c0",
+      "type": "t",
+      "name": "error"
+    },
+    {
+      "va": "0x3c7f0",
+      "type": "t",
+      "name": "loadStringN"
+    },
+    {
+      "va": "0x3c950",
+      "type": "T",
+      "name": "luaopen_utf8"
+    },
+    {
+      "va": "0x3c9c0",
+      "type": "t",
+      "name": "byteoffset"
+    },
+    {
+      "va": "0x3cb60",
+      "type": "t",
+      "name": "codepoint"
+    },
+    {
+      "va": "0x3cd90",
+      "type": "t",
+      "name": "utfchar"
+    },
+    {
+      "va": "0x3ceb0",
+      "type": "t",
+      "name": "utflen"
+    },
+    {
+      "va": "0x3d0f0",
+      "type": "t",
+      "name": "iter_codes"
+    },
+    {
+      "va": "0x3d170",
+      "type": "t",
+      "name": "iter_auxlax"
+    },
+    {
+      "va": "0x3d180",
+      "type": "t",
+      "name": "iter_auxstrict"
+    },
+    {
+      "va": "0x3d190",
+      "type": "t",
+      "name": "iter_aux"
+    },
+    {
+      "va": "0x3d310",
+      "type": "t",
+      "name": "luaV_tonumber_"
+    },
+    {
+      "va": "0x3d3a0",
+      "type": "t",
+      "name": "luaV_flttointeger"
+    },
+    {
+      "va": "0x3d410",
+      "type": "t",
+      "name": "luaV_tointegerns"
+    },
+    {
+      "va": "0x3d4a0",
+      "type": "t",
+      "name": "luaV_tointeger"
+    },
+    {
+      "va": "0x3d590",
+      "type": "t",
+      "name": "luaV_finishget"
+    },
+    {
+      "va": "0x3d6c0",
+      "type": "t",
+      "name": "luaV_finishset"
+    },
+    {
+      "va": "0x3d890",
+      "type": "t",
+      "name": "luaV_lessthan"
+    },
+    {
+      "va": "0x3d9f0",
+      "type": "t",
+      "name": "lessthanothers"
+    },
+    {
+      "va": "0x3dac0",
+      "type": "t",
+      "name": "luaV_lessequal"
+    },
+    {
+      "va": "0x3dc30",
+      "type": "t",
+      "name": "lessequalothers"
+    },
+    {
+      "va": "0x3dd10",
+      "type": "t",
+      "name": "luaV_equalobj"
+    },
+    {
+      "va": "0x3dfb0",
+      "type": "t",
+      "name": "luaV_concat"
+    },
+    {
+      "va": "0x3e2c0",
+      "type": "t",
+      "name": "luaV_objlen"
+    },
+    {
+      "va": "0x3e390",
+      "type": "t",
+      "name": "luaV_idiv"
+    },
+    {
+      "va": "0x3e3f0",
+      "type": "t",
+      "name": "luaV_mod"
+    },
+    {
+      "va": "0x3e450",
+      "type": "t",
+      "name": "luaV_modf"
+    },
+    {
+      "va": "0x3e490",
+      "type": "t",
+      "name": "luaV_shiftl"
+    },
+    {
+      "va": "0x3e4c0",
+      "type": "t",
+      "name": "luaV_finishOp"
+    },
+    {
+      "va": "0x3e5c0",
+      "type": "t",
+      "name": "luaV_execute"
+    },
+    {
+      "va": "0x422c0",
+      "type": "t",
+      "name": "luaZ_fill"
+    },
+    {
+      "va": "0x42310",
+      "type": "t",
+      "name": "luaZ_init"
+    },
+    {
+      "va": "0x42330",
+      "type": "t",
+      "name": "luaZ_read"
+    },
+    {
+      "va": "0x423d0",
+      "type": "T",
+      "name": "_init"
+    },
+    {
+      "va": "0x423d3",
+      "type": "T",
+      "name": "_fini"
+    }
+  ],
+  "elf-aarch64-lua-debug": [
+    {
+      "va": "0x21934",
+      "type": "T",
+      "name": "_start"
+    },
+    {
+      "va": "0x21950",
+      "type": "t",
+      "name": "_start_c"
+    },
+    {
+      "va": "0x2197c",
+      "type": "T",
+      "name": "lua_checkstack"
+    },
+    {
+      "va": "0x219e4",
+      "type": "T",
+      "name": "lua_xmove"
+    },
+    {
+      "va": "0x21a40",
+      "type": "T",
+      "name": "lua_atpanic"
+    },
+    {
+      "va": "0x21a50",
+      "type": "T",
+      "name": "lua_version"
+    },
+    {
+      "va": "0x21a60",
+      "type": "T",
+      "name": "lua_absindex"
+    },
+    {
+      "va": "0x21a94",
+      "type": "T",
+      "name": "lua_gettop"
+    },
+    {
+      "va": "0x21ab0",
+      "type": "T",
+      "name": "lua_settop"
+    },
+    {
+      "va": "0x21b54",
+      "type": "T",
+      "name": "lua_closeslot"
+    },
+    {
+      "va": "0x21b94",
+      "type": "T",
+      "name": "lua_rotate"
+    },
+    {
+      "va": "0x21c84",
+      "type": "T",
+      "name": "lua_copy"
+    },
+    {
+      "va": "0x21e10",
+      "type": "T",
+      "name": "lua_pushvalue"
+    },
+    {
+      "va": "0x21ebc",
+      "type": "T",
+      "name": "lua_type"
+    },
+    {
+      "va": "0x21f7c",
+      "type": "T",
+      "name": "lua_typename"
+    },
+    {
+      "va": "0x21f90",
+      "type": "T",
+      "name": "lua_iscfunction"
+    },
+    {
+      "va": "0x22038",
+      "type": "T",
+      "name": "lua_isinteger"
+    },
+    {
+      "va": "0x220d8",
+      "type": "T",
+      "name": "lua_isnumber"
+    },
+    {
+      "va": "0x221a0",
+      "type": "T",
+      "name": "lua_isstring"
+    },
+    {
+      "va": "0x22248",
+      "type": "T",
+      "name": "lua_isuserdata"
+    },
+    {
+      "va": "0x222ec",
+      "type": "T",
+      "name": "lua_rawequal"
+    },
+    {
+      "va": "0x22464",
+      "type": "T",
+      "name": "lua_arith"
+    },
+    {
+      "va": "0x224cc",
+      "type": "T",
+      "name": "lua_compare"
+    },
+    {
+      "va": "0x2265c",
+      "type": "T",
+      "name": "lua_stringtonumber"
+    },
+    {
+      "va": "0x22698",
+      "type": "T",
+      "name": "lua_tonumberx"
+    },
+    {
+      "va": "0x22780",
+      "type": "T",
+      "name": "lua_tointegerx"
+    },
+    {
+      "va": "0x22870",
+      "type": "T",
+      "name": "lua_toboolean"
+    },
+    {
+      "va": "0x22914",
+      "type": "T",
+      "name": "lua_tolstring"
+    },
+    {
+      "va": "0x22ae4",
+      "type": "T",
+      "name": "lua_rawlen"
+    },
+    {
+      "va": "0x22bc8",
+      "type": "T",
+      "name": "lua_tocfunction"
+    },
+    {
+      "va": "0x22c88",
+      "type": "T",
+      "name": "lua_touserdata"
+    },
+    {
+      "va": "0x22d64",
+      "type": "T",
+      "name": "lua_tothread"
+    },
+    {
+      "va": "0x22e10",
+      "type": "T",
+      "name": "lua_topointer"
+    },
+    {
+      "va": "0x22f08",
+      "type": "T",
+      "name": "lua_pushnil"
+    },
+    {
+      "va": "0x22f20",
+      "type": "T",
+      "name": "lua_pushnumber"
+    },
+    {
+      "va": "0x22f40",
+      "type": "T",
+      "name": "lua_pushinteger"
+    },
+    {
+      "va": "0x22f60",
+      "type": "T",
+      "name": "lua_pushlstring"
+    },
+    {
+      "va": "0x22fd8",
+      "type": "T",
+      "name": "lua_pushstring"
+    },
+    {
+      "va": "0x2304c",
+      "type": "T",
+      "name": "lua_pushvfstring"
+    },
+    {
+      "va": "0x230a0",
+      "type": "T",
+      "name": "lua_pushfstring"
+    },
+    {
+      "va": "0x23140",
+      "type": "T",
+      "name": "lua_pushcclosure"
+    },
+    {
+      "va": "0x23214",
+      "type": "T",
+      "name": "lua_pushboolean"
+    },
+    {
+      "va": "0x23238",
+      "type": "T",
+      "name": "lua_pushlightuserdata"
+    },
+    {
+      "va": "0x23258",
+      "type": "T",
+      "name": "lua_pushthread"
+    },
+    {
+      "va": "0x23284",
+      "type": "T",
+      "name": "lua_getglobal"
+    },
+    {
+      "va": "0x23348",
+      "type": "T",
+      "name": "lua_gettable"
+    },
+    {
+      "va": "0x23460",
+      "type": "T",
+      "name": "lua_getfield"
+    },
+    {
+      "va": "0x235b4",
+      "type": "T",
+      "name": "lua_geti"
+    },
+    {
+      "va": "0x23714",
+      "type": "T",
+      "name": "lua_rawget"
+    },
+    {
+      "va": "0x23814",
+      "type": "T",
+      "name": "lua_rawgeti"
+    },
+    {
+      "va": "0x2390c",
+      "type": "T",
+      "name": "lua_rawgetp"
+    },
+    {
+      "va": "0x23a14",
+      "type": "T",
+      "name": "lua_createtable"
+    },
+    {
+      "va": "0x23aa8",
+      "type": "T",
+      "name": "lua_getmetatable"
+    },
+    {
+      "va": "0x23bb4",
+      "type": "T",
+      "name": "lua_getiuservalue"
+    },
+    {
+      "va": "0x23cbc",
+      "type": "T",
+      "name": "lua_setglobal"
+    },
+    {
+      "va": "0x23cd4",
+      "type": "t",
+      "name": "auxsetstr"
+    },
+    {
+      "va": "0x23dc0",
+      "type": "T",
+      "name": "lua_settable"
+    },
+    {
+      "va": "0x23f08",
+      "type": "T",
+      "name": "lua_setfield"
+    },
+    {
+      "va": "0x23fa0",
+      "type": "T",
+      "name": "lua_seti"
+    },
+    {
+      "va": "0x2412c",
+      "type": "T",
+      "name": "lua_rawset"
+    },
+    {
+      "va": "0x2413c",
+      "type": "t",
+      "name": "aux_rawset"
+    },
+    {
+      "va": "0x24254",
+      "type": "T",
+      "name": "lua_rawsetp"
+    },
+    {
+      "va": "0x24284",
+      "type": "T",
+      "name": "lua_rawseti"
+    },
+    {
+      "va": "0x24384",
+      "type": "T",
+      "name": "lua_setmetatable"
+    },
+    {
+      "va": "0x244dc",
+      "type": "T",
+      "name": "lua_setiuservalue"
+    },
+    {
+      "va": "0x245fc",
+      "type": "T",
+      "name": "lua_callk"
+    },
+    {
+      "va": "0x24680",
+      "type": "T",
+      "name": "lua_pcallk"
+    },
+    {
+      "va": "0x247ac",
+      "type": "t",
+      "name": "f_call"
+    },
+    {
+      "va": "0x247bc",
+      "type": "T",
+      "name": "lua_load"
+    },
+    {
+      "va": "0x24890",
+      "type": "T",
+      "name": "lua_dump"
+    },
+    {
+      "va": "0x248c0",
+      "type": "T",
+      "name": "lua_status"
+    },
+    {
+      "va": "0x248c8",
+      "type": "T",
+      "name": "lua_gc"
+    },
+    {
+      "va": "0x24cc8",
+      "type": "T",
+      "name": "lua_error"
+    },
+    {
+      "va": "0x24d00",
+      "type": "T",
+      "name": "lua_next"
+    },
+    {
+      "va": "0x24dd8",
+      "type": "T",
+      "name": "lua_toclose"
+    },
+    {
+      "va": "0x24e3c",
+      "type": "T",
+      "name": "lua_concat"
+    },
+    {
+      "va": "0x24ec0",
+      "type": "T",
+      "name": "lua_len"
+    },
+    {
+      "va": "0x24f84",
+      "type": "T",
+      "name": "lua_getallocf"
+    },
+    {
+      "va": "0x24fa0",
+      "type": "T",
+      "name": "lua_setallocf"
+    },
+    {
+      "va": "0x24fac",
+      "type": "T",
+      "name": "lua_setwarnf"
+    },
+    {
+      "va": "0x24fbc",
+      "type": "T",
+      "name": "lua_warning"
+    },
+    {
+      "va": "0x24fc0",
+      "type": "T",
+      "name": "lua_newuserdatauv"
+    },
+    {
+      "va": "0x25030",
+      "type": "T",
+      "name": "lua_getupvalue"
+    },
+    {
+      "va": "0x25174",
+      "type": "T",
+      "name": "lua_setupvalue"
+    },
+    {
+      "va": "0x252e4",
+      "type": "T",
+      "name": "lua_upvalueid"
+    },
+    {
+      "va": "0x25494",
+      "type": "T",
+      "name": "lua_upvaluejoin"
+    },
+    {
+      "va": "0x25650",
+      "type": "T",
+      "name": "luaL_traceback"
+    },
+    {
+      "va": "0x25acc",
+      "type": "T",
+      "name": "luaL_buffinit"
+    },
+    {
+      "va": "0x25ae8",
+      "type": "T",
+      "name": "luaL_addstring"
+    },
+    {
+      "va": "0x25b48",
+      "type": "T",
+      "name": "luaL_prepbuffsize"
+    },
+    {
+      "va": "0x25b50",
+      "type": "T",
+      "name": "luaL_addvalue"
+    },
+    {
+      "va": "0x25bc4",
+      "type": "T",
+      "name": "luaL_pushresult"
+    },
+    {
+      "va": "0x25c24",
+      "type": "T",
+      "name": "luaL_argerror"
+    },
+    {
+      "va": "0x25d24",
+      "type": "T",
+      "name": "luaL_error"
+    },
+    {
+      "va": "0x25e1c",
+      "type": "t",
+      "name": "pushglobalfuncname"
+    },
+    {
+      "va": "0x25f48",
+      "type": "T",
+      "name": "luaL_typeerror"
+    },
+    {
+      "va": "0x26040",
+      "type": "T",
+      "name": "luaL_getmetafield"
+    },
+    {
+      "va": "0x260c4",
+      "type": "T",
+      "name": "luaL_where"
+    },
+    {
+      "va": "0x26140",
+      "type": "T",
+      "name": "luaL_fileresult"
+    },
+    {
+      "va": "0x261ec",
+      "type": "T",
+      "name": "luaL_execresult"
+    },
+    {
+      "va": "0x262c0",
+      "type": "T",
+      "name": "luaL_newmetatable"
+    },
+    {
+      "va": "0x2635c",
+      "type": "T",
+      "name": "luaL_setmetatable"
+    },
+    {
+      "va": "0x26390",
+      "type": "T",
+      "name": "luaL_testudata"
+    },
+    {
+      "va": "0x2641c",
+      "type": "T",
+      "name": "luaL_checkudata"
+    },
+    {
+      "va": "0x264bc",
+      "type": "T",
+      "name": "luaL_checkoption"
+    },
+    {
+      "va": "0x265cc",
+      "type": "T",
+      "name": "luaL_optlstring"
+    },
+    {
+      "va": "0x26664",
+      "type": "T",
+      "name": "luaL_checklstring"
+    },
+    {
+      "va": "0x266bc",
+      "type": "T",
+      "name": "luaL_checkstack"
+    },
+    {
+      "va": "0x2671c",
+      "type": "T",
+      "name": "luaL_checktype"
+    },
+    {
+      "va": "0x2677c",
+      "type": "T",
+      "name": "luaL_checkany"
+    },
+    {
+      "va": "0x267c4",
+      "type": "T",
+      "name": "luaL_checknumber"
+    },
+    {
+      "va": "0x26824",
+      "type": "T",
+      "name": "luaL_optnumber"
+    },
+    {
+      "va": "0x2689c",
+      "type": "T",
+      "name": "luaL_checkinteger"
+    },
+    {
+      "va": "0x268ec",
+      "type": "t",
+      "name": "interror"
+    },
+    {
+      "va": "0x26948",
+      "type": "T",
+      "name": "luaL_optinteger"
+    },
+    {
+      "va": "0x269b0",
+      "type": "t",
+      "name": "prepbuffsize"
+    },
+    {
+      "va": "0x26ba4",
+      "type": "T",
+      "name": "luaL_addlstring"
+    },
+    {
+      "va": "0x26bf8",
+      "type": "T",
+      "name": "luaL_pushresultsize"
+    },
+    {
+      "va": "0x26c60",
+      "type": "T",
+      "name": "luaL_buffinitsize"
+    },
+    {
+      "va": "0x26ca8",
+      "type": "T",
+      "name": "luaL_ref"
+    },
+    {
+      "va": "0x26dac",
+      "type": "T",
+      "name": "luaL_unref"
+    },
+    {
+      "va": "0x26e20",
+      "type": "T",
+      "name": "luaL_loadfilex"
+    },
+    {
+      "va": "0x27020",
+      "type": "t",
+      "name": "errfile"
+    },
+    {
+      "va": "0x270cc",
+      "type": "t",
+      "name": "skipcomment"
+    },
+    {
+      "va": "0x2716c",
+      "type": "t",
+      "name": "getF"
+    },
+    {
+      "va": "0x271d4",
+      "type": "T",
+      "name": "luaL_loadbufferx"
+    },
+    {
+      "va": "0x27200",
+      "type": "t",
+      "name": "getS"
+    },
+    {
+      "va": "0x27220",
+      "type": "T",
+      "name": "luaL_loadstring"
+    },
+    {
+      "va": "0x27270",
+      "type": "T",
+      "name": "luaL_callmeta"
+    },
+    {
+      "va": "0x27328",
+      "type": "T",
+      "name": "luaL_len"
+    },
+    {
+      "va": "0x27390",
+      "type": "T",
+      "name": "luaL_tolstring"
+    },
+    {
+      "va": "0x275f4",
+      "type": "T",
+      "name": "luaL_setfuncs"
+    },
+    {
+      "va": "0x276d0",
+      "type": "T",
+      "name": "luaL_getsubtable"
+    },
+    {
+      "va": "0x2775c",
+      "type": "T",
+      "name": "luaL_requiref"
+    },
+    {
+      "va": "0x278c4",
+      "type": "T",
+      "name": "luaL_addgsub"
+    },
+    {
+      "va": "0x279e4",
+      "type": "T",
+      "name": "luaL_gsub"
+    },
+    {
+      "va": "0x27ab0",
+      "type": "T",
+      "name": "luaL_newstate"
+    },
+    {
+      "va": "0x27b08",
+      "type": "t",
+      "name": "l_alloc"
+    },
+    {
+      "va": "0x27b30",
+      "type": "t",
+      "name": "warnfoff"
+    },
+    {
+      "va": "0x27bd0",
+      "type": "T",
+      "name": "luaL_checkversion_"
+    },
+    {
+      "va": "0x27c50",
+      "type": "t",
+      "name": "findfield"
+    },
+    {
+      "va": "0x27d68",
+      "type": "t",
+      "name": "boxgc"
+    },
+    {
+      "va": "0x27dc4",
+      "type": "t",
+      "name": "warnfon"
+    },
+    {
+      "va": "0x27eac",
+      "type": "t",
+      "name": "panic"
+    },
+    {
+      "va": "0x27f20",
+      "type": "t",
+      "name": "warnfcont"
+    },
+    {
+      "va": "0x27f9c",
+      "type": "T",
+      "name": "luaopen_base"
+    },
+    {
+      "va": "0x28024",
+      "type": "t",
+      "name": "luaB_assert"
+    },
+    {
+      "va": "0x280a4",
+      "type": "t",
+      "name": "luaB_collectgarbage"
+    },
+    {
+      "va": "0x282d0",
+      "type": "t",
+      "name": "luaB_dofile"
+    },
+    {
+      "va": "0x28358",
+      "type": "t",
+      "name": "luaB_error"
+    },
+    {
+      "va": "0x283d4",
+      "type": "t",
+      "name": "luaB_getmetatable"
+    },
+    {
+      "va": "0x2842c",
+      "type": "t",
+      "name": "luaB_ipairs"
+    },
+    {
+      "va": "0x28480",
+      "type": "t",
+      "name": "luaB_loadfile"
+    },
+    {
+      "va": "0x28558",
+      "type": "t",
+      "name": "luaB_load"
+    },
+    {
+      "va": "0x286b0",
+      "type": "t",
+      "name": "luaB_next"
+    },
+    {
+      "va": "0x28708",
+      "type": "t",
+      "name": "luaB_pairs"
+    },
+    {
+      "va": "0x2879c",
+      "type": "t",
+      "name": "luaB_pcall"
+    },
+    {
+      "va": "0x28838",
+      "type": "t",
+      "name": "luaB_print"
+    },
+    {
+      "va": "0x2891c",
+      "type": "t",
+      "name": "luaB_warn"
+    },
+    {
+      "va": "0x289d4",
+      "type": "t",
+      "name": "luaB_rawequal"
+    },
+    {
+      "va": "0x28a24",
+      "type": "t",
+      "name": "luaB_rawlen"
+    },
+    {
+      "va": "0x28a88",
+      "type": "t",
+      "name": "luaB_rawget"
+    },
+    {
+      "va": "0x28ad8",
+      "type": "t",
+      "name": "luaB_rawset"
+    },
+    {
+      "va": "0x28b34",
+      "type": "t",
+      "name": "luaB_select"
+    },
+    {
+      "va": "0x28bf0",
+      "type": "t",
+      "name": "luaB_setmetatable"
+    },
+    {
+      "va": "0x28c94",
+      "type": "t",
+      "name": "luaB_tonumber"
+    },
+    {
+      "va": "0x28e60",
+      "type": "t",
+      "name": "luaB_tostring"
+    },
+    {
+      "va": "0x28e98",
+      "type": "t",
+      "name": "luaB_type"
+    },
+    {
+      "va": "0x28efc",
+      "type": "t",
+      "name": "luaB_xpcall"
+    },
+    {
+      "va": "0x28fac",
+      "type": "t",
+      "name": "dofilecont"
+    },
+    {
+      "va": "0x28fc4",
+      "type": "t",
+      "name": "ipairsaux"
+    },
+    {
+      "va": "0x29014",
+      "type": "t",
+      "name": "generic_reader"
+    },
+    {
+      "va": "0x290e4",
+      "type": "t",
+      "name": "pairscont"
+    },
+    {
+      "va": "0x290ec",
+      "type": "t",
+      "name": "finishpcall"
+    },
+    {
+      "va": "0x29138",
+      "type": "t",
+      "name": "luaK_semerror"
+    },
+    {
+      "va": "0x29148",
+      "type": "t",
+      "name": "luaK_exp2const"
+    },
+    {
+      "va": "0x2922c",
+      "type": "t",
+      "name": "luaK_nil"
+    },
+    {
+      "va": "0x2935c",
+      "type": "t",
+      "name": "luaK_codeABCk"
+    },
+    {
+      "va": "0x293ec",
+      "type": "t",
+      "name": "luaK_concat"
+    },
+    {
+      "va": "0x29484",
+      "type": "t",
+      "name": "luaK_jump"
+    },
+    {
+      "va": "0x29504",
+      "type": "t",
+      "name": "luaK_ret"
+    },
+    {
+      "va": "0x295a8",
+      "type": "t",
+      "name": "luaK_getlabel"
+    },
+    {
+      "va": "0x295b8",
+      "type": "t",
+      "name": "luaK_patchlist"
+    },
+    {
+      "va": "0x295c4",
+      "type": "t",
+      "name": "patchlistaux"
+    },
+    {
+      "va": "0x296ec",
+      "type": "t",
+      "name": "luaK_patchtohere"
+    },
+    {
+      "va": "0x29700",
+      "type": "t",
+      "name": "luaK_code"
+    },
+    {
+      "va": "0x29788",
+      "type": "t",
+      "name": "savelineinfo"
+    },
+    {
+      "va": "0x29868",
+      "type": "t",
+      "name": "luaK_codeABx"
+    },
+    {
+      "va": "0x298f0",
+      "type": "t",
+      "name": "luaK_checkstack"
+    },
+    {
+      "va": "0x29930",
+      "type": "t",
+      "name": "luaK_reserveregs"
+    },
+    {
+      "va": "0x29978",
+      "type": "t",
+      "name": "luaK_int"
+    },
+    {
+      "va": "0x29a5c",
+      "type": "t",
+      "name": "luaK_codek"
+    },
+    {
+      "va": "0x29b7c",
+      "type": "t",
+      "name": "luaK_setreturns"
+    },
+    {
+      "va": "0x29bf4",
+      "type": "t",
+      "name": "luaK_setoneret"
+    },
+    {
+      "va": "0x29c50",
+      "type": "t",
+      "name": "luaK_dischargevars"
+    },
+    {
+      "va": "0x29fb4",
+      "type": "t",
+      "name": "luaK_exp2nextreg"
+    },
+    {
+      "va": "0x2a054",
+      "type": "t",
+      "name": "exp2reg"
+    },
+    {
+      "va": "0x2a3b8",
+      "type": "t",
+      "name": "luaK_exp2anyreg"
+    },
+    {
+      "va": "0x2a43c",
+      "type": "t",
+      "name": "luaK_exp2anyregup"
+    },
+    {
+      "va": "0x2a4e8",
+      "type": "t",
+      "name": "luaK_exp2val"
+    },
+    {
+      "va": "0x2a5ac",
+      "type": "t",
+      "name": "luaK_storevar"
+    },
+    {
+      "va": "0x2a828",
+      "type": "t",
+      "name": "luaK_self"
+    },
+    {
+      "va": "0x2a9c4",
+      "type": "t",
+      "name": "luaK_goiftrue"
+    },
+    {
+      "va": "0x2ab1c",
+      "type": "t",
+      "name": "jumponcond"
+    },
+    {
+      "va": "0x2ad28",
+      "type": "t",
+      "name": "luaK_goiffalse"
+    },
+    {
+      "va": "0x2ae30",
+      "type": "t",
+      "name": "luaK_indexed"
+    },
+    {
+      "va": "0x2b074",
+      "type": "t",
+      "name": "luaK_prefix"
+    },
+    {
+      "va": "0x2b4ec",
+      "type": "t",
+      "name": "constfolding"
+    },
+    {
+      "va": "0x2b67c",
+      "type": "t",
+      "name": "luaK_infix"
+    },
+    {
+      "va": "0x2b89c",
+      "type": "t",
+      "name": "exp2RK"
+    },
+    {
+      "va": "0x2b930",
+      "type": "t",
+      "name": "luaK_posfix"
+    },
+    {
+      "va": "0x2c610",
+      "type": "t",
+      "name": "finishbinexpneg"
+    },
+    {
+      "va": "0x2c6bc",
+      "type": "t",
+      "name": "codebinexpval"
+    },
+    {
+      "va": "0x2c780",
+      "type": "t",
+      "name": "luaK_fixline"
+    },
+    {
+      "va": "0x2c7d4",
+      "type": "t",
+      "name": "luaK_settablesize"
+    },
+    {
+      "va": "0x2c868",
+      "type": "t",
+      "name": "luaK_setlist"
+    },
+    {
+      "va": "0x2c994",
+      "type": "t",
+      "name": "luaK_finish"
+    },
+    {
+      "va": "0x2caac",
+      "type": "t",
+      "name": "addk"
+    },
+    {
+      "va": "0x2cc6c",
+      "type": "t",
+      "name": "discharge2reg"
+    },
+    {
+      "va": "0x2cee4",
+      "type": "t",
+      "name": "luaK_exp2K"
+    },
+    {
+      "va": "0x2d088",
+      "type": "t",
+      "name": "finishbinexpval"
+    },
+    {
+      "va": "0x2d358",
+      "type": "T",
+      "name": "luaopen_coroutine"
+    },
+    {
+      "va": "0x2d3b0",
+      "type": "t",
+      "name": "luaB_cocreate"
+    },
+    {
+      "va": "0x2d404",
+      "type": "t",
+      "name": "luaB_coresume"
+    },
+    {
+      "va": "0x2d4ac",
+      "type": "t",
+      "name": "luaB_corunning"
+    },
+    {
+      "va": "0x2d4dc",
+      "type": "t",
+      "name": "luaB_costatus"
+    },
+    {
+      "va": "0x2d5a8",
+      "type": "t",
+      "name": "luaB_cowrap"
+    },
+    {
+      "va": "0x2d610",
+      "type": "t",
+      "name": "luaB_yield"
+    },
+    {
+      "va": "0x2d640",
+      "type": "t",
+      "name": "luaB_yieldable"
+    },
+    {
+      "va": "0x2d6b0",
+      "type": "t",
+      "name": "luaB_close"
+    },
+    {
+      "va": "0x2d7a4",
+      "type": "t",
+      "name": "auxresume"
+    },
+    {
+      "va": "0x2d878",
+      "type": "t",
+      "name": "luaB_auxwrap"
+    },
+    {
+      "va": "0x2d950",
+      "type": "T",
+      "name": "luaopen_debug"
+    },
+    {
+      "va": "0x2d9a8",
+      "type": "t",
+      "name": "db_getuservalue"
+    },
+    {
+      "va": "0x2da20",
+      "type": "t",
+      "name": "db_gethook"
+    },
+    {
+      "va": "0x2dbb8",
+      "type": "t",
+      "name": "db_getinfo"
+    },
+    {
+      "va": "0x2e02c",
+      "type": "t",
+      "name": "db_getlocal"
+    },
+    {
+      "va": "0x2e194",
+      "type": "t",
+      "name": "db_getregistry"
+    },
+    {
+      "va": "0x2e1b4",
+      "type": "t",
+      "name": "db_getmetatable"
+    },
+    {
+      "va": "0x2e1f4",
+      "type": "t",
+      "name": "db_getupvalue"
+    },
+    {
+      "va": "0x2e260",
+      "type": "t",
+      "name": "db_upvaluejoin"
+    },
+    {
+      "va": "0x2e384",
+      "type": "t",
+      "name": "db_upvalueid"
+    },
+    {
+      "va": "0x2e3ec",
+      "type": "t",
+      "name": "db_setuservalue"
+    },
+    {
+      "va": "0x2e460",
+      "type": "t",
+      "name": "db_sethook"
+    },
+    {
+      "va": "0x2e650",
+      "type": "t",
+      "name": "db_setlocal"
+    },
+    {
+      "va": "0x2e788",
+      "type": "t",
+      "name": "db_setmetatable"
+    },
+    {
+      "va": "0x2e7e8",
+      "type": "t",
+      "name": "db_setupvalue"
+    },
+    {
+      "va": "0x2e86c",
+      "type": "t",
+      "name": "db_traceback"
+    },
+    {
+      "va": "0x2e928",
+      "type": "t",
+      "name": "db_setcstacklimit"
+    },
+    {
+      "va": "0x2e968",
+      "type": "t",
+      "name": "hookf"
+    },
+    {
+      "va": "0x2ea10",
+      "type": "t",
+      "name": "db_debug"
+    },
+    {
+      "va": "0x2eb78",
+      "type": "t",
+      "name": "luaG_getfuncline"
+    },
+    {
+      "va": "0x2ed38",
+      "type": "T",
+      "name": "lua_sethook"
+    },
+    {
+      "va": "0x2ed88",
+      "type": "T",
+      "name": "lua_gethook"
+    },
+    {
+      "va": "0x2ed90",
+      "type": "T",
+      "name": "lua_gethookmask"
+    },
+    {
+      "va": "0x2ed98",
+      "type": "T",
+      "name": "lua_gethookcount"
+    },
+    {
+      "va": "0x2eda0",
+      "type": "T",
+      "name": "lua_getstack"
+    },
+    {
+      "va": "0x2edf8",
+      "type": "t",
+      "name": "luaG_findlocal"
+    },
+    {
+      "va": "0x2ef10",
+      "type": "T",
+      "name": "lua_getlocal"
+    },
+    {
+      "va": "0x2f070",
+      "type": "T",
+      "name": "lua_setlocal"
+    },
+    {
+      "va": "0x2f19c",
+      "type": "T",
+      "name": "lua_getinfo"
+    },
+    {
+      "va": "0x2fab8",
+      "type": "t",
+      "name": "luaG_typeerror"
+    },
+    {
+      "va": "0x2faec",
+      "type": "t",
+      "name": "typeerror"
+    },
+    {
+      "va": "0x2fb28",
+      "type": "t",
+      "name": "varinfo"
+    },
+    {
+      "va": "0x2fc34",
+      "type": "t",
+      "name": "luaG_callerror"
+    },
+    {
+      "va": "0x2fca0",
+      "type": "t",
+      "name": "funcnamefromcall"
+    },
+    {
+      "va": "0x2fdc0",
+      "type": "t",
+      "name": "luaG_forerror"
+    },
+    {
+      "va": "0x2fdf0",
+      "type": "t",
+      "name": "luaG_runerror"
+    },
+    {
+      "va": "0x300d4",
+      "type": "t",
+      "name": "luaG_concaterror"
+    },
+    {
+      "va": "0x300fc",
+      "type": "t",
+      "name": "luaG_opinterror"
+    },
+    {
+      "va": "0x3011c",
+      "type": "t",
+      "name": "luaG_tointerror"
+    },
+    {
+      "va": "0x3016c",
+      "type": "t",
+      "name": "luaG_ordererror"
+    },
+    {
+      "va": "0x301d8",
+      "type": "t",
+      "name": "luaG_addinfo"
+    },
+    {
+      "va": "0x30258",
+      "type": "t",
+      "name": "luaG_errormsg"
+    },
+    {
+      "va": "0x302c4",
+      "type": "t",
+      "name": "luaG_tracecall"
+    },
+    {
+      "va": "0x30330",
+      "type": "t",
+      "name": "luaG_traceexec"
+    },
+    {
+      "va": "0x309f4",
+      "type": "t",
+      "name": "getobjname"
+    },
+    {
+      "va": "0x30c58",
+      "type": "t",
+      "name": "basicgetobjname"
+    },
+    {
+      "va": "0x30e94",
+      "type": "t",
+      "name": "luaD_seterrorobj"
+    },
+    {
+      "va": "0x30ee0",
+      "type": "t",
+      "name": "luaD_throw"
+    },
+    {
+      "va": "0x30f60",
+      "type": "t",
+      "name": "luaD_rawrunprotected"
+    },
+    {
+      "va": "0x30fdc",
+      "type": "t",
+      "name": "luaD_errerr"
+    },
+    {
+      "va": "0x31028",
+      "type": "t",
+      "name": "luaD_reallocstack"
+    },
+    {
+      "va": "0x31228",
+      "type": "t",
+      "name": "correctstack"
+    },
+    {
+      "va": "0x312a8",
+      "type": "t",
+      "name": "luaD_growstack"
+    },
+    {
+      "va": "0x31354",
+      "type": "t",
+      "name": "luaD_shrinkstack"
+    },
+    {
+      "va": "0x31400",
+      "type": "t",
+      "name": "luaD_inctop"
+    },
+    {
+      "va": "0x31450",
+      "type": "t",
+      "name": "luaD_hook"
+    },
+    {
+      "va": "0x3157c",
+      "type": "t",
+      "name": "luaD_hookcall"
+    },
+    {
+      "va": "0x315e4",
+      "type": "t",
+      "name": "luaD_poscall"
+    },
+    {
+      "va": "0x317e4",
+      "type": "t",
+      "name": "rethook"
+    },
+    {
+      "va": "0x318b8",
+      "type": "t",
+      "name": "luaD_pretailcall"
+    },
+    {
+      "va": "0x31ae8",
+      "type": "t",
+      "name": "precallC"
+    },
+    {
+      "va": "0x31bf4",
+      "type": "t",
+      "name": "tryfuncTM"
+    },
+    {
+      "va": "0x31cd8",
+      "type": "t",
+      "name": "luaD_precall"
+    },
+    {
+      "va": "0x31e34",
+      "type": "t",
+      "name": "luaD_call"
+    },
+    {
+      "va": "0x31ef4",
+      "type": "t",
+      "name": "luaD_callnoyield"
+    },
+    {
+      "va": "0x31fbc",
+      "type": "T",
+      "name": "lua_resume"
+    },
+    {
+      "va": "0x321a0",
+      "type": "t",
+      "name": "resume"
+    },
+    {
+      "va": "0x322bc",
+      "type": "T",
+      "name": "lua_isyieldable"
+    },
+    {
+      "va": "0x322cc",
+      "type": "T",
+      "name": "lua_yieldk"
+    },
+    {
+      "va": "0x32340",
+      "type": "t",
+      "name": "luaD_closeprotected"
+    },
+    {
+      "va": "0x323e0",
+      "type": "t",
+      "name": "closepaux"
+    },
+    {
+      "va": "0x323f4",
+      "type": "t",
+      "name": "luaD_pcall"
+    },
+    {
+      "va": "0x324c0",
+      "type": "t",
+      "name": "luaD_protectedparser"
+    },
+    {
+      "va": "0x32648",
+      "type": "t",
+      "name": "f_parser"
+    },
+    {
+      "va": "0x32748",
+      "type": "t",
+      "name": "unroll"
+    },
+    {
+      "va": "0x32898",
+      "type": "t",
+      "name": "luaU_dump"
+    },
+    {
+      "va": "0x32a48",
+      "type": "t",
+      "name": "dumpFunction"
+    },
+    {
+      "va": "0x33360",
+      "type": "t",
+      "name": "dumpString"
+    },
+    {
+      "va": "0x33460",
+      "type": "t",
+      "name": "luaF_newCclosure"
+    },
+    {
+      "va": "0x33494",
+      "type": "t",
+      "name": "luaF_newLclosure"
+    },
+    {
+      "va": "0x334f4",
+      "type": "t",
+      "name": "luaF_initupvals"
+    },
+    {
+      "va": "0x33588",
+      "type": "t",
+      "name": "luaF_findupval"
+    },
+    {
+      "va": "0x33638",
+      "type": "t",
+      "name": "luaF_newtbcupval"
+    },
+    {
+      "va": "0x33700",
+      "type": "t",
+      "name": "luaF_unlinkupval"
+    },
+    {
+      "va": "0x33718",
+      "type": "t",
+      "name": "luaF_closeupval"
+    },
+    {
+      "va": "0x337bc",
+      "type": "t",
+      "name": "luaF_close"
+    },
+    {
+      "va": "0x3396c",
+      "type": "t",
+      "name": "luaF_newproto"
+    },
+    {
+      "va": "0x339ac",
+      "type": "t",
+      "name": "luaF_freeproto"
+    },
+    {
+      "va": "0x33a5c",
+      "type": "t",
+      "name": "luaF_getlocalname"
+    },
+    {
+      "va": "0x33ab4",
+      "type": "t",
+      "name": "luaC_barrier_"
+    },
+    {
+      "va": "0x33b2c",
+      "type": "t",
+      "name": "reallymarkobject"
+    },
+    {
+      "va": "0x33c60",
+      "type": "t",
+      "name": "luaC_barrierback_"
+    },
+    {
+      "va": "0x33cfc",
+      "type": "t",
+      "name": "luaC_fix"
+    },
+    {
+      "va": "0x33d28",
+      "type": "t",
+      "name": "luaC_newobjdt"
+    },
+    {
+      "va": "0x33d84",
+      "type": "t",
+      "name": "luaC_newobj"
+    },
+    {
+      "va": "0x33dd0",
+      "type": "t",
+      "name": "luaC_checkfinalizer"
+    },
+    {
+      "va": "0x33f00",
+      "type": "t",
+      "name": "sweeptolive"
+    },
+    {
+      "va": "0x33f9c",
+      "type": "t",
+      "name": "luaC_changemode"
+    },
+    {
+      "va": "0x3405c",
+      "type": "t",
+      "name": "entergen"
+    },
+    {
+      "va": "0x34110",
+      "type": "t",
+      "name": "luaC_freeallobjects"
+    },
+    {
+      "va": "0x3428c",
+      "type": "t",
+      "name": "luaC_runtilstate"
+    },
+    {
+      "va": "0x342d8",
+      "type": "t",
+      "name": "singlestep"
+    },
+    {
+      "va": "0x347cc",
+      "type": "t",
+      "name": "luaC_step"
+    },
+    {
+      "va": "0x3500c",
+      "type": "t",
+      "name": "luaC_fullgc"
+    },
+    {
+      "va": "0x35248",
+      "type": "t",
+      "name": "freeobj"
+    },
+    {
+      "va": "0x35390",
+      "type": "t",
+      "name": "atomic"
+    },
+    {
+      "va": "0x358a8",
+      "type": "t",
+      "name": "atomic2gen"
+    },
+    {
+      "va": "0x35b18",
+      "type": "t",
+      "name": "markmt"
+    },
+    {
+      "va": "0x35c38",
+      "type": "t",
+      "name": "clearbyvalues"
+    },
+    {
+      "va": "0x35d94",
+      "type": "t",
+      "name": "propagatemark"
+    },
+    {
+      "va": "0x365a0",
+      "type": "t",
+      "name": "traverseephemeron"
+    },
+    {
+      "va": "0x36824",
+      "type": "t",
+      "name": "finishgencycle"
+    },
+    {
+      "va": "0x36c44",
+      "type": "t",
+      "name": "GCTM"
+    },
+    {
+      "va": "0x36dbc",
+      "type": "t",
+      "name": "dothecall"
+    },
+    {
+      "va": "0x36dcc",
+      "type": "T",
+      "name": "luaL_openlibs"
+    },
+    {
+      "va": "0x36f70",
+      "type": "T",
+      "name": "luaopen_io"
+    },
+    {
+      "va": "0x3716c",
+      "type": "t",
+      "name": "io_close"
+    },
+    {
+      "va": "0x37208",
+      "type": "t",
+      "name": "io_flush"
+    },
+    {
+      "va": "0x37298",
+      "type": "t",
+      "name": "io_input"
+    },
+    {
+      "va": "0x372c0",
+      "type": "t",
+      "name": "io_lines"
+    },
+    {
+      "va": "0x373e8",
+      "type": "t",
+      "name": "io_open"
+    },
+    {
+      "va": "0x37518",
+      "type": "t",
+      "name": "io_output"
+    },
+    {
+      "va": "0x37540",
+      "type": "t",
+      "name": "io_popen"
+    },
+    {
+      "va": "0x37634",
+      "type": "t",
+      "name": "io_read"
+    },
+    {
+      "va": "0x376a8",
+      "type": "t",
+      "name": "io_tmpfile"
+    },
+    {
+      "va": "0x37724",
+      "type": "t",
+      "name": "io_type"
+    },
+    {
+      "va": "0x37794",
+      "type": "t",
+      "name": "io_write"
+    },
+    {
+      "va": "0x37808",
+      "type": "t",
+      "name": "f_close"
+    },
+    {
+      "va": "0x37878",
+      "type": "t",
+      "name": "g_iofile"
+    },
+    {
+      "va": "0x3793c",
+      "type": "t",
+      "name": "opencheck"
+    },
+    {
+      "va": "0x379dc",
+      "type": "t",
+      "name": "io_fclose"
+    },
+    {
+      "va": "0x37a34",
+      "type": "t",
+      "name": "aux_lines"
+    },
+    {
+      "va": "0x37acc",
+      "type": "t",
+      "name": "io_readline"
+    },
+    {
+      "va": "0x37c54",
+      "type": "t",
+      "name": "g_read"
+    },
+    {
+      "va": "0x381d0",
+      "type": "t",
+      "name": "read_line"
+    },
+    {
+      "va": "0x38304",
+      "type": "t",
+      "name": "io_pclose"
+    },
+    {
+      "va": "0x38350",
+      "type": "t",
+      "name": "g_write"
+    },
+    {
+      "va": "0x38488",
+      "type": "t",
+      "name": "f_gc"
+    },
+    {
+      "va": "0x384f4",
+      "type": "t",
+      "name": "f_tostring"
+    },
+    {
+      "va": "0x38554",
+      "type": "t",
+      "name": "f_read"
+    },
+    {
+      "va": "0x385b0",
+      "type": "t",
+      "name": "f_write"
+    },
+    {
+      "va": "0x3861c",
+      "type": "t",
+      "name": "f_lines"
+    },
+    {
+      "va": "0x38674",
+      "type": "t",
+      "name": "f_flush"
+    },
+    {
+      "va": "0x386ec",
+      "type": "t",
+      "name": "f_seek"
+    },
+    {
+      "va": "0x387d4",
+      "type": "t",
+      "name": "f_setvbuf"
+    },
+    {
+      "va": "0x38898",
+      "type": "t",
+      "name": "io_noclose"
+    },
+    {
+      "va": "0x388ec",
+      "type": "t",
+      "name": "luaX_init"
+    },
+    {
+      "va": "0x38964",
+      "type": "t",
+      "name": "luaX_token2str"
+    },
+    {
+      "va": "0x389d4",
+      "type": "t",
+      "name": "luaX_syntaxerror"
+    },
+    {
+      "va": "0x389e4",
+      "type": "t",
+      "name": "lexerror"
+    },
+    {
+      "va": "0x38b38",
+      "type": "t",
+      "name": "luaX_newstring"
+    },
+    {
+      "va": "0x38be8",
+      "type": "t",
+      "name": "luaX_setinput"
+    },
+    {
+      "va": "0x38c68",
+      "type": "t",
+      "name": "luaX_next"
+    },
+    {
+      "va": "0x38cc0",
+      "type": "t",
+      "name": "llex"
+    },
+    {
+      "va": "0x39d64",
+      "type": "t",
+      "name": "luaX_lookahead"
+    },
+    {
+      "va": "0x39d8c",
+      "type": "t",
+      "name": "save"
+    },
+    {
+      "va": "0x39e14",
+      "type": "t",
+      "name": "inclinenumber"
+    },
+    {
+      "va": "0x39ed0",
+      "type": "t",
+      "name": "skip_sep"
+    },
+    {
+      "va": "0x3a058",
+      "type": "t",
+      "name": "read_long_string"
+    },
+    {
+      "va": "0x3a37c",
+      "type": "t",
+      "name": "check_next1"
+    },
+    {
+      "va": "0x3a3ec",
+      "type": "t",
+      "name": "read_numeral"
+    },
+    {
+      "va": "0x3a6f0",
+      "type": "t",
+      "name": "gethexa"
+    },
+    {
+      "va": "0x3a820",
+      "type": "t",
+      "name": "check_next2"
+    },
+    {
+      "va": "0x3a904",
+      "type": "T",
+      "name": "luaopen_math"
+    },
+    {
+      "va": "0x3aa34",
+      "type": "t",
+      "name": "math_abs"
+    },
+    {
+      "va": "0x3aa9c",
+      "type": "t",
+      "name": "math_acos"
+    },
+    {
+      "va": "0x3aad0",
+      "type": "t",
+      "name": "math_asin"
+    },
+    {
+      "va": "0x3ab04",
+      "type": "t",
+      "name": "math_atan"
+    },
+    {
+      "va": "0x3ab5c",
+      "type": "t",
+      "name": "math_ceil"
+    },
+    {
+      "va": "0x3abdc",
+      "type": "t",
+      "name": "math_cos"
+    },
+    {
+      "va": "0x3ac10",
+      "type": "t",
+      "name": "math_deg"
+    },
+    {
+      "va": "0x3ac4c",
+      "type": "t",
+      "name": "math_exp"
+    },
+    {
+      "va": "0x3ac80",
+      "type": "t",
+      "name": "math_toint"
+    },
+    {
+      "va": "0x3acd8",
+      "type": "t",
+      "name": "math_floor"
+    },
+    {
+      "va": "0x3ad58",
+      "type": "t",
+      "name": "math_fmod"
+    },
+    {
+      "va": "0x3ae38",
+      "type": "t",
+      "name": "math_ult"
+    },
+    {
+      "va": "0x3ae80",
+      "type": "t",
+      "name": "math_log"
+    },
+    {
+      "va": "0x3af34",
+      "type": "t",
+      "name": "math_max"
+    },
+    {
+      "va": "0x3afc8",
+      "type": "t",
+      "name": "math_min"
+    },
+    {
+      "va": "0x3b05c",
+      "type": "t",
+      "name": "math_modf"
+    },
+    {
+      "va": "0x3b114",
+      "type": "t",
+      "name": "math_rad"
+    },
+    {
+      "va": "0x3b150",
+      "type": "t",
+      "name": "math_sin"
+    },
+    {
+      "va": "0x3b184",
+      "type": "t",
+      "name": "math_sqrt"
+    },
+    {
+      "va": "0x3b1b8",
+      "type": "t",
+      "name": "math_tan"
+    },
+    {
+      "va": "0x3b1ec",
+      "type": "t",
+      "name": "math_type"
+    },
+    {
+      "va": "0x3b260",
+      "type": "t",
+      "name": "setseed"
+    },
+    {
+      "va": "0x3b3d8",
+      "type": "t",
+      "name": "math_random"
+    },
+    {
+      "va": "0x3b57c",
+      "type": "t",
+      "name": "math_randomseed"
+    },
+    {
+      "va": "0x3b618",
+      "type": "t",
+      "name": "luaM_growaux_"
+    },
+    {
+      "va": "0x3b71c",
+      "type": "t",
+      "name": "luaM_saferealloc_"
+    },
+    {
+      "va": "0x3b7a8",
+      "type": "t",
+      "name": "luaM_shrinkvector_"
+    },
+    {
+      "va": "0x3b858",
+      "type": "t",
+      "name": "luaM_toobig"
+    },
+    {
+      "va": "0x3b86c",
+      "type": "t",
+      "name": "luaM_free_"
+    },
+    {
+      "va": "0x3b8a4",
+      "type": "t",
+      "name": "luaM_realloc_"
+    },
+    {
+      "va": "0x3b91c",
+      "type": "t",
+      "name": "tryagain"
+    },
+    {
+      "va": "0x3b98c",
+      "type": "t",
+      "name": "luaM_malloc_"
+    },
+    {
+      "va": "0x3ba10",
+      "type": "T",
+      "name": "luaopen_package"
+    },
+    {
+      "va": "0x3bca4",
+      "type": "t",
+      "name": "setpath"
+    },
+    {
+      "va": "0x3be64",
+      "type": "t",
+      "name": "gctm"
+    },
+    {
+      "va": "0x3becc",
+      "type": "t",
+      "name": "ll_loadlib"
+    },
+    {
+      "va": "0x3bf70",
+      "type": "t",
+      "name": "ll_searchpath"
+    },
+    {
+      "va": "0x3c034",
+      "type": "t",
+      "name": "lookforfunc"
+    },
+    {
+      "va": "0x3c1a0",
+      "type": "t",
+      "name": "searchpath"
+    },
+    {
+      "va": "0x3c350",
+      "type": "t",
+      "name": "searcher_preload"
+    },
+    {
+      "va": "0x3c3d8",
+      "type": "t",
+      "name": "searcher_Lua"
+    },
+    {
+      "va": "0x3c4f8",
+      "type": "t",
+      "name": "searcher_C"
+    },
+    {
+      "va": "0x3c618",
+      "type": "t",
+      "name": "searcher_Croot"
+    },
+    {
+      "va": "0x3c788",
+      "type": "t",
+      "name": "loadfunc"
+    },
+    {
+      "va": "0x3c850",
+      "type": "t",
+      "name": "ll_require"
+    },
+    {
+      "va": "0x3caf4",
+      "type": "t",
+      "name": "luaO_ceillog2"
+    },
+    {
+      "va": "0x3cb38",
+      "type": "t",
+      "name": "luaO_rawarith"
+    },
+    {
+      "va": "0x3cdcc",
+      "type": "t",
+      "name": "intarith"
+    },
+    {
+      "va": "0x3ce70",
+      "type": "t",
+      "name": "luaO_arith"
+    },
+    {
+      "va": "0x3cedc",
+      "type": "t",
+      "name": "luaO_hexavalue"
+    },
+    {
+      "va": "0x3cf04",
+      "type": "t",
+      "name": "luaO_str2num"
+    },
+    {
+      "va": "0x3d18c",
+      "type": "t",
+      "name": "luaO_utf8esc"
+    },
+    {
+      "va": "0x3d1f8",
+      "type": "t",
+      "name": "luaO_tostring"
+    },
+    {
+      "va": "0x3d2cc",
+      "type": "t",
+      "name": "luaO_pushvfstring"
+    },
+    {
+      "va": "0x3d810",
+      "type": "t",
+      "name": "addstr2buff"
+    },
+    {
+      "va": "0x3d994",
+      "type": "t",
+      "name": "addnum2buff"
+    },
+    {
+      "va": "0x3dab4",
+      "type": "t",
+      "name": "luaO_pushfstring"
+    },
+    {
+      "va": "0x3db20",
+      "type": "t",
+      "name": "luaO_chunkid"
+    },
+    {
+      "va": "0x3dc74",
+      "type": "T",
+      "name": "luaopen_os"
+    },
+    {
+      "va": "0x3dccc",
+      "type": "t",
+      "name": "os_clock"
+    },
+    {
+      "va": "0x3dd0c",
+      "type": "t",
+      "name": "os_date"
+    },
+    {
+      "va": "0x3df80",
+      "type": "t",
+      "name": "os_difftime"
+    },
+    {
+      "va": "0x3dfcc",
+      "type": "t",
+      "name": "os_execute"
+    },
+    {
+      "va": "0x3e02c",
+      "type": "t",
+      "name": "os_exit"
+    },
+    {
+      "va": "0x3e0ac",
+      "type": "t",
+      "name": "os_getenv"
+    },
+    {
+      "va": "0x3e0e8",
+      "type": "t",
+      "name": "os_remove"
+    },
+    {
+      "va": "0x3e138",
+      "type": "t",
+      "name": "os_rename"
+    },
+    {
+      "va": "0x3e1a8",
+      "type": "t",
+      "name": "os_setlocale"
+    },
+    {
+      "va": "0x3e218",
+      "type": "t",
+      "name": "os_time"
+    },
+    {
+      "va": "0x3e3ac",
+      "type": "t",
+      "name": "os_tmpname"
+    },
+    {
+      "va": "0x3e418",
+      "type": "t",
+      "name": "setallfields"
+    },
+    {
+      "va": "0x3e570",
+      "type": "t",
+      "name": "getfield"
+    },
+    {
+      "va": "0x3e644",
+      "type": "t",
+      "name": "luaY_nvarstack"
+    },
+    {
+      "va": "0x3e68c",
+      "type": "t",
+      "name": "luaY_parser"
+    },
+    {
+      "va": "0x3ea1c",
+      "type": "t",
+      "name": "close_func"
+    },
+    {
+      "va": "0x3eb98",
+      "type": "t",
+      "name": "errorlimit"
+    },
+    {
+      "va": "0x3ec14",
+      "type": "t",
+      "name": "statement"
+    },
+    {
+      "va": "0x4075c",
+      "type": "t",
+      "name": "check_match"
+    },
+    {
+      "va": "0x407e8",
+      "type": "t",
+      "name": "leaveblock"
+    },
+    {
+      "va": "0x40a3c",
+      "type": "t",
+      "name": "subexpr"
+    },
+    {
+      "va": "0x40dfc",
+      "type": "t",
+      "name": "constructor"
+    },
+    {
+      "va": "0x41030",
+      "type": "t",
+      "name": "body"
+    },
+    {
+      "va": "0x414bc",
+      "type": "t",
+      "name": "suffixedexp"
+    },
+    {
+      "va": "0x416c8",
+      "type": "t",
+      "name": "recfield"
+    },
+    {
+      "va": "0x417f0",
+      "type": "t",
+      "name": "adjustlocalvars"
+    },
+    {
+      "va": "0x419b0",
+      "type": "t",
+      "name": "funcargs"
+    },
+    {
+      "va": "0x41b44",
+      "type": "t",
+      "name": "singlevar"
+    },
+    {
+      "va": "0x41bfc",
+      "type": "t",
+      "name": "singlevaraux"
+    },
+    {
+      "va": "0x41ec8",
+      "type": "t",
+      "name": "explist"
+    },
+    {
+      "va": "0x41f40",
+      "type": "t",
+      "name": "createlabel"
+    },
+    {
+      "va": "0x4215c",
+      "type": "t",
+      "name": "undefgoto"
+    },
+    {
+      "va": "0x421d4",
+      "type": "t",
+      "name": "jumpscopeerror"
+    },
+    {
+      "va": "0x42234",
+      "type": "t",
+      "name": "error_expected"
+    },
+    {
+      "va": "0x4226c",
+      "type": "t",
+      "name": "forbody"
+    },
+    {
+      "va": "0x424b4",
+      "type": "t",
+      "name": "restassign"
+    },
+    {
+      "va": "0x42834",
+      "type": "t",
+      "name": "luaE_setdebt"
+    },
+    {
+      "va": "0x42858",
+      "type": "T",
+      "name": "lua_setcstacklimit"
+    },
+    {
+      "va": "0x42860",
+      "type": "t",
+      "name": "luaE_extendCI"
+    },
+    {
+      "va": "0x428a4",
+      "type": "t",
+      "name": "luaE_shrinkCI"
+    },
+    {
+      "va": "0x42910",
+      "type": "t",
+      "name": "luaE_checkcstack"
+    },
+    {
+      "va": "0x42944",
+      "type": "t",
+      "name": "luaE_incCstack"
+    },
+    {
+      "va": "0x42964",
+      "type": "T",
+      "name": "lua_newthread"
+    },
+    {
+      "va": "0x42a98",
+      "type": "t",
+      "name": "luaE_freethread"
+    },
+    {
+      "va": "0x42b40",
+      "type": "t",
+      "name": "luaE_resetthread"
+    },
+    {
+      "va": "0x42be0",
+      "type": "T",
+      "name": "lua_closethread"
+    },
+    {
+      "va": "0x42c9c",
+      "type": "T",
+      "name": "lua_resetthread"
+    },
+    {
+      "va": "0x42d44",
+      "type": "T",
+      "name": "lua_newstate"
+    },
+    {
+      "va": "0x42ec4",
+      "type": "t",
+      "name": "f_luaopen"
+    },
+    {
+      "va": "0x42fcc",
+      "type": "t",
+      "name": "close_state"
+    },
+    {
+      "va": "0x430c0",
+      "type": "T",
+      "name": "lua_close"
+    },
+    {
+      "va": "0x430cc",
+      "type": "t",
+      "name": "luaE_warning"
+    },
+    {
+      "va": "0x430e4",
+      "type": "t",
+      "name": "luaE_warnerror"
+    },
+    {
+      "va": "0x431d8",
+      "type": "t",
+      "name": "luaS_eqlngstr"
+    },
+    {
+      "va": "0x43224",
+      "type": "t",
+      "name": "luaS_hash"
+    },
+    {
+      "va": "0x43254",
+      "type": "t",
+      "name": "luaS_hashlongstr"
+    },
+    {
+      "va": "0x432a8",
+      "type": "t",
+      "name": "luaS_resize"
+    },
+    {
+      "va": "0x433f8",
+      "type": "t",
+      "name": "tablerehash"
+    },
+    {
+      "va": "0x4349c",
+      "type": "t",
+      "name": "luaS_clearcache"
+    },
+    {
+      "va": "0x434ec",
+      "type": "t",
+      "name": "luaS_init"
+    },
+    {
+      "va": "0x435d4",
+      "type": "t",
+      "name": "luaS_newlstr"
+    },
+    {
+      "va": "0x437cc",
+      "type": "t",
+      "name": "luaS_createlngstrobj"
+    },
+    {
+      "va": "0x43814",
+      "type": "t",
+      "name": "luaS_remove"
+    },
+    {
+      "va": "0x4385c",
+      "type": "t",
+      "name": "luaS_new"
+    },
+    {
+      "va": "0x43918",
+      "type": "t",
+      "name": "luaS_newudata"
+    },
+    {
+      "va": "0x439cc",
+      "type": "T",
+      "name": "luaopen_string"
+    },
+    {
+      "va": "0x43aa8",
+      "type": "t",
+      "name": "str_byte"
+    },
+    {
+      "va": "0x43bd0",
+      "type": "t",
+      "name": "str_char"
+    },
+    {
+      "va": "0x43c9c",
+      "type": "t",
+      "name": "str_dump"
+    },
+    {
+      "va": "0x43d34",
+      "type": "t",
+      "name": "str_find"
+    },
+    {
+      "va": "0x43d3c",
+      "type": "t",
+      "name": "str_format"
+    },
+    {
+      "va": "0x44798",
+      "type": "t",
+      "name": "gmatch"
+    },
+    {
+      "va": "0x44890",
+      "type": "t",
+      "name": "str_gsub"
+    },
+    {
+      "va": "0x44de0",
+      "type": "t",
+      "name": "str_len"
+    },
+    {
+      "va": "0x44e18",
+      "type": "t",
+      "name": "str_lower"
+    },
+    {
+      "va": "0x44ea4",
+      "type": "t",
+      "name": "str_match"
+    },
+    {
+      "va": "0x44eac",
+      "type": "t",
+      "name": "str_rep"
+    },
+    {
+      "va": "0x44ff8",
+      "type": "t",
+      "name": "str_reverse"
+    },
+    {
+      "va": "0x4507c",
+      "type": "t",
+      "name": "str_sub"
+    },
+    {
+      "va": "0x45168",
+      "type": "t",
+      "name": "str_upper"
+    },
+    {
+      "va": "0x451f4",
+      "type": "t",
+      "name": "str_pack"
+    },
+    {
+      "va": "0x457a0",
+      "type": "t",
+      "name": "str_packsize"
+    },
+    {
+      "va": "0x45890",
+      "type": "t",
+      "name": "str_unpack"
+    },
+    {
+      "va": "0x45eb0",
+      "type": "t",
+      "name": "writer"
+    },
+    {
+      "va": "0x45f0c",
+      "type": "t",
+      "name": "str_find_aux"
+    },
+    {
+      "va": "0x462e4",
+      "type": "t",
+      "name": "match"
+    },
+    {
+      "va": "0x469f4",
+      "type": "t",
+      "name": "singlematch"
+    },
+    {
+      "va": "0x46b20",
+      "type": "t",
+      "name": "match_class"
+    },
+    {
+      "va": "0x46c1c",
+      "type": "t",
+      "name": "push_onecapture"
+    },
+    {
+      "va": "0x46cf8",
+      "type": "t",
+      "name": "gmatch_aux"
+    },
+    {
+      "va": "0x46de4",
+      "type": "t",
+      "name": "getdetails"
+    },
+    {
+      "va": "0x46efc",
+      "type": "t",
+      "name": "getoption"
+    },
+    {
+      "va": "0x472dc",
+      "type": "t",
+      "name": "arith_add"
+    },
+    {
+      "va": "0x47300",
+      "type": "t",
+      "name": "arith_sub"
+    },
+    {
+      "va": "0x47324",
+      "type": "t",
+      "name": "arith_mul"
+    },
+    {
+      "va": "0x47348",
+      "type": "t",
+      "name": "arith_mod"
+    },
+    {
+      "va": "0x4736c",
+      "type": "t",
+      "name": "arith_pow"
+    },
+    {
+      "va": "0x47390",
+      "type": "t",
+      "name": "arith_div"
+    },
+    {
+      "va": "0x473b4",
+      "type": "t",
+      "name": "arith_idiv"
+    },
+    {
+      "va": "0x473d8",
+      "type": "t",
+      "name": "arith_unm"
+    },
+    {
+      "va": "0x473fc",
+      "type": "t",
+      "name": "arith"
+    },
+    {
+      "va": "0x4758c",
+      "type": "t",
+      "name": "luaH_realasize"
+    },
+    {
+      "va": "0x475c0",
+      "type": "t",
+      "name": "luaH_next"
+    },
+    {
+      "va": "0x47770",
+      "type": "t",
+      "name": "luaH_resize"
+    },
+    {
+      "va": "0x47b78",
+      "type": "t",
+      "name": "luaH_setint"
+    },
+    {
+      "va": "0x47c88",
+      "type": "t",
+      "name": "freehash"
+    },
+    {
+      "va": "0x47cb0",
+      "type": "t",
+      "name": "luaH_resizearray"
+    },
+    {
+      "va": "0x47cd0",
+      "type": "t",
+      "name": "luaH_new"
+    },
+    {
+      "va": "0x47d08",
+      "type": "t",
+      "name": "luaH_free"
+    },
+    {
+      "va": "0x47d9c",
+      "type": "t",
+      "name": "luaH_getint"
+    },
+    {
+      "va": "0x47e64",
+      "type": "t",
+      "name": "luaH_getshortstr"
+    },
+    {
+      "va": "0x47ec0",
+      "type": "t",
+      "name": "luaH_getstr"
+    },
+    {
+      "va": "0x47f58",
+      "type": "t",
+      "name": "getgeneric"
+    },
+    {
+      "va": "0x4805c",
+      "type": "t",
+      "name": "luaH_get"
+    },
+    {
+      "va": "0x482d4",
+      "type": "t",
+      "name": "luaH_finishset"
+    },
+    {
+      "va": "0x482fc",
+      "type": "t",
+      "name": "luaH_newkey"
+    },
+    {
+      "va": "0x48834",
+      "type": "t",
+      "name": "luaH_set"
+    },
+    {
+      "va": "0x488ac",
+      "type": "t",
+      "name": "luaH_getn"
+    },
+    {
+      "va": "0x48d90",
+      "type": "t",
+      "name": "mainpositionTV"
+    },
+    {
+      "va": "0x48f70",
+      "type": "T",
+      "name": "luaopen_table"
+    },
+    {
+      "va": "0x48fc8",
+      "type": "t",
+      "name": "tconcat"
+    },
+    {
+      "va": "0x4915c",
+      "type": "t",
+      "name": "tinsert"
+    },
+    {
+      "va": "0x49260",
+      "type": "t",
+      "name": "tpack"
+    },
+    {
+      "va": "0x492f4",
+      "type": "t",
+      "name": "tunpack"
+    },
+    {
+      "va": "0x493e0",
+      "type": "t",
+      "name": "tremove"
+    },
+    {
+      "va": "0x494c8",
+      "type": "t",
+      "name": "tmove"
+    },
+    {
+      "va": "0x49684",
+      "type": "t",
+      "name": "sort"
+    },
+    {
+      "va": "0x49730",
+      "type": "t",
+      "name": "checktab"
+    },
+    {
+      "va": "0x4983c",
+      "type": "t",
+      "name": "auxsort"
+    },
+    {
+      "va": "0x49c2c",
+      "type": "t",
+      "name": "sort_comp"
+    },
+    {
+      "va": "0x49ce0",
+      "type": "t",
+      "name": "luaT_init"
+    },
+    {
+      "va": "0x49d44",
+      "type": "t",
+      "name": "luaT_gettm"
+    },
+    {
+      "va": "0x49d90",
+      "type": "t",
+      "name": "luaT_gettmbyobj"
+    },
+    {
+      "va": "0x49df0",
+      "type": "t",
+      "name": "luaT_objtypename"
+    },
+    {
+      "va": "0x49e94",
+      "type": "t",
+      "name": "luaT_callTM"
+    },
+    {
+      "va": "0x49f08",
+      "type": "t",
+      "name": "luaT_callTMres"
+    },
+    {
+      "va": "0x49fc4",
+      "type": "t",
+      "name": "luaT_trybinTM"
+    },
+    {
+      "va": "0x4a064",
+      "type": "t",
+      "name": "callbinTM"
+    },
+    {
+      "va": "0x4a210",
+      "type": "t",
+      "name": "luaT_tryconcatTM"
+    },
+    {
+      "va": "0x4a268",
+      "type": "t",
+      "name": "luaT_trybinassocTM"
+    },
+    {
+      "va": "0x4a39c",
+      "type": "t",
+      "name": "luaT_trybiniTM"
+    },
+    {
+      "va": "0x4a3c8",
+      "type": "t",
+      "name": "luaT_callorderTM"
+    },
+    {
+      "va": "0x4a428",
+      "type": "t",
+      "name": "luaT_callorderiTM"
+    },
+    {
+      "va": "0x4a4cc",
+      "type": "t",
+      "name": "luaT_adjustvarargs"
+    },
+    {
+      "va": "0x4a5d8",
+      "type": "t",
+      "name": "luaT_getvarargs"
+    },
+    {
+      "va": "0x4a72c",
+      "type": "T",
+      "name": "main"
+    },
+    {
+      "va": "0x4a834",
+      "type": "t",
+      "name": "pmain"
+    },
+    {
+      "va": "0x4af28",
+      "type": "t",
+      "name": "doREPL"
+    },
+    {
+      "va": "0x4b280",
+      "type": "t",
+      "name": "dostring"
+    },
+    {
+      "va": "0x4b334",
+      "type": "t",
+      "name": "docall"
+    },
+    {
+      "va": "0x4b430",
+      "type": "t",
+      "name": "msghandler"
+    },
+    {
+      "va": "0x4b4d0",
+      "type": "t",
+      "name": "laction"
+    },
+    {
+      "va": "0x4b534",
+      "type": "t",
+      "name": "lstop"
+    },
+    {
+      "va": "0x4b56c",
+      "type": "t",
+      "name": "pushline"
+    },
+    {
+      "va": "0x4b6d0",
+      "type": "t",
+      "name": "l_message"
+    },
+    {
+      "va": "0x4b730",
+      "type": "t",
+      "name": "print_usage"
+    },
+    {
+      "va": "0x4b7d0",
+      "type": "t",
+      "name": "luaU_undump"
+    },
+    {
+      "va": "0x4bb7c",
+      "type": "t",
+      "name": "loadFunction"
+    },
+    {
+      "va": "0x4c614",
+      "type": "t",
+      "name": "error"
+    },
+    {
+      "va": "0x4c648",
+      "type": "t",
+      "name": "loadStringN"
+    },
+    {
+      "va": "0x4c7b8",
+      "type": "T",
+      "name": "luaopen_utf8"
+    },
+    {
+      "va": "0x4c838",
+      "type": "t",
+      "name": "byteoffset"
+    },
+    {
+      "va": "0x4c9fc",
+      "type": "t",
+      "name": "codepoint"
+    },
+    {
+      "va": "0x4cc4c",
+      "type": "t",
+      "name": "utfchar"
+    },
+    {
+      "va": "0x4cd68",
+      "type": "t",
+      "name": "utflen"
+    },
+    {
+      "va": "0x4cf94",
+      "type": "t",
+      "name": "iter_codes"
+    },
+    {
+      "va": "0x4d030",
+      "type": "t",
+      "name": "iter_auxlax"
+    },
+    {
+      "va": "0x4d038",
+      "type": "t",
+      "name": "iter_auxstrict"
+    },
+    {
+      "va": "0x4d040",
+      "type": "t",
+      "name": "iter_aux"
+    },
+    {
+      "va": "0x4d1b8",
+      "type": "t",
+      "name": "luaV_tonumber_"
+    },
+    {
+      "va": "0x4d258",
+      "type": "t",
+      "name": "luaV_flttointeger"
+    },
+    {
+      "va": "0x4d2b0",
+      "type": "t",
+      "name": "luaV_tointegerns"
+    },
+    {
+      "va": "0x4d33c",
+      "type": "t",
+      "name": "luaV_tointeger"
+    },
+    {
+      "va": "0x4d43c",
+      "type": "t",
+      "name": "luaV_finishget"
+    },
+    {
+      "va": "0x4d574",
+      "type": "t",
+      "name": "luaV_finishset"
+    },
+    {
+      "va": "0x4d768",
+      "type": "t",
+      "name": "luaV_lessthan"
+    },
+    {
+      "va": "0x4d888",
+      "type": "t",
+      "name": "lessthanothers"
+    },
+    {
+      "va": "0x4d96c",
+      "type": "t",
+      "name": "luaV_lessequal"
+    },
+    {
+      "va": "0x4da8c",
+      "type": "t",
+      "name": "lessequalothers"
+    },
+    {
+      "va": "0x4db78",
+      "type": "t",
+      "name": "luaV_equalobj"
+    },
+    {
+      "va": "0x4ddf4",
+      "type": "t",
+      "name": "luaV_concat"
+    },
+    {
+      "va": "0x4e0b4",
+      "type": "t",
+      "name": "luaV_objlen"
+    },
+    {
+      "va": "0x4e1c4",
+      "type": "t",
+      "name": "luaV_idiv"
+    },
+    {
+      "va": "0x4e214",
+      "type": "t",
+      "name": "luaV_mod"
+    },
+    {
+      "va": "0x4e25c",
+      "type": "t",
+      "name": "luaV_modf"
+    },
+    {
+      "va": "0x4e2a4",
+      "type": "t",
+      "name": "luaV_shiftl"
+    },
+    {
+      "va": "0x4e2cc",
+      "type": "t",
+      "name": "luaV_finishOp"
+    },
+    {
+      "va": "0x4e3f4",
+      "type": "t",
+      "name": "luaV_execute"
+    },
+    {
+      "va": "0x51a0c",
+      "type": "t",
+      "name": "luaZ_fill"
+    },
+    {
+      "va": "0x51a5c",
+      "type": "t",
+      "name": "luaZ_init"
+    },
+    {
+      "va": "0x51a6c",
+      "type": "t",
+      "name": "luaZ_read"
+    },
+    {
+      "va": "0x51b10",
+      "type": "T",
+      "name": "_init"
+    },
+    {
+      "va": "0x51b20",
+      "type": "T",
+      "name": "_fini"
+    }
+  ],
+  "macho-arm64-lua-debug": [
+    {
+      "va": "0x100000000",
+      "type": "T",
+      "name": "__mh_execute_header"
+    },
+    {
+      "va": "0x100003584",
+      "type": "T",
+      "name": "_lua_checkstack"
+    },
+    {
+      "va": "0x1000035ec",
+      "type": "T",
+      "name": "_lua_xmove"
+    },
+    {
+      "va": "0x100003648",
+      "type": "T",
+      "name": "_lua_atpanic"
+    },
+    {
+      "va": "0x100003658",
+      "type": "T",
+      "name": "_lua_version"
+    },
+    {
+      "va": "0x100003668",
+      "type": "T",
+      "name": "_lua_absindex"
+    },
+    {
+      "va": "0x10000369c",
+      "type": "T",
+      "name": "_lua_gettop"
+    },
+    {
+      "va": "0x1000036b8",
+      "type": "T",
+      "name": "_lua_settop"
+    },
+    {
+      "va": "0x10000375c",
+      "type": "T",
+      "name": "_lua_closeslot"
+    },
+    {
+      "va": "0x10000379c",
+      "type": "T",
+      "name": "_lua_rotate"
+    },
+    {
+      "va": "0x10000388c",
+      "type": "T",
+      "name": "_lua_copy"
+    },
+    {
+      "va": "0x100003a18",
+      "type": "T",
+      "name": "_lua_pushvalue"
+    },
+    {
+      "va": "0x100003ac4",
+      "type": "T",
+      "name": "_lua_type"
+    },
+    {
+      "va": "0x100003b84",
+      "type": "T",
+      "name": "_lua_typename"
+    },
+    {
+      "va": "0x100003b98",
+      "type": "T",
+      "name": "_lua_iscfunction"
+    },
+    {
+      "va": "0x100003c40",
+      "type": "T",
+      "name": "_lua_isinteger"
+    },
+    {
+      "va": "0x100003ce0",
+      "type": "T",
+      "name": "_lua_isnumber"
+    },
+    {
+      "va": "0x100003da8",
+      "type": "T",
+      "name": "_lua_isstring"
+    },
+    {
+      "va": "0x100003e50",
+      "type": "T",
+      "name": "_lua_isuserdata"
+    },
+    {
+      "va": "0x100003ef4",
+      "type": "T",
+      "name": "_lua_rawequal"
+    },
+    {
+      "va": "0x10000406c",
+      "type": "T",
+      "name": "_lua_arith"
+    },
+    {
+      "va": "0x1000040d4",
+      "type": "T",
+      "name": "_lua_compare"
+    },
+    {
+      "va": "0x100004264",
+      "type": "T",
+      "name": "_lua_stringtonumber"
+    },
+    {
+      "va": "0x1000042a0",
+      "type": "T",
+      "name": "_lua_tonumberx"
+    },
+    {
+      "va": "0x100004390",
+      "type": "T",
+      "name": "_lua_tointegerx"
+    },
+    {
+      "va": "0x100004488",
+      "type": "T",
+      "name": "_lua_toboolean"
+    },
+    {
+      "va": "0x10000452c",
+      "type": "T",
+      "name": "_lua_tolstring"
+    },
+    {
+      "va": "0x1000046fc",
+      "type": "T",
+      "name": "_lua_rawlen"
+    },
+    {
+      "va": "0x1000047e0",
+      "type": "T",
+      "name": "_lua_tocfunction"
+    },
+    {
+      "va": "0x1000048a0",
+      "type": "T",
+      "name": "_lua_touserdata"
+    },
+    {
+      "va": "0x10000497c",
+      "type": "T",
+      "name": "_lua_tothread"
+    },
+    {
+      "va": "0x100004a28",
+      "type": "T",
+      "name": "_lua_topointer"
+    },
+    {
+      "va": "0x100004b20",
+      "type": "T",
+      "name": "_lua_pushnil"
+    },
+    {
+      "va": "0x100004b38",
+      "type": "T",
+      "name": "_lua_pushnumber"
+    },
+    {
+      "va": "0x100004b58",
+      "type": "T",
+      "name": "_lua_pushinteger"
+    },
+    {
+      "va": "0x100004b78",
+      "type": "T",
+      "name": "_lua_pushlstring"
+    },
+    {
+      "va": "0x100004bf0",
+      "type": "T",
+      "name": "_lua_pushstring"
+    },
+    {
+      "va": "0x100004c64",
+      "type": "T",
+      "name": "_lua_pushvfstring"
+    },
+    {
+      "va": "0x100004ca8",
+      "type": "T",
+      "name": "_lua_pushfstring"
+    },
+    {
+      "va": "0x100004d00",
+      "type": "T",
+      "name": "_lua_pushcclosure"
+    },
+    {
+      "va": "0x100004eb4",
+      "type": "T",
+      "name": "_lua_pushboolean"
+    },
+    {
+      "va": "0x100004ed8",
+      "type": "T",
+      "name": "_lua_pushlightuserdata"
+    },
+    {
+      "va": "0x100004ef8",
+      "type": "T",
+      "name": "_lua_pushthread"
+    },
+    {
+      "va": "0x100004f24",
+      "type": "T",
+      "name": "_lua_getglobal"
+    },
+    {
+      "va": "0x100004fe8",
+      "type": "T",
+      "name": "_lua_gettable"
+    },
+    {
+      "va": "0x100005100",
+      "type": "T",
+      "name": "_lua_getfield"
+    },
+    {
+      "va": "0x100005250",
+      "type": "T",
+      "name": "_lua_geti"
+    },
+    {
+      "va": "0x1000053b0",
+      "type": "T",
+      "name": "_lua_rawget"
+    },
+    {
+      "va": "0x1000054b0",
+      "type": "T",
+      "name": "_lua_rawgeti"
+    },
+    {
+      "va": "0x1000055a4",
+      "type": "T",
+      "name": "_lua_rawgetp"
+    },
+    {
+      "va": "0x1000056ac",
+      "type": "T",
+      "name": "_lua_createtable"
+    },
+    {
+      "va": "0x100005740",
+      "type": "T",
+      "name": "_lua_getmetatable"
+    },
+    {
+      "va": "0x10000584c",
+      "type": "T",
+      "name": "_lua_getiuservalue"
+    },
+    {
+      "va": "0x100005954",
+      "type": "T",
+      "name": "_lua_setglobal"
+    },
+    {
+      "va": "0x10000596c",
+      "type": "t",
+      "name": "_auxsetstr"
+    },
+    {
+      "va": "0x100005a58",
+      "type": "T",
+      "name": "_lua_settable"
+    },
+    {
+      "va": "0x100005ba0",
+      "type": "T",
+      "name": "_lua_setfield"
+    },
+    {
+      "va": "0x100005c38",
+      "type": "T",
+      "name": "_lua_seti"
+    },
+    {
+      "va": "0x100005dc4",
+      "type": "T",
+      "name": "_lua_rawset"
+    },
+    {
+      "va": "0x100005dd4",
+      "type": "t",
+      "name": "_aux_rawset"
+    },
+    {
+      "va": "0x100005eec",
+      "type": "T",
+      "name": "_lua_rawsetp"
+    },
+    {
+      "va": "0x100005f1c",
+      "type": "T",
+      "name": "_lua_rawseti"
+    },
+    {
+      "va": "0x10000601c",
+      "type": "T",
+      "name": "_lua_setmetatable"
+    },
+    {
+      "va": "0x100006174",
+      "type": "T",
+      "name": "_lua_setiuservalue"
+    },
+    {
+      "va": "0x1000062a0",
+      "type": "T",
+      "name": "_lua_callk"
+    },
+    {
+      "va": "0x100006324",
+      "type": "T",
+      "name": "_lua_pcallk"
+    },
+    {
+      "va": "0x100006450",
+      "type": "t",
+      "name": "_f_call"
+    },
+    {
+      "va": "0x100006460",
+      "type": "T",
+      "name": "_lua_load"
+    },
+    {
+      "va": "0x100006534",
+      "type": "T",
+      "name": "_lua_dump"
+    },
+    {
+      "va": "0x100006564",
+      "type": "T",
+      "name": "_lua_status"
+    },
+    {
+      "va": "0x10000656c",
+      "type": "T",
+      "name": "_lua_gc"
+    },
+    {
+      "va": "0x100006818",
+      "type": "T",
+      "name": "_lua_error"
+    },
+    {
+      "va": "0x100006850",
+      "type": "T",
+      "name": "_lua_next"
+    },
+    {
+      "va": "0x100006928",
+      "type": "T",
+      "name": "_lua_toclose"
+    },
+    {
+      "va": "0x10000698c",
+      "type": "T",
+      "name": "_lua_concat"
+    },
+    {
+      "va": "0x100006a10",
+      "type": "T",
+      "name": "_lua_len"
+    },
+    {
+      "va": "0x100006ad4",
+      "type": "T",
+      "name": "_lua_getallocf"
+    },
+    {
+      "va": "0x100006af0",
+      "type": "T",
+      "name": "_lua_setallocf"
+    },
+    {
+      "va": "0x100006afc",
+      "type": "T",
+      "name": "_lua_setwarnf"
+    },
+    {
+      "va": "0x100006b0c",
+      "type": "T",
+      "name": "_lua_warning"
+    },
+    {
+      "va": "0x100006b10",
+      "type": "T",
+      "name": "_lua_newuserdatauv"
+    },
+    {
+      "va": "0x100006b80",
+      "type": "T",
+      "name": "_lua_getupvalue"
+    },
+    {
+      "va": "0x100006cc4",
+      "type": "T",
+      "name": "_lua_setupvalue"
+    },
+    {
+      "va": "0x100006e34",
+      "type": "T",
+      "name": "_lua_upvalueid"
+    },
+    {
+      "va": "0x100006fe4",
+      "type": "T",
+      "name": "_lua_upvaluejoin"
+    },
+    {
+      "va": "0x1000071a8",
+      "type": "T",
+      "name": "_luaL_traceback"
+    },
+    {
+      "va": "0x10000765c",
+      "type": "T",
+      "name": "_luaL_buffinit"
+    },
+    {
+      "va": "0x100007678",
+      "type": "T",
+      "name": "_luaL_addstring"
+    },
+    {
+      "va": "0x1000076d8",
+      "type": "T",
+      "name": "_luaL_prepbuffsize"
+    },
+    {
+      "va": "0x1000076e0",
+      "type": "T",
+      "name": "_luaL_addvalue"
+    },
+    {
+      "va": "0x10000775c",
+      "type": "T",
+      "name": "_luaL_pushresult"
+    },
+    {
+      "va": "0x1000077bc",
+      "type": "T",
+      "name": "_luaL_argerror"
+    },
+    {
+      "va": "0x1000078d0",
+      "type": "T",
+      "name": "_luaL_error"
+    },
+    {
+      "va": "0x1000079b0",
+      "type": "t",
+      "name": "_pushglobalfuncname"
+    },
+    {
+      "va": "0x100007ae8",
+      "type": "T",
+      "name": "_luaL_typeerror"
+    },
+    {
+      "va": "0x100007be4",
+      "type": "T",
+      "name": "_luaL_getmetafield"
+    },
+    {
+      "va": "0x100007c68",
+      "type": "T",
+      "name": "_luaL_where"
+    },
+    {
+      "va": "0x100007d0c",
+      "type": "T",
+      "name": "_luaL_fileresult"
+    },
+    {
+      "va": "0x100007dbc",
+      "type": "T",
+      "name": "_luaL_execresult"
+    },
+    {
+      "va": "0x100007eb0",
+      "type": "T",
+      "name": "_luaL_newmetatable"
+    },
+    {
+      "va": "0x100007f4c",
+      "type": "T",
+      "name": "_luaL_setmetatable"
+    },
+    {
+      "va": "0x100007f80",
+      "type": "T",
+      "name": "_luaL_testudata"
+    },
+    {
+      "va": "0x10000800c",
+      "type": "T",
+      "name": "_luaL_checkudata"
+    },
+    {
+      "va": "0x1000080ac",
+      "type": "T",
+      "name": "_luaL_checkoption"
+    },
+    {
+      "va": "0x1000081c8",
+      "type": "T",
+      "name": "_luaL_optlstring"
+    },
+    {
+      "va": "0x100008260",
+      "type": "T",
+      "name": "_luaL_checklstring"
+    },
+    {
+      "va": "0x1000082b8",
+      "type": "T",
+      "name": "_luaL_checkstack"
+    },
+    {
+      "va": "0x100008320",
+      "type": "T",
+      "name": "_luaL_checktype"
+    },
+    {
+      "va": "0x100008380",
+      "type": "T",
+      "name": "_luaL_checkany"
+    },
+    {
+      "va": "0x1000083c8",
+      "type": "T",
+      "name": "_luaL_checknumber"
+    },
+    {
+      "va": "0x100008430",
+      "type": "T",
+      "name": "_luaL_optnumber"
+    },
+    {
+      "va": "0x1000084b0",
+      "type": "T",
+      "name": "_luaL_checkinteger"
+    },
+    {
+      "va": "0x100008508",
+      "type": "t",
+      "name": "_interror"
+    },
+    {
+      "va": "0x100008564",
+      "type": "T",
+      "name": "_luaL_optinteger"
+    },
+    {
+      "va": "0x1000085d4",
+      "type": "t",
+      "name": "_prepbuffsize"
+    },
+    {
+      "va": "0x1000087cc",
+      "type": "T",
+      "name": "_luaL_addlstring"
+    },
+    {
+      "va": "0x100008820",
+      "type": "T",
+      "name": "_luaL_pushresultsize"
+    },
+    {
+      "va": "0x100008888",
+      "type": "T",
+      "name": "_luaL_buffinitsize"
+    },
+    {
+      "va": "0x1000088d0",
+      "type": "T",
+      "name": "_luaL_ref"
+    },
+    {
+      "va": "0x1000089d4",
+      "type": "T",
+      "name": "_luaL_unref"
+    },
+    {
+      "va": "0x100008a48",
+      "type": "T",
+      "name": "_luaL_loadfilex"
+    },
+    {
+      "va": "0x100008c74",
+      "type": "t",
+      "name": "_errfile"
+    },
+    {
+      "va": "0x100008d18",
+      "type": "t",
+      "name": "_skipcomment"
+    },
+    {
+      "va": "0x100008db8",
+      "type": "t",
+      "name": "_getF"
+    },
+    {
+      "va": "0x100008e20",
+      "type": "T",
+      "name": "_luaL_loadbufferx"
+    },
+    {
+      "va": "0x100008e4c",
+      "type": "t",
+      "name": "_getS"
+    },
+    {
+      "va": "0x100008e6c",
+      "type": "T",
+      "name": "_luaL_loadstring"
+    },
+    {
+      "va": "0x100008ebc",
+      "type": "T",
+      "name": "_luaL_callmeta"
+    },
+    {
+      "va": "0x100008f74",
+      "type": "T",
+      "name": "_luaL_len"
+    },
+    {
+      "va": "0x100008fdc",
+      "type": "T",
+      "name": "_luaL_tolstring"
+    },
+    {
+      "va": "0x100009234",
+      "type": "T",
+      "name": "_luaL_setfuncs"
+    },
+    {
+      "va": "0x10000931c",
+      "type": "T",
+      "name": "_luaL_getsubtable"
+    },
+    {
+      "va": "0x1000093a8",
+      "type": "T",
+      "name": "_luaL_requiref"
+    },
+    {
+      "va": "0x100009510",
+      "type": "T",
+      "name": "_luaL_addgsub"
+    },
+    {
+      "va": "0x100009630",
+      "type": "T",
+      "name": "_luaL_gsub"
+    },
+    {
+      "va": "0x100009728",
+      "type": "T",
+      "name": "_luaL_newstate"
+    },
+    {
+      "va": "0x100009780",
+      "type": "t",
+      "name": "_l_alloc"
+    },
+    {
+      "va": "0x1000097a8",
+      "type": "t",
+      "name": "_panic"
+    },
+    {
+      "va": "0x100009824",
+      "type": "t",
+      "name": "_warnfoff"
+    },
+    {
+      "va": "0x1000098c4",
+      "type": "T",
+      "name": "_luaL_checkversion_"
+    },
+    {
+      "va": "0x100009940",
+      "type": "t",
+      "name": "_findfield"
+    },
+    {
+      "va": "0x100009a58",
+      "type": "t",
+      "name": "_boxgc"
+    },
+    {
+      "va": "0x100009ab0",
+      "type": "t",
+      "name": "_warnfon"
+    },
+    {
+      "va": "0x100009be4",
+      "type": "t",
+      "name": "_warnfcont"
+    },
+    {
+      "va": "0x100009c60",
+      "type": "T",
+      "name": "_luaopen_base"
+    },
+    {
+      "va": "0x100009ce8",
+      "type": "t",
+      "name": "_luaB_assert"
+    },
+    {
+      "va": "0x100009d68",
+      "type": "t",
+      "name": "_luaB_collectgarbage"
+    },
+    {
+      "va": "0x100009f64",
+      "type": "t",
+      "name": "_luaB_dofile"
+    },
+    {
+      "va": "0x100009fec",
+      "type": "t",
+      "name": "_luaB_error"
+    },
+    {
+      "va": "0x10000a068",
+      "type": "t",
+      "name": "_luaB_getmetatable"
+    },
+    {
+      "va": "0x10000a0c0",
+      "type": "t",
+      "name": "_luaB_ipairs"
+    },
+    {
+      "va": "0x10000a114",
+      "type": "t",
+      "name": "_luaB_loadfile"
+    },
+    {
+      "va": "0x10000a1ec",
+      "type": "t",
+      "name": "_luaB_load"
+    },
+    {
+      "va": "0x10000a344",
+      "type": "t",
+      "name": "_luaB_next"
+    },
+    {
+      "va": "0x10000a39c",
+      "type": "t",
+      "name": "_luaB_pairs"
+    },
+    {
+      "va": "0x10000a430",
+      "type": "t",
+      "name": "_luaB_pcall"
+    },
+    {
+      "va": "0x10000a4cc",
+      "type": "t",
+      "name": "_luaB_print"
+    },
+    {
+      "va": "0x10000a5d0",
+      "type": "t",
+      "name": "_luaB_warn"
+    },
+    {
+      "va": "0x10000a688",
+      "type": "t",
+      "name": "_luaB_rawequal"
+    },
+    {
+      "va": "0x10000a6d8",
+      "type": "t",
+      "name": "_luaB_rawlen"
+    },
+    {
+      "va": "0x10000a73c",
+      "type": "t",
+      "name": "_luaB_rawget"
+    },
+    {
+      "va": "0x10000a78c",
+      "type": "t",
+      "name": "_luaB_rawset"
+    },
+    {
+      "va": "0x10000a7e8",
+      "type": "t",
+      "name": "_luaB_select"
+    },
+    {
+      "va": "0x10000a8a4",
+      "type": "t",
+      "name": "_luaB_setmetatable"
+    },
+    {
+      "va": "0x10000a948",
+      "type": "t",
+      "name": "_luaB_tonumber"
+    },
+    {
+      "va": "0x10000ab68",
+      "type": "t",
+      "name": "_luaB_tostring"
+    },
+    {
+      "va": "0x10000aba0",
+      "type": "t",
+      "name": "_luaB_type"
+    },
+    {
+      "va": "0x10000ac04",
+      "type": "t",
+      "name": "_luaB_xpcall"
+    },
+    {
+      "va": "0x10000acb4",
+      "type": "t",
+      "name": "_dofilecont"
+    },
+    {
+      "va": "0x10000accc",
+      "type": "t",
+      "name": "_ipairsaux"
+    },
+    {
+      "va": "0x10000ad24",
+      "type": "t",
+      "name": "_generic_reader"
+    },
+    {
+      "va": "0x10000adf4",
+      "type": "t",
+      "name": "_pairscont"
+    },
+    {
+      "va": "0x10000adfc",
+      "type": "t",
+      "name": "_finishpcall"
+    },
+    {
+      "va": "0x10000ae48",
+      "type": "T",
+      "name": "_luaK_semerror"
+    },
+    {
+      "va": "0x10000ae58",
+      "type": "T",
+      "name": "_luaK_exp2const"
+    },
+    {
+      "va": "0x10000af3c",
+      "type": "T",
+      "name": "_luaK_nil"
+    },
+    {
+      "va": "0x10000b060",
+      "type": "T",
+      "name": "_luaK_codeABCk"
+    },
+    {
+      "va": "0x10000b0f0",
+      "type": "T",
+      "name": "_luaK_concat"
+    },
+    {
+      "va": "0x10000b188",
+      "type": "T",
+      "name": "_luaK_jump"
+    },
+    {
+      "va": "0x10000b208",
+      "type": "T",
+      "name": "_luaK_ret"
+    },
+    {
+      "va": "0x10000b2a8",
+      "type": "T",
+      "name": "_luaK_getlabel"
+    },
+    {
+      "va": "0x10000b2b8",
+      "type": "T",
+      "name": "_luaK_patchlist"
+    },
+    {
+      "va": "0x10000b2c4",
+      "type": "t",
+      "name": "_patchlistaux"
+    },
+    {
+      "va": "0x10000b3f8",
+      "type": "T",
+      "name": "_luaK_patchtohere"
+    },
+    {
+      "va": "0x10000b40c",
+      "type": "T",
+      "name": "_luaK_code"
+    },
+    {
+      "va": "0x10000b490",
+      "type": "t",
+      "name": "_savelineinfo"
+    },
+    {
+      "va": "0x10000b570",
+      "type": "T",
+      "name": "_luaK_codeABx"
+    },
+    {
+      "va": "0x10000b5f8",
+      "type": "T",
+      "name": "_luaK_checkstack"
+    },
+    {
+      "va": "0x10000b638",
+      "type": "T",
+      "name": "_luaK_reserveregs"
+    },
+    {
+      "va": "0x10000b680",
+      "type": "T",
+      "name": "_luaK_int"
+    },
+    {
+      "va": "0x10000b760",
+      "type": "t",
+      "name": "_luaK_codek"
+    },
+    {
+      "va": "0x10000b880",
+      "type": "T",
+      "name": "_luaK_setreturns"
+    },
+    {
+      "va": "0x10000b8f8",
+      "type": "T",
+      "name": "_luaK_setoneret"
+    },
+    {
+      "va": "0x10000b954",
+      "type": "T",
+      "name": "_luaK_dischargevars"
+    },
+    {
+      "va": "0x10000bc64",
+      "type": "T",
+      "name": "_luaK_exp2nextreg"
+    },
+    {
+      "va": "0x10000bd04",
+      "type": "t",
+      "name": "_exp2reg"
+    },
+    {
+      "va": "0x10000c058",
+      "type": "T",
+      "name": "_luaK_exp2anyreg"
+    },
+    {
+      "va": "0x10000c0dc",
+      "type": "T",
+      "name": "_luaK_exp2anyregup"
+    },
+    {
+      "va": "0x10000c188",
+      "type": "T",
+      "name": "_luaK_exp2val"
+    },
+    {
+      "va": "0x10000c24c",
+      "type": "T",
+      "name": "_luaK_storevar"
+    },
+    {
+      "va": "0x10000c4c8",
+      "type": "T",
+      "name": "_luaK_self"
+    },
+    {
+      "va": "0x10000c664",
+      "type": "T",
+      "name": "_luaK_goiftrue"
+    },
+    {
+      "va": "0x10000c7b8",
+      "type": "t",
+      "name": "_jumponcond"
+    },
+    {
+      "va": "0x10000ca2c",
+      "type": "T",
+      "name": "_luaK_goiffalse"
+    },
+    {
+      "va": "0x10000cb30",
+      "type": "T",
+      "name": "_luaK_indexed"
+    },
+    {
+      "va": "0x10000cd74",
+      "type": "T",
+      "name": "_luaK_prefix"
+    },
+    {
+      "va": "0x10000d1ec",
+      "type": "t",
+      "name": "_constfolding"
+    },
+    {
+      "va": "0x10000d37c",
+      "type": "T",
+      "name": "_luaK_infix"
+    },
+    {
+      "va": "0x10000d5b8",
+      "type": "t",
+      "name": "_exp2RK"
+    },
+    {
+      "va": "0x10000d64c",
+      "type": "T",
+      "name": "_luaK_posfix"
+    },
+    {
+      "va": "0x10000e324",
+      "type": "t",
+      "name": "_finishbinexpneg"
+    },
+    {
+      "va": "0x10000e3cc",
+      "type": "t",
+      "name": "_codebinexpval"
+    },
+    {
+      "va": "0x10000e490",
+      "type": "T",
+      "name": "_luaK_fixline"
+    },
+    {
+      "va": "0x10000e4e4",
+      "type": "T",
+      "name": "_luaK_settablesize"
+    },
+    {
+      "va": "0x10000e578",
+      "type": "T",
+      "name": "_luaK_setlist"
+    },
+    {
+      "va": "0x10000e6a4",
+      "type": "T",
+      "name": "_luaK_finish"
+    },
+    {
+      "va": "0x10000e7bc",
+      "type": "t",
+      "name": "_addk"
+    },
+    {
+      "va": "0x10000e988",
+      "type": "t",
+      "name": "_discharge2reg"
+    },
+    {
+      "va": "0x10000ebec",
+      "type": "t",
+      "name": "_luaK_exp2K"
+    },
+    {
+      "va": "0x10000ed8c",
+      "type": "t",
+      "name": "_finishbinexpval"
+    },
+    {
+      "va": "0x10000f05c",
+      "type": "T",
+      "name": "_luaopen_coroutine"
+    },
+    {
+      "va": "0x10000f0b4",
+      "type": "t",
+      "name": "_luaB_cocreate"
+    },
+    {
+      "va": "0x10000f108",
+      "type": "t",
+      "name": "_luaB_coresume"
+    },
+    {
+      "va": "0x10000f1b0",
+      "type": "t",
+      "name": "_luaB_corunning"
+    },
+    {
+      "va": "0x10000f1e0",
+      "type": "t",
+      "name": "_luaB_costatus"
+    },
+    {
+      "va": "0x10000f2d8",
+      "type": "t",
+      "name": "_luaB_cowrap"
+    },
+    {
+      "va": "0x10000f340",
+      "type": "t",
+      "name": "_luaB_yield"
+    },
+    {
+      "va": "0x10000f370",
+      "type": "t",
+      "name": "_luaB_yieldable"
+    },
+    {
+      "va": "0x10000f3e4",
+      "type": "t",
+      "name": "_luaB_close"
+    },
+    {
+      "va": "0x10000f508",
+      "type": "t",
+      "name": "_auxresume"
+    },
+    {
+      "va": "0x10000f5e4",
+      "type": "t",
+      "name": "_luaB_auxwrap"
+    },
+    {
+      "va": "0x10000f6bc",
+      "type": "T",
+      "name": "_luaopen_debug"
+    },
+    {
+      "va": "0x10000f714",
+      "type": "t",
+      "name": "_db_debug"
+    },
+    {
+      "va": "0x10000f8b4",
+      "type": "t",
+      "name": "_db_getuservalue"
+    },
+    {
+      "va": "0x10000f92c",
+      "type": "t",
+      "name": "_db_gethook"
+    },
+    {
+      "va": "0x10000fabc",
+      "type": "t",
+      "name": "_db_getinfo"
+    },
+    {
+      "va": "0x10000ff5c",
+      "type": "t",
+      "name": "_db_getlocal"
+    },
+    {
+      "va": "0x1000100f0",
+      "type": "t",
+      "name": "_db_getregistry"
+    },
+    {
+      "va": "0x100010110",
+      "type": "t",
+      "name": "_db_getmetatable"
+    },
+    {
+      "va": "0x100010150",
+      "type": "t",
+      "name": "_db_getupvalue"
+    },
+    {
+      "va": "0x1000101bc",
+      "type": "t",
+      "name": "_db_upvaluejoin"
+    },
+    {
+      "va": "0x1000102e0",
+      "type": "t",
+      "name": "_db_upvalueid"
+    },
+    {
+      "va": "0x100010348",
+      "type": "t",
+      "name": "_db_setuservalue"
+    },
+    {
+      "va": "0x1000103bc",
+      "type": "t",
+      "name": "_db_sethook"
+    },
+    {
+      "va": "0x1000105ac",
+      "type": "t",
+      "name": "_db_setlocal"
+    },
+    {
+      "va": "0x100010710",
+      "type": "t",
+      "name": "_db_setmetatable"
+    },
+    {
+      "va": "0x100010770",
+      "type": "t",
+      "name": "_db_setupvalue"
+    },
+    {
+      "va": "0x1000107f4",
+      "type": "t",
+      "name": "_db_traceback"
+    },
+    {
+      "va": "0x1000108b0",
+      "type": "t",
+      "name": "_db_setcstacklimit"
+    },
+    {
+      "va": "0x1000108f0",
+      "type": "t",
+      "name": "_hookf"
+    },
+    {
+      "va": "0x100010994",
+      "type": "T",
+      "name": "_luaG_getfuncline"
+    },
+    {
+      "va": "0x100010b20",
+      "type": "T",
+      "name": "_lua_sethook"
+    },
+    {
+      "va": "0x100010b70",
+      "type": "T",
+      "name": "_lua_gethook"
+    },
+    {
+      "va": "0x100010b78",
+      "type": "T",
+      "name": "_lua_gethookmask"
+    },
+    {
+      "va": "0x100010b80",
+      "type": "T",
+      "name": "_lua_gethookcount"
+    },
+    {
+      "va": "0x100010b88",
+      "type": "T",
+      "name": "_lua_getstack"
+    },
+    {
+      "va": "0x100010be0",
+      "type": "T",
+      "name": "_luaG_findlocal"
+    },
+    {
+      "va": "0x100010cf8",
+      "type": "T",
+      "name": "_lua_getlocal"
+    },
+    {
+      "va": "0x100010e58",
+      "type": "T",
+      "name": "_lua_setlocal"
+    },
+    {
+      "va": "0x100010f84",
+      "type": "T",
+      "name": "_lua_getinfo"
+    },
+    {
+      "va": "0x100011818",
+      "type": "T",
+      "name": "_luaG_typeerror"
+    },
+    {
+      "va": "0x10001184c",
+      "type": "t",
+      "name": "_typeerror"
+    },
+    {
+      "va": "0x100011888",
+      "type": "t",
+      "name": "_varinfo"
+    },
+    {
+      "va": "0x10001199c",
+      "type": "T",
+      "name": "_luaG_callerror"
+    },
+    {
+      "va": "0x100011a08",
+      "type": "t",
+      "name": "_funcnamefromcall"
+    },
+    {
+      "va": "0x100011b28",
+      "type": "T",
+      "name": "_luaG_forerror"
+    },
+    {
+      "va": "0x100011b58",
+      "type": "T",
+      "name": "_luaG_runerror"
+    },
+    {
+      "va": "0x100011dcc",
+      "type": "T",
+      "name": "_luaG_concaterror"
+    },
+    {
+      "va": "0x100011df4",
+      "type": "T",
+      "name": "_luaG_opinterror"
+    },
+    {
+      "va": "0x100011e14",
+      "type": "T",
+      "name": "_luaG_tointerror"
+    },
+    {
+      "va": "0x100011e68",
+      "type": "T",
+      "name": "_luaG_ordererror"
+    },
+    {
+      "va": "0x100011ed4",
+      "type": "T",
+      "name": "_luaG_addinfo"
+    },
+    {
+      "va": "0x100011f80",
+      "type": "T",
+      "name": "_luaG_errormsg"
+    },
+    {
+      "va": "0x100011fec",
+      "type": "T",
+      "name": "_luaG_tracecall"
+    },
+    {
+      "va": "0x100012058",
+      "type": "T",
+      "name": "_luaG_traceexec"
+    },
+    {
+      "va": "0x100012688",
+      "type": "t",
+      "name": "_getobjname"
+    },
+    {
+      "va": "0x1000128ec",
+      "type": "t",
+      "name": "_basicgetobjname"
+    },
+    {
+      "va": "0x100012b2c",
+      "type": "T",
+      "name": "_luaD_seterrorobj"
+    },
+    {
+      "va": "0x100012b78",
+      "type": "T",
+      "name": "_luaD_throw"
+    },
+    {
+      "va": "0x100012bf8",
+      "type": "T",
+      "name": "_luaD_rawrunprotected"
+    },
+    {
+      "va": "0x100012c74",
+      "type": "T",
+      "name": "_luaD_errerr"
+    },
+    {
+      "va": "0x100012cc0",
+      "type": "T",
+      "name": "_luaD_reallocstack"
+    },
+    {
+      "va": "0x100012ecc",
+      "type": "t",
+      "name": "_correctstack"
+    },
+    {
+      "va": "0x100012f4c",
+      "type": "T",
+      "name": "_luaD_growstack"
+    },
+    {
+      "va": "0x100012ff8",
+      "type": "T",
+      "name": "_luaD_shrinkstack"
+    },
+    {
+      "va": "0x1000130a4",
+      "type": "T",
+      "name": "_luaD_inctop"
+    },
+    {
+      "va": "0x1000130f4",
+      "type": "T",
+      "name": "_luaD_hook"
+    },
+    {
+      "va": "0x100013254",
+      "type": "T",
+      "name": "_luaD_hookcall"
+    },
+    {
+      "va": "0x1000132bc",
+      "type": "T",
+      "name": "_luaD_poscall"
+    },
+    {
+      "va": "0x10001351c",
+      "type": "t",
+      "name": "_rethook"
+    },
+    {
+      "va": "0x1000135f0",
+      "type": "T",
+      "name": "_luaD_pretailcall"
+    },
+    {
+      "va": "0x100013924",
+      "type": "t",
+      "name": "_precallC"
+    },
+    {
+      "va": "0x100013a30",
+      "type": "t",
+      "name": "_tryfuncTM"
+    },
+    {
+      "va": "0x100013b14",
+      "type": "T",
+      "name": "_luaD_precall"
+    },
+    {
+      "va": "0x100013c70",
+      "type": "T",
+      "name": "_luaD_call"
+    },
+    {
+      "va": "0x100013d30",
+      "type": "T",
+      "name": "_luaD_callnoyield"
+    },
+    {
+      "va": "0x100013df8",
+      "type": "T",
+      "name": "_lua_resume"
+    },
+    {
+      "va": "0x100013fe8",
+      "type": "t",
+      "name": "_resume"
+    },
+    {
+      "va": "0x100014104",
+      "type": "T",
+      "name": "_lua_isyieldable"
+    },
+    {
+      "va": "0x100014114",
+      "type": "T",
+      "name": "_lua_yieldk"
+    },
+    {
+      "va": "0x100014188",
+      "type": "T",
+      "name": "_luaD_closeprotected"
+    },
+    {
+      "va": "0x100014228",
+      "type": "t",
+      "name": "_closepaux"
+    },
+    {
+      "va": "0x10001423c",
+      "type": "T",
+      "name": "_luaD_pcall"
+    },
+    {
+      "va": "0x100014308",
+      "type": "T",
+      "name": "_luaD_protectedparser"
+    },
+    {
+      "va": "0x100014490",
+      "type": "t",
+      "name": "_f_parser"
+    },
+    {
+      "va": "0x100014590",
+      "type": "t",
+      "name": "_unroll"
+    },
+    {
+      "va": "0x1000146e0",
+      "type": "T",
+      "name": "_luaU_dump"
+    },
+    {
+      "va": "0x100014890",
+      "type": "t",
+      "name": "_dumpFunction"
+    },
+    {
+      "va": "0x10001519c",
+      "type": "t",
+      "name": "_dumpString"
+    },
+    {
+      "va": "0x1000152c4",
+      "type": "T",
+      "name": "_luaF_newCclosure"
+    },
+    {
+      "va": "0x1000152f8",
+      "type": "T",
+      "name": "_luaF_newLclosure"
+    },
+    {
+      "va": "0x100015354",
+      "type": "T",
+      "name": "_luaF_initupvals"
+    },
+    {
+      "va": "0x1000153e8",
+      "type": "T",
+      "name": "_luaF_findupval"
+    },
+    {
+      "va": "0x100015498",
+      "type": "T",
+      "name": "_luaF_newtbcupval"
+    },
+    {
+      "va": "0x10001556c",
+      "type": "T",
+      "name": "_luaF_unlinkupval"
+    },
+    {
+      "va": "0x100015584",
+      "type": "T",
+      "name": "_luaF_closeupval"
+    },
+    {
+      "va": "0x100015624",
+      "type": "T",
+      "name": "_luaF_close"
+    },
+    {
+      "va": "0x1000157d0",
+      "type": "T",
+      "name": "_luaF_newproto"
+    },
+    {
+      "va": "0x100015810",
+      "type": "T",
+      "name": "_luaF_freeproto"
+    },
+    {
+      "va": "0x1000158c0",
+      "type": "T",
+      "name": "_luaF_getlocalname"
+    },
+    {
+      "va": "0x100015918",
+      "type": "T",
+      "name": "_luaC_barrier_"
+    },
+    {
+      "va": "0x100015990",
+      "type": "t",
+      "name": "_reallymarkobject"
+    },
+    {
+      "va": "0x100015ac4",
+      "type": "T",
+      "name": "_luaC_barrierback_"
+    },
+    {
+      "va": "0x100015b60",
+      "type": "T",
+      "name": "_luaC_fix"
+    },
+    {
+      "va": "0x100015b8c",
+      "type": "T",
+      "name": "_luaC_newobjdt"
+    },
+    {
+      "va": "0x100015be8",
+      "type": "T",
+      "name": "_luaC_newobj"
+    },
+    {
+      "va": "0x100015c34",
+      "type": "T",
+      "name": "_luaC_checkfinalizer"
+    },
+    {
+      "va": "0x100015d64",
+      "type": "t",
+      "name": "_sweeptolive"
+    },
+    {
+      "va": "0x100015e00",
+      "type": "T",
+      "name": "_luaC_changemode"
+    },
+    {
+      "va": "0x100015ec0",
+      "type": "t",
+      "name": "_entergen"
+    },
+    {
+      "va": "0x100015f74",
+      "type": "T",
+      "name": "_luaC_freeallobjects"
+    },
+    {
+      "va": "0x1000160f0",
+      "type": "T",
+      "name": "_luaC_runtilstate"
+    },
+    {
+      "va": "0x10001613c",
+      "type": "t",
+      "name": "_singlestep"
+    },
+    {
+      "va": "0x100016628",
+      "type": "T",
+      "name": "_luaC_step"
+    },
+    {
+      "va": "0x100016e58",
+      "type": "T",
+      "name": "_luaC_fullgc"
+    },
+    {
+      "va": "0x100017094",
+      "type": "t",
+      "name": "_freeobj"
+    },
+    {
+      "va": "0x1000171dc",
+      "type": "t",
+      "name": "_atomic"
+    },
+    {
+      "va": "0x1000176f0",
+      "type": "t",
+      "name": "_atomic2gen"
+    },
+    {
+      "va": "0x100017960",
+      "type": "t",
+      "name": "_markmt"
+    },
+    {
+      "va": "0x100017a80",
+      "type": "t",
+      "name": "_clearbyvalues"
+    },
+    {
+      "va": "0x100017bdc",
+      "type": "t",
+      "name": "_propagatemark"
+    },
+    {
+      "va": "0x1000183d8",
+      "type": "t",
+      "name": "_traverseephemeron"
+    },
+    {
+      "va": "0x100018648",
+      "type": "t",
+      "name": "_finishgencycle"
+    },
+    {
+      "va": "0x100018a18",
+      "type": "t",
+      "name": "_GCTM"
+    },
+    {
+      "va": "0x100018b90",
+      "type": "t",
+      "name": "_dothecall"
+    },
+    {
+      "va": "0x100018ba0",
+      "type": "T",
+      "name": "_luaL_openlibs"
+    },
+    {
+      "va": "0x100018d44",
+      "type": "T",
+      "name": "_luaopen_io"
+    },
+    {
+      "va": "0x100018f40",
+      "type": "t",
+      "name": "_io_close"
+    },
+    {
+      "va": "0x100018fe4",
+      "type": "t",
+      "name": "_io_flush"
+    },
+    {
+      "va": "0x10001907c",
+      "type": "t",
+      "name": "_io_input"
+    },
+    {
+      "va": "0x1000190a4",
+      "type": "t",
+      "name": "_io_lines"
+    },
+    {
+      "va": "0x1000191cc",
+      "type": "t",
+      "name": "_io_open"
+    },
+    {
+      "va": "0x1000192fc",
+      "type": "t",
+      "name": "_io_output"
+    },
+    {
+      "va": "0x100019324",
+      "type": "t",
+      "name": "_io_popen"
+    },
+    {
+      "va": "0x100019418",
+      "type": "t",
+      "name": "_io_read"
+    },
+    {
+      "va": "0x100019498",
+      "type": "t",
+      "name": "_io_tmpfile"
+    },
+    {
+      "va": "0x100019514",
+      "type": "t",
+      "name": "_io_type"
+    },
+    {
+      "va": "0x100019584",
+      "type": "t",
+      "name": "_io_write"
+    },
+    {
+      "va": "0x100019604",
+      "type": "t",
+      "name": "_f_close"
+    },
+    {
+      "va": "0x10001967c",
+      "type": "t",
+      "name": "_g_iofile"
+    },
+    {
+      "va": "0x100019740",
+      "type": "t",
+      "name": "_opencheck"
+    },
+    {
+      "va": "0x1000197dc",
+      "type": "t",
+      "name": "_io_fclose"
+    },
+    {
+      "va": "0x10001982c",
+      "type": "t",
+      "name": "_aux_lines"
+    },
+    {
+      "va": "0x1000198c4",
+      "type": "t",
+      "name": "_io_readline"
+    },
+    {
+      "va": "0x100019a4c",
+      "type": "t",
+      "name": "_g_read"
+    },
+    {
+      "va": "0x10001a1d8",
+      "type": "t",
+      "name": "_read_line"
+    },
+    {
+      "va": "0x10001a354",
+      "type": "t",
+      "name": "_io_pclose"
+    },
+    {
+      "va": "0x10001a39c",
+      "type": "t",
+      "name": "_g_write"
+    },
+    {
+      "va": "0x10001a4dc",
+      "type": "t",
+      "name": "_f_gc"
+    },
+    {
+      "va": "0x10001a550",
+      "type": "t",
+      "name": "_f_tostring"
+    },
+    {
+      "va": "0x10001a5bc",
+      "type": "t",
+      "name": "_f_read"
+    },
+    {
+      "va": "0x10001a618",
+      "type": "t",
+      "name": "_f_write"
+    },
+    {
+      "va": "0x10001a684",
+      "type": "t",
+      "name": "_f_lines"
+    },
+    {
+      "va": "0x10001a6dc",
+      "type": "t",
+      "name": "_f_flush"
+    },
+    {
+      "va": "0x10001a750",
+      "type": "t",
+      "name": "_f_seek"
+    },
+    {
+      "va": "0x10001a838",
+      "type": "t",
+      "name": "_f_setvbuf"
+    },
+    {
+      "va": "0x10001a8f8",
+      "type": "t",
+      "name": "_io_noclose"
+    },
+    {
+      "va": "0x10001a94c",
+      "type": "T",
+      "name": "_luaX_init"
+    },
+    {
+      "va": "0x10001a9c4",
+      "type": "T",
+      "name": "_luaX_token2str"
+    },
+    {
+      "va": "0x10001aa58",
+      "type": "T",
+      "name": "_luaX_syntaxerror"
+    },
+    {
+      "va": "0x10001aa68",
+      "type": "t",
+      "name": "_lexerror"
+    },
+    {
+      "va": "0x10001abbc",
+      "type": "T",
+      "name": "_luaX_newstring"
+    },
+    {
+      "va": "0x10001ac68",
+      "type": "T",
+      "name": "_luaX_setinput"
+    },
+    {
+      "va": "0x10001ace4",
+      "type": "T",
+      "name": "_luaX_next"
+    },
+    {
+      "va": "0x10001ad3c",
+      "type": "t",
+      "name": "_llex"
+    },
+    {
+      "va": "0x10001bdd0",
+      "type": "T",
+      "name": "_luaX_lookahead"
+    },
+    {
+      "va": "0x10001bdf8",
+      "type": "t",
+      "name": "_save"
+    },
+    {
+      "va": "0x10001be80",
+      "type": "t",
+      "name": "_inclinenumber"
+    },
+    {
+      "va": "0x10001bf3c",
+      "type": "t",
+      "name": "_skip_sep"
+    },
+    {
+      "va": "0x10001c0c8",
+      "type": "t",
+      "name": "_read_long_string"
+    },
+    {
+      "va": "0x10001c3f0",
+      "type": "t",
+      "name": "_check_next1"
+    },
+    {
+      "va": "0x10001c460",
+      "type": "t",
+      "name": "_read_numeral"
+    },
+    {
+      "va": "0x10001c768",
+      "type": "t",
+      "name": "_gethexa"
+    },
+    {
+      "va": "0x10001c898",
+      "type": "t",
+      "name": "_check_next2"
+    },
+    {
+      "va": "0x10001c97c",
+      "type": "T",
+      "name": "_luaopen_math"
+    },
+    {
+      "va": "0x10001cab8",
+      "type": "t",
+      "name": "_math_abs"
+    },
+    {
+      "va": "0x10001cb20",
+      "type": "t",
+      "name": "_math_acos"
+    },
+    {
+      "va": "0x10001cb54",
+      "type": "t",
+      "name": "_math_asin"
+    },
+    {
+      "va": "0x10001cb88",
+      "type": "t",
+      "name": "_math_atan"
+    },
+    {
+      "va": "0x10001cbe0",
+      "type": "t",
+      "name": "_math_ceil"
+    },
+    {
+      "va": "0x10001cc60",
+      "type": "t",
+      "name": "_math_cos"
+    },
+    {
+      "va": "0x10001cc94",
+      "type": "t",
+      "name": "_math_deg"
+    },
+    {
+      "va": "0x10001ccdc",
+      "type": "t",
+      "name": "_math_exp"
+    },
+    {
+      "va": "0x10001cd10",
+      "type": "t",
+      "name": "_math_toint"
+    },
+    {
+      "va": "0x10001cd70",
+      "type": "t",
+      "name": "_math_floor"
+    },
+    {
+      "va": "0x10001cdf0",
+      "type": "t",
+      "name": "_math_fmod"
+    },
+    {
+      "va": "0x10001ced0",
+      "type": "t",
+      "name": "_math_ult"
+    },
+    {
+      "va": "0x10001cf18",
+      "type": "t",
+      "name": "_math_log"
+    },
+    {
+      "va": "0x10001cfcc",
+      "type": "t",
+      "name": "_math_max"
+    },
+    {
+      "va": "0x10001d060",
+      "type": "t",
+      "name": "_math_min"
+    },
+    {
+      "va": "0x10001d0f4",
+      "type": "t",
+      "name": "_math_modf"
+    },
+    {
+      "va": "0x10001d1ac",
+      "type": "t",
+      "name": "_math_rad"
+    },
+    {
+      "va": "0x10001d1f4",
+      "type": "t",
+      "name": "_math_sin"
+    },
+    {
+      "va": "0x10001d228",
+      "type": "t",
+      "name": "_math_sqrt"
+    },
+    {
+      "va": "0x10001d25c",
+      "type": "t",
+      "name": "_math_tan"
+    },
+    {
+      "va": "0x10001d290",
+      "type": "t",
+      "name": "_math_type"
+    },
+    {
+      "va": "0x10001d304",
+      "type": "t",
+      "name": "_setseed"
+    },
+    {
+      "va": "0x10001d47c",
+      "type": "t",
+      "name": "_math_random"
+    },
+    {
+      "va": "0x10001d620",
+      "type": "t",
+      "name": "_math_randomseed"
+    },
+    {
+      "va": "0x10001d6bc",
+      "type": "T",
+      "name": "_luaM_growaux_"
+    },
+    {
+      "va": "0x10001d7c4",
+      "type": "T",
+      "name": "_luaM_saferealloc_"
+    },
+    {
+      "va": "0x10001d850",
+      "type": "T",
+      "name": "_luaM_shrinkvector_"
+    },
+    {
+      "va": "0x10001d904",
+      "type": "T",
+      "name": "_luaM_toobig"
+    },
+    {
+      "va": "0x10001d918",
+      "type": "T",
+      "name": "_luaM_free_"
+    },
+    {
+      "va": "0x10001d950",
+      "type": "T",
+      "name": "_luaM_realloc_"
+    },
+    {
+      "va": "0x10001d9c8",
+      "type": "t",
+      "name": "_tryagain"
+    },
+    {
+      "va": "0x10001da38",
+      "type": "T",
+      "name": "_luaM_malloc_"
+    },
+    {
+      "va": "0x10001dabc",
+      "type": "T",
+      "name": "_luaopen_package"
+    },
+    {
+      "va": "0x10001dd50",
+      "type": "t",
+      "name": "_setpath"
+    },
+    {
+      "va": "0x10001df40",
+      "type": "t",
+      "name": "_gctm"
+    },
+    {
+      "va": "0x10001dfa8",
+      "type": "t",
+      "name": "_ll_loadlib"
+    },
+    {
+      "va": "0x10001e04c",
+      "type": "t",
+      "name": "_ll_searchpath"
+    },
+    {
+      "va": "0x10001e110",
+      "type": "t",
+      "name": "_lookforfunc"
+    },
+    {
+      "va": "0x10001e27c",
+      "type": "t",
+      "name": "_searchpath"
+    },
+    {
+      "va": "0x10001e458",
+      "type": "t",
+      "name": "_searcher_preload"
+    },
+    {
+      "va": "0x10001e4e8",
+      "type": "t",
+      "name": "_searcher_Lua"
+    },
+    {
+      "va": "0x10001e604",
+      "type": "t",
+      "name": "_searcher_C"
+    },
+    {
+      "va": "0x10001e720",
+      "type": "t",
+      "name": "_searcher_Croot"
+    },
+    {
+      "va": "0x10001e890",
+      "type": "t",
+      "name": "_loadfunc"
+    },
+    {
+      "va": "0x10001e964",
+      "type": "t",
+      "name": "_ll_require"
+    },
+    {
+      "va": "0x10001ec30",
+      "type": "T",
+      "name": "_luaO_ceillog2"
+    },
+    {
+      "va": "0x10001ec74",
+      "type": "T",
+      "name": "_luaO_rawarith"
+    },
+    {
+      "va": "0x10001ef08",
+      "type": "t",
+      "name": "_intarith"
+    },
+    {
+      "va": "0x10001efac",
+      "type": "T",
+      "name": "_luaO_arith"
+    },
+    {
+      "va": "0x10001f018",
+      "type": "T",
+      "name": "_luaO_hexavalue"
+    },
+    {
+      "va": "0x10001f040",
+      "type": "T",
+      "name": "_luaO_str2num"
+    },
+    {
+      "va": "0x10001f338",
+      "type": "T",
+      "name": "_luaO_utf8esc"
+    },
+    {
+      "va": "0x10001f3a0",
+      "type": "T",
+      "name": "_luaO_tostring"
+    },
+    {
+      "va": "0x10001f4a8",
+      "type": "T",
+      "name": "_luaO_pushvfstring"
+    },
+    {
+      "va": "0x10001f920",
+      "type": "t",
+      "name": "_addstr2buff"
+    },
+    {
+      "va": "0x10001faa4",
+      "type": "t",
+      "name": "_addnum2buff"
+    },
+    {
+      "va": "0x10001fbd4",
+      "type": "T",
+      "name": "_luaO_pushfstring"
+    },
+    {
+      "va": "0x10001fbfc",
+      "type": "T",
+      "name": "_luaO_chunkid"
+    },
+    {
+      "va": "0x10001fd50",
+      "type": "T",
+      "name": "_luaopen_os"
+    },
+    {
+      "va": "0x10001fda8",
+      "type": "t",
+      "name": "_os_clock"
+    },
+    {
+      "va": "0x10001fde8",
+      "type": "t",
+      "name": "_os_date"
+    },
+    {
+      "va": "0x10002008c",
+      "type": "t",
+      "name": "_os_difftime"
+    },
+    {
+      "va": "0x1000200d8",
+      "type": "t",
+      "name": "_os_execute"
+    },
+    {
+      "va": "0x100020138",
+      "type": "t",
+      "name": "_os_exit"
+    },
+    {
+      "va": "0x1000201b8",
+      "type": "t",
+      "name": "_os_getenv"
+    },
+    {
+      "va": "0x1000201f4",
+      "type": "t",
+      "name": "_os_remove"
+    },
+    {
+      "va": "0x100020240",
+      "type": "t",
+      "name": "_os_rename"
+    },
+    {
+      "va": "0x1000202ac",
+      "type": "t",
+      "name": "_os_setlocale"
+    },
+    {
+      "va": "0x10002031c",
+      "type": "t",
+      "name": "_os_time"
+    },
+    {
+      "va": "0x1000204a8",
+      "type": "t",
+      "name": "_os_tmpname"
+    },
+    {
+      "va": "0x100020540",
+      "type": "t",
+      "name": "_setallfields"
+    },
+    {
+      "va": "0x100020698",
+      "type": "t",
+      "name": "_getfield"
+    },
+    {
+      "va": "0x10002077c",
+      "type": "T",
+      "name": "_luaY_nvarstack"
+    },
+    {
+      "va": "0x1000207c4",
+      "type": "T",
+      "name": "_luaY_parser"
+    },
+    {
+      "va": "0x100020b60",
+      "type": "t",
+      "name": "_close_func"
+    },
+    {
+      "va": "0x100020cdc",
+      "type": "t",
+      "name": "_errorlimit"
+    },
+    {
+      "va": "0x100020d54",
+      "type": "t",
+      "name": "_statement"
+    },
+    {
+      "va": "0x100022888",
+      "type": "t",
+      "name": "_check_match"
+    },
+    {
+      "va": "0x10002291c",
+      "type": "t",
+      "name": "_leaveblock"
+    },
+    {
+      "va": "0x100022b70",
+      "type": "t",
+      "name": "_subexpr"
+    },
+    {
+      "va": "0x100022f30",
+      "type": "t",
+      "name": "_constructor"
+    },
+    {
+      "va": "0x100023164",
+      "type": "t",
+      "name": "_body"
+    },
+    {
+      "va": "0x1000235d8",
+      "type": "t",
+      "name": "_suffixedexp"
+    },
+    {
+      "va": "0x1000237e4",
+      "type": "t",
+      "name": "_recfield"
+    },
+    {
+      "va": "0x10002390c",
+      "type": "t",
+      "name": "_adjustlocalvars"
+    },
+    {
+      "va": "0x100023ad8",
+      "type": "t",
+      "name": "_funcargs"
+    },
+    {
+      "va": "0x100023c6c",
+      "type": "t",
+      "name": "_singlevar"
+    },
+    {
+      "va": "0x100023d24",
+      "type": "t",
+      "name": "_singlevaraux"
+    },
+    {
+      "va": "0x100024000",
+      "type": "t",
+      "name": "_explist"
+    },
+    {
+      "va": "0x100024078",
+      "type": "t",
+      "name": "_createlabel"
+    },
+    {
+      "va": "0x100024290",
+      "type": "t",
+      "name": "_undefgoto"
+    },
+    {
+      "va": "0x100024310",
+      "type": "t",
+      "name": "_jumpscopeerror"
+    },
+    {
+      "va": "0x10002437c",
+      "type": "t",
+      "name": "_error_expected"
+    },
+    {
+      "va": "0x1000243b8",
+      "type": "t",
+      "name": "_forbody"
+    },
+    {
+      "va": "0x100024600",
+      "type": "t",
+      "name": "_restassign"
+    },
+    {
+      "va": "0x100024980",
+      "type": "T",
+      "name": "_luaE_setdebt"
+    },
+    {
+      "va": "0x1000249a4",
+      "type": "T",
+      "name": "_lua_setcstacklimit"
+    },
+    {
+      "va": "0x1000249ac",
+      "type": "T",
+      "name": "_luaE_extendCI"
+    },
+    {
+      "va": "0x1000249f0",
+      "type": "T",
+      "name": "_luaE_shrinkCI"
+    },
+    {
+      "va": "0x100024a5c",
+      "type": "T",
+      "name": "_luaE_checkcstack"
+    },
+    {
+      "va": "0x100024a90",
+      "type": "T",
+      "name": "_luaE_incCstack"
+    },
+    {
+      "va": "0x100024ab0",
+      "type": "T",
+      "name": "_lua_newthread"
+    },
+    {
+      "va": "0x100024be4",
+      "type": "T",
+      "name": "_luaE_freethread"
+    },
+    {
+      "va": "0x100024c8c",
+      "type": "T",
+      "name": "_luaE_resetthread"
+    },
+    {
+      "va": "0x100024d2c",
+      "type": "T",
+      "name": "_lua_closethread"
+    },
+    {
+      "va": "0x100024de8",
+      "type": "T",
+      "name": "_lua_resetthread"
+    },
+    {
+      "va": "0x100024e90",
+      "type": "T",
+      "name": "_lua_newstate"
+    },
+    {
+      "va": "0x100025040",
+      "type": "t",
+      "name": "_f_luaopen"
+    },
+    {
+      "va": "0x100025148",
+      "type": "t",
+      "name": "_close_state"
+    },
+    {
+      "va": "0x10002523c",
+      "type": "T",
+      "name": "_lua_close"
+    },
+    {
+      "va": "0x100025248",
+      "type": "T",
+      "name": "_luaE_warning"
+    },
+    {
+      "va": "0x100025260",
+      "type": "T",
+      "name": "_luaE_warnerror"
+    },
+    {
+      "va": "0x100025354",
+      "type": "T",
+      "name": "_luaS_eqlngstr"
+    },
+    {
+      "va": "0x1000253a0",
+      "type": "T",
+      "name": "_luaS_hash"
+    },
+    {
+      "va": "0x1000253d0",
+      "type": "T",
+      "name": "_luaS_hashlongstr"
+    },
+    {
+      "va": "0x100025424",
+      "type": "T",
+      "name": "_luaS_resize"
+    },
+    {
+      "va": "0x100025570",
+      "type": "t",
+      "name": "_tablerehash"
+    },
+    {
+      "va": "0x100025610",
+      "type": "T",
+      "name": "_luaS_clearcache"
+    },
+    {
+      "va": "0x100025660",
+      "type": "T",
+      "name": "_luaS_init"
+    },
+    {
+      "va": "0x100025744",
+      "type": "T",
+      "name": "_luaS_newlstr"
+    },
+    {
+      "va": "0x10002593c",
+      "type": "T",
+      "name": "_luaS_createlngstrobj"
+    },
+    {
+      "va": "0x100025984",
+      "type": "T",
+      "name": "_luaS_remove"
+    },
+    {
+      "va": "0x1000259cc",
+      "type": "T",
+      "name": "_luaS_new"
+    },
+    {
+      "va": "0x100025a88",
+      "type": "T",
+      "name": "_luaS_newudata"
+    },
+    {
+      "va": "0x100025b44",
+      "type": "T",
+      "name": "_luaopen_string"
+    },
+    {
+      "va": "0x100025c20",
+      "type": "t",
+      "name": "_str_byte"
+    },
+    {
+      "va": "0x100025d38",
+      "type": "t",
+      "name": "_str_char"
+    },
+    {
+      "va": "0x100025e30",
+      "type": "t",
+      "name": "_str_dump"
+    },
+    {
+      "va": "0x100025ef4",
+      "type": "t",
+      "name": "_str_find"
+    },
+    {
+      "va": "0x100025efc",
+      "type": "t",
+      "name": "_str_format"
+    },
+    {
+      "va": "0x100026a20",
+      "type": "t",
+      "name": "_gmatch"
+    },
+    {
+      "va": "0x100026b10",
+      "type": "t",
+      "name": "_str_gsub"
+    },
+    {
+      "va": "0x100027090",
+      "type": "t",
+      "name": "_str_len"
+    },
+    {
+      "va": "0x1000270d0",
+      "type": "t",
+      "name": "_str_lower"
+    },
+    {
+      "va": "0x100027188",
+      "type": "t",
+      "name": "_str_match"
+    },
+    {
+      "va": "0x100027190",
+      "type": "t",
+      "name": "_str_rep"
+    },
+    {
+      "va": "0x1000274c4",
+      "type": "t",
+      "name": "_str_reverse"
+    },
+    {
+      "va": "0x100027574",
+      "type": "t",
+      "name": "_str_sub"
+    },
+    {
+      "va": "0x100027644",
+      "type": "t",
+      "name": "_str_upper"
+    },
+    {
+      "va": "0x1000276fc",
+      "type": "t",
+      "name": "_str_pack"
+    },
+    {
+      "va": "0x100027ce0",
+      "type": "t",
+      "name": "_str_packsize"
+    },
+    {
+      "va": "0x100027dd4",
+      "type": "t",
+      "name": "_str_unpack"
+    },
+    {
+      "va": "0x1000283f4",
+      "type": "t",
+      "name": "_writer"
+    },
+    {
+      "va": "0x100028450",
+      "type": "t",
+      "name": "_str_find_aux"
+    },
+    {
+      "va": "0x100028824",
+      "type": "t",
+      "name": "_match"
+    },
+    {
+      "va": "0x100028f1c",
+      "type": "t",
+      "name": "_singlematch"
+    },
+    {
+      "va": "0x100029034",
+      "type": "t",
+      "name": "_match_class"
+    },
+    {
+      "va": "0x100029278",
+      "type": "t",
+      "name": "_push_onecapture"
+    },
+    {
+      "va": "0x100029358",
+      "type": "t",
+      "name": "_gmatch_aux"
+    },
+    {
+      "va": "0x100029444",
+      "type": "t",
+      "name": "_getdetails"
+    },
+    {
+      "va": "0x10002955c",
+      "type": "t",
+      "name": "_getoption"
+    },
+    {
+      "va": "0x100029950",
+      "type": "t",
+      "name": "_arith_add"
+    },
+    {
+      "va": "0x100029974",
+      "type": "t",
+      "name": "_arith_sub"
+    },
+    {
+      "va": "0x100029998",
+      "type": "t",
+      "name": "_arith_mul"
+    },
+    {
+      "va": "0x1000299bc",
+      "type": "t",
+      "name": "_arith_mod"
+    },
+    {
+      "va": "0x1000299e0",
+      "type": "t",
+      "name": "_arith_pow"
+    },
+    {
+      "va": "0x100029a04",
+      "type": "t",
+      "name": "_arith_div"
+    },
+    {
+      "va": "0x100029a28",
+      "type": "t",
+      "name": "_arith_idiv"
+    },
+    {
+      "va": "0x100029a4c",
+      "type": "t",
+      "name": "_arith_unm"
+    },
+    {
+      "va": "0x100029a70",
+      "type": "t",
+      "name": "_arith"
+    },
+    {
+      "va": "0x100029c08",
+      "type": "T",
+      "name": "_luaH_realasize"
+    },
+    {
+      "va": "0x100029c3c",
+      "type": "T",
+      "name": "_luaH_next"
+    },
+    {
+      "va": "0x100029dec",
+      "type": "T",
+      "name": "_luaH_resize"
+    },
+    {
+      "va": "0x10002a228",
+      "type": "T",
+      "name": "_luaH_setint"
+    },
+    {
+      "va": "0x10002a338",
+      "type": "t",
+      "name": "_freehash"
+    },
+    {
+      "va": "0x10002a364",
+      "type": "T",
+      "name": "_luaH_resizearray"
+    },
+    {
+      "va": "0x10002a384",
+      "type": "T",
+      "name": "_luaH_new"
+    },
+    {
+      "va": "0x10002a3bc",
+      "type": "T",
+      "name": "_luaH_free"
+    },
+    {
+      "va": "0x10002a450",
+      "type": "T",
+      "name": "_luaH_getint"
+    },
+    {
+      "va": "0x10002a518",
+      "type": "T",
+      "name": "_luaH_getshortstr"
+    },
+    {
+      "va": "0x10002a574",
+      "type": "T",
+      "name": "_luaH_getstr"
+    },
+    {
+      "va": "0x10002a60c",
+      "type": "t",
+      "name": "_getgeneric"
+    },
+    {
+      "va": "0x10002a710",
+      "type": "T",
+      "name": "_luaH_get"
+    },
+    {
+      "va": "0x10002a988",
+      "type": "T",
+      "name": "_luaH_finishset"
+    },
+    {
+      "va": "0x10002a9b0",
+      "type": "t",
+      "name": "_luaH_newkey"
+    },
+    {
+      "va": "0x10002af14",
+      "type": "T",
+      "name": "_luaH_set"
+    },
+    {
+      "va": "0x10002af8c",
+      "type": "T",
+      "name": "_luaH_getn"
+    },
+    {
+      "va": "0x10002b470",
+      "type": "t",
+      "name": "_mainpositionTV"
+    },
+    {
+      "va": "0x10002b660",
+      "type": "T",
+      "name": "_luaopen_table"
+    },
+    {
+      "va": "0x10002b6b8",
+      "type": "t",
+      "name": "_tconcat"
+    },
+    {
+      "va": "0x10002b870",
+      "type": "t",
+      "name": "_tinsert"
+    },
+    {
+      "va": "0x10002b974",
+      "type": "t",
+      "name": "_tpack"
+    },
+    {
+      "va": "0x10002ba08",
+      "type": "t",
+      "name": "_tunpack"
+    },
+    {
+      "va": "0x10002baf4",
+      "type": "t",
+      "name": "_tremove"
+    },
+    {
+      "va": "0x10002bbd8",
+      "type": "t",
+      "name": "_tmove"
+    },
+    {
+      "va": "0x10002bd94",
+      "type": "t",
+      "name": "_sort"
+    },
+    {
+      "va": "0x10002be40",
+      "type": "t",
+      "name": "_checktab"
+    },
+    {
+      "va": "0x10002bf4c",
+      "type": "t",
+      "name": "_auxsort"
+    },
+    {
+      "va": "0x10002c33c",
+      "type": "t",
+      "name": "_sort_comp"
+    },
+    {
+      "va": "0x10002c3f0",
+      "type": "T",
+      "name": "_luaT_init"
+    },
+    {
+      "va": "0x10002c44c",
+      "type": "T",
+      "name": "_luaT_gettm"
+    },
+    {
+      "va": "0x10002c498",
+      "type": "T",
+      "name": "_luaT_gettmbyobj"
+    },
+    {
+      "va": "0x10002c4f8",
+      "type": "T",
+      "name": "_luaT_objtypename"
+    },
+    {
+      "va": "0x10002c59c",
+      "type": "T",
+      "name": "_luaT_callTM"
+    },
+    {
+      "va": "0x10002c610",
+      "type": "T",
+      "name": "_luaT_callTMres"
+    },
+    {
+      "va": "0x10002c6cc",
+      "type": "T",
+      "name": "_luaT_trybinTM"
+    },
+    {
+      "va": "0x10002c76c",
+      "type": "t",
+      "name": "_callbinTM"
+    },
+    {
+      "va": "0x10002c918",
+      "type": "T",
+      "name": "_luaT_tryconcatTM"
+    },
+    {
+      "va": "0x10002c970",
+      "type": "T",
+      "name": "_luaT_trybinassocTM"
+    },
+    {
+      "va": "0x10002caa4",
+      "type": "T",
+      "name": "_luaT_trybiniTM"
+    },
+    {
+      "va": "0x10002cad0",
+      "type": "T",
+      "name": "_luaT_callorderTM"
+    },
+    {
+      "va": "0x10002cb30",
+      "type": "T",
+      "name": "_luaT_callorderiTM"
+    },
+    {
+      "va": "0x10002cbd0",
+      "type": "T",
+      "name": "_luaT_adjustvarargs"
+    },
+    {
+      "va": "0x10002ccdc",
+      "type": "T",
+      "name": "_luaT_getvarargs"
+    },
+    {
+      "va": "0x10002cf40",
+      "type": "T",
+      "name": "_main"
+    },
+    {
+      "va": "0x10002d058",
+      "type": "t",
+      "name": "_pmain"
+    },
+    {
+      "va": "0x10002d7b8",
+      "type": "t",
+      "name": "_report"
+    },
+    {
+      "va": "0x10002d864",
+      "type": "t",
+      "name": "_doREPL"
+    },
+    {
+      "va": "0x10002dbf4",
+      "type": "t",
+      "name": "_dofile"
+    },
+    {
+      "va": "0x10002dc34",
+      "type": "t",
+      "name": "_docall"
+    },
+    {
+      "va": "0x10002dd0c",
+      "type": "t",
+      "name": "_msghandler"
+    },
+    {
+      "va": "0x10002ddb4",
+      "type": "t",
+      "name": "_laction"
+    },
+    {
+      "va": "0x10002ddf8",
+      "type": "t",
+      "name": "_lstop"
+    },
+    {
+      "va": "0x10002de30",
+      "type": "t",
+      "name": "_pushline"
+    },
+    {
+      "va": "0x10002dfc0",
+      "type": "T",
+      "name": "_luaU_undump"
+    },
+    {
+      "va": "0x10002e38c",
+      "type": "t",
+      "name": "_loadFunction"
+    },
+    {
+      "va": "0x10002ee4c",
+      "type": "t",
+      "name": "_error"
+    },
+    {
+      "va": "0x10002ee84",
+      "type": "t",
+      "name": "_loadStringN"
+    },
+    {
+      "va": "0x10002f020",
+      "type": "T",
+      "name": "_luaopen_utf8"
+    },
+    {
+      "va": "0x10002f0a0",
+      "type": "t",
+      "name": "_byteoffset"
+    },
+    {
+      "va": "0x10002f260",
+      "type": "t",
+      "name": "_codepoint"
+    },
+    {
+      "va": "0x10002f49c",
+      "type": "t",
+      "name": "_utfchar"
+    },
+    {
+      "va": "0x10002f5ec",
+      "type": "t",
+      "name": "_utflen"
+    },
+    {
+      "va": "0x10002f80c",
+      "type": "t",
+      "name": "_iter_codes"
+    },
+    {
+      "va": "0x10002f8a8",
+      "type": "t",
+      "name": "_iter_auxlax"
+    },
+    {
+      "va": "0x10002f8b0",
+      "type": "t",
+      "name": "_iter_auxstrict"
+    },
+    {
+      "va": "0x10002f8b8",
+      "type": "t",
+      "name": "_iter_aux"
+    },
+    {
+      "va": "0x10002fa2c",
+      "type": "T",
+      "name": "_luaV_tonumber_"
+    },
+    {
+      "va": "0x10002facc",
+      "type": "T",
+      "name": "_luaV_flttointeger"
+    },
+    {
+      "va": "0x10002fb24",
+      "type": "T",
+      "name": "_luaV_tointegerns"
+    },
+    {
+      "va": "0x10002fbb0",
+      "type": "T",
+      "name": "_luaV_tointeger"
+    },
+    {
+      "va": "0x10002fcb0",
+      "type": "T",
+      "name": "_luaV_finishget"
+    },
+    {
+      "va": "0x10002fdec",
+      "type": "T",
+      "name": "_luaV_finishset"
+    },
+    {
+      "va": "0x10002ffe4",
+      "type": "T",
+      "name": "_luaV_lessthan"
+    },
+    {
+      "va": "0x1000300fc",
+      "type": "t",
+      "name": "_lessthanothers"
+    },
+    {
+      "va": "0x1000301e0",
+      "type": "T",
+      "name": "_luaV_lessequal"
+    },
+    {
+      "va": "0x1000302f8",
+      "type": "t",
+      "name": "_lessequalothers"
+    },
+    {
+      "va": "0x1000303e4",
+      "type": "T",
+      "name": "_luaV_equalobj"
+    },
+    {
+      "va": "0x10003065c",
+      "type": "T",
+      "name": "_luaV_concat"
+    },
+    {
+      "va": "0x100030944",
+      "type": "T",
+      "name": "_luaV_objlen"
+    },
+    {
+      "va": "0x100030a4c",
+      "type": "T",
+      "name": "_luaV_idiv"
+    },
+    {
+      "va": "0x100030a9c",
+      "type": "T",
+      "name": "_luaV_mod"
+    },
+    {
+      "va": "0x100030ae4",
+      "type": "T",
+      "name": "_luaV_modf"
+    },
+    {
+      "va": "0x100030b2c",
+      "type": "T",
+      "name": "_luaV_shiftl"
+    },
+    {
+      "va": "0x100030b54",
+      "type": "T",
+      "name": "_luaV_finishOp"
+    },
+    {
+      "va": "0x100030c5c",
+      "type": "T",
+      "name": "_luaV_execute"
+    },
+    {
+      "va": "0x1000346e4",
+      "type": "T",
+      "name": "_luaZ_fill"
+    },
+    {
+      "va": "0x100034740",
+      "type": "T",
+      "name": "_luaZ_init"
+    },
+    {
+      "va": "0x100034750",
+      "type": "T",
+      "name": "_luaZ_read"
+    }
+  ],
+  "elf-x86_64-verify": [
+    {
+      "va": "0x201370",
+      "type": "T",
+      "name": "add_xor"
+    },
+    {
+      "va": "0x201380",
+      "type": "T",
+      "name": "rotl13"
+    },
+    {
+      "va": "0x201390",
+      "type": "T",
+      "name": "sat_mul"
+    },
+    {
+      "va": "0x2013b0",
+      "type": "T",
+      "name": "parity"
+    },
+    {
+      "va": "0x2013e0",
+      "type": "T",
+      "name": "gcd"
+    },
+    {
+      "va": "0x201420",
+      "type": "T",
+      "name": "fnv1a"
+    },
+    {
+      "va": "0x2014b0",
+      "type": "T",
+      "name": "branchy"
+    },
+    {
+      "va": "0x2014d0",
+      "type": "T",
+      "name": "collatz"
+    },
+    {
+      "va": "0x201510",
+      "type": "T",
+      "name": "const_table"
+    },
+    {
+      "va": "0x201530",
+      "type": "T",
+      "name": "_start"
+    }
+  ],
+  "elf-aarch64-verify": [
+    {
+      "va": "0x21035c",
+      "type": "T",
+      "name": "add_xor"
+    },
+    {
+      "va": "0x21036c",
+      "type": "T",
+      "name": "rotl13"
+    },
+    {
+      "va": "0x210374",
+      "type": "T",
+      "name": "sat_mul"
+    },
+    {
+      "va": "0x210394",
+      "type": "T",
+      "name": "parity"
+    },
+    {
+      "va": "0x2103bc",
+      "type": "T",
+      "name": "gcd"
+    },
+    {
+      "va": "0x2103dc",
+      "type": "T",
+      "name": "fnv1a"
+    },
+    {
+      "va": "0x210454",
+      "type": "T",
+      "name": "branchy"
+    },
+    {
+      "va": "0x210474",
+      "type": "T",
+      "name": "collatz"
+    },
+    {
+      "va": "0x2104b8",
+      "type": "T",
+      "name": "const_table"
+    },
+    {
+      "va": "0x2104dc",
+      "type": "T",
+      "name": "_start"
+    }
+  ]
+}

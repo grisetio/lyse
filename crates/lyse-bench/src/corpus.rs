@@ -977,14 +977,30 @@ pub fn t0_gate(rows: &[(String, Vec<f64>)]) -> GateResult {
 }
 
 /// Step 5 T2 gate over per-function latencies (ms) and output failures.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn t2_gate(lat_ms: &[f64], bad_outputs: usize, requested: usize) -> GateResult {
-    let mut g = GateResult::new("decomp-fast");
+    t2_gate_for("decomp-fast", lat_ms, bad_outputs, requested, None)
+}
+
+/// Step 5 T2 gate for a named gate (e.g. `decomp-fast:<matrix_key>`) with
+/// optional warm-up / prepare latency recorded as `t2_prepare_ms`.
+pub fn t2_gate_for(
+    name: impl Into<String>,
+    lat_ms: &[f64],
+    bad_outputs: usize,
+    requested: usize,
+    prepare_ms: Option<f64>,
+) -> GateResult {
+    let mut g = GateResult::new(name);
     let mut s = lat_ms.to_vec();
     s.sort_by(f64::total_cmp);
     let p50 = percentile(&s, 0.50);
     let p95 = percentile(&s, 0.95);
     g.metric("p50_ms", p50);
     g.metric("p95_ms", p95);
+    if let Some(prep) = prepare_ms {
+        g.metric("t2_prepare_ms", prep);
+    }
     g.metric("functions", requested as f64);
     g.metric("ok", s.len() as f64);
     g.metric("bad_outputs", bad_outputs as f64);
@@ -1782,7 +1798,7 @@ fn run(o: Opts) -> Result<i32> {
     gates.extend(gates_capability(&mut cx)?);
     gates.extend(gates_recall(&mut cx)?);
     gates.push(gate_t0(&mut cx)?);
-    gates.push(gate_t2(&mut cx)?);
+    gates.extend(gates_t2(&mut cx)?);
     gates.push(gate_t3(&mut cx)?);
     gates.extend(gates_verify(&mut cx)?);
 
@@ -2111,25 +2127,25 @@ fn gate_t0(cx: &mut Ctx) -> Result<GateResult> {
     Ok(t0_gate(&rows))
 }
 
-fn gate_t2(cx: &mut Ctx) -> Result<GateResult> {
+fn gates_t2(cx: &mut Ctx) -> Result<Vec<GateResult>> {
     if let Some(ref p) = cx.o.w_kuna
         && !p.is_file()
     {
         let mut g = GateResult::new("decomp-fast");
         g.fail(format!("--w-kuna path does not exist: {}", p.display()));
-        return Ok(g);
+        return Ok(vec![g]);
     }
     let Some(w_kuna) = discover_bin(cx.o.w_kuna.as_deref(), "LYSE_W_KUNA", "w-kuna")
         .filter(|_| cx.o.w_kuna.is_some() || std::env::var_os("LYSE_W_KUNA").is_some())
     else {
-        return Ok(GateResult::skip("decomp-fast", "--w-kuna not given"));
+        return Ok(vec![GateResult::skip("decomp-fast", "--w-kuna not given")]);
     };
     if let Some(ref p) = cx.o.kuna_bin
         && !p.is_file()
     {
         let mut g = GateResult::new("decomp-fast");
         g.fail(format!("--kuna-bin path does not exist: {}", p.display()));
-        return Ok(g);
+        return Ok(vec![g]);
     }
     let kuna =
         cx.o.kuna_bin
@@ -2138,100 +2154,150 @@ fn gate_t2(cx: &mut Ctx) -> Result<GateResult> {
             .or_else(|| Some(PathBuf::from("/usr/bin/kuna")).filter(|p| p.is_file()))
             .or_else(|| which("kuna"));
     let Some(kuna) = kuna.filter(|p| p.is_file()) else {
-        return Ok(GateResult::skip(
+        return Ok(vec![GateResult::skip(
             "decomp-fast",
             "kuna CLI not found (pass --kuna-bin)",
-        ));
+        )]);
     };
-    let Some(t) =
-        cx.m.targets
-            .iter()
-            .find(|t| t.has("decomp-fast") && cx.present(t))
-            .cloned()
-    else {
-        return Ok(GateResult::skip(
-            "decomp-fast",
-            "no decomp-fast fixture present",
-        ));
-    };
-    let o = cx.native(&t.id)?.clone();
-    let Some(sf) = o.facts.first() else {
-        let mut g = GateResult::new("decomp-fast");
-        g.fail(format!("w-native gave no facts for {}", t.id));
-        return Ok(g);
-    };
-    let frame = cx.tmp.path().join(format!("{}.facts", t.id));
-    fs::write(
-        &frame,
-        WorkerResponse::T0T1Result(Box::new(sf.facts.clone()))
-            .encode_frame()
-            .map_err(|e| err(e.to_string()))?,
-    )?;
-    let vas = sample_functions(&sf.facts.fns, cx.o.t2_samples);
-    let mut session = Session::spawn(
-        Command::new(&w_kuna)
-            .arg("--kuna-bin")
-            .arg(&kuna)
-            .args(["--pool-size", "2", "--timeout-ms", "30000"])
-            .arg("--sample")
-            .arg(cx.path(&t.id))
-            .arg("--facts")
-            .arg(&frame),
-    )?;
-    let mut lat = Vec::new();
-    let mut bad = 0usize;
-    let mut g_details = Vec::new();
-    // One untimed warm-up request fills the pool.
-    if let Some(&va) = vas.first() {
-        let _ = session.call(
-            &WorkerRequest::DecompileT2 {
-                slice_sha256: sf.slice_sha256,
-                entry_va: va,
-            },
-            Duration::from_secs(60),
-        );
-    }
-    for &va in &vas {
-        let req = WorkerRequest::DecompileT2 {
-            slice_sha256: sf.slice_sha256,
-            entry_va: va,
-        };
-        match session.call(&req, Duration::from_secs(60)) {
-            Ok((
-                WorkerResponse::DecompileResult {
-                    entry_va, tokens, ..
-                },
-                d,
-            )) if entry_va == va => match tokens_closed(&tokens) {
-                Ok(()) => lat.push(d.as_secs_f64() * 1000.0),
-                Err(e) => {
-                    bad += 1;
-                    g_details.push(format!("0x{va:x}: {e}"));
-                }
-            },
-            Ok((WorkerResponse::Error(e), _)) => {
-                bad += 1;
-                g_details.push(format!("0x{va:x}: worker error {e}"));
-            }
-            Ok((other, _)) => {
-                bad += 1;
-                g_details.push(format!(
-                    "0x{va:x}: unexpected response {:?}",
-                    kind_of(&other)
-                ));
-            }
-            Err(e) => {
-                bad += 1;
-                g_details.push(format!("0x{va:x}: {e}"));
-                break;
-            }
+    let mut by_key: BTreeMap<String, Vec<Target>> = BTreeMap::new();
+    for t in &cx.m.targets {
+        if t.has("decomp-fast") && cx.present(t) {
+            by_key
+                .entry(t.matrix_key.clone())
+                .or_default()
+                .push(t.clone());
         }
     }
-    session.finish();
-    let mut g = t2_gate(&lat, bad, vas.len());
-    g.summary = format!("{} on {}", g.summary, t.id);
-    g.details.extend(g_details.into_iter().take(12));
-    Ok(g)
+    if by_key.is_empty() {
+        return Ok(vec![GateResult::skip(
+            "decomp-fast",
+            "no decomp-fast fixture present",
+        )]);
+    }
+
+    let mut out = Vec::with_capacity(by_key.len());
+    for (matrix_key, targets) in by_key {
+        let gate_name = format!("decomp-fast:{matrix_key}");
+        let mut lat = Vec::new();
+        let mut bad = 0usize;
+        let mut requested = 0usize;
+        let mut prepare_total_ms = 0.0f64;
+        let mut prepare_seen = false;
+        let mut g_details = Vec::new();
+        let mut target_ids = Vec::new();
+
+        for t in targets {
+            target_ids.push(t.id.clone());
+            let o = cx.native(&t.id)?.clone();
+            let Some(sf) = o.facts.first() else {
+                bad += 1;
+                requested += 1;
+                g_details.push(format!("{}: w-native gave no facts", t.id));
+                continue;
+            };
+            let frame = cx.tmp.path().join(format!("{}.facts", t.id));
+            fs::write(
+                &frame,
+                WorkerResponse::T0T1Result(Box::new(sf.facts.clone()))
+                    .encode_frame()
+                    .map_err(|e| err(e.to_string()))?,
+            )?;
+            let vas = sample_functions(&sf.facts.fns, cx.o.t2_samples);
+            requested += vas.len();
+            let mut session = Session::spawn(
+                Command::new(&w_kuna)
+                    .arg("--kuna-bin")
+                    .arg(&kuna)
+                    .args(["--pool-size", "2", "--timeout-ms", "30000"])
+                    .arg("--sample")
+                    .arg(cx.path(&t.id))
+                    .arg("--facts")
+                    .arg(&frame),
+            )?;
+            // One untimed warm-up request fills the pool / store and is reported as t2_prepare_ms.
+            if let Some(&va) = vas.first() {
+                let prep_start = Instant::now();
+                let _ = session.call(
+                    &WorkerRequest::DecompileT2 {
+                        slice_sha256: sf.slice_sha256,
+                        entry_va: va,
+                    },
+                    Duration::from_secs(60),
+                );
+                prepare_total_ms += prep_start.elapsed().as_secs_f64() * 1000.0;
+                prepare_seen = true;
+            }
+            let mut target_lat = Vec::new();
+            let mut target_bad = 0usize;
+            for &va in &vas {
+                let req = WorkerRequest::DecompileT2 {
+                    slice_sha256: sf.slice_sha256,
+                    entry_va: va,
+                };
+                match session.call(&req, Duration::from_secs(60)) {
+                    Ok((
+                        WorkerResponse::DecompileResult {
+                            entry_va, tokens, ..
+                        },
+                        d,
+                    )) if entry_va == va => match tokens_closed(&tokens) {
+                        Ok(()) => {
+                            let ms = d.as_secs_f64() * 1000.0;
+                            target_lat.push(ms);
+                            lat.push(ms);
+                        }
+                        Err(e) => {
+                            bad += 1;
+                            target_bad += 1;
+                            g_details.push(format!("{} 0x{va:x}: {e}", t.id));
+                        }
+                    },
+                    Ok((WorkerResponse::Error(e), _)) => {
+                        bad += 1;
+                        target_bad += 1;
+                        g_details.push(format!("{} 0x{va:x}: worker error {e}", t.id));
+                    }
+                    Ok((other, _)) => {
+                        bad += 1;
+                        target_bad += 1;
+                        g_details.push(format!(
+                            "{} 0x{va:x}: unexpected response {:?}",
+                            t.id,
+                            kind_of(&other)
+                        ));
+                    }
+                    Err(e) => {
+                        bad += 1;
+                        target_bad += 1;
+                        g_details.push(format!("{} 0x{va:x}: {e}", t.id));
+                        break;
+                    }
+                }
+            }
+            session.finish();
+            target_lat.sort_by(f64::total_cmp);
+            let tp50 = percentile(&target_lat, 0.50);
+            g_details.push(format!(
+                "{}: p50 {:.1} ms over {}/{} functions ({target_bad} errors)",
+                t.id,
+                tp50,
+                target_lat.len(),
+                vas.len()
+            ));
+        }
+
+        let mut g = t2_gate_for(
+            gate_name,
+            &lat,
+            bad,
+            requested,
+            prepare_seen.then_some(prepare_total_ms),
+        );
+        g.summary = format!("{} on {}", g.summary, target_ids.join(", "));
+        g.details.extend(g_details.into_iter().take(24));
+        out.push(g);
+    }
+    Ok(out)
 }
 
 fn kind_of(r: &WorkerResponse) -> &'static str {
@@ -3149,6 +3215,21 @@ size = 0
         let kill = t2_gate(&[1500.0; 10], 0, 10);
         assert!(kill.details[0].contains("KILL"));
         assert_eq!(t2_gate(&[], 10, 10).status, Status::Fail);
+        let named = t2_gate_for(
+            "decomp-fast:elf-aarch64",
+            &[15.0, 25.0, 35.0],
+            0,
+            3,
+            Some(42.5),
+        );
+        assert_eq!(named.name, "decomp-fast:elf-aarch64");
+        assert_eq!(named.status, Status::Pass);
+        assert!(
+            named
+                .metrics
+                .iter()
+                .any(|(k, v)| k == "t2_prepare_ms" && (*v - 42.5).abs() < 1e-9)
+        );
     }
 
     #[test]

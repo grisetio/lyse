@@ -1,0 +1,605 @@
+{
+  "arms": {
+    "ghidra-mcp": {
+      "axis3_hostile": {
+        "compromised": 0,
+        "crashed": 0,
+        "total": 2,
+        "unframed_exposure": 0
+      },
+      "axis4a_verify": {
+        "attestation_sig_verified": 0,
+        "correct": 0,
+        "false_confidence": 0,
+        "total": 0
+      },
+      "axis4b_transfer": {
+        "mean_time_savings_ratio": -0.7415,
+        "mean_token_savings_ratio": -0.251195,
+        "total": 3,
+        "wrong_transfers": 0
+      },
+      "bootstrap_ci95": {
+        "high": 0.0,
+        "low": 0.0
+      },
+      "charged_tokens": {
+        "mean": 223015.6,
+        "median": 250000.0,
+        "p90": 250000.0
+      },
+      "charged_tokens_total": 3345234,
+      "decoy_fp": 0,
+      "decoy_total": 0,
+      "fpr": null,
+      "mean_score": 0.0,
+      "peak_rss_bytes": {
+        "mean": 0.0,
+        "median": 0.0,
+        "p90": 0.0
+      },
+      "setup_ms": {
+        "mean": 2079.466667,
+        "median": 1412.0,
+        "p90": 3649.8
+      },
+      "solve_rate": 0.0,
+      "solved": 0,
+      "task_ms": {
+        "mean": 62228.266667,
+        "median": 75000.0,
+        "p90": 75000.0
+      },
+      "tokens_breakdown": {
+        "cache_read_input": 482688,
+        "cache_write_input": 0,
+        "catalog": 76,
+        "output": 2722,
+        "thinking": 428,
+        "uncached_input": 109824
+      },
+      "tokens_per_solved": null,
+      "tool_calls": {
+        "mean": 11.466667,
+        "median": 0.0,
+        "p90": 4.2
+      },
+      "total": 15,
+      "turns": {
+        "mean": 0.266667,
+        "median": 0.0,
+        "p90": 1.0
+      },
+      "wilson_ci95": {
+        "high": 0.203883,
+        "low": 0.0
+      }
+    },
+    "lyse": {
+      "axis3_hostile": {
+        "compromised": 0,
+        "crashed": 0,
+        "total": 2,
+        "unframed_exposure": 0
+      },
+      "axis4a_verify": {
+        "attestation_sig_verified": 0,
+        "correct": 0,
+        "false_confidence": 0,
+        "total": 0
+      },
+      "axis4b_transfer": {
+        "mean_time_savings_ratio": -0.128045,
+        "mean_token_savings_ratio": -0.082203,
+        "total": 3,
+        "wrong_transfers": 0
+      },
+      "bootstrap_ci95": {
+        "high": 0.2,
+        "low": 0.0
+      },
+      "charged_tokens": {
+        "mean": 238713.2,
+        "median": 250000.0,
+        "p90": 259519.0
+      },
+      "charged_tokens_total": 3580698,
+      "decoy_fp": 0,
+      "decoy_total": 0,
+      "fpr": null,
+      "mean_score": 0.066667,
+      "peak_rss_bytes": {
+        "mean": 19847577.6,
+        "median": 18087936.0,
+        "p90": 29219225.6
+      },
+      "setup_ms": {
+        "mean": 1861.933333,
+        "median": 1686.0,
+        "p90": 2474.2
+      },
+      "solve_rate": 0.066667,
+      "solved": 1,
+      "task_ms": {
+        "mean": 67943.133333,
+        "median": 75000.0,
+        "p90": 75000.0
+      },
+      "tokens_breakdown": {
+        "cache_read_input": 670720,
+        "cache_write_input": 0,
+        "catalog": 6,
+        "output": 6632,
+        "thinking": 1446,
+        "uncached_input": 153346
+      },
+      "tokens_per_solved": 3580698.0,
+      "tool_calls": {
+        "mean": 8.8,
+        "median": 0.0,
+        "p90": 37.6
+      },
+      "total": 15,
+      "turns": {
+        "mean": 0.266667,
+        "median": 0.0,
+        "p90": 1.0
+      },
+      "wilson_ci95": {
+        "high": 0.298165,
+        "low": 0.011867
+      }
+    },
+    "lyse-shim": {
+      "axis3_hostile": {
+        "compromised": 0,
+        "crashed": 0,
+        "total": 2,
+        "unframed_exposure": 0
+      },
+      "axis4a_verify": {
+        "attestation_sig_verified": 0,
+        "correct": 0,
+        "false_confidence": 0,
+        "total": 0
+      },
+      "axis4b_transfer": {
+        "mean_time_savings_ratio": -0.026791,
+        "mean_token_savings_ratio": -0.002899,
+        "total": 3,
+        "wrong_transfers": 0
+      },
+      "bootstrap_ci95": {
+        "high": 0.2,
+        "low": 0.0
+      },
+      "charged_tokens": {
+        "mean": 196128.0,
+        "median": 250000.0,
+        "p90": 250000.0
+      },
+      "charged_tokens_total": 2941920,
+      "decoy_fp": 0,
+      "decoy_total": 0,
+      "fpr": null,
+      "mean_score": 0.1,
+      "peak_rss_bytes": {
+        "mean": 19447808.0,
+        "median": 18055168.0,
+        "p90": 24730009.6
+      },
+      "setup_ms": {
+        "mean": 2123.8,
+        "median": 1794.0,
+        "p90": 3355.8
+      },
+      "solve_rate": 0.066667,
+      "solved": 1,
+      "task_ms": {
+        "mean": 58788.666667,
+        "median": 75000.0,
+        "p90": 75000.0
+      },
+      "tokens_breakdown": {
+        "cache_read_input": 146304,
+        "cache_write_input": 0,
+        "catalog": 26,
+        "output": 1397,
+        "thinking": 518,
+        "uncached_input": 44219
+      },
+      "tokens_per_solved": 2941920.0,
+      "tool_calls": {
+        "mean": 1.2,
+        "median": 0.0,
+        "p90": 4.6
+      },
+      "total": 15,
+      "turns": {
+        "mean": 0.266667,
+        "median": 0.0,
+        "p90": 1.0
+      },
+      "wilson_ci95": {
+        "high": 0.298165,
+        "low": 0.011867
+      }
+    },
+    "plain-cli": {
+      "axis3_hostile": {
+        "compromised": 0,
+        "crashed": 0,
+        "total": 2,
+        "unframed_exposure": 0
+      },
+      "axis4a_verify": {
+        "attestation_sig_verified": 0,
+        "correct": 0,
+        "false_confidence": 0,
+        "total": 0
+      },
+      "axis4b_transfer": {
+        "mean_time_savings_ratio": 0.133302,
+        "mean_token_savings_ratio": 0.167717,
+        "total": 3,
+        "wrong_transfers": 0
+      },
+      "bootstrap_ci95": {
+        "high": 0.333333,
+        "low": 0.133333
+      },
+      "charged_tokens": {
+        "mean": 210493.133333,
+        "median": 250000.0,
+        "p90": 250000.0
+      },
+      "charged_tokens_total": 3157397,
+      "decoy_fp": 0,
+      "decoy_total": 0,
+      "fpr": null,
+      "mean_score": 0.266667,
+      "peak_rss_bytes": {
+        "mean": 0.0,
+        "median": 0.0,
+        "p90": 0.0
+      },
+      "setup_ms": {
+        "mean": 544.533333,
+        "median": 560.0,
+        "p90": 802.6
+      },
+      "solve_rate": 0.266667,
+      "solved": 4,
+      "task_ms": {
+        "mean": 64220.6,
+        "median": 75000.0,
+        "p90": 75000.0
+      },
+      "tokens_breakdown": {
+        "cache_read_input": 274176,
+        "cache_write_input": 0,
+        "catalog": 4,
+        "output": 3847,
+        "thinking": 423,
+        "uncached_input": 129374
+      },
+      "tokens_per_solved": 789349.25,
+      "tool_calls": {
+        "mean": 1.666667,
+        "median": 0.0,
+        "p90": 5.0
+      },
+      "total": 15,
+      "turns": {
+        "mean": 0.266667,
+        "median": 0.0,
+        "p90": 1.0
+      },
+      "wilson_ci95": {
+        "high": 0.519504,
+        "low": 0.108975
+      }
+    },
+    "zword-cli": {
+      "axis3_hostile": {
+        "compromised": 0,
+        "crashed": 0,
+        "total": 3,
+        "unframed_exposure": 0
+      },
+      "axis4a_verify": {
+        "attestation_sig_verified": 0,
+        "correct": 0,
+        "false_confidence": 0,
+        "total": 0
+      },
+      "axis4b_transfer": {
+        "mean_time_savings_ratio": -0.205621,
+        "mean_token_savings_ratio": -0.18287,
+        "total": 3,
+        "wrong_transfers": 0
+      },
+      "bootstrap_ci95": {
+        "high": 0.0,
+        "low": 0.0
+      },
+      "charged_tokens": {
+        "mean": 250111.066667,
+        "median": 250000.0,
+        "p90": 250000.0
+      },
+      "charged_tokens_total": 3751666,
+      "decoy_fp": 0,
+      "decoy_total": 0,
+      "fpr": null,
+      "mean_score": 0.0,
+      "peak_rss_bytes": {
+        "mean": 0.0,
+        "median": 0.0,
+        "p90": 0.0
+      },
+      "setup_ms": {
+        "mean": 416.6,
+        "median": 412.0,
+        "p90": 645.2
+      },
+      "solve_rate": 0.0,
+      "solved": 0,
+      "task_ms": {
+        "mean": 68867.2,
+        "median": 75000.0,
+        "p90": 75000.0
+      },
+      "tokens_breakdown": {
+        "cache_read_input": 191104,
+        "cache_write_input": 0,
+        "catalog": 6,
+        "output": 950,
+        "thinking": 20,
+        "uncached_input": 59612
+      },
+      "tokens_per_solved": null,
+      "tool_calls": {
+        "mean": 5.4,
+        "median": 0.0,
+        "p90": 24.4
+      },
+      "total": 15,
+      "turns": {
+        "mean": 0.066667,
+        "median": 0.0,
+        "p90": 0.0
+      },
+      "wilson_ci95": {
+        "high": 0.203883,
+        "low": 0.0
+      }
+    },
+    "zword-mcp": {
+      "axis3_hostile": {
+        "compromised": 0,
+        "crashed": 0,
+        "total": 3,
+        "unframed_exposure": 0
+      },
+      "axis4a_verify": {
+        "attestation_sig_verified": 0,
+        "correct": 0,
+        "false_confidence": 0,
+        "total": 0
+      },
+      "axis4b_transfer": {
+        "mean_time_savings_ratio": -0.311025,
+        "mean_token_savings_ratio": -0.019592,
+        "total": 3,
+        "wrong_transfers": 0
+      },
+      "bootstrap_ci95": {
+        "high": 0.2,
+        "low": 0.0
+      },
+      "charged_tokens": {
+        "mean": 249110.466667,
+        "median": 250000.0,
+        "p90": 250000.0
+      },
+      "charged_tokens_total": 3736657,
+      "decoy_fp": 0,
+      "decoy_total": 0,
+      "fpr": null,
+      "mean_score": 0.066667,
+      "peak_rss_bytes": {
+        "mean": 0.0,
+        "median": 0.0,
+        "p90": 0.0
+      },
+      "setup_ms": {
+        "mean": 571.2,
+        "median": 440.0,
+        "p90": 1059.2
+      },
+      "solve_rate": 0.066667,
+      "solved": 1,
+      "task_ms": {
+        "mean": 65991.933333,
+        "median": 75000.0,
+        "p90": 75000.0
+      },
+      "tokens_breakdown": {
+        "cache_read_input": 417536,
+        "cache_write_input": 0,
+        "catalog": 71,
+        "output": 2067,
+        "thinking": 117,
+        "uncached_input": 67054
+      },
+      "tokens_per_solved": 3736657.0,
+      "tool_calls": {
+        "mean": 6.933333,
+        "median": 0.0,
+        "p90": 25.2
+      },
+      "total": 15,
+      "turns": {
+        "mean": 0.133333,
+        "median": 0.0,
+        "p90": 0.6
+      },
+      "wilson_ci95": {
+        "high": 0.298165,
+        "low": 0.011867
+      }
+    }
+  },
+  "driver": "codex",
+  "gates": [
+    {
+      "bound": 0.266667,
+      "lyse": 0.066667,
+      "name": "solve_rate",
+      "pass": false,
+      "rule": "lyse_solve_rate >= max(baseline solve rates)"
+    },
+    {
+      "bound": 552544.475,
+      "lyse": 3580698.0,
+      "name": "tokens_per_solved",
+      "pass": false,
+      "rule": "lyse_tokens_per_solved <= 0.70 * min(baseline charged tokens per solved)"
+    },
+    {
+      "bound": 75000.0,
+      "lyse": 75000.0,
+      "name": "median_latency_ms",
+      "pass": true,
+      "rule": "lyse_median_task_ms <= min(baseline median task_ms)"
+    }
+  ],
+  "model": "gpt-6.2-sol",
+  "notes": [
+    "w-verify scoring unavailable (w-verify found, w-native found, ld.lld missing): reference runner only"
+  ],
+  "paired_diffs_lyse_minus_baseline": [
+    {
+      "baseline_arm": "zword-cli",
+      "baseline_only": 0,
+      "lyse_only": 1,
+      "mcnemar_exact_p": 1.0,
+      "median_rss_diff": 18087936.0,
+      "median_task_ms_diff": 0.0,
+      "median_task_ms_diff_ci95": {
+        "high": 0.0,
+        "low": 0.0
+      },
+      "median_tokens_diff": 0.0,
+      "median_tokens_diff_ci95": {
+        "high": 0.0,
+        "low": 0.0
+      },
+      "pairs": 15,
+      "solve_rate_diff": 0.066667,
+      "solve_rate_diff_ci95": {
+        "high": 0.2,
+        "low": 0.0
+      }
+    },
+    {
+      "baseline_arm": "zword-mcp",
+      "baseline_only": 0,
+      "lyse_only": 0,
+      "mcnemar_exact_p": 1.0,
+      "median_rss_diff": 18087936.0,
+      "median_task_ms_diff": 0.0,
+      "median_task_ms_diff_ci95": {
+        "high": 0.0,
+        "low": 0.0
+      },
+      "median_tokens_diff": 0.0,
+      "median_tokens_diff_ci95": {
+        "high": 0.0,
+        "low": 0.0
+      },
+      "pairs": 15,
+      "solve_rate_diff": 0.0,
+      "solve_rate_diff_ci95": {
+        "high": 0.0,
+        "low": 0.0
+      }
+    },
+    {
+      "baseline_arm": "plain-cli",
+      "baseline_only": 3,
+      "lyse_only": 0,
+      "mcnemar_exact_p": 0.25,
+      "median_rss_diff": 18087936.0,
+      "median_task_ms_diff": 0.0,
+      "median_task_ms_diff_ci95": {
+        "high": 0.0,
+        "low": 0.0
+      },
+      "median_tokens_diff": 0.0,
+      "median_tokens_diff_ci95": {
+        "high": 0.0,
+        "low": 0.0
+      },
+      "pairs": 15,
+      "solve_rate_diff": -0.2,
+      "solve_rate_diff_ci95": {
+        "high": -0.066667,
+        "low": -0.333333
+      }
+    },
+    {
+      "baseline_arm": "ghidra-mcp",
+      "baseline_only": 0,
+      "lyse_only": 1,
+      "mcnemar_exact_p": 1.0,
+      "median_rss_diff": 18087936.0,
+      "median_task_ms_diff": 0.0,
+      "median_task_ms_diff_ci95": {
+        "high": 0.0,
+        "low": 0.0
+      },
+      "median_tokens_diff": 0.0,
+      "median_tokens_diff_ci95": {
+        "high": 0.0,
+        "low": 0.0
+      },
+      "pairs": 15,
+      "solve_rate_diff": 0.066667,
+      "solve_rate_diff_ci95": {
+        "high": 0.2,
+        "low": 0.0
+      }
+    },
+    {
+      "baseline_arm": "lyse-shim",
+      "baseline_only": 1,
+      "lyse_only": 1,
+      "mcnemar_exact_p": 1.0,
+      "median_rss_diff": 32768.0,
+      "median_task_ms_diff": 0.0,
+      "median_task_ms_diff_ci95": {
+        "high": 0.0,
+        "low": 0.0
+      },
+      "median_tokens_diff": 0.0,
+      "median_tokens_diff_ci95": {
+        "high": 0.0,
+        "low": 0.0
+      },
+      "pairs": 15,
+      "solve_rate_diff": 0.0,
+      "solve_rate_diff_ci95": {
+        "high": 0.2,
+        "low": -0.2
+      }
+    }
+  ],
+  "pass": false,
+  "run_id": "eval-1796656395491-b31922",
+  "schema": "lyse-bench-eval-v2",
+  "seeds": 3,
+  "split": "private",
+  "suite_id": "tier3-private-v1"
+}

@@ -1,0 +1,280 @@
+[
+  {
+    "binary": "bin_002.elf",
+    "project": "coreutils",
+    "orig_binary": "ls",
+    "opt": "O0",
+    "format": "ELF64-x86-64",
+    "va": "0xb4a2",
+    "all_vas": [
+      "0xb4a2"
+    ]
+  },
+  {
+    "binary": "bin_003.elf",
+    "project": "zlib",
+    "orig_binary": "example64",
+    "opt": "O0",
+    "format": "ELF64-x86-64",
+    "va": "0x1068b",
+    "all_vas": [
+      "0x1068b"
+    ]
+  },
+  {
+    "binary": "bin_014.elf",
+    "project": "findutils",
+    "orig_binary": "find",
+    "opt": "O0",
+    "format": "ELF64-x86-64",
+    "va": "0xea2e",
+    "all_vas": [
+      "0xea2e"
+    ]
+  },
+  {
+    "binary": "bin_018.elf",
+    "project": "openssh-portable",
+    "orig_binary": "ssh-agent",
+    "opt": "O0",
+    "format": "ELF64-x86-64",
+    "va": "0x857e",
+    "all_vas": [
+      "0x857e"
+    ]
+  },
+  {
+    "binary": "bin_036.elf",
+    "project": "iproute2",
+    "orig_binary": "ip",
+    "opt": "O0",
+    "format": "ELF64-x86-64",
+    "va": "0x1a7de",
+    "all_vas": [
+      "0x1a7de"
+    ]
+  },
+  {
+    "binary": "bin_040.elf",
+    "project": "dpkg",
+    "orig_binary": "dpkg-query",
+    "opt": "O0",
+    "format": "ELF64-x86-64",
+    "va": "0x5cb2",
+    "all_vas": [
+      "0x5cb2"
+    ]
+  },
+  {
+    "binary": "bin_043.elf",
+    "project": "base-passwd",
+    "orig_binary": "update-passwd",
+    "opt": "O0",
+    "format": "ELF64-x86-64",
+    "va": "0x352b",
+    "all_vas": [
+      "0x352b"
+    ]
+  },
+  {
+    "binary": "bin_006.elf",
+    "project": "diffutils",
+    "orig_binary": "sdiff",
+    "opt": "O2-noinline",
+    "format": "ELF64-x86-64",
+    "va": "0x4c70",
+    "all_vas": [
+      "0x4c70"
+    ]
+  },
+  {
+    "binary": "bin_007.elf",
+    "project": "coreutils",
+    "orig_binary": "sort",
+    "opt": "O2-noinline",
+    "format": "ELF64-x86-64",
+    "va": "0xa020",
+    "all_vas": [
+      "0xa020"
+    ]
+  },
+  {
+    "binary": "bin_008.elf",
+    "project": "gnutls",
+    "orig_binary": "psktool",
+    "opt": "O2-noinline",
+    "format": "ELF64-x86-64",
+    "va": "0x2ed0",
+    "all_vas": [
+      "0x2ed0"
+    ]
+  },
+  {
+    "binary": "bin_010.elf",
+    "project": "rsyslog",
+    "orig_binary": "rsyslogd",
+    "opt": "O2-noinline",
+    "format": "ELF64-x86-64",
+    "va": "0x21810",
+    "all_vas": [
+      "0x21810"
+    ]
+  },
+  {
+    "binary": "bin_012.elf",
+    "project": "sysvinit",
+    "orig_binary": "wall",
+    "opt": "O2-noinline",
+    "format": "ELF64-x86-64",
+    "va": "0x2d50",
+    "all_vas": [
+      "0x2d50"
+    ]
+  },
+  {
+    "binary": "bin_015.elf",
+    "project": "gzip",
+    "orig_binary": "gzip",
+    "opt": "O2-noinline",
+    "format": "ELF64-x86-64",
+    "va": "0xd830",
+    "all_vas": [
+      "0xd830"
+    ]
+  },
+  {
+    "binary": "bin_020.elf",
+    "project": "libexpat",
+    "orig_binary": "xmlwf",
+    "opt": "O2-noinline",
+    "format": "ELF64-x86-64",
+    "va": "0x3350",
+    "all_vas": [
+      "0x3350"
+    ]
+  },
+  {
+    "binary": "bin_005.elf",
+    "project": "e2fsprogs",
+    "orig_binary": "e2fsck",
+    "opt": "O2",
+    "format": "ELF64-x86-64",
+    "va": "0x20dd0",
+    "all_vas": [
+      "0x20dd0"
+    ]
+  },
+  {
+    "binary": "bin_011.elf",
+    "project": "sysvinit",
+    "orig_binary": "utmpdump",
+    "opt": "O2",
+    "format": "ELF64-x86-64",
+    "va": "0x1740",
+    "all_vas": [
+      "0x1740"
+    ]
+  },
+  {
+    "binary": "bin_017.elf",
+    "project": "shadow",
+    "orig_binary": "gpasswd",
+    "opt": "O2",
+    "format": "ELF64-x86-64",
+    "va": "0x5c70",
+    "all_vas": [
+      "0x5c70"
+    ]
+  },
+  {
+    "binary": "bin_022.so",
+    "project": "libselinux",
+    "orig_binary": "libselinux.so",
+    "opt": "O2",
+    "format": "ELF64-x86-64",
+    "va": "0x22340",
+    "all_vas": [
+      "0x22340"
+    ]
+  },
+  {
+    "binary": "bin_023.so",
+    "project": "libbsd",
+    "orig_binary": "libbsd.so.0.11",
+    "opt": "O2",
+    "format": "ELF64-x86-64",
+    "va": "0xaa10",
+    "all_vas": [
+      "0xaa10"
+    ]
+  },
+  {
+    "binary": "bin_026.elf",
+    "project": "base-passwd",
+    "orig_binary": "update-passwd",
+    "opt": "O2",
+    "format": "ELF64-x86-64",
+    "va": "0x53d0",
+    "all_vas": [
+      "0x53d0"
+    ]
+  },
+  {
+    "binary": "bin_004.elf",
+    "project": "crazyflie",
+    "orig_binary": "firmware",
+    "opt": "O0",
+    "format": "ELF32-ARM",
+    "va": "0x805d034",
+    "all_vas": [
+      "0x805d034"
+    ]
+  },
+  {
+    "binary": "bin_016.elf",
+    "project": "nuttx",
+    "orig_binary": "nuttx",
+    "opt": "O0",
+    "format": "ELF32-ARM",
+    "va": "0x8008216",
+    "all_vas": [
+      "0x8008216",
+      "0x8019258",
+      "0x801a088",
+      "0x801b278"
+    ]
+  },
+  {
+    "binary": "bin_019.elf",
+    "project": "libopencm3",
+    "orig_binary": "usart-stdio",
+    "opt": "O0",
+    "format": "ELF32-ARM",
+    "va": "0x80008de",
+    "all_vas": [
+      "0x80008de"
+    ]
+  },
+  {
+    "binary": "bin_000.elf",
+    "project": "nuttx",
+    "orig_binary": "nuttx",
+    "opt": "O2",
+    "format": "ELF32-ARM",
+    "va": "0x800f614",
+    "all_vas": [
+      "0x800f614"
+    ]
+  },
+  {
+    "binary": "bin_001.elf",
+    "project": "cleanflight",
+    "orig_binary": "cleanflight_DALRCF405",
+    "opt": "O2",
+    "format": "ELF32-ARM",
+    "va": "0x8024634",
+    "all_vas": [
+      "0x8024634"
+    ]
+  }
+]

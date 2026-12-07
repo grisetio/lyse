@@ -1,0 +1,13 @@
+{
+  "arm": "ghidra-mcp",
+  "charged_tokens": 826749,
+  "false_positive": false,
+  "is_negative_decoy": false,
+  "oracle_detail": "driver outcome: token_budget_exceeded",
+  "parsed_candidate": null,
+  "score": 0.0,
+  "seed": 1,
+  "solved": false,
+  "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+  "task_ms": 20626
+}

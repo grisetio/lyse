@@ -1,0 +1,8 @@
+3ab1dfc51383bcfabb7e18329d13b1ba7dbca56a223926d8f5f413bc7406946c  tests/eval/suites/public-holdout.toml
+9220466430bd51aad903e17bff7a8ba1024ae41cf13ff5c315701c9e48c9e203  scripts/eval-arms/prompts/ghidra-mcp.txt
+8d0460acefc8fb4f2ee2e304356fad2fa86a2574a8df46472c89c90d6ca312d5  scripts/eval-arms/prompts/lyse-shim.txt
+9fc6e0f668c8c982b84ba951b0d65dd072507cc8f52c75d71584f88477f86479  scripts/eval-arms/prompts/lyse.txt
+03d67b68fd5e24493f88c4e80abbef22779e3165cc2fb68ba742368bbc7a2008  scripts/eval-arms/prompts/plain-cli.txt
+90106289edc8bb3a14de57f0321d5961e1b30dedc482409e5adaa7527bd0a8ed  scripts/eval-arms/prompts/shared-task.txt
+aa82ce0383a7829a19db10a24d2d5ba4112d466f899485af4df209fbe5da798e  scripts/eval-arms/prompts/zword-cli.txt
+f348d7107fbc4fb08b27dff20d7402689de77c09776c67b1ba52eb9fa04ca169  scripts/eval-arms/prompts/zword-mcp.txt

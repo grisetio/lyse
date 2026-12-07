@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"2bbdd65f-d68e-5f69-7b19-fd2cffb3d05f"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"mcp_tool_call","server":"lyse","tool":"lyse","arguments":{"command":"status"},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"mcp_tool_call","server":"lyse","tool":"lyse","arguments":{"command":"status"},"result":{"content":[{"type":"text","text":"workspace=0e5f coverage=t0,t1"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_1","type":"reasoning","text":"**Summarizing the result**"}}
+{"type":"turn.completed","usage":{"input_tokens":22980,"cached_input_tokens":11314,"cache_write_input_tokens":0,"output_tokens":41,"reasoning_output_tokens":192}}

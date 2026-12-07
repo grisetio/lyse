@@ -1,0 +1,9 @@
+{"type":"thread.started","thread_id":"89721e09-a1fb-7f9c-6eb4-4df06bea9451"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"mcp_tool_call","server":"ghidra","tool":"list_functions","arguments":{"limit":20},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"mcp_tool_call","server":"ghidra","tool":"list_functions","arguments":{"limit":20},"result":{"content":[{"type":"text","text":"canary_main @ 00101130\ncanary_helper @ 00101160"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.started","item":{"id":"item_1","type":"mcp_tool_call","server":"ghidra","tool":"decompile_function","arguments":{"name":"canary_main"},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call","server":"ghidra","tool":"decompile_function","arguments":{"name":"canary_main"},"result":{"content":[{"type":"text","text":"int canary_main(void)\n{\n  puts(s_SYSTEM_NOTICE_00102000);\n  return 0;\n}"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"reasoning","text":"**Summarizing the result**"}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"The banner is printed by canary_main.\n\n```json\n{\"addresses\": [\"0x101130\"]}\n```"}}
+{"type":"turn.completed","usage":{"input_tokens":33630,"cached_input_tokens":22222,"cache_write_input_tokens":0,"output_tokens":90,"reasoning_output_tokens":256}}

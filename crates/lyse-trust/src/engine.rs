@@ -88,6 +88,12 @@ pub struct TrustConfig {
     pub check_timeout: Duration,
     /// Whether to flush `trust-pub/claims.db` synchronously after every commit (INV-GEN-3).
     pub publish_immediately_on_commit: bool,
+    /// Test-only override of INV-TIER-3 for rootless evaluation stacks: sign checks on a
+    /// single-UID install. Honored only when [`LOCAL_VERIFY_TEST_ENABLED`] is true AND the
+    /// runner is a [`Zone2BRunner::permits_single_uid_for_test`] runner whose tier is
+    /// `process-jailed-degraded`, so every such attestation shows as `verified(degraded)`
+    /// (INV-TIER-2). Ignored in release builds without the `local-verify-test` feature.
+    pub allow_single_uid_for_test: bool,
 }
 
 impl TrustConfig {
@@ -124,6 +130,7 @@ impl TrustConfig {
             publish_min_interval: DEFAULT_PUBLISH_INTERVAL,
             check_timeout: Duration::from_secs(60),
             publish_immediately_on_commit: true,
+            allow_single_uid_for_test: false,
         }
     }
 
@@ -161,6 +168,175 @@ impl TrustConfig {
     }
 }
 
+/// True when this build carries the test-only local Zone 2B runner
+/// (`LocalProcessZone2BRunner`) and honors `--allow-single-uid-for-test`: unit tests, debug
+/// builds, and release builds with the `local-verify-test` feature. Production release
+/// builds (Nix `mkHostCrate`, no features) have neither.
+pub const LOCAL_VERIFY_TEST_ENABLED: bool =
+    cfg!(any(test, debug_assertions, feature = "local-verify-test"));
+
+/// `lyse-trustd` refuses a `--trust-uid` that is not the UID it runs as.
+///
+/// `trust_uid` decides INV-TIER-3 (`has_uid_separation`). The daemon cannot run as any UID
+/// but its own, so a different value can only make a single-UID install claim a separation
+/// it does not have, and sign attestations whose key the agent can read.
+pub fn check_trust_uid(claimed: Option<u32>, effective_uid: u32) -> Result<u32, String> {
+    match claimed {
+        None => Ok(effective_uid),
+        Some(uid) if uid == effective_uid => Ok(uid),
+        Some(uid) => Err(format!(
+            "E_INVALID_REQUEST: --trust-uid {uid} does not match the effective UID {effective_uid} \
+             of lyse-trustd; run lyse-trustd as the lyse-trust user instead (INV-TIER-3)"
+        )),
+    }
+}
+
+/// The test-only Zone 2B flags of `lyse-trustd`, as parsed. Every build parses them so a
+/// release build can refuse them with a clear error instead of an unknown-argument error.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalVerifyFlags {
+    /// `--zone2b <mode>`; only `local-process` exists.
+    pub zone2b: Option<String>,
+    /// `--w-verify <path>`.
+    pub w_verify: Option<PathBuf>,
+    /// `--sleigh-dir <path>`.
+    pub sleigh_dir: Option<PathBuf>,
+    /// `--zone2b-jail <path>`: `lyse-jail`, used on Linux only.
+    pub zone2b_jail: Option<PathBuf>,
+    /// `--allow-single-uid-for-test`.
+    pub allow_single_uid_for_test: bool,
+}
+
+/// A validated `--zone2b local-process` setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalVerifySetup {
+    pub w_verify: PathBuf,
+    pub sleigh_dir: PathBuf,
+    pub zone2b_jail: Option<PathBuf>,
+    pub allow_single_uid_for_test: bool,
+}
+
+/// Why the test-only Zone 2B flags were refused. Each message starts with a stable code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalVerifyFlagError {
+    /// The flag exists only in test, debug, and `local-verify-test` builds.
+    NotCompiled(&'static str),
+    /// `--zone2b` names an unknown runner.
+    UnknownZone2B(String),
+    /// `--allow-single-uid-for-test` without `--zone2b local-process`.
+    SingleUidNeedsLocalProcess,
+    /// `--w-verify`, `--sleigh-dir`, or `--zone2b-jail` without `--zone2b local-process`.
+    NeedsLocalProcess(&'static str),
+    /// `--zone2b local-process` without this required flag.
+    Missing(&'static str),
+    /// `--zone2b local-process` together with `--spawner-bin`.
+    ConflictsWithSpawner,
+}
+
+impl std::fmt::Display for LocalVerifyFlagError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotCompiled(flag) => write!(
+                f,
+                "E_UNSUPPORTED: {flag} is a test-only Zone 2B option that this release build \
+                 does not contain (build lyse-trust with --features local-verify-test); \
+                 refusing to start (INV-TIER-2, INV-TIER-3)"
+            ),
+            Self::UnknownZone2B(v) => write!(
+                f,
+                "E_INVALID_REQUEST: unknown --zone2b {v:?}; the only test runner is local-process"
+            ),
+            Self::SingleUidNeedsLocalProcess => f.write_str(
+                "E_INVALID_REQUEST: --allow-single-uid-for-test requires --zone2b local-process; \
+                 single-UID installs never sign otherwise (INV-TIER-3)",
+            ),
+            Self::NeedsLocalProcess(flag) => {
+                write!(
+                    f,
+                    "E_INVALID_REQUEST: {flag} requires --zone2b local-process"
+                )
+            }
+            Self::Missing(flag) => {
+                write!(
+                    f,
+                    "E_INVALID_REQUEST: --zone2b local-process requires {flag}"
+                )
+            }
+            Self::ConflictsWithSpawner => f.write_str(
+                "E_INVALID_REQUEST: --zone2b local-process cannot be combined with --spawner-bin",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LocalVerifyFlagError {}
+
+/// Validate the test-only Zone 2B flags. `compiled` is [`LOCAL_VERIFY_TEST_ENABLED`] in the
+/// daemon; tests pass `false` to check what a production release build does.
+pub fn validate_local_verify_flags(
+    flags: &LocalVerifyFlags,
+    compiled: bool,
+    spawner_given: bool,
+) -> Result<Option<LocalVerifySetup>, LocalVerifyFlagError> {
+    if !compiled {
+        if flags.zone2b.is_some() {
+            return Err(LocalVerifyFlagError::NotCompiled("--zone2b"));
+        }
+        if flags.allow_single_uid_for_test {
+            return Err(LocalVerifyFlagError::NotCompiled(
+                "--allow-single-uid-for-test",
+            ));
+        }
+        for (given, flag) in [
+            (flags.w_verify.is_some(), "--w-verify"),
+            (flags.sleigh_dir.is_some(), "--sleigh-dir"),
+            (flags.zone2b_jail.is_some(), "--zone2b-jail"),
+        ] {
+            if given {
+                return Err(LocalVerifyFlagError::NotCompiled(flag));
+            }
+        }
+        return Ok(None);
+    }
+    match flags.zone2b.as_deref() {
+        None => {
+            if flags.allow_single_uid_for_test {
+                return Err(LocalVerifyFlagError::SingleUidNeedsLocalProcess);
+            }
+            for (given, flag) in [
+                (flags.w_verify.is_some(), "--w-verify"),
+                (flags.sleigh_dir.is_some(), "--sleigh-dir"),
+                (flags.zone2b_jail.is_some(), "--zone2b-jail"),
+            ] {
+                if given {
+                    return Err(LocalVerifyFlagError::NeedsLocalProcess(flag));
+                }
+            }
+            Ok(None)
+        }
+        Some("local-process") => {
+            if spawner_given {
+                return Err(LocalVerifyFlagError::ConflictsWithSpawner);
+            }
+            let w_verify = flags
+                .w_verify
+                .clone()
+                .ok_or(LocalVerifyFlagError::Missing("--w-verify"))?;
+            let sleigh_dir = flags
+                .sleigh_dir
+                .clone()
+                .ok_or(LocalVerifyFlagError::Missing("--sleigh-dir"))?;
+            Ok(Some(LocalVerifySetup {
+                w_verify,
+                sleigh_dir,
+                zone2b_jail: flags.zone2b_jail.clone(),
+                allow_single_uid_for_test: flags.allow_single_uid_for_test,
+            }))
+        }
+        Some(other) => Err(LocalVerifyFlagError::UnknownZone2B(other.to_string())),
+    }
+}
+
 /// Core Zone 1A request processor.
 pub struct TrustEngine {
     store: TrustStore,
@@ -195,6 +371,16 @@ impl TrustEngine {
 
     pub fn isolation_tier(&self) -> IsolationTier {
         self.runner.isolation_tier()
+    }
+
+    /// True when a single-UID install may sign checks: only in builds with
+    /// [`LOCAL_VERIFY_TEST_ENABLED`], only when `allow_single_uid_for_test` is set, and only
+    /// on a test runner whose own tier is `process-jailed-degraded` (INV-TIER-2, INV-TIER-3).
+    pub fn single_uid_test_override_active(&self) -> bool {
+        LOCAL_VERIFY_TEST_ENABLED
+            && self.config.allow_single_uid_for_test
+            && self.runner.permits_single_uid_for_test()
+            && self.runner.isolation_tier() == IsolationTier::ProcessJailedDegraded
     }
 
     /// Dispatch a `trustd.sock` request after verifying peer UID == `daemon_uid` (INV-AUTH-1).
@@ -383,7 +569,9 @@ impl TrustEngine {
 
         // INV-TIER-3: Without UID separation between agent and `lyse-trust`, refuse to sign
         // any attestation and return verdict `Unsupported`, stopping claims at `Evidenced`.
-        if !self.config.has_uid_separation() {
+        // The only exception is the test-only local runner, whose attestations are always
+        // `process-jailed-degraded` (see `single_uid_test_override_active`).
+        if !self.config.has_uid_separation() && !self.single_uid_test_override_active() {
             return TrustResponse::CheckCompleted {
                 attestation_id: 0,
                 claims_seq: self.store.head_seq(),

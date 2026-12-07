@@ -1,0 +1,59 @@
+target,function,arity,va,engine,engine_status,decompile_ms,decompiled,compiled,exec_pass,passed_cases,total_cases,reason,lines,chars,gotos,labels,casts,unknowns,dat_placeholders,warnings,unaff_or_in
+elf-x86_64-verify,add_xor,2,0x201370,zword,complete,40.813,True,True,True,1000,1000,pass,3,80,0,0,0,0,0,0,0
+elf-x86_64-verify,add_xor,2,0x201370,kuna,ok,41.682,True,True,True,1000,1000,pass,4,81,0,0,0,0,0,0,0
+elf-x86_64-verify,add_xor,2,0x201370,ghidra,ok,9.236,True,True,True,1000,1000,pass,4,70,0,0,0,0,0,0,0
+elf-x86_64-verify,rotl13,1,0x201380,zword,complete,21.879,True,False,False,0,1000,compile_error: clang: error: linker command failed with exit code 1 (use -v to see invocation),3,72,0,0,0,0,0,0,0
+elf-x86_64-verify,rotl13,1,0x201380,kuna,ok,40.618,True,True,True,1000,1000,pass,4,72,0,0,0,0,0,0,0
+elf-x86_64-verify,rotl13,1,0x201380,ghidra,ok,1.422,True,True,True,1000,1000,pass,4,66,0,0,0,0,0,0,0
+elf-x86_64-verify,sat_mul,2,0x201390,zword,complete,21.686,True,True,True,1000,1000,pass,4,128,0,0,1,0,0,0,0
+elf-x86_64-verify,sat_mul,2,0x201390,kuna,ok,41.07,True,True,True,1000,1000,pass,8,198,0,0,0,0,0,0,0
+elf-x86_64-verify,sat_mul,2,0x201390,ghidra,ok,2.534,True,True,True,1000,1000,pass,12,268,0,0,0,0,0,0,0
+elf-x86_64-verify,parity,1,0x2013b0,zword,complete,21.917,True,True,True,1000,1000,pass,13,274,0,0,2,0,0,0,0
+elf-x86_64-verify,parity,1,0x2013b0,kuna,ok,41.26,True,True,True,1000,1000,pass,17,293,0,0,2,0,0,0,0
+elf-x86_64-verify,parity,1,0x2013b0,ghidra,ok,2.543,True,True,True,1000,1000,pass,15,285,0,0,2,0,0,0,0
+elf-x86_64-verify,gcd,2,0x2013e0,zword,complete,19.715,True,False,False,0,1000,compile_error: /tmp/nix-shell.h2W7Uw/verify_exec_fhl8iw0_/test.c:92:38: error: use of undeclared identifier 'rax' | /tmp/nix-shell.h2W7Uw/verify_exec_fhl8iw0_/test.c:92:46: error: use of undeclared identifier 'rcx' | /tmp/nix-shell.h2W7Uw/verify_exec_fhl8iw0_/test.c:92:54: error: use of undeclared identifier 'rdx'; did you mean 'rdi'?,17,437,0,0,1,0,0,0,0
+elf-x86_64-verify,gcd,2,0x2013e0,kuna,ok,41.595,True,True,True,1000,1000,pass,15,295,0,0,1,0,0,0,0
+elf-x86_64-verify,gcd,2,0x2013e0,ghidra,ok,3.095,True,True,True,1000,1000,pass,20,361,0,0,0,0,0,0,0
+elf-x86_64-verify,fnv1a,1,0x201420,zword,complete,19.782,True,True,True,1000,1000,pass,4,441,0,0,9,0,0,0,0
+elf-x86_64-verify,fnv1a,1,0x201420,kuna,ok,41.368,True,True,True,1000,1000,pass,4,347,0,0,0,0,0,0,0
+elf-x86_64-verify,fnv1a,1,0x201420,ghidra,ok,4.621,True,True,True,1000,1000,pass,13,535,0,0,0,0,0,0,0
+elf-x86_64-verify,branchy,2,0x2014b0,zword,complete,20.854,True,True,True,1000,1000,pass,5,149,0,0,1,0,0,0,0
+elf-x86_64-verify,branchy,2,0x2014b0,kuna,ok,41.711,True,True,True,1000,1000,pass,11,239,0,0,2,0,0,0,0
+elf-x86_64-verify,branchy,2,0x2014b0,ghidra,ok,1.853,True,True,True,1000,1000,pass,11,242,0,0,3,0,0,0,0
+elf-x86_64-verify,collatz,1,0x2014d0,zword,complete,19.805,True,True,True,1000,1000,pass,13,326,0,0,1,0,0,0,0
+elf-x86_64-verify,collatz,1,0x2014d0,kuna,ok,41.085,True,True,True,1000,1000,pass,22,450,0,0,1,0,0,0,0
+elf-x86_64-verify,collatz,1,0x2014d0,ghidra,ok,2.606,True,True,True,1000,1000,pass,26,586,0,0,0,0,0,0,0
+elf-x86_64-verify,const_table,1,0x201510,zword,complete,18.849,True,True,True,1000,1000,pass,3,259,0,0,8,0,0,0,0
+elf-x86_64-verify,const_table,1,0x201510,kuna,ok,41.286,True,True,False,66,1000,"wrong_output (66/1000): MISMATCH i=1 a=0x1 b=0xffff expect=0x3726e0a686d37b98 got=0xb629bf510cdaf3c9
+MISMATCH i=2 a=0x2 b=0xffffffffffffffff expect=0x803652aaac3c3905 got=0x243f6a8885a308d5
+MISMATCH i=3 a=0x3 b=0x10 expect=0",4,202,0,0,4,0,0,0,0
+elf-x86_64-verify,const_table,1,0x201510,ghidra,ok,1.88,True,True,True,1000,1000,pass,7,300,0,0,5,0,0,0,0
+elf-aarch64-verify,add_xor,2,0x21035c,zword,complete,30.643,True,True,True,1000,1000,pass,3,76,0,0,0,0,0,0,0
+elf-aarch64-verify,add_xor,2,0x21035c,kuna,ok,44.076,True,True,True,1000,1000,pass,4,81,0,0,0,0,0,0,0
+elf-aarch64-verify,add_xor,2,0x21035c,ghidra,ok,11.487,True,True,True,1000,1000,pass,4,70,0,0,0,0,0,0,0
+elf-aarch64-verify,rotl13,1,0x21036c,zword,complete,27.433,True,False,False,0,1000,compile_error: clang: error: linker command failed with exit code 1 (use -v to see invocation),3,72,0,0,0,0,0,0,0
+elf-aarch64-verify,rotl13,1,0x21036c,kuna,ok,39.399,True,True,True,1000,1000,pass,4,72,0,0,0,0,0,0,0
+elf-aarch64-verify,rotl13,1,0x21036c,ghidra,ok,1.22,True,True,True,1000,1000,pass,4,66,0,0,0,0,0,0,0
+elf-aarch64-verify,sat_mul,2,0x210374,zword,complete,27.446,True,True,True,1000,1000,pass,4,166,0,0,3,0,0,0,0
+elf-aarch64-verify,sat_mul,2,0x210374,kuna,ok,39.87,True,True,True,1000,1000,pass,8,178,0,0,0,0,0,0,0
+elf-aarch64-verify,sat_mul,2,0x210374,ghidra,ok,2.853,True,True,True,1000,1000,pass,10,235,0,0,0,0,0,0,0
+elf-aarch64-verify,parity,1,0x210394,zword,complete,25.78,True,False,False,0,1000,compile_error: /tmp/nix-shell.h2W7Uw/verify_exec_v15x_nx4/test.c:121:34: error: operand of type 'void' where arithmetic or pointer type is required,8,151,0,0,1,0,0,0,0
+elf-aarch64-verify,parity,1,0x210394,kuna,ok,39.774,True,True,True,1000,1000,pass,14,220,0,0,1,0,0,0,0
+elf-aarch64-verify,parity,1,0x210394,ghidra,ok,2.539,True,True,True,1000,1000,pass,16,297,0,0,1,0,0,0,0
+elf-aarch64-verify,gcd,2,0x2103bc,zword,complete,24.44,True,False,False,0,1000,compile_error: /tmp/nix-shell.h2W7Uw/verify_exec_n61cwr5w/test.c:90:60: error: member reference base type 'int' is not a structure or union | /tmp/nix-shell.h2W7Uw/verify_exec_n61cwr5w/test.c:126:34: error: operand of type 'void' where arithmetic or pointer type is required,13,322,0,0,1,0,0,0,0
+elf-aarch64-verify,gcd,2,0x2103bc,kuna,ok,40.644,True,True,True,1000,1000,pass,15,245,0,0,2,0,0,0,0
+elf-aarch64-verify,gcd,2,0x2103bc,ghidra,ok,2.213,True,True,True,1000,1000,pass,21,394,0,0,0,0,0,0,0
+elf-aarch64-verify,fnv1a,1,0x2103dc,zword,complete,21.917,True,True,True,1000,1000,pass,4,412,0,0,1,0,0,0,0
+elf-aarch64-verify,fnv1a,1,0x2103dc,kuna,ok,39.597,True,True,True,1000,1000,pass,4,347,0,0,0,0,0,0,0
+elf-aarch64-verify,fnv1a,1,0x2103dc,ghidra,ok,3.113,True,True,True,1000,1000,pass,13,535,0,0,0,0,0,0,0
+elf-aarch64-verify,branchy,2,0x210454,zword,complete,21.608,True,True,True,1000,1000,pass,3,144,0,0,3,0,0,0,0
+elf-aarch64-verify,branchy,2,0x210454,kuna,ok,39.708,True,True,True,1000,1000,pass,10,218,0,0,2,0,0,0,0
+elf-aarch64-verify,branchy,2,0x210454,ghidra,ok,2.001,True,True,True,1000,1000,pass,12,206,0,0,3,0,0,0,0
+elf-aarch64-verify,collatz,1,0x210474,zword,complete,22.99,True,True,True,1000,1000,pass,13,326,0,0,1,0,0,0,0
+elf-aarch64-verify,collatz,1,0x210474,kuna,ok,40.505,True,True,True,1000,1000,pass,20,445,0,0,0,0,0,0,0
+elf-aarch64-verify,collatz,1,0x210474,ghidra,ok,2.939,True,True,True,1000,1000,pass,23,551,0,0,0,0,0,0,0
+elf-aarch64-verify,const_table,1,0x2104b8,zword,complete,22.685,True,True,True,1000,1000,pass,3,218,0,0,4,0,0,0,0
+elf-aarch64-verify,const_table,1,0x2104b8,kuna,ok,39.607,True,True,False,66,1000,"wrong_output (66/1000): MISMATCH i=1 a=0x1 b=0xffff expect=0x3726e0a686d37b98 got=0xb629bf510cdaf3c9
+MISMATCH i=2 a=0x2 b=0xffffffffffffffff expect=0x803652aaac3c3905 got=0x243f6a8885a308d5
+MISMATCH i=3 a=0x3 b=0x10 expect=0",4,175,0,0,2,0,0,0,0
+elf-aarch64-verify,const_table,1,0x2104b8,ghidra,ok,1.883,True,True,True,1000,1000,pass,6,248,0,0,0,0,0,0,0

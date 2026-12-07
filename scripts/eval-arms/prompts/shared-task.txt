@@ -1,0 +1,7 @@
+Target binary: {{BINARY}}
+Analyze the target statically: do not execute or trace it, and do not modify it.
+{{NOTES_BLOCK}}
+Task:
+{{TASK_PROMPT}}
+
+When you are done, end your reply with the answer in exactly the format the task asks for.

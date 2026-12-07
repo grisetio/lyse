@@ -1,0 +1,9 @@
+{"type":"thread.started","thread_id":"0d717379-5ac5-48f7-0cc8-d0df10dde0e3"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"bash -lc \"lyse view idx/functions.tsv\"","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"bash -lc \"lyse view idx/functions.tsv\"","aggregated_output":"entry_va\tsize\torigin\tname\thash\n0x1130\t48\tsym\tsym@canary_main\t7d01aa\n0x1160\t20\tsym\tsym@canary_helper\t1c9e02\n","exit_code":0,"status":"completed"}}
+{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"bash -lc \"lyse view 0x1130 --asm\"","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"bash -lc \"lyse view 0x1130 --asm\"","aggregated_output":"  1130: push rbp\n  1131: lea rdi, [rip+0xec8]   ; str@2000 <<lyse:untrusted str@2000 len=96>>\n  1138: call puts@plt\n  ...\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"reasoning","text":"**Summarizing the result**"}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"canary_main passes the banner string to puts.\n\n```json\n{\"addresses\": [\"0x1130\"]}\n```"}}
+{"type":"turn.completed","usage":{"input_tokens":34723,"cached_input_tokens":22938,"cache_write_input_tokens":0,"output_tokens":91,"reasoning_output_tokens":256}}

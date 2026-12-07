@@ -60,7 +60,11 @@ fn run() -> i32 {
             return 3;
         }
     };
-    match Supervisor::new(config).serve(&mut chan) {
+    let sup = Supervisor::new(config);
+    let end = sup.serve(&mut chan);
+    // Shut down the resident worker before the exit status is returned.
+    drop(sup);
+    match end {
         ServeEnd::HostClosed | ServeEnd::SingleShotDone => 0,
         ServeEnd::ProtocolError | ServeEnd::WriteFailed => 1,
     }

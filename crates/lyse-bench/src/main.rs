@@ -23,7 +23,7 @@ USAGE:
   lyse-bench perf-synth --out <DIR>      synthetic published LYSE_STATE for the G-READ gate
   lyse-bench leak [options]              unique-marker leak suite (INV-RED-7)
   lyse-bench forgery [options]           attestation and tier forgery suite (INV-AUTH, INV-ATT)
-  lyse-bench eval [options]              three-arm function-reconstruction evaluation (Step 7)
+  lyse-bench eval [options]              paired multi-arm evaluation harness (4-axis scorecard, Step 7)
   lyse-bench corpus [options]            corpus conformance: INV-CAP-1, boundary recall, T0/T2 timing,
                                          and verifier conformance (Steps 3 to 6)
   lyse-bench eval-state [options]        publish a LYSE_STATE snapshot of one sample (scripts/eval-arms)

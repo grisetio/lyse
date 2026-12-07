@@ -1,0 +1,13 @@
+{
+  "arm": "zword-cli",
+  "charged_tokens": 78040,
+  "false_positive": false,
+  "is_negative_decoy": false,
+  "oracle_detail": "PASS: VA 0x104cfd0 inside dhcp_reply [0x104cfd0..0x10514aa]",
+  "parsed_candidate": null,
+  "score": 1.0,
+  "seed": 1,
+  "solved": true,
+  "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+  "task_ms": 21964
+}

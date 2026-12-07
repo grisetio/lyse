@@ -1,0 +1,8 @@
+{"type":"thread.started","thread_id":"4091da83-2d4b-6ffb-1022-e0c93914b490"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"mcp_tool_call","server":"ghidra","tool":"get_program_info","arguments":{},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"mcp_tool_call","server":"ghidra","tool":"get_program_info","arguments":{},"result":{"content":[{"type":"text","text":"Program: target (x86:LE:64:default)"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.started","item":{"id":"item_1","type":"mcp_tool_call","server":"ghidra","tool":"list_functions","arguments":{"limit":20},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call","server":"ghidra","tool":"list_functions","arguments":{"limit":20},"result":{"content":[{"type":"text","text":"FUN_00101020 @ 00101020"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"reasoning","text":"**Summarizing the result**"}}
+{"type":"turn.completed","usage":{"input_tokens":33612,"cached_input_tokens":22207,"cache_write_input_tokens":0,"output_tokens":71,"reasoning_output_tokens":256}}

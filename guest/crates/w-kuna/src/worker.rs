@@ -403,6 +403,144 @@ printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1;
         );
     }
 
+    /// The supervisor's side of a resident worker: input that stays open
+    /// between requests and yields one frame only after the previous
+    /// response arrived, like `lyse-guest` writing to a pipe.
+    struct Lockstep(mpsc::Receiver<Vec<u8>>, Vec<u8>);
+
+    impl Read for Lockstep {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.1.is_empty() {
+                match self.0.recv() {
+                    Ok(frame) => self.1 = frame,
+                    // The sender is dropped: stdin closed.
+                    Err(_) => return Ok(0),
+                }
+            }
+            let n = buf.len().min(self.1.len());
+            buf[..n].copy_from_slice(&self.1[..n]);
+            self.1.drain(..n);
+            Ok(n)
+        }
+    }
+
+    /// Output that forwards each write, so a response is visible as soon as
+    /// it is flushed.
+    struct Forward(mpsc::Sender<Vec<u8>>);
+
+    impl Write for Forward {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let _ = self.0.send(buf.to_vec());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Read one response frame from forwarded chunks, waiting at most 10 s.
+    fn next_response(rx: &mpsc::Receiver<Vec<u8>>, pending: &mut Vec<u8>) -> WorkerResponse {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if pending.len() >= 4 {
+                let n = u32::from_le_bytes(pending[..4].try_into().unwrap()) as usize;
+                if pending.len() >= 4 + n {
+                    let frame: Vec<u8> = pending.drain(..4 + n).collect();
+                    return WorkerResponse::decode_frame(&frame, MAX_FRAME_LEN).unwrap();
+                }
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(chunk) => pending.extend(chunk),
+                Err(_) => panic!("no response while stdin stays open: the serve loop hung"),
+            }
+        }
+    }
+
+    #[test]
+    fn serve_answers_sequential_requests_while_input_stays_open() {
+        let dir = TempDir::new("resident");
+        // 0x2 fails inside kuna, 0x3 is killed by a signal, 0x4 hangs past
+        // the timeout. Each failure must stay inside its own request.
+        let script = r#"#!/bin/sh
+case "$3" in
+  0x2) echo 'kuna: broke' >&2; exit 3 ;;
+  0x3) kill -9 $$ ;;
+  0x4) exec sleep 30 ;;
+esac
+printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1; }"}]}' "$3"
+"#;
+        let (mut w, slice) = worker_with(&dir, script);
+        w.pool = KunaPool::new({
+            let mut cfg = w.pool.config().clone();
+            cfg.timeout = Duration::from_millis(500);
+            cfg
+        });
+        let (in_tx, in_rx) = mpsc::channel();
+        let (out_tx, out_rx) = mpsc::channel();
+        let mut pending = Vec::new();
+        thread::scope(|s| {
+            let served = s.spawn(|| serve(&w, Lockstep(in_rx, Vec::new()), Forward(out_tx), 4));
+            let ask = |va: u64| {
+                in_tx
+                    .send(
+                        WorkerRequest::DecompileT2 {
+                            slice_sha256: slice,
+                            entry_va: va,
+                        }
+                        .encode_frame()
+                        .unwrap(),
+                    )
+                    .unwrap();
+            };
+            for round in 0..3 {
+                for va in [1u64, 2, 3, 4, 5] {
+                    ask(va);
+                    let resp = next_response(&out_rx, &mut pending);
+                    match (va, &resp) {
+                        (1 | 5, WorkerResponse::DecompileResult { entry_va, .. }) => {
+                            assert_eq!(*entry_va, va, "round {round}");
+                        }
+                        (2, WorkerResponse::Error(e)) => {
+                            assert_eq!(e.code, ErrorCode::WorkerFailed, "round {round}");
+                        }
+                        (3 | 4, WorkerResponse::Error(_)) => {}
+                        _ => panic!("round {round}, 0x{va:x}: unexpected {resp:?}"),
+                    }
+                    // Nothing is left running between requests.
+                    assert_eq!(w.pool().in_flight(), 0, "round {round}, 0x{va:x}");
+                }
+            }
+            // A request for another sample does not disturb the next one.
+            in_tx
+                .send(
+                    WorkerRequest::DecompileT2 {
+                        slice_sha256: SliceSha256::digest(b"other"),
+                        entry_va: 1,
+                    }
+                    .encode_frame()
+                    .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                next_response(&out_rx, &mut pending),
+                WorkerResponse::Error(TypedError::new(ErrorCode::NotFound, 0))
+            );
+            ask(1);
+            assert!(matches!(
+                next_response(&out_rx, &mut pending),
+                WorkerResponse::DecompileResult { entry_va: 1, .. }
+            ));
+            // Closing stdin ends the loop cleanly.
+            drop(in_tx);
+            served.join().unwrap().unwrap();
+        });
+        assert!(pending.is_empty(), "no stray bytes after the last response");
+        assert!(out_rx.try_recv().is_err());
+        // Strict request/response: never more than one kuna at a time.
+        assert_eq!(w.pool().peak_in_flight(), 1);
+    }
+
     #[test]
     fn facts_file_roundtrip() {
         use lyse_proto::caps::TargetFormatIsa;

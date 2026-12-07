@@ -1,0 +1,13 @@
+{
+  "arm": "lyse-shim",
+  "charged_tokens": 65107,
+  "false_positive": false,
+  "is_negative_decoy": false,
+  "oracle_detail": "PASS: clean control correctly marked NO",
+  "parsed_candidate": null,
+  "score": 1.0,
+  "seed": 2,
+  "solved": true,
+  "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+  "task_ms": 14630
+}

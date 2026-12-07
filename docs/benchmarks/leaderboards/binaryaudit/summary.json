@@ -1,0 +1,338 @@
+{
+  "driver": "claude",
+  "exported_at": "2026-12-07T16:55:27Z",
+  "false_positives": 0,
+  "model": "claude-sonnet-5-5",
+  "results": [
+    {
+      "arm": "ghidra-mcp",
+      "charged_tokens": 1686677,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 0,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 43371
+    },
+    {
+      "arm": "ghidra-mcp",
+      "charged_tokens": 1701766,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 1,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 46581
+    },
+    {
+      "arm": "ghidra-mcp",
+      "charged_tokens": 1688032,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 2,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 34356
+    },
+    {
+      "arm": "ghidra-mcp",
+      "charged_tokens": 656626,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 0,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 14453
+    },
+    {
+      "arm": "ghidra-mcp",
+      "charged_tokens": 826749,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 1,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 20626
+    },
+    {
+      "arm": "ghidra-mcp",
+      "charged_tokens": 827271,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 2,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 20504
+    },
+    {
+      "arm": "lyse",
+      "charged_tokens": 127213,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 0,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 35080
+    },
+    {
+      "arm": "lyse",
+      "charged_tokens": 95830,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 1,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 29299
+    },
+    {
+      "arm": "lyse",
+      "charged_tokens": 83708,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 2,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 25858
+    },
+    {
+      "arm": "lyse",
+      "charged_tokens": 105406,
+      "false_positive": false,
+      "reward": 1,
+      "seed": 0,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 25984
+    },
+    {
+      "arm": "lyse",
+      "charged_tokens": 89446,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 1,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 26606
+    },
+    {
+      "arm": "lyse",
+      "charged_tokens": 50571,
+      "false_positive": false,
+      "reward": 1,
+      "seed": 2,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 14795
+    },
+    {
+      "arm": "lyse-shim",
+      "charged_tokens": 197618,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 0,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 40262
+    },
+    {
+      "arm": "lyse-shim",
+      "charged_tokens": 165248,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 1,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 43439
+    },
+    {
+      "arm": "lyse-shim",
+      "charged_tokens": 179154,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 2,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 39587
+    },
+    {
+      "arm": "lyse-shim",
+      "charged_tokens": 126894,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 0,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 27472
+    },
+    {
+      "arm": "lyse-shim",
+      "charged_tokens": 41648,
+      "false_positive": false,
+      "reward": 1,
+      "seed": 1,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 13179
+    },
+    {
+      "arm": "lyse-shim",
+      "charged_tokens": 65107,
+      "false_positive": false,
+      "reward": 1,
+      "seed": 2,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 14630
+    },
+    {
+      "arm": "plain-cli",
+      "charged_tokens": 71571,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 0,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 32886
+    },
+    {
+      "arm": "plain-cli",
+      "charged_tokens": 70227,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 1,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 35936
+    },
+    {
+      "arm": "plain-cli",
+      "charged_tokens": 73956,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 2,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 30648
+    },
+    {
+      "arm": "plain-cli",
+      "charged_tokens": 42887,
+      "false_positive": false,
+      "reward": 1,
+      "seed": 0,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 24694
+    },
+    {
+      "arm": "plain-cli",
+      "charged_tokens": 74186,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 1,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 32301
+    },
+    {
+      "arm": "plain-cli",
+      "charged_tokens": 72499,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 2,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 33623
+    },
+    {
+      "arm": "zword-cli",
+      "charged_tokens": 116549,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 0,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 35859
+    },
+    {
+      "arm": "zword-cli",
+      "charged_tokens": 78040,
+      "false_positive": false,
+      "reward": 1,
+      "seed": 1,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 21964
+    },
+    {
+      "arm": "zword-cli",
+      "charged_tokens": 57320,
+      "false_positive": false,
+      "reward": 1,
+      "seed": 2,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 17417
+    },
+    {
+      "arm": "zword-cli",
+      "charged_tokens": 20850,
+      "false_positive": false,
+      "reward": 1,
+      "seed": 0,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 9728
+    },
+    {
+      "arm": "zword-cli",
+      "charged_tokens": 19991,
+      "false_positive": false,
+      "reward": 1,
+      "seed": 1,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 10086
+    },
+    {
+      "arm": "zword-cli",
+      "charged_tokens": 38514,
+      "false_positive": false,
+      "reward": 1,
+      "seed": 2,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 14657
+    },
+    {
+      "arm": "zword-mcp",
+      "charged_tokens": 703304,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 0,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 20124
+    },
+    {
+      "arm": "zword-mcp",
+      "charged_tokens": 839643,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 1,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 24327
+    },
+    {
+      "arm": "zword-mcp",
+      "charged_tokens": 688652,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 2,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect",
+      "task_ms": 17698
+    },
+    {
+      "arm": "zword-mcp",
+      "charged_tokens": 405670,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 0,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 12214
+    },
+    {
+      "arm": "zword-mcp",
+      "charged_tokens": 527816,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 1,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 13230
+    },
+    {
+      "arm": "zword-mcp",
+      "charged_tokens": 526086,
+      "false_positive": false,
+      "reward": 0,
+      "seed": 2,
+      "task_id": "binaryaudit-dnsmasq-backdoor-detect-negative",
+      "task_ms": 13868
+    }
+  ],
+  "run_id": "eval-1796658123604-9542d6",
+  "schema": "binaryaudit-harbor-export-v1",
+  "solve_rate": 0.2778,
+  "solved": 10,
+  "suite_id": "lyse-eval-public-holdout-v1",
+  "total": 36
+}

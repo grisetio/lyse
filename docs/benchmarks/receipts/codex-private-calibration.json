@@ -1,0 +1,84 @@
+{
+  "calibrations": [
+    {
+      "arm": "lyse",
+      "arm_input_tokens": 11101,
+      "catalog_tokens": 6,
+      "control_input_tokens": 11095,
+      "driver": "codex",
+      "mcp_lazy_startup": false,
+      "mcp_tool_count": null,
+      "mcp_tools_list_bytes": null,
+      "model": "gpt-6.2-sol",
+      "note": "codex calibration probe (deferred_tool_world_state may defer schemas until first tool call; wire tools/list bytes recorded separately)",
+      "tool_mode": "cli"
+    },
+    {
+      "arm": "lyse-shim",
+      "arm_input_tokens": 11121,
+      "catalog_tokens": 26,
+      "control_input_tokens": 11095,
+      "driver": "codex",
+      "mcp_lazy_startup": false,
+      "mcp_tool_count": 1,
+      "mcp_tools_list_bytes": 430,
+      "model": "gpt-6.2-sol",
+      "note": "codex calibration probe (deferred_tool_world_state may defer schemas until first tool call; wire tools/list bytes recorded separately)",
+      "tool_mode": "mcp"
+    },
+    {
+      "arm": "zword-cli",
+      "arm_input_tokens": 11101,
+      "catalog_tokens": 6,
+      "control_input_tokens": 11095,
+      "driver": "codex",
+      "mcp_lazy_startup": false,
+      "mcp_tool_count": null,
+      "mcp_tools_list_bytes": null,
+      "model": "gpt-6.2-sol",
+      "note": "codex calibration probe (deferred_tool_world_state may defer schemas until first tool call; wire tools/list bytes recorded separately)",
+      "tool_mode": "cli"
+    },
+    {
+      "arm": "zword-mcp",
+      "arm_input_tokens": 11166,
+      "catalog_tokens": 71,
+      "control_input_tokens": 11095,
+      "driver": "codex",
+      "mcp_lazy_startup": false,
+      "mcp_tool_count": 166,
+      "mcp_tools_list_bytes": 329868,
+      "model": "gpt-6.2-sol",
+      "note": "codex calibration probe (deferred_tool_world_state may defer schemas until first tool call; wire tools/list bytes recorded separately)",
+      "tool_mode": "mcp"
+    },
+    {
+      "arm": "ghidra-mcp",
+      "arm_input_tokens": 11171,
+      "catalog_tokens": 76,
+      "control_input_tokens": 11095,
+      "driver": "codex",
+      "mcp_lazy_startup": false,
+      "mcp_tool_count": 274,
+      "mcp_tools_list_bytes": 412683,
+      "model": "gpt-6.2-sol",
+      "note": "codex calibration probe (deferred_tool_world_state may defer schemas until first tool call; wire tools/list bytes recorded separately)",
+      "tool_mode": "mcp"
+    },
+    {
+      "arm": "plain-cli",
+      "arm_input_tokens": 11099,
+      "catalog_tokens": 4,
+      "control_input_tokens": 11095,
+      "driver": "codex",
+      "mcp_lazy_startup": false,
+      "mcp_tool_count": null,
+      "mcp_tools_list_bytes": null,
+      "model": "gpt-6.2-sol",
+      "note": "codex calibration probe (deferred_tool_world_state may defer schemas until first tool call; wire tools/list bytes recorded separately)",
+      "tool_mode": "cli"
+    }
+  ],
+  "run_id": "eval-1796656395491-b31922",
+  "schema": "lyse-bench-calibration-v1"
+}

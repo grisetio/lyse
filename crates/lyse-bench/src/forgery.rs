@@ -454,7 +454,6 @@ impl Trustd {
             .args(["--daemon-uid", &daemon_uid.to_string()])
             .args(["--operator-uid", &operator_uid.to_string()])
             .args(["--agent-uid", &u.wrapping_add(40).to_string()])
-            .args(["--trust-uid", &u.wrapping_add(10).to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(fs::File::create(state.join("trustd.log"))?)
