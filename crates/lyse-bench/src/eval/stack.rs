@@ -274,13 +274,20 @@ pub fn discover_kuna() -> Option<PathBuf> {
 }
 
 /// Safe process-group kill without `unsafe` (`#![forbid(unsafe_code)]`).
+/// Uses `/bin/sh`'s built-in `kill` so it works inside strict Nix sandboxes where
+/// `/bin/kill` is absent.
 pub fn kill_process_group(pgid: u32) {
     if pgid == 0 {
         return;
     }
-    let arg = format!("-{pgid}");
-    let _ = Command::new("/bin/kill")
-        .args(["-KILL", "--", &arg])
+    let arg = pgid.to_string();
+    let _ = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "kill -KILL -- \"-$1\" 2>/dev/null || kill -9 \"-$1\" 2>/dev/null",
+            "sh",
+            &arg,
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -782,12 +789,11 @@ mod tests {
     #[test]
     fn w_kuna_wrapper_binds_kuna_bin_and_forwards_args() {
         let tmp = crate::util::TempDir::new("w-kuna-wrap").unwrap();
-        let wrap = write_w_kuna_wrapper(
-            tmp.path(),
-            Path::new("/bin/echo"),
-            Path::new("/opt/it's/kuna"),
-        )
-        .unwrap();
+        let fake_w_kuna = tmp.path().join("fake-w-kuna.sh");
+        fs::write(&fake_w_kuna, "#!/bin/sh\nprintf '%s\\n' \"$*\"\n").unwrap();
+        fs::set_permissions(&fake_w_kuna, fs::Permissions::from_mode(0o700)).unwrap();
+        let wrap =
+            write_w_kuna_wrapper(tmp.path(), &fake_w_kuna, Path::new("/opt/it's/kuna")).unwrap();
         let out = Command::new(&wrap)
             .args(["--sample", "/x y"])
             .output()
