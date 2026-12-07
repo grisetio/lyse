@@ -887,8 +887,24 @@ mod tests {
 
     #[test]
     fn unconfined_process_fails_self_test() {
-        // In a normal test runner outside Seatbelt/Landlock, `/etc/passwd` is readable,
-        // proving the self-test does not falsely pass when unconfined.
+        // Outside a build sandbox, `/etc/passwd` is readable, proving the self-test
+        // does not falsely pass when unconfined. Inside a sandboxed Nix build
+        // (`NIX_BUILD_TOP` set with macOS Seatbelt), Nix already blocks `/etc/passwd`
+        // and network sockets, so pass a readable temp canary in the build dir to
+        // verify `verify_confinement_active` still reports failure when a canary is
+        // readable.
+        if std::env::var_os("NIX_BUILD_TOP").is_some()
+            && std::fs::File::open("/etc/passwd").is_err()
+        {
+            let canary =
+                std::env::temp_dir().join(format!("lyse-vmm-canary-{}", std::process::id()));
+            std::fs::write(&canary, b"readable").unwrap();
+            let report = verify_confinement_active(Some(&canary));
+            let _ = std::fs::remove_file(&canary);
+            assert!(!report.open_canary.as_ref().unwrap().denied);
+            assert!(!report.all_passed());
+            return;
+        }
         let report = verify_confinement_active(None);
         assert!(!report.open_etc_passwd.denied);
         assert!(!report.all_passed());
