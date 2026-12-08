@@ -1042,7 +1042,7 @@ fn dispatch_request(
                         return DaemonResponse::Error(TypedError::new(ErrorCode::Internal, 4));
                     }
                 };
-                match jobs.enqueue_or_coalesce(
+                let (job_id, coalesced) = match jobs.enqueue_or_coalesce(
                     JobKind::Open,
                     None,
                     key,
@@ -1053,12 +1053,17 @@ fn dispatch_request(
                     Err(_) => {
                         return DaemonResponse::Error(TypedError::new(ErrorCode::Internal, 5));
                     }
+                };
+                // Register the caller's FD while still holding `shared.jobs` so no worker
+                // thread can claim `OpenPending` before `pending_open_fds` contains `job_id`.
+                // Lock order: `shared.jobs` -> `shared.pending_open_fds` (`run_open_pending`
+                // locks `pending_open_fds` without holding `shared.jobs`).
+                if !coalesced && let Ok(mut map) = shared.pending_open_fds.lock() {
+                    map.insert(job_id, fd);
                 }
+                (job_id, coalesced)
             };
 
-            if !coalesced && let Ok(mut map) = shared.pending_open_fds.lock() {
-                map.insert(job_id, fd);
-            }
             shared.wake_workers();
             DaemonResponse::JobAccepted { job_id, coalesced }
         }
