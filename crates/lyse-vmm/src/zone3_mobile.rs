@@ -3882,15 +3882,21 @@ mod tests {
         }
     }
 
-    /// Pick an even AVD console port in `5554..=5682` whose `(port, port+1)` pair is free.
-    fn pick_free_avd_console_port() -> u16 {
-        for port in (5554..=5682).step_by(2) {
-            if let Ok(l1) = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-                && let Ok(l2) = TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1))
-            {
-                drop(l2);
-                drop(l1);
-                return port;
+    /// Run `launch` on each even AVD console port in `5554..=5682` (except `skip`) until one
+    /// returns something other than `Io(AddrInUse)`, and return that port with its result.
+    ///
+    /// The test never binds a candidate port before `launch()` probes it, so a parallel
+    /// test's `fork()` cannot hold an inherited `FD_CLOEXEC` copy of it at probe time. The S16
+    /// probe fails closed before `run_dir` exists or the emulator spawns, so skipping a busy
+    /// port leaves nothing behind.
+    fn launch_on_free_avd_port<T>(
+        skip: &[u16],
+        mut launch: impl FnMut(u16) -> Result<T, Zone3Error>,
+    ) -> (u16, Result<T, Zone3Error>) {
+        for port in (5554..=5682).step_by(2).filter(|p| !skip.contains(p)) {
+            match launch(port) {
+                Err(Zone3Error::Io(std::io::ErrorKind::AddrInUse)) => continue,
+                other => return (port, other),
             }
         }
         panic!("no free even AVD console port in 5554..=5682");
@@ -3979,32 +3985,37 @@ mod tests {
             GuestArch::Aarch64 => GuestArch::X86_64,
             GuestArch::X86_64 => GuestArch::Aarch64,
         };
-        let console_port = pick_free_avd_console_port();
-        let serial = format!("emulator-{console_port}");
         let run_root = tmp.0.join("runs");
-        let cfg = AndroidEmulatorConfig::new(
-            AndroidEmuEngine::Avd {
-                emulator_binary: Some(emu_bin.clone()),
-                adb_binary: Some(adb_bin),
-                avd_name: "Pixel_8_API_35".into(),
-                snapshot_name: Some("clean-boot".into()),
-                adb_serial: serial.clone(),
-                dap_port: 15711,
-            },
-            run_root.clone(),
-        )
-        .with_arch(arch)
-        .with_seatbelt_profile(sb_profile.clone())
-        .with_sandbox_exec_binary(sandbox_bin);
-        let backend = AndroidEmulatorZone3::new(cfg.clone()).with_os_override("macos");
+        // Each launch gets its own console port, chosen by `launch_on_free_avd_port`.
+        let avd_backend = |console_port: u16| {
+            let cfg = AndroidEmulatorConfig::new(
+                AndroidEmuEngine::Avd {
+                    emulator_binary: Some(emu_bin.clone()),
+                    adb_binary: Some(adb_bin.clone()),
+                    avd_name: "Pixel_8_API_35".into(),
+                    snapshot_name: Some("clean-boot".into()),
+                    adb_serial: format!("emulator-{console_port}"),
+                    dap_port: 15711,
+                },
+                run_root.clone(),
+            )
+            .with_arch(arch)
+            .with_seatbelt_profile(sb_profile.clone())
+            .with_sandbox_exec_binary(sandbox_bin.clone());
+            AndroidEmulatorZone3::new(cfg).with_os_override("macos")
+        };
 
         // S6 & S8: accepts AndroidApk(None) and AndroidApk(Some(arch)); rejects other arch and LinuxElf.
-        assert!(backend.supports(Zone3Target::from_format(TargetFormatIsa::AndroidApk).unwrap()));
-        assert!(backend.supports(Zone3Target::AndroidApk(Some(arch))));
-        assert!(!backend.supports(Zone3Target::AndroidApk(Some(other_arch))));
-        assert!(!backend.supports(Zone3Target::LinuxElf(arch)));
+        // `supports()` and `probe()` only parse the console port and never bind it.
+        let probe_backend = avd_backend(5554);
+        assert!(
+            probe_backend.supports(Zone3Target::from_format(TargetFormatIsa::AndroidApk).unwrap())
+        );
+        assert!(probe_backend.supports(Zone3Target::AndroidApk(Some(arch))));
+        assert!(!probe_backend.supports(Zone3Target::AndroidApk(Some(other_arch))));
+        assert!(!probe_backend.supports(Zone3Target::LinuxElf(arch)));
 
-        let proof = backend.probe().unwrap();
+        let proof = probe_backend.probe().unwrap();
         assert_eq!(proof.backend, TraceBackendKind::AndroidEmulator);
         assert_inv_3_1(proof.evidence);
 
@@ -4016,7 +4027,12 @@ mod tests {
             run_id: "1111222233334444".into(),
             expected_package_sha256: None,
         };
-        let vm = backend.launch(&spec_apk).unwrap();
+        let (console_port, launched) = launch_on_free_avd_port(&[], |port| {
+            let backend = avd_backend(port);
+            backend.launch(&spec_apk).map(|vm| (backend, vm))
+        });
+        let (backend, vm) = launched.unwrap();
+        let serial = format!("emulator-{console_port}");
         assert_eq!(vm.backend(), TraceBackendKind::AndroidEmulator);
         assert_eq!(
             vm.endpoint(),
@@ -4099,12 +4115,9 @@ mod tests {
         assert_eq!(adb_lines[12], format!("-s {serial} emu kill"));
 
         // Post-launch isolation failure inside `launch()` kills/reverts immediately without installing.
-        // Run this BEFORE binding `occupied` so parallel child `fork()`s on Linux cannot hold a
-        // transient `FD_CLOEXEC` reference to `occupied` when `fail_post` probes `console_port`.
+        // It uses a console port other than `console_port`: the first launch bound and dropped
+        // `console_port`, and a parallel test's `fork()` may still hold an inherited copy of it.
         let _ = fs::remove_file(&adb_log);
-        let fail_post = AndroidEmulatorZone3::new(cfg)
-            .with_os_override("macos")
-            .with_post_isolation_verifier(|_| false);
         let spec_post = DetonationSpec {
             sample: apk.clone(),
             sample_sha256: apk_sha,
@@ -4112,8 +4125,13 @@ mod tests {
             run_id: "5555666677778888".into(),
             expected_package_sha256: None,
         };
+        let (post_port, post_result) = launch_on_free_avd_port(&[console_port], |port| {
+            avd_backend(port)
+                .with_post_isolation_verifier(|_| false)
+                .launch(&spec_post)
+        });
         assert_eq!(
-            fail_post.launch(&spec_post).unwrap_err(),
+            post_result.unwrap_err(),
             Zone3Error::Refused(Zone3Refusal::NetworkNotIsolated)
         );
         assert!(!run_root.join(&spec_post.run_id).exists());
@@ -4122,11 +4140,24 @@ mod tests {
             .lines()
             .map(String::from)
             .collect();
-        assert_eq!(post_adb_lines, vec![format!("-s {serial} emu kill")]);
+        assert_eq!(
+            post_adb_lines,
+            vec![format!("-s emulator-{post_port} emu kill")]
+        );
 
         // S16: If the AVD console port is already in use, launch fails closed WITHOUT spawning emulator.
+        // Occupy a port neither earlier launch probed, so the bind cannot collide with an
+        // inherited copy of one of their probe sockets.
         let _ = fs::remove_file(&emu_log);
-        let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, console_port)).unwrap();
+        let (busy_port, occupied) = (5554..=5682)
+            .step_by(2)
+            .filter(|p| *p != console_port && *p != post_port)
+            .find_map(|p| {
+                TcpListener::bind((Ipv4Addr::LOCALHOST, p))
+                    .ok()
+                    .map(|l| (p, l))
+            })
+            .expect("no free even AVD console port in 5554..=5682");
         let spec_busy = DetonationSpec {
             sample: apk,
             sample_sha256: apk_sha,
@@ -4135,7 +4166,7 @@ mod tests {
             expected_package_sha256: None,
         };
         assert_eq!(
-            backend.launch(&spec_busy).unwrap_err(),
+            avd_backend(busy_port).launch(&spec_busy).unwrap_err(),
             Zone3Error::Io(std::io::ErrorKind::AddrInUse)
         );
         assert!(
