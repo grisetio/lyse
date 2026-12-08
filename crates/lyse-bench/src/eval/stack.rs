@@ -79,6 +79,8 @@ pub struct StackConfig {
     pub w_verify_bin: PathBuf,
     pub w_kuna_bin: Option<PathBuf>,
     pub kuna_bin: Option<PathBuf>,
+    pub w_dex_bin: Option<PathBuf>,
+    pub w_apple_bin: Option<PathBuf>,
     pub lyse_jail_bin: Option<PathBuf>,
     pub sleigh_dir: PathBuf,
     /// Freestanding x86-64 `clang` and `ld.lld` for `w-verify` `impl` claims, handed to
@@ -138,6 +140,8 @@ impl StackConfig {
             })?;
         let w_kuna_bin = discover_eval_bin(None, "LYSE_W_KUNA", "w-kuna");
         let kuna_bin = discover_kuna();
+        let w_dex_bin = discover_eval_bin(None, "LYSE_W_DEX", "w-dex");
+        let w_apple_bin = discover_eval_bin(None, "LYSE_W_APPLE", "w-apple");
         let lyse_jail_bin = if cfg!(target_os = "linux") {
             discover_eval_bin(None, "LYSE_JAIL_BIN", "lyse-jail")
         } else {
@@ -169,6 +173,8 @@ impl StackConfig {
             w_verify_bin,
             w_kuna_bin,
             kuna_bin,
+            w_dex_bin,
+            w_apple_bin,
             lyse_jail_bin,
             sleigh_dir,
             verify_clang,
@@ -195,6 +201,12 @@ impl StackConfig {
         }
         if let Some(p) = &self.w_kuna_bin {
             out.push(("w-kuna", p.clone()));
+        }
+        if let Some(p) = &self.w_dex_bin {
+            out.push(("w-dex", p.clone()));
+        }
+        if let Some(p) = &self.w_apple_bin {
+            out.push(("w-apple", p.clone()));
         }
         if let Some(p) = &self.kuna_bin {
             out.push(("kuna", p.clone()));
@@ -1121,6 +1133,12 @@ fn lysed_args(
     if let (Some(wk), Some(kb)) = (&cfg.w_kuna_bin, &cfg.kuna_bin) {
         a.extend(["--w-kuna".into(), wk.into(), "--kuna-bin".into(), kb.into()]);
     }
+    if let Some(wd) = &cfg.w_dex_bin {
+        a.extend(["--w-dex".into(), wd.into()]);
+    }
+    if let Some(wa) = &cfg.w_apple_bin {
+        a.extend(["--w-apple".into(), wa.into()]);
+    }
     a.extend(["--workers", "1", "--max-live-vms", "1", "--disable-bg-t3"].map(OsString::from));
     if cfg.eager {
         a.push("--bg-t2".into());
@@ -1271,6 +1289,8 @@ mod tests {
             w_verify_bin: PathBuf::from("/b/w-verify"),
             w_kuna_bin: w_kuna.map(PathBuf::from),
             kuna_bin: kuna.map(PathBuf::from),
+            w_dex_bin: None,
+            w_apple_bin: None,
             lyse_jail_bin: None,
             sleigh_dir: PathBuf::from("/s"),
             verify_clang: Some(PathBuf::from("/t/clang")),
@@ -1309,6 +1329,17 @@ mod tests {
         // Without a kuna binary, w-kuna is not configured at all.
         let a = args_of(&test_cfg(Some("/b/w-kuna"), None));
         assert!(!a.iter().any(|x| x == "--w-kuna" || x == "--kuna-bin"));
+    }
+
+    #[test]
+    fn lysed_args_forward_mobile_container_workers_when_present() {
+        let mut cfg = test_cfg(None, None);
+        cfg.w_dex_bin = Some(PathBuf::from("/b/w-dex"));
+        cfg.w_apple_bin = Some(PathBuf::from("/b/w-apple"));
+        let a = args_of(&cfg);
+        let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
+        assert_eq!(a[pos("--w-dex") + 1], "/b/w-dex");
+        assert_eq!(a[pos("--w-apple") + 1], "/b/w-apple");
     }
 
     #[test]
