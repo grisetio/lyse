@@ -145,6 +145,10 @@ let
       "forgery::tests::repository_manifest_lists_twelve_checks" =
         "reads tests/forgery, which is not in src";
       "leak::tests::repository_channel_list_is_well_formed" = "reads tests/leak, which is not in src";
+      "eval::suite::tests::hard_dev_suite_parses_with_four_tasks_outside_the_holdout_lock" =
+        "reads tests/eval, which is not in src";
+      "eval::tests::hard_dev_references_pass_their_oracle_and_mutants_fail" =
+        "reads tests/eval, which is not in src";
     };
     extra.meta.mainProgram = "lyse-bench";
   };
