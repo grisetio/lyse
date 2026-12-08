@@ -205,7 +205,16 @@ find_zword_tool() {
 zword_prepare() {
   local zword=$1 target=$2
   mkdir -p "$RUN/zs" "$RUN/zstate"
+  # zword refuses a store root that other users can read, and the state dir
+  # should be just as private. mkdir obeys the umask, and `nix develop` resets
+  # it to 0022, so set the mode explicitly.
+  chmod 0700 "$RUN/zs" "$RUN/zstate"
   env "${SINGLE_CORE_ENV[@]}" ZWORD_STATE_DIR="$RUN/zstate" ${PIN[@]+"${PIN[@]}"} \
     "$zword" prepare "$target" --wait --store "$RUN/zs" >"$LOGS/zword-prepare.json" 2>"$LOGS/zword-prepare.log" \
-    || { cat "$LOGS/zword-prepare.log" >&2; die "zword prepare failed"; }
+    || {
+      # zword reports errors as JSON on stdout, so show both streams.
+      cat "$LOGS/zword-prepare.log" >&2
+      [[ -s "$LOGS/zword-prepare.json" ]] && cat "$LOGS/zword-prepare.json" >&2
+      die "zword prepare failed"
+    }
 }

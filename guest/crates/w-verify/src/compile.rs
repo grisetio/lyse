@@ -65,34 +65,62 @@ pub struct RelocatedCandidate {
 }
 
 /// Discover an unwrapped `clang` executable suitable for freestanding cross-target `-c` builds.
+///
+/// Order: `explicit` (`--clang`), then `$LYSE_CLANG`, then the first `clang` on `$PATH`.
+/// Whichever is chosen, a Nix `cc-wrapper` shell script is replaced by the real `clang` it
+/// execs, so cross-target `--target=...` builds get no host-target wrapper flags
+/// (`-mmacos-version-min`, `-fPIC` on MSVC, the host libc include path).
 pub fn resolve_clang_path(explicit: Option<&Path>) -> PathBuf {
-    if let Some(p) = explicit {
-        return p.to_path_buf();
-    }
-    if let Ok(env_p) = std::env::var("LYSE_CLANG")
-        && !env_p.is_empty()
-    {
-        return PathBuf::from(env_p);
-    }
-
-    // Look up `clang` on PATH. If it is a Nix cc-wrapper shell script, extract the
-    // unwrapped clang path from inside the script so cross-target `--target=...` works
-    // without Nix host-target flags like `-mmacos-version-min` or `-fPIC` on MSVC.
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("clang");
-            if candidate.is_file() {
-                if let Some(unwrapped) = extract_unwrapped_nix_clang(&candidate) {
-                    return unwrapped;
-                }
-                return candidate;
-            }
-        }
-    }
-    PathBuf::from("clang")
+    resolve_tool_path(
+        explicit,
+        std::env::var_os("LYSE_CLANG").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+        "clang",
+    )
 }
 
-fn extract_unwrapped_nix_clang(wrapper: &Path) -> Option<PathBuf> {
+/// Discover the `ld.lld` executable to link with.
+///
+/// Order: `explicit` (`--lld`), then `$LYSE_LLD`, then `$LYSE_VERIFY_LLD`, then the first
+/// `ld.lld` on `$PATH`. A Nix wrapper script is replaced by the real `ld.lld` it execs.
+pub fn resolve_lld_path(explicit: Option<&Path>) -> PathBuf {
+    let env = [
+        std::env::var_os("LYSE_LLD"),
+        std::env::var_os("LYSE_VERIFY_LLD"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|v| !v.is_empty());
+    resolve_tool_path(
+        explicit,
+        env.as_deref(),
+        std::env::var_os("PATH").as_deref(),
+        "ld.lld",
+    )
+}
+
+/// Pick `tool` from `explicit`, then `env`, then the first `tool` in the `path_var` directories,
+/// then the bare name; then unwrap a Nix wrapper script around it.
+pub fn resolve_tool_path(
+    explicit: Option<&Path>,
+    env: Option<&std::ffi::OsStr>,
+    path_var: Option<&std::ffi::OsStr>,
+    tool: &str,
+) -> PathBuf {
+    let chosen = explicit
+        .map(Path::to_path_buf)
+        .or_else(|| env.filter(|v| !v.is_empty()).map(PathBuf::from))
+        .or_else(|| {
+            std::env::split_paths(path_var?)
+                .map(|dir| dir.join(tool))
+                .find(|c| c.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from(tool));
+    extract_unwrapped_nix_tool(&chosen, tool).unwrap_or(chosen)
+}
+
+/// If `wrapper` is a shell script that names an existing `/nix/store/.../bin/<tool>`, that path.
+fn extract_unwrapped_nix_tool(wrapper: &Path, tool: &str) -> Option<PathBuf> {
     let bytes = std::fs::read(wrapper).ok()?;
     // ELF / Mach-O binary: not a shell wrapper.
     if bytes.starts_with(b"\x7fELF")
@@ -102,16 +130,16 @@ fn extract_unwrapped_nix_clang(wrapper: &Path) -> Option<PathBuf> {
         return None;
     }
     let text = std::str::from_utf8(&bytes).ok()?;
-    for token in text.split_whitespace() {
-        let trimmed = token.trim_matches(|c| c == '"' || c == '\'' || c == ';');
-        if trimmed.starts_with("/nix/store/")
-            && trimmed.ends_with("/bin/clang")
-            && Path::new(trimmed).is_file()
-        {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    None
+    let suffix = format!("/bin/{tool}");
+    text.split_whitespace()
+        .map(|token| token.trim_matches(|c| c == '"' || c == '\'' || c == ';'))
+        .find(|t| {
+            t.starts_with("/nix/store/")
+                && t.ends_with(&suffix)
+                && Path::new(t) != wrapper
+                && Path::new(t).is_file()
+        })
+        .map(PathBuf::from)
 }
 
 fn clear_ambient_compiler_env(cmd: &mut Command) {
@@ -573,7 +601,8 @@ pub fn extract_candidate_function_bytes(
     obj_bytes: &[u8],
     isa: Isa,
 ) -> Result<CompiledFunctionBytes, CompileError> {
-    let file = File::parse(obj_bytes).map_err(|e| CompileError::ObjectParseFailed(e.to_string()))?;
+    let file =
+        File::parse(obj_bytes).map_err(|e| CompileError::ObjectParseFailed(e.to_string()))?;
 
     // Find the first defined text function symbol (preferring global symbols).
     let mut best_sym: Option<(SectionIndex, u64, u64, bool)> = None;
@@ -716,7 +745,8 @@ pub fn relocate_candidate_object(
     existing_data: &[MappedSegment],
     stubs: &[StubEntry],
 ) -> Result<RelocatedCandidate, CompileError> {
-    let file = File::parse(obj_bytes).map_err(|e| CompileError::ObjectParseFailed(e.to_string()))?;
+    let file =
+        File::parse(obj_bytes).map_err(|e| CompileError::ObjectParseFailed(e.to_string()))?;
     let base_va = pick_candidate_base(existing_data);
 
     let mut stub_va_by_name: HashMap<String, u64> = HashMap::new();
@@ -945,41 +975,42 @@ fn apply_relocation(
     let addend = reloc.addend();
     match (format, arch, reloc.flags()) {
         // ELF x86-64
-        (BinaryFormat::Elf, Architecture::X86_64, RelocationFlags::Elf { r_type }) => match r_type
-        {
-            object::elf::R_X86_64_NONE => Ok(()),
-            object::elf::R_X86_64_64 => {
-                let val = (target_va as i64).wrapping_add(addend) as u64;
-                write_u64(buf, off, val)
+        (BinaryFormat::Elf, Architecture::X86_64, RelocationFlags::Elf { r_type }) => {
+            match r_type {
+                object::elf::R_X86_64_NONE => Ok(()),
+                object::elf::R_X86_64_64 => {
+                    let val = (target_va as i64).wrapping_add(addend) as u64;
+                    write_u64(buf, off, val)
+                }
+                object::elf::R_X86_64_32 | object::elf::R_X86_64_32S => {
+                    let val = (target_va as i64).wrapping_add(addend) as u32;
+                    write_u32(buf, off, val)
+                }
+                object::elf::R_X86_64_PC32 | object::elf::R_X86_64_PLT32 => {
+                    let delta = (target_va as i64)
+                        .wrapping_add(addend)
+                        .wrapping_sub(place_va as i64);
+                    let val = i32::try_from(delta).map_err(|_| {
+                        CompileError::UnsupportedRelocation(format!(
+                            "ELF x86_64 PC32/PLT32 out of range: delta={delta:#x}"
+                        ))
+                    })?;
+                    write_u32(buf, off, val as u32)
+                }
+                object::elf::R_X86_64_GOTPCREL
+                | object::elf::R_X86_64_GOTPCRELX
+                | object::elf::R_X86_64_REX_GOTPCRELX => {
+                    let got_va = alloc_got(target_va);
+                    let val = (got_va as i64)
+                        .wrapping_add(addend)
+                        .wrapping_sub(place_va as i64) as i32;
+                    write_u32(buf, off, val as u32)
+                }
+                other => Err(CompileError::UnsupportedRelocation(format!(
+                    "ELF x86_64 r_type={other}"
+                ))),
             }
-            object::elf::R_X86_64_32 | object::elf::R_X86_64_32S => {
-                let val = (target_va as i64).wrapping_add(addend) as u32;
-                write_u32(buf, off, val)
-            }
-            object::elf::R_X86_64_PC32 | object::elf::R_X86_64_PLT32 => {
-                let delta = (target_va as i64)
-                    .wrapping_add(addend)
-                    .wrapping_sub(place_va as i64);
-                let val = i32::try_from(delta).map_err(|_| {
-                    CompileError::UnsupportedRelocation(format!(
-                        "ELF x86_64 PC32/PLT32 out of range: delta={delta:#x}"
-                    ))
-                })?;
-                write_u32(buf, off, val as u32)
-            }
-            object::elf::R_X86_64_GOTPCREL
-            | object::elf::R_X86_64_GOTPCRELX
-            | object::elf::R_X86_64_REX_GOTPCRELX => {
-                let got_va = alloc_got(target_va);
-                let val = (got_va as i64)
-                    .wrapping_add(addend)
-                    .wrapping_sub(place_va as i64) as i32;
-                write_u32(buf, off, val as u32)
-            }
-            other => Err(CompileError::UnsupportedRelocation(format!(
-                "ELF x86_64 r_type={other}"
-            ))),
-        },
+        }
         // ELF AArch64
         (BinaryFormat::Elf, Architecture::Aarch64, RelocationFlags::Elf { r_type }) => {
             let sym_val = (target_va as i64).wrapping_add(addend) as u64;
@@ -1110,37 +1141,39 @@ fn apply_relocation(
             }
         }
         // COFF / PE x86-64
-        (BinaryFormat::Coff | BinaryFormat::Pe, Architecture::X86_64, RelocationFlags::Coff { typ }) => {
-            match typ {
-                object::pe::IMAGE_REL_AMD64_ABSOLUTE => Ok(()),
-                object::pe::IMAGE_REL_AMD64_ADDR64 => {
-                    let implicit = read_u64(buf, off)?;
-                    let val = target_va.wrapping_add(implicit);
-                    write_u64(buf, off, val)
-                }
-                object::pe::IMAGE_REL_AMD64_ADDR32 | object::pe::IMAGE_REL_AMD64_ADDR32NB => {
-                    let implicit = read_u32(buf, off)? as u64;
-                    let val = target_va.wrapping_add(implicit) as u32;
-                    write_u32(buf, off, val)
-                }
-                object::pe::IMAGE_REL_AMD64_REL32
-                | object::pe::IMAGE_REL_AMD64_REL32_1
-                | object::pe::IMAGE_REL_AMD64_REL32_2
-                | object::pe::IMAGE_REL_AMD64_REL32_3
-                | object::pe::IMAGE_REL_AMD64_REL32_4
-                | object::pe::IMAGE_REL_AMD64_REL32_5 => {
-                    let extra = (typ.0 - object::pe::IMAGE_REL_AMD64_REL32.0) as u64;
-                    let implicit = read_u32(buf, off)? as i32 as i64;
-                    let val = (target_va as i64)
-                        .wrapping_add(implicit)
-                        .wrapping_sub((place_va + 4 + extra) as i64) as i32;
-                    write_u32(buf, off, val as u32)
-                }
-                other => Err(CompileError::UnsupportedRelocation(format!(
-                    "COFF x86_64 typ={other}"
-                ))),
+        (
+            BinaryFormat::Coff | BinaryFormat::Pe,
+            Architecture::X86_64,
+            RelocationFlags::Coff { typ },
+        ) => match typ {
+            object::pe::IMAGE_REL_AMD64_ABSOLUTE => Ok(()),
+            object::pe::IMAGE_REL_AMD64_ADDR64 => {
+                let implicit = read_u64(buf, off)?;
+                let val = target_va.wrapping_add(implicit);
+                write_u64(buf, off, val)
             }
-        }
+            object::pe::IMAGE_REL_AMD64_ADDR32 | object::pe::IMAGE_REL_AMD64_ADDR32NB => {
+                let implicit = read_u32(buf, off)? as u64;
+                let val = target_va.wrapping_add(implicit) as u32;
+                write_u32(buf, off, val)
+            }
+            object::pe::IMAGE_REL_AMD64_REL32
+            | object::pe::IMAGE_REL_AMD64_REL32_1
+            | object::pe::IMAGE_REL_AMD64_REL32_2
+            | object::pe::IMAGE_REL_AMD64_REL32_3
+            | object::pe::IMAGE_REL_AMD64_REL32_4
+            | object::pe::IMAGE_REL_AMD64_REL32_5 => {
+                let extra = (typ.0 - object::pe::IMAGE_REL_AMD64_REL32.0) as u64;
+                let implicit = read_u32(buf, off)? as i32 as i64;
+                let val = (target_va as i64)
+                    .wrapping_add(implicit)
+                    .wrapping_sub((place_va + 4 + extra) as i64) as i32;
+                write_u32(buf, off, val as u32)
+            }
+            other => Err(CompileError::UnsupportedRelocation(format!(
+                "COFF x86_64 typ={other}"
+            ))),
+        },
         _ => Err(CompileError::UnsupportedRelocation(format!(
             "relocation {:?} on {:?}/{:?}",
             reloc.flags(),
@@ -1267,6 +1300,71 @@ mod tests {
     use super::*;
     use lyse_proto::attest::{DataModel, TargetTriple};
 
+    /// A real unwrapped `clang` from the Nix store, when the dev shell provides one.
+    fn store_clang() -> Option<PathBuf> {
+        let c = resolve_clang_path(None);
+        (c.starts_with("/nix/store/") && c.is_file()).then_some(c)
+    }
+
+    #[test]
+    fn explicit_and_env_tool_paths_are_unwrapped_too() {
+        let Some(real) = store_clang() else {
+            eprintln!("skipped: no Nix store clang in this environment");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("lyse-wrap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wrapper = dir.join("clang");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#! /bin/sh\nexport X=1\nexec \"{}\" -isystem /x \"$@\"\n",
+                real.display()
+            ),
+        )
+        .unwrap();
+
+        // `--clang <wrapper>` and `LYSE_CLANG=<wrapper>` both resolve to the real clang.
+        assert_eq!(resolve_tool_path(Some(&wrapper), None, None, "clang"), real);
+        assert_eq!(
+            resolve_tool_path(None, Some(wrapper.as_os_str()), None, "clang"),
+            real
+        );
+        // `$PATH` lookup, as before.
+        assert_eq!(
+            resolve_tool_path(None, None, Some(dir.as_os_str()), "clang"),
+            real
+        );
+        // Explicit wins over env; an empty env value is ignored.
+        let other = dir.join("other");
+        assert_eq!(
+            resolve_tool_path(Some(&other), Some(wrapper.as_os_str()), None, "clang"),
+            other
+        );
+        assert_eq!(
+            resolve_tool_path(
+                None,
+                Some(std::ffi::OsStr::new("")),
+                Some(dir.as_os_str()),
+                "clang"
+            ),
+            real
+        );
+        // A real binary is kept as is.
+        assert_eq!(resolve_tool_path(Some(&real), None, None, "clang"), real);
+        // Nothing found: the bare name.
+        assert_eq!(
+            resolve_tool_path(None, None, Some(other.as_os_str()), "ld.lld"),
+            PathBuf::from("ld.lld")
+        );
+        // A wrapper for another tool does not unwrap to clang.
+        assert_eq!(
+            resolve_tool_path(Some(&wrapper), None, None, "ld.lld"),
+            wrapper
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn validate_candidate_source_allows_freestanding_c() {
         let src = r#"
@@ -1309,42 +1407,93 @@ unsigned long long k = 0xFFFFull + 10 + '0';
         let bad_cases = [
             ("asm keyword", "void f(void) { asm(\"nop\"); }"),
             ("__asm keyword", "void f(void) { __asm(\"nop\"); }"),
-            ("__asm__ keyword", "void f(void) { __asm__(\".byte 0xc3\"); }"),
+            (
+                "__asm__ keyword",
+                "void f(void) { __asm__(\".byte 0xc3\"); }",
+            ),
             ("naked attr", "__attribute__((naked)) void f(void) {}"),
-            ("__naked__ attr", "__attribute__((__naked__)) void f(void) {}"),
+            (
+                "__naked__ attr",
+                "__attribute__((__naked__)) void f(void) {}",
+            ),
             ("c23 naked attr", "[[gnu::naked]] void f(void) {}"),
             ("#embed", "#embed \"/dev/vdb\"\nvoid f(void) {}"),
             ("#include_next", "#include_next <stdint.h>\nvoid f(void) {}"),
             ("#pragma", "#pragma message(\"leak\")\nvoid f(void) {}"),
-            ("_Pragma", "_Pragma(\"GCC diagnostic ignored\")\nvoid f(void) {}"),
+            (
+                "_Pragma",
+                "_Pragma(\"GCC diagnostic ignored\")\nvoid f(void) {}",
+            ),
             ("#import", "#import \"/etc/passwd\"\nvoid f(void) {}"),
-            ("#include /dev/vdb", "#include \"/dev/vdb\"\nvoid f(void) {}"),
-            ("#include /etc/passwd", "#include \"/etc/passwd\"\nvoid f(void) {}"),
+            (
+                "#include /dev/vdb",
+                "#include \"/dev/vdb\"\nvoid f(void) {}",
+            ),
+            (
+                "#include /etc/passwd",
+                "#include \"/etc/passwd\"\nvoid f(void) {}",
+            ),
             ("#include <stdio.h>", "#include <stdio.h>\nvoid f(void) {}"),
-            ("#include quoted stdint", "#include \"stdint.h\"\nvoid f(void) {}"),
-            ("macro #include", "#define H \"/dev/vdb\"\n#include H\nvoid f(void) {}"),
-            ("line-spliced #include", "#inc\\\nlude \"/dev/vdb\"\nvoid f(void) {}"),
-            ("commented #include", "#/* x */include \"/dev/vdb\"\nvoid f(void) {}"),
-            ("digraph %:include", "%:include \"/dev/vdb\"\nvoid f(void) {}"),
-            ("trigraph ??=include", "??=include \"/dev/vdb\"\nvoid f(void) {}"),
+            (
+                "#include quoted stdint",
+                "#include \"stdint.h\"\nvoid f(void) {}",
+            ),
+            (
+                "macro #include",
+                "#define H \"/dev/vdb\"\n#include H\nvoid f(void) {}",
+            ),
+            (
+                "line-spliced #include",
+                "#inc\\\nlude \"/dev/vdb\"\nvoid f(void) {}",
+            ),
+            (
+                "commented #include",
+                "#/* x */include \"/dev/vdb\"\nvoid f(void) {}",
+            ),
+            (
+                "digraph %:include",
+                "%:include \"/dev/vdb\"\nvoid f(void) {}",
+            ),
+            (
+                "trigraph ??=include",
+                "??=include \"/dev/vdb\"\nvoid f(void) {}",
+            ),
             ("line-spliced asm", "void f(void) { __as\\\nm__(\"nop\"); }"),
             ("token pasting ##", "#define CAT(a,b) a##b\nvoid f(void) {}"),
-            ("digraph token pasting", "#define CAT(a,b) a%:%:b\nvoid f(void) {}"),
-            ("__has_include", "#if __has_include(\"/dev/vdb\")\n#endif\nvoid f(void) {}"),
-            ("__has_embed", "#if __has_embed(\"/dev/vdb\")\n#endif\nvoid f(void) {}"),
+            (
+                "digraph token pasting",
+                "#define CAT(a,b) a%:%:b\nvoid f(void) {}",
+            ),
+            (
+                "__has_include",
+                "#if __has_include(\"/dev/vdb\")\n#endif\nvoid f(void) {}",
+            ),
+            (
+                "__has_embed",
+                "#if __has_embed(\"/dev/vdb\")\n#endif\nvoid f(void) {}",
+            ),
             ("ucn escape", "void f(void) { \\u0061sm(\"nop\"); }"),
             (
                 "raw string literal",
                 "const char *s = R\"x(\"); __asm__(\"nop\"); //)x\";\nvoid f(void) {}",
             ),
-            ("u8R raw string literal", "const char *s = u8R\"(x)\";\nvoid f(void) {}"),
-            ("unknown literal prefix", "const char *s = x\"y\";\nvoid f(void) {}"),
+            (
+                "u8R raw string literal",
+                "const char *s = u8R\"(x)\";\nvoid f(void) {}",
+            ),
+            (
+                "unknown literal prefix",
+                "const char *s = x\"y\";\nvoid f(void) {}",
+            ),
             (
                 "digit separator",
                 "int x = 1'000; void g(void) { __asm__(\"nop\"); } int y = 2'0;",
             ),
             ("hex digit separator", "int x = 0xff'ff;\nvoid f(void) {}"),
-            ("digit separator in #define", "#define N 1'000\nvoid f(void) {}"),
+            (
+                "digit separator in #define",
+                "#define N 1'000\nvoid f(void) {}",
+            ),
         ];
 
         for (label, src) in bad_cases {

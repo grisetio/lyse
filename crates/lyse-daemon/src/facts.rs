@@ -18,8 +18,8 @@ use lyse_proto::id::{BinarySha256, FnContentHash, FnHashAlg, Sha256, SliceId, Sl
 use lyse_proto::manifest::{FnFileHeader, FnRenderKind, MANIFEST_VERSION, Manifest, RenderEngine};
 use lyse_proto::token::{SAFE_TOKENS, Token, safe_token_name};
 use lyse_proto::wire::{
-    CallKind, ContainerKind, MAX_FRAME_LEN, MobileContainerFacts, SegKind as WireSegKind,
-    T0T1Facts, WireCodec, WorkerResponse, XrefKind as WireXrefKind,
+    CallKind, ContainerKind, FN_FLAGS_KNOWN, MAX_FRAME_LEN, MobileContainerFacts,
+    SegKind as WireSegKind, T0T1Facts, WireCodec, WorkerResponse, XrefKind as WireXrefKind,
 };
 use lyse_render::{
     CallRow, CallTarget, ClaimsOverlay, DataModel, FnOrigin, FunctionRow, IdxFile, ImportRow,
@@ -66,7 +66,8 @@ CREATE TABLE IF NOT EXISTS fn (
     c_need_gen INTEGER NOT NULL DEFAULT 1,
     asm_need_gen INTEGER NOT NULL DEFAULT 1,
     engine TEXT NOT NULL,
-    sym TEXT
+    sym TEXT,
+    flags INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_fn_lib_entry
@@ -450,21 +451,30 @@ pub struct WorkspaceStore {
     last_idx_hashes: HashMap<String, [u8; 32]>,
 }
 
-/// Add `fn.sym` to a private `facts.db` created before the column existed.
-/// `CREATE TABLE IF NOT EXISTS` never alters an existing table.
+/// Add `fn.sym` and `fn.flags` to a private `facts.db` created before those columns
+/// existed. `CREATE TABLE IF NOT EXISTS` never alters an existing table.
+///
+/// Legacy rows get `flags = 0` (no landmark known) until the slice is re-indexed.
 fn migrate_facts_schema(conn: &Connection) -> Result<(), FactsError> {
     let mut has_sym = false;
+    let mut has_flags = false;
     {
         let mut stmt = conn.prepare("PRAGMA table_info(fn)")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
-            if r.get::<_, String>(1)? == "sym" {
-                has_sym = true;
+            match r.get::<_, String>(1)?.as_str() {
+                "sym" => has_sym = true,
+                "flags" => has_flags = true,
+                _ => {}
             }
         }
     }
     if !has_sym {
         conn.execute_batch("ALTER TABLE fn ADD COLUMN sym TEXT")?;
+    }
+    if !has_flags {
+        // INV-DB-5: an INTEGER bitmask, never TEXT. Labels are rendered by the host.
+        conn.execute_batch("ALTER TABLE fn ADD COLUMN flags INTEGER NOT NULL DEFAULT 0")?;
     }
     Ok(())
 }
@@ -829,8 +839,9 @@ impl WorkspaceStore {
                 let mut stmt = tx.prepare(
                     "INSERT OR REPLACE INTO fn(
                         entry_va, size, name, lib, n_blocks, fn_hash_ver, fn_hash,
-                        fn_hash_alg, fn_content_hash, c_need_gen, asm_need_gen, engine, sym
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                        fn_hash_alg, fn_content_hash, c_need_gen, asm_need_gen, engine, sym,
+                        flags
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 )?;
                 let eng = RenderEngine::LyseDisasm.as_str();
                 validate_facts_text_cell(eng)?;
@@ -867,6 +878,9 @@ impl WorkspaceStore {
                         next_gen as i64,
                         eng,
                         sym.as_deref(),
+                        // The wire decoder already rejects unknown bits; mask again so
+                        // `facts.db` only ever holds defined `FN_FLAG_*` bits.
+                        i64::from(f.flags & FN_FLAGS_KNOWN),
                     ])?;
                 }
             }
@@ -1866,7 +1880,7 @@ impl WorkspaceStore {
         // Functions
         {
             let mut stmt = self.conn.prepare(
-                "SELECT entry_va, size, name, lib, fn_hash_ver, fn_hash, n_blocks, sym
+                "SELECT entry_va, size, name, lib, fn_hash_ver, fn_hash, n_blocks, sym, flags
                  FROM fn ORDER BY entry_va ASC",
             )?;
             let mut rows = stmt.query([])?;
@@ -1879,6 +1893,8 @@ impl WorkspaceStore {
                 let hash_hex: String = r.get(5)?;
                 let n_blocks = r.get::<_, i64>(6)?;
                 let sym_s: Option<String> = r.get(7)?;
+                // Out-of-range or unknown bits render as no landmark.
+                let flags = u32::try_from(r.get::<_, i64>(8)?).unwrap_or(0) & FN_FLAGS_KNOWN;
 
                 // `fn.name` holds the library token for `lib = 1` and the symbol token (or
                 // `sub_<va>`) for `lib = 0` (see `ingest_t0_t1_and_publish`).
@@ -1907,6 +1923,7 @@ impl WorkspaceStore {
                     out_deg: out_deg.get(&entry_va).copied().unwrap_or(0),
                     strs: strs_per_fn.get(&entry_va).copied().unwrap_or(0),
                     content_hash,
+                    flags,
                 });
             }
         }

@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use lyse_proto::claim::{DomainParamType, InputParamDomain};
 use lyse_proto::handle::{Handle, HandleKind};
 use lyse_proto::hash::hex_encode;
 use lyse_proto::id::{JobId, SliceSha256};
@@ -658,6 +659,125 @@ pub fn load_claim_impl_source(
         .map_err(|e| CliError::internal(format!("E_INTERNAL: claim_impl lookup: {e}")))
 }
 
+/// Input domain of an `impl` claim, decoded from its canonical value blob
+/// (`claim_impl.value_blob`, else `claim.value_blob`).
+///
+/// Returns `None` when the claim has no blob, is not an `impl`, or the blob is malformed.
+pub fn load_claim_input_domain(
+    claims_conn: &Connection,
+    claim_id: &str,
+) -> Option<Vec<InputParamDomain>> {
+    let queries = [
+        "SELECT value_blob FROM claim_impl WHERE claim_id = ?1",
+        "SELECT value_blob FROM claim WHERE id = ?1",
+        "SELECT value_blob FROM claim WHERE claim_id = ?1",
+    ];
+    for sql in queries {
+        let Ok(mut stmt) = claims_conn.prepare(sql) else {
+            continue;
+        };
+        let blob = stmt
+            .query_row([claim_id], |r| r.get::<_, Option<Vec<u8>>>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        if let Some(domain) = blob.as_deref().and_then(decode_impl_input_domain) {
+            return Some(domain);
+        }
+    }
+    None
+}
+
+/// Decode the input domain from a canonical `impl` claim value blob
+/// (`lyse-trust` `encode_claim_value`: tag 5, source, stub spec, input domain).
+pub fn decode_impl_input_domain(blob: &[u8]) -> Option<Vec<InputParamDomain>> {
+    struct Rd<'a>(&'a [u8]);
+    impl<'a> Rd<'a> {
+        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+            if self.0.len() < n {
+                return None;
+            }
+            let (head, rest) = self.0.split_at(n);
+            self.0 = rest;
+            Some(head)
+        }
+        fn u8(&mut self) -> Option<u8> {
+            self.take(1).map(|b| b[0])
+        }
+        fn u32(&mut self) -> Option<u32> {
+            self.take(4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        }
+        fn i64(&mut self) -> Option<i64> {
+            self.take(8)
+                .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                .map(i64::from_le_bytes)
+        }
+        fn skip_len_bytes(&mut self) -> Option<()> {
+            let n = self.u32()? as usize;
+            self.take(n).map(|_| ())
+        }
+    }
+    let mut r = Rd(blob);
+    if r.u8()? != 5 {
+        return None;
+    }
+    r.skip_len_bytes()?;
+    let stubs = r.u32()?;
+    if stubs as usize > lyse_proto::claim::MAX_STUB_ENTRIES {
+        return None;
+    }
+    for _ in 0..stubs {
+        match r.u8()? {
+            1 => r.take(8)?,
+            2 => r.take(2)?,
+            _ => return None,
+        };
+        r.skip_len_bytes()?;
+        r.u8()?;
+        match r.u8()? {
+            1 => {
+                r.take(8)?;
+            }
+            2 => {
+                r.u8()?;
+            }
+            3 | 4 => {}
+            _ => return None,
+        }
+    }
+    let count = r.u32()?;
+    if count as usize > lyse_proto::claim::MAX_INPUT_PARAMS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let param_index = r.u8()?;
+        let param_type = DomainParamType::from_u8(r.u8()?)?;
+        let min_val = r.i64()?;
+        let max_val = r.i64()?;
+        let allow_null = r.u8()? != 0;
+        let n = r.u32()?;
+        if n as usize > lyse_proto::claim::MAX_BOUNDARY_VALUES {
+            return None;
+        }
+        let mut boundary_values = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            boundary_values.push(r.i64()?);
+        }
+        out.push(InputParamDomain {
+            param_index,
+            param_type,
+            min_val,
+            max_val,
+            allow_null,
+            boundary_values,
+        });
+    }
+    r.0.is_empty().then_some(out)
+}
+
 fn map_full_check_row(row: &Row<'_>) -> rusqlite::Result<CheckRow> {
     Ok(CheckRow {
         att_id: value_ref_to_string(row.get_ref_unwrap(0)),
@@ -977,6 +1097,10 @@ impl FactsSchema {
         pick(&self.fn_cols, alias, &["lib", "is_lib"], "0")
     }
 
+    fn flags_expr(&self, alias: &str) -> String {
+        pick(&self.fn_cols, alias, &["flags"], "0")
+    }
+
     fn hash_expr(&self, alias: &str) -> String {
         pick(
             &self.fn_cols,
@@ -1004,6 +1128,11 @@ impl FactsSchema {
 
 fn sql_u64(v: Option<i64>) -> u64 {
     v.unwrap_or(0).max(0) as u64
+}
+
+/// `fn.flags` as the `u32` bitmask it is written as; out-of-range values read as 0.
+fn sql_flags(v: Option<i64>) -> u32 {
+    v.and_then(|f| u32::try_from(f).ok()).unwrap_or(0)
 }
 
 fn opt_text(val: ValueRef<'_>) -> Option<String> {
@@ -1054,6 +1183,30 @@ pub struct FnContext {
     /// `str@...` handles referenced by the function.
     pub strs: Vec<String>,
     pub strs_total: u64,
+    /// `fn.flags` bitmask (`lyse_proto::FN_FLAG_*`), 0 when the column is absent.
+    pub flags: u32,
+    /// Non-string data references into read-only segments, ascending by VA.
+    pub data_refs: Vec<DataRef>,
+}
+
+/// Maximum read-only data references listed in a function context trailer.
+pub const CTX_MAX_DATA_REFS: usize = 12;
+
+/// One non-string data reference from a function into a read-only segment.
+///
+/// Holds only numbers and the closed `seg.perm` label, never target bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataRef {
+    pub va: u64,
+    pub perm: String,
+    /// Offset of `va` in the sample (slice) file.
+    pub file_off: u64,
+    /// File-backed bytes left in the segment from `va` on.
+    pub max_avail: u64,
+    /// When T0 also recorded a short `str` run at `va` (e.g., binary tables like the
+    /// AES S-box starting with 4 printable bytes `"c|w{"`), holds its `byte_len` so
+    /// callers can distinguish NUL-terminated strings from binary tables.
+    pub str_byte_len: Option<u64>,
 }
 
 impl WorkspaceSnapshot {
@@ -1087,6 +1240,215 @@ impl WorkspaceSnapshot {
         let schema = FactsSchema::load(&self.facts);
         load_functions_for_view_with(&self.facts, &schema, app_only, sort)
     }
+
+    /// Every function with its name and `f.sym` backing range, application functions
+    /// first, for `lyse view --match` (no graph degrees, so it stays a single scan).
+    pub fn load_fn_match_rows(&self) -> Result<Vec<FnMatchRow>, CliError> {
+        let schema = FactsSchema::load(&self.facts);
+        if !has(&schema.fn_cols, "entry_va") {
+            return Ok(Vec::new());
+        }
+        let (join, off, len) = sym_backing_exprs(&schema);
+        let lib = schema.lib_expr("f");
+        let sql = format!(
+            "SELECT f.entry_va, {name}, {sym}, {off}, {len} FROM fn f {join} \
+             ORDER BY {lib} <> 0, f.entry_va",
+            name = pick(&schema.fn_cols, "f", &["name"], "NULL"),
+            sym = pick(&schema.fn_cols, "f", &["sym"], "NULL"),
+            join = join.unwrap_or(""),
+        );
+        let mut stmt = self
+            .facts
+            .prepare(&sql)
+            .map_err(|e| ctx_err("fn match", e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(FnMatchRow {
+                    va: r.get::<_, i64>(0)? as u64,
+                    name: opt_text(r.get_ref_unwrap(1)),
+                    sym: opt_text(r.get_ref_unwrap(2)),
+                    sym_file_off: r.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u64),
+                    sym_byte_len: r.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
+                })
+            })
+            .map_err(|e| ctx_err("fn match", e))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| ctx_err("fn match", e))?);
+        }
+        Ok(out)
+    }
+
+    /// The first `limit` application function VAs by entry VA, and the total count.
+    pub fn load_app_fn_vas(&self, limit: usize) -> Result<(Vec<u64>, u64), CliError> {
+        let schema = FactsSchema::load(&self.facts);
+        if !has(&schema.fn_cols, "entry_va") {
+            return Ok((Vec::new(), 0));
+        }
+        let lib = schema.lib_expr("f");
+        let mut stmt = self
+            .facts
+            .prepare(&format!(
+                "SELECT f.entry_va FROM fn f WHERE {lib} = 0 ORDER BY f.entry_va LIMIT ?1"
+            ))
+            .map_err(|e| ctx_err("app fns", e))?;
+        let rows = stmt
+            .query_map([limit as i64], |r| r.get::<_, i64>(0))
+            .map_err(|e| ctx_err("app fns", e))?;
+        let mut vas = Vec::new();
+        for r in rows {
+            vas.push(r.map_err(|e| ctx_err("app fns", e))? as u64);
+        }
+        let total = self
+            .facts
+            .query_row(
+                &format!("SELECT COUNT(*) FROM fn f WHERE {lib} = 0"),
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v.max(0) as u64)
+            .map_err(|e| ctx_err("app fns", e))?;
+        Ok((vas, total))
+    }
+
+    /// Breadth-first call-graph slice: `seeds`, then the application functions they call
+    /// directly, up to `depth` levels and `cap` VAs in total, in BFS order.
+    pub fn expand_app_callees(
+        &self,
+        seeds: &[u64],
+        depth: u8,
+        cap: usize,
+    ) -> Result<Vec<u64>, CliError> {
+        let mut out: Vec<u64> = Vec::with_capacity(cap.min(64));
+        for &s in seeds {
+            if out.len() < cap && !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        let schema = FactsSchema::load(&self.facts);
+        if depth == 0 || !schema.has_call_graph() || !has(&schema.fn_cols, "entry_va") {
+            return Ok(out);
+        }
+        let sql = format!(
+            "SELECT DISTINCT c.callee_va FROM call c JOIN fn f ON f.entry_va = c.callee_va \
+             WHERE c.caller_va = ?1 AND {lib} = 0 ORDER BY c.callee_va",
+            lib = schema.lib_expr("f"),
+        );
+        let mut stmt = self
+            .facts
+            .prepare(&sql)
+            .map_err(|e| ctx_err("call slice", e))?;
+        let mut frontier: Vec<u64> = out.clone();
+        for _ in 0..depth {
+            let mut next = Vec::new();
+            for &caller in &frontier {
+                let rows = stmt
+                    .query_map([caller as i64], |r| r.get::<_, i64>(0))
+                    .map_err(|e| ctx_err("call slice", e))?;
+                for r in rows {
+                    let callee = r.map_err(|e| ctx_err("call slice", e))? as u64;
+                    if out.len() >= cap {
+                        return Ok(out);
+                    }
+                    if !out.contains(&callee) {
+                        out.push(callee);
+                        next.push(callee);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        Ok(out)
+    }
+
+    /// Stub targets for the non-application callees of `va`: an allowlisted import safe
+    /// token when one names the callee, else `0x<va>`. Falls back to every callee when
+    /// all of them are application functions.
+    pub fn load_stub_targets(&self, va: u64, limit: usize) -> Result<Vec<String>, CliError> {
+        let schema = FactsSchema::load(&self.facts);
+        if !schema.has_call_graph() {
+            return Ok(Vec::new());
+        }
+        let tok = match (
+            schema.imp_match("c.callee_va"),
+            has(&schema.imp_cols, "safe_token"),
+        ) {
+            (Some(cond), true) => format!("(SELECT i.safe_token FROM imp i WHERE {cond} LIMIT 1)"),
+            _ => "NULL".to_string(),
+        };
+        let is_app = if has(&schema.fn_cols, "entry_va") {
+            format!(
+                "EXISTS (SELECT 1 FROM fn f WHERE f.entry_va = c.callee_va AND {} = 0)",
+                schema.lib_expr("f")
+            )
+        } else {
+            "0".to_string()
+        };
+        let fn_name = if has(&schema.fn_cols, "name") {
+            "(SELECT f.name FROM fn f WHERE f.entry_va = c.callee_va)"
+        } else {
+            "NULL"
+        };
+        let sql = format!(
+            "SELECT c.callee_va, {tok}, {is_app}, {fn_name} \
+             FROM (SELECT DISTINCT callee_va FROM call WHERE caller_va = ?1 AND callee_va <> 0 ORDER BY callee_va) AS c"
+        );
+        let mut stmt = self
+            .facts
+            .prepare(&sql)
+            .map_err(|e| ctx_err("stub targets", e))?;
+        let rows = stmt
+            .query_map([va as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    opt_text(r.get_ref_unwrap(1)),
+                    r.get::<_, Option<i64>>(2)?.unwrap_or(0) != 0,
+                    opt_text(r.get_ref_unwrap(3)),
+                ))
+            })
+            .map_err(|e| ctx_err("stub targets", e))?;
+        let mut external = Vec::new();
+        let mut internal = Vec::new();
+        for r in rows {
+            let (callee, tok, app, name) = r.map_err(|e| ctx_err("stub targets", e))?;
+            // `--stub` accepts only allowlisted import tokens; anything else is a VA.
+            let allowlisted = |t: &String| lyse_proto::token::lookup_safe_token(t).is_some();
+            let target = tok
+                .filter(allowlisted)
+                .or_else(|| name.filter(|n| !app && allowlisted(n)))
+                .unwrap_or_else(|| format!("0x{callee:x}"));
+            if app {
+                internal.push(target);
+            } else {
+                external.push(target);
+            }
+        }
+        let all = if external.is_empty() {
+            internal
+        } else {
+            external
+        };
+        let mut out: Vec<String> = Vec::new();
+        for t in all {
+            if out.len() < limit && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One `fn` row for `lyse view --match`: names, handle, and `f.sym` backing range.
+#[derive(Debug, Clone)]
+pub struct FnMatchRow {
+    pub va: u64,
+    pub name: Option<String>,
+    pub sym: Option<String>,
+    pub sym_file_off: Option<u64>,
+    pub sym_byte_len: Option<u64>,
 }
 
 fn load_fn_context_with(
@@ -1099,13 +1461,14 @@ fn load_fn_context_with(
     }
     let va_i = va as i64;
     let sql = format!(
-        "SELECT {size}, {blocks}, {lib}, {name}, {sym}, {hash} FROM fn f WHERE f.entry_va = ?1",
+        "SELECT {size}, {blocks}, {lib}, {name}, {sym}, {hash}, {flags} FROM fn f WHERE f.entry_va = ?1",
         size = pick(&schema.fn_cols, "f", &["size"], "0"),
         blocks = pick(&schema.fn_cols, "f", &["n_blocks"], "NULL"),
         lib = schema.lib_expr("f"),
         name = pick(&schema.fn_cols, "f", &["name"], "NULL"),
         sym = pick(&schema.fn_cols, "f", &["sym"], "NULL"),
         hash = schema.hash_expr("f"),
+        flags = schema.flags_expr("f"),
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| ctx_err("fn context", e))?;
     let base = stmt
@@ -1118,6 +1481,7 @@ fn load_fn_context_with(
                 name: opt_text(r.get_ref_unwrap(3)),
                 sym: opt_text(r.get_ref_unwrap(4)),
                 fn_hash_short: short_hash(opt_text(r.get_ref_unwrap(5))),
+                flags: sql_flags(r.get::<_, Option<i64>>(6)?),
                 ..FnContext::default()
             })
         })
@@ -1236,7 +1600,95 @@ fn load_fn_context_with(
         }
     }
 
+    ctx.data_refs = load_data_refs(conn, schema, va)?;
     Ok(Some(ctx))
+}
+
+/// Non-string data `xref` targets of `va` inside read-only segments (`r--`, `rodata`,
+/// `const`, or `r-x` outside any function body such as Mach-O `__TEXT,__const`), via the
+/// `(fn_va, from_va)` index and a `LIMIT`, so it stays cheap on any binary size.
+/// Returns only VAs, offsets, optional short-string lengths, and the closed `seg.perm` label.
+fn load_data_refs(
+    conn: &Connection,
+    schema: &FactsSchema,
+    va: u64,
+) -> Result<Vec<DataRef>, CliError> {
+    let seg = &schema.seg_cols;
+    if !has(&schema.xref_cols, "fn_va")
+        || !has(&schema.xref_cols, "to_va")
+        || !has(seg, "va")
+        || !has(seg, "file_off")
+        || !has(seg, "file_size")
+    {
+        return Ok(Vec::new());
+    }
+    let perm = pick(seg, "s", &["perm", "perms"], "NULL");
+    let kind = pick(seg, "s", &["kind"], "NULL");
+    let has_str_va = has(&schema.str_cols, "va");
+    let has_str_len = has_str_va && has(&schema.str_cols, "byte_len");
+    let (str_join, str_filter, str_len_expr) = if has_str_len {
+        (
+            "LEFT JOIN str st ON st.va = x.to_va",
+            "AND (st.va IS NULL OR st.byte_len <= 16)",
+            "st.byte_len",
+        )
+    } else if has_str_va {
+        (
+            "",
+            "AND NOT EXISTS (SELECT 1 FROM str st WHERE st.va = x.to_va)",
+            "NULL",
+        )
+    } else {
+        ("", "", "NULL")
+    };
+    let rx_outside_fn = if has(&schema.fn_cols, "entry_va") && has(&schema.fn_cols, "size") {
+        format!(
+            "OR ({perm} = 'r-x' AND NOT EXISTS (\
+                SELECT 1 FROM fn f \
+                WHERE f.entry_va = (SELECT MAX(f2.entry_va) FROM fn f2 WHERE f2.entry_va <= x.to_va) \
+                  AND x.to_va < f.entry_va + f.size\
+            ))"
+        )
+    } else {
+        String::new()
+    };
+    let not_code = if has(&schema.xref_cols, "kind") {
+        "AND x.kind NOT IN ('call', 'branch')"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT x.to_va, {perm}, s.file_off + (x.to_va - s.va), s.file_size - (x.to_va - s.va), {str_len_expr} \
+         FROM xref x \
+         JOIN seg s ON s.va = (SELECT s2.va FROM seg s2 WHERE s2.va <= x.to_va ORDER BY s2.va DESC LIMIT 1) \
+         {str_join} \
+         WHERE x.fn_va = ?1 AND x.to_va < s.va + s.file_size \
+           AND ({perm} = 'r--' OR {kind} IN ('rodata', 'const') {rx_outside_fn}) {str_filter} {not_code} \
+         GROUP BY x.to_va ORDER BY x.to_va LIMIT ?2",
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| ctx_err("data refs", e))?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![va as i64, CTX_MAX_DATA_REFS as i64],
+            |r| {
+                Ok(DataRef {
+                    va: r.get::<_, i64>(0)? as u64,
+                    perm: opt_text(r.get_ref_unwrap(1)).unwrap_or_default(),
+                    file_off: sql_u64(r.get::<_, Option<i64>>(2)?),
+                    max_avail: sql_u64(r.get::<_, Option<i64>>(3)?),
+                    str_byte_len: r.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
+                })
+            },
+        )
+        .map_err(|e| ctx_err("data refs", e))?;
+    let mut out = Vec::new();
+    for r in rows {
+        let d = r.map_err(|e| ctx_err("data refs", e))?;
+        if d.max_avail > 0 {
+            out.push(d);
+        }
+    }
+    Ok(out)
 }
 
 /// `true` iff `s` is an exact canonical `str@`/`sym@` handle (never raw target text).
@@ -1265,6 +1717,8 @@ pub struct TopFn {
     pub out_deg: u64,
     pub strs: u64,
     pub sym_present: bool,
+    /// `fn.flags` bitmask (`lyse_proto::FN_FLAG_*`).
+    pub flags: u32,
 }
 
 /// `lyse status` triage facts.
@@ -1274,6 +1728,8 @@ pub struct TriageSummary {
     /// `(name, count)` in display order; tables missing from the snapshot are omitted.
     pub counts: Vec<(&'static str, u64)>,
     pub top_fns: Vec<TopFn>,
+    /// `true` when `top_fns` lists every application function (small binaries).
+    pub all_app_fns: bool,
     /// Allowlisted import safe tokens with their distinct caller counts.
     pub safe_imports: Vec<(String, u64)>,
     pub safe_imports_total: u64,
@@ -1281,6 +1737,8 @@ pub struct TriageSummary {
 
 /// Functions listed in the triage block.
 pub const TRIAGE_TOP_FNS: usize = 8;
+/// At or below this many application functions, the triage block lists all of them.
+pub const TRIAGE_ALL_APP_FNS: usize = 24;
 /// Safe-token imports listed in the triage block.
 pub const TRIAGE_SAFE_IMPORTS: usize = 25;
 
@@ -1419,16 +1877,31 @@ fn load_triage_summary_with(
         }
     }
 
+    // Small binaries list every application function; others list the top few.
+    let app_fns = out
+        .counts
+        .iter()
+        .find(|(k, _)| *k == "app_fns")
+        .map(|(_, n)| *n)
+        .or_else(|| manifest.map(|m| m.app_fns));
+    out.all_app_fns = app_fns.is_some_and(|n| n <= TRIAGE_ALL_APP_FNS as u64);
+    let top_limit = if out.all_app_fns {
+        TRIAGE_ALL_APP_FNS
+    } else {
+        TRIAGE_TOP_FNS
+    };
+
     // Top application functions: full call-graph degree ranking on small/medium
     // binaries, or indexed sample + per-row degree lookups on very large binaries.
     if has(&schema.fn_cols, "entry_va") {
         if large_snapshot {
             let sql = format!(
-                "SELECT f.entry_va, {size}, {blocks}, {sym} \
-                 FROM fn f WHERE {lib} = 0 ORDER BY f.entry_va ASC LIMIT {TRIAGE_TOP_FNS}",
+                "SELECT f.entry_va, {size}, {blocks}, {sym}, {flags} \
+                 FROM fn f WHERE {lib} = 0 ORDER BY f.entry_va ASC LIMIT {top_limit}",
                 size = pick(&schema.fn_cols, "f", &["size"], "0"),
                 blocks = pick(&schema.fn_cols, "f", &["n_blocks"], "NULL"),
                 sym = pick(&schema.fn_cols, "f", &["sym"], "NULL"),
+                flags = schema.flags_expr("f"),
                 lib = schema.lib_expr("f"),
             );
             let mut stmt = conn.prepare(&sql).map_err(|e| ctx_err("top fns", e))?;
@@ -1442,6 +1915,7 @@ fn load_triage_summary_with(
                         out_deg: 0,
                         strs: 0,
                         sym_present: !matches!(r.get_ref_unwrap(3), ValueRef::Null),
+                        flags: sql_flags(r.get::<_, Option<i64>>(4)?),
                     })
                 })
                 .map_err(|e| ctx_err("top fns", e))?;
@@ -1480,12 +1954,13 @@ fn load_triage_summary_with(
                 None => (String::new(), "", "0", "0"),
             };
             let sql = format!(
-                "{with}SELECT f.entry_va, {size}, {blocks}, {ind}, {outd}, {sym} \
+                "{with}SELECT f.entry_va, {size}, {blocks}, {ind}, {outd}, {sym}, {flags} \
                  FROM fn f {joins} WHERE {lib} = 0 \
-                 ORDER BY {ind} + {outd} DESC, {size} DESC, f.entry_va ASC LIMIT {TRIAGE_TOP_FNS}",
+                 ORDER BY {ind} + {outd} DESC, {size} DESC, f.entry_va ASC LIMIT {top_limit}",
                 size = pick(&schema.fn_cols, "f", &["size"], "0"),
                 blocks = pick(&schema.fn_cols, "f", &["n_blocks"], "NULL"),
                 sym = pick(&schema.fn_cols, "f", &["sym"], "NULL"),
+                flags = schema.flags_expr("f"),
                 lib = schema.lib_expr("f"),
             );
             let mut stmt = conn.prepare(&sql).map_err(|e| ctx_err("top fns", e))?;
@@ -1499,6 +1974,7 @@ fn load_triage_summary_with(
                         out_deg: sql_u64(r.get::<_, Option<i64>>(4)?),
                         strs: 0,
                         sym_present: !matches!(r.get_ref_unwrap(5), ValueRef::Null),
+                        flags: sql_flags(r.get::<_, Option<i64>>(6)?),
                     })
                 })
                 .map_err(|e| ctx_err("top fns", e))?;
@@ -1694,6 +2170,36 @@ pub struct FnViewRow {
     pub out_deg: u64,
     pub strs: u64,
     pub hash12: Option<String>,
+    pub flags: u32,
+}
+
+/// SQL resolving the backing bytes of `f.sym` the way `lookup_handle` does: the `sym`
+/// table first, then `imp`. Returns `(join, file_off expr, byte_len expr)`.
+fn sym_backing_exprs(schema: &FactsSchema) -> (Option<&'static str>, String, String) {
+    let fn_sym = has(&schema.fn_cols, "sym");
+    let has_sym_tbl = fn_sym
+        && has(&schema.sym_cols, "handle")
+        && has(&schema.sym_cols, "file_off")
+        && has(&schema.sym_cols, "byte_len");
+    let has_imp_tbl = fn_sym
+        && has(&schema.imp_cols, "handle")
+        && has(&schema.imp_cols, "file_off")
+        && has(&schema.imp_cols, "byte_len");
+    let join = has_sym_tbl.then_some("LEFT JOIN sym sy ON sy.handle = f.sym");
+    let imp_off_subq =
+        "(SELECT im.file_off FROM imp im WHERE im.handle = f.sym AND im.byte_len > 0 LIMIT 1)";
+    let imp_len_subq =
+        "(SELECT im.byte_len FROM imp im WHERE im.handle = f.sym AND im.byte_len > 0 LIMIT 1)";
+    let (off, len) = match (has_sym_tbl, has_imp_tbl) {
+        (true, true) => (
+            format!("COALESCE(sy.file_off, {imp_off_subq})"),
+            format!("COALESCE(sy.byte_len, {imp_len_subq})"),
+        ),
+        (true, false) => ("sy.file_off".to_string(), "sy.byte_len".to_string()),
+        (false, true) => (imp_off_subq.to_string(), imp_len_subq.to_string()),
+        (false, false) => ("NULL".to_string(), "NULL".to_string()),
+    };
+    (join, off, len)
 }
 
 fn load_functions_for_view_with(
@@ -1726,30 +2232,10 @@ fn load_functions_for_view_with(
         "0"
     };
     let fn_sym = has(&schema.fn_cols, "sym");
-    let has_sym_tbl = fn_sym
-        && has(&schema.sym_cols, "handle")
-        && has(&schema.sym_cols, "file_off")
-        && has(&schema.sym_cols, "byte_len");
-    let has_imp_tbl = fn_sym
-        && has(&schema.imp_cols, "handle")
-        && has(&schema.imp_cols, "file_off")
-        && has(&schema.imp_cols, "byte_len");
-    if has_sym_tbl {
-        joins.push("LEFT JOIN sym sy ON sy.handle = f.sym".into());
+    let (sym_join, sym_off, sym_len) = sym_backing_exprs(schema);
+    if let Some(j) = sym_join {
+        joins.push(j.into());
     }
-    let imp_off_subq =
-        "(SELECT im.file_off FROM imp im WHERE im.handle = f.sym AND im.byte_len > 0 LIMIT 1)";
-    let imp_len_subq =
-        "(SELECT im.byte_len FROM imp im WHERE im.handle = f.sym AND im.byte_len > 0 LIMIT 1)";
-    let (sym_off, sym_len) = match (has_sym_tbl, has_imp_tbl) {
-        (true, true) => (
-            format!("COALESCE(sy.file_off, {imp_off_subq})"),
-            format!("COALESCE(sy.byte_len, {imp_len_subq})"),
-        ),
-        (true, false) => ("sy.file_off".to_string(), "sy.byte_len".to_string()),
-        (false, true) => (imp_off_subq.to_string(), imp_len_subq.to_string()),
-        (false, false) => ("NULL".to_string(), "NULL".to_string()),
-    };
     let size = pick(&schema.fn_cols, "f", &["size"], "0");
     let lib = schema.lib_expr("f");
     let order = match sort {
@@ -1757,8 +2243,13 @@ fn load_functions_for_view_with(
         FnSort::Size => format!("{size} DESC, f.entry_va ASC"),
         FnSort::Centrality => format!("{ind} + {outd} DESC, {size} DESC, f.entry_va ASC"),
     };
+    let flags_expr = if has(&schema.fn_cols, "flags") {
+        "COALESCE(f.flags, 0)"
+    } else {
+        "0"
+    };
     let sql = format!(
-        "{with}SELECT f.entry_va, {size}, {lib}, {name}, {sym}, {sym_off}, {sym_len}, {blocks}, {ind}, {outd}, {strs}, {hash} \
+        "{with}SELECT f.entry_va, {size}, {lib}, {name}, {sym}, {sym_off}, {sym_len}, {blocks}, {ind}, {outd}, {strs}, {hash}, {flags_expr} \
          FROM fn f {joins} {filter} ORDER BY {order}",
         with = if ctes.is_empty() {
             String::new()
@@ -1792,6 +2283,7 @@ fn load_functions_for_view_with(
                 out_deg: sql_u64(r.get::<_, Option<i64>>(9)?),
                 strs: sql_u64(r.get::<_, Option<i64>>(10)?),
                 hash12: short_hash(opt_text(r.get_ref_unwrap(11))),
+                flags: r.get::<_, Option<i64>>(12)?.unwrap_or(0).max(0) as u32,
             })
         })
         .map_err(|e| ctx_err("functions", e))?;
@@ -1852,4 +2344,122 @@ pub fn load_app_fn_hashes(conn: &Connection) -> Vec<(u64, String)> {
         return Vec::new();
     };
     rows.filter_map(Result::ok).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Canonical `impl` value blob as `lyse-trust` `encode_claim_value` writes it.
+    fn impl_blob(stubs: &[(u8, Vec<u8>)], domain: &[InputParamDomain]) -> Vec<u8> {
+        let mut out = vec![5u8];
+        let src = b"int f(int x) { return x; }";
+        out.extend_from_slice(&(src.len() as u32).to_le_bytes());
+        out.extend_from_slice(src);
+        out.extend_from_slice(&(stubs.len() as u32).to_le_bytes());
+        for (behavior, target) in stubs {
+            out.extend_from_slice(target);
+            out.extend_from_slice(&3u32.to_le_bytes());
+            out.extend_from_slice(b"foo");
+            out.push(2); // arity
+            out.push(*behavior);
+            match behavior {
+                1 => out.extend_from_slice(&7u64.to_le_bytes()),
+                2 => out.push(1),
+                _ => {}
+            }
+        }
+        out.extend_from_slice(&(domain.len() as u32).to_le_bytes());
+        for p in domain {
+            out.push(p.param_index);
+            out.push(p.param_type.as_u8());
+            out.extend_from_slice(&p.min_val.to_le_bytes());
+            out.extend_from_slice(&p.max_val.to_le_bytes());
+            out.push(u8::from(p.allow_null));
+            out.extend_from_slice(&(p.boundary_values.len() as u32).to_le_bytes());
+            for bv in &p.boundary_values {
+                out.extend_from_slice(&bv.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn domain() -> Vec<InputParamDomain> {
+        vec![
+            InputParamDomain {
+                param_index: 0,
+                param_type: DomainParamType::PtrConstBuf,
+                min_val: 0,
+                max_val: 256,
+                allow_null: true,
+                boundary_values: vec![0, 16],
+            },
+            InputParamDomain {
+                param_index: 1,
+                param_type: DomainParamType::I64,
+                min_val: -5,
+                max_val: 5,
+                allow_null: false,
+                boundary_values: Vec::new(),
+            },
+        ]
+    }
+
+    #[test]
+    fn decodes_impl_input_domain_after_stub_spec() {
+        let mut va = vec![1u8];
+        va.extend_from_slice(&0x401000u64.to_le_bytes());
+        let mut tok = vec![2u8];
+        tok.extend_from_slice(&3u16.to_le_bytes());
+        let stubs = [(1u8, va.clone()), (2, tok), (3, va.clone()), (4, va)];
+        assert_eq!(
+            decode_impl_input_domain(&impl_blob(&stubs, &domain())),
+            Some(domain())
+        );
+        assert_eq!(
+            decode_impl_input_domain(&impl_blob(&[], &[])),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_impl_blobs() {
+        let good = impl_blob(&[], &domain());
+        // Not an impl value, truncated, trailing garbage, unknown param type.
+        let mut name = good.clone();
+        name[0] = 1;
+        assert_eq!(decode_impl_input_domain(&name), None);
+        assert_eq!(decode_impl_input_domain(&good[..good.len() - 1]), None);
+        let mut long = good.clone();
+        long.push(0);
+        assert_eq!(decode_impl_input_domain(&long), None);
+        let mut bad_type = good.clone();
+        // tag + len + source + stub count + param count, then param_index, param_type.
+        let type_at = 1 + 4 + 26 + 4 + 4 + 1;
+        bad_type[type_at] = 99;
+        assert_eq!(decode_impl_input_domain(&bad_type), None);
+        assert_eq!(decode_impl_input_domain(&[]), None);
+    }
+
+    #[test]
+    fn loads_input_domain_from_claim_impl_then_claim() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE claim(id INTEGER PRIMARY KEY, value_blob BLOB NOT NULL);
+             CREATE TABLE claim_impl(claim_id INTEGER PRIMARY KEY, source TEXT NOT NULL, value_blob BLOB NOT NULL);",
+        )
+        .unwrap();
+        let blob = impl_blob(&[], &domain());
+        conn.execute(
+            "INSERT INTO claim VALUES (1, x''), (2, ?1), (3, x'01')",
+            [&blob],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO claim_impl VALUES (1, 'src', ?1)", [&blob])
+            .unwrap();
+        assert_eq!(load_claim_input_domain(&conn, "1"), Some(domain()));
+        assert_eq!(load_claim_input_domain(&conn, "2"), Some(domain()));
+        assert_eq!(load_claim_input_domain(&conn, "3"), None);
+        assert_eq!(load_claim_input_domain(&conn, "4"), None);
+    }
 }

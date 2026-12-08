@@ -36,7 +36,9 @@ options:
   --timeout-ms <ms>      per-function wall-clock timeout (default: 5000)
   --max-output <bytes>   cap on one kuna answer (default: 4194304)
   --sample <path>        a slice this worker serves, keyed by its SHA-256 (repeatable)
-  --facts <path>         T0T1Result frame for the preceding --sample
+  --idle-ms <ms>         shut down a kuna server idle this long; 0 keeps it
+                         (default: 30000)
+  --facts <path>         HandleFacts (or T0T1Result) frame for the preceding --sample
   --help, --version
 ";
 
@@ -75,6 +77,10 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cmd, String> {
             "--pool-size" => pool_size = Some(number(&flag, value()?)?),
             "--timeout-ms" => cfg.timeout = Duration::from_millis(number(&flag, value()?)?),
             "--max-output" => cfg.max_output = number(&flag, value()?)?,
+            "--idle-ms" => {
+                let ms: u64 = number(&flag, value()?)?;
+                cfg.idle_timeout = (ms > 0).then(|| Duration::from_millis(ms));
+            }
             "--sample" => samples.push((value()?.into(), None)),
             "--facts" => {
                 let v = value()?;
@@ -118,8 +124,8 @@ fn build_worker(opts: Opts) -> Result<Worker, String> {
         let slice =
             hash_file(&path).map_err(|_| format!("E_NOT_FOUND: --sample #{n} is not readable"))?;
         let index = match facts {
-            Some(f) => HandleIndex::from_facts(
-                &load_facts(&f)
+            Some(f) => HandleIndex::from_handle_facts(
+                &load_facts(&f, slice)
                     .map_err(|_| format!("E_INVALID_REQUEST: --facts for sample #{n}"))?,
             ),
             None => HandleIndex::new(),
@@ -185,6 +191,8 @@ mod tests {
             "250",
             "--max-output",
             "1024",
+            "--idle-ms",
+            "1500",
             "--sample",
             "/a",
             "--facts",
@@ -200,6 +208,7 @@ mod tests {
         assert_eq!(o.cfg.size, 3);
         assert_eq!(o.cfg.timeout, Duration::from_millis(250));
         assert_eq!(o.cfg.max_output, 1024);
+        assert_eq!(o.cfg.idle_timeout, Some(Duration::from_millis(1500)));
         assert_eq!(
             o.samples,
             vec![
@@ -217,6 +226,11 @@ mod tests {
         assert_eq!(o.cfg.kuna_bin, PathBuf::from("/usr/bin/kuna"));
         assert_eq!(o.cfg.timeout, DEFAULT_TIMEOUT);
         assert_eq!(o.cfg.max_output, DEFAULT_MAX_OUTPUT);
+        assert_eq!(o.cfg.idle_timeout, Some(w_kuna::pool::DEFAULT_IDLE_TIMEOUT));
+        let Ok(Cmd::Run(o)) = parse_args(args(&["--idle-ms", "0"])) else {
+            panic!("parse failed");
+        };
+        assert_eq!(o.cfg.idle_timeout, None);
         assert!(parse_args(args(&["--pool-size", "0"])).is_err());
         assert!(parse_args(args(&["--pool-size", "65"])).is_err());
         assert!(parse_args(args(&["--facts", "/x"])).is_err());

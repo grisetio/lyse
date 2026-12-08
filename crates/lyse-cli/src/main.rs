@@ -25,7 +25,8 @@ USAGE:
 
 VERBS:
   open   <path> [--wait] [--timeout <s>]
-  view   <0xVA|VA>... [--c] [--asm] [--wait] [--timeout <s>] [--lines S[:E]] [--no-ctx] [--deref-strings] [--verify]
+  view   <0xVA|VA>... [--c] [--asm] [--wait] [--timeout <s>] [--lines S[:E]] [--depth 0..2] [--no-ctx] [--deref-strings] [--deref-syms] [--rodata] [--verify]
+  view   (--match <s> | --all) [--c] [--asm] [--wait] [--timeout <s>] [--lines S[:E]] [--depth 0..2] [--deref-syms] [--rodata]
   view   idx/strings.tsv [--match <s>] [--referenced] [--deref] [--lines S[:E]]
   view   idx/functions.tsv [--match <s>] [--deref-syms] [--app-only] [--sort centrality|size|va] [--lines S[:E]]
   view   <idx/NAME|claim@ID|att@ID|str@...|sym@...>... [--max-bytes <n>] [--verify]

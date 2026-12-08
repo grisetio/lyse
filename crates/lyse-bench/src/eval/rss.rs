@@ -7,10 +7,14 @@
 //!   descendant at depth >= 1 (MCP servers, `zword`, `objdump`, `lyse`, ...),
 //!   never the driver CLI itself.
 //!
-//! - macOS: `ps -A -o pid=,ppid=,rss=,time=` (`rss_method = "ps-tree-sample"`)
+//! - macOS: `ps -A -o pid=,ppid=,rss=,time=,comm=` (`rss_method = "ps-tree-sample"`)
 //! - Linux: `/proc/<pid>/stat` + `/proc/<pid>/status` (`rss_method = "proc-tree-sample"`).
 //!   Each process counts `max(VmHWM, VmRSS)`, so a spike between two samples is
 //!   still seen.
+//!
+//! Besides the tree total, every sample sums RSS per executable basename (`lysed`,
+//! `lyse-trustd`, `lyse-guest`, `w-native`, `w-kuna`, `kuna`, `zword`, ...), and the
+//! sampler keeps each name's peak, so a run shows which process held the memory.
 //!
 //! Also provides single-core environment defaults and optional Linux `taskset`
 //! wrapping for reproducible Axis 2 latency/RSS measurements.
@@ -37,6 +41,10 @@ pub const SINGLE_CORE_ENV: [(&str, &str); 4] = [
 #[derive(Debug, Clone)]
 pub struct RssSample {
     pub peak_rss_bytes: u64,
+    /// Peak RSS per executable basename over the run; processes sharing a name are
+    /// summed within a sample. Peaks of different names can fall in different samples,
+    /// so the values may add up to more than `peak_rss_bytes`.
+    pub peak_rss_by_proc_bytes: BTreeMap<String, u64>,
     pub backend_cpu_ms: u64,
     pub rss_method: &'static str,
     pub pinned_cpu: Option<u32>,
@@ -48,6 +56,7 @@ impl RssSample {
     pub fn empty(pinned_cpu: Option<u32>) -> Self {
         Self {
             peak_rss_bytes: 0,
+            peak_rss_by_proc_bytes: BTreeMap::new(),
             backend_cpu_ms: 0,
             rss_method: default_rss_method(),
             pinned_cpu,
@@ -139,6 +148,7 @@ impl RssSampler {
         let roots_bg = Arc::clone(&roots);
         let handle = thread::spawn(move || {
             let mut peak_rss_bytes = 0u64;
+            let mut peak_by_proc: BTreeMap<String, u64> = BTreeMap::new();
             let mut max_cpu_ms = 0u64;
             let mut samples = 0u32;
             loop {
@@ -147,11 +157,14 @@ impl RssSampler {
                     (r.inclusive.clone(), r.descendant_only.clone())
                 };
                 if (!inclusive.is_empty() || !descendant_only.is_empty())
-                    && let Some((rss_bytes, cpu_ms)) =
-                        sample_tree_once(&inclusive, &descendant_only)
+                    && let Some(t) = sample_tree_once(&inclusive, &descendant_only)
                 {
-                    peak_rss_bytes = peak_rss_bytes.max(rss_bytes);
-                    max_cpu_ms = max_cpu_ms.max(cpu_ms);
+                    peak_rss_bytes = peak_rss_bytes.max(t.rss_bytes);
+                    for (name, bytes) in t.rss_by_proc {
+                        let e = peak_by_proc.entry(name).or_default();
+                        *e = (*e).max(bytes);
+                    }
+                    max_cpu_ms = max_cpu_ms.max(t.cpu_ms);
                     samples = samples.saturating_add(1);
                 }
                 if stop_bg.load(Ordering::Acquire) {
@@ -162,6 +175,7 @@ impl RssSampler {
             }
             RssSample {
                 peak_rss_bytes,
+                peak_rss_by_proc_bytes: peak_by_proc,
                 backend_cpu_ms: max_cpu_ms,
                 rss_method: default_rss_method(),
                 pinned_cpu,
@@ -222,20 +236,53 @@ fn lock(roots: &Mutex<Roots>) -> std::sync::MutexGuard<'_, Roots> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ProcEntry {
     ppid: u32,
     rss_bytes: u64,
     cpu_ms: u64,
+    /// Executable basename ([`proc_name`]); `?` when unknown.
+    name: String,
 }
 
-/// Total `(rss_bytes, cpu_ms)` of every process reachable from `inclusive` (roots
-/// included) or strictly below a `descendant_only` root. Each process counts once.
+/// One sample of the measured process tree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TreeSample {
+    rss_bytes: u64,
+    cpu_ms: u64,
+    /// RSS summed per executable basename.
+    rss_by_proc: BTreeMap<String, u64>,
+}
+
+/// Normalize an executable name or path to the basename used as the per-process
+/// key: the last path component, without a login shell's leading `-` and without
+/// a Nix wrapper's `.<name>-wrapped` decoration.
+fn proc_name(comm: &str) -> String {
+    let base = comm
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('-');
+    let base = base
+        .strip_prefix('.')
+        .and_then(|b| b.strip_suffix("-wrapped"))
+        .unwrap_or(base);
+    if base.is_empty() {
+        "?".into()
+    } else {
+        base.to_string()
+    }
+}
+
+/// Totals of every process reachable from `inclusive` (roots included) or strictly
+/// below a `descendant_only` root, with RSS also summed per process name. Each
+/// process counts once.
 fn sum_tree(
     procs: &BTreeMap<u32, ProcEntry>,
     inclusive: &[u32],
     descendant_only: &[u32],
-) -> (u64, u64) {
+) -> TreeSample {
     let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (&pid, entry) in procs {
         children.entry(entry.ppid).or_default().push(pid);
@@ -247,27 +294,28 @@ fn sum_tree(
             stack.extend(kids.iter().copied().filter(|k| k != root));
         }
     }
-    let mut total_rss = 0u64;
-    let mut total_cpu = 0u64;
+    let mut out = TreeSample::default();
     while let Some(pid) = stack.pop() {
         if !visited.insert(pid) {
             continue;
         }
         if let Some(e) = procs.get(&pid) {
-            total_rss = total_rss.saturating_add(e.rss_bytes);
-            total_cpu = total_cpu.saturating_add(e.cpu_ms);
+            out.rss_bytes = out.rss_bytes.saturating_add(e.rss_bytes);
+            out.cpu_ms = out.cpu_ms.saturating_add(e.cpu_ms);
+            let n = out.rss_by_proc.entry(e.name.clone()).or_default();
+            *n = n.saturating_add(e.rss_bytes);
         }
         if let Some(kids) = children.get(&pid) {
             stack.extend(kids.iter().copied());
         }
     }
-    (total_rss, total_cpu)
+    out
 }
 
 #[cfg(target_os = "macos")]
-fn sample_tree_once(inclusive: &[u32], descendant_only: &[u32]) -> Option<(u64, u64)> {
+fn sample_tree_once(inclusive: &[u32], descendant_only: &[u32]) -> Option<TreeSample> {
     let out = Command::new("/bin/ps")
-        .args(["-A", "-o", "pid=,ppid=,rss=,time="])
+        .args(["-A", "-o", "pid=,ppid=,rss=,time=,comm="])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -279,27 +327,35 @@ fn sample_tree_once(inclusive: &[u32], descendant_only: &[u32]) -> Option<(u64, 
 }
 
 #[cfg(target_os = "linux")]
-fn sample_tree_once(inclusive: &[u32], descendant_only: &[u32]) -> Option<(u64, u64)> {
+fn sample_tree_once(inclusive: &[u32], descendant_only: &[u32]) -> Option<TreeSample> {
     let procs = read_proc_tree();
     Some(sum_tree(&procs, inclusive, descendant_only))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn sample_tree_once(_inclusive: &[u32], _descendant_only: &[u32]) -> Option<(u64, u64)> {
+fn sample_tree_once(_inclusive: &[u32], _descendant_only: &[u32]) -> Option<TreeSample> {
     None
 }
 
-/// Parse `ps -A -o pid=,ppid=,rss=,time=` output.
+/// Parse `ps -A -o pid=,ppid=,rss=,time=,comm=` output. `comm` is the rest of the
+/// line (it may contain spaces); a line without it gets the name `?`.
 #[cfg(any(test, target_os = "macos"))]
 fn parse_ps_output(text: &str) -> BTreeMap<u32, ProcEntry> {
     let mut map = BTreeMap::new();
     for line in text.lines() {
-        let mut parts = line.split_whitespace();
+        let mut rest = line.trim_start();
+        let mut field = || {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let (f, r) = rest.split_at(end);
+            rest = r.trim_start();
+            (!f.is_empty()).then_some(f)
+        };
         let (Some(pid_s), Some(ppid_s), Some(rss_s), Some(time_s)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
+            (field(), field(), field(), field())
         else {
             continue;
         };
+        let comm = rest.trim_end();
         let (Ok(pid), Ok(ppid), Ok(rss_kib)) = (
             pid_s.parse::<u32>(),
             ppid_s.parse::<u32>(),
@@ -314,6 +370,7 @@ fn parse_ps_output(text: &str) -> BTreeMap<u32, ProcEntry> {
                 ppid,
                 rss_bytes: rss_kib.saturating_mul(1024),
                 cpu_ms,
+                name: proc_name(comm),
             },
         );
     }
@@ -359,8 +416,23 @@ fn read_proc_tree() -> BTreeMap<u32, ProcEntry> {
         let Ok(stat) = std::fs::read_to_string(base.join("stat")) else {
             continue;
         };
-        let Some(after_comm) = stat.rfind(") ").map(|i| &stat[i + 2..]) else {
+        let Some(close) = stat.rfind(") ") else {
             continue;
+        };
+        let after_comm = &stat[close + 2..];
+        let comm = stat
+            .find('(')
+            .filter(|&open| open < close)
+            .map_or("", |open| &stat[open + 1..close]);
+        // `comm` is cut at 15 bytes; the executable's own name is then more exact.
+        let name = if comm.len() >= 15 {
+            std::fs::read_link(base.join("exe"))
+                .ok()
+                .map(|p| proc_name(&p.to_string_lossy()))
+                .filter(|n| n.starts_with(comm))
+                .unwrap_or_else(|| proc_name(comm))
+        } else {
+            proc_name(comm)
         };
         let fields: Vec<&str> = after_comm.split_whitespace().collect();
         // After ') ': field 0=state, 1=ppid, ..., 11=utime, 12=stime
@@ -387,6 +459,7 @@ fn read_proc_tree() -> BTreeMap<u32, ProcEntry> {
                 ppid,
                 rss_bytes,
                 cpu_ms,
+                name,
             },
         );
     }
@@ -425,23 +498,47 @@ mod tests {
         assert_eq!(parse_ps_time_ms("1-00:00:01"), 86_401_000);
 
         let ps = "\
-  100     1  1024  0:01.00
-  101   100  2048  0:02.50
-  102   101   512  0:00.50
+  100     1  1024  0:01.00 /tmp/le-x/bin/lysed
+  101   100  2048  0:02.50 /nix/store/abc-kuna/bin/.kuna-wrapped
+  102   101   512  0:00.50 w-native
+  103   100   256  0:00.10 /opt/My App/bin/w-native
   200     1  9999  0:09.00
 ";
         let procs = parse_ps_output(ps);
-        let (rss, cpu) = sum_tree(&procs, &[100], &[]);
-        assert_eq!(rss, (1024 + 2048 + 512) * 1024);
-        assert_eq!(cpu, 4000);
+        let t = sum_tree(&procs, &[100], &[]);
+        assert_eq!(t.rss_bytes, (1024 + 2048 + 512 + 256) * 1024);
+        assert_eq!(t.cpu_ms, 4100);
+        assert_eq!(
+            t.rss_by_proc.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("kuna".to_string(), 2048 * 1024),
+                ("lysed".to_string(), 1024 * 1024),
+                // Two processes of one name are summed.
+                ("w-native".to_string(), (512 + 256) * 1024),
+            ]
+        );
         // A descendant-only root counts its subtree but not itself.
-        let (rss, cpu) = sum_tree(&procs, &[], &[100]);
-        assert_eq!(rss, (2048 + 512) * 1024);
-        assert_eq!(cpu, 3000);
-        // Overlapping roots count each process once.
-        let (rss, _) = sum_tree(&procs, &[101, 200], &[100]);
-        assert_eq!(rss, (2048 + 512 + 9999) * 1024);
-        assert_eq!(sum_tree(&procs, &[], &[102]), (0, 0));
+        let t = sum_tree(&procs, &[], &[100]);
+        assert_eq!(t.rss_bytes, (2048 + 512 + 256) * 1024);
+        assert_eq!(t.cpu_ms, 3100);
+        assert!(!t.rss_by_proc.contains_key("lysed"));
+        // Overlapping roots count each process once; a nameless line is `?`.
+        let t = sum_tree(&procs, &[101, 200], &[100]);
+        assert_eq!(t.rss_bytes, (2048 + 512 + 256 + 9999) * 1024);
+        assert_eq!(t.rss_by_proc.get("?"), Some(&(9999 * 1024)));
+        assert_eq!(sum_tree(&procs, &[], &[102]), TreeSample::default());
+    }
+
+    #[test]
+    fn proc_names_are_normalized_basenames() {
+        assert_eq!(
+            proc_name("/nix/store/x-lyse/bin/lyse-trustd"),
+            "lyse-trustd"
+        );
+        assert_eq!(proc_name("-zsh"), "zsh");
+        assert_eq!(proc_name(".zword-wrapped"), "zword");
+        assert_eq!(proc_name(".hidden"), ".hidden");
+        assert_eq!(proc_name(""), "?");
     }
 
     #[test]
@@ -491,5 +588,15 @@ mod tests {
         }
         assert!(res.samples >= 1, "samples={}", res.samples);
         assert!(res.peak_rss_bytes > 0, "rss={}", res.peak_rss_bytes);
+        // The test binary is attributed under its own name (other tests may run
+        // children of this process at the same time, so other names can appear).
+        let me = std::env::current_exe().unwrap();
+        let me = proc_name(&me.to_string_lossy());
+        let by_proc = &res.peak_rss_by_proc_bytes;
+        let bytes = by_proc
+            .get(&me)
+            .copied()
+            .unwrap_or_else(|| panic!("{me} not in {by_proc:?}"));
+        assert!(bytes > 0 && bytes <= res.peak_rss_bytes);
     }
 }

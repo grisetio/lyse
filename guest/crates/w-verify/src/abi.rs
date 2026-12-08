@@ -61,7 +61,7 @@ impl AbiKind {
     /// Minimal single-instruction return encoding placed at stub trampolines.
     pub const fn ret_insn_bytes(self) -> &'static [u8] {
         match self {
-            Self::SysVAmd64 | Self::Win64 => &[0xC3], // ret
+            Self::SysVAmd64 | Self::Win64 => &[0xC3],   // ret
             Self::Aapcs64 => &[0xC0, 0x03, 0x5F, 0xD6], // ret (x30)
         }
     }
@@ -69,7 +69,7 @@ impl AbiKind {
     /// Minimal halt/trap instruction placed at `RETURN_SENTINEL_VA`.
     pub const fn sentinel_insn_bytes(self) -> &'static [u8] {
         match self {
-            Self::SysVAmd64 | Self::Win64 => &[0xF4], // hlt
+            Self::SysVAmd64 | Self::Win64 => &[0xF4],   // hlt
             Self::Aapcs64 => &[0x00, 0x00, 0x20, 0xD4], // brk #0
         }
     }
@@ -101,10 +101,12 @@ impl AbiRegs {
                     .into_iter()
                     .map(get)
                     .collect::<Result<Vec<_>, _>>()?;
-                let zero_regs = ["RAX", "RBX", "RBP", "R10", "R11", "R12", "R13", "R14", "R15"]
-                    .into_iter()
-                    .map(get)
-                    .collect::<Result<Vec<_>, _>>()?;
+                let zero_regs = [
+                    "RAX", "RBX", "RBP", "R10", "R11", "R12", "R13", "R14", "R15",
+                ]
+                .into_iter()
+                .map(get)
+                .collect::<Result<Vec<_>, _>>()?;
                 Ok(Self {
                     kind,
                     arg_regs,

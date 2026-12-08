@@ -220,7 +220,10 @@ impl CodeInjector for TargetCodeInjector {
                 self.tmp_block.push(stmt);
             }
 
-            std::mem::swap(&mut self.tmp_block.instructions, &mut block.pcode.instructions);
+            std::mem::swap(
+                &mut self.tmp_block.instructions,
+                &mut block.pcode.instructions,
+            );
             if changed {
                 code.modified.insert(id);
             }
@@ -274,7 +277,9 @@ fn map_segments(vm: &mut Vm, segments: &[MappedSegment]) -> Result<(), String> {
                         value: 0,
                     },
                 ) {
-                    return Err(format!("failed to map segment range 0x{start:x}..0x{end:x}"));
+                    return Err(format!(
+                        "failed to map segment range 0x{start:x}..0x{end:x}"
+                    ));
                 }
                 run_start = Some((page, page + 0x1000, p));
             }
@@ -293,7 +298,9 @@ fn map_segments(vm: &mut Vm, segments: &[MappedSegment]) -> Result<(), String> {
             },
         )
     {
-        return Err(format!("failed to map segment range 0x{start:x}..0x{end:x}"));
+        return Err(format!(
+            "failed to map segment range 0x{start:x}..0x{end:x}"
+        ));
     }
 
     // Write initialized segment data (using perm::NONE to bypass guest write protection).
@@ -321,8 +328,7 @@ fn is_excluded_written_page(page_va: u64, role: EmuRole) -> bool {
         return true;
     }
     // Candidate's private relocated data/GOT pages live at CANDIDATE_CODE_BASE..STUB_TRAMPOLINE_BASE.
-    if role == EmuRole::Candidate
-        && (CANDIDATE_CODE_BASE..STUB_TRAMPOLINE_BASE).contains(&page_va)
+    if role == EmuRole::Candidate && (CANDIDATE_CODE_BASE..STUB_TRAMPOLINE_BASE).contains(&page_va)
     {
         return true;
     }
@@ -331,7 +337,12 @@ fn is_excluded_written_page(page_va: u64, role: EmuRole) -> bool {
 
 fn read_page_digest(vm: &mut Vm, page_va: u64) -> Option<[u8; 32]> {
     let mut page = [0u8; 4096];
-    if vm.cpu.mem.read_bytes(page_va, &mut page, perm::NONE).is_ok() {
+    if vm
+        .cpu
+        .mem
+        .read_bytes(page_va, &mut page, perm::NONE)
+        .is_ok()
+    {
         let mut h = Sha256Hasher::new();
         h.update(&page);
         return Some(h.finalize());
@@ -469,9 +480,11 @@ fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
         vm.cpu.mem.add_write_hook(
             seg.va,
             seg_end,
-            Box::new(move |_mem: &mut icicle_vm::cpu::Mmu, addr: u64, _val: &[u8]| {
-                state_w.borrow_mut().written_pages.insert(addr & !0xfff);
-            }),
+            Box::new(
+                move |_mem: &mut icicle_vm::cpu::Mmu, addr: u64, _val: &[u8]| {
+                    state_w.borrow_mut().written_pages.insert(addr & !0xfff);
+                },
+            ),
         );
     }
 
@@ -500,7 +513,11 @@ fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
     }
     vm.cpu
         .mem
-        .write_bytes(RETURN_SENTINEL_VA, abi_kind.sentinel_insn_bytes(), perm::NONE)
+        .write_bytes(
+            RETURN_SENTINEL_VA,
+            abi_kind.sentinel_insn_bytes(),
+            perm::NONE,
+        )
         .map_err(|e| format!("failed to write return sentinel: {e}"))?;
     vm.add_breakpoint(RETURN_SENTINEL_VA);
 
@@ -511,7 +528,12 @@ fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
         let page = stub.va & !0xfff;
         // Map page if not already mapped (e.g., STUB_TRAMPOLINE_BASE or unmapped PLT slot).
         let mut probe = [0u8; 1];
-        if vm.cpu.mem.read_bytes(stub.va, &mut probe, perm::NONE).is_err() {
+        if vm
+            .cpu
+            .mem
+            .read_bytes(stub.va, &mut probe, perm::NONE)
+            .is_err()
+        {
             let _ = vm.cpu.mem.map_memory_len(
                 page,
                 0x1000,

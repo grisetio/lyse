@@ -14,7 +14,8 @@ use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::id::{SliceId, SliceSha256};
 use lyse_proto::token::{lookup_safe_token, safe_token_name};
 use lyse_proto::wire::{
-    ErrorCode, MAX_FRAME_LEN, SegKind, WireCodec, WorkerRequest, WorkerResponse,
+    ErrorCode, FN_FLAG_CRYPTO_CONST, FN_FLAG_CRYPTO_ISA, FN_FLAG_LOOP, FN_FLAG_RODATA_REF,
+    FN_FLAGS_KNOWN, MAX_FRAME_LEN, SegKind, WireCodec, WorkerRequest, WorkerResponse,
 };
 use object::{File, Object, ObjectSymbol};
 
@@ -1507,4 +1508,52 @@ fn stdio_serve_loop_handles_multiple_requests_and_errors_cleanly() {
         r4,
         WorkerResponse::Error(e) if e.code == ErrorCode::Unsupported
     ));
+}
+
+#[test]
+fn synthetic_elf_x86_64_fn_flags_end_to_end_through_wire() {
+    // 0x401000: lea rsi, [rip + 0xff9]      ; &rodata (AES S-box) at 0x402000
+    // 0x401007: xor eax, eax
+    // 0x401009: crc32 eax, byte ptr [rsi]   ; loop head
+    // 0x40100e: inc rsi
+    // 0x401011: dec edi
+    // 0x401013: jne 0x401009
+    // 0x401015: ret
+    let code: [u8; 22] = [
+        0x48, 0x8d, 0x35, 0xf9, 0x0f, 0x00, 0x00, 0x31, 0xc0, 0xf2, 0x0f, 0x38, 0xf0, 0x06, 0x48,
+        0xff, 0xc6, 0xff, 0xcf, 0x75, 0xf4, 0xc3,
+    ];
+    let rodata = [
+        0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab,
+        0x76,
+    ];
+    let elf = build_synthetic_elf64(62 /* EM_X86_64 */, &code, &rodata, false);
+    let t0 = index_t0(&elf, 0).unwrap();
+    // T0's string scanner records the S-box head `c|w{` as a 4-byte string; T1 must still
+    // treat the unterminated run as table data.
+    assert!(t0.str_by_va.contains_key(&0x40_2000));
+    let t1 = analyze_t1(t0, &elf, &FlirtBank::empty());
+    let f = t1
+        .facts
+        .fns
+        .iter()
+        .find(|f| f.entry_va == 0x40_1000)
+        .expect("entry function");
+    assert_eq!(
+        f.flags,
+        FN_FLAG_LOOP | FN_FLAG_CRYPTO_ISA | FN_FLAG_CRYPTO_CONST | FN_FLAG_RODATA_REF,
+        "flags = {:?}",
+        lyse_proto::wire::fn_flags_labels(f.flags)
+    );
+    assert!(t1.facts.fns.iter().all(|f| f.flags & !FN_FLAGS_KNOWN == 0));
+
+    let wire = WorkerResponse::T0T1Result(Box::new(t1.facts.clone()))
+        .encode_frame()
+        .unwrap();
+    let WorkerResponse::T0T1Result(back) =
+        WorkerResponse::decode_frame(&wire, MAX_FRAME_LEN).unwrap()
+    else {
+        panic!("expected T0T1Result");
+    };
+    assert_eq!(back.fns, t1.facts.fns);
 }

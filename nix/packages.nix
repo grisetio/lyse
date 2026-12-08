@@ -1,6 +1,7 @@
 # Host packages (ARCHITECTURE.md 9.2). Called from flake.nix as
-#   import ./nix/packages.nix { pkgs, lib, self, system }
+#   import ./nix/packages.nix { pkgs, lib, self, system, sleighSpecs }
 # and built for `system` (aarch64-darwin, aarch64-linux, x86_64-linux).
+# `sleighSpecs` is the dev shell's SLEIGH tree (flake.nix `sleighSpecsFor`).
 #
 # Each host crate is its own derivation. Only `lyse-vmm` sees
 # LIBKRUN_LIB_DIR: its build script emits `rustc-link-lib=krun` from the
@@ -11,6 +12,7 @@
   lib,
   self,
   system,
+  sleighSpecs,
 }:
 
 let
@@ -205,6 +207,63 @@ let
       inherit (lyse-cli.meta) license platforms;
     };
   };
+  # The verifier's toolchain on the host: the unwrapped clang, ld.lld and
+  # SLEIGH specs that image-zone2b gives w-verify, so host-side verification
+  # (w-verify tests, benchmark compile-and-run suites) takes nothing from PATH.
+  #   bin/clang                       unwrapped clang 21; `-print-resource-dir`
+  #                                   names its freestanding headers
+  #   bin/ld.lld                      lld
+  #   lib/clang/<major>/include       those headers (stdint.h, stddef.h, ...)
+  #   share/sleigh/Ghidra/Processors  SLEIGH sources (x86, AARCH64), the
+  #                                   LYSE_SLEIGH_DIR layout
+  # Third-party content only (licenses/artifacts.toml `clang` and
+  # `ghidra-sleigh-specs`), so it is not named `lyse-*`: those names are lyse's
+  # own FSL-1.1 packages.
+  verify-toolchain =
+    let
+      clang = pkgs.llvmPackages.clang-unwrapped;
+      inherit (pkgs) lld;
+    in
+    pkgs.runCommand "verify-toolchain-${clang.version}"
+      {
+        passthru = {
+          inherit clang lld sleighSpecs;
+        };
+        meta = {
+          description = "Unwrapped clang, ld.lld and SLEIGH specs of the lyse verifier (w-verify)";
+          license = [
+            lib.licenses.asl20
+            lib.licenses.llvm-exception
+          ];
+          platforms = [
+            "aarch64-darwin"
+            "aarch64-linux"
+            "x86_64-linux"
+          ];
+        };
+      }
+      ''
+        mkdir -p "$out/bin" "$out/lib" "$out/share/sleigh"
+        ln -s ${clang}/bin/clang "$out/bin/clang"
+        ln -s ${lld}/bin/ld.lld "$out/bin/ld.lld"
+        ln -s ${lib.getLib clang}/lib/clang "$out/lib/clang"
+        ln -s ${sleighSpecs}/Ghidra "$out/share/sleigh/Ghidra"
+
+        # Compile and link one freestanding file the way w-verify does
+        # (guest/crates/w-verify/src/compile.rs), warnings as errors.
+        resource=$("$out/bin/clang" -print-resource-dir)
+        test -f "$resource/include/stdint.h"
+        for proc in x86 AARCH64; do
+          test -d "$out/share/sleigh/Ghidra/Processors/$proc/data/languages"
+        done
+        cd "$(mktemp -d)"
+        printf '#include <stdint.h>\nuint32_t f(uint32_t x) { return x * 3u; }\n' > t.c
+        for triple in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+          "$out/bin/clang" --target=$triple -std=c17 -ffreestanding -nostdinc \
+            -isystem "$resource/include" -Wall -Wextra -Werror -O2 -c t.c -o t.o
+          "$out/bin/ld.lld" -e f -o t.elf t.o
+        done
+      '';
 in
 {
   inherit
@@ -216,6 +275,7 @@ in
     lyse-bench
     lyse-shim
     lyse
+    verify-toolchain
     ;
   default = lyse;
 }

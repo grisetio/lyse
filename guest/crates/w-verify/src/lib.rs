@@ -19,7 +19,7 @@ pub mod harness;
 pub mod ipc;
 
 pub use coordinator::{
-    DEFAULT_INSN_BUDGET, VerifierConfig, VerifyError, VerifyRequest,
-    default_sleigh_processors_dir, run_verify_check,
+    DEFAULT_INSN_BUDGET, VerifierConfig, VerifyError, VerifyRequest, default_sleigh_processors_dir,
+    run_verify_check,
 };
 pub use ipc::EmuRole;

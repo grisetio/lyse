@@ -1,0 +1,86 @@
+diff --git a/decompiler/crates/kuna-cli/src/kuna_allocrelease.rs b/decompiler/crates/kuna-cli/src/kuna_allocrelease.rs
+index aaa7724..73c3854 100644
+--- a/decompiler/crates/kuna-cli/src/kuna_allocrelease.rs
++++ b/decompiler/crates/kuna-cli/src/kuna_allocrelease.rs
+@@ -1,17 +1,40 @@
+ //! Return freed whole-image analysis pages before CLI function processing.
+ //! glibc can retain gigabytes of small Listing allocations after their owners
+-//! drop. A phase-boundary trim (after analysis, and after the callee-first
+-//! driver lets its call graph go) releases only free pages; other targets
+-//! keep their normal policy. The binding takes a byte count, with no pointers.
++//! drop, and the macOS magazine allocator keeps freed regions dirty as
++//! `Malloc Large (empty)` / `Malloc Small (empty)` (the xzone allocator
++//! ignores the call; there `MallocLargeCache=0` at process start returns
++//! pages on free instead). A phase-boundary release (after
++//! analysis, and after the callee-first driver lets its call graph go) hands
++//! back only free pages; other targets keep their normal policy. Neither
++//! binding takes a pointer to live memory: glibc takes a byte count, macOS a
++//! null zone (every zone) and a goal of 0 (everything free).
+ 
+ #[cfg(all(target_os = "linux", target_env = "gnu"))]
+ unsafe extern "C" {
+     fn malloc_trim(pad: usize) -> std::ffi::c_int;
+ }
+ 
++#[cfg(target_os = "macos")]
++unsafe extern "C" {
++    fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
++}
++
+ pub(crate) fn after_analysis() {
++    release_free_pages();
++}
++
++/// Hand the allocator's free pages back to the system. Live allocations are
++/// untouched; on a target with no binding this does nothing.
++pub(crate) fn release_free_pages() {
+     #[cfg(all(target_os = "linux", target_env = "gnu"))]
++    // SAFETY: `malloc_trim` takes a byte count and only releases free pages.
+     unsafe {
+         malloc_trim(0);
+     }
++    #[cfg(target_os = "macos")]
++    // SAFETY: a null zone means every registered zone, and goal 0 asks each to
++    // return all the free pages it holds; no live allocation is touched.
++    unsafe {
++        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
++    }
+ }
+diff --git a/decompiler/crates/kuna-decomp/src/infra/kuna_fnmemory.rs b/decompiler/crates/kuna-decomp/src/infra/kuna_fnmemory.rs
+index 0012079..775ea01 100644
+--- a/decompiler/crates/kuna-decomp/src/infra/kuna_fnmemory.rs
++++ b/decompiler/crates/kuna-decomp/src/infra/kuna_fnmemory.rs
+@@ -69,7 +69,7 @@ pub const ARMED_SLACK: u64 = 16 * MIB;
+ const RELEASE_SHARE: u64 = 32;
+ 
+ /// Can this platform's allocator hand free pages back ([`release_free_pages`])?
+-const RELEASES: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
++const RELEASES: bool = cfg!(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"));
+ 
+ #[derive(Clone, Copy)]
+ struct Drive {
+@@ -299,6 +299,11 @@ unsafe extern "C" {
+     fn malloc_trim(pad: usize) -> std::ffi::c_int;
+ }
+ 
++#[cfg(target_os = "macos")]
++unsafe extern "C" {
++    fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
++}
++
+ /// Return the free pages a tripped drive left in the heap, so the next
+ /// function (and every other process under the same memory cap) gets them.
+ fn release_free_pages() {
+@@ -307,6 +312,12 @@ fn release_free_pages() {
+     unsafe {
+         malloc_trim(0);
+     }
++    #[cfg(target_os = "macos")]
++    // SAFETY: a null zone means every registered zone, and goal 0 asks each to
++    // return all the free pages it holds; no live allocation is touched.
++    unsafe {
++        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
++    }
+ }
+ 
+ #[cfg(test)]

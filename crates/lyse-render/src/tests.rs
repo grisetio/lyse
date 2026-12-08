@@ -10,6 +10,10 @@ use lyse_proto::token::{
     DiagCode, Keyword, Layout, MNEMONICS, Operator, Punct, REGISTERS, Radix, SAFE_TOKENS, Token,
     lookup_mnemonic, lookup_register, lookup_safe_token,
 };
+use lyse_proto::wire::{
+    FN_FLAG_BITMIX, FN_FLAG_CRYPTO_CONST, FN_FLAG_CRYPTO_ISA, FN_FLAG_LABELS, FN_FLAG_LOOP,
+    FN_FLAG_RODATA_REF, FN_FLAG_SWITCH, FN_FLAGS_KNOWN,
+};
 
 use crate::*;
 
@@ -334,6 +338,7 @@ fn sample_facts(h: Handle) -> WorkspaceFacts {
                 out_deg: 1,
                 strs: 0,
                 content_hash: None,
+                flags: 0,
             },
             FunctionRow {
                 entry_va: FN_VA,
@@ -350,6 +355,7 @@ fn sample_facts(h: Handle) -> WorkspaceFacts {
                     alg: FnHashAlg::LyseFnHashV1,
                     hash: Sha256::ZERO,
                 }),
+                flags: FN_FLAG_LOOP | FN_FLAG_CRYPTO_CONST | FN_FLAG_RODATA_REF,
             },
             FunctionRow {
                 entry_va: 0x401600,
@@ -366,6 +372,7 @@ fn sample_facts(h: Handle) -> WorkspaceFacts {
                     alg: FnHashAlg::RangeV1,
                     hash: Sha256::digest(b"main"),
                 }),
+                flags: FN_FLAG_SWITCH,
             },
         ],
         imports: vec![ImportRow {
@@ -1055,6 +1062,7 @@ fn inv_clm_3_host_vocabulary_has_no_tier_words() {
         }
     }
     vocab.extend(IDX_FILE_NAMES.iter().map(|s| s.to_string()));
+    vocab.extend(FN_FLAG_LABELS.iter().map(|(_, s)| s.to_string()));
     for s in [FnOrigin::App, FnOrigin::Lib] {
         vocab.push(s.as_str().into());
     }
@@ -1210,10 +1218,10 @@ fn idx_files_are_deterministic_and_exact() {
     let main_hash = &Sha256::digest(b"main").to_hex()[..IDX_FN_HASH_PREFIX_HEX];
     let expected = [
         format!(
-            "# entry_va\tsize\torigin\tname\tsym\tblocks\tin_deg\tout_deg\tstrs\tcontent_hash\n\
-             0x401230\t128\tapp\tparse_header\t{sym}\t5\t0\t2\t1\tfnhash1:000000000000\n\
-             0x401500\t32\tlib\tmemcpy\t-\t1\t1\t1\t0\t-\n\
-             0x401600\t64\tapp\tmain\t{main}\t3\t0\t0\t0\trange1:{main_hash}\n"
+            "# entry_va\tsize\torigin\tname\tsym\tblocks\tin_deg\tout_deg\tstrs\tcontent_hash\ttags\n\
+             0x401230\t128\tapp\tparse_header\t{sym}\t5\t0\t2\t1\tfnhash1:000000000000\tloop,crypto-const,rodata\n\
+             0x401500\t32\tlib\tmemcpy\t-\t1\t1\t1\t0\t-\t-\n\
+             0x401600\t64\tapp\tmain\t{main}\t3\t0\t0\t0\trange1:{main_hash}\tswitch\n"
         ),
         format!("# slot_va\tstub_va\tsym\tname\tcallers\n0x405000\t0x401700\t{imp}\tstrlen\t1\n"),
         format!("# handle\tlen\tencoding\txref_cnt\tfirst_fn\n{h}\t12\tascii\t1\t0x401230\n"),
@@ -1387,6 +1395,82 @@ fn idx_function_name_precedence_is_claim_lib_sym_default() {
         name_of(&f, &ClaimsOverlay::default(), 0x401600),
         "sub_401600"
     );
+}
+
+/// `tags` cell of the `idx/functions.tsv` row for `va`.
+fn tags_of(f: &WorkspaceFacts, va: u64) -> String {
+    let files = render_idx_files(f, &ClaimsOverlay::default()).unwrap();
+    let mut lines = files[0].contents.lines();
+    let header: Vec<&str> = lines.next().unwrap().split('\t').collect();
+    let col = header.iter().position(|c| *c == "tags").unwrap();
+    assert_eq!(col, header.len() - 1, "tags is the last column");
+    let line = lines
+        .find(|l| l.starts_with(&format!("0x{va:x}\t")))
+        .unwrap();
+    let cells: Vec<&str> = line.split('\t').collect();
+    assert_eq!(cells.len(), header.len());
+    cells[col].to_string()
+}
+
+#[test]
+fn idx_functions_tags_decode_fn_flags_to_closed_labels() {
+    let mut f = sample_facts(str_handle(b"x"));
+
+    // Legacy rows (no `fn.flags` column, read as 0) render `-`.
+    f.functions[2].flags = 0;
+    assert_eq!(tags_of(&f, 0x401600), "-");
+
+    // Each bit maps to exactly its label.
+    for (bit, label) in FN_FLAG_LABELS {
+        f.functions[2].flags = bit;
+        assert_eq!(tags_of(&f, 0x401600), label);
+    }
+
+    // Labels are comma-joined in ascending bit order, independent of how the bits were set.
+    f.functions[2].flags = FN_FLAG_RODATA_REF | FN_FLAG_LOOP | FN_FLAG_CRYPTO_CONST;
+    assert_eq!(tags_of(&f, 0x401600), "loop,crypto-const,rodata");
+    f.functions[2].flags = FN_FLAGS_KNOWN;
+    assert_eq!(
+        tags_of(&f, 0x401600),
+        "loop,switch,crypto-isa,crypto-const,bitmix,rodata"
+    );
+    f.functions[2].flags = FN_FLAG_CRYPTO_ISA | FN_FLAG_BITMIX;
+    assert_eq!(tags_of(&f, 0x401600), "crypto-isa,bitmix");
+
+    // Undefined bits never reach the cell: alone they render `-`, mixed they are dropped.
+    f.functions[2].flags = !FN_FLAGS_KNOWN;
+    assert_eq!(tags_of(&f, 0x401600), "-");
+    f.functions[2].flags = !FN_FLAGS_KNOWN | FN_FLAG_SWITCH;
+    assert_eq!(tags_of(&f, 0x401600), "switch");
+}
+
+#[test]
+fn idx_functions_tags_are_closed_vocabulary_for_every_flag_mask() {
+    let allowed: Vec<&str> = FN_FLAG_LABELS.iter().map(|(_, l)| *l).collect();
+    let mut f = sample_facts(str_handle(b"x"));
+    // Every subset of the known bits, plus each subset with all unknown bits set.
+    for mask in 0..=FN_FLAGS_KNOWN {
+        if mask & !FN_FLAGS_KNOWN != 0 {
+            continue;
+        }
+        for extra in [0, !FN_FLAGS_KNOWN] {
+            f.functions[2].flags = mask | extra;
+            let tags = tags_of(&f, 0x401600);
+            if mask == 0 {
+                assert_eq!(tags, "-");
+                continue;
+            }
+            let parts: Vec<&str> = tags.split(',').collect();
+            assert_eq!(parts.len(), mask.count_ones() as usize, "{tags}");
+            for p in &parts {
+                assert!(allowed.contains(p), "{p:?} not a closed flag label");
+            }
+            assert!(
+                tags.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b == b'-' || b == b',')
+            );
+        }
+    }
 }
 
 #[test]

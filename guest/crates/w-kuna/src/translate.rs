@@ -56,7 +56,9 @@ use lyse_proto::hash::sha256;
 use lyse_proto::token::{
     DiagCode, Keyword, Layout, Operator, Punct, Radix, SAFE_TOKENS, Token, lookup_safe_token,
 };
-use lyse_proto::wire::{ErrorCode, T0T1Facts, TypedError};
+use lyse_proto::wire::{
+    ErrorCode, HandleFacts, ImpRecord, StrRecord, SymRecord, T0T1Facts, TypedError,
+};
 
 use crate::json::{self, Json};
 use crate::pool::StderrClass;
@@ -99,17 +101,43 @@ impl HandleIndex {
         Self::default()
     }
 
-    /// Build the index from a `T0T1Result`. Safe-token indexes outside the
-    /// host table are ignored.
+    /// Build the index from a slice's compact [`HandleFacts`] (what the
+    /// supervisor saves for `w-kuna`). Safe-token indexes outside the host
+    /// table are ignored.
+    pub fn from_handle_facts(facts: &HandleFacts) -> Self {
+        Self::from_parts(
+            facts.fn_vas.iter().copied(),
+            &facts.strs,
+            &facts.imps,
+            &facts.syms,
+        )
+    }
+
+    /// Build the index from a full `T0T1Result`. Same result as
+    /// [`HandleIndex::from_handle_facts`] on its projection.
     pub fn from_facts(facts: &T0T1Facts) -> Self {
+        Self::from_parts(
+            facts.fns.iter().map(|f| f.entry_va),
+            &facts.strs,
+            &facts.imps,
+            &facts.syms,
+        )
+    }
+
+    fn from_parts(
+        fn_vas: impl Iterator<Item = u64>,
+        strs: &[StrRecord],
+        imps: &[ImpRecord],
+        syms: &[SymRecord],
+    ) -> Self {
         let mut idx = Self::new();
-        for s in &facts.strs {
+        for s in strs {
             if let Some(va) = s.va {
                 idx.strs_by_va.entry(va).or_insert(s.handle);
             }
             idx.strs_by_hash.entry(s.handle.hash6).or_insert(s.handle);
         }
-        for i in &facts.imps {
+        for i in imps {
             let safe = i.safe_token.filter(|&t| usize::from(t) < SAFE_TOKENS.len());
             let e = ImpEntry {
                 handle: i.handle,
@@ -122,10 +150,10 @@ impl HandleIndex {
             }
             idx.imps_by_hash.entry(i.handle.hash6).or_insert(e);
         }
-        for s in &facts.syms {
+        for s in syms {
             idx.syms_by_hash.entry(s.handle.hash6).or_insert(s.handle);
         }
-        idx.fns.extend(facts.fns.iter().map(|f| f.entry_va));
+        idx.fns.extend(fn_vas);
         idx
     }
 
@@ -1896,6 +1924,7 @@ mod tests {
                 block_count: 1,
                 sym: None,
                 sym_safe_token: None,
+                flags: 0,
             }],
             calls: vec![],
             xrefs: vec![],
@@ -2173,6 +2202,35 @@ mod tests {
     }
 
     #[test]
+    fn handle_facts_index_matches_the_full_facts_index() {
+        let facts = sample_facts();
+        let slice = lyse_proto::id::SliceSha256::digest(b"slice");
+        let full = HandleIndex::from_facts(&facts);
+        let compact = HandleIndex::from_handle_facts(&HandleFacts::from_t0t1(slice, &facts));
+        let probes = |idx: &HandleIndex| {
+            vec![
+                idx.fn_token(0x401200),
+                idx.fn_token(0x401f00),
+                idx.fn_token(0x403000),
+                idx.data_token(0x401200),
+                idx.data_token(0x402010),
+                idx.str_token(b"hello\n", Some(0x402010)),
+                idx.str_token(b"hello\n", None),
+                idx.sym_token("custom_import", None),
+                idx.sym_token("local_helper", None),
+                idx.sym_token("puts", None),
+                idx.sym_token("other", Some(0x1234)),
+            ]
+        };
+        assert_eq!(probes(&compact), probes(&full));
+        assert_eq!(compact.fn_token(0x401200), Token::FnRef(0x401200));
+        assert_eq!(
+            compact.sym_token("local_helper", None),
+            Token::SymRef(facts.syms[0].handle)
+        );
+    }
+
+    #[test]
     fn facts_index_resolves_stubs_and_defined_symbols() {
         let facts = sample_facts();
         let idx = HandleIndex::from_facts(&facts);
@@ -2222,7 +2280,8 @@ mod tests {
         );
         assert!(find_record(&doc, 0x10).is_some());
         assert!(find_record(&doc, 0x30).is_none());
-        let resolve_error = json::parse(br#"{"error": "no function at 0x30", "functions": []}"#).unwrap();
+        let resolve_error =
+            json::parse(br#"{"error": "no function at 0x30", "functions": []}"#).unwrap();
         assert!(find_record(&resolve_error, 0x10).is_none());
     }
 

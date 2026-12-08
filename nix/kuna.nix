@@ -12,11 +12,21 @@
 #                               blob, so an array global keeps its element
 #                               stride (`table[i & 0xf]`, not a byte offset that
 #                               C scales a second time).
+#   kuna-alloc-release          the phase-boundary free-page release
+#                               (`malloc_trim(0)` on glibc) gains its macOS
+#                               counterpart, `malloc_zone_pressure_relief`, in
+#                               the CLI and in the per-function memory limit,
+#                               and the CLI exposes it as
+#                               `kuna_allocrelease::release_free_pages`. The
+#                               static musl build here has neither call, so it
+#                               is unchanged; it serves native builds.
 #   kuna-serve-mode             `kuna serve <binary> [decompile --json flags]`:
 #                               load once, then answer one stdin line of
 #                               addresses with one compact `kuna decompile
 #                               --json` document on stdout. Pipes only: no
-#                               sockets, no exec, no file writes.
+#                               sockets, no exec, no file writes. Releases free
+#                               pages after the load and after every answer
+#                               (needs kuna-alloc-release).
 #
 # Output:
 #   bin/kuna                    the CLI. `kuna decompile --json` and `kuna serve`
@@ -56,9 +66,10 @@ rustPlatform.buildRustPackage (finalAttrs: {
     hash = "sha256-jeR9GcYJiXOkNUzenGvBDtWK9E23Zy1Tw9EZqe/mJZA=";
   };
 
-  # Neither patch touches Cargo.toml or Cargo.lock, so cargoHash is unchanged.
+  # No patch touches Cargo.toml or Cargo.lock, so cargoHash is unchanged.
   patches = [
     ./patches/kuna-dwarf-global-types.patch
+    ./patches/kuna-alloc-release.patch
     ./patches/kuna-serve-mode.patch
   ];
 

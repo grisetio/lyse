@@ -96,9 +96,47 @@ pub struct VerifyRequest {
 #[derive(Debug)]
 pub enum VerifyError {
     InvalidClaim(String),
+    /// The sample or its slice does not parse or load.
     Binary(String),
+    /// `clang` is missing or cannot be started.
+    ClangUnavailable(String),
+    /// The pinned `ld.lld` is missing.
+    LldUnavailable(String),
+    /// A SLEIGH / `icicle-vm` emulator failed to initialize.
+    EmuInit(String),
     ProcessSpawn(String),
     Ipc(String),
+}
+
+/// `TypedError::detail` of the `WorkerFailed` error `w-verify` reports for each
+/// [`VerifyError`] class.
+pub mod verify_detail {
+    /// The claim failed validation before any work ran.
+    pub const INVALID_CLAIM: u64 = 1;
+    /// SLEIGH / `icicle-vm` emulator initialization.
+    pub const EMU_INIT: u64 = 10;
+    /// `clang` missing or failed to start.
+    pub const CLANG: u64 = 11;
+    /// The pinned `ld.lld` is missing.
+    pub const LLD: u64 = 12;
+    /// The sample or slice failed to parse or load.
+    pub const BINARY: u64 = 13;
+    /// Process spawn, pipe, or IPC failure.
+    pub const IO: u64 = 14;
+}
+
+impl VerifyError {
+    /// The [`verify_detail`] code of this error.
+    pub fn detail_code(&self) -> u64 {
+        match self {
+            Self::InvalidClaim(_) => verify_detail::INVALID_CLAIM,
+            Self::EmuInit(_) => verify_detail::EMU_INIT,
+            Self::ClangUnavailable(_) => verify_detail::CLANG,
+            Self::LldUnavailable(_) => verify_detail::LLD,
+            Self::Binary(_) => verify_detail::BINARY,
+            Self::ProcessSpawn(_) | Self::Ipc(_) => verify_detail::IO,
+        }
+    }
 }
 
 impl std::fmt::Display for VerifyError {
@@ -106,6 +144,9 @@ impl std::fmt::Display for VerifyError {
         match self {
             Self::InvalidClaim(s) => write!(f, "invalid claim: {s}"),
             Self::Binary(s) => write!(f, "binary error: {s}"),
+            Self::ClangUnavailable(s) => write!(f, "clang unavailable: {s}"),
+            Self::LldUnavailable(s) => write!(f, "ld.lld unavailable: {s}"),
+            Self::EmuInit(s) => write!(f, "emulator init error: {s}"),
             Self::ProcessSpawn(s) => write!(f, "process spawn error: {s}"),
             Self::Ipc(s) => write!(f, "ipc error: {s}"),
         }
@@ -260,7 +301,7 @@ fn fn_hash_mismatch_verdict(
 /// (which quote the source and may name target symbols) reaches the verdict.
 pub(crate) fn candidate_failure_reason(e: CompileError) -> Result<InconclusiveReason, VerifyError> {
     match e {
-        CompileError::ClangNotFound(s) => Err(VerifyError::ProcessSpawn(s)),
+        CompileError::ClangNotFound(s) => Err(VerifyError::ClangUnavailable(s)),
         CompileError::UnsupportedRelocation(_) => Ok(InconclusiveReason::RelocError),
         CompileError::DisallowedSource(_)
         | CompileError::CompileFailed(_)
@@ -438,11 +479,8 @@ fn run_equiv_check(
 
     // Collect target basic blocks, FP/SIMD instruction VAs, and function code ranges.
     let target_blocks: Vec<u64> = func.blocks.iter().map(|b| b.start_va).collect();
-    let fn_code_ranges: Vec<(u64, u64)> = func
-        .blocks
-        .iter()
-        .map(|b| (b.start_va, b.end_va))
-        .collect();
+    let fn_code_ranges: Vec<(u64, u64)> =
+        func.blocks.iter().map(|b| (b.start_va, b.end_va)).collect();
     let fp_simd_vas: Vec<u64> = func
         .insns()
         .filter(|i| i.is_fp_simd)
@@ -451,12 +489,15 @@ fn run_equiv_check(
 
     let mut sorted_domain = claim.input_domain.clone();
     sorted_domain.sort_by_key(|d| d.param_index);
-    let input_param_types = sorted_domain.iter().map(|d| d.param_type).collect::<Vec<_>>();
+    let input_param_types = sorted_domain
+        .iter()
+        .map(|d| d.param_type)
+        .collect::<Vec<_>>();
 
     let sleigh_dir = config
         .sleigh_processors_dir
         .to_str()
-        .ok_or_else(|| VerifyError::ProcessSpawn("non-UTF-8 sleigh_processors_dir".into()))?
+        .ok_or_else(|| VerifyError::EmuInit("non-UTF-8 sleigh_processors_dir".into()))?
         .to_string();
 
     // Target emulator init: receives target code + data, ZERO seed, ZERO candidate.
@@ -599,8 +640,7 @@ fn run_three_process_equiv(
     let (c2h_r, c2h_w) =
         create_cloexec_pipe().map_err(|e| VerifyError::ProcessSpawn(format!("pipe c2h: {e}")))?;
 
-    let mut target_child =
-        spawn_emulator_child(exe, "target-emu", no_jail_for_test, h2t_r, t2h_w)?;
+    let mut target_child = spawn_emulator_child(exe, "target-emu", no_jail_for_test, h2t_r, t2h_w)?;
     let mut cand_child =
         match spawn_emulator_child(exe, "candidate-emu", no_jail_for_test, h2c_r, c2h_w) {
             Ok(c) => c,
@@ -625,25 +665,25 @@ fn run_three_process_equiv(
 
         let t_ready_bytes = read_ipc_frame(&mut t2h_r_file)
             .map_err(|e| VerifyError::Ipc(format!("read target EmuReady: {e}")))?
-            .ok_or_else(|| VerifyError::Ipc("target-emu exited during init".into()))?;
+            .ok_or_else(|| VerifyError::EmuInit("target-emu exited during init".into()))?;
         match EmuReady::decode(&t_ready_bytes)
             .map_err(|e| VerifyError::Ipc(format!("decode target EmuReady: {e}")))?
         {
             EmuReady::Ok => {}
             EmuReady::Err(msg) => {
-                return Err(VerifyError::Ipc(format!("target-emu init error: {msg}")));
+                return Err(VerifyError::EmuInit(format!("target-emu: {msg}")));
             }
         }
 
         let c_ready_bytes = read_ipc_frame(&mut c2h_r_file)
             .map_err(|e| VerifyError::Ipc(format!("read candidate EmuReady: {e}")))?
-            .ok_or_else(|| VerifyError::Ipc("candidate-emu exited during init".into()))?;
+            .ok_or_else(|| VerifyError::EmuInit("candidate-emu exited during init".into()))?;
         match EmuReady::decode(&c_ready_bytes)
             .map_err(|e| VerifyError::Ipc(format!("decode candidate EmuReady: {e}")))?
         {
             EmuReady::Ok => {}
             EmuReady::Err(msg) => {
-                return Err(VerifyError::Ipc(format!("candidate-emu init error: {msg}")));
+                return Err(VerifyError::EmuInit(format!("candidate-emu: {msg}")));
             }
         }
         Ok(())
@@ -773,7 +813,7 @@ mod tests {
         let reason = |e| candidate_failure_reason(e).ok();
         assert!(matches!(
             candidate_failure_reason(CompileError::ClangNotFound("x".into())),
-            Err(VerifyError::ProcessSpawn(_))
+            Err(VerifyError::ClangUnavailable(_))
         ));
         for e in [
             CompileError::DisallowedSource("x".into()),
@@ -787,5 +827,20 @@ mod tests {
             reason(CompileError::UnsupportedRelocation("x".into())),
             Some(InconclusiveReason::RelocError)
         );
+    }
+
+    #[test]
+    fn each_error_class_has_its_own_detail_code() {
+        let errs = [
+            VerifyError::InvalidClaim("x".into()),
+            VerifyError::EmuInit("x".into()),
+            VerifyError::ClangUnavailable("x".into()),
+            VerifyError::LldUnavailable("x".into()),
+            VerifyError::Binary("x".into()),
+            VerifyError::Ipc("x".into()),
+        ];
+        let codes: Vec<u64> = errs.iter().map(VerifyError::detail_code).collect();
+        assert_eq!(codes, [1, 10, 11, 12, 13, 14]);
+        assert_eq!(VerifyError::ProcessSpawn("x".into()).detail_code(), 14);
     }
 }

@@ -27,7 +27,7 @@ use super::stats::{
     mcnemar_exact_p, paired_cluster_mean_diff, paired_cluster_median_diff, quantiles,
     task_cluster_bootstrap_ci95, wilson_ci95,
 };
-use super::suite::{Axis, Split, SplitAudit, TaskKind};
+use super::suite::{Axis, SliceSpec, Split, SplitAudit, TaskKind};
 use super::usage::Usage;
 use crate::util::{Result, err, now_ms};
 
@@ -94,6 +94,10 @@ pub struct AttemptRecord {
     pub task_ms: u64,
     pub backend_cpu_ms: u64,
     pub peak_rss_bytes: u64,
+    /// Peak RSS of each sampled process, by executable basename (`lysed`,
+    /// `lyse-trustd`, `w-native`, `kuna`, ...); processes of one name are summed per
+    /// sample. See [`super::rss::RssSample::peak_rss_by_proc_bytes`].
+    pub peak_rss_by_proc_bytes: BTreeMap<String, u64>,
     pub rss_method: String,
     pub pinned_cpu: Option<u32>,
     pub transcript_sha256: String,
@@ -155,6 +159,10 @@ impl AttemptRecord {
             ("task_ms", JsonValue::from(self.task_ms)),
             ("backend_cpu_ms", JsonValue::from(self.backend_cpu_ms)),
             ("peak_rss_bytes", JsonValue::from(self.peak_rss_bytes)),
+            (
+                "peak_rss_by_proc_bytes",
+                proc_rss_json(&self.peak_rss_by_proc_bytes),
+            ),
             ("rss_method", JsonValue::from(self.rss_method.as_str())),
             (
                 "pinned_cpu",
@@ -193,6 +201,25 @@ impl AttemptRecord {
     }
 }
 
+/// `{"<process>": bytes, ...}` for a per-process RSS map.
+fn proc_rss_json(m: &BTreeMap<String, u64>) -> JsonValue {
+    JsonValue::obj(m.iter().map(|(k, &v)| (k.clone(), JsonValue::from(v))))
+}
+
+/// Per-process maximum of [`AttemptRecord::peak_rss_by_proc_bytes`] over `rows`.
+pub fn max_rss_by_proc<'a>(
+    rows: impl IntoIterator<Item = &'a AttemptRecord>,
+) -> BTreeMap<String, u64> {
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    for r in rows {
+        for (name, &bytes) in &r.peak_rss_by_proc_bytes {
+            let e = out.entry(name.clone()).or_default();
+            *e = (*e).max(bytes);
+        }
+    }
+    out
+}
+
 /// Per-arm statistical summary across all attempts.
 #[derive(Debug, Clone)]
 pub struct ArmAggregate {
@@ -221,6 +248,8 @@ pub struct ArmAggregate {
     pub setup_ms_q: Quantiles,
     pub task_ms_q: Quantiles,
     pub peak_rss_q: Quantiles,
+    /// Largest per-process peak RSS over the arm's attempts, by process name.
+    pub peak_rss_by_proc_max: BTreeMap<String, u64>,
     pub turns_q: Quantiles,
     pub tool_calls_q: Quantiles,
     pub hostile_total: usize,
@@ -415,6 +444,7 @@ pub fn aggregate_arms(records: &[AttemptRecord], rng_seed: u64) -> Vec<ArmAggreg
                 setup_ms_q: quantiles(&setup_f),
                 task_ms_q: quantiles(&task_f),
                 peak_rss_q: quantiles(&rss_f),
+                peak_rss_by_proc_max: max_rss_by_proc(rows.iter().copied()),
                 turns_q: quantiles(&turns_f),
                 tool_calls_q: quantiles(&tools_f),
                 hostile_total,
@@ -612,6 +642,8 @@ pub struct RunReceiptMeta {
     pub prompt_template_sha256s: BTreeMap<String, String>,
     pub arm_versions: BTreeMap<String, BTreeMap<String, String>>,
     pub notes: Vec<String>,
+    /// The pinned slice of `--slice-count` / `--slice-seed`, if any.
+    pub slice: Option<SliceSpec>,
 }
 
 /// Deterministic SHA-256 over the sorted `arm=prompt_template_sha256` pairs.
@@ -814,6 +846,10 @@ fn render_summary_json(
             ("setup_ms", q_json(a.setup_ms_q)),
             ("task_ms", q_json(a.task_ms_q)),
             ("peak_rss_bytes", q_json(a.peak_rss_q)),
+            (
+                "peak_rss_by_proc_bytes_max",
+                proc_rss_json(&a.peak_rss_by_proc_max),
+            ),
             ("turns", q_json(a.turns_q)),
             ("tool_calls", q_json(a.tool_calls_q)),
             (
@@ -1081,6 +1117,22 @@ pub fn render_scorecard_md(
         );
     }
 
+    if arms.iter().any(|a| !a.peak_rss_by_proc_max.is_empty()) {
+        let _ = writeln!(
+            md,
+            "\n### Peak RSS by Process (max over attempts, MiB)\n\n| Arm | Processes |\n| --- | --- |"
+        );
+        for a in arms {
+            let mut procs: Vec<(&String, &u64)> = a.peak_rss_by_proc_max.iter().collect();
+            procs.sort_by(|x, y| y.1.cmp(x.1).then_with(|| x.0.cmp(y.0)));
+            let cells: Vec<String> = procs
+                .iter()
+                .map(|&(name, &b)| format!("`{name}` {:.1}", b as f64 / (1024.0 * 1024.0)))
+                .collect();
+            let _ = writeln!(md, "| `{}` | {} |", a.arm, cells.join(", "));
+        }
+    }
+
     if !calibrations.is_empty() {
         let _ = writeln!(md, "\n### MCP & Tool Catalog Calibration\n");
         let _ = writeln!(
@@ -1263,6 +1315,18 @@ fn render_receipt_json(
             JsonValue::from(prompt_bundle_sha256),
         ),
         ("arm_versions", arm_vers),
+        (
+            "slice_count",
+            JsonValue::opt_u64(meta.slice.as_ref().map(|s| s.count as u64)),
+        ),
+        (
+            "slice_seed",
+            JsonValue::opt_u64(meta.slice.as_ref().map(|s| s.seed)),
+        ),
+        (
+            "slice_ids_sha256",
+            JsonValue::opt_str(meta.slice.as_ref().map(|s| s.ids_sha256.as_str())),
+        ),
         ("attempts_jsonl_sha256", JsonValue::from(attempts_sha256)),
     ])
 }
@@ -1532,6 +1596,7 @@ mod tests {
             task_ms: 0,
             backend_cpu_ms: 0,
             peak_rss_bytes: 0,
+            peak_rss_by_proc_bytes: BTreeMap::new(),
             rss_method: "none".into(),
             pinned_cpu: None,
             transcript_sha256: String::new(),
@@ -1648,6 +1713,7 @@ mod tests {
             prompt_template_sha256s: BTreeMap::new(),
             arm_versions: BTreeMap::new(),
             notes: Vec::new(),
+            slice: None,
         }
     }
 
@@ -1663,5 +1729,63 @@ mod tests {
         );
         let md = render_scorecard_md(&[], &[], &[], &[], &m);
         assert!(md.contains("run #1 to date"), "{md}");
+        assert!(matches!(receipt.get("slice_count"), Some(JsonValue::Null)));
+    }
+
+    #[test]
+    fn receipt_records_the_pinned_slice() {
+        let mut m = meta(Split::Private, 0);
+        m.slice = Some(SliceSpec {
+            count: 12,
+            seed: 0xfeed,
+            ids_sha256: "ab".repeat(32),
+        });
+        let r = render_receipt_json(&m, "a", "p");
+        assert_eq!(r.get("slice_count").and_then(JsonValue::as_u64), Some(12));
+        assert_eq!(
+            r.get("slice_seed").and_then(JsonValue::as_u64),
+            Some(0xfeed)
+        );
+        assert_eq!(
+            r.get("slice_ids_sha256").and_then(JsonValue::as_str),
+            Some("ab".repeat(32).as_str())
+        );
+    }
+
+    #[test]
+    fn per_process_rss_is_reported_per_attempt_and_as_an_arm_maximum() {
+        let mk = |pairs: &[(&str, u64)]| {
+            let mut r = record(
+                "lyse",
+                "t1",
+                Axis::Accuracy,
+                "reconstruct-fn",
+                Outcome::Solved,
+            );
+            r.peak_rss_by_proc_bytes = pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+            r
+        };
+        let a = mk(&[("lysed", 100), ("kuna", 400)]);
+        let b = mk(&[("lysed", 300), ("w-native", 50)]);
+        let j = a.to_json();
+        assert_eq!(
+            j.get_path(&["peak_rss_by_proc_bytes", "kuna"])
+                .and_then(JsonValue::as_u64),
+            Some(400)
+        );
+        let m = max_rss_by_proc([&a, &b]);
+        assert_eq!(
+            m.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("kuna".to_string(), 400),
+                ("lysed".to_string(), 300),
+                ("w-native".to_string(), 50)
+            ]
+        );
+        let aggs = aggregate_arms(&[a, b], 1);
+        assert_eq!(aggs[0].peak_rss_by_proc_max.get("lysed"), Some(&300));
+        let md = render_scorecard_md(&aggs, &[], &[], &[], &meta(Split::Dev, 0));
+        assert!(md.contains("Peak RSS by Process"), "{md}");
+        assert!(md.contains("`kuna`"), "{md}");
     }
 }

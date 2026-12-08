@@ -214,7 +214,12 @@ pub fn execute(
         );
     } else if row_count == 0 {
         let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("name") || lower.contains("like") || lower.contains("str") {
+        if let Some(needle) = fn_name_needle(trimmed) {
+            let _ = writeln!(
+                io::stderr(),
+                "# 0 rows: binary symbols are redacted as sym@ handles; inspect directly via: lyse view --match {needle} --c --wait"
+            );
+        } else if lower.contains("name") || lower.contains("like") || lower.contains("str") {
             let _ = writeln!(
                 io::stderr(),
                 "# 0 rows: binary symbols and strings are redacted as sym@/str@ handles (fn.name is sub_<va>); search framed text via: lyse view idx/functions.tsv --match <name> (or --deref-syms) | lyse view idx/strings.tsv --match <text>"
@@ -222,6 +227,33 @@ pub fn execute(
         }
     }
     Ok(ExitCode::Success)
+}
+
+/// For a query on `fn` that filters by `name`, the first SQL string literal with `%`
+/// wildcards removed, when it is a plain identifier-like needle safe to echo in a
+/// command hint. The literal is the agent's own query text, never target data.
+fn fn_name_needle(sql: &str) -> Option<String> {
+    let lower = sql.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let on_fn = words
+        .windows(2)
+        .any(|w| matches!(w[0], "from" | "join") && w[1] == "fn");
+    if !on_fn || !words.contains(&"name") {
+        return None;
+    }
+    let mut literals = sql.split('\'').skip(1).step_by(2);
+    let lit = literals.next()?;
+    let needle: String = lit.chars().filter(|&c| c != '%').collect();
+    let safe = !needle.is_empty()
+        && !needle.starts_with('-')
+        && needle.len() <= 64
+        && needle
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b':' | b'@'));
+    safe.then_some(needle)
 }
 
 fn append_tsv_cell(dst: &mut String, val: ValueRef<'_>) {
@@ -376,4 +408,40 @@ fn map_sql_err(err: SqlError) -> CliError {
 
 fn io_err(e: io::Error) -> CliError {
     CliError::internal(format!("E_INTERNAL: stdout write failed: {}", e.kind()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fn_name_needle;
+
+    #[test]
+    fn fn_name_needle_strips_wildcards_and_needs_fn_and_name() {
+        assert_eq!(
+            fn_name_needle("SELECT entry_va FROM fn WHERE name LIKE '%decrypt%'").as_deref(),
+            Some("decrypt")
+        );
+        assert_eq!(
+            fn_name_needle("select * from fn f where f.name = 'main'").as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            fn_name_needle("SELECT c.* FROM call c JOIN fn ON fn.entry_va = c.callee_va WHERE fn.name LIKE 'aes_%'")
+                .as_deref(),
+            Some("aes_")
+        );
+        // Not on `fn`, no `name`, no literal, only wildcards, or unsafe to echo.
+        assert_eq!(fn_name_needle("SELECT * FROM str WHERE name = 'x'"), None);
+        assert_eq!(fn_name_needle("SELECT * FROM fn WHERE size > 10"), None);
+        assert_eq!(fn_name_needle("SELECT name FROM fn"), None);
+        assert_eq!(
+            fn_name_needle("SELECT * FROM fn WHERE name LIKE '%%'"),
+            None
+        );
+        assert_eq!(
+            fn_name_needle("SELECT * FROM fn WHERE name LIKE '%a b%'"),
+            None
+        );
+        assert_eq!(fn_name_needle("SELECT * FROM fn WHERE name = '-x'"), None);
+        assert_eq!(fn_name_needle("SELECT * FROM fnx WHERE name = 'x'"), None);
+    }
 }

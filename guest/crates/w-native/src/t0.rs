@@ -83,7 +83,10 @@ fn name_location(slice_bytes: &[u8], name: &[u8]) -> Option<(u64, u32)> {
     if name.is_empty() {
         return None;
     }
-    let start = name.as_ptr().addr().checked_sub(slice_bytes.as_ptr().addr())?;
+    let start = name
+        .as_ptr()
+        .addr()
+        .checked_sub(slice_bytes.as_ptr().addr())?;
     let end = start.checked_add(name.len())?;
     let len = u32::try_from(name.len()).ok()?;
     (slice_bytes.get(start..end)? == name).then_some((start as u64, len))
@@ -91,7 +94,12 @@ fn name_location(slice_bytes: &[u8], name: &[u8]) -> Option<(u64, u32)> {
 
 /// Keep `(file_off, byte_len)` only if the slice bytes there hash to `handle` (so
 /// `lyse view` re-verification of the handle always succeeds); otherwise `(0, 0)`.
-fn verified_location(slice_bytes: &[u8], handle: Handle, file_off: u64, byte_len: u32) -> (u64, u32) {
+fn verified_location(
+    slice_bytes: &[u8],
+    handle: Handle,
+    file_off: u64,
+    byte_len: u32,
+) -> (u64, u32) {
     if byte_len == 0 {
         return (0, 0);
     }
@@ -163,7 +171,9 @@ struct SymTable {
 
 impl SymTable {
     fn push(&mut self, va: u64, meta: &RedactedSymMeta) {
-        if !meta.is_backed() || self.out.len() >= MAX_SYMS_PER_SLICE || !self.seen.insert(meta.handle)
+        if !meta.is_backed()
+            || self.out.len() >= MAX_SYMS_PER_SLICE
+            || !self.seen.insert(meta.handle)
         {
             return;
         }
@@ -1314,7 +1324,13 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
             break;
         }
         let meta = match imp.name {
-            Ok(name) => sym_meta(slice_bytes, HandleLoc::Va(imp.slot_va), name, true, &demangler),
+            Ok(name) => sym_meta(
+                slice_bytes,
+                HandleLoc::Va(imp.slot_va),
+                name,
+                true,
+                &demangler,
+            ),
             // An ordinal has no name bytes in the file: its handle stays unbacked.
             Err(ord) => RedactedSymMeta {
                 handle: canonical_sym_handle(HandleLoc::Va(imp.slot_va), &ord.to_le_bytes()),

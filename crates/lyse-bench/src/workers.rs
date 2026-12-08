@@ -219,6 +219,7 @@ pub fn fallback_facts(bytes: &[u8]) -> SliceFacts {
             block_count: 1,
             sym: None,
             sym_safe_token: None,
+            flags: 0,
         }],
         calls: Vec::new(),
         xrefs: Vec::new(),

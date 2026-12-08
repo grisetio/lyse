@@ -35,9 +35,7 @@ use lyse_proto::id::Sha256;
 
 pub use oracle::elf_symbol;
 
-use crate::util::{
-    Result, TempDir, discover_bin, err, hex, now_ms, random_bytes, repo_root, which,
-};
+use crate::util::{Result, TempDir, err, hex, now_ms, random_bytes, repo_root, which};
 use anon::{scrub_transcript, sha256_hex, write_scrubbed_gzip};
 use arms::{Arm, ArmInvocationEnv, ArmManifest, ArmSpec, run_arm_setup, run_arm_teardown};
 use driver::{
@@ -52,8 +50,9 @@ use report::{
 use rss::{RssSample, RssSampler, default_rss_method};
 use stack::{LyseStack, StackConfig, TrustMode, run_capture_pg};
 use suite::{
-    BUILTIN_TASKS, EvalTask, Split, Suite, TaskKind, append_holdout_run_log, builtin_suite,
-    discover_private_suite, enforce_split_rules, load_suite, resolve_binary,
+    BUILTIN_TASKS, EvalTask, SliceSpec, Split, Suite, TaskKind, append_holdout_run_log,
+    builtin_suite, discover_private_suite, enforce_split_rules, load_suite, resolve_binary,
+    select_slice,
 };
 use usage::Usage;
 
@@ -67,6 +66,11 @@ USAGE:
     --suite <TOML>          evaluation suite TOML (default: built-in 8-task dev suite)
     --split <SPLIT>         dev | public-holdout | private
     --task <ID>             filter to specific task ID (repeatable)
+    --slice-count <N>       run a pinned slice of N tasks, stratified one per task kind in
+                            round-robin order; the same seed always selects the same tasks.
+                            Private task IDs are never printed; receipt.json records
+                            slice_count, slice_seed and slice_ids_sha256. Not with --task.
+    --slice-seed <U64>      seed of the slice selection (default: --rng-seed)
     --skip-missing-external skip tasks whose $LYSE_EVAL_EXT_DIR binaries do not resolve
                             (listed in the run notes) instead of stopping at the first one
     --private-dir <DIR>     directory or file for --split private (else $LYSE_EVAL_PRIVATE_SUITE)
@@ -95,9 +99,15 @@ USAGE:
     --w-native <BIN>        Zone 2A native worker (else $LYSE_W_NATIVE, target dirs, PATH)
     --sleigh-dir <DIR>      SLEIGH processor specs (else $LYSE_SLEIGH_DIR, /tmp/lyse-sleigh-specs,
                             $GHIDRA_INSTALL_DIR, /nix/store/*-ghidra-sleigh-specs-*)
-    --clang <BIN>           C compiler (default /usr/bin/clang or clang on PATH)
-    --lld <BIN>             ELF linker for w-verify scoring (else $LYSE_LLD, ld.lld on PATH,
-                            beside clang, /nix/store/*-lld-*/bin/ld.lld)
+    --clang <BIN>           host C compiler for the reference runner and builtin targets
+                            (default /usr/bin/clang or clang on PATH)
+    --verify-clang <BIN>    freestanding x86-64 ELF clang for w-verify (else $LYSE_VERIFY_CLANG,
+                            /nix/store/*-verify-toolchain*/bin/clang, the newest unwrapped
+                            /nix/store/*-clang-<version>/bin/clang, clang on PATH); must pass a
+                            --target=x86_64-unknown-linux-gnu -ffreestanding -nostdinc -c probe
+    --lld <BIN>             ELF linker for w-verify (else $LYSE_VERIFY_LLD, $LYSE_LLD,
+                            /nix/store/*-verify-toolchain*/bin/ld.lld, ld.lld on PATH, beside
+                            clang, /nix/store/*-lld-*/bin/ld.lld; host executables only)
 
   Output & Backwards Compatibility:
     --out <DIR|JSON>        output bundle directory (or legacy .json path in --mode dry-run/live)
@@ -288,8 +298,43 @@ struct Opts {
     w_native: Option<PathBuf>,
     sleigh: Option<PathBuf>,
     clang: PathBuf,
+    verify_clang: Option<PathBuf>,
     lld: Option<PathBuf>,
+    /// Resolved once per run by [`resolve_verify_toolchain`].
+    toolchain: VerifyToolchain,
+    slice_count: Option<usize>,
+    slice_seed: Option<u64>,
     keep: bool,
+}
+
+/// The `w-verify` toolchain of a run: a freestanding x86-64 ELF `clang` and a
+/// host-runnable `ld.lld`, shared by the scorer and the live stack.
+#[derive(Debug, Clone, Default)]
+struct VerifyToolchain {
+    clang: Option<PathBuf>,
+    lld: Option<PathBuf>,
+}
+
+/// Resolve [`VerifyToolchain`] (`--verify-clang`, `--lld`, then discovery); a missing
+/// part is explained in `notes`.
+fn resolve_verify_toolchain(o: &Opts, notes: &mut Vec<String>) -> VerifyToolchain {
+    let clang = match stack::discover_verify_clang(o.verify_clang.as_deref()) {
+        Ok(c) => Some(c.path),
+        Err(e) => {
+            notes.push(format!("verify clang unavailable: {e}"));
+            None
+        }
+    };
+    let lld = stack::discover_lld(o.lld.as_deref(), clang.as_deref().unwrap_or(&o.clang));
+    VerifyToolchain { clang, lld }
+}
+
+/// Parse a u64 given in decimal or `0x` hex.
+fn parse_u64_dec_or_hex(s: &str) -> Option<u64> {
+    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u64::from_str_radix(h, 16).ok(),
+        None => s.parse().ok(),
+    }
 }
 
 pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
@@ -326,7 +371,11 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
         w_native: None,
         sleigh: None,
         clang: default_clang,
+        verify_clang: None,
         lld: None,
+        toolchain: VerifyToolchain::default(),
+        slice_count: None,
+        slice_seed: None,
         keep: false,
     };
 
@@ -352,15 +401,23 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
                 }
             }
             Long("rng-seed") => {
-                let s = val(args)?;
-                o.rng_seed = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
-                {
-                    u64::from_str_radix(h, 16)
-                        .map_err(|_| err("--rng-seed requires a u64 (decimal or 0x hex)"))?
-                } else {
-                    s.parse()
-                        .map_err(|_| err("--rng-seed requires a u64 (decimal or 0x hex)"))?
-                };
+                o.rng_seed = parse_u64_dec_or_hex(&val(args)?)
+                    .ok_or_else(|| err("--rng-seed requires a u64 (decimal or 0x hex)"))?;
+            }
+            Long("slice-count") => {
+                let n: usize = val(args)?
+                    .parse()
+                    .map_err(|_| err("--slice-count requires a positive integer"))?;
+                if n == 0 {
+                    return Err(err("--slice-count must be >= 1"));
+                }
+                o.slice_count = Some(n);
+            }
+            Long("slice-seed") => {
+                o.slice_seed = Some(
+                    parse_u64_dec_or_hex(&val(args)?)
+                        .ok_or_else(|| err("--slice-seed requires a u64 (decimal or 0x hex)"))?,
+                );
             }
             Long("max-turns") => {
                 o.max_turns = val(args)?
@@ -415,6 +472,7 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
             Long("w-native") => o.w_native = Some(val(args)?.into()),
             Long("sleigh-dir") => o.sleigh = Some(val(args)?.into()),
             Long("clang") => o.clang = val(args)?.into(),
+            Long("verify-clang") => o.verify_clang = Some(val(args)?.into()),
             Long("lld") => o.lld = Some(val(args)?.into()),
             Long("keep") => o.keep = true,
             Long("help") | Short('h') => {
@@ -435,50 +493,53 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
     if !o.clang.exists() {
         return Err(err(format!("clang not found at {}", o.clang.display())));
     }
+    if o.slice_seed.is_some() && o.slice_count.is_none() {
+        return Err(err("--slice-seed requires --slice-count"));
+    }
+    if o.slice_count.is_some() && !o.task_filter.is_empty() {
+        return Err(err(
+            "--slice-count selects its own tasks; it cannot be combined with --task",
+        ));
+    }
 
     // Legacy 1-phase `--mode live` without `--driver` and without `--suite`.
     if o.mode.as_deref() == Some("live") && o.driver.is_none() && o.suite.is_none() {
-        return run_legacy_live(&o);
+        return run_legacy_live(o);
     }
 
     run_pipeline(o)
 }
 
+/// The `w-verify` equivalence scorer, or `None` (with a note) when a part is missing.
+/// `w-verify` and `w-native` are found like the live stack finds them
+/// ([`stack::discover_eval_bin`]), so `guest/target/eval/release` always wins over a
+/// stale `guest/target/release` build.
 fn build_verify_scorer(o: &Opts, notes: &mut Vec<String>) -> Option<VerifyScorer> {
-    match (
-        discover_bin(o.w_verify.as_deref(), "LYSE_W_VERIFY", "w-verify"),
-        discover_bin(o.w_native.as_deref(), "LYSE_W_NATIVE", "w-native"),
-        stack::discover_lld(o.lld.as_deref(), &o.clang),
-    ) {
-        (Some(w_verify), Some(w_native), Some(lld)) => {
-            let sleigh = stack::discover_sleigh_dir(o.sleigh.as_deref())
-                .unwrap_or_else(|| PathBuf::from(stack::LEGACY_SLEIGH_DIR));
-            if sleigh.is_dir() {
-                Some(VerifyScorer {
-                    w_verify,
-                    w_native,
-                    sleigh,
-                    clang: o.clang.clone(),
-                    lld,
-                })
-            } else {
-                notes.push(format!(
-                    "SLEIGH specs not found at {}: reference runner only for reconstruct-equiv",
-                    sleigh.display()
-                ));
-                None
-            }
-        }
-        (wv, wn, l) => {
-            notes.push(format!(
-                "w-verify scoring unavailable (w-verify {}, w-native {}, ld.lld {}): reference runner only",
-                if wv.is_some() { "found" } else { "missing" },
-                if wn.is_some() { "found" } else { "missing" },
-                if l.is_some() { "found" } else { "missing" }
-            ));
-            None
-        }
+    let w_verify = stack::discover_eval_bin(o.w_verify.as_deref(), "LYSE_W_VERIFY", "w-verify");
+    let w_native = stack::discover_eval_bin(o.w_native.as_deref(), "LYSE_W_NATIVE", "w-native");
+    let VerifyToolchain { clang, lld } = o.toolchain.clone();
+    let (Some(w_verify), Some(w_native), Some(clang), Some(lld)) = (w_verify, w_native, clang, lld)
+    else {
+        let found = |b: bool| if b { "found" } else { "missing" };
+        notes.push(format!(
+            "w-verify scoring unavailable (w-verify {}, w-native {}, verify clang {}, ld.lld {}): reference runner only",
+            found(stack::discover_eval_bin(o.w_verify.as_deref(), "LYSE_W_VERIFY", "w-verify").is_some()),
+            found(stack::discover_eval_bin(o.w_native.as_deref(), "LYSE_W_NATIVE", "w-native").is_some()),
+            found(o.toolchain.clang.is_some()),
+            found(o.toolchain.lld.is_some()),
+        ));
+        return None;
+    };
+    let sleigh = stack::discover_sleigh_dir(o.sleigh.as_deref())
+        .unwrap_or_else(|| PathBuf::from(stack::LEGACY_SLEIGH_DIR));
+    if !stack::is_sleigh_processors_dir(&sleigh) {
+        notes.push(format!(
+            "SLEIGH specs not found at {} (no x86/data/languages/x86.ldefs): reference runner only for reconstruct-equiv",
+            sleigh.display()
+        ));
+        return None;
     }
+    Some(VerifyScorer::new(w_verify, w_native, sleigh, clang, lld))
 }
 
 /// Load suite based on `--suite` / `--split` / `--private-dir`.
@@ -519,6 +580,35 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
     }
     let legacy_dry_run = o.driver.is_none() && o.suite.is_none() && suite.split == Split::Dev;
     let split_audit = enforce_split_rules(&suite, o.split, o.seeds, o.allow_dirty, &repo)?;
+
+    // A pinned slice is chosen from the whole suite before any environment-dependent
+    // skip, so the same (suite, count, seed) always names the same tasks.
+    let slice: Option<SliceSpec> = match o.slice_count {
+        Some(count) => {
+            let seed = o.slice_seed.unwrap_or(o.rng_seed);
+            let spec = select_slice(&mut suite.tasks, count, seed)?;
+            if suite.split == Split::Private {
+                println!(
+                    "eval: pinned slice of {} task(s), seed {seed}, ids sha256 {} (private ids withheld)",
+                    spec.count, spec.ids_sha256
+                );
+            } else {
+                println!(
+                    "eval: pinned slice of {} task(s), seed {seed}, ids sha256 {}: {}",
+                    spec.count,
+                    spec.ids_sha256,
+                    suite
+                        .tasks
+                        .iter()
+                        .map(|t| t.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            Some(spec)
+        }
+        None => None,
+    };
 
     if !o.task_filter.is_empty() {
         suite
@@ -586,6 +676,7 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         setup_ms_max: o.setup_ms_max,
     };
 
+    o.toolchain = resolve_verify_toolchain(&o, &mut notes);
     let verify_scorer = build_verify_scorer(&o, &mut notes);
     let driver_version = detect_driver_version(driver);
     let run_id = format!(
@@ -620,6 +711,14 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
     let bundle_dir: Option<PathBuf> = if legacy_json_out { None } else { o.out.clone() };
 
     let mut binary_sha256s: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(vs) = &verify_scorer {
+        for (name, path) in [("verify-clang", &vs.clang), ("verify-lld", &vs.lld)] {
+            binary_sha256s.insert(
+                name.to_string(),
+                file_sha256(path).unwrap_or_else(|| "missing".into()),
+            );
+        }
+    }
     let mut prompt_template_sha256s: BTreeMap<String, String> = BTreeMap::new();
     let mut arm_versions: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut calibrations: Vec<CalibrationRecord> = Vec::new();
@@ -765,7 +864,7 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
                 println!(
                     "  seed={seed} {:<10} {:<14} {:<10} score={:.2} charged_tok={:>7} setup={:>5}ms task={:>6}ms [{}] {}",
                     rec.arm,
-                    rec.task_id,
+                    display_task_id(suite.split, &rec.task_id),
                     rec.outcome.as_str(),
                     rec.score,
                     rec.charged_tokens,
@@ -863,6 +962,7 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
             prompt_template_sha256s,
             arm_versions,
             notes,
+            slice,
         };
         let (receipt_sha, prompt_bundle_sha) = write_report_bundle(
             out_dir,
@@ -1412,6 +1512,7 @@ fn execute_attempt(
         task_ms,
         backend_cpu_ms: rss_sample.backend_cpu_ms,
         peak_rss_bytes: rss_sample.peak_rss_bytes,
+        peak_rss_by_proc_bytes: rss_sample.peak_rss_by_proc_bytes,
         rss_method: rss_sample.rss_method.to_string(),
         pinned_cpu: rss_sample.pinned_cpu,
         transcript_sha256,
@@ -1421,6 +1522,16 @@ fn execute_attempt(
         transfer: xfer_obs,
         export_answer: export_answer_for_split(suite.split, driver_run.parsed.final_text),
     })
+}
+
+/// The task id as printed on the console: on the private split only a short hash
+/// (`private-<12 hex of SHA-256(id)>`), so private task ids never reach a log.
+fn display_task_id(split: Split, id: &str) -> String {
+    if split == Split::Private {
+        format!("private-{}", &Sha256::digest(id.as_bytes()).to_hex()[..12])
+    } else {
+        id.to_string()
+    }
 }
 
 /// Clear raw export answers for both `Split::Private` and `Split::PublicHoldout`
@@ -1548,6 +1659,8 @@ fn maybe_start_lyse_stack(
         o.w_native.as_deref(),
         o.w_verify.as_deref(),
         o.sleigh.as_deref(),
+        o.toolchain.clang.clone(),
+        o.toolchain.lld.clone(),
         o.pin_cpu,
         o.keep,
     )?;
@@ -1605,6 +1718,7 @@ fn setup_failed_record(
         task_ms: 0,
         backend_cpu_ms: 0,
         peak_rss_bytes: 0,
+        peak_rss_by_proc_bytes: BTreeMap::new(),
         rss_method: default_rss_method().into(),
         pinned_cpu: None,
         transcript_sha256: Sha256::digest(b"").to_hex(),
@@ -1631,7 +1745,7 @@ fn is_inside_dir(path: &Path, root: &Path) -> bool {
 
 /// Legacy 1-phase `--mode live --arm lyse=<CMD> --arm <baseline>=<CMD>...`: each arm command
 /// reads the task JSON on stdin and prints its answer on the built-in suite.
-fn run_legacy_live(o: &Opts) -> Result<i32> {
+fn run_legacy_live(mut o: Opts) -> Result<i32> {
     if !o.arms.iter().any(|a| a.arm.as_str() == "lyse") {
         return Err(err("live mode needs --arm lyse=<CMD>"));
     }
@@ -1645,6 +1759,8 @@ fn run_legacy_live(o: &Opts) -> Result<i32> {
         tmp.keep();
     }
     let mut notes = Vec::new();
+    o.toolchain = resolve_verify_toolchain(&o, &mut notes);
+    let o = &o;
     let verify_scorer = build_verify_scorer(o, &mut notes);
     let suite = builtin_suite();
     let mut records = Vec::new();
@@ -1774,6 +1890,7 @@ fn run_legacy_live(o: &Opts) -> Result<i32> {
                 task_ms: latency_ms,
                 backend_cpu_ms: 0,
                 peak_rss_bytes: 0,
+                peak_rss_by_proc_bytes: BTreeMap::new(),
                 rss_method: default_rss_method().into(),
                 pinned_cpu: None,
                 transcript_sha256: sha256_hex(cand_text.as_bytes()),
@@ -1825,6 +1942,140 @@ mod tests {
                 assert!(c.contains(t.func), "{a}/{}", t.id);
             }
         }
+    }
+
+    /// One-constant mutants of the hard-dev references (`tests/eval/suites/hard-dev.toml`):
+    /// `(task id, original, replacement)`.
+    const HARD_DEV_MUTANTS: [(&str, &str, &str); 4] = [
+        ("hard-sbox-feistel", "0x9, 0x0, 0xa", "0x9, 0x0, 0xb"),
+        (
+            "hard-switch-crc",
+            "state ^= byte >> 2;",
+            "state ^= byte >> 3;",
+        ),
+        ("hard-large-dispatch", "r2 ^= r2 >> 29;", "r2 ^= r2 >> 28;"),
+        ("hard-cross-version-diff", "0x0f0f0f0fULL", "0x00ff00ffULL"),
+    ];
+
+    fn hard_dev_tasks() -> Vec<EvalTask> {
+        load_suite(&repo_root().join("tests/eval/suites/hard-dev.toml"))
+            .unwrap()
+            .tasks
+    }
+
+    /// The hard-dev reference sources pass the reference runner against themselves,
+    /// and a one-constant mutant of each fails it (ground truth for the oracle).
+    #[test]
+    fn hard_dev_references_pass_their_oracle_and_mutants_fail() {
+        let clang = if Path::new("/usr/bin/clang").exists() {
+            PathBuf::from("/usr/bin/clang")
+        } else if let Some(p) = which("clang") {
+            p
+        } else {
+            return;
+        };
+        let dir = TempDir::new("eval-hard-dev").unwrap();
+        for t in hard_dev_tasks() {
+            let (ok, d) = reference_score_src(
+                &clang,
+                &dir.path().join(&t.id).join("truth"),
+                &t.function,
+                t.arity,
+                &t.expected,
+                &t.expected,
+            )
+            .unwrap();
+            assert!(ok, "{}: {d}", t.id);
+            let (_, from, to) = HARD_DEV_MUTANTS.iter().find(|m| m.0 == t.id).unwrap();
+            assert!(t.expected.contains(from), "{}: no {from:?}", t.id);
+            let mutant = t.expected.replacen(from, to, 1);
+            let (ok, d) = reference_score_src(
+                &clang,
+                &dir.path().join(&t.id).join("mutant"),
+                &t.function,
+                t.arity,
+                &t.expected,
+                &mutant,
+            )
+            .unwrap();
+            assert!(!ok, "{}: mutant passed: {d}", t.id);
+        }
+    }
+
+    /// The same ground truth through `w-verify` equivalence over x86-64 ELFs built by the
+    /// discovered verify toolchain: no reference fails and no mutant passes; the two
+    /// call-free targets get definite verdicts.
+    #[test]
+    #[ignore = "needs `just eval-build` (w-verify, w-native), SLEIGH specs, and an x86-64 clang + ld.lld"]
+    fn hard_dev_references_pass_w_verify_and_mutants_fail() {
+        let clang = stack::discover_verify_clang(None).unwrap().path;
+        let lld = stack::discover_lld(None, &clang).unwrap();
+        let w_verify = stack::discover_eval_bin(None, "LYSE_W_VERIFY", "w-verify").unwrap();
+        let w_native = stack::discover_eval_bin(None, "LYSE_W_NATIVE", "w-native").unwrap();
+        let sleigh = stack::discover_sleigh_dir(None).unwrap();
+        assert!(stack::is_sleigh_processors_dir(&sleigh));
+        let vs = VerifyScorer::new(w_verify, w_native, sleigh, clang, lld);
+        let dir = TempDir::new("eval-hard-dev-wv").unwrap();
+        for t in hard_dev_tasks() {
+            let (ok, d) = vs
+                .score_src(
+                    &dir.path().join(&t.id).join("truth"),
+                    "test",
+                    &t.id,
+                    &t.function,
+                    t.arity,
+                    &t.expected,
+                    &t.expected,
+                )
+                .unwrap();
+            eprintln!("{} truth: {d}", t.id);
+            // A target that calls helpers gets no verdict (inconclusive(unstubbed_call));
+            // the reference runner then decides. A verdict must be a pass.
+            assert_ne!(ok, Some(false), "{}: {d}", t.id);
+            if t.id == "hard-large-dispatch" || t.id == "hard-cross-version-diff" {
+                assert_eq!(ok, Some(true), "{} has no calls: {d}", t.id);
+            }
+            let (_, from, to) = HARD_DEV_MUTANTS.iter().find(|m| m.0 == t.id).unwrap();
+            let mutant = t.expected.replacen(from, to, 1);
+            let (ok, d) = vs
+                .score_src(
+                    &dir.path().join(&t.id).join("mutant"),
+                    "test",
+                    &t.id,
+                    &t.function,
+                    t.arity,
+                    &t.expected,
+                    &mutant,
+                )
+                .unwrap();
+            eprintln!("{} mutant: {d}", t.id);
+            assert_ne!(ok, Some(true), "{}: mutant passed: {d}", t.id);
+            if t.id == "hard-large-dispatch" || t.id == "hard-cross-version-diff" {
+                assert_eq!(ok, Some(false), "{} has no calls: {d}", t.id);
+            }
+        }
+    }
+
+    /// `build_verify_scorer` finds `w-verify` the way the live stack does: the
+    /// `guest/target/eval` build wins over a stale `guest/target/release` one.
+    #[test]
+    fn verify_scorer_uses_eval_build_w_verify_discovery() {
+        let eval = repo_root().join("guest/target/eval/release/w-verify");
+        if std::env::var_os("LYSE_W_VERIFY").is_some() || !crate::util::is_executable(&eval) {
+            return;
+        }
+        assert_eq!(
+            stack::discover_eval_bin(None, "LYSE_W_VERIFY", "w-verify"),
+            Some(eval)
+        );
+    }
+
+    #[test]
+    fn private_task_ids_are_never_printed() {
+        let shown = display_task_id(Split::Private, "secret-task-17");
+        assert!(shown.starts_with("private-") && !shown.contains("secret"));
+        assert_eq!(shown.len(), "private-".len() + 12);
+        assert_eq!(display_task_id(Split::Dev, "add-xor"), "add-xor");
     }
 
     #[test]

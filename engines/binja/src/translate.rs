@@ -212,6 +212,8 @@ pub fn translate_facts(facts: &RawFacts, warp: &[WarpMatch]) -> (T0T1Facts, Fact
             block_count: u32::try_from(f.blocks.len()).unwrap_or(u32::MAX),
             sym: None,
             sym_safe_token: None,
+            // Landmark flags come from `w-native` T1; the engine facts carry none.
+            flags: 0,
         };
         push_capped(&mut out.fns, MAX_FNS, &mut st.fns_dropped, rec);
     }

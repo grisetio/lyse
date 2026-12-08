@@ -12,6 +12,7 @@ use std::path::Path;
 use lyse_proto::handle::Handle;
 use lyse_proto::id::{FnContentHash, FnHashAlg, Sha256};
 use lyse_proto::manifest::IdxEntry;
+use lyse_proto::wire::format_fn_flags;
 
 use crate::atomic::{PublishMode, sync_dir_data, write_atomic_batch_file};
 use crate::overlay::ClaimsOverlay;
@@ -64,6 +65,9 @@ pub struct FunctionRow {
     /// Distinct strings referenced from this function.
     pub strs: u32,
     pub content_hash: Option<FnContentHash>,
+    /// T0/T1 landmark bitmask (`facts.db` `fn.flags`, `FN_FLAG_*`). Legacy rows carry
+    /// `0`. Rendered as closed host labels only; unknown bits are ignored.
+    pub flags: u32,
 }
 
 /// One row of `facts.db` `imp`.
@@ -400,6 +404,7 @@ fn render_functions(rows: &[FunctionRow], overlay: &ClaimsOverlay) -> Result<Idx
             r.sym,
             r.sym_safe_token,
             r.content_hash,
+            r.flags,
         )
     });
     let mut t = Table::new(
@@ -415,6 +420,7 @@ fn render_functions(rows: &[FunctionRow], overlay: &ClaimsOverlay) -> Result<Idx
             "out_deg",
             "strs",
             "content_hash",
+            "tags",
         ],
     );
     for r in rows {
@@ -433,6 +439,7 @@ fn render_functions(rows: &[FunctionRow], overlay: &ClaimsOverlay) -> Result<Idx
             &r.out_deg.to_string(),
             &r.strs.to_string(),
             &hash,
+            &format_fn_flags(r.flags),
         ]);
     }
     Ok(t.finish())

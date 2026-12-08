@@ -151,7 +151,9 @@ enum CaseOutcome {
 
 fn compare_traces(target: &CaseTrace, cand: &CaseTrace) -> CaseOutcome {
     match target.status {
-        CaseExecStatus::FpSimd { .. } => return CaseOutcome::Inconclusive(InconclusiveReason::FpSimd),
+        CaseExecStatus::FpSimd { .. } => {
+            return CaseOutcome::Inconclusive(InconclusiveReason::FpSimd);
+        }
         CaseExecStatus::UnsupportedInsn { .. } => {
             return CaseOutcome::Inconclusive(InconclusiveReason::UnsupportedInsn);
         }
@@ -214,7 +216,15 @@ fn u64_wide_bounds(dom: &InputParamDomain) -> Option<(u64, u64)> {
 /// Boundary values of a [`u64_wide_bounds`] domain, as bit patterns.
 fn u64_wide_boundary_values(dom: &InputParamDomain, lo: u64, hi: u64) -> Vec<u64> {
     const SIGN: u64 = 1 << 63;
-    let mut vals = vec![lo, lo.saturating_add(1), hi - 1, hi, SIGN - 1, SIGN, SIGN + 1];
+    let mut vals = vec![
+        lo,
+        lo.saturating_add(1),
+        hi - 1,
+        hi,
+        SIGN - 1,
+        SIGN,
+        SIGN + 1,
+    ];
     // Negative classic boundaries are the top of the range (`-1` is `u64::MAX`).
     vals.extend(CLASSIC_INT_BOUNDARIES.iter().map(|&c| c as u64));
     // A declared `-1` on a `uint64_t` means `u64::MAX`, the same bit pattern.
@@ -372,9 +382,7 @@ fn strategy_for_param(dom: &InputParamDomain) -> BoxedStrategy<ConcreteParam> {
                 ]
                 .boxed()
             } else {
-                vec_strat
-                    .prop_map(|b| ConcreteParam::Buf(Some(b)))
-                    .boxed()
+                vec_strat.prop_map(|b| ConcreteParam::Buf(Some(b))).boxed()
             }
         }
     }
@@ -565,9 +573,7 @@ fn build_boundary_cases(domain: &[InputParamDomain]) -> Vec<CaseInput> {
     push_row(vec![0; domain.len()]);
     push_row(lens.iter().map(|&n| n - 1).collect());
 
-    let product_size: Option<usize> = lens
-        .iter()
-        .try_fold(1usize, |acc, &n| acc.checked_mul(n));
+    let product_size: Option<usize> = lens.iter().try_fold(1usize, |acc, &n| acc.checked_mul(n));
 
     if product_size.is_some_and(|p| p <= FULL_CARTESIAN_BOUNDARY_LIMIT) {
         let mut cursor = vec![0usize; domain.len()];
@@ -853,8 +859,22 @@ mod tests {
             boundary_values: vec![-100],
         };
         let ivals = int_boundary_values(&i64_dom);
-        for expected in [i64::MIN, i64::MIN + 1, -100, -2, -1, 0, 1, 2, i64::MAX - 1, i64::MAX] {
-            assert!(ivals.contains(&expected), "missing signed boundary {expected}");
+        for expected in [
+            i64::MIN,
+            i64::MIN + 1,
+            -100,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            i64::MAX - 1,
+            i64::MAX,
+        ] {
+            assert!(
+                ivals.contains(&expected),
+                "missing signed boundary {expected}"
+            );
         }
     }
 
@@ -871,8 +891,20 @@ mod tests {
                     ConcreteParam::Buf(_) => panic!("integer domain gave a buffer"),
                 })
                 .collect();
-            for expected in [min as u64, 42, 0xffff_ffff, SIGN - 1, SIGN, SIGN + 1, u64::MAX - 1, u64::MAX] {
-                assert!(vals.contains(&expected), "{min}..{max}: missing 0x{expected:x}");
+            for expected in [
+                min as u64,
+                42,
+                0xffff_ffff,
+                SIGN - 1,
+                SIGN,
+                SIGN + 1,
+                u64::MAX - 1,
+                u64::MAX,
+            ] {
+                assert!(
+                    vals.contains(&expected),
+                    "{min}..{max}: missing 0x{expected:x}"
+                );
             }
             assert!(vals.iter().all(|&v| v >= min as u64));
             assert!(vals.windows(2).all(|w| w[0] < w[1]));
@@ -882,13 +914,17 @@ mod tests {
             let strat = strategy_for_param(&dom);
             let high = (0..512)
                 .filter(|_| {
-                    let ConcreteParam::Int(v) = strat.new_tree(&mut runner).unwrap().current() else {
+                    let ConcreteParam::Int(v) = strat.new_tree(&mut runner).unwrap().current()
+                    else {
                         panic!("integer domain gave a buffer");
                     };
                     v > i64::MAX as u64
                 })
                 .count();
-            assert!(high > 64, "{min}..{max}: only {high}/512 samples above i64::MAX");
+            assert!(
+                high > 64,
+                "{min}..{max}: only {high}/512 samples above i64::MAX"
+            );
         }
 
         // A bounded `U64` domain and other integer types keep their own ranges.
@@ -1006,7 +1042,9 @@ mod tests {
         let mut pos_small = 0usize;
         let mut large_mag = 0usize;
         for _ in 0..512 {
-            let tree = sstrat.new_tree(&mut runner).expect("generate signed sample");
+            let tree = sstrat
+                .new_tree(&mut runner)
+                .expect("generate signed sample");
             let ConcreteParam::Int(bits) = tree.current() else {
                 panic!("expected Int");
             };
@@ -1021,6 +1059,9 @@ mod tests {
         }
         assert!(neg_small >= 5, "expected small negatives, got {neg_small}");
         assert!(pos_small >= 5, "expected small positives, got {pos_small}");
-        assert!(large_mag >= 100, "expected large magnitudes, got {large_mag}");
+        assert!(
+            large_mag >= 100,
+            "expected large magnitudes, got {large_mag}"
+        );
     }
 }

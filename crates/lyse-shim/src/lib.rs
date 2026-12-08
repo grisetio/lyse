@@ -41,9 +41,11 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
 /// Description of the single `lyse` tool (kept short: it is sent on every `tools/list`).
 pub const TOOL_DESCRIPTION: &str = "Run one lyse verb (open, status, view, q, mem, claim, check, run). \
-Symbols/strings are redacted (sym@/str@, fn.name=sub_<va>): search via \
-`view idx/functions.tsv --match s` (--deref-syms), `view idx/strings.tsv --match s`. \
-Batch `view 0xA 0xB --c --wait`, `--lines S:E`, `claim ... --check equiv`.";
+Symbols/strings are redacted (sym@/str@, fn.name=sub_<va>). \
+`view --match <name> --c --wait` (code + framed symbol), `view --all --c`, \
+`view 0xA --depth 2 --c --rodata --deref-syms`, batch `view 0xA 0xB --c --wait`, `--lines S:E`; \
+search `view idx/functions.tsv --match s`, `view idx/strings.tsv --match s`; \
+verify `claim impl 0xA '<C>' --check equiv --wait`.";
 
 /// Exact 8 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1).
 pub const ALLOWED_VERBS: [&str; 8] = [
@@ -244,6 +246,8 @@ fn verb_flag_is_bool(verb: &str, flag: &str) -> bool {
                 | "--deref"
                 | "--referenced"
                 | "--app-only"
+                | "--all"
+                | "--rodata"
         ),
         "q" => matches!(flag, "--verify" | "--header" | "--hex"),
         "mem" => matches!(flag, "--ascii"),
@@ -263,7 +267,7 @@ fn verb_flag_takes_value(verb: &str, flag: &str) -> bool {
         "open" => matches!(flag, "--timeout"),
         "view" => matches!(
             flag,
-            "--timeout" | "--max-bytes" | "--lines" | "--match" | "--sort"
+            "--timeout" | "--max-bytes" | "--lines" | "--match" | "--sort" | "--depth"
         ),
         "q" => false,
         "mem" => matches!(flag, "--max-bytes"),
@@ -1772,6 +1776,57 @@ mod tests {
     }
 
     #[test]
+    fn view_accepts_wave2_flags_and_targetless_selections() {
+        let ok = [
+            ("view --all --c", vec!["view", "--all", "--c"]),
+            (
+                "view --match foo --c --wait",
+                vec!["view", "--match", "foo", "--c", "--wait"],
+            ),
+            (
+                "view 0x401000 --depth 2 --c --rodata --deref-syms",
+                vec![
+                    "view",
+                    "0x401000",
+                    "--depth",
+                    "2",
+                    "--c",
+                    "--rodata",
+                    "--deref-syms",
+                ],
+            ),
+            (
+                "view 0x401000 --depth=1 --asm",
+                vec!["view", "0x401000", "--depth=1", "--asm"],
+            ),
+            (
+                "lyse view --all --c --wait --rodata",
+                vec!["view", "--all", "--c", "--wait", "--rodata"],
+            ),
+        ];
+        for (cmd, want) in ok {
+            assert_eq!(parse_lyse_command(cmd).unwrap(), want, "{cmd}");
+        }
+        assert_eq!(
+            parse_lyse_command("view 0x401000 --depth"),
+            Err(ParseCommandError::MissingFlagValue("--depth".to_string()))
+        );
+        // `--all`/`--rodata` take no value and `--depth` is view-only.
+        assert_eq!(
+            parse_lyse_command("view --all=1"),
+            Err(ParseCommandError::DisallowedFlag("--all=1".to_string()))
+        );
+        assert_eq!(
+            parse_lyse_command("q 'SELECT 1' --depth 2"),
+            Err(ParseCommandError::DisallowedFlag("--depth".to_string()))
+        );
+        assert_eq!(
+            parse_lyse_command("status --all"),
+            Err(ParseCommandError::DisallowedFlag("--all".to_string()))
+        );
+    }
+
+    #[test]
     fn tools_list_stays_compact() {
         let server = ShimServer::new(ShimConfig::default());
         let reply = server
@@ -1779,7 +1834,7 @@ mod tests {
             .unwrap();
         let tools = reply.get("result").unwrap().to_json_string();
         assert!(
-            tools.len() < 650,
+            tools.len() < 750,
             "tools/list result is {} bytes",
             tools.len()
         );
@@ -1789,6 +1844,10 @@ mod tests {
             "idx/strings.tsv --match",
             "idx/functions.tsv --match",
             "--check",
+            "view --match <name> --c --wait",
+            "view --all --c",
+            "--depth 2 --c --rodata --deref-syms",
+            "--check equiv --wait",
         ] {
             assert!(
                 TOOL_DESCRIPTION.contains(needle),

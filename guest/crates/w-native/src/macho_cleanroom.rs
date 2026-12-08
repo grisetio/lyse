@@ -584,7 +584,11 @@ fn parse_chained_imports(
             sym_handle,
             safe_token,
             is_noreturn,
-            name_file_off: if raw_name.is_empty() { 0 } else { name_file_off },
+            name_file_off: if raw_name.is_empty() {
+                0
+            } else {
+                name_file_off
+            },
             name_len: raw_name.len() as u32,
         });
     }

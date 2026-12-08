@@ -64,9 +64,10 @@
       # Wave B hooks. Each file is optional, so `nix flake check` passes before
       # it exists. Contracts:
       #
-      #   nix/packages.nix : { pkgs, lib, self, system } -> attrset of host
-      #                      derivations (lyse-cli, lyse-daemon, lyse-trust,
-      #                      lyse-vmm, lyse-bench, ...). Built for `system`.
+      #   nix/packages.nix : { pkgs, lib, self, system, sleighSpecs } ->
+      #                      attrset of host derivations (lyse-cli,
+      #                      lyse-daemon, lyse-trust, lyse-vmm, lyse-bench,
+      #                      verify-toolchain, ...). Built for `system`.
       #   nix/images.nix   : { pkgs, lib, self, system, hostSystem } -> attrset
       #                      of Linux guest derivations (guest kernel, Zone 2A
       #                      image, verifier image, ...). `pkgs` and `system`
@@ -107,6 +108,7 @@
             self
             system
             ;
+          sleighSpecs = sleighSpecsFor system pkgs;
         };
 
       guestImagesFor =

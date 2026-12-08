@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! `lyse view <target>... [--c] [--asm] [--wait] [--timeout <s>] [--verify] [--max-bytes <n>]
-//! [--lines S[:E]] [--ctx|--no-ctx] [--deref-strings]` and the zero-leak `idx/` search
-//! modes (§3.1, §3.2, §3.5, §4.4, §6.5, §7.1, INV-OUT-1, INV-RED-1..7).
+//! [--lines S[:E]] [--ctx|--no-ctx] [--deref-strings] [--deref-syms] [--rodata] [--depth N]`,
+//! the target-less `lyse view --match <s>|--all` function selections, and the zero-leak
+//! `idx/` search modes (§3.1, §3.2, §3.5, §4.4, §6.5, §7.1, INV-OUT-1, INV-RED-1..7).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -24,6 +25,7 @@ use lyse_proto::token::is_safe_token;
 use lyse_proto::wire::{DaemonRequest, DaemonResponse, TypedError};
 
 use crate::attest::TrustVerifier;
+use crate::cmds::check::decode_fail_args;
 use crate::cmds::{
     flag_value, parse_claim_tier, parse_hex_va, parse_isolation_tier, parse_max_bytes,
     parse_timeout_secs, parse_u64_any, print_verb_help,
@@ -32,7 +34,7 @@ use crate::daemon::{DEFAULT_WAIT_TIMEOUT_SECS, send_request, wait_for_job};
 use crate::db::{
     CheckRow, ClaimRow, FnContext, FnRow, FnSort, WorkspaceSnapshot, is_canonical_handle,
     load_check_by_att_id, load_checks_for_claim, load_claim_by_id, load_claim_impl_source,
-    load_fn_claims, open_immutable_ro,
+    load_claim_input_domain, load_fn_claims, open_immutable_ro,
 };
 use crate::env::LyseEnv;
 use crate::error::CliError;
@@ -49,10 +51,27 @@ const MAX_VIEW_TARGETS: usize = 64;
 /// Fewest code lines a function view keeps when trailers compete for the cap.
 const MIN_CODE_LINES: usize = 12;
 
+/// Fewest lines each function of a batch page gets; more functions go to a `next:` call.
+const MIN_BATCH_FN_LINES: usize = 20;
+
+/// VAs listed in the `next:` command of a truncated batch, and the bytes reserved for it.
+const BATCH_NEXT_VAS: usize = 16;
+const BATCH_NOTE_BYTES: usize = 384;
+
+/// Deepest `--depth` call-graph slice.
+const MAX_SLICE_DEPTH: u8 = 2;
+
+/// Read-only data references previewed by `--rodata`, and bytes per preview.
+const MAX_RODATA_REFS: usize = 6;
+const RODATA_PREVIEW_BYTES: u64 = 32;
+
 const USAGE: &str = "\
 usage: lyse view <target>... [flags]
+       lyse view --match <substr> | --all  [function flags]
   targets: 0xVA|VA (batch: 0xA 0xB ...), idx/NAME, claim@ID, att@ID, str@..., sym@...
-  function: [--c] [--asm] [--wait] [--timeout <s>] [--lines S[:E]] [--no-ctx] [--deref-strings] [--verify]
+  function: [--c] [--asm] [--wait] [--timeout <s>] [--lines S[:E]] [--no-ctx] [--deref-strings]
+            [--deref-syms] [--rodata] [--depth 0..2] [--verify]
+  no target: --match <substr> (fn names + verified symbols, framed) | --all (app functions)
   idx/strings.tsv: [--match <substr>] [--referenced] [--deref] [--lines S[:E]]
   idx/functions.tsv: [--match <substr>] [--deref-syms] [--app-only] [--sort centrality|size|va] [--lines S[:E]]
   handles: [--max-bytes <n>]";
@@ -75,6 +94,9 @@ struct ViewOpts {
     referenced: bool,
     sort: Option<FnSort>,
     app_only: bool,
+    all: bool,
+    rodata: bool,
+    depth: u8,
 }
 
 enum Target {
@@ -136,6 +158,9 @@ pub fn execute(
         referenced: false,
         sort: None,
         app_only: false,
+        all: false,
+        rodata: false,
+        depth: 0,
     };
 
     while let Some(arg) = parser
@@ -156,6 +181,20 @@ pub fn execute(
             Long("deref") => opts.deref = true,
             Long("referenced") => opts.referenced = true,
             Long("app-only") => opts.app_only = true,
+            Long("all") => opts.all = true,
+            Long("rodata") => opts.rodata = true,
+            Long("depth") => {
+                let v = flag_value(parser)?;
+                opts.depth = v
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|d| *d <= MAX_SLICE_DEPTH)
+                    .ok_or_else(|| {
+                        CliError::usage(format!(
+                            "E_INVALID_REQUEST: invalid --depth '{v}' (expected 0..={MAX_SLICE_DEPTH})"
+                        ))
+                    })?;
+            }
             Long("timeout") => opts.timeout_secs = Some(parse_timeout_secs(&flag_value(parser)?)?),
             Long("max-bytes") => opts.max_bytes = parse_max_bytes(&flag_value(parser)?)?,
             Long("lines") => opts.lines = Some(LineRange::parse(&flag_value(parser)?)?),
@@ -192,7 +231,26 @@ pub fn execute(
     }
 
     if raw_targets.is_empty() {
-        return Err(CliError::usage(format!("E_INVALID_REQUEST: {USAGE}")));
+        if !opts.all && opts.needle.is_none() {
+            return Err(CliError::usage(format!("E_INVALID_REQUEST: {USAGE}")));
+        }
+        if opts.all && opts.needle.is_some() {
+            return Err(CliError::usage(
+                "E_INVALID_REQUEST: --all and --match select functions differently; pass one",
+            ));
+        }
+        reject_flags(
+            &opts,
+            &[
+                ("--deref", opts.deref),
+                ("--referenced", opts.referenced),
+                ("--sort", opts.sort.is_some()),
+                ("--app-only", opts.app_only),
+            ],
+            "function views",
+        )?;
+        let env = LyseEnv::from_process(ws_flag.clone());
+        return view_selected_functions(&env, &opts);
     }
     let targets = raw_targets
         .iter()
@@ -206,8 +264,8 @@ pub fn execute(
             &opts,
             &[
                 ("--match", opts.needle.is_some()),
+                ("--all", opts.all),
                 ("--deref", opts.deref),
-                ("--deref-syms", opts.deref_syms),
                 ("--referenced", opts.referenced),
                 ("--sort", opts.sort.is_some()),
                 ("--app-only", opts.app_only),
@@ -227,7 +285,7 @@ pub fn execute(
                 "E_INVALID_REQUEST: at most {MAX_VIEW_TARGETS} VAs per `lyse view`"
             )));
         }
-        return view_functions(&env, &vas, &opts);
+        return view_function_set(&env, &vas, &opts, Vec::new());
     }
 
     if targets.iter().all(|t| matches!(t, Target::Handle)) {
@@ -260,12 +318,15 @@ pub fn execute(
     }
 }
 
-fn fn_only_flags(opts: &ViewOpts) -> [(&'static str, bool); 4] {
+fn fn_only_flags(opts: &ViewOpts) -> [(&'static str, bool); 7] {
     [
         ("--c", opts.want_c),
         ("--asm", opts.want_asm),
         ("--wait", opts.wait),
         ("--deref-strings", opts.deref_strings),
+        ("--all", opts.all),
+        ("--rodata", opts.rodata),
+        ("--depth", opts.depth > 0),
     ]
 }
 
@@ -326,7 +387,137 @@ enum MissState {
     NotRendered(JobId),
 }
 
-fn view_functions(env: &LyseEnv, vas: &[u64], opts: &ViewOpts) -> Result<ExitCode, CliError> {
+/// `lyse view --match <s>` / `lyse view --all`: pick the functions, then render them
+/// like a VA batch. `--match` always discloses the verified symbol of each match.
+fn view_selected_functions(env: &LyseEnv, opts: &ViewOpts) -> Result<ExitCode, CliError> {
+    let snap = WorkspaceSnapshot::open(env)?;
+    let mut opts = opts.clone();
+    let mut notes: Vec<String> = Vec::new();
+    let vas = if let Some(needle) = opts.needle.clone() {
+        let (vas, total) = match_functions(env, &snap, &needle)?;
+        if vas.is_empty() {
+            writeln!(io::stdout().lock(), "# 0 functions matched").map_err(io_err)?;
+            return Ok(ExitCode::Success);
+        }
+        opts.deref_syms = true;
+        if total > vas.len() {
+            notes.push(format!(
+                "# match: showing {} of {total} matching functions",
+                vas.len()
+            ));
+        } else {
+            notes.push(format!("# match: {total} function(s)"));
+        }
+        vas
+    } else {
+        let (vas, total) = snap.load_app_fn_vas(MAX_VIEW_TARGETS)?;
+        if vas.is_empty() {
+            writeln!(io::stdout().lock(), "# 0 app functions").map_err(io_err)?;
+            return Ok(ExitCode::Success);
+        }
+        notes.push(format!("# all: {} of {total} app function(s)", vas.len()));
+        vas
+    };
+    drop(snap);
+    view_function_set(env, &vas, &opts, notes)
+}
+
+/// Functions whose safe name or verified symbol text contains `needle`
+/// (case-insensitive), application functions first, capped at `MAX_VIEW_TARGETS`.
+///
+/// Returns the selected VAs and the total number of matches. Symbol bytes are read with
+/// `pread` and must match their handle's SHA-256 prefix (INV-RED-6); a mismatch is an
+/// integrity failure.
+fn match_functions(
+    env: &LyseEnv,
+    snap: &WorkspaceSnapshot,
+    needle: &str,
+) -> Result<(Vec<u64>, usize), CliError> {
+    let needle = needle.to_lowercase();
+    let rows = snap.load_fn_match_rows()?;
+    let mut sample: Option<File> = None;
+    let mut mismatched = 0usize;
+    let mut vas: Vec<u64> = Vec::new();
+    let mut total = 0usize;
+    for r in &rows {
+        let hit_name = r
+            .name
+            .as_deref()
+            .filter(|n| is_safe_token(n) || is_sub_name(n))
+            .is_some_and(|n| n.to_lowercase().contains(needle.as_str()));
+        let mut hit = hit_name;
+        if !hit
+            && let (Some(s), Some(off), Some(len)) =
+                (r.sym.as_deref(), r.sym_file_off, r.sym_byte_len)
+            && is_canonical_handle(s)
+            && len > 0
+            && len <= MAX_HANDLE_READ_BYTES
+            && let Ok(handle) = s.parse::<Handle>()
+        {
+            if sample.is_none() {
+                let path = env.sample_path(&snap.slice_sha256);
+                sample = Some(File::open(&path).map_err(|_| {
+                    CliError::integrity(format!(
+                        "E_INTEGRITY_FAILURE: missing sample file {}",
+                        path.display()
+                    ))
+                })?);
+            }
+            let mut raw = vec![0u8; len as usize];
+            if let Some(f) = sample.as_ref()
+                && read_exact_at(f, &mut raw, off).is_ok()
+            {
+                if sha256(&raw)[..6] == handle.hash6 {
+                    hit = match_text(&raw, "utf8").contains(needle.as_str());
+                } else {
+                    mismatched += 1;
+                }
+            }
+        }
+        if hit {
+            total += 1;
+            if vas.len() < MAX_VIEW_TARGETS {
+                vas.push(r.va);
+            }
+        }
+    }
+    if mismatched > 0 {
+        return Err(CliError::integrity(format!(
+            "E_INTEGRITY_FAILURE: {mismatched} symbol handles do not match their backing bytes"
+        )));
+    }
+    Ok((vas, total))
+}
+
+/// Expand `seeds` with `--depth` (application callees, BFS) and render the set.
+fn view_function_set(
+    env: &LyseEnv,
+    seeds: &[u64],
+    opts: &ViewOpts,
+    mut notes: Vec<String>,
+) -> Result<ExitCode, CliError> {
+    if opts.depth == 0 {
+        return view_functions(env, seeds, opts, &notes);
+    }
+    let snap = WorkspaceSnapshot::open(env)?;
+    let vas = snap.expand_app_callees(seeds, opts.depth, MAX_VIEW_TARGETS)?;
+    drop(snap);
+    let added = vas.iter().filter(|v| !seeds.contains(v)).count();
+    if added > 0 {
+        notes.push(format!(
+            "// slice: depth={} expanded {added} app callee(s)",
+            opts.depth
+        ));
+    }
+    view_functions(env, &vas, opts, &notes)
+}
+
+fn view_functions(
+    env: &LyseEnv,
+    vas: &[u64],
+    opts: &ViewOpts,
+    notes: &[String],
+) -> Result<ExitCode, CliError> {
     let kinds: &[FnRenderKind] = match (opts.want_c, opts.want_asm) {
         (true, true) => &[FnRenderKind::C, FnRenderKind::Asm],
         (false, true) => &[FnRenderKind::Asm],
@@ -452,20 +643,53 @@ fn view_functions(env: &LyseEnv, vas: &[u64], opts: &ViewOpts) -> Result<ExitCod
     let mut remaining = Budget::FULL;
     let mut integrity_failed = false;
     let mut saw_sym_handle = false;
+    for note in notes {
+        if remaining.fits(note, Budget { lines: 0, bytes: 0 }) {
+            buf.extend_from_slice(note.as_bytes());
+            buf.push(b'\n');
+            remaining = remaining.saturating_sub(Budget::of_lines(std::slice::from_ref(note)));
+        }
+    }
     for (gi, row) in rows.iter().enumerate() {
         let left = rows.len() - gi;
         // Reserve 1 line when more functions follow so a batch continuation note fits inside INV-OUT-1.
         let reserve = usize::from(left > 1);
         let usable = Budget {
             lines: remaining.lines.saturating_sub(reserve),
-            bytes: remaining.bytes.saturating_sub(reserve * 128),
+            bytes: remaining.bytes.saturating_sub(reserve * BATCH_NOTE_BYTES),
         };
-        let share = usable.share(left);
-        if remaining.lines <= reserve || usable.bytes < 64 || share.lines == 0 || share.bytes < 64 {
+        // Split the budget over at most as many functions as can each get
+        // `MIN_BATCH_FN_LINES`; the rest go to a follow-up call instead of a few useless
+        // lines each. Lines a small function leaves unused flow to the next one.
+        let fit = (usable.lines / MIN_BATCH_FN_LINES).max(1);
+        let share = usable.share(left.min(fit));
+        if remaining.lines <= reserve
+            || usable.bytes < 64
+            || share.lines == 0
+            || share.bytes < 64
+            || (gi > 0 && share.lines < MIN_BATCH_FN_LINES)
+        {
+            let rest: Vec<String> = rows[gi..]
+                .iter()
+                .take(BATCH_NEXT_VAS)
+                .map(|r| format!("0x{:x}", r.entry_va))
+                .collect();
+            let mut flags: Vec<&str> = kinds.iter().map(|&k| kind_flag(k)).collect();
+            for (flag, set) in [
+                ("--wait", opts.wait),
+                ("--no-ctx", !opts.ctx),
+                ("--deref-syms", opts.deref_syms),
+                ("--deref-strings", opts.deref_strings),
+                ("--rodata", opts.rodata),
+            ] {
+                if set {
+                    flags.push(flag);
+                }
+            }
             let full = format!(
-                "# batch truncated: {left} more function(s) omitted (output cap); view individually with lyse view 0x{:x} {}",
-                row.entry_va,
-                kind_flag(kinds[0])
+                "# batch truncated: {left} more function(s) omitted (output cap); next: lyse view {} {}",
+                rest.join(" "),
+                flags.join(" ")
             );
             let short = format!("# batch truncated: {left} more omitted");
             let empty = Budget { lines: 0, bytes: 0 };
@@ -482,23 +706,47 @@ fn view_functions(env: &LyseEnv, vas: &[u64], opts: &ViewOpts) -> Result<ExitCod
             }
             break;
         }
-        // Keep every trailer unit atomic so framed untrusted blocks (`--deref-strings`)
-        // are never split mid-frame (INV-RED-6).
+        // Keep every trailer unit atomic so framed untrusted blocks (`--deref-strings`,
+        // `--deref-syms`) are never split mid-frame (INV-RED-6).
         let mut trailer: Vec<Vec<String>> = Vec::new();
-        if (opts.ctx || opts.deref_strings)
-            && let Some(ctx) = snap.load_fn_context(row.entry_va)?
+        if (opts.ctx || opts.deref_strings || opts.deref_syms || opts.rodata)
+            && let Some(mut ctx) = snap.load_fn_context(row.entry_va)?
         {
+            filter_nul_terminated_data_refs(env, &snap, &mut ctx.data_refs);
             if ctx.sym.is_some() {
                 saw_sym_handle = true;
+            }
+            // Explicit disclosures share half of this function's budget. The symbol group
+            // comes first: for `--match` it is the reason the function was selected.
+            let mut disclose = share.share(2);
+            if opts.deref_syms
+                && let Some((group, bad)) = deref_fn_sym(env, &snap, &ctx, opts.max_bytes)
+            {
+                integrity_failed |= bad;
+                let cost = Budget::of_lines(&group);
+                if cost.lines <= disclose.lines && cost.bytes <= disclose.bytes {
+                    disclose = disclose.saturating_sub(cost);
+                    trailer.push(group);
+                } else if let Some(h) = ctx.sym.as_deref() {
+                    let notice = format!("// sym {h}: not shown (output cap); use lyse view {h}");
+                    let cost = Budget::of_lines(std::slice::from_ref(&notice));
+                    disclose = disclose.saturating_sub(cost);
+                    trailer.push(vec![notice]);
+                }
             }
             if opts.ctx {
                 trailer.extend(ctx_lines(&ctx).into_iter().map(|l| vec![l]));
             }
             if opts.deref_strings {
-                let (groups, bad) =
-                    deref_fn_strings(env, &snap, &ctx, opts.max_bytes, share.share(2));
+                let (groups, bad) = deref_fn_strings(env, &snap, &ctx, opts.max_bytes, disclose);
                 integrity_failed |= bad;
+                for g in &groups {
+                    disclose = disclose.saturating_sub(Budget::of_lines(g));
+                }
                 trailer.extend(groups);
+            }
+            if opts.rodata {
+                trailer.extend(rodata_previews(env, &snap, &ctx, disclose));
             }
         }
         let mut claims_buf: Vec<u8> = Vec::new();
@@ -509,8 +757,17 @@ fn view_functions(env: &LyseEnv, vas: &[u64], opts: &ViewOpts) -> Result<ExitCod
                 .map(|l| vec![l.to_string()]),
         );
 
-        // Enforce INV-OUT-1 strictly across code + atomic trailer groups together.
-        let min_code_lines = MIN_CODE_LINES.min(share.lines);
+        // Enforce INV-OUT-1 strictly across code + atomic trailer groups together. Keep
+        // room for `MIN_CODE_LINES` of code, or for all of it when the function is shorter.
+        let code_need: usize = kinds
+            .iter()
+            .map(|&k| {
+                files
+                    .get(&(row.entry_va, k))
+                    .map_or(1, |(_, content)| content.lines().count())
+            })
+            .sum();
+        let min_code_lines = MIN_CODE_LINES.min(code_need).min(share.lines);
         let max_trailer_lines = share.lines.saturating_sub(min_code_lines);
         let max_trailer_bytes = share.bytes.saturating_sub(256.min(share.bytes));
         let mut kept_trailer: Vec<Vec<String>> = Vec::new();
@@ -596,7 +853,7 @@ fn view_functions(env: &LyseEnv, vas: &[u64], opts: &ViewOpts) -> Result<ExitCod
 
     let mut out = io::stdout().lock();
     out.write_all(&buf).map_err(io_err)?;
-    if saw_sym_handle {
+    if saw_sym_handle && !opts.deref_syms {
         let _ = writeln!(
             io::stderr(),
             "# note: this binary has redacted symbol names (sym@...); do not guess which sub_<va> matches a function name — resolve via: lyse view <sym@...> or lyse view idx/functions.tsv --match <name>"
@@ -680,6 +937,18 @@ fn ctx_lines(ctx: &FnContext) -> Vec<String> {
     }
     if let Some(h) = ctx.fn_hash_short.as_deref().filter(|h| is_hex_text(h)) {
         let _ = write!(head, " hash={h}");
+    }
+    let tags = lyse_proto::format_fn_flags(ctx.flags);
+    if ctx.flags != 0 && tags != "-" {
+        let _ = write!(head, " tags={tags}");
+    }
+    if !ctx.data_refs.is_empty() {
+        let vas: Vec<String> = ctx
+            .data_refs
+            .iter()
+            .map(|d| format!("0x{:x}", d.va))
+            .collect();
+        let _ = write!(head, " data_refs={}", vas.join(" "));
     }
     let mut lines = vec![head];
 
@@ -769,6 +1038,97 @@ fn deref_fn_strings(
         groups.push(group);
     }
     (groups, bad)
+}
+
+/// `--deref-syms` on a function view: one atomic group with the function's verified
+/// symbol (`fn.sym`, resolved through `sym` then `imp`) framed as `kind=sym` (INV-RED-6).
+///
+/// Returns `None` when the function has no symbol handle; the flag is `true` when the
+/// handle failed its hash check.
+fn deref_fn_sym(
+    env: &LyseEnv,
+    snap: &WorkspaceSnapshot,
+    ctx: &FnContext,
+    max_bytes: usize,
+) -> Option<(Vec<String>, bool)> {
+    let h = ctx.sym.as_deref().filter(|s| is_canonical_handle(s))?;
+    Some(match read_verified_handle(env, snap, h) {
+        Ok((handle, raw)) => {
+            let framed = frame_handle_bytes(handle.kind, &raw, None, max_bytes);
+            let mut g = vec![format!("// sym {h} len={}", raw.len())];
+            g.extend(framed.lines().map(str::to_string));
+            (g, false)
+        }
+        Err(e) => (
+            vec![format!("// sym {h}: {}", error_tag(&e))],
+            e.code == ExitCode::IntegrityFailure,
+        ),
+    })
+}
+
+/// Drop `data_refs` entries that T0 also recorded as a short `str` run when the byte
+/// immediately after the run is NUL (a real C string). Binary tables whose prefix
+/// happens to be printable ASCII (such as the AES S-box `63 7c 77 7b f2`, `"c|w{"`)
+/// have a non-NUL byte after the run and stay visible to `data_refs=` and `--rodata`.
+fn filter_nul_terminated_data_refs(
+    env: &LyseEnv,
+    snap: &WorkspaceSnapshot,
+    refs: &mut Vec<crate::db::DataRef>,
+) {
+    if !refs.iter().any(|d| d.str_byte_len.is_some()) {
+        return;
+    }
+    let sample = File::open(env.sample_path(&snap.slice_sha256)).ok();
+    refs.retain(|d| {
+        let Some(slen) = d.str_byte_len else {
+            return true;
+        };
+        if d.max_avail <= slen {
+            return false;
+        }
+        let Some(f) = sample.as_ref() else {
+            return false;
+        };
+        let mut next_byte = [0u8; 1];
+        read_exact_at(f, &mut next_byte, d.file_off + slen).is_ok() && next_byte[0] != 0
+    });
+}
+
+/// `--rodata`: hex-only previews of up to 32 bytes at each read-only data reference.
+///
+/// Bytes are printed as hex only, never decoded to text, so no target text reaches the
+/// output (INV-RED-7). One line per reference, within `budget`.
+fn rodata_previews(
+    env: &LyseEnv,
+    snap: &WorkspaceSnapshot,
+    ctx: &FnContext,
+    budget: Budget,
+) -> Vec<Vec<String>> {
+    if ctx.data_refs.is_empty() {
+        return Vec::new();
+    }
+    let sample = File::open(env.sample_path(&snap.slice_sha256)).ok();
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut used = Budget { lines: 0, bytes: 0 };
+    for d in ctx.data_refs.iter().take(MAX_RODATA_REFS) {
+        let n = d.max_avail.min(RODATA_PREVIEW_BYTES) as usize;
+        let mut raw = vec![0u8; n];
+        let read = sample
+            .as_ref()
+            .is_some_and(|f| read_exact_at(f, &mut raw, d.file_off).is_ok());
+        let line = if read {
+            format!("// rodata 0x{:x} ({n}B): {}", d.va, hex_encode(&raw))
+        } else {
+            format!("// rodata 0x{:x}: unreadable", d.va)
+        };
+        if !budget.fits(&line, used) {
+            break;
+        }
+        used.lines += 1;
+        used.bytes += line.len() + 1;
+        out.push(vec![line]);
+    }
+    out
 }
 
 /// First token of a CLI error message (`E_...`), never any target text.
@@ -1053,6 +1413,12 @@ fn print_fn_claims_trailer<W: Write>(
                         line.push_str(&format!(" input_hex={inp}"));
                     }
                     writeln!(out, "{line}").map_err(io_err)?;
+                    if let Some(args) = ck.fail_input_hex.as_deref().and_then(|inp| {
+                        load_claim_input_domain(&claims_conn, &cl.claim_id)
+                            .and_then(|d| decode_fail_args(&d, inp))
+                    }) {
+                        writeln!(out, "//   fail_args: {args}").map_err(io_err)?;
+                    }
                 }
             }
         }
@@ -1424,7 +1790,7 @@ fn list_functions(
             .unwrap_or("-");
         let sym = r.sym.as_deref().filter(|s| is_canonical_handle(s));
         let line = format!(
-            "0x{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "0x{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             r.va,
             r.size,
             if r.lib { "lib" } else { "app" },
@@ -1438,6 +1804,7 @@ fn list_functions(
                 .as_deref()
                 .filter(|h| is_hex_text(h))
                 .unwrap_or("-"),
+            lyse_proto::format_fn_flags(r.flags),
         );
         if !disclose {
             groups.push(vec![line]);
@@ -1490,7 +1857,7 @@ fn list_functions(
 
     let mut out = io::stdout().lock();
     write_groups_bounded(
-        Some("# entry_va\tsize\torigin\tblocks\tin\tout\tstrs\tname\tsym\thash12"),
+        Some("# entry_va\tsize\torigin\tblocks\tin\tout\tstrs\tname\tsym\thash12\ttags"),
         &groups,
         opts.lines,
         Budget::FULL,
@@ -1697,6 +2064,11 @@ fn view_attestation(env: &LyseEnv, att_id: &str) -> Result<ExitCode, CliError> {
         }
         if let Some(ref inp) = ck.fail_input_hex {
             writeln!(out, "fail_input_hex={inp}").map_err(io_err)?;
+            if let Some(args) =
+                load_claim_input_domain(&conn, &ck.claim_id).and_then(|d| decode_fail_args(&d, inp))
+            {
+                writeln!(out, "fail_args: {args}").map_err(io_err)?;
+            }
         }
     }
 

@@ -245,7 +245,9 @@ fn default_objdiff_config() -> DiffObjConfig {
 
 /// Check whether `obj_bytes` is an ELF or COFF object supported natively by
 /// `objdiff-core` (`x86_64` or `aarch64`), returning `(BinaryFormat, Architecture)`.
-fn inspect_objdiff_container(obj_bytes: &[u8]) -> Result<(BinaryFormat, Architecture), BytesDiffError> {
+fn inspect_objdiff_container(
+    obj_bytes: &[u8],
+) -> Result<(BinaryFormat, Architecture), BytesDiffError> {
     let file = File::parse(obj_bytes).map_err(|_| BytesDiffError::ParseFailed)?;
     let fmt = file.format();
     let arch = file.architecture();
@@ -264,11 +266,7 @@ fn inspect_objdiff_container(obj_bytes: &[u8]) -> Result<(BinaryFormat, Architec
 ///   patch a 4-byte displacement/immediate like `R_X86_64_PC32`.
 /// - `aarch64` ELF: 8/16/64/128-bit `R_AARCH64_LDST*_ABS_LO12_NC` patch the
 ///   same scaled load/store offset operand as `R_AARCH64_LDST32_ABS_LO12_NC`.
-fn normalize_objdiff_relocations(
-    obj: &mut ObjdiffObject,
-    fmt: BinaryFormat,
-    arch: Architecture,
-) {
+fn normalize_objdiff_relocations(obj: &mut ObjdiffObject, fmt: BinaryFormat, arch: Architecture) {
     if fmt != BinaryFormat::Elf {
         return;
     }
@@ -286,12 +284,7 @@ fn normalize_objdiff_relocations(
                     if let ObjdiffRelocFlags::Elf(r_type) = reloc.flags
                         && matches!(
                             r_type,
-                            R_PLT32
-                                | R_32
-                                | R_32S
-                                | R_GOTPCREL
-                                | R_GOTPCRELX
-                                | R_REX_GOTPCRELX
+                            R_PLT32 | R_32 | R_32S | R_GOTPCREL | R_GOTPCRELX | R_REX_GOTPCRELX
                         )
                     {
                         reloc.flags = ObjdiffRelocFlags::Elf(R_PC32);
@@ -770,7 +763,10 @@ fn exact_masked_bytes_check(
     {
         Ok(Some((off as u64, false)))
     } else {
-        Ok(Some((cand_masked.len().min(target_masked.len()) as u64, true)))
+        Ok(Some((
+            cand_masked.len().min(target_masked.len()) as u64,
+            true,
+        )))
     }
 }
 

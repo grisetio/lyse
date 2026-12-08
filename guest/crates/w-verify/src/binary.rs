@@ -182,12 +182,9 @@ fn section_is_exec(sec: &object::Section<'_, '_>) -> bool {
         return true;
     }
     match sec.flags() {
-        SectionFlags::Elf { sh_flags, .. } => {
-            (sh_flags.0 & object::elf::SHF_EXECINSTR.0) != 0
-        }
+        SectionFlags::Elf { sh_flags, .. } => (sh_flags.0 & object::elf::SHF_EXECINSTR.0) != 0,
         SectionFlags::MachO { flags, .. } => {
-            (flags.0 & (macho::S_ATTR_PURE_INSTRUCTIONS.0 | macho::S_ATTR_SOME_INSTRUCTIONS.0))
-                != 0
+            (flags.0 & (macho::S_ATTR_PURE_INSTRUCTIONS.0 | macho::S_ATTR_SOME_INSTRUCTIONS.0)) != 0
         }
         SectionFlags::Coff { characteristics } => {
             (characteristics.0 & object::pe::IMAGE_SCN_MEM_EXECUTE.0) != 0
@@ -355,9 +352,7 @@ pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarg
                 let va = sec.address();
                 let sz = sec.size();
                 let pr = page_range(va, sz);
-                let overlaps_code = section_exec_pages
-                    .iter()
-                    .any(|&ep| ranges_overlap(pr, ep));
+                let overlaps_code = section_exec_pages.iter().any(|&ep| ranges_overlap(pr, ep));
                 let already_mapped = candidate_data_segments
                     .iter()
                     .any(|s| ranges_overlap(pr, page_range(s.va, s.mem_size)));

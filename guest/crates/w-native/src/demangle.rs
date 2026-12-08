@@ -90,7 +90,9 @@ fn demangle_swift5_path(mut rest: &str) -> Option<String> {
         let mut len = 0usize;
         let mut digits = 0usize;
         while digits < bytes.len() && bytes[digits].is_ascii_digit() && digits < 4 {
-            len = len.saturating_mul(10).saturating_add((bytes[digits] - b'0') as usize);
+            len = len
+                .saturating_mul(10)
+                .saturating_add((bytes[digits] - b'0') as usize);
             digits += 1;
         }
         if len == 0 || digits + len > rest.len() {
@@ -312,8 +314,14 @@ mod tests {
     #[test]
     fn demangles_rust_cpp_and_swift() {
         let d = CompositeDemangler;
-        assert!(d.demangle("_ZN4core3fmt5write17h1234567890abcdefE").is_some());
-        assert_eq!(d.demangle("_ZSt9terminatev").as_deref(), Some("std::terminate()"));
+        assert!(
+            d.demangle("_ZN4core3fmt5write17h1234567890abcdefE")
+                .is_some()
+        );
+        assert_eq!(
+            d.demangle("_ZSt9terminatev").as_deref(),
+            Some("std::terminate()")
+        );
         assert!(is_known_noreturn("_ZSt9terminatev", &d));
         assert!(is_known_noreturn("___stack_chk_fail", &d));
         assert!(is_known_noreturn("_abort", &d));

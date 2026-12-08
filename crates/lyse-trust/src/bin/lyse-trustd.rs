@@ -252,6 +252,16 @@ fn run() -> Result<(), (u8, String)> {
                     parser.value().map_err(|e| (2, e.to_string()))?,
                 ));
             }
+            Long("clang") => {
+                local_verify.clang = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
+            }
+            Long("lld") => {
+                local_verify.lld = Some(PathBuf::from(
+                    parser.value().map_err(|e| (2, e.to_string()))?,
+                ));
+            }
             Long("allow-single-uid-for-test") => {
                 local_verify.allow_single_uid_for_test = true;
             }
@@ -268,7 +278,9 @@ fn run() -> Result<(), (u8, String)> {
                     println!(
                         "Test-only (debug and local-verify-test builds): --zone2b local-process \
                          --w-verify PATH --sleigh-dir DIR [--zone2b-jail PATH] \
-                         [--allow-single-uid-for-test]"
+                         [--clang PATH] [--lld PATH] [--allow-single-uid-for-test]\n\
+                         --clang and --lld default to $LYSE_VERIFY_CLANG and $LYSE_VERIFY_LLD \
+                         under --zone2b local-process"
                     );
                 }
                 return Ok(());
@@ -281,12 +293,46 @@ fn run() -> Result<(), (u8, String)> {
     // fake the UID separation that INV-TIER-3 depends on.
     let trust_uid = check_trust_uid(trust_uid_arg, current_uid).map_err(|m| (2u8, m))?;
 
+    // `$LYSE_VERIFY_CLANG` / `$LYSE_VERIFY_LLD` stand in for `--clang` / `--lld`, but only
+    // when a local Zone 2B runner was requested: an ambient variable never selects a
+    // test-only path or makes a release build refuse to start.
+    if local_verify.zone2b.is_some() {
+        let env_path = |name: &str| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        if local_verify.clang.is_none() {
+            local_verify.clang = env_path("LYSE_VERIFY_CLANG");
+        }
+        if local_verify.lld.is_none() {
+            local_verify.lld = env_path("LYSE_VERIFY_LLD");
+        }
+    }
+
     let local_setup = validate_local_verify_flags(
         &local_verify,
         LOCAL_VERIFY_TEST_ENABLED,
         spawner_bin.is_some(),
     )
     .map_err(|e| (2u8, e.to_string()))?;
+    // Toolchain paths are checked before any state is touched.
+    let local_setup = match local_setup {
+        Some(mut setup) => {
+            setup.clang = setup
+                .clang
+                .as_deref()
+                .map(|p| executable_tool("--clang", p))
+                .transpose()?;
+            setup.lld = setup
+                .lld
+                .as_deref()
+                .map(|p| executable_tool("--lld", p))
+                .transpose()?;
+            Some(setup)
+        }
+        None => None,
+    };
 
     if legacy_tier_arg.is_some() && local_setup.is_none() {
         if spawner_bin.is_some() {
@@ -543,7 +589,8 @@ fn local_process_runner(
         setup.sleigh_dir.clone(),
         config.state_dir.join("trust-local-verify"),
         setup.zone2b_jail.clone(),
-    );
+    )
+    .with_toolchain(setup.clang.clone(), setup.lld.clone());
     eprintln!(
         "lyse-trustd: warning: test-only Zone 2B runner `local-process`; every attestation \
          is process-jailed-degraded (INV-TIER-2){}",
@@ -554,6 +601,27 @@ fn local_process_runner(
         }
     );
     Ok(Arc::new(runner))
+}
+
+/// An absolute path to an executable file for `--clang` / `--lld`.
+///
+/// Symlinks are kept, not resolved: `ld.lld` is usually a link to the multi-call `lld`,
+/// which picks its flavor from `argv[0]`, and `clang++` selects C++ the same way.
+fn executable_tool(flag: &str, path: &std::path::Path) -> Result<PathBuf, (u8, String)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let abs =
+        std::path::absolute(path).map_err(|e| (2, format!("{flag} {}: {e}", path.display())))?;
+    let executable = std::fs::metadata(&abs)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false);
+    if !executable {
+        return Err((
+            2,
+            format!("{flag} {} is not an executable file", abs.display()),
+        ));
+    }
+    Ok(abs)
 }
 
 /// Release builds without `local-verify-test` have no local runner;

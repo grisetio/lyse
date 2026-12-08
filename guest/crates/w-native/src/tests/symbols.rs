@@ -41,7 +41,13 @@ fn cross_clang(target: &str) -> Option<Command> {
     cmd.env_remove("NIX_CFLAGS_COMPILE")
         .env_remove("NIX_LDFLAGS")
         .env("NIX_HARDENING_ENABLE", "")
-        .args(["-target", target, "-ffreestanding", "-fno-stack-protector", "-O1"])
+        .args([
+            "-target",
+            target,
+            "-ffreestanding",
+            "-fno-stack-protector",
+            "-O1",
+        ])
         .args(["-w", "-c"]);
     Some(cmd)
 }
@@ -85,7 +91,11 @@ fn check_facts<'a>(slice: &'a [u8], facts: &T0T1Facts, ctx: &str) -> Checked<'a>
     let mut handles = HashSet::new();
     for s in &facts.syms {
         assert_backed(slice, s.handle, s.file_off, s.byte_len, ctx);
-        assert!(handles.insert(s.handle), "{ctx}: duplicate sym {}", s.handle);
+        assert!(
+            handles.insert(s.handle),
+            "{ctx}: duplicate sym {}",
+            s.handle
+        );
         let va = s.va.expect("defined symbols carry a VA");
         assert_eq!(s.handle.loc, HandleLoc::Va(va));
         syms.insert(name_at(slice, s.file_off, s.byte_len), (s.handle, va));
@@ -104,11 +114,21 @@ fn check_facts<'a>(slice: &'a [u8], facts: &T0T1Facts, ctx: &str) -> Checked<'a>
         .syms
         .iter()
         .map(|s| s.handle)
-        .chain(facts.imps.iter().filter(|i| i.byte_len > 0).map(|i| i.handle))
+        .chain(
+            facts
+                .imps
+                .iter()
+                .filter(|i| i.byte_len > 0)
+                .map(|i| i.handle),
+        )
         .collect();
     for f in &facts.fns {
         if let Some(h) = f.sym {
-            assert!(resolvable.contains(&h), "{ctx}: fn {:#x} sym {h} dangles", f.entry_va);
+            assert!(
+                resolvable.contains(&h),
+                "{ctx}: fn {:#x} sym {h} dangles",
+                f.entry_va
+            );
         }
     }
     // The closed wire form round-trips and carries no raw names.
@@ -126,13 +146,19 @@ fn check_facts<'a>(slice: &'a [u8], facts: &T0T1Facts, ctx: &str) -> Checked<'a>
 /// Each import that has a stub: a function starts there, is named by the import, and
 /// the calls that reach it target exactly `stub_va`.
 fn check_stub(facts: &T0T1Facts, imp: &lyse_proto::wire::ImpRecord, ctx: &str) {
-    let stub = imp.stub_va.unwrap_or_else(|| panic!("{ctx}: {} has no stub", imp.handle));
+    let stub = imp
+        .stub_va
+        .unwrap_or_else(|| panic!("{ctx}: {} has no stub", imp.handle));
     let f = facts
         .fns
         .iter()
         .find(|f| f.entry_va == stub)
         .unwrap_or_else(|| panic!("{ctx}: no function at stub {stub:#x}"));
-    assert_eq!(f.sym, Some(imp.handle), "{ctx}: stub fn named by its import");
+    assert_eq!(
+        f.sym,
+        Some(imp.handle),
+        "{ctx}: stub fn named by its import"
+    );
     assert_eq!(f.sym_safe_token, imp.safe_token, "{ctx}: stub safe token");
     assert!(
         facts
@@ -228,7 +254,11 @@ fn build_elf(dir: &Path, v: &ElfVariant) -> Option<Vec<u8>> {
     ld.args(v.pie.then_some("-pie"))
         .arg("--export-dynamic-symbol=LYSE_CANARY_9f4b2e7c1a8d_exported")
         .args(z())
-        .args(srcs[1..].iter().map(|(src, _)| dir.join(format!("{src}.o"))))
+        .args(
+            srcs[1..]
+                .iter()
+                .map(|(src, _)| dir.join(format!("{src}.o"))),
+        )
         .arg(&so)
         .arg("-o")
         .arg(&exe);
@@ -239,8 +269,18 @@ fn build_elf(dir: &Path, v: &ElfVariant) -> Option<Vec<u8>> {
 #[test]
 fn elf_symbols_and_imports_are_backed_and_stubs_resolve() {
     let variants = [
-        ElfVariant { arch: "x86_64", cflag: None, zflag: None, pie: true },
-        ElfVariant { arch: "aarch64", cflag: None, zflag: None, pie: true },
+        ElfVariant {
+            arch: "x86_64",
+            cflag: None,
+            zflag: None,
+            pie: true,
+        },
+        ElfVariant {
+            arch: "aarch64",
+            cflag: None,
+            zflag: None,
+            pie: true,
+        },
         ElfVariant {
             arch: "x86_64",
             cflag: Some("-fcf-protection=branch"),
@@ -253,7 +293,12 @@ fn elf_symbols_and_imports_are_backed_and_stubs_resolve() {
             zflag: Some("force-bti"),
             pie: false,
         },
-        ElfVariant { arch: "x86_64", cflag: None, zflag: None, pie: false },
+        ElfVariant {
+            arch: "x86_64",
+            cflag: None,
+            zflag: None,
+            pie: false,
+        },
     ];
     for v in &variants {
         let tmp = TempDir::new(&format!("elf-sym-{}", v.arch));
@@ -265,7 +310,10 @@ fn elf_symbols_and_imports_are_backed_and_stubs_resolve() {
         if v.zflag == Some("force-ibt") {
             use object::Object;
             let file = object::File::parse(&*bytes).unwrap();
-            assert!(file.section_by_name(".plt.sec").is_some(), "{ctx}: .plt.sec");
+            assert!(
+                file.section_by_name(".plt.sec").is_some(),
+                "{ctx}: .plt.sec"
+            );
         }
         let facts = analyze_t1(index_t0(&bytes, 0).unwrap(), &bytes, &FlirtBank::empty()).facts;
         let c = check_facts(&bytes, &facts, &ctx);
@@ -273,7 +321,12 @@ fn elf_symbols_and_imports_are_backed_and_stubs_resolve() {
         // Defined functions and data, from `.symtab` and `.dynsym` (deduplicated).
         let helper = format!("{CANARY}_helper");
         let exported = format!("{CANARY}_exported");
-        for name in [helper.as_bytes(), exported.as_bytes(), b"counter_data", b"_start"] {
+        for name in [
+            helper.as_bytes(),
+            exported.as_bytes(),
+            b"counter_data",
+            b"_start",
+        ] {
             assert!(
                 c.syms.contains_key(name),
                 "{ctx}: missing sym {}",
@@ -282,8 +335,15 @@ fn elf_symbols_and_imports_are_backed_and_stubs_resolve() {
         }
         let (helper_h, helper_va) = c.syms[helper.as_bytes()];
         let helper_fn = facts.fns.iter().find(|f| f.entry_va == helper_va).unwrap();
-        assert_eq!(helper_fn.sym, Some(helper_h), "{ctx}: fn named by its symbol");
-        assert_eq!(helper_fn.sym_safe_token, None, "{ctx}: private name is not allowlisted");
+        assert_eq!(
+            helper_fn.sym,
+            Some(helper_h),
+            "{ctx}: fn named by its symbol"
+        );
+        assert_eq!(
+            helper_fn.sym_safe_token, None,
+            "{ctx}: private name is not allowlisted"
+        );
 
         // Imports: GOT slot VA, exact `.dynstr` bytes, PLT stub, and allowlist matching
         // through glibc wrappers.
@@ -299,8 +359,16 @@ fn elf_symbols_and_imports_are_backed_and_stubs_resolve() {
         assert_eq!(c.imps.len(), expect.len(), "{ctx}: imports");
         for (name, token) in expect {
             let imp = c.imps[name];
-            assert_eq!(imp.safe_token, token.and_then(lookup_safe_token), "{ctx}: token");
-            assert_eq!(imp.handle.loc, HandleLoc::Va(imp.va), "{ctx}: named by GOT slot");
+            assert_eq!(
+                imp.safe_token,
+                token.and_then(lookup_safe_token),
+                "{ctx}: token"
+            );
+            assert_eq!(
+                imp.handle.loc,
+                HandleLoc::Va(imp.va),
+                "{ctx}: named by GOT slot"
+            );
             check_stub(&facts, &imp, &ctx);
         }
         // The canonical `printf` stub starts with `bti c` under BTI, and its undefined
@@ -308,7 +376,11 @@ fn elf_symbols_and_imports_are_backed_and_stubs_resolve() {
         let printf_stub = c.imps[b"printf".as_slice()].stub_va.unwrap();
         if v.zflag == Some("force-bti") {
             let head = crate::t0::read_virtual_bytes(&facts.segs, &bytes, printf_stub, 4);
-            assert_eq!(head, Some(0xD503_245Fu32.to_le_bytes().to_vec()), "{ctx}: bti c");
+            assert_eq!(
+                head,
+                Some(0xD503_245Fu32.to_le_bytes().to_vec()),
+                "{ctx}: bti c"
+            );
         }
         if !v.pie {
             use object::{Object, ObjectSymbol};
@@ -412,11 +484,17 @@ fn pe_exports_and_iat_imports_are_backed() {
         assert_eq!(imp.safe_token, token.and_then(lookup_safe_token));
         assert_ne!(imp.va, 0, "{ctx}: IAT slot VA");
         assert_eq!(imp.handle.loc, HandleLoc::Va(imp.va));
-        assert_eq!(imp.stub_va, None, "{ctx}: PE calls go through the IAT, not a stub");
+        assert_eq!(
+            imp.stub_va, None,
+            "{ctx}: PE calls go through the IAT, not a stub"
+        );
         slots.push(imp.va);
     }
     slots.sort_unstable();
-    assert!(slots.windows(2).all(|w| w[1] - w[0] == 8), "{ctx}: one 8-byte IAT");
+    assert!(
+        slots.windows(2).all(|w| w[1] - w[0] == 8),
+        "{ctx}: one 8-byte IAT"
+    );
 }
 
 #[test]
@@ -517,7 +595,10 @@ fn macho_fat_slices_have_slice_relative_backed_names_and_resident_worker_is_stab
     };
     let va0 = add_two_va(&first[0], &slices[0]);
     let m0 = mech(&mut worker, &slices[0], va0);
-    assert!(matches!(&m0, WorkerResponse::MechCheckResult(r) if r.passed), "{m0:?}");
+    assert!(
+        matches!(&m0, WorkerResponse::MechCheckResult(r) if r.passed),
+        "{m0:?}"
+    );
     for _ in 0..2 {
         assert_eq!(analyze(&mut worker, &slices[1]), first[1]);
         assert_eq!(mech(&mut worker, &slices[0], va0), m0);

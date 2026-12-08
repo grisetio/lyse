@@ -269,6 +269,57 @@ pub struct FnRecord {
     pub sym: Option<Handle>,
     /// Allowlisted index of that symbol's name, if it is in `SAFE_TOKENS` (INV-RED-3).
     pub sym_safe_token: Option<u16>,
+    /// T0/T1 algorithmic landmark bitmask: a subset of [`FN_FLAGS_KNOWN`] (INV-DB-5).
+    pub flags: u32,
+}
+
+/// [`FnRecord::flags`]: the CFG has a back-edge (loop).
+pub const FN_FLAG_LOOP: u32 = 1 << 0;
+/// [`FnRecord::flags`]: indirect branch through a jump table (switch).
+pub const FN_FLAG_SWITCH: u32 = 1 << 1;
+/// [`FnRecord::flags`]: AES / SHA / PCLMUL / CRC32 instructions.
+pub const FN_FLAG_CRYPTO_ISA: u32 = 1 << 2;
+/// [`FnRecord::flags`]: xref to a known crypto table or IV in read-only data.
+pub const FN_FLAG_CRYPTO_CONST: u32 = 1 << 3;
+/// [`FnRecord::flags`]: high density of XOR / rotate / shift arithmetic.
+pub const FN_FLAG_BITMIX: u32 = 1 << 4;
+/// [`FnRecord::flags`]: data xref into a read-only data segment.
+pub const FN_FLAG_RODATA_REF: u32 = 1 << 5;
+/// Union of every defined `FN_FLAG_*` bit. The wire rejects any other bit.
+pub const FN_FLAGS_KNOWN: u32 = FN_FLAG_LOOP
+    | FN_FLAG_SWITCH
+    | FN_FLAG_CRYPTO_ISA
+    | FN_FLAG_CRYPTO_CONST
+    | FN_FLAG_BITMIX
+    | FN_FLAG_RODATA_REF;
+
+/// Canonical closed ASCII label for each `FN_FLAG_*` bit, in ascending bit order.
+pub const FN_FLAG_LABELS: [(u32, &str); 6] = [
+    (FN_FLAG_LOOP, "loop"),
+    (FN_FLAG_SWITCH, "switch"),
+    (FN_FLAG_CRYPTO_ISA, "crypto-isa"),
+    (FN_FLAG_CRYPTO_CONST, "crypto-const"),
+    (FN_FLAG_BITMIX, "bitmix"),
+    (FN_FLAG_RODATA_REF, "rodata"),
+];
+
+/// Labels of the known bits set in `flags`, in ascending bit order. Unknown bits are ignored.
+pub fn fn_flags_labels(flags: u32) -> Vec<&'static str> {
+    FN_FLAG_LABELS
+        .iter()
+        .filter(|(bit, _)| flags & bit != 0)
+        .map(|&(_, label)| label)
+        .collect()
+}
+
+/// Render `flags` as comma-joined labels (`"loop,switch"`), or `"-"` when no known bit is set.
+pub fn format_fn_flags(flags: u32) -> String {
+    let labels = fn_flags_labels(flags);
+    if labels.is_empty() {
+        "-".to_owned()
+    } else {
+        labels.join(",")
+    }
 }
 
 /// Call edge kind (`call` table).
@@ -399,6 +450,37 @@ pub struct T0T1Facts {
     /// At most [`MAX_SYMS_PER_SLICE`] entries.
     pub syms: Vec<SymRecord>,
     pub asm_streams: Vec<FnTokenStream>,
+}
+
+/// Compact handle-index projection of [`T0T1Facts`] for one slice.
+///
+/// Carries only what a handle index needs (function entry VAs and redacted
+/// string / import / symbol records), so consumers never decode `asm_streams`.
+/// Wire caps match [`T0T1Facts`]: [`MAX_FNS`], [`MAX_STRS`], [`MAX_IMPS`],
+/// [`MAX_SYMS_PER_SLICE`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandleFacts {
+    pub slice_sha256: SliceSha256,
+    /// `entry_va` of each [`FnRecord`], in `T0T1Facts::fns` order.
+    pub fn_vas: Vec<u64>,
+    pub strs: Vec<StrRecord>,
+    pub imps: Vec<ImpRecord>,
+    pub syms: Vec<SymRecord>,
+}
+
+impl HandleFacts {
+    /// Project `facts` for the slice identified by `slice_sha256`.
+    ///
+    /// `T0T1Facts` does not carry its slice identity, so the caller supplies it.
+    pub fn from_t0t1(slice_sha256: SliceSha256, facts: &T0T1Facts) -> Self {
+        Self {
+            slice_sha256,
+            fn_vas: facts.fns.iter().map(|f| f.entry_va).collect(),
+            strs: facts.strs.clone(),
+            imps: facts.imps.clone(),
+            syms: facts.syms.clone(),
+        }
+    }
 }
 
 /// One function's result inside [`WorkerResponse::DecompileBatchResult`].
@@ -1090,6 +1172,15 @@ impl Encoder {
         Ok(())
     }
 
+    /// Encode an [`FnRecord::flags`] bitmask, rejecting bits outside [`FN_FLAGS_KNOWN`].
+    fn put_fn_flags(&mut self, flags: u32) -> Result<(), WireError> {
+        if flags & !FN_FLAGS_KNOWN != 0 {
+            return Err(WireError::InvalidField);
+        }
+        self.put_u32(flags);
+        Ok(())
+    }
+
     /// Encode an optional `SAFE_TOKENS` index, rejecting out-of-table values (INV-RED-3).
     fn put_opt_safe_token(&mut self, idx: Option<u16>) -> Result<(), WireError> {
         match idx {
@@ -1464,6 +1555,15 @@ impl<'a> Decoder<'a> {
             return Err(WireError::InvalidToken);
         }
         Ok(Some(idx))
+    }
+
+    /// Decode an [`FnRecord::flags`] bitmask, rejecting bits outside [`FN_FLAGS_KNOWN`].
+    fn fn_flags(&mut self) -> Result<u32, WireError> {
+        let flags = self.u32()?;
+        if flags & !FN_FLAGS_KNOWN != 0 {
+            return Err(WireError::InvalidField);
+        }
+        Ok(flags)
     }
 
     fn token(&mut self) -> Result<Token, WireError> {
@@ -2465,6 +2565,7 @@ impl WireCodec for WorkerResponse {
                     enc.put_u32(f.block_count);
                     enc.put_opt_sym_handle(f.sym)?;
                     enc.put_opt_safe_token(f.sym_safe_token)?;
+                    enc.put_fn_flags(f.flags)?;
                 }
 
                 enc.put_u32(facts.calls.len() as u32);
@@ -2481,44 +2582,9 @@ impl WireCodec for WorkerResponse {
                     enc.put_u8(x.kind.as_u8());
                 }
 
-                enc.put_u32(facts.strs.len() as u32);
-                for s in &facts.strs {
-                    enc.put_handle(s.handle);
-                    match s.va {
-                        Some(va) => {
-                            enc.put_u8(1);
-                            enc.put_u64(va);
-                        }
-                        None => enc.put_u8(0),
-                    }
-                    enc.put_u64(s.file_off);
-                    enc.put_u32(s.len);
-                }
-
-                enc.put_u32(facts.imps.len() as u32);
-                for imp in &facts.imps {
-                    if imp.handle.kind != HandleKind::Sym {
-                        return Err(WireError::InvalidField);
-                    }
-                    enc.put_handle(imp.handle);
-                    enc.put_u64(imp.va);
-                    enc.put_opt_safe_token(imp.safe_token)?;
-                    enc.put_opt_u64(imp.stub_va);
-                    enc.put_u64(imp.file_off);
-                    enc.put_u32(imp.byte_len);
-                }
-
-                enc.put_u32(facts.syms.len() as u32);
-                for sym in &facts.syms {
-                    if sym.handle.kind != HandleKind::Sym {
-                        return Err(WireError::InvalidField);
-                    }
-                    enc.put_handle(sym.handle);
-                    enc.put_opt_u64(sym.va);
-                    enc.put_u64(sym.file_off);
-                    enc.put_u32(sym.byte_len);
-                    enc.put_opt_safe_token(sym.safe_token)?;
-                }
+                put_str_records(enc, &facts.strs)?;
+                put_imp_records(enc, &facts.imps)?;
+                put_sym_records(enc, &facts.syms)?;
 
                 enc.put_u32(facts.asm_streams.len() as u32);
                 for stream in &facts.asm_streams {
@@ -2718,6 +2784,7 @@ impl WireCodec for WorkerResponse {
                     let block_count = dec.u32()?;
                     let sym = dec.opt_sym_handle()?;
                     let sym_safe_token = dec.opt_safe_token()?;
+                    let flags = dec.fn_flags()?;
                     fns.push(FnRecord {
                         entry_va,
                         size,
@@ -2727,6 +2794,7 @@ impl WireCodec for WorkerResponse {
                         block_count,
                         sym,
                         sym_safe_token,
+                        flags,
                     });
                 }
 
@@ -2756,68 +2824,9 @@ impl WireCodec for WorkerResponse {
                     });
                 }
 
-                let str_count = dec.u32()? as usize;
-                if str_count > MAX_STRS {
-                    return Err(WireError::SizeLimitExceeded);
-                }
-                let mut strs = Vec::with_capacity(str_count.min(1024));
-                for _ in 0..str_count {
-                    let handle = dec.handle()?;
-                    if handle.kind != HandleKind::Str {
-                        return Err(WireError::InvalidField);
-                    }
-                    let va = if dec.bool()? { Some(dec.u64()?) } else { None };
-                    let file_off = dec.u64()?;
-                    let len = dec.u32()?;
-                    strs.push(StrRecord {
-                        handle,
-                        va,
-                        file_off,
-                        len,
-                    });
-                }
-
-                let imp_count = dec.u32()? as usize;
-                if imp_count > MAX_IMPS {
-                    return Err(WireError::SizeLimitExceeded);
-                }
-                let mut imps = Vec::with_capacity(imp_count.min(1024));
-                for _ in 0..imp_count {
-                    let handle = dec.sym_handle()?;
-                    let va = dec.u64()?;
-                    let safe_token = dec.opt_safe_token()?;
-                    let stub_va = dec.opt_u64()?;
-                    let file_off = dec.u64()?;
-                    let byte_len = dec.u32()?;
-                    imps.push(ImpRecord {
-                        handle,
-                        va,
-                        safe_token,
-                        stub_va,
-                        file_off,
-                        byte_len,
-                    });
-                }
-
-                let sym_count = dec.u32()? as usize;
-                if sym_count > MAX_SYMS_PER_SLICE {
-                    return Err(WireError::SizeLimitExceeded);
-                }
-                let mut syms = Vec::with_capacity(sym_count.min(1024));
-                for _ in 0..sym_count {
-                    let handle = dec.sym_handle()?;
-                    let va = dec.opt_u64()?;
-                    let file_off = dec.u64()?;
-                    let byte_len = dec.u32()?;
-                    let safe_token = dec.opt_safe_token()?;
-                    syms.push(SymRecord {
-                        handle,
-                        va,
-                        file_off,
-                        byte_len,
-                        safe_token,
-                    });
-                }
+                let strs = get_str_records(dec)?;
+                let imps = get_imp_records(dec)?;
+                let syms = get_sym_records(dec)?;
 
                 let stream_count = dec.u32()? as usize;
                 if stream_count > MAX_FN_TOKEN_STREAMS {
@@ -3567,6 +3576,148 @@ fn get_count(dec: &mut Decoder<'_>, cap: usize) -> Result<usize, WireError> {
         return Err(WireError::SizeLimitExceeded);
     }
     Ok(n)
+}
+
+// ---------------------------------------------------------------------------
+// Redacted `str` / `imp` / `sym` record lists, shared by `T0T1Facts` and
+// `HandleFacts` so both carry byte-identical record encodings.
+// ---------------------------------------------------------------------------
+
+fn put_str_records(enc: &mut Encoder, strs: &[StrRecord]) -> Result<(), WireError> {
+    if strs.len() > MAX_STRS {
+        return Err(WireError::SizeLimitExceeded);
+    }
+    enc.put_u32(strs.len() as u32);
+    for s in strs {
+        if s.handle.kind != HandleKind::Str {
+            return Err(WireError::InvalidField);
+        }
+        enc.put_handle(s.handle);
+        enc.put_opt_u64(s.va);
+        enc.put_u64(s.file_off);
+        enc.put_u32(s.len);
+    }
+    Ok(())
+}
+
+fn get_str_records(dec: &mut Decoder<'_>) -> Result<Vec<StrRecord>, WireError> {
+    let n = get_count(dec, MAX_STRS)?;
+    let mut strs = Vec::with_capacity(n.min(1024));
+    for _ in 0..n {
+        let handle = dec.handle()?;
+        if handle.kind != HandleKind::Str {
+            return Err(WireError::InvalidField);
+        }
+        strs.push(StrRecord {
+            handle,
+            va: dec.opt_u64()?,
+            file_off: dec.u64()?,
+            len: dec.u32()?,
+        });
+    }
+    Ok(strs)
+}
+
+fn put_imp_records(enc: &mut Encoder, imps: &[ImpRecord]) -> Result<(), WireError> {
+    if imps.len() > MAX_IMPS {
+        return Err(WireError::SizeLimitExceeded);
+    }
+    enc.put_u32(imps.len() as u32);
+    for imp in imps {
+        if imp.handle.kind != HandleKind::Sym {
+            return Err(WireError::InvalidField);
+        }
+        enc.put_handle(imp.handle);
+        enc.put_u64(imp.va);
+        enc.put_opt_safe_token(imp.safe_token)?;
+        enc.put_opt_u64(imp.stub_va);
+        enc.put_u64(imp.file_off);
+        enc.put_u32(imp.byte_len);
+    }
+    Ok(())
+}
+
+fn get_imp_records(dec: &mut Decoder<'_>) -> Result<Vec<ImpRecord>, WireError> {
+    let n = get_count(dec, MAX_IMPS)?;
+    let mut imps = Vec::with_capacity(n.min(1024));
+    for _ in 0..n {
+        imps.push(ImpRecord {
+            handle: dec.sym_handle()?,
+            va: dec.u64()?,
+            safe_token: dec.opt_safe_token()?,
+            stub_va: dec.opt_u64()?,
+            file_off: dec.u64()?,
+            byte_len: dec.u32()?,
+        });
+    }
+    Ok(imps)
+}
+
+fn put_sym_records(enc: &mut Encoder, syms: &[SymRecord]) -> Result<(), WireError> {
+    if syms.len() > MAX_SYMS_PER_SLICE {
+        return Err(WireError::SizeLimitExceeded);
+    }
+    enc.put_u32(syms.len() as u32);
+    for sym in syms {
+        if sym.handle.kind != HandleKind::Sym {
+            return Err(WireError::InvalidField);
+        }
+        enc.put_handle(sym.handle);
+        enc.put_opt_u64(sym.va);
+        enc.put_u64(sym.file_off);
+        enc.put_u32(sym.byte_len);
+        enc.put_opt_safe_token(sym.safe_token)?;
+    }
+    Ok(())
+}
+
+fn get_sym_records(dec: &mut Decoder<'_>) -> Result<Vec<SymRecord>, WireError> {
+    let n = get_count(dec, MAX_SYMS_PER_SLICE)?;
+    let mut syms = Vec::with_capacity(n.min(1024));
+    for _ in 0..n {
+        syms.push(SymRecord {
+            handle: dec.sym_handle()?,
+            va: dec.opt_u64()?,
+            file_off: dec.u64()?,
+            byte_len: dec.u32()?,
+            safe_token: dec.opt_safe_token()?,
+        });
+    }
+    Ok(syms)
+}
+
+/// Wire layout: `slice_sha256[32]`, `u32` count + `u64` VAs, then the `str`, `imp`, and
+/// `sym` record lists exactly as encoded inside `WorkerResponse::T0T1Result`.
+impl WireCodec for HandleFacts {
+    fn encode_body(&self, enc: &mut Encoder) -> Result<(), WireError> {
+        if self.fn_vas.len() > MAX_FNS {
+            return Err(WireError::SizeLimitExceeded);
+        }
+        enc.put_raw(self.slice_sha256.as_bytes());
+        enc.put_u32(self.fn_vas.len() as u32);
+        for &va in &self.fn_vas {
+            enc.put_u64(va);
+        }
+        put_str_records(enc, &self.strs)?;
+        put_imp_records(enc, &self.imps)?;
+        put_sym_records(enc, &self.syms)
+    }
+
+    fn decode_body(dec: &mut Decoder<'_>) -> Result<Self, WireError> {
+        let slice_sha256 = SliceSha256::from_bytes(dec.fixed::<32>()?);
+        let n = get_count(dec, MAX_FNS)?;
+        let mut fn_vas = Vec::with_capacity(n.min(1024));
+        for _ in 0..n {
+            fn_vas.push(dec.u64()?);
+        }
+        Ok(Self {
+            slice_sha256,
+            fn_vas,
+            strs: get_str_records(dec)?,
+            imps: get_imp_records(dec)?,
+            syms: get_sym_records(dec)?,
+        })
+    }
 }
 
 fn get_trace_script(dec: &mut Decoder<'_>) -> Result<TraceScript, WireError> {
@@ -4372,6 +4523,7 @@ mod tests {
                         block_count: 4,
                         sym: None,
                         sym_safe_token: None,
+                        flags: 0,
                     },
                     FnRecord {
                         entry_va: 0x401040,
@@ -4386,6 +4538,7 @@ mod tests {
                             b"strlen",
                         )),
                         sym_safe_token: lookup_safe_token("strlen"),
+                        flags: FN_FLAG_LOOP | FN_FLAG_CRYPTO_ISA | FN_FLAG_RODATA_REF,
                     },
                 ],
                 calls: vec![CallRecord {
@@ -5618,6 +5771,7 @@ mod wave1_symbols_and_batch_tests {
             block_count: 1,
             sym,
             sym_safe_token,
+            flags: 0,
         }
     }
 
@@ -5690,11 +5844,12 @@ mod wave1_symbols_and_batch_tests {
         );
 
         // Decoder: forge `sym_safe_token` past the table. With no other records after
-        // `fns`, the body ends with: flag(1) idx(2) | calls..syms,asm counts (6 x u32).
+        // `fns`, the body ends with: flag(1) idx(2) | fn flags (u32) | calls..syms,asm
+        // counts (6 x u32).
         let mut f = empty_facts();
         f.fns = vec![fn_rec(None, Some(0))];
         let mut body = body_of(&facts_msg(f));
-        let idx_pos = body.len() - 6 * 4 - 2;
+        let idx_pos = body.len() - 7 * 4 - 2;
         assert_eq!(body[idx_pos - 1], 1);
         body[idx_pos..idx_pos + 2].copy_from_slice(&safe_tokens_len().to_le_bytes());
         assert_eq!(
@@ -5706,7 +5861,7 @@ mod wave1_symbols_and_batch_tests {
         let mut f = empty_facts();
         f.fns = vec![fn_rec(None, None)];
         let mut body = body_of(&facts_msg(f));
-        let flag_pos = body.len() - 6 * 4 - 1;
+        let flag_pos = body.len() - 7 * 4 - 1;
         assert_eq!(body[flag_pos], 0);
         body[flag_pos] = 2;
         assert_eq!(
@@ -6070,5 +6225,340 @@ mod wave1_symbols_and_batch_tests {
     /// First index past the end of `SAFE_TOKENS` (always invalid).
     fn safe_tokens_len() -> u16 {
         u16::try_from(crate::token::SAFE_TOKENS.len()).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod v2_1a_fn_flags_and_handle_facts_tests {
+    //! Wave 1 V2-1A: `FnRecord.flags` landmark bitmask and the compact `HandleFacts` wire.
+
+    use super::*;
+    use crate::token::{lookup_mnemonic, lookup_safe_token};
+
+    fn roundtrip<T: WireCodec + PartialEq + fmt::Debug>(msg: &T) -> Vec<u8> {
+        let bytes = msg.encode_frame().unwrap();
+        assert_eq!(&T::decode_frame(&bytes, MAX_FRAME_LEN).unwrap(), msg);
+        for cut in 0..bytes.len() {
+            assert!(
+                T::decode_frame(&bytes[..cut], MAX_FRAME_LEN).is_err(),
+                "truncation at {cut} should fail"
+            );
+        }
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert_eq!(
+            T::decode_frame(&extra, MAX_FRAME_LEN).unwrap_err(),
+            WireError::TrailingBytes
+        );
+        bytes
+    }
+
+    fn body_of<T: WireCodec>(msg: &T) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        msg.encode_body(&mut enc).unwrap();
+        enc.into_bytes()
+    }
+
+    fn frame(body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn fn_rec(entry_va: u64, flags: u32) -> FnRecord {
+        FnRecord {
+            entry_va,
+            size: 16,
+            is_lib: false,
+            lib_safe_token: None,
+            fn_content_hash: FnContentHash {
+                alg: FnHashAlg::LyseFnHashV1,
+                hash: Sha256::digest(b"fn"),
+            },
+            block_count: 3,
+            sym: None,
+            sym_safe_token: None,
+            flags,
+        }
+    }
+
+    fn sample_facts() -> T0T1Facts {
+        let sym = |name: &[u8], off: u64| {
+            Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::FileOff(off), name)
+        };
+        T0T1Facts {
+            format: TargetFormatIsa::ElfX86_64,
+            segs: vec![],
+            fns: vec![
+                fn_rec(0x1000, 0),
+                fn_rec(0x1040, FN_FLAG_LOOP | FN_FLAG_BITMIX),
+                fn_rec(0x1080, FN_FLAGS_KNOWN),
+            ],
+            calls: vec![],
+            xrefs: vec![],
+            strs: vec![
+                StrRecord {
+                    handle: Handle::from_raw_bytes(
+                        HandleKind::Str,
+                        HandleLoc::Va(0x3000),
+                        b"secret",
+                    ),
+                    va: Some(0x3000),
+                    file_off: 0x2000,
+                    len: 6,
+                },
+                StrRecord {
+                    handle: Handle::from_raw_bytes(
+                        HandleKind::Str,
+                        HandleLoc::FileOff(0x2100),
+                        b"other",
+                    ),
+                    va: None,
+                    file_off: 0x2100,
+                    len: 5,
+                },
+            ],
+            imps: vec![ImpRecord {
+                handle: sym(b"malloc", 0x200),
+                va: 0x4000,
+                safe_token: lookup_safe_token("malloc"),
+                stub_va: Some(0x1200),
+                file_off: 0x200,
+                byte_len: 6,
+            }],
+            syms: vec![
+                SymRecord {
+                    handle: sym(b"main", 0x300),
+                    va: Some(0x1000),
+                    file_off: 0x300,
+                    byte_len: 4,
+                    safe_token: lookup_safe_token("main"),
+                },
+                SymRecord {
+                    handle: sym(b"undefined_ext", 0x310),
+                    va: None,
+                    file_off: 0x310,
+                    byte_len: 13,
+                    safe_token: None,
+                },
+            ],
+            asm_streams: vec![],
+        }
+    }
+
+    #[test]
+    fn fn_flag_bits_are_distinct_single_bits_covering_known_mask() {
+        let mut union = 0u32;
+        for (bit, label) in FN_FLAG_LABELS {
+            assert_eq!(bit.count_ones(), 1, "{label} must be a single bit");
+            assert_eq!(union & bit, 0, "{label} overlaps another flag");
+            assert!(label.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
+            union |= bit;
+        }
+        assert_eq!(union, FN_FLAGS_KNOWN);
+        assert_eq!(FN_FLAGS_KNOWN, 0b11_1111);
+        assert_eq!(FN_FLAG_LOOP, 1);
+        assert_eq!(FN_FLAG_SWITCH, 2);
+        assert_eq!(FN_FLAG_CRYPTO_ISA, 4);
+        assert_eq!(FN_FLAG_CRYPTO_CONST, 8);
+        assert_eq!(FN_FLAG_BITMIX, 16);
+        assert_eq!(FN_FLAG_RODATA_REF, 32);
+    }
+
+    #[test]
+    fn format_fn_flags_is_canonical() {
+        assert_eq!(format_fn_flags(0), "-");
+        assert!(fn_flags_labels(0).is_empty());
+        assert_eq!(
+            format_fn_flags(FN_FLAGS_KNOWN),
+            "loop,switch,crypto-isa,crypto-const,bitmix,rodata"
+        );
+        assert_eq!(format_fn_flags(FN_FLAG_LOOP), "loop");
+        assert_eq!(format_fn_flags(FN_FLAG_SWITCH), "switch");
+        assert_eq!(format_fn_flags(FN_FLAG_CRYPTO_ISA), "crypto-isa");
+        assert_eq!(format_fn_flags(FN_FLAG_CRYPTO_CONST), "crypto-const");
+        assert_eq!(format_fn_flags(FN_FLAG_BITMIX), "bitmix");
+        assert_eq!(format_fn_flags(FN_FLAG_RODATA_REF), "rodata");
+        // Ascending bit order regardless of how the mask was built.
+        assert_eq!(
+            format_fn_flags(FN_FLAG_RODATA_REF | FN_FLAG_LOOP),
+            "loop,rodata"
+        );
+        assert_eq!(
+            fn_flags_labels(FN_FLAG_BITMIX | FN_FLAG_SWITCH),
+            vec!["switch", "bitmix"]
+        );
+        // Unknown bits never produce output.
+        assert_eq!(format_fn_flags(1 << 31), "-");
+        assert_eq!(format_fn_flags((1 << 6) | FN_FLAG_LOOP), "loop");
+    }
+
+    #[test]
+    fn fn_record_flags_roundtrip_in_t0t1_result() {
+        let facts = sample_facts();
+        let msg = WorkerResponse::T0T1Result(Box::new(facts.clone()));
+        roundtrip(&msg);
+        let bytes = msg.encode_frame().unwrap();
+        let WorkerResponse::T0T1Result(back) =
+            WorkerResponse::decode_frame(&bytes, MAX_FRAME_LEN).unwrap()
+        else {
+            panic!("expected T0T1Result");
+        };
+        let flags: Vec<u32> = back.fns.iter().map(|f| f.flags).collect();
+        assert_eq!(
+            flags,
+            vec![0, FN_FLAG_LOOP | FN_FLAG_BITMIX, FN_FLAGS_KNOWN]
+        );
+    }
+
+    #[test]
+    fn fn_record_flags_is_u32_le_after_sym_safe_token() {
+        let mut facts = sample_facts();
+        facts.fns = vec![fn_rec(0x1000, FN_FLAG_SWITCH | FN_FLAG_CRYPTO_CONST)];
+        facts.strs.clear();
+        facts.imps.clear();
+        facts.syms.clear();
+        let body = body_of(&WorkerResponse::T0T1Result(Box::new(facts)));
+        // tag, format, segs=0, fns=1, then the fn record.
+        let fn_start = 1 + 1 + 4 + 4;
+        // entry_va, size, is_lib, lib_safe_token=None, alg+hash, block_count, sym=None, sym_safe_token=None.
+        let flags_at = fn_start + 8 + 8 + 1 + 1 + 33 + 4 + 1 + 1;
+        assert_eq!(
+            body[flags_at..flags_at + 4],
+            (FN_FLAG_SWITCH | FN_FLAG_CRYPTO_CONST).to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn fn_record_unknown_flag_bits_are_rejected() {
+        let mut facts = sample_facts();
+        facts.fns = vec![fn_rec(0x1000, 1 << 6)];
+        assert_eq!(
+            WorkerResponse::T0T1Result(Box::new(facts.clone()))
+                .encode_frame()
+                .unwrap_err(),
+            WireError::InvalidField
+        );
+
+        facts.fns = vec![fn_rec(0x1000, FN_FLAG_LOOP)];
+        facts.strs.clear();
+        facts.imps.clear();
+        facts.syms.clear();
+        let mut body = body_of(&WorkerResponse::T0T1Result(Box::new(facts)));
+        let flags_at = 1 + 1 + 4 + 4 + 8 + 8 + 1 + 1 + 33 + 4 + 1 + 1;
+        assert_eq!(body[flags_at..flags_at + 4], FN_FLAG_LOOP.to_le_bytes());
+        body[flags_at + 3] = 0x80;
+        assert_eq!(
+            WorkerResponse::decode_frame(&frame(&body), MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidField
+        );
+    }
+
+    #[test]
+    fn handle_facts_from_t0t1_projects_handle_tables() {
+        let facts = sample_facts();
+        let sha = SliceSha256::digest(b"slice");
+        let hf = HandleFacts::from_t0t1(sha, &facts);
+        assert_eq!(hf.slice_sha256, sha);
+        assert_eq!(hf.fn_vas, vec![0x1000, 0x1040, 0x1080]);
+        assert_eq!(hf.strs, facts.strs);
+        assert_eq!(hf.imps, facts.imps);
+        assert_eq!(hf.syms, facts.syms);
+    }
+
+    #[test]
+    fn handle_facts_roundtrip() {
+        let sha = SliceSha256::digest(b"slice");
+        let hf = HandleFacts::from_t0t1(sha, &sample_facts());
+        roundtrip(&hf);
+        let empty = HandleFacts {
+            slice_sha256: sha,
+            fn_vas: vec![],
+            strs: vec![],
+            imps: vec![],
+            syms: vec![],
+        };
+        let bytes = roundtrip(&empty);
+        // 32-byte slice hash + four zero counts.
+        assert_eq!(bytes.len(), 4 + 32 + 4 * 4);
+    }
+
+    #[test]
+    fn handle_facts_records_match_t0t1_result_bytes_and_skip_asm_streams() {
+        let mut facts = sample_facts();
+        let sha = SliceSha256::digest(b"slice");
+        let hf = HandleFacts::from_t0t1(sha, &facts);
+        let hf_body = body_of(&hf);
+        let records = &hf_body[32 + 4 + 8 * hf.fn_vas.len()..];
+
+        // With no asm_streams the T0T1Result body ends with str|imp|sym records + `u32` 0.
+        let t_body = body_of(&WorkerResponse::T0T1Result(Box::new(facts.clone())));
+        let (head, tail) = t_body.split_at(t_body.len() - 4);
+        assert_eq!(tail, [0, 0, 0, 0]);
+        assert!(head.ends_with(records));
+
+        // Heavy asm_streams change nothing in the projection.
+        let mov = lookup_mnemonic("mov").unwrap();
+        facts.asm_streams = (0..64)
+            .map(|i| FnTokenStream {
+                entry_va: 0x1000 + i,
+                tokens: vec![Token::Mnemonic(mov); 1024],
+            })
+            .collect();
+        assert_eq!(HandleFacts::from_t0t1(sha, &facts), hf);
+        let full = WorkerResponse::T0T1Result(Box::new(facts))
+            .encode_frame()
+            .unwrap();
+        let compact = hf.encode_frame().unwrap();
+        assert!(compact.len() * 100 < full.len());
+    }
+
+    #[test]
+    fn handle_facts_enforces_caps() {
+        let sha = SliceSha256::digest(b"slice");
+        let base = HandleFacts {
+            slice_sha256: sha,
+            fn_vas: vec![],
+            strs: vec![],
+            imps: vec![],
+            syms: vec![],
+        };
+
+        let over_fns = HandleFacts {
+            fn_vas: vec![0; MAX_FNS + 1],
+            ..base.clone()
+        };
+        assert_eq!(
+            over_fns.encode_frame().unwrap_err(),
+            WireError::SizeLimitExceeded
+        );
+
+        // Each count field claiming one past its cap is rejected before any allocation.
+        let caps = [MAX_FNS, MAX_STRS, MAX_IMPS, MAX_SYMS_PER_SLICE];
+        for (field, cap) in caps.into_iter().enumerate() {
+            let mut body = body_of(&base);
+            let at = 32 + 4 * field;
+            body[at..at + 4].copy_from_slice(&((cap + 1) as u32).to_le_bytes());
+            assert_eq!(
+                HandleFacts::decode_frame(&frame(&body), MAX_FRAME_LEN).unwrap_err(),
+                WireError::SizeLimitExceeded,
+                "count field {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn handle_facts_rejects_wrong_handle_kinds() {
+        let sha = SliceSha256::digest(b"slice");
+        let mut hf = HandleFacts::from_t0t1(sha, &sample_facts());
+        let str_handle = hf.strs[0].handle;
+        hf.strs[0].handle.kind = HandleKind::Sym;
+        assert_eq!(hf.encode_frame().unwrap_err(), WireError::InvalidField);
+        hf.strs[0].handle = str_handle;
+        hf.imps[0].handle.kind = HandleKind::Str;
+        assert_eq!(hf.encode_frame().unwrap_err(), WireError::InvalidField);
+        hf.imps.clear();
+        hf.syms[0].handle.kind = HandleKind::Str;
+        assert_eq!(hf.encode_frame().unwrap_err(), WireError::InvalidField);
     }
 }

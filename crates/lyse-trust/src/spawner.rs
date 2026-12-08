@@ -1436,6 +1436,10 @@ fn close_fds_from(start_fd: RawFd) {
 ///   `local-verify-test`).
 /// - `w-verify` gets an empty environment plus `PATH` (to find `clang`), and `TMPDIR` and
 ///   `HOME` set to the fresh scratch directory. Its stderr is discarded (INV-RED-5).
+/// - A configured `clang` is passed as `--clang <path>`. The directories of a configured
+///   `clang` and `lld` are put first on that `PATH`, and under `lyse-jail` both are
+///   granted `--exec`. `w-verify` compiles with `clang -c` and has no `--lld` flag, so
+///   `lld` is reached through `PATH` only.
 ///
 /// Compiled only into unit tests, debug builds, and builds with the `local-verify-test`
 /// feature. It is the only runner for which
@@ -1451,11 +1455,15 @@ pub struct LocalProcessZone2BRunner {
     pub scratch_root: PathBuf,
     /// `lyse-jail`, used on Linux only.
     pub lyse_jail: Option<PathBuf>,
+    /// The C compiler passed to `w-verify` as `--clang`.
+    pub clang: Option<PathBuf>,
+    /// The ELF linker whose directory is put first on `w-verify`'s `PATH`.
+    pub lld: Option<PathBuf>,
 }
 
 #[cfg(any(test, debug_assertions, feature = "local-verify-test"))]
 mod local_process {
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -1573,7 +1581,39 @@ mod local_process {
                 sleigh_dir: sleigh_dir.into(),
                 scratch_root: scratch_root.into(),
                 lyse_jail,
+                clang: None,
+                lld: None,
             }
+        }
+
+        /// Use this `clang` and `lld` for every check instead of whatever `PATH` holds.
+        pub fn with_toolchain(mut self, clang: Option<PathBuf>, lld: Option<PathBuf>) -> Self {
+            self.clang = clang;
+            self.lld = lld;
+            self
+        }
+
+        /// The `PATH` given to `w-verify`: the directories of the configured `clang` and
+        /// `lld`, in that order and without repeats, then `inherited`.
+        pub fn command_path(&self, inherited: Option<&OsStr>) -> Option<OsString> {
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            for tool in [&self.clang, &self.lld].into_iter().flatten() {
+                // A directory containing `:` cannot be expressed in `PATH`; skip it rather
+                // than let it split into two entries. `--clang` still names the compiler.
+                if let Some(dir) = tool.parent().filter(|d| !d.as_os_str().is_empty())
+                    && std::env::join_paths([dir]).is_ok()
+                    && !dirs.iter().any(|d| d == dir)
+                {
+                    dirs.push(dir.to_path_buf());
+                }
+            }
+            if let Some(inherited) = inherited {
+                dirs.extend(std::env::split_paths(inherited));
+            }
+            if dirs.is_empty() {
+                return None;
+            }
+            std::env::join_paths(&dirs).ok()
         }
 
         /// True when this host runs `w-verify` under `lyse-jail`.
@@ -1596,6 +1636,9 @@ mod local_process {
                 "--scratch".into(),
                 scratch.into(),
             ];
+            if let Some(clang) = &self.clang {
+                worker.extend(["--clang".into(), clang.clone().into()]);
+            }
             let Some(jail) = self.lyse_jail.as_ref().filter(|_| self.jailed()) else {
                 // macOS local-process runs unjailed (no Landlock/seccomp) and is test/eval-only (`local-verify-test`).
                 worker.push("--no-jail-for-test".into());
@@ -1618,9 +1661,16 @@ mod local_process {
                 "--exec".into(),
                 self.w_verify.clone().into(),
             ];
-            if Path::new("/nix/store").is_dir() {
+            let nix_store = Path::new("/nix/store");
+            let nix_toolchain = nix_store.is_dir();
+            if nix_toolchain {
                 // The toolchain (`clang`, its resource dir, and libraries) lives here.
-                a.extend(["--exec".into(), "/nix/store".into()]);
+                a.extend(["--exec".into(), nix_store.into()]);
+            }
+            for tool in [&self.clang, &self.lld].into_iter().flatten() {
+                if !(nix_toolchain && tool.starts_with(nix_store)) {
+                    a.extend(["--exec".into(), tool.clone().into()]);
+                }
             }
             a.extend([
                 "--cpu-s".into(),
@@ -1665,7 +1715,7 @@ mod local_process {
                 self.command_argv(&input.sample_copy_path, scratch.path(), input.timeout);
             let mut cmd = Command::new(&program);
             cmd.args(&args).env_clear();
-            if let Some(path) = std::env::var_os("PATH") {
+            if let Some(path) = self.command_path(std::env::var_os("PATH").as_deref()) {
                 cmd.env("PATH", path);
             }
             cmd.env("TMPDIR", scratch.path())
@@ -1796,7 +1846,7 @@ mod local_process {
 #[cfg(test)]
 mod local_process_tests {
     use super::*;
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
 
     fn strs(v: &[OsString]) -> Vec<String> {
         v.iter().map(|a| a.to_string_lossy().into_owned()).collect()
@@ -1863,6 +1913,206 @@ mod local_process_tests {
             assert_eq!(prog, PathBuf::from("/w-verify"));
             assert_eq!(args.last().map(String::as_str), Some("--no-jail-for-test"));
         }
+    }
+
+    #[test]
+    fn configured_toolchain_is_forwarded_in_argv_and_path() {
+        let plain = LocalProcessZone2BRunner::new("/w-verify", "/sleigh", "/root", None);
+        let r = plain.clone().with_toolchain(
+            Some(PathBuf::from("/tc/llvm/bin/clang")),
+            Some(PathBuf::from("/tc/lld/bin/ld.lld")),
+        );
+        let (prog, args) = r.command_argv(
+            Path::new("/s/sample"),
+            Path::new("/root/check-1"),
+            Duration::from_secs(60),
+        );
+        assert_eq!(prog, PathBuf::from("/w-verify"));
+        assert_eq!(
+            strs(&args),
+            [
+                "--sample",
+                "/s/sample",
+                "--sleigh-dir",
+                "/sleigh",
+                "--scratch",
+                "/root/check-1",
+                "--clang",
+                "/tc/llvm/bin/clang",
+                "--no-jail-for-test"
+            ]
+        );
+        // `w-verify` rejects unknown flags and never links: `lld` travels on `PATH` only.
+        assert!(!strs(&args).iter().any(|a| a == "--lld"));
+
+        // Tool directories come first, in clang-then-lld order, then the inherited PATH.
+        assert_eq!(
+            r.command_path(Some(OsStr::new("/usr/bin:/bin"))),
+            Some(OsString::from("/tc/llvm/bin:/tc/lld/bin:/usr/bin:/bin"))
+        );
+        assert_eq!(
+            r.command_path(None),
+            Some(OsString::from("/tc/llvm/bin:/tc/lld/bin"))
+        );
+        // One toolchain directory is listed once.
+        let same = plain.clone().with_toolchain(
+            Some(PathBuf::from("/tc/bin/clang")),
+            Some(PathBuf::from("/tc/bin/ld.lld")),
+        );
+        assert_eq!(
+            same.command_path(Some(OsStr::new("/bin"))),
+            Some(OsString::from("/tc/bin:/bin"))
+        );
+        // lld alone: PATH only, no `--clang`.
+        let lld_only = plain
+            .clone()
+            .with_toolchain(None, Some(PathBuf::from("/tc/lld/bin/ld.lld")));
+        let (_, args) =
+            lld_only.command_argv(Path::new("/s"), Path::new("/r"), Duration::from_secs(1));
+        assert!(!strs(&args).iter().any(|a| a == "--clang"));
+        assert_eq!(
+            lld_only.command_path(Some(OsStr::new("/bin"))),
+            Some(OsString::from("/tc/lld/bin:/bin"))
+        );
+        // A directory that `PATH` cannot express is skipped, never split.
+        let colon = plain
+            .clone()
+            .with_toolchain(Some(PathBuf::from("/a:b/clang")), None);
+        assert_eq!(
+            colon.command_path(Some(OsStr::new("/bin"))),
+            Some(OsString::from("/bin"))
+        );
+        let (_, args) = colon.command_argv(Path::new("/s"), Path::new("/r"), Duration::ZERO);
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--clang" && w[1] == "/a:b/clang")
+        );
+
+        // Unconfigured: argv and PATH are exactly what they were.
+        let (_, args) = plain.command_argv(Path::new("/s"), Path::new("/r"), Duration::ZERO);
+        assert!(!strs(&args).iter().any(|a| a == "--clang"));
+        assert_eq!(
+            plain.command_path(Some(OsStr::new("/usr/bin:/bin"))),
+            Some(OsString::from("/usr/bin:/bin"))
+        );
+        assert_eq!(plain.command_path(None), None);
+    }
+
+    #[test]
+    fn jailed_argv_grants_exec_to_the_configured_toolchain() {
+        let r = LocalProcessZone2BRunner::new(
+            "/w-verify",
+            "/sleigh",
+            "/root",
+            Some(PathBuf::from("/bin/lyse-jail")),
+        )
+        .with_toolchain(
+            Some(PathBuf::from("/opt/llvm/bin/clang")),
+            Some(PathBuf::from("/opt/llvm/bin/ld.lld")),
+        );
+        let (_, args) = r.command_argv(
+            Path::new("/s/sample"),
+            Path::new("/root/check-1"),
+            Duration::from_secs(1),
+        );
+        let args = strs(&args);
+        let tail = &args[args.iter().position(|a| a == "--").map_or(0, |i| i + 1)..];
+        assert!(
+            tail.windows(2)
+                .any(|w| w == ["--clang", "/opt/llvm/bin/clang"])
+        );
+        if cfg!(target_os = "linux") {
+            let head = &args[..args.iter().position(|a| a == "--").unwrap()];
+            assert!(
+                head.windows(2)
+                    .any(|w| w == ["--exec", "/opt/llvm/bin/clang"])
+            );
+            assert!(
+                head.windows(2)
+                    .any(|w| w == ["--exec", "/opt/llvm/bin/ld.lld"])
+            );
+        } else {
+            assert!(!args.iter().any(|a| a == "--exec"));
+        }
+    }
+
+    #[test]
+    fn spawned_w_verify_receives_clang_flag_and_toolchain_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lt-toolchain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tc = dir.join("tc");
+        fs::create_dir_all(&tc).unwrap();
+        // Shell builtins only, so the script works whatever PATH it is given.
+        let record = dir.join("record");
+        fs::write(
+            &record,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >'{d}/argv'\nprintf '%s' \"$PATH\" >'{d}/path'\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o755)).unwrap();
+        let r = LocalProcessZone2BRunner::new(&record, &dir, dir.join("scratch"), None)
+            .with_toolchain(Some(tc.join("clang")), Some(tc.join("ld.lld")));
+        let input = Zone2BCheckInput {
+            vsock_path: dir.join("unused.sock"),
+            vsock_gid: None,
+            kernel_path: dir.join("k"),
+            verifier_image_path: dir.join("i"),
+            sample_copy_path: dir.join("sample"),
+            binary_sha256: Sha256::ZERO,
+            rootfs_sha256: Sha256::ZERO,
+            request: WorkerRequest::VerifyCheck {
+                nonce: [3; 32],
+                seed: [0; 32],
+                fn_id: lyse_proto::id::FnId {
+                    binary_sha256: lyse_proto::id::BinarySha256::digest(b"x"),
+                    slice_id: lyse_proto::id::SliceId::Thin,
+                    entry_va: 0x1000,
+                },
+                expected_fn_hash: lyse_proto::id::FnContentHash {
+                    alg: lyse_proto::id::FnHashAlg::RangeV1,
+                    hash: Sha256::ZERO,
+                },
+                mode: lyse_proto::attest::CheckMode::Bytes,
+                claim_value: lyse_proto::claim::ClaimValue::Const(
+                    lyse_proto::claim::ConstClaimValue {
+                        va: 0x1000,
+                        len: 1,
+                        bytes: vec![0x90],
+                    },
+                ),
+                min_block_coverage_bps: 9000,
+                max_cases: 1024,
+            },
+            expected_nonce: [3; 32],
+            timeout: Duration::from_secs(10),
+        };
+        // No verdict frame: a typed worker failure, after the script has recorded.
+        assert_eq!(
+            r.run_check(&input).unwrap_err().code,
+            ErrorCode::WorkerFailed
+        );
+        let argv = fs::read_to_string(dir.join("argv")).unwrap();
+        let argv: Vec<&str> = argv.lines().collect();
+        let clang = tc.join("clang");
+        assert!(
+            argv.windows(2)
+                .any(|w| w[0] == "--clang" && Path::new(w[1]) == clang),
+            "{argv:?}"
+        );
+        assert!(!argv.contains(&"--lld"), "{argv:?}");
+        let path = fs::read_to_string(dir.join("path")).unwrap();
+        let first: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(first.first(), Some(&tc), "{path}");
+        assert_eq!(
+            first.iter().filter(|d| **d == tc).count(),
+            1,
+            "listed once: {path}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

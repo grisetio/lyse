@@ -9,6 +9,12 @@
 //! sample, started on the first T2 request and reused after it, so the load
 //! (parse, analysis, function discovery) is paid once instead of per function.
 //!
+//! A server that sits idle for [`PoolConfig::idle_timeout`] (default 30 s) is shut
+//! down by a reaper thread: its stdin is closed and it is reaped, so an idle VM
+//! does not keep a loaded program in memory. The next request starts a fresh one.
+//! Every server runs with `--max-fn-memory` [`SERVE_MAX_FN_MEMORY_MIB`], so one
+//! huge function cannot grow a server without bound.
+//!
 //! A server is killed and dropped after a timeout, an over-long line, a line that
 //! is not JSON, or an unexpected exit; the next request starts a fresh one. A
 //! reused server that closes its stdout before answering (for example `SIGXCPU`
@@ -36,8 +42,8 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Condvar, Mutex, MutexGuard};
-use std::thread;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use lyse_proto::wire::{ErrorCode, TypedError};
@@ -52,6 +58,10 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_OUTPUT: usize = 4 * 1024 * 1024;
 /// How long a server may take to exit after its stdin closes before it is killed.
 const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+/// Default time a `kuna serve` process may wait for a request before it is shut down.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// `kuna serve --max-fn-memory`: per-function memory cap in MiB.
+pub const SERVE_MAX_FN_MEMORY_MIB: u32 = 128;
 /// Smallest and largest default pool size.
 pub const MIN_DEFAULT_POOL: usize = 2;
 pub const MAX_DEFAULT_POOL: usize = 4;
@@ -94,6 +104,9 @@ pub struct PoolConfig {
     pub timeout: Duration,
     /// Stdout byte cap per process.
     pub max_output: usize,
+    /// How long an idle `kuna serve` process is kept. `None` keeps it until the
+    /// pool is dropped.
+    pub idle_timeout: Option<Duration>,
     /// The complete environment given to `kuna`.
     pub env: Vec<(OsString, OsString)>,
 }
@@ -108,6 +121,7 @@ impl PoolConfig {
             size: default_pool_size(),
             timeout: DEFAULT_TIMEOUT,
             max_output: DEFAULT_MAX_OUTPUT,
+            idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             env: default_env(),
         }
     }
@@ -227,7 +241,8 @@ pub fn kuna_decompile_args(sample: &Path, entry_va: u64, timeout: Duration) -> V
 }
 
 /// Arguments for a `kuna serve` process: the `kuna decompile --json` flags of
-/// [`kuna_decompile_args`] without the function selection, which comes from stdin.
+/// [`kuna_decompile_args`] without the function selection, which comes from stdin,
+/// plus the per-function memory cap [`SERVE_MAX_FN_MEMORY_MIB`].
 pub fn kuna_serve_args(sample: &Path, timeout: Duration) -> Vec<OsString> {
     let secs = timeout.as_secs() + u64::from(timeout.subsec_nanos() > 0);
     vec![
@@ -238,6 +253,8 @@ pub fn kuna_serve_args(sample: &Path, timeout: Duration) -> Vec<OsString> {
         "aliases,ranges,line_mappings,types".into(),
         "--max-fn-seconds".into(),
         secs.max(1).to_string().into(),
+        "--max-fn-memory".into(),
+        SERVE_MAX_FN_MEMORY_MIB.to_string().into(),
     ]
 }
 
@@ -277,14 +294,98 @@ struct SampleServers {
     unsupported: bool,
 }
 
+type ServerMap = HashMap<PathBuf, SampleServers>;
+
+/// Server table shared with the idle reaper thread.
+#[derive(Default)]
+struct Shared {
+    servers: Mutex<ServerMap>,
+    /// Set when the pool is dropped; the reaper exits.
+    closing: Mutex<bool>,
+    /// Wakes the reaper on close.
+    wake: Condvar,
+}
+
+impl Shared {
+    fn lock_servers(&self) -> MutexGuard<'_, ServerMap> {
+        self.servers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Remove every server idle for at least `idle` and return them with the
+    /// time the next remaining server expires.
+    fn take_expired(&self, idle: Duration, now: Instant) -> (Vec<Server>, Option<Instant>) {
+        let mut expired = Vec::new();
+        let mut next: Option<Instant> = None;
+        for sample in self.lock_servers().values_mut() {
+            let (old, keep): (Vec<Server>, Vec<Server>) = std::mem::take(&mut sample.idle)
+                .into_iter()
+                .partition(|s| now.saturating_duration_since(s.idle_since) >= idle);
+            expired.extend(old);
+            for s in &keep {
+                let at = s.idle_since + idle;
+                next = Some(next.map_or(at, |n| n.min(at)));
+            }
+            sample.idle = keep;
+        }
+        (expired, next)
+    }
+}
+
+/// Shut down servers that stay idle for `idle`, until the pool closes.
+fn reap_idle(shared: &Shared, idle: Duration) {
+    let mut closing = shared.closing.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if *closing {
+            return;
+        }
+        drop(closing);
+        let now = Instant::now();
+        let (expired, next) = shared.take_expired(idle, now);
+        // Closing stdin and reaping happens outside the table lock.
+        drop(expired);
+        // A server parked after this scan expires no earlier than `now + idle`.
+        let wait = next.map_or(idle, |at| at.saturating_duration_since(Instant::now()));
+        closing = shared.closing.lock().unwrap_or_else(|e| e.into_inner());
+        if *closing {
+            return;
+        }
+        closing = shared
+            .wake
+            .wait_timeout(closing, wait.max(Duration::from_millis(1)))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
 /// A bounded pool of `kuna` subprocesses. Safe to share across threads.
 pub struct KunaPool {
     cfg: PoolConfig,
     slots: Mutex<Slots>,
     cv: Condvar,
-    servers: Mutex<HashMap<PathBuf, SampleServers>>,
+    shared: Arc<Shared>,
+    /// The idle reaper, started with the first server.
+    reaper: Mutex<Option<JoinHandle<()>>>,
     /// `kuna serve` processes started so far.
     servers_started: Mutex<u64>,
+}
+
+impl Drop for KunaPool {
+    fn drop(&mut self) {
+        *self
+            .shared
+            .closing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = true;
+        self.shared.wake.notify_all();
+        let reaper = self
+            .reaper
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(h) = reaper {
+            let _ = h.join();
+        }
+    }
 }
 
 /// What the stdout reader of a server saw.
@@ -302,7 +403,9 @@ enum LineEvent {
 /// Why one server exchange failed.
 enum ServeFail {
     /// End of stream before a complete answer.
-    Closed { partial: bool },
+    Closed {
+        partial: bool,
+    },
     Timeout,
     Overflow,
     /// A line that is not a JSON document: the stream is no longer trusted.
@@ -319,6 +422,8 @@ struct Server {
     lines: mpsc::Receiver<LineEvent>,
     /// Requests this server answered.
     answered: u64,
+    /// When the server last became idle.
+    idle_since: Instant,
 }
 
 impl Server {
@@ -439,7 +544,8 @@ impl KunaPool {
             cfg,
             slots: Mutex::new(Slots::default()),
             cv: Condvar::new(),
-            servers: Mutex::new(HashMap::new()),
+            shared: Arc::new(Shared::default()),
+            reaper: Mutex::new(None),
             servers_started: Mutex::new(0),
         }
     }
@@ -457,8 +563,24 @@ impl KunaPool {
         self.lock_servers().values().map(|s| s.idle.len()).sum()
     }
 
-    fn lock_servers(&self) -> MutexGuard<'_, HashMap<PathBuf, SampleServers>> {
-        self.servers.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock_servers(&self) -> MutexGuard<'_, ServerMap> {
+        self.shared.lock_servers()
+    }
+
+    /// Start the idle reaper once, when the pool has a timeout and its first server.
+    fn ensure_reaper(&self) {
+        let Some(idle) = self.cfg.idle_timeout else {
+            return;
+        };
+        let mut reaper = self.reaper.lock().unwrap_or_else(|e| e.into_inner());
+        if reaper.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        *reaper = thread::Builder::new()
+            .name("w-kuna-idle".into())
+            .spawn(move || reap_idle(&shared, idle))
+            .ok();
     }
 
     /// Decompile the functions at `entry_vas` of `sample` on its `kuna serve`
@@ -466,7 +588,11 @@ impl KunaPool {
     ///
     /// The wall-clock budget is the pool timeout per function. On any failure the
     /// server is killed; the next request starts a fresh one.
-    pub fn serve_request(&self, sample: &Path, entry_vas: &[u64]) -> Result<ServeAnswer, TypedError> {
+    pub fn serve_request(
+        &self,
+        sample: &Path,
+        entry_vas: &[u64],
+    ) -> Result<ServeAnswer, TypedError> {
         let _slot = self.acquire();
         if self
             .lock_servers()
@@ -492,6 +618,7 @@ impl KunaPool {
             };
             let fail = match server.exchange(line.clone(), deadline) {
                 Ok(doc) => {
+                    server.idle_since = Instant::now();
                     self.lock_servers()
                         .entry(sample.to_path_buf())
                         .or_default()
@@ -541,6 +668,7 @@ impl KunaPool {
     }
 
     fn spawn_server(&self, sample: &Path) -> Result<Server, TypedError> {
+        self.ensure_reaper();
         let args = kuna_serve_args(sample, self.cfg.timeout);
         let mut cmd = self.command(&args);
         cmd.stdin(Stdio::piped());
@@ -578,6 +706,7 @@ impl KunaPool {
             requests: Some(req_tx),
             lines: line_rx,
             answered: 0,
+            idle_since: Instant::now(),
         })
     }
 
@@ -636,6 +765,11 @@ impl KunaPool {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // On modern macOS (xzone malloc), `malloc_zone_pressure_relief` is a no-op;
+        // disabling the large-allocation cache at process start cuts persistent `kuna serve`
+        // footprint ~2x with zero warm-latency penalty.
+        #[cfg(target_os = "macos")]
+        cmd.env("MallocLargeCache", "0");
         cmd
     }
 
@@ -1058,6 +1192,8 @@ exit 0
                 "aliases,ranges,line_mappings,types",
                 "--max-fn-seconds",
                 "6",
+                "--max-fn-memory",
+                "128",
             ])
         );
         assert_eq!(serve_request_line(&[0x401000]), b"0x401000\n");
@@ -1111,7 +1247,10 @@ exit 0
         let pids = pids(&dir);
         let t = Instant::now();
         while pids[..4].iter().any(|&pid| alive(pid)) {
-            assert!(t.elapsed() < Duration::from_secs(5), "a failed server survived");
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "a failed server survived"
+            );
             thread::sleep(Duration::from_millis(20));
         }
         assert!(alive(pids[4]));
@@ -1179,12 +1318,80 @@ exit 0
         assert_eq!(pids.len(), 2);
         let t = Instant::now();
         drop(p);
-        assert!(t.elapsed() < Duration::from_secs(3), "took {:?}", t.elapsed());
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            t.elapsed()
+        );
         let t = Instant::now();
         while pids.iter().any(|&pid| alive(pid)) {
-            assert!(t.elapsed() < Duration::from_secs(5), "a server survived the pool");
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "a server survived the pool"
+            );
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn idle_servers_are_shut_down_and_replaced_on_demand() {
+        let dir = TempDir::new("idle");
+        let body = SERVE_MOCK.replace("__DIR__", dir.path().to_str().unwrap());
+        let kuna = write_script(&dir, "kuna", &body);
+        let mut cfg = PoolConfig::new(&kuna);
+        cfg.size = 2;
+        cfg.timeout = Duration::from_millis(5000);
+        cfg.max_output = 1 << 20;
+        cfg.idle_timeout = Some(Duration::from_millis(300));
+        let p = KunaPool::new(cfg);
+        let x = Path::new("/x");
+
+        // Requests closer together than the idle timeout keep one server.
+        for _ in 0..4 {
+            doc(p.serve_request(x, &[1]));
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(p.servers_started(), 1);
+        let first = pids(&dir)[0];
+
+        // Idle past the timeout: the server is shut down and reaped.
+        let t = Instant::now();
+        while p.idle_servers() > 0 || alive(first) {
+            assert!(t.elapsed() < Duration::from_secs(5), "idle server survived");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(t.elapsed() >= Duration::from_millis(100));
+
+        // The next request starts a fresh one.
+        doc(p.serve_request(x, &[1]));
+        assert_eq!(p.servers_started(), 2);
+        assert_eq!(p.idle_servers(), 1);
+
+        // Dropping the pool stops the reaper and the live server promptly.
+        let second = pids(&dir)[1];
+        let t = Instant::now();
+        drop(p);
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            t.elapsed()
+        );
+        let t = Instant::now();
+        while alive(second) {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "a server survived the pool"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Without a timeout a server stays until the pool goes.
+        let mut cfg = PoolConfig::new(&kuna);
+        cfg.idle_timeout = None;
+        let p = KunaPool::new(cfg);
+        doc(p.serve_request(x, &[1]));
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(p.idle_servers(), 1);
     }
 
     #[test]

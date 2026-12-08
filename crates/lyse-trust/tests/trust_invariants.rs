@@ -4743,6 +4743,8 @@ fn local_verify_flags_are_refused_by_release_builds() {
         w_verify: Some(PathBuf::from("/w-verify")),
         sleigh_dir: Some(PathBuf::from("/sleigh")),
         zone2b_jail: None,
+        clang: None,
+        lld: None,
         allow_single_uid_for_test: single,
     };
     // A production release build (no `local-verify-test`) refuses every test-only flag.
@@ -4804,6 +4806,42 @@ fn local_verify_flags_are_refused_by_release_builds() {
         validate_local_verify_flags(&no_sleigh, true, false),
         Err(LocalVerifyFlagError::Missing("--sleigh-dir"))
     );
+
+    // `--clang` / `--lld`: refused by release builds, need the local runner, and carried
+    // into the setup unchanged.
+    for (flags, flag) in [
+        (
+            LocalVerifyFlags {
+                clang: Some(PathBuf::from("/tc/clang")),
+                ..LocalVerifyFlags::default()
+            },
+            "--clang",
+        ),
+        (
+            LocalVerifyFlags {
+                lld: Some(PathBuf::from("/tc/ld.lld")),
+                ..LocalVerifyFlags::default()
+            },
+            "--lld",
+        ),
+    ] {
+        assert_eq!(
+            validate_local_verify_flags(&flags, false, false),
+            Err(LocalVerifyFlagError::NotCompiled(flag))
+        );
+        assert_eq!(
+            validate_local_verify_flags(&flags, true, false),
+            Err(LocalVerifyFlagError::NeedsLocalProcess(flag))
+        );
+    }
+    let mut toolchain = local(false);
+    toolchain.clang = Some(PathBuf::from("/tc/clang"));
+    toolchain.lld = Some(PathBuf::from("/tc/ld.lld"));
+    let setup = validate_local_verify_flags(&toolchain, true, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(setup.clang, Some(PathBuf::from("/tc/clang")));
+    assert_eq!(setup.lld, Some(PathBuf::from("/tc/ld.lld")));
 }
 
 /// The daemon binary itself: what this build does with the test-only flags.
@@ -4846,9 +4884,37 @@ fn lyse_trustd_validates_local_verify_flags() {
         let (code, err) = run(&with_spawner);
         assert_eq!(code, Some(2));
         assert!(err.contains("--spawner-bin"), "{err}");
+        // Toolchain flags need the local runner and must name executable files.
+        let (code, err) = run(&["--clang", "/bin/sh"]);
+        assert_eq!(code, Some(2));
+        assert!(
+            err.contains("--clang requires --zone2b local-process"),
+            "{err}"
+        );
+        let (code, err) = run(&["--lld", "/bin/sh"]);
+        assert_eq!(code, Some(2));
+        assert!(
+            err.contains("--lld requires --zone2b local-process"),
+            "{err}"
+        );
+        for (flag, bad) in [("--clang", "/nonexistent/clang"), ("--lld", "/")] {
+            let mut args = local.to_vec();
+            args.extend([flag, bad]);
+            let (code, err) = run(&args);
+            assert_eq!(code, Some(2), "{args:?}");
+            assert!(
+                err.contains(&format!("{flag} {bad} is not an executable file")),
+                "{err}"
+            );
+        }
     } else {
-        // Release build without `local-verify-test`: both flags are refused, typed.
-        for args in [&local[..], &["--allow-single-uid-for-test"][..]] {
+        // Release build without `local-verify-test`: every test-only flag is refused, typed.
+        for args in [
+            &local[..],
+            &["--allow-single-uid-for-test"][..],
+            &["--clang", "/bin/sh"][..],
+            &["--lld", "/bin/sh"][..],
+        ] {
             let (code, err) = run(args);
             assert_eq!(code, Some(2), "{args:?}");
             assert!(err.contains("E_UNSUPPORTED"), "{err}");

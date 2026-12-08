@@ -149,7 +149,11 @@ printf '{{"functions":[{{"name":"f","address":"%s","code":"int f(void) {{ return
     let calls = std::fs::read_to_string(&log).unwrap();
     let runs = calls.lines().filter(|l| l.starts_with("0x")).count();
     assert_eq!(runs, vas.len(), "one kuna run per request");
-    assert_eq!(calls.lines().filter(|l| *l == "--json").count(), 1, "one serve probe");
+    assert_eq!(
+        calls.lines().filter(|l| *l == "--json").count(),
+        1,
+        "one serve probe"
+    );
 
     // Closing stdin ends the serve loop: exit status 0, no stray output.
     drop(stdin);
@@ -246,7 +250,12 @@ fn serve_mode_answers_single_and_batch_requests_from_one_kuna_process() {
         slice_sha256: slice,
         entry_vas: vas.to_vec(),
     };
-    let serves = || std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+    let serves = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
 
     for va in [1u64, 2, 4] {
         assert!(matches!(
@@ -258,19 +267,36 @@ fn serve_mode_answers_single_and_batch_requests_from_one_kuna_process() {
         panic!("expected a batch result");
     };
     assert_eq!(engine, RenderEngine::Kuna);
-    assert_eq!(results.iter().map(|r| r.entry_va).collect::<Vec<_>>(), [5, 6, 7]);
-    assert!(results.iter().all(|r| !r.tokens.is_empty() && r.diags.is_empty()));
-    assert_eq!(serves(), 1, "one kuna serve process for all requests so far");
+    assert_eq!(
+        results.iter().map(|r| r.entry_va).collect::<Vec<_>>(),
+        [5, 6, 7]
+    );
+    assert!(
+        results
+            .iter()
+            .all(|r| !r.tokens.is_empty() && r.diags.is_empty())
+    );
+    assert_eq!(
+        serves(),
+        1,
+        "one kuna serve process for all requests so far"
+    );
 
     // 0x9 is not a function: its batch line fails as a whole, every function is
     // then asked alone, and only 0x9 falls back.
     let WorkerResponse::DecompileBatchResult { results, .. } = ask(batch(&[8, 9, 10])) else {
         panic!("expected a batch result");
     };
-    assert_eq!(results.iter().map(|r| r.entry_va).collect::<Vec<_>>(), [8, 9, 10]);
+    assert_eq!(
+        results.iter().map(|r| r.entry_va).collect::<Vec<_>>(),
+        [8, 9, 10]
+    );
     assert!(!results[0].tokens.is_empty() && !results[2].tokens.is_empty());
     assert!(results[1].tokens.is_empty());
-    assert_eq!(results[1].diags, [lyse_proto::token::DiagCode::DecompilerFallbackAsm]);
+    assert_eq!(
+        results[1].diags,
+        [lyse_proto::token::DiagCode::DecompilerFallbackAsm]
+    );
     assert_eq!(serves(), 1);
 
     // 0x3 crashes the server. A reused server that dies before answering is
@@ -281,7 +307,10 @@ fn serve_mode_answers_single_and_batch_requests_from_one_kuna_process() {
     };
     assert_eq!(e.code, ErrorCode::WorkerFailed);
     assert_eq!(serves(), 2);
-    assert!(matches!(ask(single(1)), WorkerResponse::DecompileResult { entry_va: 1, .. }));
+    assert!(matches!(
+        ask(single(1)),
+        WorkerResponse::DecompileResult { entry_va: 1, .. }
+    ));
     assert_eq!(serves(), 3);
     assert!(child.try_wait().unwrap().is_none(), "w-kuna exited");
 

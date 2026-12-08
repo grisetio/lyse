@@ -4,7 +4,8 @@
 //!
 //! `unsafe` in `lyse-daemon` is strictly isolated to OS CSPRNG (`getentropy` / `getrandom`),
 //! `LISTEN_FDS` socket-activation FD adoption, plain `fsync(2)` on Apple targets
-//! ([`sync_file_data`], [`sync_dir_data`]), and signal installation in `main.rs`.
+//! ([`sync_file_data`], [`sync_dir_data`]), returning freed heap pages to the OS
+//! ([`release_allocator_pages`]), and signal installation in `main.rs`.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -113,6 +114,42 @@ pub fn sync_file_data(f: &File) -> io::Result<()> {
     #[cfg(not(target_vendor = "apple"))]
     {
         f.sync_data()
+    }
+}
+
+/// Return free pages held by the system allocator to the OS.
+///
+/// T0/T1 ingestion decodes a large `T0T1Facts` frame (token streams, xrefs, strings)
+/// that is dropped once `facts.db` is published. The freed memory otherwise stays with
+/// the allocator and counts against `lysed` until the allocator or kernel returns it.
+///
+/// macOS: `malloc_zone_pressure_relief(NULL, 0)` relieves every zone. On macOS 27.2 it
+/// releases nothing (returns 0) after a dnsmasq ingest: the empty "Malloc Small" regions
+/// stay dirty until the kernel's deferred reclaim takes them, about 5 to 15 s later.
+/// Only `MallocSpaceEfficient=1` in the environment at process start returns them at once.
+/// Linux glibc: `malloc_trim(0)` trims the main arena top and `madvise`s free chunks.
+/// Elsewhere: no-op.
+pub fn release_allocator_pages() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut core::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: a NULL zone means "all zones" and `goal = 0` means "as much as
+        // possible". The call takes no Rust-owned memory and only releases free pages.
+        unsafe {
+            malloc_zone_pressure_relief(core::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> core::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim` only releases free heap memory and takes no pointers.
+        unsafe {
+            malloc_trim(0);
+        }
     }
 }
 

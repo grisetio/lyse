@@ -1365,7 +1365,11 @@ fn resident_w_kuna_restarts_after_it_dies() {
     kuna.mark("crash.5");
     assert_eq!(sup.handle(&t2(0x40)), wf(detail::SIGNAL, 9));
     assert_eq!(kuna.spawns().len(), 4);
-    assert_eq!(sup.resident_pid(WorkerKind::Kuna), None, "a failed worker is not kept");
+    assert_eq!(
+        sup.resident_pid(WorkerKind::Kuna),
+        None,
+        "a failed worker is not kept"
+    );
 
     // The next request starts a fresh worker, which then stays resident.
     kuna.respond_nth(6, &decompiled(0x50, RenderEngine::Kuna));
@@ -1471,12 +1475,19 @@ fn a_missing_resident_worker_is_a_spawn_error_every_time() {
 // ---------------------------------------------------------------- resident w-native
 
 #[test]
-fn resident_w_native_serves_scan_analyze_and_mech_from_one_process() {
+fn resident_w_native_is_shut_down_after_analyze_t0t1() {
     let tmp = TempDir::new("res-native");
     let native = Mock::new(tmp.path(), "native", RESIDENT);
     let kuna = Mock::new(tmp.path(), "kuna", RESIDENT);
-    let reqs = [slice_scan(), analyze(), mech(), analyze(), mech()];
-    let resps = [slice_table(), t0t1(), mech_result(), t0t1(), mech_result()];
+    let reqs = [slice_scan(), mech(), analyze(), mech(), mech(), analyze()];
+    let resps = [
+        slice_table(),
+        mech_result(),
+        t0t1(),
+        mech_result(),
+        mech_result(),
+        t0t1(),
+    ];
     for (n, r) in resps.iter().enumerate() {
         native.respond_nth(n as u32, r);
     }
@@ -1484,26 +1495,227 @@ fn resident_w_native_serves_scan_analyze_and_mech_from_one_process() {
     let mut cfg = config(Zone::Analysis, tmp.path());
     cfg.set_worker(WorkerKind::Native, native.cmd());
     cfg.set_worker(WorkerKind::Kuna, kuna.cmd());
-    let mut host = Host::start(cfg);
+    let sup = Supervisor::new(cfg);
 
     for (n, (req, resp)) in reqs.iter().zip(&resps).enumerate() {
-        assert_eq!(&host.call(req), resp);
+        assert_eq!(&sup.handle(req), resp);
         assert_eq!(native.nth_request(n as u32).as_ref(), Some(req));
-        if n == 1 {
-            // A T2 request in between uses its own resident worker.
-            assert_eq!(host.call(&t2(0x10)), decompiled(0x10, RenderEngine::Kuna));
+        let pid = *native.spawns().last().unwrap();
+        if matches!(req, WorkerRequest::AnalyzeT0T1 { .. }) {
+            // Shut down cleanly (stdin closed, exited on its own, reaped)
+            // before the reply was returned.
+            assert_eq!(sup.resident_pid(WorkerKind::Native), None);
+            assert!(native.dir.join("clean-exit").exists(), "clean shutdown");
+            std::fs::remove_file(native.dir.join("clean-exit")).unwrap();
+            assert!(is_gone(pid), "w-native {pid} outlived AnalyzeT0T1");
+            if n == 2 {
+                // T2 runs with w-native gone.
+                assert_eq!(sup.handle(&t2(0x10)), decompiled(0x10, RenderEngine::Kuna));
+                assert!(sup.resident_pid(WorkerKind::Kuna).is_some());
+            }
+        } else {
+            // Scans and checks keep the worker for the next request.
+            assert_eq!(sup.resident_pid(WorkerKind::Native), Some(pid));
         }
     }
-    let spawns = native.spawns();
-    assert_eq!(spawns.len(), 1, "one w-native for the whole session");
+    // scan + mech + analyze | mech + mech + analyze: two processes.
+    assert_eq!(native.spawns().len(), 2);
     assert_eq!(kuna.spawns().len(), 1);
-    assert_eq!(kuna.nth_request(0), Some(t2(0x10)));
+}
 
-    let (end, seen) = host.finish();
-    assert_eq!(end, ServeEnd::HostClosed);
-    assert!(native.dir.join("clean-exit").exists(), "clean shutdown");
-    wait_gone(spawns[0]);
-    assert_no_canary(&seen);
+/// A resident mock that also records its argument list in `argv`.
+fn argv_resident() -> String {
+    format!("printf '%s\\n' \"$*\" >> \"$1/argv\"\n{RESIDENT}")
+}
+
+impl Mock {
+    /// The argument list of each start, in order.
+    fn argvs(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("argv"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The command with `--sample <path>` after the mock's own directory.
+    fn cmd_with_sample(&self, sample: &str) -> WorkerCmd {
+        let mut c = self.cmd();
+        c.args.push("--sample".into());
+        c.args.push(sample.into());
+        c
+    }
+}
+
+fn analyze_slice(slice: SliceSha256) -> WorkerRequest {
+    WorkerRequest::AnalyzeT0T1 {
+        slice_sha256: slice,
+        slice_id: SliceId::Thin,
+        slice_offset: 0,
+        slice_len: 4096,
+    }
+}
+
+fn t2_slice(slice: SliceSha256, entry_va: u64) -> WorkerRequest {
+    WorkerRequest::DecompileT2 {
+        slice_sha256: slice,
+        entry_va,
+    }
+}
+
+fn t0t1_with_fns(vas: &[u64]) -> WorkerResponse {
+    let WorkerResponse::T0T1Result(mut facts) = t0t1() else {
+        unreachable!()
+    };
+    facts.fns = vas
+        .iter()
+        .map(|&entry_va| lyse_proto::wire::FnRecord {
+            entry_va,
+            size: 4,
+            is_lib: false,
+            lib_safe_token: None,
+            fn_content_hash: fn_hash(),
+            block_count: 1,
+            sym: None,
+            sym_safe_token: None,
+            flags: lyse_proto::wire::FN_FLAG_LOOP,
+        })
+        .collect();
+    facts.asm_streams = vas
+        .iter()
+        .map(|&entry_va| lyse_proto::wire::FnTokenStream {
+            entry_va,
+            tokens: vec![Token::Keyword(Keyword::If); 64],
+        })
+        .collect();
+    WorkerResponse::T0T1Result(facts)
+}
+
+#[test]
+fn analyze_t0t1_saves_compact_handle_facts_per_slice() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("facts-file");
+    let native = Mock::new(tmp.path(), "native", RESIDENT);
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.set_worker(WorkerKind::Native, native.cmd());
+    let sup = Supervisor::new(cfg);
+
+    let full = t0t1_with_fns(&[0x1000, 0x2000]);
+    native.respond_nth(0, &full);
+    assert_eq!(sup.handle(&analyze()), full);
+    let WorkerResponse::T0T1Result(facts) = &full else {
+        unreachable!()
+    };
+
+    let path = facts_path(tmp.path(), sha());
+    assert_eq!(
+        path.file_name().unwrap().to_str().unwrap(),
+        format!("t0t1-{}.facts", sha())
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    let saved = HandleFacts::decode_frame(&bytes, MAX_FRAME_LEN).unwrap();
+    assert_eq!(saved, HandleFacts::from_t0t1(sha(), facts));
+    assert_eq!(saved.fn_vas, [0x1000, 0x2000]);
+    // The token streams stay out of the file.
+    assert!(bytes.len() < full.encode_frame().unwrap().len());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // No temp file is left behind, and the old fixed path is not written.
+    let names: Vec<String> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("t0t1"))
+        .collect();
+    assert_eq!(names, [format!("t0t1-{}.facts", sha())]);
+
+    // A typed error saves nothing.
+    let other = SliceSha256::digest(b"other");
+    native.respond_nth(1, &err(ErrorCode::Unsupported, 0));
+    assert_eq!(
+        sup.handle(&analyze_slice(other)),
+        err(ErrorCode::Unsupported, 0)
+    );
+    assert!(!facts_path(tmp.path(), other).exists());
+
+    // Re-analysis replaces the file in place.
+    let again = t0t1_with_fns(&[0x3000]);
+    native.respond_nth(2, &again);
+    assert_eq!(sup.handle(&analyze()), again);
+    let saved = HandleFacts::decode_frame(&std::fs::read(&path).unwrap(), MAX_FRAME_LEN).unwrap();
+    assert_eq!(saved.fn_vas, [0x3000]);
+
+    drop(sup);
+    assert!(!path.exists(), "the supervisor removes its facts files");
+}
+
+#[test]
+fn resident_w_kuna_restarts_when_the_facts_slice_changes() {
+    let tmp = TempDir::new("facts-kuna");
+    let native = Mock::new(tmp.path(), "native", RESIDENT);
+    let kuna = Mock::new(tmp.path(), "kuna", &argv_resident());
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.set_worker(WorkerKind::Native, native.cmd());
+    cfg.set_worker(WorkerKind::Kuna, kuna.cmd_with_sample("/dev/vdb"));
+    let sup = Supervisor::new(cfg);
+    let a = sha();
+    let b = SliceSha256::digest(b"slice b");
+    let path_a = facts_path(tmp.path(), a);
+    let path_b = facts_path(tmp.path(), b);
+    let mut n = 0;
+    let mut t2_ok = |req: WorkerRequest| {
+        let WorkerRequest::DecompileT2 { entry_va, .. } = req else {
+            unreachable!()
+        };
+        kuna.respond_nth(n, &decompiled(entry_va, RenderEngine::Kuna));
+        n += 1;
+        assert_eq!(sup.handle(&req), decompiled(entry_va, RenderEngine::Kuna));
+    };
+
+    // Before any analysis: no facts.
+    t2_ok(t2_slice(a, 1));
+    assert_eq!(sup.kuna_facts_slice(), None);
+
+    // Facts for `a` appear: the next T2 on `a` restarts w-kuna with them.
+    native.respond_nth(0, &t0t1_with_fns(&[0x10]));
+    sup.handle(&analyze_slice(a));
+    t2_ok(t2_slice(a, 2));
+    assert_eq!(sup.kuna_facts_slice(), Some(a));
+    t2_ok(t2_slice(a, 3));
+    assert_eq!(kuna.spawns().len(), 2, "same facts: the worker is reused");
+
+    // Facts for `b`: a T2 on `b` switches; `a`'s file stays for later requests.
+    native.respond_nth(1, &t0t1_with_fns(&[0x20]));
+    sup.handle(&analyze_slice(b));
+    t2_ok(t2_slice(b, 4));
+    assert_eq!(sup.kuna_facts_slice(), Some(b));
+    t2_ok(t2_slice(a, 5));
+    assert_eq!(sup.kuna_facts_slice(), Some(a));
+    assert_eq!(kuna.spawns().len(), 4);
+
+    let dir = kuna.dir.to_str().unwrap().to_owned();
+    let fa = path_a.to_str().unwrap();
+    let fb = path_b.to_str().unwrap();
+    assert_eq!(
+        kuna.argvs(),
+        [
+            format!("{dir} --sample /dev/vdb"),
+            format!("{dir} --sample /dev/vdb --facts {fa}"),
+            format!("{dir} --sample /dev/vdb --facts {fb}"),
+            format!("{dir} --sample /dev/vdb --facts {fa}"),
+        ]
+    );
+    // Each replaced w-kuna was shut down.
+    let spawns = kuna.spawns();
+    for &pid in &spawns[..3] {
+        wait_gone(pid);
+    }
+    assert_eq!(sup.resident_pid(WorkerKind::Kuna), Some(spawns[3]));
+
+    drop(sup);
+    assert!(!path_a.exists() && !path_b.exists());
+    wait_gone(spawns[3]);
 }
 
 #[test]
@@ -1595,10 +1807,19 @@ fn t2_batch_results_must_answer_every_requested_va_in_order() {
     let req = t2_batch(&[1, 2, 3]);
     let k = |vas: &[u64]| batch_result(RenderEngine::Kuna, vas);
     assert_eq!(check_response(&req, &k(&[1, 2, 3])), Ok(()));
-    assert_eq!(check_response(&req, &k(&[1, 3, 2])), Err(mismatch::ENTRY_VA));
+    assert_eq!(
+        check_response(&req, &k(&[1, 3, 2])),
+        Err(mismatch::ENTRY_VA)
+    );
     assert_eq!(check_response(&req, &k(&[1, 2])), Err(mismatch::ENTRY_VA));
-    assert_eq!(check_response(&req, &k(&[1, 2, 3, 4])), Err(mismatch::ENTRY_VA));
-    assert_eq!(check_response(&req, &k(&[1, 2, 9])), Err(mismatch::ENTRY_VA));
+    assert_eq!(
+        check_response(&req, &k(&[1, 2, 3, 4])),
+        Err(mismatch::ENTRY_VA)
+    );
+    assert_eq!(
+        check_response(&req, &k(&[1, 2, 9])),
+        Err(mismatch::ENTRY_VA)
+    );
     assert_eq!(
         check_response(&req, &batch_result(RenderEngine::Ghidra, &[1, 2, 3])),
         Err(mismatch::ENGINE)
@@ -1607,10 +1828,7 @@ fn t2_batch_results_must_answer_every_requested_va_in_order() {
         check_response(&req, &decompiled(1, RenderEngine::Kuna)),
         Err(mismatch::KIND)
     );
-    assert_eq!(
-        check_response(&t2(1), &k(&[1])),
-        Err(mismatch::KIND)
-    );
+    assert_eq!(check_response(&t2(1), &k(&[1])), Err(mismatch::KIND));
     let typed = err(ErrorCode::Timeout, 1);
     assert_eq!(check_response(&req, &typed), Ok(()));
     // Zone 2B refuses batches like every analysis request.

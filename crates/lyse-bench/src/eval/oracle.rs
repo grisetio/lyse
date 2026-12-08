@@ -397,11 +397,61 @@ pub struct VerifyScorer {
     pub w_verify: PathBuf,
     pub w_native: PathBuf,
     pub sleigh: PathBuf,
+    /// Freestanding x86-64 ELF compiler (`stack::discover_verify_clang`), used for the
+    /// target ELF and passed to `w-verify --clang`.
     pub clang: PathBuf,
+    /// Host-runnable `ld.lld` (`stack::discover_lld`), used for the target ELF and
+    /// passed to `w-verify --lld` when that `w-verify` accepts the flag.
     pub lld: PathBuf,
+    pub w_verify_accepts_lld: bool,
+}
+
+/// True when `w_verify` parses `--lld <lld>`. `w-verify` exits 2 on an argument it
+/// does not know, before it reads stdin; with the flag accepted, the empty stdin is a
+/// bad request frame (exit 1).
+pub fn w_verify_accepts_lld(w_verify: &Path, lld: &Path) -> bool {
+    run_capture(
+        Command::new(w_verify)
+            .arg("--lld")
+            .arg(lld)
+            .arg("--sample")
+            .arg("/dev/null"),
+        Some(b""),
+        Duration::from_secs(10),
+    )
+    .is_ok_and(|c| !c.timed_out && c.code() != 2)
 }
 
 impl VerifyScorer {
+    pub fn new(
+        w_verify: PathBuf,
+        w_native: PathBuf,
+        sleigh: PathBuf,
+        clang: PathBuf,
+        lld: PathBuf,
+    ) -> Self {
+        let w_verify_accepts_lld = w_verify_accepts_lld(&w_verify, &lld);
+        Self {
+            w_verify,
+            w_native,
+            sleigh,
+            clang,
+            lld,
+            w_verify_accepts_lld,
+        }
+    }
+
+    /// `w-verify` arguments that name the toolchain: `--clang <clang>`, plus
+    /// `--lld <ld.lld>` when [`VerifyScorer::w_verify_accepts_lld`].
+    pub fn toolchain_args(&self) -> Vec<std::ffi::OsString> {
+        let mut a = vec!["--clang".into(), self.clang.clone().into_os_string()];
+        if self.w_verify_accepts_lld {
+            a.push("--lld".into());
+            a.push(self.lld.clone().into_os_string());
+        }
+        a
+    }
+
     fn build_elf(&self, dir: &Path, func: &str, gt_source: &str) -> Result<PathBuf> {
         fs::create_dir_all(dir)?;
         let c = dir.join("target.c");
@@ -412,12 +462,18 @@ impl VerifyScorer {
             Command::new(&self.clang)
                 .env_remove("NIX_CFLAGS_COMPILE")
                 .env_remove("NIX_LDFLAGS")
+                // The ground truth is built for w-verify to judge: integer registers
+                // only (references are integer C; vectorized SSE code would be
+                // inconclusive(fp_simd)) and no jump tables (an indirect jump through
+                // one is inconclusive(unstubbed_call)). Both keep the semantics.
                 .args([
                     "--target=x86_64-unknown-linux-gnu",
                     "-ffreestanding",
                     "-fno-stack-protector",
                     "-fno-asynchronous-unwind-tables",
                     "-fno-exceptions",
+                    "-mgeneral-regs-only",
+                    "-fno-jump-tables",
                     "-O2",
                     "-c",
                 ])
@@ -447,6 +503,11 @@ impl VerifyScorer {
         Ok(elf)
     }
 
+    /// Check `candidate` against `gt_source` with `w-verify` equivalence. Returns
+    /// `Some(true)` on a pass, `Some(false)` on a fail (a counterexample), and `None`
+    /// when `w-verify` reaches no verdict (inconclusive or unsupported, for example a
+    /// target that calls another function: `inconclusive(unstubbed_call)`), with a
+    /// detail line either way.
     #[allow(clippy::too_many_arguments)]
     pub fn score_src(
         &self,
@@ -457,7 +518,7 @@ impl VerifyScorer {
         arity: u8,
         gt_source: &str,
         candidate: &str,
-    ) -> Result<(bool, String)> {
+    ) -> Result<(Option<bool>, String)> {
         let elf = self.build_elf(dir, func, gt_source)?;
         let bytes = fs::read(&elf)?;
         let va =
@@ -501,12 +562,13 @@ impl VerifyScorer {
         let frame = req.encode_frame().map_err(|e| err(e.to_string()))?;
         let out = run_capture(
             Command::new(&self.w_verify)
+                .env("LYSE_VERIFY_CLANG", &self.clang)
+                .env("LYSE_VERIFY_LLD", &self.lld)
                 .arg("--sample")
                 .arg(&elf)
                 .arg("--sleigh-dir")
                 .arg(&self.sleigh)
-                .arg("--clang")
-                .arg(&self.clang)
+                .args(self.toolchain_args())
                 .arg("--scratch")
                 .arg(dir),
             Some(&frame),
@@ -515,13 +577,22 @@ impl VerifyScorer {
         let (resp, _) = crate::workers::decode_responses(&out.stdout);
         match resp.first() {
             Some(WorkerResponse::TypedVerdict(v)) if v.nonce == nonce => Ok((
-                v.verdict == Verdict::Pass,
+                match v.verdict {
+                    Verdict::Pass => Some(true),
+                    Verdict::Fail => Some(false),
+                    Verdict::Inconclusive(_) | Verdict::Unsupported => None,
+                },
                 format!(
-                    "w-verify {} cases={} coverage={}/{}",
-                    v.verdict.as_str(),
+                    "w-verify {} cases={} coverage={}/{}{}",
+                    v.verdict,
                     v.cases_run,
                     v.coverage.hit_blocks,
-                    v.coverage.total_blocks
+                    v.coverage.total_blocks,
+                    if v.unstubbed_calls > 0 {
+                        format!(" unstubbed_calls={}", v.unstubbed_calls)
+                    } else {
+                        String::new()
+                    }
                 ),
             )),
             Some(WorkerResponse::TypedVerdict(_)) => Err(err("w-verify echoed a wrong nonce")),
@@ -712,10 +783,17 @@ fn score_reconstruct_equiv(cx: &OracleContext<'_>) -> Result<OracleResult> {
             &gt_src,
             &cand,
         ) {
-            Ok((v_ok, v_detail)) => (
+            // Only a w-verify counterexample overrides the reference runner; with no
+            // verdict, the reference runner decides alone.
+            Ok((Some(v_ok), v_detail)) => (
                 v_ok && ref_ok,
                 "w-verify+reference".into(),
                 format!("{v_detail}; reference: {ref_detail}"),
+            ),
+            Ok((None, v_detail)) => (
+                ref_ok,
+                "reference".into(),
+                format!("{ref_detail} (w-verify gave no verdict: {v_detail})"),
             ),
             Err(e) => (
                 ref_ok,

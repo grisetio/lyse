@@ -1648,6 +1648,7 @@ fn workspace_rows(f: &T0T1Facts, bytes: &[u8]) -> WorkspaceFacts {
                 in_deg: in_deg.get(&r.entry_va).copied().unwrap_or(0),
                 out_deg: out_deg.get(&r.entry_va).copied().unwrap_or(0),
                 strs: strs_per_fn.get(&r.entry_va).copied().unwrap_or(0),
+                flags: r.flags,
                 content_hash: Some(r.fn_content_hash),
             })
             .collect(),

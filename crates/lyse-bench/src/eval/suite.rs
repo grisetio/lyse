@@ -845,6 +845,90 @@ fn parse_toml_array(
     }
 }
 
+/// A pinned task slice chosen by [`select_slice`], recorded in `receipt.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceSpec {
+    pub count: usize,
+    pub seed: u64,
+    /// SHA-256 of the selected task ids, sorted, each followed by `\n`.
+    pub ids_sha256: String,
+}
+
+/// SHA-256 of the sorted ids, each followed by `\n` (the slice fingerprint).
+pub fn slice_ids_sha256<'a>(ids: impl IntoIterator<Item = &'a str>) -> String {
+    let mut ids: Vec<&str> = ids.into_iter().collect();
+    ids.sort_unstable();
+    let mut buf = String::new();
+    for id in ids {
+        buf.push_str(id);
+        buf.push('\n');
+    }
+    Sha256::digest(buf.as_bytes()).to_hex()
+}
+
+/// Keep a deterministic, stratified slice of `count` tasks (in suite order).
+///
+/// Tasks are grouped by kind (`reconstruct-fn`, `decbench`, `classify`, ...). Each
+/// group is ordered by `SHA-256(seed || id)` and the groups by `SHA-256(seed || kind)`;
+/// tasks are then taken one per group, round-robin, until `count` are chosen. The
+/// choice depends only on the task ids, kinds and `seed`, never on file order or the
+/// environment, so the same suite, count and seed always give the same slice.
+pub fn select_slice(tasks: &mut Vec<EvalTask>, count: usize, seed: u64) -> Result<SliceSpec> {
+    if count == 0 || count > tasks.len() {
+        return Err(err(format!(
+            "--slice-count {count} is out of range: the suite has {} task(s)",
+            tasks.len()
+        )));
+    }
+    let key = |tag: u8, s: &str| {
+        let mut b = seed.to_le_bytes().to_vec();
+        b.push(tag);
+        b.extend_from_slice(s.as_bytes());
+        Sha256::digest(&b).0
+    };
+    let mut groups: BTreeMap<&str, Vec<([u8; 32], usize)>> = BTreeMap::new();
+    for (i, t) in tasks.iter().enumerate() {
+        groups
+            .entry(t.kind.as_str())
+            .or_default()
+            .push((key(0, &t.id), i));
+    }
+    // (SHA-256(seed || kind), the kind's tasks as (SHA-256(seed || id), suite index)).
+    type Group = ([u8; 32], Vec<([u8; 32], usize)>);
+    let mut order: Vec<Group> = groups
+        .into_iter()
+        .map(|(kind, mut g)| {
+            g.sort_unstable();
+            (key(1, kind), g)
+        })
+        .collect();
+    order.sort_unstable_by_key(|g| g.0);
+    let mut picked: BTreeSet<usize> = BTreeSet::new();
+    let mut round = 0usize;
+    while picked.len() < count {
+        for (_, g) in &order {
+            if picked.len() == count {
+                break;
+            }
+            if let Some(&(_, i)) = g.get(round) {
+                picked.insert(i);
+            }
+        }
+        round += 1;
+    }
+    let mut i = 0usize;
+    tasks.retain(|_| {
+        let keep = picked.contains(&i);
+        i += 1;
+        keep
+    });
+    Ok(SliceSpec {
+        count,
+        seed,
+        ids_sha256: slice_ids_sha256(tasks.iter().map(|t| t.id.as_str())),
+    })
+}
+
 /// Resolve a task binary specification (`builtin:<id>`, `env:VAR/sub`, relative or absolute path).
 /// When `builtin:<id>` is requested, compiles the fixture into `work_dir` using `clang`.
 pub fn resolve_binary(
@@ -1665,6 +1749,121 @@ expected = ""
             assert_eq!(s.split, Split::PublicHoldout);
             assert!(!s.tasks.is_empty());
         }
+    }
+
+    #[test]
+    fn hard_dev_suite_parses_with_four_tasks_outside_the_holdout_lock() {
+        let root = repo_root();
+        let path = root.join("tests/eval/suites/hard-dev.toml");
+        let s = load_suite(&path).expect("hard-dev.toml must parse cleanly");
+        assert_eq!(s.split, Split::Dev);
+        assert_eq!(s.suite_id, "lyse-eval-hard-dev-v1");
+        let ids: Vec<&str> = s.tasks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "hard-sbox-feistel",
+                "hard-switch-crc",
+                "hard-large-dispatch",
+                "hard-cross-version-diff"
+            ]
+        );
+        for t in &s.tasks {
+            assert!(matches!(
+                t.oracle,
+                OracleKind::ReconstructEquiv | OracleKind::TransferCheck
+            ));
+            assert!(t.arity == 1 || t.arity == 2, "{}", t.id);
+            assert!(
+                t.binary.starts_with("target/eval/hard-dev/"),
+                "{}",
+                t.binary
+            );
+            // Inline reference source, so transfer-check scores it as reconstruct-equiv.
+            assert!(t.expected.contains('{') && t.expected.contains("return"));
+            assert!(t.prompt.contains(&t.function), "{}", t.id);
+        }
+        let xver = &s.tasks[3];
+        assert_eq!(xver.kind, TaskKind::TransferV1V2);
+        assert!(xver.binary_v2.ends_with("-v2"));
+        // Never part of the frozen holdout.
+        let lock = fs::read_to_string(root.join("tests/eval/holdout.lock")).unwrap();
+        assert!(!lock.contains("hard-dev"));
+        let holdout =
+            fs::read_to_string(root.join("tests/eval/suites/public-holdout.toml")).unwrap();
+        for id in ids {
+            assert!(
+                !holdout.contains(&format!("\"{id}\"")),
+                "{id} in the holdout"
+            );
+        }
+    }
+
+    fn slice_task(id: &str, kind: TaskKind) -> EvalTask {
+        let mut t = builtin_suite().tasks[0].clone();
+        t.id = id.to_string();
+        t.kind = kind;
+        t
+    }
+
+    fn slice_fixture() -> Vec<EvalTask> {
+        let mut v = Vec::new();
+        for i in 0..6 {
+            v.push(slice_task(&format!("dec-{i}"), TaskKind::Decbench));
+        }
+        for i in 0..3 {
+            v.push(slice_task(&format!("cls-{i}"), TaskKind::Classify));
+        }
+        v.push(slice_task("cry-0", TaskKind::CryptoFlag));
+        v
+    }
+
+    #[test]
+    fn slice_is_deterministic_stratified_and_order_independent() {
+        let mut a = slice_fixture();
+        let sa = select_slice(&mut a, 4, 7).unwrap();
+        let kinds: BTreeSet<&str> = a.iter().map(|t| t.kind.as_str()).collect();
+        // Round one takes one task of every kind before any kind gets a second.
+        assert_eq!(
+            kinds.len(),
+            3,
+            "{:?}",
+            a.iter().map(|t| &t.id).collect::<Vec<_>>()
+        );
+        assert_eq!(a.len(), 4);
+        assert_eq!(sa.count, 4);
+        assert_eq!(sa.seed, 7);
+
+        // Same seed, shuffled suite order: the same ids and fingerprint.
+        let mut b = slice_fixture();
+        b.reverse();
+        let sb = select_slice(&mut b, 4, 7).unwrap();
+        assert_eq!(sa.ids_sha256, sb.ids_sha256);
+        let ids = |v: &[EvalTask]| v.iter().map(|t| t.id.clone()).collect::<BTreeSet<_>>();
+        assert_eq!(ids(&a), ids(&b));
+        assert_eq!(
+            sa.ids_sha256,
+            slice_ids_sha256(a.iter().map(|t| t.id.as_str()))
+        );
+
+        // Suite order is kept for scheduling.
+        let pos = |id: &str| slice_fixture().iter().position(|t| t.id == id).unwrap();
+        assert!(a.windows(2).all(|w| pos(&w[0].id) < pos(&w[1].id)));
+
+        // Some other seed picks another slice; out-of-range counts are rejected.
+        let other = (1..50u64)
+            .map(|seed| {
+                select_slice(&mut slice_fixture(), 4, seed)
+                    .unwrap()
+                    .ids_sha256
+            })
+            .any(|h| h != sa.ids_sha256);
+        assert!(other);
+        assert!(select_slice(&mut slice_fixture(), 11, 7).is_err());
+        assert!(select_slice(&mut slice_fixture(), 0, 7).is_err());
+        let mut all = slice_fixture();
+        assert_eq!(select_slice(&mut all, 10, 7).unwrap().count, 10);
+        assert_eq!(all.len(), 10);
     }
 
     #[test]

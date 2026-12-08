@@ -3304,6 +3304,7 @@ size = 0
             block_count: 1,
             sym: None,
             sym_safe_token: None,
+            flags: 0,
         }
     }
 

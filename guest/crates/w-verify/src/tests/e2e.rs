@@ -16,14 +16,14 @@ use lyse_proto::claim::{
     StubEntry, StubTarget,
 };
 use lyse_proto::id::{BinarySha256, FnContentHash, FnHashAlg, FnId, Sha256, SliceId};
-use lyse_proto::wire::{
-    MAX_FRAME_LEN, WorkerRequest, WorkerResponse, read_frame, write_frame,
-};
+use lyse_proto::wire::{MAX_FRAME_LEN, WorkerRequest, WorkerResponse, read_frame, write_frame};
 use w_verify::binary::parse_target_slice;
 use w_verify::bytes_mode::{
     BytesDiffError, BytesDiffKind, check_impl_bytes_with_summary, diff_elf_coff_objects,
 };
-use w_verify::compile::{CompileError, compile_candidate_object, resolve_clang_path};
+use w_verify::compile::{
+    CompileError, compile_candidate_object, resolve_clang_path, resolve_lld_path,
+};
 use w_verify::{VerifierConfig, VerifyError, VerifyRequest, run_verify_check};
 
 static FIXTURE_ID: AtomicU64 = AtomicU64::new(1);
@@ -90,7 +90,7 @@ fn build_elf(triple: &str, entry_sym: &str, c_source: &str) -> Vec<u8> {
         .expect("invoke clang");
     assert!(status.success(), "clang failed for {triple}");
 
-    let lld_status = Command::new("ld.lld")
+    let lld_status = Command::new(resolve_lld_path(None))
         .args(["-e", entry_sym, "--image-base=0x400000", "-o"])
         .arg(&elf_path)
         .arg(&o_path)
@@ -143,10 +143,12 @@ fn build_macho_obj(triple: &str, c_source: &str) -> Vec<u8> {
 
 fn fn_va_and_hash(sample: &[u8], sym: &str) -> (u64, FnContentHash) {
     let parsed = parse_target_slice(sample, SliceId::Thin).expect("parse target");
-    let va = *parsed
-        .symbols
-        .get(sym)
-        .unwrap_or_else(|| panic!("symbol `{sym}` missing; have {:?}", parsed.symbols.keys().collect::<Vec<_>>()));
+    let va = *parsed.symbols.get(sym).unwrap_or_else(|| {
+        panic!(
+            "symbol `{sym}` missing; have {:?}",
+            parsed.symbols.keys().collect::<Vec<_>>()
+        )
+    });
     let (_func, hash) = parsed
         .analyze_function(va)
         .unwrap_or_else(|| panic!("lyse-disasm failed for {sym} @ 0x{va:x}"));
@@ -173,7 +175,10 @@ uint64_t entry(void) { return SECRET_CONST[0]; }
 "#;
     let elf = build_elf("x86_64-unknown-linux-gnu", "entry", src);
     let parsed = parse_target_slice(&elf, SliceId::Thin).unwrap();
-    let const_va = *parsed.symbols.get("SECRET_CONST").expect("SECRET_CONST symbol");
+    let const_va = *parsed
+        .symbols
+        .get("SECRET_CONST")
+        .expect("SECRET_CONST symbol");
     let expected = vec![0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe];
     let nonce = [0x11; 32];
 
@@ -199,7 +204,10 @@ uint64_t entry(void) { return SECRET_CONST[0]; }
     assert_eq!(verdict.nonce, nonce);
     assert_eq!(verdict.verdict, Verdict::Pass);
     assert_eq!(verdict.fn_content_hash.alg, FnHashAlg::RangeV1);
-    assert_eq!(verdict.fn_content_hash, FnContentHash::compute_range_v1(&expected));
+    assert_eq!(
+        verdict.fn_content_hash,
+        FnContentHash::compute_range_v1(&expected)
+    );
     assert_eq!(verdict.coverage.hit_blocks, 0);
     assert_eq!(verdict.coverage.total_blocks, 0);
     assert!(verdict.fail_feedback.is_none());
@@ -264,7 +272,11 @@ uint64_t crc_step(uint64_t x, uint64_t y) {
             max_cases: 1024,
         };
         let v_pass = run_verify_check(&test_config(), &elf, &req_pass).unwrap();
-        assert_eq!(v_pass.verdict, Verdict::Pass, "bytes impl pass for {triple}");
+        assert_eq!(
+            v_pass.verdict,
+            Verdict::Pass,
+            "bytes impl pass for {triple}"
+        );
         assert_eq!(v_pass.nonce, nonce);
 
         let mut req_fail = req_pass;
@@ -274,7 +286,11 @@ uint64_t crc_step(uint64_t x, uint64_t y) {
             input_domain: Vec::new(),
         });
         let v_fail = run_verify_check(&test_config(), &elf, &req_fail).unwrap();
-        assert_eq!(v_fail.verdict, Verdict::Fail, "bytes impl fail for {triple}");
+        assert_eq!(
+            v_fail.verdict,
+            Verdict::Fail,
+            "bytes impl fail for {triple}"
+        );
         assert!(v_fail.fail_feedback.is_some());
     }
 
@@ -301,7 +317,10 @@ uint64_t crc_step(uint64_t x, uint64_t y) {
     };
     let v_macho = run_verify_check(&test_config(), &macho, &req_macho).unwrap();
     assert_eq!(v_macho.verdict, Verdict::Pass);
-    assert_eq!(v_macho.target_arch_abi.triple, TargetTriple::Arm64AppleDarwin);
+    assert_eq!(
+        v_macho.target_arch_abi.triple,
+        TargetTriple::Arm64AppleDarwin
+    );
 }
 
 #[test]
@@ -478,12 +497,20 @@ uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }
     let cfg = test_config();
 
     // The compiler itself does fail, and its stderr does name the marker.
-    let err = compile_candidate_object(&broken, arch_abi, cfg.clang_path.as_deref(), cfg.scratch_dir.as_deref())
-        .expect_err("syntax error must not compile");
+    let err = compile_candidate_object(
+        &broken,
+        arch_abi,
+        cfg.clang_path.as_deref(),
+        cfg.scratch_dir.as_deref(),
+    )
+    .expect_err("syntax error must not compile");
     let CompileError::CompileFailed(stderr) = &err else {
         panic!("expected CompileFailed, got {err:?}");
     };
-    assert!(stderr.contains(MARKER), "fixture must make clang quote the marker: {stderr}");
+    assert!(
+        stderr.contains(MARKER),
+        "fixture must make clang quote the marker: {stderr}"
+    );
 
     for mode in [CheckMode::Equiv, CheckMode::Bytes] {
         let req = VerifyRequest {
@@ -514,7 +541,10 @@ uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }
         assert!(verdict.fail_feedback.is_none(), "{mode:?}");
         let shown = format!("{verdict:?}");
         for leak in [MARKER, "error:", "expected", "undeclared"] {
-            assert!(!shown.contains(leak), "{mode:?}: verdict leaks `{leak}`: {shown}");
+            assert!(
+                !shown.contains(leak),
+                "{mode:?}: verdict leaks `{leak}`: {shown}"
+            );
         }
 
         // Without a clang there is no verdict at all.
@@ -527,8 +557,8 @@ uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }
             input_domain: Vec::new(),
         });
         match run_verify_check(&no_clang, &elf, &good) {
-            Err(VerifyError::ProcessSpawn(_)) => {}
-            other => panic!("{mode:?}: expected ProcessSpawn, got {other:?}"),
+            Err(e @ VerifyError::ClangUnavailable(_)) => assert_eq!(e.detail_code(), 11),
+            other => panic!("{mode:?}: expected ClangUnavailable, got {other:?}"),
         }
     }
 }
@@ -584,7 +614,10 @@ uint64_t cand_arm_mix(uint64_t a, uint64_t b) {
     assert_eq!(verdict.verdict, Verdict::Pass);
     assert_eq!(verdict.cases_run, 1024);
     assert!(verdict.coverage.meets_threshold_bps(9000));
-    assert_eq!(verdict.target_arch_abi.triple, TargetTriple::Aarch64LinuxGnu);
+    assert_eq!(
+        verdict.target_arch_abi.triple,
+        TargetTriple::Aarch64LinuxGnu
+    );
 }
 
 #[test]
@@ -621,10 +654,7 @@ uint64_t buggy(uint64_t x, uint64_t y) {
         claim_value: ClaimValue::Impl(ImplClaimValue {
             source: buggy_cand.to_string(),
             stub_spec: Vec::new(),
-            input_domain: vec![
-                u64_domain(0, 0, 32, vec![7]),
-                u64_domain(1, 0, 32, vec![0]),
-            ],
+            input_domain: vec![u64_domain(0, 0, 32, vec![7]), u64_domain(1, 0, 32, vec![0])],
         }),
         min_block_coverage_bps: 9000,
         max_cases: 1024,
@@ -642,7 +672,11 @@ uint64_t buggy(uint64_t x, uint64_t y) {
     assert!(!hex.contains("aaaa999988887777"));
     let secret_le = 0x7777_8888_9999_aaaa_u64.to_le_bytes();
     let secret_be = 0x7777_8888_9999_aaaa_u64.to_be_bytes();
-    assert!(!fb.diverging_input.windows(8).any(|w| w == secret_le || w == secret_be));
+    assert!(
+        !fb.diverging_input
+            .windows(8)
+            .any(|w| w == secret_le || w == secret_be)
+    );
 }
 
 #[test]
@@ -980,7 +1014,11 @@ uint64_t cand_transform(uint64_t x, uint8_t *out_buf) {
     };
     let v_good = run_verify_check(&test_config(), &elf, &req_good).unwrap();
     assert_eq!(v_good.verdict, Verdict::Pass, "v_good = {v_good:?}");
-    assert!(v_good.assumptions.contains(&AssumptionCode::StubbedExternals));
+    assert!(
+        v_good
+            .assumptions
+            .contains(&AssumptionCode::StubbedExternals)
+    );
 
     // 2. Wrong stub argument -> Fail(StubCallSeq).
     let mut req_bad_stub = req_good.clone();
@@ -1021,7 +1059,8 @@ uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }
     let (va, hash) = fn_va_and_hash(&elf, "add_xor");
 
     let id = FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
-    let sample_path = std::env::temp_dir().join(format!("lyse-cli-sample-{}-{id}.elf", std::process::id()));
+    let sample_path =
+        std::env::temp_dir().join(format!("lyse-cli-sample-{}-{id}.elf", std::process::id()));
     std::fs::write(&sample_path, &elf).expect("write sample");
 
     let nonce = [0x9a; 32];
@@ -1232,7 +1271,10 @@ uint64_t cand_arm_transform(uint64_t x, uint8_t *out_buf) {
 
     let verdict = run_verify_check(&test_config(), &elf, &req).unwrap();
     assert_eq!(verdict.verdict, Verdict::Pass);
-    assert_eq!(verdict.target_arch_abi.triple, TargetTriple::Aarch64LinuxGnu);
+    assert_eq!(
+        verdict.target_arch_abi.triple,
+        TargetTriple::Aarch64LinuxGnu
+    );
 }
 
 #[test]
@@ -1579,8 +1621,13 @@ uint64_t clean_add(uint64_t x) { return x + 7ULL; }
     let cfg = test_config();
     for (name, src) in hostile_sources {
         // 1. Direct Zone 2B compiler check MUST independently reject (A3 defense-in-depth).
-        let compile_err = compile_candidate_object(src, arch_abi, cfg.clang_path.as_deref(), cfg.scratch_dir.as_deref())
-            .expect_err(&format!("compile_candidate_object must reject {name}"));
+        let compile_err = compile_candidate_object(
+            src,
+            arch_abi,
+            cfg.clang_path.as_deref(),
+            cfg.scratch_dir.as_deref(),
+        )
+        .expect_err(&format!("compile_candidate_object must reject {name}"));
         assert!(
             matches!(compile_err, CompileError::DisallowedSource(_)),
             "expected DisallowedSource for {name}, got {compile_err:?}"
@@ -1712,8 +1759,14 @@ uint64_t target_dispatch(uint64_t x, uint64_t y) {
         )
         .unwrap_or_else(|e| panic!("diff_elf_coff_objects failed for {triple}: {e}"));
         assert!(summary.used_objdiff, "expected objdiff-core for {triple}");
-        assert_eq!(summary.match_percent, 100.0, "expected 100% match for {triple}: {summary:?}");
-        assert!(summary.is_exact_match(), "expected exact match for {triple}: {summary:?}");
+        assert_eq!(
+            summary.match_percent, 100.0,
+            "expected 100% match for {triple}: {summary:?}"
+        );
+        assert!(
+            summary.is_exact_match(),
+            "expected exact match for {triple}: {summary:?}"
+        );
         assert!(summary.total_insns > 0);
         assert_eq!(summary.matched_insns, summary.total_insns);
         assert_eq!(summary.first_mismatch_offset, None);
@@ -1722,8 +1775,13 @@ uint64_t target_dispatch(uint64_t x, uint64_t y) {
         //     through `check_impl_bytes_with_summary` AND full `run_verify_check`.
         let elf = build_elf(triple, "target_dispatch", target_linked_src);
         let parsed = parse_target_slice(&elf, SliceId::Thin).unwrap();
-        let va = *parsed.symbols.get("target_dispatch").expect("target_dispatch sym");
-        let (func, hash) = parsed.analyze_function(va).expect("analyze target_dispatch");
+        let va = *parsed
+            .symbols
+            .get("target_dispatch")
+            .expect("target_dispatch sym");
+        let (func, hash) = parsed
+            .analyze_function(va)
+            .expect("analyze target_dispatch");
         let isa = parsed.isa.expect("isa");
         let arch_abi = parsed.arch_abi.expect("arch_abi");
 
@@ -1743,10 +1801,17 @@ uint64_t target_dispatch(uint64_t x, uint64_t y) {
             &claim_val,
             cfg.clang_path.as_deref(),
             cfg.scratch_dir.as_deref(),
-        ).unwrap();
+        )
+        .unwrap();
         let s = opt_summary.expect("summary present");
-        assert!(s.used_objdiff, "expected objdiff-core on linked ELF for {triple}");
-        assert_eq!(s.match_percent, 100.0, "linked ELF summary for {triple}: {s:?}");
+        assert!(
+            s.used_objdiff,
+            "expected objdiff-core on linked ELF for {triple}"
+        );
+        assert_eq!(
+            s.match_percent, 100.0,
+            "linked ELF summary for {triple}: {s:?}"
+        );
         assert!(s.is_exact_match());
         assert_eq!(s.first_mismatch_offset, None);
         assert_eq!(verdict.verdict, Verdict::Pass, "expected Pass for {triple}");
@@ -1831,13 +1896,18 @@ uint64_t cand_fn(uint64_t x, uint64_t y) {
             Some("cand_fn"),
         )
         .unwrap_or_else(|e| panic!("diff_elf_coff_objects failed for {triple}: {e}"));
-        assert!(obj_summary.used_objdiff, "expected objdiff-core for {triple}");
+        assert!(
+            obj_summary.used_objdiff,
+            "expected objdiff-core for {triple}"
+        );
         assert!(
             obj_summary.match_percent > 0.0 && obj_summary.match_percent < 100.0,
             "expected partial fuzzy score for {triple}, got {obj_summary:?}"
         );
         assert!(obj_summary.total_insns > 2);
-        assert!(obj_summary.matched_insns > 0 && obj_summary.matched_insns < obj_summary.total_insns);
+        assert!(
+            obj_summary.matched_insns > 0 && obj_summary.matched_insns < obj_summary.total_insns
+        );
         assert!(obj_summary.first_mismatch_offset.is_some());
         assert!(!obj_summary.is_exact_match());
 
@@ -1867,7 +1937,8 @@ uint64_t cand_fn(uint64_t x, uint64_t y) {
             },
             cfg.clang_path.as_deref(),
             cfg.scratch_dir.as_deref(),
-        ).unwrap();
+        )
+        .unwrap();
         let summary = opt_summary.expect("summary present");
         assert!(summary.used_objdiff, "expected objdiff-core for {triple}");
         assert!(
@@ -1877,7 +1948,10 @@ uint64_t cand_fn(uint64_t x, uint64_t y) {
         let mismatch_off = summary
             .first_mismatch_offset
             .expect("first_mismatch_offset present");
-        assert!(mismatch_off > 0, "mismatch should be after matching prologue for {triple}");
+        assert!(
+            mismatch_off > 0,
+            "mismatch should be after matching prologue for {triple}"
+        );
         assert_eq!(verdict.verdict, Verdict::Fail);
 
         let fb = verdict.fail_feedback.expect("stingy fail feedback");
@@ -1897,7 +1971,11 @@ uint64_t cand_fn(uint64_t x, uint64_t y) {
         let hex = fb.diverging_input_hex();
         assert!(!hex.contains("5ec7e7c0ffee1234"));
         assert!(!hex.contains("3412eeffc0e7c75e"));
-        assert!(!fb.diverging_input.windows(8).any(|w| w == secret_le || w == secret_be));
+        assert!(
+            !fb.diverging_input
+                .windows(8)
+                .any(|w| w == secret_le || w == secret_be)
+        );
         assert!(
             !fb.diverging_input
                 .windows(6)
@@ -2000,7 +2078,8 @@ uint64_t coff_cand_work(uint64_t x, uint64_t y) {
         },
         cfg.clang_path.as_deref(),
         cfg.scratch_dir.as_deref(),
-    ).unwrap();
+    )
+    .unwrap();
     assert!(sum_unsup.is_none());
     assert_eq!(v_unsup.verdict, Verdict::Unsupported);
     assert_eq!(v_unsup.assumptions, vec![AssumptionCode::ConstOnly]);
@@ -2060,7 +2139,8 @@ uint64_t macho_mix(uint64_t x, uint64_t y) {
         },
         cfg.clang_path.as_deref(),
         cfg.scratch_dir.as_deref(),
-    ).unwrap();
+    )
+    .unwrap();
     let s_pass = s_pass.expect("Mach-O pass summary");
     assert!(!s_pass.used_objdiff);
     assert_eq!(s_pass.match_percent, 100.0);
@@ -2081,7 +2161,8 @@ uint64_t macho_mix(uint64_t x, uint64_t y) {
         },
         cfg.clang_path.as_deref(),
         cfg.scratch_dir.as_deref(),
-    ).unwrap();
+    )
+    .unwrap();
     let s_fail = s_fail.expect("Mach-O fail summary");
     assert!(!s_fail.used_objdiff);
     assert!(s_fail.match_percent < 100.0);

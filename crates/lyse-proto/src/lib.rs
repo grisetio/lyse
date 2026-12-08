@@ -18,4 +18,8 @@ pub mod scm;
 pub mod token;
 pub mod wire;
 
-pub use wire::SymRecord;
+pub use wire::{
+    FN_FLAG_BITMIX, FN_FLAG_CRYPTO_CONST, FN_FLAG_CRYPTO_ISA, FN_FLAG_LABELS, FN_FLAG_LOOP,
+    FN_FLAG_RODATA_REF, FN_FLAG_SWITCH, FN_FLAGS_KNOWN, HandleFacts, SymRecord, fn_flags_labels,
+    format_fn_flags,
+};

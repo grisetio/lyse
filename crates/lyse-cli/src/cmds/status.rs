@@ -230,6 +230,14 @@ fn write_triage<W: Write>(t: &TriageSummary, out: &mut W) -> Result<(), CliError
         let parts: Vec<String> = t.counts.iter().map(|(k, v)| format!("{k}={v}")).collect();
         writeln!(out, "counts: {}", parts.join(" ")).map_err(io_err)?;
     }
+    if t.all_app_fns && !t.top_fns.is_empty() {
+        writeln!(
+            out,
+            "app_fns_listed=all ({}); view them all: lyse view --all --c --wait",
+            t.top_fns.len()
+        )
+        .map_err(io_err)?;
+    }
     for f in &t.top_fns {
         let mut line = format!("top_fn 0x{:x} sz={}", f.va, f.size);
         if let Some(b) = f.blocks {
@@ -242,6 +250,10 @@ fn write_triage<W: Write>(t: &TriageSummary, out: &mut W) -> Result<(), CliError
             f.strs,
             u8::from(f.sym_present)
         ));
+        let tags = lyse_proto::format_fn_flags(f.flags);
+        if f.flags != 0 && tags != "-" {
+            line.push_str(&format!(" tags={tags}"));
+        }
         writeln!(out, "{line}").map_err(io_err)?;
     }
     if !t.safe_imports.is_empty() {
@@ -272,9 +284,9 @@ fn is_closed_label(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-const SCHEMA_LINE: &str = "schema: fn(entry_va,size,name,lib,n_blocks,sym) call(caller_va,site_va,callee_va) xref(from_va,to_va,fn_va,kind) str(va,len,enc,handle) imp(slot_va,stub_va,handle,safe_token) sym(handle,va,safe_token) seg(va,size,perm,kind) claims.claim(id,entry_va,kind,value,tier,rev,retracted) claims.\"check\"(claim_id,mode,verdict,att_id)";
+const SCHEMA_LINE: &str = "schema: fn(entry_va,size,name,lib,n_blocks,sym,flags) call(caller_va,site_va,callee_va) xref(from_va,to_va,fn_va,kind) str(va,len,enc,handle) imp(slot_va,stub_va,handle,safe_token) sym(handle,va,safe_token) seg(va,size,perm,kind) claims.claim(id,entry_va,kind,value,tier,rev,retracted) claims.\"check\"(claim_id,mode,verdict,att_id)";
 
-const TIPS_LINE: &str = "tips: lyse view 0xA 0xB --c --wait | lyse view idx/functions.tsv --app-only --sort centrality | lyse view idx/strings.tsv --match <s> | lyse q '<sql>' --header --hex | lyse claim impl 0xVA --file f.c --check equiv";
+const TIPS_LINE: &str = "tips: lyse view --match <name> --c --wait | lyse view 0xA --depth 2 --c --wait | lyse view --all --c | lyse view idx/strings.tsv --match <s> | lyse q '<sql>' --header --hex | lyse claim impl 0xVA --src - --check equiv --wait";
 
 fn current_host_os_isa() -> Option<HostOsIsa> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

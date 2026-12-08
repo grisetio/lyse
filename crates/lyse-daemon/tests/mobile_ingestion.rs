@@ -280,6 +280,7 @@ fn make_native_facts(format: TargetFormatIsa, entry_va: u64, str_seed: &[u8]) ->
             block_count: 1,
             sym: None,
             sym_safe_token: None,
+            flags: 0,
         }],
         calls: Vec::new(),
         xrefs: Vec::new(),

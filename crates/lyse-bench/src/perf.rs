@@ -811,6 +811,7 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
                 in_deg: in_deg.get(&va).copied().unwrap_or(0),
                 out_deg: out_deg.get(&va).copied().unwrap_or(0),
                 strs: strs_per_fn.get(&va).copied().unwrap_or(0),
+                flags: 0,
                 content_hash: Some(FnContentHash {
                     alg: FnHashAlg::LyseFnHashV1,
                     hash: fn_hashes[i],

@@ -1569,7 +1569,8 @@ fn index_native_slices(
             _ => return Err(TypedError::new(ErrorCode::WorkerFailed, 101)),
         };
 
-        let data_model = match facts.format {
+        let format = facts.format;
+        let data_model = match format {
             lyse_proto::caps::TargetFormatIsa::PeX86_64 => lyse_render::DataModel::Llp64,
             _ => lyse_render::DataModel::Lp64,
         };
@@ -1614,7 +1615,7 @@ fn index_native_slices(
 
             let t3 = if shared.config.enable_background_t3
                 && shared
-                    .check_capability(Operation::DecompDeep, Some(facts.format))
+                    .check_capability(Operation::DecompDeep, Some(format))
                     .is_ok()
             {
                 ws.rank_app_functions_by_centrality().unwrap_or_default()
@@ -1623,7 +1624,7 @@ fn index_native_slices(
             };
             let t2 = if shared.config.bg_t2
                 && shared
-                    .check_capability(Operation::DecompFast, Some(facts.format))
+                    .check_capability(Operation::DecompFast, Some(format))
                     .is_ok()
             {
                 ws.select_top_app_fns_for_bg_t2(BG_T2_MAX_FNS)
@@ -1633,6 +1634,12 @@ fn index_native_slices(
             };
             (t3, t2)
         };
+
+        // The decoded `T0T1Facts` frame (token streams, xrefs, strings) is now in
+        // `facts.db`. Drop it and hand its freed pages back to the OS so `lysed` RSS
+        // falls back to its idle baseline instead of holding the peak ingest heap.
+        drop(facts);
+        crate::util::release_allocator_pages();
 
         // Background T2 warm-up: batches of `BG_T2_BATCH` functions by centrality and
         // size, claimed only while no foreground job is queued or running.
@@ -2723,6 +2730,7 @@ mod run_trace_tests {
                     block_count: 2,
                     sym: None,
                     sym_safe_token: None,
+                    flags: 0,
                 },
                 FnRecord {
                     entry_va: 0x401100,
@@ -2733,6 +2741,7 @@ mod run_trace_tests {
                     block_count: 1,
                     sym: None,
                     sym_safe_token: None,
+                    flags: 0,
                 },
             ],
         );
@@ -2747,6 +2756,7 @@ mod run_trace_tests {
                 block_count: 2,
                 sym: None,
                 sym_safe_token: None,
+                flags: 0,
             }],
         );
 

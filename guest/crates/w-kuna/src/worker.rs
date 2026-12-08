@@ -28,9 +28,9 @@ use lyse_proto::id::SliceSha256;
 use lyse_proto::manifest::RenderEngine;
 use lyse_proto::token::{DiagCode, Token};
 use lyse_proto::wire::{
-    DecompileBatchEntry, ErrorCode, MAX_DIAGS_PER_BATCH_ENTRY, MAX_FRAME_LEN,
-    MAX_T2_BATCH_VAS, MAX_TOKENS_PER_STREAM, T0T1Facts, TypedError, WireCodec, WireError,
-    WorkerRequest, WorkerResponse,
+    DecompileBatchEntry, ErrorCode, HandleFacts, MAX_DIAGS_PER_BATCH_ENTRY, MAX_FRAME_LEN,
+    MAX_T2_BATCH_VAS, MAX_TOKENS_PER_STREAM, TypedError, WireCodec, WireError, WorkerRequest,
+    WorkerResponse,
 };
 
 use crate::pool::{KunaPool, ServeAnswer};
@@ -289,15 +289,26 @@ pub fn hash_file(path: &Path) -> io::Result<SliceSha256> {
     Ok(SliceSha256::from_bytes(h.finalize()))
 }
 
-/// Load T0/T1 facts from a file holding one `WorkerResponse::T0T1Result` frame.
-pub fn load_facts(path: &Path) -> io::Result<T0T1Facts> {
+/// Load the handle facts of `slice` from a `--facts` file.
+///
+/// The file is normally one compact [`HandleFacts`] frame (the supervisor's
+/// `t0t1-<slice>.facts`). Its slice must be `slice`, so facts saved for another
+/// slice never resolve this one's handles. A full `WorkerResponse::T0T1Result`
+/// frame (older supervisors) is still accepted and projected; it carries no
+/// slice identity to check.
+pub fn load_facts(path: &Path, slice: SliceSha256) -> io::Result<HandleFacts> {
     let bytes = std::fs::read(path)?;
+    let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_owned());
+    if let Ok(facts) = HandleFacts::decode_frame(&bytes, MAX_FRAME_LEN) {
+        return if facts.slice_sha256 == slice {
+            Ok(facts)
+        } else {
+            Err(invalid("facts are for another slice"))
+        };
+    }
     match WorkerResponse::decode_frame(&bytes, MAX_FRAME_LEN) {
-        Ok(WorkerResponse::T0T1Result(facts)) => Ok(*facts),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "not a T0T1Result frame",
-        )),
+        Ok(WorkerResponse::T0T1Result(facts)) => Ok(HandleFacts::from_t0t1(slice, &facts)),
+        Ok(_) => Err(invalid("not a HandleFacts or T0T1Result frame")),
         Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
     }
 }
@@ -691,7 +702,9 @@ printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1;
     #[test]
     fn facts_file_roundtrip() {
         use lyse_proto::caps::TargetFormatIsa;
+        use lyse_proto::wire::T0T1Facts;
         let dir = TempDir::new("facts");
+        let slice = SliceSha256::digest(b"slice");
         let facts = T0T1Facts {
             format: TargetFormatIsa::ElfX86_64,
             segs: vec![],
@@ -703,13 +716,30 @@ printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1;
             syms: vec![],
             asm_streams: vec![],
         };
+        let compact = HandleFacts::from_t0t1(slice, &facts);
         let path = dir.path().join("facts.bin");
+
+        // The compact per-slice frame the supervisor writes.
+        std::fs::write(&path, compact.encode_frame().unwrap()).unwrap();
+        assert_eq!(load_facts(&path, slice).unwrap(), compact);
+        // ... is bound to its slice.
+        let other = SliceSha256::digest(b"other");
+        assert!(load_facts(&path, other).is_err());
+
+        // A full `T0T1Result` frame still loads, projected for the sample's slice.
         let frame = WorkerResponse::T0T1Result(Box::new(facts.clone()))
             .encode_frame()
             .unwrap();
         std::fs::write(&path, frame).unwrap();
-        assert_eq!(load_facts(&path).unwrap(), facts);
+        assert_eq!(load_facts(&path, slice).unwrap(), compact);
+
+        // Any other frame or junk is refused.
+        let wrong = WorkerResponse::Error(TypedError::new(ErrorCode::Internal, 0))
+            .encode_frame()
+            .unwrap();
+        std::fs::write(&path, wrong).unwrap();
+        assert!(load_facts(&path, slice).is_err());
         std::fs::write(&path, b"junk").unwrap();
-        assert!(load_facts(&path).is_err());
+        assert!(load_facts(&path, slice).is_err());
     }
 }

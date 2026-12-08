@@ -358,11 +358,15 @@ fn serve_fixture() -> Fixture {
         ),
         (
             "0x7000",
-            format!(r#"{{"binary": "{MARKER}", "count": 0, "functions": [], "error": "decompilation produced zero function bodies {MARKER}"}}"#),
+            format!(
+                r#"{{"binary": "{MARKER}", "count": 0, "functions": [], "error": "decompilation produced zero function bodies {MARKER}"}}"#
+            ),
         ),
         (
             "0x1000_0x2000",
-            one_line(&format!(r#"{{"binary": "{MARKER}", "functions": [{c_rec},{ast_rec}], "error": null}}"#)),
+            one_line(&format!(
+                r#"{{"binary": "{MARKER}", "functions": [{c_rec},{ast_rec}], "error": null}}"#
+            )),
         ),
         (
             "0x1000_0x4000_0x2000",
@@ -465,7 +469,10 @@ fn inv_red_7_no_marker_through_kuna_serve_and_batches() {
 
     // Singles: the same outcomes as the one-shot path.
     for (i, va) in [(0usize, 0x1000u64), (1, 0x2000)] {
-        let WorkerResponse::DecompileResult { entry_va, tokens, .. } = &responses[i] else {
+        let WorkerResponse::DecompileResult {
+            entry_va, tokens, ..
+        } = &responses[i]
+        else {
             panic!("0x{va:x}: expected a result, got {:?}", responses[i]);
         };
         assert_eq!(*entry_va, va);
@@ -502,11 +509,17 @@ fn inv_red_7_no_marker_through_kuna_serve_and_batches() {
         !e.tokens.is_empty() && joined == single(e.entry_va)
     };
     let b0 = batch(0);
-    assert_eq!(b0.iter().map(|e| e.entry_va).collect::<Vec<_>>(), [0x1000, 0x2000]);
+    assert_eq!(
+        b0.iter().map(|e| e.entry_va).collect::<Vec<_>>(),
+        [0x1000, 0x2000]
+    );
     assert!(b0.iter().all(ok));
     assert_eq!(
         b0[0].diags,
-        [DiagCode::UnresolvedJumpTable, DiagCode::ObfuscatedControlFlow]
+        [
+            DiagCode::UnresolvedJumpTable,
+            DiagCode::ObfuscatedControlFlow
+        ]
     );
     let b1 = batch(1);
     assert!(ok(&b1[0]) && ok(&b1[2]));

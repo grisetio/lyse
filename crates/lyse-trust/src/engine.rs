@@ -203,6 +203,11 @@ pub struct LocalVerifyFlags {
     pub sleigh_dir: Option<PathBuf>,
     /// `--zone2b-jail <path>`: `lyse-jail`, used on Linux only.
     pub zone2b_jail: Option<PathBuf>,
+    /// `--clang <path>` (else `$LYSE_VERIFY_CLANG`): the C compiler `w-verify` runs for
+    /// `impl` claims.
+    pub clang: Option<PathBuf>,
+    /// `--lld <path>` (else `$LYSE_VERIFY_LLD`): the ELF linker made visible to `w-verify`.
+    pub lld: Option<PathBuf>,
     /// `--allow-single-uid-for-test`.
     pub allow_single_uid_for_test: bool,
 }
@@ -213,6 +218,8 @@ pub struct LocalVerifySetup {
     pub w_verify: PathBuf,
     pub sleigh_dir: PathBuf,
     pub zone2b_jail: Option<PathBuf>,
+    pub clang: Option<PathBuf>,
+    pub lld: Option<PathBuf>,
     pub allow_single_uid_for_test: bool,
 }
 
@@ -225,7 +232,8 @@ pub enum LocalVerifyFlagError {
     UnknownZone2B(String),
     /// `--allow-single-uid-for-test` without `--zone2b local-process`.
     SingleUidNeedsLocalProcess,
-    /// `--w-verify`, `--sleigh-dir`, or `--zone2b-jail` without `--zone2b local-process`.
+    /// `--w-verify`, `--sleigh-dir`, `--zone2b-jail`, `--clang`, or `--lld` without
+    /// `--zone2b local-process`.
     NeedsLocalProcess(&'static str),
     /// `--zone2b local-process` without this required flag.
     Missing(&'static str),
@@ -291,6 +299,8 @@ pub fn validate_local_verify_flags(
             (flags.w_verify.is_some(), "--w-verify"),
             (flags.sleigh_dir.is_some(), "--sleigh-dir"),
             (flags.zone2b_jail.is_some(), "--zone2b-jail"),
+            (flags.clang.is_some(), "--clang"),
+            (flags.lld.is_some(), "--lld"),
         ] {
             if given {
                 return Err(LocalVerifyFlagError::NotCompiled(flag));
@@ -307,6 +317,8 @@ pub fn validate_local_verify_flags(
                 (flags.w_verify.is_some(), "--w-verify"),
                 (flags.sleigh_dir.is_some(), "--sleigh-dir"),
                 (flags.zone2b_jail.is_some(), "--zone2b-jail"),
+                (flags.clang.is_some(), "--clang"),
+                (flags.lld.is_some(), "--lld"),
             ] {
                 if given {
                     return Err(LocalVerifyFlagError::NeedsLocalProcess(flag));
@@ -330,6 +342,8 @@ pub fn validate_local_verify_flags(
                 w_verify,
                 sleigh_dir,
                 zone2b_jail: flags.zone2b_jail.clone(),
+                clang: flags.clang.clone(),
+                lld: flags.lld.clone(),
                 allow_single_uid_for_test: flags.allow_single_uid_for_test,
             }))
         }

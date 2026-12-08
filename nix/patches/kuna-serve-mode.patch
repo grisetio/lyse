@@ -86,10 +86,10 @@ index c6b1e19..9fb388d 100644
      "read",
 diff --git a/decompiler/crates/kuna-cli/src/serve.rs b/decompiler/crates/kuna-cli/src/serve.rs
 new file mode 100644
-index 0000000..47e27a7
+index 0000000..72f01d9
 --- /dev/null
 +++ b/decompiler/crates/kuna-cli/src/serve.rs
-@@ -0,0 +1,328 @@
+@@ -0,0 +1,347 @@
 +//! `kuna serve` — load one binary once, then answer decompile requests over
 +//! stdin/stdout for as long as the caller keeps the pipe open.
 +//!
@@ -125,6 +125,16 @@ index 0000000..47e27a7
 +//! The server touches nothing but its own stdin, stdout and stderr after the
 +//! load: no sockets, no child processes, no files written. It therefore runs
 +//! under the same seccomp/Landlock policy as `kuna decompile --json`.
++//!
++//! Memory: the load's transients and each answer's function graphs are freed
++//! when they go out of scope, and the server then hands the allocator's free
++//! pages back (`kuna_allocrelease::release_free_pages`: glibc `malloc_trim`,
++//! macOS `malloc_zone_pressure_relief`), so a long-lived server stays near
++//! its post-load footprint. What persists across requests is the program
++//! itself and its per-function caches, bounded by the binary's function
++//! count. macOS's xzone allocator ignores the pressure-relief call; start the
++//! server with `MallocLargeCache=0` there to have free pages returned as they
++//! are freed. musl has no such call.
 +
 +use std::io::{BufRead, Write};
 +use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -218,6 +228,9 @@ index 0000000..47e27a7
 +            let declared = crate::funcdecl::Declared::of(&prog);
 +            (prog, declared)
 +        });
++    // The load's transients (the whole-image Listing, the discovery tables)
++    // are dropped by now; hand their free pages back before the first request.
++    crate::kuna_allocrelease::release_free_pages();
 +    if let Err(message) = &loaded {
 +        eprintln!("error: {message}");
 +    }
@@ -242,6 +255,7 @@ index 0000000..47e27a7
 +            Err(message) => error_document(&args, message, &Default::default()),
 +        };
 +        let mut text = dumps_compact(&doc);
++        drop(doc);
 +        text.push('\n');
 +        if let Err(e) = output.write_all(text.as_bytes()).and_then(|()| output.flush()) {
 +            // The caller closed its end: nobody is left to answer.
@@ -251,6 +265,11 @@ index 0000000..47e27a7
 +            eprintln!("error: could not write stdout: {e}");
 +            return 1;
 +        }
++        drop(text);
++        // A request's function graphs, printer buffers and JSON are freed
++        // once it is answered; return their pages so a long-lived server
++        // stays at its post-load footprint instead of its largest request's.
++        crate::kuna_allocrelease::release_free_pages();
 +    }
 +    i32::from(loaded.is_err())
 +}

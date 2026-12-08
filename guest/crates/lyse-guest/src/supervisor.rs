@@ -16,19 +16,39 @@
 //! answer the request that was sent.
 //!
 //! Every worker is a fresh process per request except `w-native` and
-//! `w-kuna`, which stay resident for the life of the VM
-//! ([`WorkerKind::is_resident`], [`crate::resident`]). Each starts on its
-//! first request, serves the next ones over the same pipes, is replaced after
-//! any failure, and is shut down when the supervisor is dropped. Each kind has
-//! its own slot and lock, so a long T2 request never delays a T0/T1 one.
+//! `w-kuna`, which are resident ([`WorkerKind::is_resident`],
+//! [`crate::resident`]). Each starts on its first request, serves the next ones
+//! over the same pipes, is replaced after any failure, and is shut down when
+//! the supervisor is dropped. Each kind has its own slot and lock, so a long T2
+//! request never delays a T0/T1 one.
+//!
+//! `w-native` is shut down right after it answers `AnalyzeT0T1`. The analysis
+//! it caches for `MechCheck` (and the allocator arenas left over from building
+//! it) would otherwise stay in memory while `w-kuna` and `kuna` run. A later
+//! `SliceScan` or `MechCheck` starts a fresh one.
+//!
+//! After `AnalyzeT0T1` the supervisor saves the slice's compact
+//! [`HandleFacts`] (function VAs and the redacted string, import, and symbol
+//! records, without the token streams) as `t0t1-<slice_sha256>.facts` in
+//! scratch. `w-kuna` gets the file of the slice it is asked about as
+//! `--facts`, so its handle index resolves to real `facts.db` handles. The
+//! resident `w-kuna` remembers which slice's facts it was started with and is
+//! restarted when a request needs another one (or facts that appeared after it
+//! started). The files are removed when the supervisor is dropped.
 
-use std::io::{Read, Write};
+use std::collections::BTreeSet;
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
+use lyse_proto::id::SliceSha256;
 use lyse_proto::manifest::RenderEngine;
 use lyse_proto::wire::{
-    ContainerKind, ErrorCode, TypedError, WireCodec, WorkerRequest, WorkerResponse,
+    ContainerKind, ErrorCode, HandleFacts, TypedError, WireCodec, WorkerRequest, WorkerResponse,
 };
 
 use crate::config::{Config, Launch, WorkerKind, Zone, request_tag};
@@ -66,15 +86,76 @@ pub mod mismatch {
     pub const CHUNK_LEN: u64 = 6;
 }
 
+/// The path of the saved [`HandleFacts`] of `slice` in `scratch`.
+pub fn facts_path(scratch: &Path, slice: SliceSha256) -> PathBuf {
+    scratch.join(format!("t0t1-{slice}.facts"))
+}
+
+/// Write `bytes` to `dst` atomically: a fresh temp file next to it, created
+/// with `O_CREAT | O_EXCL` and mode `0600`, then `rename`d over `dst`.
+fn write_atomic(dst: &Path, bytes: &[u8]) -> io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut tmp = dst.as_os_str().to_owned();
+    tmp.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = PathBuf::from(tmp);
+    let res = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|()| std::fs::rename(&tmp, dst));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// The slice a `w-kuna` request is about.
+fn t2_slice(req: &WorkerRequest) -> Option<SliceSha256> {
+    match req {
+        WorkerRequest::DecompileT2 { slice_sha256, .. }
+        | WorkerRequest::DecompileT2Batch { slice_sha256, .. } => Some(*slice_sha256),
+        _ => None,
+    }
+}
+
+/// A running resident worker.
+#[derive(Debug)]
+struct Running {
+    worker: Resident,
+    /// The slice whose facts file `w-kuna` was started with.
+    facts: Option<SliceSha256>,
+}
+
 /// The guest supervisor.
 ///
-/// Dropping it shuts down the resident workers that are running.
+/// Dropping it shuts down the resident workers that are running and removes
+/// the facts files it saved.
 #[derive(Debug)]
 pub struct Supervisor {
     cfg: Config,
     /// The resident worker of each kind ([`WorkerKind::index`]), once a
     /// request started it.
-    resident: [Mutex<Option<Resident>>; WorkerKind::ALL.len()],
+    resident: [Mutex<Option<Running>>; WorkerKind::ALL.len()],
+    /// Slices whose facts file this supervisor saved in scratch.
+    facts_saved: Mutex<BTreeSet<SliceSha256>>,
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        let saved = self
+            .facts_saved
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner());
+        for slice in std::mem::take(saved) {
+            let _ = std::fs::remove_file(facts_path(&self.cfg.scratch, slice));
+        }
+    }
 }
 
 impl Supervisor {
@@ -83,15 +164,23 @@ impl Supervisor {
         Self {
             cfg,
             resident: std::array::from_fn(|_| Mutex::new(None)),
+            facts_saved: Mutex::new(BTreeSet::new()),
         }
     }
 
     /// The process ID of the running resident worker of `kind`, if any.
     pub fn resident_pid(&self, kind: WorkerKind) -> Option<i32> {
-        self.lock_resident(kind).as_ref().map(Resident::pid)
+        self.lock_resident(kind).as_ref().map(|r| r.worker.pid())
     }
 
-    fn lock_resident(&self, kind: WorkerKind) -> MutexGuard<'_, Option<Resident>> {
+    /// The slice whose facts the running resident `w-kuna` was started with.
+    pub fn kuna_facts_slice(&self) -> Option<SliceSha256> {
+        self.lock_resident(WorkerKind::Kuna)
+            .as_ref()
+            .and_then(|r| r.facts)
+    }
+
+    fn lock_resident(&self, kind: WorkerKind) -> MutexGuard<'_, Option<Running>> {
         self.resident[kind.index()]
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -142,23 +231,24 @@ impl Supervisor {
         };
         let scratch = &self.cfg.scratch;
         let timeout = self.cfg.timeout;
-        // Pass the saved T0/T1 facts frame to `w-kuna` so its HandleIndex resolves
-        // string literals, imports, and function symbols to real `facts.db` handles.
+        // Pass the requested slice's saved facts to `w-kuna` so its HandleIndex
+        // resolves string literals, imports, and function symbols to real
+        // `facts.db` handles.
         let mut wcmd_owned;
-        let wcmd = if kind == WorkerKind::Kuna {
-            let facts_path = scratch.join("t0t1.facts");
-            if facts_path.is_file()
-                && !wcmd_orig.args.iter().any(|a| a == "--facts")
-                && let Some(pos) = wcmd_orig.args.iter().position(|a| a == "--sample")
-                && pos + 1 < wcmd_orig.args.len()
-            {
-                wcmd_owned = wcmd_orig.clone();
-                wcmd_owned.args.insert(pos + 2, "--facts".into());
-                wcmd_owned.args.insert(pos + 3, facts_path.into_os_string());
-                &wcmd_owned
-            } else {
-                wcmd_orig
-            }
+        let mut want_facts = None;
+        let wcmd = if kind == WorkerKind::Kuna
+            && let Some(slice) = t2_slice(req)
+            && let path = facts_path(scratch, slice)
+            && path.is_file()
+            && !wcmd_orig.args.iter().any(|a| a == "--facts")
+            && let Some(pos) = wcmd_orig.args.iter().position(|a| a == "--sample")
+            && pos + 1 < wcmd_orig.args.len()
+        {
+            wcmd_owned = wcmd_orig.clone();
+            wcmd_owned.args.insert(pos + 2, "--facts".into());
+            wcmd_owned.args.insert(pos + 3, path.into_os_string());
+            want_facts = Some(slice);
+            &wcmd_owned
         } else {
             wcmd_orig
         };
@@ -183,28 +273,44 @@ impl Supervisor {
         let mismatch =
             |why| TypedError::new(ErrorCode::WorkerFailed, detail::pack(detail::MISMATCH, why));
         let resp = if kind.is_resident() {
-            self.call_resident(kind, req, cmd, frame, &mismatch)?
+            // `w-native` answers `AnalyzeT0T1` and goes, freeing its analysis.
+            let evict =
+                kind == WorkerKind::Native && matches!(req, WorkerRequest::AnalyzeT0T1 { .. });
+            self.call_resident(kind, req, cmd, frame, &mismatch, want_facts, evict)?
         } else {
             let resp = worker::run(cmd, frame, self.cfg.timeout, self.cfg.max_response_bytes)?;
             check_response(req, &resp).map_err(mismatch)?;
             resp
         };
-        if matches!(req, WorkerRequest::AnalyzeT0T1 { .. })
-            && matches!(resp, WorkerResponse::T0T1Result(_))
-            && let Ok(encoded) = resp.encode_frame()
+        if let WorkerRequest::AnalyzeT0T1 { slice_sha256, .. } = req
+            && let WorkerResponse::T0T1Result(facts) = &resp
         {
-            let tmp = scratch.join("t0t1.facts.tmp");
-            let dst = scratch.join("t0t1.facts");
-            if std::fs::write(&tmp, &encoded).is_ok() {
-                let _ = std::fs::rename(&tmp, &dst);
-            }
+            self.save_facts(*slice_sha256, facts);
         }
         Ok(resp)
+    }
+
+    /// Save the compact [`HandleFacts`] of `slice` for `w-kuna`. Best effort:
+    /// without the file `w-kuna` still decompiles, with computed handles.
+    fn save_facts(&self, slice: SliceSha256, facts: &lyse_proto::wire::T0T1Facts) {
+        let Ok(encoded) = HandleFacts::from_t0t1(slice, facts).encode_frame() else {
+            return;
+        };
+        if write_atomic(&facts_path(&self.cfg.scratch, slice), &encoded).is_ok() {
+            self.facts_saved
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(slice);
+        }
     }
 
     /// Answer `req` on the resident worker, starting it with `cmd` when none
     /// is running. A worker that fails in any way is dropped (and so killed);
     /// the next request starts a fresh one.
+    ///
+    /// A running worker started with other facts than `want_facts` is
+    /// replaced first. With `evict`, the worker is shut down after it answers.
+    #[allow(clippy::too_many_arguments, reason = "one private call site")]
     fn call_resident(
         &self,
         kind: WorkerKind,
@@ -212,6 +318,8 @@ impl Supervisor {
         cmd: std::process::Command,
         frame: Vec<u8>,
         mismatch: &dyn Fn(u64) -> TypedError,
+        want_facts: Option<SliceSha256>,
+        evict: bool,
     ) -> Result<WorkerResponse, TypedError> {
         let timeout = self.cfg.timeout;
         let max = self.cfg.max_response_bytes;
@@ -222,17 +330,30 @@ impl Supervisor {
         // it saw this request; the first attempt then did not use `cmd`.
         let mut cmd = Some(cmd);
         let mut retried = false;
+        // A `w-kuna` started with another slice's facts (or before this
+        // slice's facts were saved) cannot resolve this request's handles.
+        if slot.as_ref().is_some_and(|r| r.facts != want_facts) {
+            *slot = None;
+        }
         loop {
-            if slot.as_mut().is_some_and(|r| !r.is_alive()) {
+            if slot.as_mut().is_some_and(|r| !r.worker.is_alive()) {
                 *slot = None;
             }
             let reused = slot.is_some();
             let worker = match (slot.as_mut(), cmd.take()) {
-                (Some(w), unused) => {
+                (Some(r), unused) => {
                     cmd = unused;
-                    w
+                    &mut r.worker
                 }
-                (None, Some(c)) => slot.insert(Resident::spawn(c, max)?),
+                (None, Some(c)) => {
+                    let worker = Resident::spawn(c, max)?;
+                    &mut slot
+                        .insert(Running {
+                            worker,
+                            facts: want_facts,
+                        })
+                        .worker
+                }
                 (None, None) => {
                     return Err(TypedError::new(
                         ErrorCode::WorkerFailed,
@@ -245,6 +366,11 @@ impl Supervisor {
                     if let Err(why) = check_response(req, &resp) {
                         *slot = None;
                         return Err(mismatch(why));
+                    }
+                    if evict {
+                        // Closes stdin and reaps the worker before the reply
+                        // goes out, so its memory is back before the next request.
+                        *slot = None;
                     }
                     return Ok(resp);
                 }

@@ -9,18 +9,22 @@
 
 use std::collections::{HashMap, HashSet};
 
-use iced_x86::{Decoder as IcedDecoder, DecoderOptions, Mnemonic as IcedMnemonic, OpKind, Register as IcedReg};
+use iced_x86::{
+    Decoder as IcedDecoder, DecoderOptions, Mnemonic as IcedMnemonic, OpKind, Register as IcedReg,
+};
 use lyse_disasm::{
-    Analysis, AnalysisInput, AnalysisOptions, CallKind as DisasmCallKind, DecodedInsn, Function,
-    Isa, MemRefKind, analyze,
+    Analysis, AnalysisInput, AnalysisOptions, CallKind as DisasmCallKind, DecodedInsn, FlowKind,
+    Function, Isa, MemRefKind, analyze,
 };
 use lyse_proto::id::{FnContentHash, FnHashAlg, Sha256};
 use lyse_proto::token::{
     DiagCode, Layout, Operator, Punct, Radix, Token, lookup_mnemonic, lookup_register,
 };
 use lyse_proto::wire::{
-    CallKind, CallRecord, FnRecord, FnTokenStream, MAX_CALLS, MAX_FN_TOKEN_STREAMS, MAX_FNS,
-    MAX_TOKENS_PER_STREAM, MAX_XREFS, T0T1Facts, XrefKind, XrefRecord,
+    CallKind, CallRecord, FN_FLAG_BITMIX, FN_FLAG_CRYPTO_CONST, FN_FLAG_CRYPTO_ISA, FN_FLAG_LOOP,
+    FN_FLAG_RODATA_REF, FN_FLAG_SWITCH, FN_FLAGS_KNOWN, FnRecord, FnTokenStream, MAX_CALLS,
+    MAX_FN_TOKEN_STREAMS, MAX_FNS, MAX_TOKENS_PER_STREAM, MAX_XREFS, SegKind, SegRecord, StrRecord,
+    T0T1Facts, XrefKind, XrefRecord,
 };
 use yaxpeax_arch::{Decoder as _, U8Reader};
 use yaxpeax_arm::armv8::a64::{
@@ -30,7 +34,7 @@ use yaxpeax_arm::armv8::a64::{
 
 use crate::demangle::CompositeDemangler;
 use crate::flirt::FlirtBank;
-use crate::t0::{RedactedSymMeta, T0Output, read_virtual_bytes};
+use crate::t0::{CodeRegionSpan, RedactedSymMeta, T0Output, read_virtual_bytes};
 
 /// Complete T1 output pairing wire-ready [`T0T1Facts`] with the [`Analysis`] (kept
 /// in-process for mechanical checks and testing).
@@ -55,6 +59,15 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
     let demangler = CompositeDemangler;
 
     let known_fns: HashSet<u64> = analysis.functions.iter().map(|f| f.entry_va).collect();
+    let object_starts = data_object_starts(&analysis, &t0);
+    let flag_ctx = FlagCtx::new(
+        t0.isa,
+        &t0.segs,
+        slice_bytes,
+        &t0.code_regions,
+        &t0.strs,
+        object_starts,
+    );
 
     let mut fns: Vec<FnRecord> = Vec::with_capacity(analysis.functions.len().min(MAX_FNS));
     let mut calls: Vec<CallRecord> = Vec::new();
@@ -97,6 +110,7 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
             block_count: u32::try_from(func.blocks.len()).unwrap_or(u32::MAX),
             sym: sym_meta.filter(|m| m.is_backed()).map(|m| m.handle),
             sym_safe_token: sym_meta.and_then(|m| m.safe_token),
+            flags: compute_fn_flags(&flag_ctx, func),
         });
 
         for edge in &func.calls {
@@ -143,13 +157,8 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
         }
 
         if asm_streams.len() < MAX_FN_TOKEN_STREAMS {
-            let tokens = emit_function_tokens(
-                t0.isa,
-                func,
-                &known_fns,
-                &t0.sym_by_va,
-                &t0.str_by_va,
-            );
+            let tokens =
+                emit_function_tokens(t0.isa, func, &known_fns, &t0.sym_by_va, &t0.str_by_va);
             asm_streams.push(FnTokenStream {
                 entry_va: func.entry_va,
                 tokens,
@@ -170,6 +179,676 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
     };
 
     T1Output { analysis, facts }
+}
+
+// ===========================================================================
+// Function Landmark Flags (`FnRecord::flags`, INV-DB-5)
+// ===========================================================================
+
+/// Minimum number of XOR / rotate / shift instructions for [`FN_FLAG_BITMIX`].
+const BITMIX_MIN_COUNT: usize = 6;
+/// Minimum share (percent) of XOR / rotate / shift instructions for [`FN_FLAG_BITMIX`].
+const BITMIX_MIN_PERCENT: usize = 15;
+/// Bytes read at a data xref target when looking for crypto tables and IVs.
+const CRYPTO_WINDOW: usize = 64;
+
+/// 32-bit words that identify crypto / checksum / hash algorithms. They are matched in
+/// referenced data (little- and big-endian) and in instruction immediates. None of them is
+/// printable ASCII, so ordinary strings never match.
+const CRYPTO_WORDS: &[u32] = &[
+    0x6a09_e667, // SHA-256 H0 / SHA-512 H0 (high) / BLAKE2 IV0
+    0xbb67_ae85, // SHA-256 H1
+    0x428a_2f98, // SHA-256 K0 / SHA-512 K0 (high)
+    0x7137_4491, // SHA-256 K1
+    0x6745_2301, // MD5 A / SHA-1 H0
+    0xefcd_ab89, // MD5 B / SHA-1 H1
+    0x98ba_dcfe, // MD5 C / SHA-1 H2
+    0x1032_5476, // MD5 D / SHA-1 H3
+    0xc3d2_e1f0, // SHA-1 H4
+    0xd76a_a478, // MD5 T[1]
+    0xe8c7_b756, // MD5 T[2]
+    0x5a82_7999, // SHA-1 K0
+    0x6ed9_eba1, // SHA-1 K1
+    0x8f1b_bcdc, // SHA-1 K2
+    0xca62_c1d6, // SHA-1 K3
+    0xedb8_8320, // CRC-32 (IEEE, reflected polynomial)
+    0x04c1_1db7, // CRC-32 (IEEE, normal polynomial)
+    0x7707_3096, // CRC-32 (IEEE) table[1]
+    0x82f6_3b78, // CRC-32C (Castagnoli, reflected polynomial)
+    0x811c_9dc5, // FNV-1 / FNV-1a 32-bit offset basis
+    0x0100_0193, // FNV 32-bit prime
+    0xcbf2_9ce4, // FNV 64-bit offset basis (high)
+    0x8422_2325, // FNV 64-bit offset basis (low)
+    0xc663_63a5, // AES T-table Te0[0]
+    0x243f_6a88, // Blowfish P[0] (pi)
+    0x85a3_08d3, // Blowfish P[1] (pi)
+    0x7380_166f, // SM3 IV0
+    0xa3b1_bac6, // SM4 FK0
+];
+
+/// ChaCha / Salsa20 `"expand 32-byte k"` words as little-endian immediates. Each is printable
+/// ASCII on its own, so an immediate match needs two distinct words in one function.
+const SIGMA_WORDS: &[u32] = &[
+    0x6170_7865,
+    0x3320_646e,
+    0x7962_2d32,
+    0x6b20_6574,
+    0x3120_646e,
+];
+
+/// Byte sequences that identify crypto tables or constants in referenced data.
+const CRYPTO_BYTES: &[&[u8]] = &[
+    &[0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5], // AES S-box
+    &[0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38], // AES inverse S-box
+    b"expand 32-byte k",                               // ChaCha / Salsa20 sigma
+    b"expand 16-byte k",                               // ChaCha / Salsa20 tau
+    // Keccak / SHA-3 round constants RC[1], RC[2] (little-endian u64).
+    &[
+        0x82, 0x80, 0, 0, 0, 0, 0, 0, 0x8a, 0x80, 0, 0, 0, 0, 0, 0x80,
+    ],
+];
+
+/// Sorted addresses where a data object is known to start: every data xref target of every
+/// function, every T0 string, and every symbol. The next one after a referenced address bounds
+/// the bytes read there, so a crypto table next to the referenced object is not attributed to it.
+fn data_object_starts(analysis: &Analysis, t0: &T0Output) -> Vec<u64> {
+    let mut starts: Vec<u64> = analysis
+        .functions
+        .iter()
+        .flat_map(|f| f.xrefs.iter().map(|x| x.to_va))
+        .chain(t0.strs.iter().filter_map(|s| s.va))
+        .chain(t0.sym_by_va.keys().copied())
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    starts
+}
+
+/// Read-only view of the T0 facts that [`compute_fn_flags`] needs.
+struct FlagCtx<'a> {
+    isa: Isa,
+    segs: &'a [SegRecord],
+    slice_bytes: &'a [u8],
+    /// Executable section spans `[va, end)`. Read-only data can share an `r-x` segment with
+    /// them (Mach-O `__TEXT,__const`), so only these spans count as code inside such segments.
+    code_spans: Vec<(u64, u64)>,
+    /// Byte length of each T0 string, keyed by VA.
+    str_len_by_va: HashMap<u64, u32>,
+    /// Sorted known data object starts ([`data_object_starts`]).
+    object_starts: Vec<u64>,
+}
+
+impl<'a> FlagCtx<'a> {
+    fn new(
+        isa: Isa,
+        segs: &'a [SegRecord],
+        slice_bytes: &'a [u8],
+        code_regions: &[CodeRegionSpan],
+        strs: &[StrRecord],
+        object_starts: Vec<u64>,
+    ) -> Self {
+        let code_spans = code_regions
+            .iter()
+            .map(|r| {
+                let len = r.file_end.saturating_sub(r.file_start) as u64;
+                (r.va, r.va.saturating_add(len))
+            })
+            .collect();
+        let str_len_by_va = strs.iter().filter_map(|s| Some((s.va?, s.len))).collect();
+        Self {
+            isa,
+            segs,
+            slice_bytes,
+            code_spans,
+            str_len_by_va,
+            object_starts,
+        }
+    }
+
+    /// True when T0 found a NUL-terminated string at `va`. T0's scanner accepts any run of four
+    /// printable bytes, so an unterminated run (the AES S-box starts `c|w{` then `0xf2`) is the
+    /// head of a binary table, not a string.
+    fn is_string(&self, va: u64) -> bool {
+        let Some(&len) = self.str_len_by_va.get(&va) else {
+            return false;
+        };
+        let end = va.saturating_add(u64::from(len));
+        read_virtual_bytes(self.segs, self.slice_bytes, end, 1).is_none_or(|b| b[0] == 0)
+    }
+
+    fn seg_of(&self, va: u64) -> Option<&SegRecord> {
+        self.segs
+            .iter()
+            .find(|s| va >= s.va && va < s.va.saturating_add(s.size))
+    }
+
+    fn in_code(&self, va: u64) -> bool {
+        self.code_spans.iter().any(|&(lo, hi)| va >= lo && va < hi)
+    }
+
+    /// True when `va` lies in file-backed read-only data: a readable, non-writable segment,
+    /// outside every executable section.
+    fn is_rodata(&self, va: u64) -> bool {
+        let Some(seg) = self.seg_of(va) else {
+            return false;
+        };
+        seg.kind != SegKind::Bss
+            && seg.perms & 0b011 == 0b001
+            && (seg.perms & 0b100 == 0 || !self.in_code(va))
+    }
+
+    /// Up to [`CRYPTO_WINDOW`] bytes at `va`, clamped to the end of its segment and to the next
+    /// known object start.
+    fn data_window(&self, va: u64) -> Option<Vec<u8>> {
+        let seg = self.seg_of(va)?;
+        let next = self.object_starts.partition_point(|&s| s <= va);
+        let end = self
+            .object_starts
+            .get(next)
+            .map_or(u64::MAX, |&s| s)
+            .min(seg.va.saturating_add(seg.size));
+        let avail = end.saturating_sub(va);
+        let len = usize::try_from(avail)
+            .unwrap_or(usize::MAX)
+            .min(CRYPTO_WINDOW);
+        read_virtual_bytes(self.segs, self.slice_bytes, va, len)
+    }
+}
+
+/// Compute the closed [`FnRecord::flags`] landmark bitmask of `func` (always a subset of
+/// [`FN_FLAGS_KNOWN`]).
+fn compute_fn_flags(ctx: &FlagCtx<'_>, func: &Function) -> u32 {
+    let mut flags = 0;
+    if cfg_has_cycle(func) {
+        flags |= FN_FLAG_LOOP;
+    }
+    if has_switch(ctx.isa, func) {
+        flags |= FN_FLAG_SWITCH;
+    }
+
+    let scan = match ctx.isa {
+        Isa::X86_64 => scan_x86_insns(func),
+        Isa::Aarch64 => scan_arm64_insns(func),
+    };
+    if scan.crypto_isa {
+        flags |= FN_FLAG_CRYPTO_ISA;
+    }
+    if scan.crypto_imm {
+        flags |= FN_FLAG_CRYPTO_CONST;
+    }
+    if scan.bitmix >= BITMIX_MIN_COUNT && scan.bitmix * 100 >= scan.total * BITMIX_MIN_PERCENT {
+        flags |= FN_FLAG_BITMIX;
+    }
+
+    let mut seen: HashSet<u64> = HashSet::new();
+    for xr in &func.xrefs {
+        if !seen.insert(xr.to_va) {
+            continue;
+        }
+        if flags & FN_FLAG_RODATA_REF == 0 && ctx.is_rodata(xr.to_va) && !ctx.is_string(xr.to_va) {
+            flags |= FN_FLAG_RODATA_REF;
+        }
+        if flags & FN_FLAG_CRYPTO_CONST == 0
+            && ctx
+                .data_window(xr.to_va)
+                .is_some_and(|w| window_has_crypto_const(&w))
+        {
+            flags |= FN_FLAG_CRYPTO_CONST;
+        }
+        if flags & (FN_FLAG_RODATA_REF | FN_FLAG_CRYPTO_CONST)
+            == FN_FLAG_RODATA_REF | FN_FLAG_CRYPTO_CONST
+        {
+            break;
+        }
+    }
+
+    flags & FN_FLAGS_KNOWN
+}
+
+/// True when the intra-function CFG has a cycle (a DFS retreating edge, including self-loops).
+///
+/// Uses graph structure rather than block addresses, so a forward jump to a block laid out
+/// before its predecessor (cold paths, shrink-wrapping) is not mistaken for a loop.
+fn cfg_has_cycle(func: &Function) -> bool {
+    const NEW: u8 = 0;
+    const ON_STACK: u8 = 1;
+    const DONE: u8 = 2;
+
+    let index: HashMap<u64, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.start_va, i))
+        .collect();
+    let mut state = vec![NEW; func.blocks.len()];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let entry = index.get(&func.entry_va).copied();
+    let roots = entry.into_iter().chain(0..func.blocks.len());
+    for root in roots {
+        if state[root] != NEW {
+            continue;
+        }
+        state[root] = ON_STACK;
+        stack.push((root, 0));
+        while let Some(top) = stack.last_mut() {
+            let (block, next) = *top;
+            let succs = &func.blocks[block].succs;
+            if next < succs.len() {
+                top.1 += 1;
+                let Some(&succ) = index.get(&succs[next]) else {
+                    continue;
+                };
+                match state[succ] {
+                    ON_STACK => return true,
+                    NEW => {
+                        state[succ] = ON_STACK;
+                        stack.push((succ, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                state[block] = DONE;
+                stack.pop();
+            }
+        }
+    }
+    false
+}
+
+/// True when the function ends a block with an indirect jump that is not a tail call through a
+/// fixed pointer slot (import thunk, `jmp [rip+X]`, Mach-O `__stubs`, arm64e `braa`).
+fn has_switch(isa: Isa, func: &Function) -> bool {
+    func.blocks.iter().any(|blk| {
+        let Some((last, body)) = blk.insns.split_last() else {
+            return false;
+        };
+        if last.flow != FlowKind::IndirectBranch || last.mem_refs.iter().any(|m| !m.addr_taken) {
+            return false;
+        }
+        match isa {
+            Isa::X86_64 => true,
+            Isa::Aarch64 => !arm64_is_slot_branch(last, body),
+        }
+    })
+}
+
+/// True when an AArch64 indirect branch jumps through a loaded pointer slot: an authenticated
+/// `braa`/`brab`/`braaz`/`brabz`, or a `br Xn` whose `Xn` was last written in the same block by
+/// a load from a fixed address (`adrp x16, slot@PAGE; ldr x16, [x16, slot@PAGEOFF]; br x16`).
+fn arm64_is_slot_branch(last: &DecodedInsn, body: &[DecodedInsn]) -> bool {
+    let word = insn_word(last);
+    if word & 0xFEFF_F800 == 0xD61F_0800 {
+        return true;
+    }
+    let rn = (word >> 5) & 0x1F;
+    if rn == 31 {
+        return false;
+    }
+    body.iter()
+        .rev()
+        .find(|i| i.gpr_writes & (1 << rn) != 0)
+        .is_some_and(|def| def.mem_refs.iter().any(|m| !m.addr_taken))
+}
+
+/// Per-function instruction statistics behind the ISA-derived flags.
+#[derive(Default)]
+struct InsnScan {
+    total: usize,
+    bitmix: usize,
+    crypto_isa: bool,
+    crypto_imm: bool,
+}
+
+/// Tracks crypto immediates seen in one function.
+#[derive(Default)]
+struct ImmTracker {
+    strong: bool,
+    sigma_seen: u8,
+}
+
+impl ImmTracker {
+    fn observe(&mut self, value: u32) {
+        if CRYPTO_WORDS.contains(&value) {
+            self.strong = true;
+        } else if let Some(i) = SIGMA_WORDS.iter().position(|&w| w == value) {
+            self.sigma_seen |= 1 << i;
+        }
+    }
+
+    fn hit(&self) -> bool {
+        self.strong || self.sigma_seen.count_ones() >= 2
+    }
+}
+
+/// The first four instruction bytes as a little-endian word (the AArch64 instruction word).
+fn insn_word(insn: &DecodedInsn) -> u32 {
+    u32::from_le_bytes([insn.bytes[0], insn.bytes[1], insn.bytes[2], insn.bytes[3]])
+}
+
+fn scan_x86_insns(func: &Function) -> InsnScan {
+    let mut scan = InsnScan::default();
+    let mut imms = ImmTracker::default();
+    for insn in func.blocks.iter().flat_map(|b| &b.insns) {
+        scan.total += 1;
+        if !insn.is_valid() {
+            continue;
+        }
+        let Ok(m) = IcedMnemonic::try_from(usize::from(insn.mnemonic_id)) else {
+            continue;
+        };
+        if x86_is_crypto_isa(m) {
+            scan.crypto_isa = true;
+        }
+        if x86_is_bitmix(m) && !(x86_is_xor_family(m) && x86_is_zero_idiom(insn)) {
+            scan.bitmix += 1;
+        }
+        // Immediates (imm32 and both halves of imm64) are little-endian inside the encoding.
+        for w in insn.raw().windows(4) {
+            imms.observe(u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+        }
+    }
+    scan.crypto_imm = imms.hit();
+    scan
+}
+
+fn x86_is_crypto_isa(m: IcedMnemonic) -> bool {
+    use IcedMnemonic as M;
+    matches!(
+        m,
+        M::Aesdec
+            | M::Aesdeclast
+            | M::Aesenc
+            | M::Aesenclast
+            | M::Aesimc
+            | M::Aeskeygenassist
+            | M::Vaesdec
+            | M::Vaesdeclast
+            | M::Vaesenc
+            | M::Vaesenclast
+            | M::Vaesimc
+            | M::Vaeskeygenassist
+            | M::Aesenc128kl
+            | M::Aesdec128kl
+            | M::Aesenc256kl
+            | M::Aesdec256kl
+            | M::Aesencwide128kl
+            | M::Aesdecwide128kl
+            | M::Aesencwide256kl
+            | M::Aesdecwide256kl
+            | M::Sha1msg1
+            | M::Sha1msg2
+            | M::Sha1nexte
+            | M::Sha1rnds4
+            | M::Sha256msg1
+            | M::Sha256msg2
+            | M::Sha256rnds2
+            | M::Vsha512msg1
+            | M::Vsha512msg2
+            | M::Vsha512rnds2
+            | M::Vsm3msg1
+            | M::Vsm3msg2
+            | M::Vsm3rnds2
+            | M::Vsm4key4
+            | M::Vsm4rnds4
+            | M::Pclmulqdq
+            | M::Vpclmulqdq
+            | M::Gf2p8affineinvqb
+            | M::Gf2p8affineqb
+            | M::Gf2p8mulb
+            | M::Vgf2p8affineinvqb
+            | M::Vgf2p8affineqb
+            | M::Vgf2p8mulb
+            | M::Crc32
+    )
+}
+
+fn x86_is_xor_family(m: IcedMnemonic) -> bool {
+    use IcedMnemonic as M;
+    matches!(
+        m,
+        M::Xor
+            | M::Pxor
+            | M::Vpxor
+            | M::Vpxord
+            | M::Vpxorq
+            | M::Xorps
+            | M::Xorpd
+            | M::Vxorps
+            | M::Vxorpd
+    )
+}
+
+fn x86_is_bitmix(m: IcedMnemonic) -> bool {
+    use IcedMnemonic as M;
+    x86_is_xor_family(m)
+        || matches!(
+            m,
+            M::Rol
+                | M::Ror
+                | M::Rcl
+                | M::Rcr
+                | M::Shl
+                | M::Sal
+                | M::Shr
+                | M::Sar
+                | M::Shld
+                | M::Shrd
+                | M::Rorx
+                | M::Shlx
+                | M::Shrx
+                | M::Sarx
+                | M::Pslld
+                | M::Psllq
+                | M::Psllw
+                | M::Psrld
+                | M::Psrlq
+                | M::Psrlw
+                | M::Psrad
+                | M::Psraw
+                | M::Vpslld
+                | M::Vpsllq
+                | M::Vpsllw
+                | M::Vpsrld
+                | M::Vpsrlq
+                | M::Vpsrlw
+                | M::Vpsrad
+                | M::Vpsraq
+                | M::Vpsraw
+                | M::Vpsllvd
+                | M::Vpsllvq
+                | M::Vpsrlvd
+                | M::Vpsrlvq
+                | M::Vprold
+                | M::Vprolq
+                | M::Vprord
+                | M::Vprorq
+                | M::Vprolvd
+                | M::Vprolvq
+                | M::Vprorvd
+                | M::Vprorvq
+                | M::Vpternlogd
+                | M::Vpternlogq
+        )
+}
+
+/// True for `xor r, r` / `pxor x, x` style register-zeroing idioms (not data mixing).
+fn x86_is_zero_idiom(insn: &DecodedInsn) -> bool {
+    let mut decoder = IcedDecoder::with_ip(64, insn.raw(), insn.va, DecoderOptions::NONE);
+    let ins = decoder.decode();
+    if ins.is_invalid() || ins.op0_kind() != OpKind::Register {
+        return false;
+    }
+    let srcs: Vec<IcedReg> = (1..ins.op_count())
+        .filter(|&i| ins.op_kind(i) == OpKind::Register)
+        .map(|i| ins.op_register(i))
+        .collect();
+    let all_regs = srcs.len() + 1 == ins.op_count() as usize;
+    all_regs
+        && !srcs.is_empty()
+        && srcs.iter().all(|&r| r == srcs[0])
+        && (srcs.len() >= 2 || srcs[0] == ins.op0_register())
+}
+
+fn scan_arm64_insns(func: &Function) -> InsnScan {
+    let mut scan = InsnScan::default();
+    let mut imms = ImmTracker::default();
+    let decoder = ArmDecoder::default();
+    for blk in &func.blocks {
+        // Constants built by `movz`/`movk` chains, tracked per general register in one block.
+        let mut regs: [Option<u64>; 31] = [None; 31];
+        for insn in &blk.insns {
+            scan.total += 1;
+            if !insn.is_valid() || insn.len < 4 {
+                continue;
+            }
+            let word = insn_word(insn);
+            arm64_track_wide_imm(word, insn.gpr_writes, &mut regs, &mut imms);
+
+            let mut reader = U8Reader::new(insn.raw());
+            let Ok(decoded) = decoder.decode(&mut reader) else {
+                continue;
+            };
+            if arm64_is_crypto_isa(decoded.opcode) {
+                scan.crypto_isa = true;
+            }
+            if arm64_is_bitmix(decoded.opcode, word) {
+                scan.bitmix += 1;
+            }
+        }
+    }
+    scan.crypto_imm = imms.hit();
+    scan
+}
+
+/// Follow `movz`/`movk` (`mov w8, #0xe667; movk w8, #0x6a09, lsl #16`) and report every
+/// completed 32-bit half to `imms`. Any other write to a register forgets its value.
+fn arm64_track_wide_imm(
+    word: u32,
+    gpr_writes: u32,
+    regs: &mut [Option<u64>; 31],
+    imms: &mut ImmTracker,
+) {
+    let is_movz = word & 0x7F80_0000 == 0x5280_0000;
+    let is_movk = word & 0x7F80_0000 == 0x7280_0000;
+    let rd = (word & 0x1F) as usize;
+    if (is_movz || is_movk) && rd < 31 {
+        let shift = ((word >> 21) & 0x3) * 16;
+        let imm = u64::from((word >> 5) & 0xFFFF) << shift;
+        let value = if is_movz {
+            Some(imm)
+        } else {
+            regs[rd].map(|v| (v & !(0xFFFF_u64 << shift)) | imm)
+        };
+        regs[rd] = value;
+        if let Some(v) = value {
+            imms.observe(v as u32);
+            if word >> 31 == 1 {
+                imms.observe((v >> 32) as u32);
+            }
+        }
+        return;
+    }
+    for (r, slot) in regs.iter_mut().enumerate() {
+        if gpr_writes & (1 << r) != 0 {
+            *slot = None;
+        }
+    }
+}
+
+fn arm64_is_crypto_isa(op: ArmOpcode) -> bool {
+    use ArmOpcode as O;
+    matches!(
+        op,
+        O::AESE
+            | O::AESD
+            | O::AESMC
+            | O::AESIMC
+            | O::SHA1C
+            | O::SHA1P
+            | O::SHA1M
+            | O::SHA1H
+            | O::SHA1SU0
+            | O::SHA1SU1
+            | O::SHA256H
+            | O::SHA256H2
+            | O::SHA256SU0
+            | O::SHA256SU1
+            | O::SHA512H
+            | O::SHA512H2
+            | O::SHA512SU0
+            | O::SHA512SU1
+            | O::RAX1
+            | O::XAR
+            | O::EOR3
+            | O::BCAX
+            | O::SM3SS1
+            | O::SM3TT1A
+            | O::SM3TT1B
+            | O::SM3TT2A
+            | O::SM3TT2B
+            | O::SM3PARTW1
+            | O::SM3PARTW2
+            | O::SM4E
+            | O::SM4EKEY
+            | O::CRC32B
+            | O::CRC32H
+            | O::CRC32W
+            | O::CRC32X
+            | O::CRC32CB
+            | O::CRC32CH
+            | O::CRC32CW
+            | O::CRC32CX
+            | O::PMULL
+            | O::PMULL2
+    )
+}
+
+fn arm64_is_bitmix(op: ArmOpcode, word: u32) -> bool {
+    use ArmOpcode as O;
+    match op {
+        O::EOR
+        | O::EON
+        | O::EOR3
+        | O::BCAX
+        | O::RAX1
+        | O::XAR
+        | O::RORV
+        | O::LSLV
+        | O::LSRV
+        | O::ASRV
+        | O::EXTR
+        | O::SHL
+        | O::USHR
+        | O::SSHR
+        | O::USRA
+        | O::SSRA
+        | O::SLI
+        | O::SRI => true,
+        // `lsl`/`lsr`/`asr #imm` are aliases of `ubfm`/`sbfm`; bit-field extracts are not mixing.
+        O::UBFM | O::SBFM => {
+            let top = if word >> 31 == 1 { 63 } else { 31 };
+            let immr = (word >> 16) & 0x3F;
+            let imms = (word >> 10) & 0x3F;
+            imms == top || (op == O::UBFM && imms != top && imms + 1 == immr)
+        }
+        _ => false,
+    }
+}
+
+/// True when `window` contains a known crypto table prefix, an ASCII crypto constant, or a
+/// [`CRYPTO_WORDS`] word in either byte order.
+fn window_has_crypto_const(window: &[u8]) -> bool {
+    if CRYPTO_BYTES
+        .iter()
+        .any(|pat| window.windows(pat.len()).any(|w| w == *pat))
+    {
+        return true;
+    }
+    window.windows(4).any(|w| {
+        let le = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        let be = u32::from_be_bytes([w[0], w[1], w[2], w[3]]);
+        CRYPTO_WORDS.contains(&le) || CRYPTO_WORDS.contains(&be)
+    })
 }
 
 // ===========================================================================
@@ -613,9 +1292,17 @@ fn emit_x86_insn_tokens(
             }
             OpKind::Immediate32 => {
                 let v = u64::from(ins.immediate32());
-                if str_by_va.contains_key(&v) || sym_by_va.contains_key(&v) || known_fns.contains(&v)
+                if str_by_va.contains_key(&v)
+                    || sym_by_va.contains_key(&v)
+                    || known_fns.contains(&v)
                 {
-                    out.push(resolve_target_token(v, block_labels, known_fns, sym_by_va, str_by_va));
+                    out.push(resolve_target_token(
+                        v,
+                        block_labels,
+                        known_fns,
+                        sym_by_va,
+                        str_by_va,
+                    ));
                 } else {
                     out.push(Token::Number {
                         value: v,
@@ -626,9 +1313,17 @@ fn emit_x86_insn_tokens(
             }
             OpKind::Immediate64 => {
                 let v = ins.immediate64();
-                if str_by_va.contains_key(&v) || sym_by_va.contains_key(&v) || known_fns.contains(&v)
+                if str_by_va.contains_key(&v)
+                    || sym_by_va.contains_key(&v)
+                    || known_fns.contains(&v)
                 {
-                    out.push(resolve_target_token(v, block_labels, known_fns, sym_by_va, str_by_va));
+                    out.push(resolve_target_token(
+                        v,
+                        block_labels,
+                        known_fns,
+                        sym_by_va,
+                        str_by_va,
+                    ));
                 } else {
                     out.push(Token::Number {
                         value: v,
@@ -1352,27 +2047,47 @@ mod tests {
         // `umull x0, w1, w2` == `umaddl x0, w1, w2, xzr` (0x9BA2_7C20)
         let umull = emit_single_arm64(0x9BA2_7C20);
         assert!(
-            !umull.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))),
+            !umull
+                .iter()
+                .any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))),
             "umull emitted UnknownIntrinsic: {umull:?}"
         );
-        assert_eq!(mnemonic_and_regs(&umull), (Some("umull"), vec!["x0", "w1", "w2"]));
+        assert_eq!(
+            mnemonic_and_regs(&umull),
+            (Some("umull"), vec!["x0", "w1", "w2"])
+        );
 
         // `smull x0, w1, w2` == `smaddl x0, w1, w2, xzr` (0x9B22_7C20)
         let smull = emit_single_arm64(0x9B22_7C20);
         assert!(
-            !smull.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))),
+            !smull
+                .iter()
+                .any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))),
             "smull emitted UnknownIntrinsic: {smull:?}"
         );
-        assert_eq!(mnemonic_and_regs(&smull), (Some("smull"), vec!["x0", "w1", "w2"]));
+        assert_eq!(
+            mnemonic_and_regs(&smull),
+            (Some("smull"), vec!["x0", "w1", "w2"])
+        );
 
         // `mul x0, x1, x2` == `madd x0, x1, x2, xzr` (0x9B02_7C20)
         let mul = emit_single_arm64(0x9B02_7C20);
-        assert!(!mul.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
-        assert_eq!(mnemonic_and_regs(&mul), (Some("mul"), vec!["x0", "x1", "x2"]));
+        assert!(
+            !mul.iter()
+                .any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic)))
+        );
+        assert_eq!(
+            mnemonic_and_regs(&mul),
+            (Some("mul"), vec!["x0", "x1", "x2"])
+        );
 
         // `madd x0, x1, x2, x3` (0x9B02_0C20) keeps all 4 operands
         let madd = emit_single_arm64(0x9B02_0C20);
-        assert!(!madd.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
+        assert!(
+            !madd
+                .iter()
+                .any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic)))
+        );
         assert_eq!(
             mnemonic_and_regs(&madd),
             (Some("madd"), vec!["x0", "x1", "x2", "x3"])
@@ -1380,27 +2095,48 @@ mod tests {
 
         // `lsl x0, x1, x2` == `lslv x0, x1, x2` (0x9AC2_2020)
         let lsl = emit_single_arm64(0x9AC2_2020);
-        assert!(!lsl.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
-        assert_eq!(mnemonic_and_regs(&lsl), (Some("lsl"), vec!["x0", "x1", "x2"]));
+        assert!(
+            !lsl.iter()
+                .any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic)))
+        );
+        assert_eq!(
+            mnemonic_and_regs(&lsl),
+            (Some("lsl"), vec!["x0", "x1", "x2"])
+        );
 
         // `sxtw x0, w1` == `sbfm x0, x1, #0, #31` (0x9340_7C20)
         let sxtw = emit_single_arm64(0x9340_7C20);
-        assert!(!sxtw.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
+        assert!(
+            !sxtw
+                .iter()
+                .any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic)))
+        );
         assert_eq!(mnemonic_and_regs(&sxtw), (Some("sxtw"), vec!["x0", "w1"]));
 
         // `uxtb w0, w1` == `ubfm w0, w1, #0, #7` (0x5300_1C20)
         let uxtb = emit_single_arm64(0x5300_1C20);
-        assert!(!uxtb.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
+        assert!(
+            !uxtb
+                .iter()
+                .any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic)))
+        );
         assert_eq!(mnemonic_and_regs(&uxtb), (Some("uxtb"), vec!["w0", "w1"]));
 
         // `dmb ish` (0xD503_3BBF)
         let dmb = emit_single_arm64(0xD503_3BBF);
-        assert!(!dmb.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
+        assert!(
+            !dmb.iter()
+                .any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic)))
+        );
         assert_eq!(mnemonic_and_regs(&dmb), (Some("dmb"), vec![]));
 
         // `eor x8, x8, x0, lsr #56` (0xCA40_E108) preserves the `lsr` shift direction
         let eor_lsr = emit_single_arm64(0xCA40_E108);
-        assert!(!eor_lsr.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
+        assert!(
+            !eor_lsr
+                .iter()
+                .any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic)))
+        );
         let mnems: Vec<&'static str> = eor_lsr
             .iter()
             .filter_map(|t| match *t {
@@ -1412,12 +2148,449 @@ mod tests {
 
         // `ror x0, x0, #51` == `extr x0, x0, x0, #51` (0x93C0_CC00)
         let ror = emit_single_arm64(0x93C0_CC00);
-        assert!(!ror.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
+        assert!(
+            !ror.iter()
+                .any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic)))
+        );
         assert_eq!(mnemonic_and_regs(&ror), (Some("ror"), vec!["x0", "x0"]));
 
         // `ubfx x10, x0, #8, #8` == `ubfm x10, x0, #8, #15` (0xD348_3C0A)
         let ubfx = emit_single_arm64(0xD348_3C0A);
-        assert!(!ubfx.iter().any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic))));
+        assert!(
+            !ubfx
+                .iter()
+                .any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic)))
+        );
         assert_eq!(mnemonic_and_regs(&ubfx), (Some("ubfx"), vec!["x10", "x0"]));
+    }
+
+    // -----------------------------------------------------------------------
+    // `FnRecord::flags` landmark bits
+    // -----------------------------------------------------------------------
+
+    use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
+
+    const CODE_VA: u64 = 0x1000;
+    const RODATA_VA: u64 = 0x2000;
+    const DATA_VA: u64 = 0x3000;
+
+    /// Analysis inputs for one function at `CODE_VA`, plus an `r--` page at `RODATA_VA` and an
+    /// `rw-` page at `DATA_VA`. The `r-x` segment spans a whole page, but only `code` is an
+    /// executable section, so the rest of that page is read-only data.
+    struct FlagFixture {
+        isa: Isa,
+        slice: Vec<u8>,
+        code_len: usize,
+        segs: Vec<SegRecord>,
+        strs: Vec<StrRecord>,
+        /// Object starts referenced elsewhere in the binary.
+        extra_starts: Vec<u64>,
+    }
+
+    impl FlagFixture {
+        fn new(isa: Isa, code: &[u8]) -> Self {
+            let mut slice = vec![0u8; 0x3000];
+            slice[..code.len()].copy_from_slice(code);
+            let seg = |va: u64, file_off: u64, perms: u8, kind: SegKind| SegRecord {
+                va,
+                size: 0x1000,
+                file_off,
+                file_size: 0x1000,
+                perms,
+                kind,
+                slice_offset: 0,
+            };
+            Self {
+                isa,
+                slice,
+                code_len: code.len(),
+                segs: vec![
+                    seg(CODE_VA, 0x0000, 0b101, SegKind::Code),
+                    seg(RODATA_VA, 0x1000, 0b001, SegKind::RoData),
+                    seg(DATA_VA, 0x2000, 0b011, SegKind::Data),
+                ],
+                strs: Vec::new(),
+                extra_starts: Vec::new(),
+            }
+        }
+
+        fn with_bytes(mut self, va: u64, bytes: &[u8]) -> Self {
+            let off = (va - CODE_VA) as usize;
+            self.slice[off..off + bytes.len()].copy_from_slice(bytes);
+            self
+        }
+
+        /// Mark `va` as the start of an object another function references.
+        fn with_object_at(mut self, va: u64) -> Self {
+            self.extra_starts.push(va);
+            self
+        }
+
+        /// Record a T0 string of `len` bytes at `va` (the caller writes its bytes).
+        fn with_string(mut self, va: u64, len: u32) -> Self {
+            let handle = Handle::from_raw_bytes(HandleKind::Str, HandleLoc::Va(va), b"s");
+            self.strs.push(StrRecord {
+                handle,
+                va: Some(va),
+                file_off: va - CODE_VA,
+                len,
+            });
+            self
+        }
+
+        fn function(&self) -> Function {
+            let analysis = analyze(&AnalysisInput {
+                isa: self.isa,
+                regions: vec![CodeRegion {
+                    va: CODE_VA,
+                    bytes: &self.slice[..self.code_len],
+                }],
+                seeds: vec![Seed {
+                    va: CODE_VA,
+                    kind: SeedKind::Symbol,
+                }],
+                relocs: Vec::new(),
+                noreturn: Vec::new(),
+                options: AnalysisOptions::default(),
+            });
+            analysis
+                .functions
+                .into_iter()
+                .find(|f| f.entry_va == CODE_VA)
+                .expect("function at CODE_VA")
+        }
+
+        fn flags(&self) -> u32 {
+            let spans = [CodeRegionSpan {
+                va: CODE_VA,
+                file_start: 0,
+                file_end: self.code_len,
+                is_stub_section: false,
+            }];
+            let func = self.function();
+            let mut starts: Vec<u64> = func.xrefs.iter().map(|x| x.to_va).collect();
+            starts.extend(self.strs.iter().filter_map(|s| s.va));
+            starts.extend(&self.extra_starts);
+            starts.sort_unstable();
+            starts.dedup();
+            let ctx = FlagCtx::new(
+                self.isa,
+                &self.segs,
+                &self.slice,
+                &spans,
+                &self.strs,
+                starts,
+            );
+            let flags = compute_fn_flags(&ctx, &func);
+            assert_eq!(
+                flags & !FN_FLAGS_KNOWN,
+                0,
+                "flags {flags:#x} outside FN_FLAGS_KNOWN"
+            );
+            flags
+        }
+    }
+
+    fn x86_flags(code: &[u8]) -> u32 {
+        FlagFixture::new(Isa::X86_64, code).flags()
+    }
+
+    fn arm64_code(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn arm64_flags(words: &[u32]) -> u32 {
+        FlagFixture::new(Isa::Aarch64, &arm64_code(words)).flags()
+    }
+
+    /// `lea rax, [rip + (target - (CODE_VA + 7))]; ret`
+    fn x86_lea_ret(target: u64) -> Vec<u8> {
+        let disp = (target as i64 - (CODE_VA as i64 + 7)) as i32;
+        let mut code = vec![0x48, 0x8d, 0x05];
+        code.extend_from_slice(&disp.to_le_bytes());
+        code.push(0xc3);
+        code
+    }
+
+    const ARM_RET: u32 = 0xD65F_03C0;
+
+    #[test]
+    fn flag_loop_set_for_back_edge_only() {
+        // xor eax, eax; L: inc eax; cmp eax, 10; jne L; ret
+        let looped = [0x31, 0xc0, 0xff, 0xc0, 0x83, 0xf8, 0x0a, 0x75, 0xf9, 0xc3];
+        assert_eq!(x86_flags(&looped), FN_FLAG_LOOP);
+
+        // cmp edi, 0; je +2; inc eax; ret  (forward branch only)
+        let forward = [0x83, 0xff, 0x00, 0x74, 0x02, 0xff, 0xc0, 0xc3];
+        assert_eq!(x86_flags(&forward), 0);
+
+        // Entry at CODE_VA jumps forward to a tail block that jumps back to a block laid out
+        // before it but never re-entered: `jmp +3; ret; nop; nop; jmp -5`. The edge to a lower
+        // address is not a cycle.
+        //   0x1000: eb 03        jmp 0x1005
+        //   0x1002: c3           ret
+        //   0x1003: 90 90        nop; nop
+        //   0x1005: eb fb        jmp 0x1002
+        let backward_no_cycle = [0xeb, 0x03, 0xc3, 0x90, 0x90, 0xeb, 0xfb];
+        let fx = FlagFixture::new(Isa::X86_64, &backward_no_cycle);
+        let func = fx.function();
+        assert!(
+            func.blocks
+                .iter()
+                .any(|b| b.succs.iter().any(|&s| s < b.start_va)),
+            "fixture must contain an edge to a lower address: {:?}",
+            func.blocks
+        );
+        assert_eq!(fx.flags() & FN_FLAG_LOOP, 0);
+
+        // arm64: L: subs w0, w0, #1; b.ne L; ret
+        assert_eq!(
+            arm64_flags(&[0x7100_0400, 0x54FF_FFE1, ARM_RET]),
+            FN_FLAG_LOOP
+        );
+    }
+
+    #[test]
+    fn flag_switch_set_for_indirect_jump_but_not_slot_thunks() {
+        // mov rax, rdi; jmp rax
+        assert_eq!(x86_flags(&[0x48, 0x89, 0xf8, 0xff, 0xe0]), FN_FLAG_SWITCH);
+        // jmp [rip + 0xff0] (import thunk through a pointer slot)
+        assert_eq!(
+            x86_flags(&[0xff, 0x25, 0xf0, 0x0f, 0x00, 0x00]) & FN_FLAG_SWITCH,
+            0
+        );
+
+        // arm64 jump table: add x10, x10, x11, lsl #2; br x10
+        assert_eq!(arm64_flags(&[0x8B0B_094A, 0xD61F_0140]), FN_FLAG_SWITCH);
+        // Mach-O stub: adrp x16, DATA_VA@PAGE; ldr x16, [x16, #8]; br x16
+        // arm64e authenticated stub tail: braa x16, x17
+        for words in [
+            &[0xD000_0010, 0xF940_0610, 0xD61F_0200][..],
+            &[0xD71F_0A11][..],
+        ] {
+            let fx = FlagFixture::new(Isa::Aarch64, &arm64_code(words));
+            let last = fx
+                .function()
+                .blocks
+                .last()
+                .and_then(|b| b.insns.last().cloned());
+            assert_eq!(last.map(|i| i.flow), Some(FlowKind::IndirectBranch));
+            assert_eq!(fx.flags() & FN_FLAG_SWITCH, 0, "{words:08x?}");
+        }
+        // The stub's slot load carries a fixed-address, non-address-taken reference.
+        let stub = FlagFixture::new(
+            Isa::Aarch64,
+            &arm64_code(&[0xD000_0010, 0xF940_0610, 0xD61F_0200]),
+        );
+        assert!(
+            stub.function()
+                .xrefs
+                .iter()
+                .any(|x| x.to_va == DATA_VA + 8 && !x.addr_taken)
+        );
+    }
+
+    #[test]
+    fn flag_crypto_isa_for_x86_and_arm64_crypto_extensions() {
+        let x86_cases: [&[u8]; 4] = [
+            &[0x66, 0x0f, 0x38, 0xdc, 0xc1, 0xc3], // aesenc xmm0, xmm1
+            &[0xf2, 0x0f, 0x38, 0xf1, 0xc1, 0xc3], // crc32 eax, ecx
+            &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00, 0xc3], // pclmulqdq xmm0, xmm1, 0
+            &[0x0f, 0x38, 0xcb, 0xca, 0xc3],       // sha256rnds2 xmm1, xmm2
+        ];
+        for code in x86_cases {
+            assert_eq!(x86_flags(code), FN_FLAG_CRYPTO_ISA, "x86 {code:02x?}");
+        }
+        // add eax, ecx; ret
+        assert_eq!(x86_flags(&[0x01, 0xc8, 0xc3]), 0);
+
+        let arm_cases = [
+            0x4E28_4820, // aese v0.16b, v1.16b
+            0x4E28_6800, // aesmc v0.16b, v0.16b
+            0x5E02_4020, // sha256h q0, q1, v2.4s
+            0x1AC1_4800, // crc32w w0, w0, w1
+            0x0EE2_E020, // pmull v0.1q, v1.1d, v2.1d
+        ];
+        for word in arm_cases {
+            assert_eq!(
+                arm64_flags(&[word, ARM_RET]),
+                FN_FLAG_CRYPTO_ISA,
+                "arm64 {word:#010x}"
+            );
+        }
+        // add w0, w0, w1; ret
+        assert_eq!(arm64_flags(&[0x0B01_0000, ARM_RET]), 0);
+    }
+
+    #[test]
+    fn flag_crypto_const_from_immediates() {
+        // mov eax, 0x6a09e667 (SHA-256 H0); ret
+        assert_eq!(
+            x86_flags(&[0xb8, 0x67, 0xe6, 0x09, 0x6a, 0xc3]),
+            FN_FLAG_CRYPTO_CONST
+        );
+        // mov rax, 0xcbf29ce484222325 (FNV-1a 64 offset basis); ret
+        let fnv = [
+            0x48, 0xb8, 0x25, 0x23, 0x22, 0x84, 0xe4, 0x9c, 0xf2, 0xcb, 0xc3,
+        ];
+        assert_eq!(x86_flags(&fnv), FN_FLAG_CRYPTO_CONST);
+        // One ChaCha sigma word is printable ASCII ("expa") and does not count alone.
+        assert_eq!(x86_flags(&[0xb8, 0x65, 0x78, 0x70, 0x61, 0xc3]), 0);
+        // mov eax, "expa"; mov ecx, "nd 3"; ret
+        let sigma = [
+            0xb8, 0x65, 0x78, 0x70, 0x61, 0xb9, 0x6e, 0x64, 0x20, 0x33, 0xc3,
+        ];
+        assert_eq!(x86_flags(&sigma), FN_FLAG_CRYPTO_CONST);
+        // mov eax, 0x12345678; ret
+        assert_eq!(x86_flags(&[0xb8, 0x78, 0x56, 0x34, 0x12, 0xc3]), 0);
+
+        // arm64: movz w8, #0xe667; movk w8, #0x6a09, lsl #16; ret
+        assert_eq!(
+            arm64_flags(&[0x529C_CCE8, 0x72AD_4128, ARM_RET]),
+            FN_FLAG_CRYPTO_CONST
+        );
+        // An intervening write to w8 breaks the chain: movz; add w8, w8, #1; movk; ret
+        assert_eq!(
+            arm64_flags(&[0x529C_CCE8, 0x1100_0508, 0x72AD_4128, ARM_RET]),
+            0
+        );
+    }
+
+    #[test]
+    fn flag_crypto_const_and_rodata_from_data_xrefs() {
+        let sbox = [0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5];
+        let code = x86_lea_ret(RODATA_VA);
+        let f = FlagFixture::new(Isa::X86_64, &code)
+            .with_bytes(RODATA_VA, &sbox)
+            .flags();
+        assert_eq!(f, FN_FLAG_CRYPTO_CONST | FN_FLAG_RODATA_REF);
+
+        // SHA-256 K table stored big-endian in writable data: crypto constant, not rodata.
+        let code = x86_lea_ret(DATA_VA);
+        let f = FlagFixture::new(Isa::X86_64, &code)
+            .with_bytes(DATA_VA, &[0x42, 0x8a, 0x2f, 0x98, 0x71, 0x37, 0x44, 0x91])
+            .flags();
+        assert_eq!(f, FN_FLAG_CRYPTO_CONST);
+
+        // ChaCha sigma as a string literal is a crypto constant but not a non-string rodata ref.
+        let f = FlagFixture::new(Isa::X86_64, &x86_lea_ret(RODATA_VA))
+            .with_bytes(RODATA_VA, b"expand 32-byte k\0")
+            .with_string(RODATA_VA, 16)
+            .flags();
+        assert_eq!(f, FN_FLAG_CRYPTO_CONST);
+
+        // A crypto table right after the referenced object belongs to whoever references it,
+        // not to this function: 20 bytes of padding, then the Blowfish P-array at +24.
+        let f = FlagFixture::new(Isa::X86_64, &x86_lea_ret(RODATA_VA))
+            .with_bytes(RODATA_VA, &[0x20; 20])
+            .with_bytes(RODATA_VA + 24, &0x243f_6a88u32.to_le_bytes())
+            .with_object_at(RODATA_VA + 24)
+            .flags();
+        assert_eq!(f, FN_FLAG_RODATA_REF);
+        // Without another reference there, the table may be part of the referenced object.
+        let f = FlagFixture::new(Isa::X86_64, &x86_lea_ret(RODATA_VA))
+            .with_bytes(RODATA_VA, &[0x20; 20])
+            .with_bytes(RODATA_VA + 24, &0x243f_6a88u32.to_le_bytes())
+            .flags();
+        assert_eq!(f, FN_FLAG_CRYPTO_CONST | FN_FLAG_RODATA_REF);
+
+        // CRC-32 polynomial little-endian at an offset inside the window.
+        let f = FlagFixture::new(Isa::X86_64, &x86_lea_ret(RODATA_VA))
+            .with_bytes(RODATA_VA + 12, &0xedb8_8320u32.to_le_bytes())
+            .flags();
+        assert_eq!(f, FN_FLAG_CRYPTO_CONST | FN_FLAG_RODATA_REF);
+
+        // arm64: adrp x0, RODATA_VA@PAGE; add x0, x0, #0; ret   (AES S-box)
+        let f = FlagFixture::new(
+            Isa::Aarch64,
+            &arm64_code(&[0xB000_0000, 0x9100_0000, ARM_RET]),
+        )
+        .with_bytes(RODATA_VA, &sbox)
+        .flags();
+        assert_eq!(f, FN_FLAG_CRYPTO_CONST | FN_FLAG_RODATA_REF);
+    }
+
+    #[test]
+    fn flag_rodata_ref_only_for_read_only_non_string_data() {
+        // Plain rodata bytes.
+        let f = FlagFixture::new(Isa::X86_64, &x86_lea_ret(RODATA_VA + 0x40))
+            .with_bytes(RODATA_VA + 0x40, &[1, 2, 3, 4])
+            .flags();
+        assert_eq!(f, FN_FLAG_RODATA_REF);
+
+        // A NUL-terminated string in rodata is excluded.
+        let f = FlagFixture::new(Isa::X86_64, &x86_lea_ret(RODATA_VA + 0x40))
+            .with_bytes(RODATA_VA + 0x40, b"hello\0")
+            .with_string(RODATA_VA + 0x40, 5)
+            .flags();
+        assert_eq!(f, 0);
+
+        // A printable run that continues into binary bytes is table data, not a string.
+        let f = FlagFixture::new(Isa::X86_64, &x86_lea_ret(RODATA_VA + 0x40))
+            .with_bytes(RODATA_VA + 0x40, b"c|w{\xf2")
+            .with_string(RODATA_VA + 0x40, 4)
+            .flags();
+        assert_eq!(f, FN_FLAG_RODATA_REF);
+
+        // Writable data is excluded.
+        assert_eq!(x86_flags(&x86_lea_ret(DATA_VA + 0x10)), 0);
+
+        // Read-only data inside the `r-x` segment but outside every executable section
+        // (Mach-O `__TEXT,__const`) counts.
+        assert_eq!(x86_flags(&x86_lea_ret(CODE_VA + 0x800)), FN_FLAG_RODATA_REF);
+    }
+
+    #[test]
+    fn flag_bitmix_needs_count_and_density_and_ignores_zeroing() {
+        // xor eax, ecx; rol eax, 5; shr ecx, 3; xor edx, eax; shl edx, 7; ror edx, 11; ret
+        let mix = [
+            0x31, 0xc8, 0xc1, 0xc0, 0x05, 0xc1, 0xe9, 0x03, 0x31, 0xc2, 0xc1, 0xe2, 0x07, 0xc1,
+            0xca, 0x0b, 0xc3,
+        ];
+        assert_eq!(x86_flags(&mix), FN_FLAG_BITMIX);
+
+        // Six `xor reg, reg` zeroing idioms are not bit mixing.
+        let zeroing = [
+            0x31, 0xc0, 0x31, 0xc9, 0x31, 0xd2, 0x31, 0xdb, 0x31, 0xf6, 0x31, 0xff, 0xc3,
+        ];
+        assert_eq!(x86_flags(&zeroing), 0);
+
+        // Same six mix ops diluted by 40 `nop`s: 6 / 47 < 15%.
+        let mut diluted = vec![0x90; 40];
+        diluted.extend_from_slice(&mix);
+        assert_eq!(x86_flags(&diluted), 0);
+
+        // arm64: eor w0,w0,w1; ror w0,w0,#7; lsr w1,w0,#3; lsl w2,w0,#4; eor w3,w1,w2;
+        //        eor w0,w0,w3; ret
+        let arm_mix = [
+            0x4A01_0000,
+            0x1380_1C00,
+            0x5303_7C01,
+            0x531C_6C02,
+            0x4A02_0023,
+            0x4A03_0000,
+            ARM_RET,
+        ];
+        assert_eq!(arm64_flags(&arm_mix), FN_FLAG_BITMIX);
+        // `ubfx w0, w1, #8, #8` is a bit-field extract, not a shift.
+        assert!(!arm64_is_bitmix(ArmOpcode::UBFM, 0x5308_3C20));
+        assert!(arm64_is_bitmix(ArmOpcode::UBFM, 0x5303_7C01));
+    }
+
+    #[test]
+    fn flags_from_analyze_t1_records_stay_within_known_bits() {
+        for code in [
+            vec![0x31, 0xc0, 0xff, 0xc0, 0x83, 0xf8, 0x0a, 0x75, 0xf9, 0xc3],
+            vec![0x48, 0x89, 0xf8, 0xff, 0xe0],
+            vec![0x66, 0x0f, 0x38, 0xdc, 0xc1, 0xc3],
+        ] {
+            let fx = FlagFixture::new(Isa::X86_64, &code);
+            let f = fx.flags();
+            assert_ne!(f, 0);
+            assert_eq!(f & !FN_FLAGS_KNOWN, 0);
+        }
+        assert!(window_has_crypto_const(&0x6a09_e667u32.to_be_bytes()));
+        assert!(window_has_crypto_const(&0x6a09_e667u32.to_le_bytes()));
+        assert!(!window_has_crypto_const(b"expand the path"));
     }
 }

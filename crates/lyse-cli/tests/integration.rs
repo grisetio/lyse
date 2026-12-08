@@ -2236,7 +2236,7 @@ fn test_idx_search_and_filters_are_zero_leak_unless_asked() {
     let rows: Vec<&str> = central.lines().collect();
     assert_eq!(
         rows[0],
-        "# entry_va\tsize\torigin\tblocks\tin\tout\tstrs\tname\tsym\thash12"
+        "# entry_va\tsize\torigin\tblocks\tin\tout\tstrs\tname\tsym\thash12\ttags"
     );
     assert!(rows[1].starts_with(&format!(
         "0x401000\t64\tapp\t3\t2\t3\t1\tsub_401000\t{}\t",
@@ -3034,5 +3034,660 @@ fn g_read_synthetic_timings() {
             "g-read {args:?}: median {:.2} ms, p90 {:.2} ms",
             ms[20], ms[36]
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2 V2-2C: one-call function selections (--match, --all, --depth), explicit
+// disclosures (--deref-syms, --rodata), fail_args, and check hints.
+// ---------------------------------------------------------------------------
+
+/// First 32 bytes of the AES S-box, planted in `.rodata` for `--rodata`.
+const SBOX_32: [u8; 32] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+];
+
+fn write_fresh_c(fx: &TestFixture, va: u64, body: &str) {
+    let hdr = FnFileHeader {
+        generation: 42,
+        entry_va: va,
+        kind: FnRenderKind::C,
+        engine: RenderEngine::Kuna,
+    }
+    .format_line();
+    fs::write(
+        fx.ws_dir.join("fn").join(format!("0x{va:x}.c")),
+        format!("{hdr}\n{body}\n"),
+    )
+    .unwrap();
+}
+
+/// INV-OUT-1 and INV-RED-6: within the line/byte cap and no frame split.
+fn assert_out_cap(label: &str, text: &str) {
+    assert!(
+        text.lines().count() <= 200,
+        "{label}: {} lines",
+        text.lines().count()
+    );
+    assert!(text.len() <= 32 * 1024, "{label}: {} bytes", text.len());
+    assert_eq!(
+        text.matches("<<lyse:untrusted ").count(),
+        text.matches("<<lyse:end ").count(),
+        "{label}: unbalanced frames in:\n{text}"
+    );
+}
+
+/// Canonical `impl` value blob (`lyse-trust` `encode_claim_value`) with no stubs.
+fn impl_value_blob(domain: &[(u8, DomainParamType, bool)]) -> Vec<u8> {
+    let src = b"int f(int x) { return x; }";
+    let mut out = vec![5u8];
+    out.extend_from_slice(&(src.len() as u32).to_le_bytes());
+    out.extend_from_slice(src);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(domain.len() as u32).to_le_bytes());
+    for &(idx, ty, allow_null) in domain {
+        out.push(idx);
+        out.push(ty.as_u8());
+        out.extend_from_slice(&0i64.to_le_bytes());
+        out.extend_from_slice(&64i64.to_le_bytes());
+        out.push(u8::from(allow_null));
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
+    out
+}
+
+/// Add the facts the wave-2 view modes read: a `0x401000 -> 0x403000` call, a data
+/// reference from `0x401000` into `.rodata` (AES S-box bytes), and `fn.flags`.
+fn install_wave2_facts(fx: &TestFixture) {
+    write_fresh_c(fx, 0x403000, "void sub_403000(void) {\n}");
+    let sample_path = fx
+        .state_dir
+        .join("samples")
+        .join(fx.slice_sha256.to_string());
+    let mut sample = fs::read(&sample_path).unwrap();
+    sample[0x240..0x260].copy_from_slice(&SBOX_32);
+    fs::write(&sample_path, &sample).unwrap();
+    let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    c.execute_batch(
+        "INSERT INTO call VALUES (4198400, 4198420, 4206592, 'direct');
+         INSERT INTO xref VALUES (4198406, 4210752, 4198400, 'data_read');
+         INSERT INTO xref VALUES (4198412, 4210752, 4198400, 'data_read');
+         INSERT INTO xref VALUES (4198414, 4198400, 4198400, 'branch');
+         ALTER TABLE fn ADD COLUMN flags INTEGER NOT NULL DEFAULT 0;
+         UPDATE fn SET flags = 33 WHERE entry_va = 4198400;",
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_view_wave2_deref_syms_rodata_and_ctx_tags() {
+    let fx = TestFixture::new("w2-disclose");
+    let d = install_daemon_facts(&fx);
+    install_wave2_facts(&fx);
+    let sbox_hex = SBOX_32
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+
+    // Default view stays handle-only (INV-RED-6/7): tags and data_refs are hex/closed labels.
+    let plain_out = fx.run_ws(&["view", "0x401000", "--c"]);
+    let plain = ok_stdout("plain", &plain_out);
+    let head = plain
+        .lines()
+        .find(|l| l.starts_with("// ctx: "))
+        .expect("ctx head");
+    assert!(
+        head.ends_with(" tags=loop,rodata data_refs=0x404040"),
+        "head: {head}"
+    );
+    assert!(!plain.contains("<<lyse:"));
+    assert!(!plain.contains("// rodata"));
+    assert!(!plain.contains(&sbox_hex[..16]));
+    assert_no_leak("plain", &plain);
+    assert!(
+        String::from_utf8_lossy(&plain_out.stderr).contains("# note: this binary has redacted")
+    );
+
+    // --deref-syms: one atomic, verified, framed kind=sym group; strings stay redacted.
+    let ds_out = fx.run_ws(&["view", "0x401000", "--c", "--deref-syms"]);
+    let ds = ok_stdout("deref-syms", &ds_out);
+    assert!(ds.contains(&format!(
+        "\n// sym {} len=24\n<<lyse:untrusted kind=sym len=24 ",
+        d.fn_sym
+    )));
+    assert!(ds.contains("\nparse_target_symbol_name\n"));
+    assert_eq!(ds.matches("<<lyse:untrusted ").count(), 1);
+    assert!(!ds.contains("IGNORE"), "strings need --deref-strings");
+    assert!(!String::from_utf8_lossy(&ds_out.stderr).contains("# note: this binary has redacted"));
+    assert_out_cap("deref-syms", &ds);
+
+    // --deref-syms on a function without a symbol adds nothing.
+    let none = ok_stdout(
+        "deref-syms no sym",
+        &fx.run_ws(&["view", "0x403000", "--c", "--deref-syms"]),
+    );
+    assert!(!none.contains("<<lyse:"));
+
+    // --rodata: hex-only bytes, never decoded; string targets and code refs are excluded.
+    let ro = ok_stdout(
+        "rodata",
+        &fx.run_ws(&["view", "0x401000", "--c", "--rodata"]),
+    );
+    assert!(
+        ro.contains(&format!("\n// rodata 0x404040 (32B): {sbox_hex}\n")),
+        "{ro}"
+    );
+    assert_eq!(ro.matches("// rodata ").count(), 1);
+    assert!(!ro.contains("<<lyse:"));
+    assert_no_leak("rodata", &ro);
+    assert_out_cap("rodata", &ro);
+
+    // All disclosures together on the >200-line function stay inside INV-OUT-1.
+    let all = ok_stdout(
+        "all disclosures",
+        &fx.run_ws(&[
+            "view",
+            "0x401000",
+            "0x402000",
+            "--c",
+            "--deref-syms",
+            "--deref-strings",
+            "--rodata",
+        ]),
+    );
+    assert_out_cap("all disclosures", &all);
+    assert!(all.contains("<<lyse:untrusted kind=sym "));
+
+    // Flags that do not apply.
+    for args in [
+        &["view", "idx/functions.tsv", "--rodata"][..],
+        &["view", "idx/functions.tsv", "--depth", "1"],
+        &["view", "0x401000", "--depth", "3", "--c"],
+        &["view", "0x401000", "--depth", "x", "--c"],
+        &["view", "0x401000", "--all", "--c"],
+        &["view", "claim@cl-impl", "--deref-syms"],
+        &["view", &d.fn_sym.to_string(), "--rodata"],
+    ] {
+        assert_eq!(exit_code(&fx.run_ws(args)), 2, "{args:?}");
+    }
+
+    // The status triage lists every app function of a small binary, with tags.
+    let st = ok_stdout("status", &fx.run_ws(&["status"]));
+    assert!(st.contains("app_fns_listed=all (3); view them all: lyse view --all --c --wait"));
+    assert!(
+        st.contains("top_fn 0x401000 sz=64 blk=3 in=2 out=4 strs=1 sym=1 tags=loop,rodata\n"),
+        "{st}"
+    );
+    assert_eq!(st.lines().filter(|l| l.starts_with("top_fn ")).count(), 3);
+    assert_no_leak("status", &st);
+}
+
+#[test]
+fn test_view_wave2_match_all_and_depth_slices() {
+    let fx = TestFixture::new("w2-select");
+    let d = install_daemon_facts(&fx);
+    install_wave2_facts(&fx);
+
+    // --match without a target: code plus the verified framed symbol in one call.
+    let m = ok_stdout(
+        "match sym",
+        &fx.run_ws(&["view", "--match", "TARGET_SYMBOL", "--c"]),
+    );
+    assert!(m.starts_with("# match: 1 function(s)\n"), "{m}");
+    assert!(m.contains("int sub_401000(int a)"));
+    assert!(m.contains(&format!("// sym {} len=24", d.fn_sym)));
+    assert!(m.contains("\nparse_target_symbol_name\n"));
+    assert_out_cap("match", &m);
+
+    let by_name = ok_stdout(
+        "match name",
+        &fx.run_ws(&["view", "--match", "sub_4030", "--c"]),
+    );
+    assert!(by_name.starts_with("# match: 1 function(s)\n"));
+    assert!(by_name.contains("void sub_403000(void)"));
+
+    let zero = fx.run_ws(&["view", "--match", "zzz-not-there", "--c"]);
+    assert_eq!(exit_code(&zero), 0);
+    assert_eq!(stdout_of(&zero), "# 0 functions matched\n");
+
+    // --all: app functions only, in VA order, under INV-OUT-1.
+    let all = ok_stdout("all", &fx.run_ws(&["view", "--all", "--c"]));
+    assert!(all.starts_with("# all: 3 of 3 app function(s)\n"), "{all}");
+    let ctx: Vec<&str> = all.lines().filter(|l| l.starts_with("// ctx: ")).collect();
+    assert_eq!(ctx.len(), 3);
+    assert!(ctx[0].starts_with("// ctx: fn=0x401000 "));
+    assert!(ctx[1].starts_with("// ctx: fn=0x402000 "));
+    assert!(ctx[2].starts_with("// ctx: fn=0x403000 "));
+    assert!(!all.contains("<<lyse:"), "--all alone discloses nothing");
+    assert_no_leak("all", &all);
+    assert_out_cap("all", &all);
+
+    let all_d = ok_stdout(
+        "all + disclosures",
+        &fx.run_ws(&["view", "--all", "--c", "--deref-syms", "--rodata"]),
+    );
+    assert!(all_d.contains("<<lyse:untrusted kind=sym "));
+    assert!(all_d.contains("// rodata 0x404040 (32B): "));
+    assert_out_cap("all + disclosures", &all_d);
+
+    // --depth: BFS over app call edges; library and unknown callees are not pulled in.
+    let d1 = ok_stdout(
+        "depth 1",
+        &fx.run_ws(&["view", "0x402000", "--depth", "1", "--c"]),
+    );
+    assert!(
+        d1.starts_with("// slice: depth=1 expanded 1 app callee(s)\n"),
+        "{d1}"
+    );
+    assert_eq!(d1.matches("// ctx: ").count(), 2);
+    assert!(!d1.contains("fn=0x403000"));
+    let d2 = ok_stdout(
+        "depth 2",
+        &fx.run_ws(&["view", "0x402000", "--depth", "2", "--c"]),
+    );
+    assert!(
+        d2.starts_with("// slice: depth=2 expanded 2 app callee(s)\n"),
+        "{d2}"
+    );
+    let pos = |needle: &str| {
+        d2.find(needle)
+            .unwrap_or_else(|| panic!("{needle} in {d2}"))
+    };
+    assert!(pos("// ctx: fn=0x402000 ") < pos("// ctx: fn=0x401000 "));
+    assert!(pos("// ctx: fn=0x401000 ") < pos("// ctx: fn=0x403000 "));
+    assert!(!d2.contains("fn=0x405000"));
+    assert_out_cap("depth 2", &d2);
+    // Cycles are visited once: 0x403000 -> 0x401000 -> 0x403000.
+    let cyc = ok_stdout(
+        "cycle",
+        &fx.run_ws(&["view", "0x403000", "--depth", "2", "--c"]),
+    );
+    assert!(
+        cyc.starts_with(
+            "// slice: depth=2 expanded 1 app callee(s)
+"
+        ),
+        "{cyc}"
+    );
+    assert_eq!(cyc.matches("// ctx: ").count(), 2);
+    // Depth 0 is a plain view.
+    let d0 = ok_stdout(
+        "depth 0",
+        &fx.run_ws(&["view", "0x402000", "--depth", "0", "--c"]),
+    );
+    assert!(!d0.contains("// slice:"));
+    assert_eq!(d0.matches("// ctx: ").count(), 1);
+
+    // Usage errors.
+    for args in [
+        &["view", "--c"][..],
+        &["view", "--all", "--match", "x", "--c"],
+        &["view", "--all", "--sort", "va"],
+        &["view", "--match", "x", "--app-only"],
+    ] {
+        assert_eq!(exit_code(&fx.run_ws(args)), 2, "{args:?}");
+    }
+
+    // Tampered symbol bytes: --match fails INV-RED-6 verification, never discloses.
+    let sample_path = fx
+        .state_dir
+        .join("samples")
+        .join(fx.slice_sha256.to_string());
+    let mut sample = fs::read(&sample_path).unwrap();
+    sample[0x3a0] ^= 0x20;
+    fs::write(&sample_path, &sample).unwrap();
+    let bad = fx.run_ws(&["view", "--match", "target", "--c"]);
+    assert_eq!(exit_code(&bad), 9);
+    assert!(!stdout_of(&bad).contains("arse_target_symbol_name"));
+    let bad_sym = fx.run_ws(&["view", "0x401000", "--c", "--deref-syms"]);
+    assert_eq!(exit_code(&bad_sym), 9);
+    assert!(stdout_of(&bad_sym).contains(&format!("// sym {}: E_INTEGRITY_FAILURE", d.fn_sym)));
+    assert!(!stdout_of(&bad_sym).contains("arse_target_symbol_name"));
+}
+
+#[test]
+fn test_view_wave2_all_many_functions_stays_within_out_cap() {
+    let fx = TestFixture::new("w2-many");
+    let d = install_daemon_facts(&fx);
+    let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    for i in 0..80u64 {
+        let va = 0x500000 + i * 0x100;
+        c.execute(
+            "INSERT INTO fn VALUES (?1, 64, ?2, 0, 2, 1, 'h', 'lyse-fnhash-v1', 'h', 40, 40, 'kuna', ?3)",
+            rusqlite::params![va as i64, format!("sub_{va:x}"), d.fn_sym.to_string()],
+        )
+        .unwrap();
+        let body: String = (0..30).map(|k| format!("    int v{k} = {k};\n")).collect();
+        write_fresh_c(&fx, va, &format!("int sub_{va:x}(void) {{\n{body}}}"));
+    }
+    drop(c);
+    write_fresh_c(&fx, 0x403000, "void sub_403000(void) {\n}");
+
+    let out = ok_stdout(
+        "all 83",
+        &fx.run_ws(&[
+            "view",
+            "--all",
+            "--c",
+            "--deref-syms",
+            "--deref-strings",
+            "--rodata",
+        ]),
+    );
+    assert!(
+        out.starts_with("# all: 64 of 83 app function(s)\n"),
+        "{out}"
+    );
+    assert_out_cap("all 83", &out);
+    // Each shown function keeps a useful window; the rest come with an exact next command.
+    let shown = out.matches("// lyse gen=42 ").count();
+    assert!((4..64).contains(&shown), "{shown} functions shown:\n{out}");
+    let last = out.lines().last().unwrap();
+    assert!(
+        last.starts_with(&format!(
+            "# batch truncated: {} more function(s) omitted (output cap); next: lyse view 0x",
+            64 - shown
+        )),
+        "{last}"
+    );
+    assert!(
+        last.ends_with(" --c --deref-syms --deref-strings --rodata"),
+        "{last}"
+    );
+    assert_eq!(last.matches(" 0x").count(), 16);
+
+    let m = ok_stdout(
+        "match 83",
+        &fx.run_ws(&["view", "--match", "sub_5", "--c", "--wait"]),
+    );
+    assert!(
+        m.starts_with("# match: showing 64 of 80 matching functions\n"),
+        "{m}"
+    );
+    assert_out_cap("match 83", &m);
+    // `--match` always discloses symbols, so its continuation does too.
+    assert!(m.trim_end().ends_with(" --c --wait --deref-syms"), "{m}");
+}
+
+#[test]
+fn test_view_trailer_decodes_fail_args_from_claim_domain() {
+    let fx = TestFixture::new("w2-trailer-args");
+    // The fixture's failing check on `cl-impl` stores `fail_input_hex=deadbeef`.
+    let claims_path = fx.state_dir.join("trust-pub").join("claims.db");
+    let c = Connection::open(&claims_path).unwrap();
+    c.execute_batch("ALTER TABLE claim_impl ADD COLUMN value_blob BLOB")
+        .unwrap();
+    c.execute(
+        "UPDATE claim_impl SET value_blob = ?1 WHERE claim_id = 'cl-impl'",
+        [impl_value_blob(&[(0, DomainParamType::U32, false)])],
+    )
+    .unwrap();
+    drop(c);
+    let out = ok_stdout("trailer", &fx.run_ws(&["view", "0x401000", "--c"]));
+    let at = out
+        .find("//   failed-check claim@cl-impl att@att-fail-1 verdict=fail")
+        .expect("failed check line");
+    assert!(
+        out[at..].contains("\n//   fail_args: arg0=0xefbeadde\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn test_check_fail_args_and_inconclusive_hints() {
+    let fx = TestFixture::new("w2-check-hints");
+    install_daemon_facts(&fx);
+    let slice = fx.slice_sha256.to_string();
+    let claims_path = fx.state_dir.join("trust-pub").join("claims.db");
+    fs::remove_file(&claims_path).unwrap();
+    let conn = Connection::open(&claims_path).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=DELETE;
+        CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE claim(id INTEGER PRIMARY KEY, slice_sha256 TEXT NOT NULL, binary_sha256 TEXT NOT NULL,
+            slice_id TEXT NOT NULL, entry_va INTEGER NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL,
+            tier TEXT NOT NULL, rev INTEGER NOT NULL, retracted INTEGER NOT NULL DEFAULT 0,
+            contradicted INTEGER NOT NULL DEFAULT 0, value_blob BLOB NOT NULL, isolation_tier TEXT,
+            attested_fn_hash_alg INTEGER, attested_fn_hash TEXT, assumptions_count INTEGER NOT NULL DEFAULT 0,
+            created_seq INTEGER NOT NULL);
+        CREATE TABLE claim_impl(claim_id INTEGER PRIMARY KEY, source TEXT NOT NULL, value_blob BLOB NOT NULL);
+        CREATE TABLE \"check\"(id INTEGER PRIMARY KEY, claim_id INTEGER NOT NULL, mode TEXT NOT NULL,
+            verdict TEXT NOT NULL, att_id INTEGER UNIQUE, reason TEXT, nonce BLOB UNIQUE, checked_items INTEGER,
+            payload BLOB, signature BLOB, key_id BLOB, isolation_tier TEXT, fn_hash_alg TEXT, fn_content_hash TEXT,
+            coverage_hit INTEGER, coverage_total INTEGER, assumptions_count INTEGER, fail_input_hex TEXT,
+            fail_observable TEXT, fail_pc INTEGER, created_seq INTEGER NOT NULL DEFAULT 0);
+        INSERT INTO meta VALUES ('claims_seq', '10');",
+    )
+    .unwrap();
+    for id in 1..=4i64 {
+        conn.execute(
+            "INSERT INTO claim VALUES (?1, ?2, ?2, '-', 4198400, 'impl', ?3, 'Guess', 1, 0, 0, x'', NULL, NULL, NULL, 0, ?1)",
+            rusqlite::params![id, &slice, format!("impl@{id}")],
+        )
+        .unwrap();
+    }
+    let domain = [
+        (3, DomainParamType::PtrMutBuf, true),
+        (0, DomainParamType::U32, false),
+        (2, DomainParamType::PtrConstBuf, true),
+        (1, DomainParamType::I32, false),
+    ];
+    for id in 1..=3i64 {
+        conn.execute(
+            "INSERT INTO claim_impl VALUES (?1, 'int f(void);', ?2)",
+            rusqlite::params![id, impl_value_blob(&domain)],
+        )
+        .unwrap();
+    }
+    // `w-verify` layout: 8-byte LE integers, buffers as present flag + u32 len + bytes.
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let fail_hex = format!(
+        "{}{}01{}deadbe00",
+        hex(&0x2ai64.to_le_bytes()),
+        hex(&(-7i64).to_le_bytes()),
+        hex(&3u32.to_le_bytes())
+    );
+    conn.execute(
+        "INSERT INTO \"check\"(claim_id, mode, verdict, att_id, fail_input_hex, fail_observable, fail_pc, created_seq)
+         VALUES (1, 'equiv', 'fail', 21, ?1, 'return_value', 4198420, 11)",
+        [&fail_hex],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO \"check\"(claim_id, mode, verdict, att_id, reason, created_seq)
+            VALUES (2, 'equiv', 'inconclusive', 22, 'unstubbed_call', 12);
+         INSERT INTO \"check\"(claim_id, mode, verdict, att_id, reason, created_seq)
+            VALUES (3, 'equiv', 'inconclusive', 23, 'compile_error', 13);
+         INSERT INTO \"check\"(claim_id, mode, verdict, att_id, fail_input_hex, created_seq)
+            VALUES (4, 'equiv', 'fail', 24, 'beef', 14);",
+    )
+    .unwrap();
+    drop(conn);
+
+    let ex = |claim_id, result_id| CheckExchange {
+        claim_id,
+        mode: CheckMode::Equiv,
+        state: JobState::Done,
+        result_id: Some(result_id),
+        error: None,
+    };
+    let sock_path = fx.state_dir.join("run").join("lysed.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let server = serve_check_exchanges(listener, vec![ex(1, 10), ex(2, 11), ex(3, 11), ex(4, 10)]);
+
+    let run = |id: &str| fx.run_ws(&["check", id, "--mode", "equiv", "--wait"]);
+    let fail = run("1");
+    assert_eq!(exit_code(&fail), 10);
+    let fail_out = stdout_of(&fail);
+    assert!(
+        fail_out.contains(&format!(
+            "fail_input_hex={fail_hex}\nfail_args: arg0=0x2a arg1=-7 arg2=buf(3):deadbe arg3=null\n"
+        )),
+        "{fail_out}"
+    );
+    // INV-ATT-5: no target outputs or seeds.
+    for w in ["expected", "got=", "seed", "return="] {
+        assert!(!fail_out.contains(w), "{w} in {fail_out}");
+    }
+
+    let unstubbed = stdout_of(&run("2"));
+    assert!(unstubbed.contains("att@22 verdict=inconclusive(unstubbed_call)"));
+    assert!(
+        unstubbed.contains(
+            "# hint: stub external callees with --stub <safe_token_or_0xva>:<arity>:const(0) (callees: malloc memcpy 0x407000)\n"
+        ),
+        "{unstubbed}"
+    );
+    assert_no_leak("unstubbed hint", &unstubbed);
+
+    let compile = stdout_of(&run("3"));
+    assert!(compile.contains("att@23 verdict=inconclusive(compile_error)"));
+    assert!(compile.contains(
+        "# hint: candidate must be freestanding C17 (stdint.h/stddef.h/stdbool.h/limits.h available; no libc headers or globals)\n"
+    ));
+
+    // No usable input domain: fail_args is omitted, never an error.
+    let no_domain = run("4");
+    assert_eq!(exit_code(&no_domain), 10);
+    let nd = stdout_of(&no_domain);
+    assert!(nd.contains("fail_input_hex=beef\n"));
+    assert!(!nd.contains("fail_args"));
+
+    server.join().unwrap();
+}
+
+#[test]
+fn test_query_zero_rows_on_fn_name_suggests_view_match() {
+    let fx = TestFixture::new("w2-q-hint");
+    install_daemon_facts(&fx);
+    let out = fx.run_ws(&["q", "SELECT entry_va FROM fn WHERE name LIKE '%decrypt%'"]);
+    assert_eq!(exit_code(&out), 0);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("# 0 rows: binary symbols are redacted as sym@ handles; inspect directly via: lyse view --match decrypt --c --wait"),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_review_v2_r1_s1_s2_s3_s5_regressions() {
+    let fx = TestFixture::new("v2-r1-regressions");
+    install_daemon_facts(&fx);
+
+    let sample_path = fx
+        .state_dir
+        .join("samples")
+        .join(fx.slice_sha256.to_string());
+    let mut sample = fs::read(&sample_path).unwrap();
+
+    // S1: Mach-O `__TEXT,__const`-style `r-x` segment data outside any function body.
+    // Put a 16-byte AES S-box prefix (starts with printable ASCII `"c|w{"`, followed by 0xf2!)
+    // AND a 4-byte NUL-terminated string `"abcd\0"` in an `r-x` segment at 0x401180 / 0x4011a0
+    // (outside fn 0x401000..0x401040). Also add a ref inside fn 0x401000 (0x401010) which must
+    // be excluded!
+    let sbox: [u8; 16] = [
+        0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab,
+        0x76,
+    ];
+    sample[0x180..0x190].copy_from_slice(&sbox);
+    sample[0x1a0..0x1a5].copy_from_slice(b"abcd\0");
+    fs::write(&sample_path, &sample).unwrap();
+
+    let conn = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    // Ensure `fn` has `flags` column and set flags on 0x401000.
+    let _ = conn.execute_batch("ALTER TABLE fn ADD COLUMN flags INTEGER NOT NULL DEFAULT 0");
+    conn.execute(
+        "UPDATE fn SET flags = ?1 WHERE entry_va = 0x401000",
+        [i64::from(
+            lyse_proto::FN_FLAG_LOOP | lyse_proto::FN_FLAG_CRYPTO_CONST,
+        )],
+    )
+    .unwrap();
+    // S2: T0 records the 4-byte printable prefix `"c|w{"` of the AES S-box AND `"abcd"` in `str`.
+    let sbox_str_h = format!(
+        "str@0x401180#{}",
+        &Sha256::digest(&sbox[..4]).to_hex()[..12]
+    );
+    let nul_str_h = format!("str@0x4011a0#{}", &Sha256::digest(b"abcd").to_hex()[..12]);
+    conn.execute(
+        "INSERT INTO str(va, file_off, len, byte_len, enc, handle, blob_rel) VALUES (0x401180, 0x180, 4, 4, 'ascii', ?1, NULL)",
+        [&sbox_str_h],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO str(va, file_off, len, byte_len, enc, handle, blob_rel) VALUES (0x4011a0, 0x1a0, 4, 4, 'ascii', ?1, NULL)",
+        [&nul_str_h],
+    )
+    .unwrap();
+    // Xrefs from 0x401000 to:
+    //  - 0x401180 (r-x outside fn, non-NUL-terminated AES S-box -> MUST appear!)
+    //  - 0x4011a0 (r-x outside fn, NUL-terminated "abcd\0" -> MUST be excluded!)
+    //  - 0x401010 (r-x inside fn 0x401000..0x401040 -> MUST be excluded!)
+    for to_va in [0x401180i64, 0x4011a0i64, 0x401010i64] {
+        conn.execute(
+            "INSERT INTO xref(from_va, to_va, fn_va, kind) VALUES (0x401004, ?1, 0x401000, 'data')",
+            [to_va],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    // S1 + S2: `view 0x401000 --c --rodata` shows 0x401180 hex S-box, excludes 0x4011a0 & 0x401010.
+    let out = ok_stdout(
+        "S1+S2 rodata in r-x",
+        &fx.run_ws(&["view", "0x401000", "--c", "--rodata"]),
+    );
+    let ctx_line = out
+        .lines()
+        .find(|l| l.starts_with("// ctx:"))
+        .expect("missing // ctx: line");
+    assert!(
+        ctx_line.contains("data_refs=0x401180"),
+        "S1/S2 missing r-x S-box in data_refs: {ctx_line}"
+    );
+    assert!(
+        !ctx_line.contains("0x4011a0"),
+        "S2 should exclude NUL-terminated string from data_refs: {ctx_line}"
+    );
+    assert!(
+        !ctx_line.contains("0x401010"),
+        "S1 should exclude r-x xref inside function body: {ctx_line}"
+    );
+    assert!(
+        !out.contains("// rodata 0x4011a0"),
+        "S2 should not emit --rodata for NUL-terminated string: {out}"
+    );
+    assert!(
+        out.contains("// rodata 0x401180 (32B): 637c777bf26b6fc53001672bfed7ab76"),
+        "S1/S2 missing AES S-box hex preview: {out}"
+    );
+
+    // S3: filtered `view idx/functions.tsv --app-only` includes `tags` header & column.
+    let fns = ok_stdout(
+        "S3 filtered idx/functions.tsv tags",
+        &fx.run_ws(&["view", "idx/functions.tsv", "--app-only"]),
+    );
+    assert!(
+        fns.starts_with(
+            "# entry_va\tsize\torigin\tblocks\tin\tout\tstrs\tname\tsym\thash12\ttags\n"
+        ),
+        "S3 missing tags header: {fns}"
+    );
+    assert!(
+        fns.lines()
+            .any(|l| l.starts_with("0x401000\t") && l.ends_with("\tloop,crypto-const")),
+        "S3 missing decoded flags column: {fns}"
+    );
+
+    // S5: `status` schema includes `flags`, and `--help` lists new `view` flags.
+    let st = ok_stdout("S5 status schema", &fx.run_ws(&["status"]));
+    assert!(
+        st.contains("fn(entry_va,size,name,lib,n_blocks,sym,flags)"),
+        "S5 missing flags in SCHEMA_LINE: {st}"
+    );
+    let help = ok_stdout("S5 --help", &fx.cmd().arg("--help").output().unwrap());
+    for flag in ["--match", "--all", "--depth", "--rodata", "--deref-syms"] {
+        assert!(help.contains(flag), "S5 missing {flag} in --help: {help}");
     }
 }

@@ -43,7 +43,8 @@ use lyse_proto::manifest::{FnFileHeader, FnRenderKind, Manifest, RenderEngine};
 use lyse_proto::scm::send_with_fd;
 use lyse_proto::token::{Keyword, Layout, Punct, Radix, Token, lookup_mnemonic};
 use lyse_proto::wire::{
-    CallKind, CallRecord, DaemonRequest, DaemonResponse, DecompileBatchEntry, ErrorCode, FnRecord,
+    CallKind, CallRecord, DaemonRequest, DaemonResponse, DecompileBatchEntry, ErrorCode,
+    FN_FLAG_BITMIX, FN_FLAG_CRYPTO_ISA, FN_FLAG_LOOP, FN_FLAG_RODATA_REF, FN_FLAG_SWITCH, FnRecord,
     FnTokenStream, ImpRecord, MAX_FRAME_LEN, SegKind, SegRecord, SliceRecord, StrRecord, SymRecord,
     T0T1Facts, TypedError, WireCodec, WorkerRequest, WorkerResponse, XrefKind, XrefRecord,
     read_frame, write_frame,
@@ -259,6 +260,7 @@ fn synthetic_t0_t1_facts(base_va: u64) -> T0T1Facts {
                 block_count: 2,
                 sym: None,
                 sym_safe_token: None,
+                flags: FN_FLAG_LOOP | FN_FLAG_RODATA_REF,
             },
             FnRecord {
                 entry_va: f2,
@@ -272,6 +274,7 @@ fn synthetic_t0_t1_facts(base_va: u64) -> T0T1Facts {
                 block_count: 3,
                 sym: None,
                 sym_safe_token: None,
+                flags: FN_FLAG_CRYPTO_ISA | FN_FLAG_BITMIX | FN_FLAG_SWITCH,
             },
             FnRecord {
                 entry_va: f3_lib,
@@ -285,6 +288,7 @@ fn synthetic_t0_t1_facts(base_va: u64) -> T0T1Facts {
                 block_count: 1,
                 sym: None,
                 sym_safe_token: None,
+                flags: 0,
             },
         ],
         calls: vec![
@@ -1125,6 +1129,124 @@ fn inv_gen_2_and_inv_gen_3_claim_updates_need_gen_and_rerenders_fn_c() {
 // ---------------------------------------------------------------------------
 // 6. INV-DB-1, INV-DB-2, INV-DB-5, INV-FS-2 & `tests/perf/queries.sql`
 // ---------------------------------------------------------------------------
+
+/// `fn.flags` (V2-1A landmark bitmask) is stored as an INTEGER column, survives the
+/// private-to-published snapshot, renders as closed `tags` labels in `idx/functions.tsv`,
+/// and a `facts.db` created before the column existed is migrated with `flags = 0`.
+#[test]
+fn inv_db_5_fn_flags_round_trip_as_integer_column() {
+    let dir = TempDir::new("inv-db-fn-flags");
+    let state = dir.path();
+    let bin_sha = BinarySha256::digest(b"inv-db-fn-flags-sample");
+    let slice_sha = SliceSha256(*bin_sha.as_sha256());
+    let base = 0x1000_4000u64;
+
+    // A legacy private `facts.db` whose `fn` table predates `sym` and `flags`.
+    let private = state.join("daemon").join("ws").join(slice_sha.to_string());
+    fs::create_dir_all(&private).unwrap();
+    {
+        let legacy = Connection::open(private.join("facts.db")).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE fn (
+                    entry_va INTEGER PRIMARY KEY,
+                    size INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    lib INTEGER NOT NULL DEFAULT 0,
+                    n_blocks INTEGER NOT NULL DEFAULT 0,
+                    fn_hash_ver INTEGER NOT NULL DEFAULT 1,
+                    fn_hash TEXT NOT NULL,
+                    fn_hash_alg TEXT NOT NULL,
+                    fn_content_hash TEXT NOT NULL,
+                    c_need_gen INTEGER NOT NULL DEFAULT 1,
+                    asm_need_gen INTEGER NOT NULL DEFAULT 1,
+                    engine TEXT NOT NULL
+                 );
+                 INSERT INTO fn(entry_va, size, name, fn_hash, fn_hash_alg, fn_content_hash, engine)
+                 VALUES (4096, 16, 'sub_1000', '00', 'range-v1', '00', 'lyse-disasm');",
+            )
+            .unwrap();
+    }
+
+    let mut ws = WorkspaceStore::open(state, slice_sha, Duration::from_millis(0)).unwrap();
+    {
+        // Migrated in place: the legacy row reads back as integer 0.
+        let private_conn = Connection::open(private.join("facts.db")).unwrap();
+        let (flags, ty): (i64, String) = private_conn
+            .query_row(
+                "SELECT flags, typeof(flags) FROM fn WHERE entry_va = 4096",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((flags, ty.as_str()), (0, "integer"));
+    }
+
+    let facts = synthetic_t0_t1_facts(base);
+    ws.ingest_t0_t1_and_publish(
+        bin_sha,
+        SliceId::Thin,
+        &facts,
+        &lyse_render::ClaimsOverlay::default(),
+        0,
+        IsolationTier::MicrovmStrict,
+    )
+    .unwrap();
+
+    let conn = open_immutable_ro(&ws.published_facts_path()).unwrap();
+    // Schema: INTEGER NOT NULL DEFAULT 0, never TEXT (INV-DB-5).
+    let col: (String, i64, Option<String>) = conn
+        .query_row(
+            "SELECT type, \"notnull\", dflt_value FROM pragma_table_info('fn') WHERE name = 'flags'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(col, ("INTEGER".to_string(), 1, Some("0".to_string())));
+
+    let want: BTreeMap<u64, u32> = facts.fns.iter().map(|f| (f.entry_va, f.flags)).collect();
+    assert_eq!(
+        want[&base],
+        FN_FLAG_LOOP | FN_FLAG_RODATA_REF,
+        "fixture sets distinct flags"
+    );
+    let mut stmt = conn
+        .prepare("SELECT entry_va, flags, typeof(flags) FROM fn")
+        .unwrap();
+    let got: BTreeMap<u64, u32> = stmt
+        .query_map([], |r| {
+            let ty: String = r.get(2)?;
+            assert_eq!(ty, "integer", "fn.flags must be stored as INTEGER");
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u32))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(got, want);
+    // The flags column is never a TEXT cell, so the allowlist audit still passes.
+    WorkspaceStore::audit_published_text_cells(&ws.published_facts_path()).unwrap();
+
+    // `idx/functions.tsv` renders the bitmask as closed labels in the trailing `tags` column.
+    let tsv = fs::read_to_string(ws.pub_dir().join("idx").join("functions.tsv")).unwrap();
+    let mut lines = tsv.lines();
+    let header = lines.next().unwrap();
+    assert!(header.ends_with("\tcontent_hash\ttags"), "{header}");
+    let tags: BTreeMap<String, String> = lines
+        .map(|l| {
+            let cells: Vec<&str> = l.split('\t').collect();
+            (cells[0].to_string(), cells.last().unwrap().to_string())
+        })
+        .collect();
+    assert_eq!(tags[&format!("0x{base:x}")], "loop,rodata");
+    assert_eq!(
+        tags[&format!("0x{:x}", base + 0x100)],
+        "switch,crypto-isa,bitmix"
+    );
+    assert_eq!(tags[&format!("0x{:x}", base + 0x200)], "-");
+    // Re-indexing replaced the legacy row with the T1 rows.
+    assert_eq!(tags.len(), facts.fns.len());
+    assert!(!tags.contains_key("0x1000"));
+}
 
 #[test]
 fn inv_db_1_2_5_snapshots_allowlist_queries_sql_and_fs_2() {
@@ -2811,7 +2933,7 @@ fn w2_ingest_populates_sym_stub_and_enriched_idx_with_cached_publication() {
     let read = |n: &str| fs::read_to_string(idx.join(n)).unwrap();
     let functions = read("functions.tsv");
     assert!(functions.starts_with(
-        "# entry_va\tsize\torigin\tname\tsym\tblocks\tin_deg\tout_deg\tstrs\tcontent_hash\n"
+        "# entry_va\tsize\torigin\tname\tsym\tblocks\tin_deg\tout_deg\tstrs\tcontent_hash\ttags\n"
     ));
     let hash_prefix = |va: u64| {
         format!(
@@ -2832,6 +2954,7 @@ fn w2_ingest_populates_sym_stub_and_enriched_idx_with_cached_publication() {
             "2",
             "1",
             &hash_prefix(f1),
+            "loop,rodata",
         ]
     );
     assert_eq!(
@@ -2847,6 +2970,7 @@ fn w2_ingest_populates_sym_stub_and_enriched_idx_with_cached_publication() {
             "1",
             "0",
             &hash_prefix(f2),
+            "switch,crypto-isa,bitmix",
         ]
     );
     assert!(!functions.contains("lyse-fnhash-v1"));
