@@ -1036,6 +1036,22 @@ fn apply_relocation(
                 object::elf::R_AARCH64_LDST64_ABS_LO12_NC => {
                     patch_arm64_ldst_lo12(buf, off, sym_val, 3)
                 }
+                // NEON `ldr qN, [xM, :lo12:.LCPI]` constant-pool loads in vectorized code.
+                object::elf::R_AARCH64_LDST128_ABS_LO12_NC => {
+                    patch_arm64_ldst_lo12(buf, off, sym_val, 4)
+                }
+                object::elf::R_AARCH64_PREL32 => {
+                    let delta = (sym_val as i64).wrapping_sub(place_va as i64);
+                    let val = i32::try_from(delta).map_err(|_| {
+                        CompileError::UnsupportedRelocation(format!(
+                            "ELF aarch64 PREL32 out of range: delta={delta:#x}"
+                        ))
+                    })?;
+                    write_u32(buf, off, val as u32)
+                }
+                object::elf::R_AARCH64_PREL64 => {
+                    write_u64(buf, off, sym_val.wrapping_sub(place_va))
+                }
                 object::elf::R_AARCH64_ADR_GOT_PAGE => {
                     let got_va = alloc_got(target_va);
                     patch_arm64_adrp(buf, off, place_va, got_va)

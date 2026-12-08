@@ -6,7 +6,9 @@
 //!    Direct jumps to a known entry, to an address outside the code regions, or to an indirect-call
 //!    landing pad (`endbr64`, `bti c`) are tail calls. A call followed (after optional padding) by
 //!    a frame-setup prologue is treated as a call that does not return, and the prologue becomes a
-//!    new entry.
+//!    new entry. Indirect jumps that dispatch through a jump table are resolved by
+//!    [`crate::jumptable`] (a forward symbolic data-flow pass over the function's blocks), and
+//!    descent continues at every validated case target until no new table resolves.
 //! 2. **Refinement**: functions whose instructions now contain another entry are rebuilt, and
 //!    no-return functions are inferred as a fixpoint over tail calls. Calls to them end their
 //!    block, and their callers are rebuilt.
@@ -28,16 +30,20 @@
 //!
 //! The result is a pure function of the input. Basic blocks end at branches, returns, traps, and
 //! no-return calls, and before every branch target; ordinary calls do not end a block.
+//!
+//! Jump-table bytes inside code regions and AArch32 literal-pool words count as covered data:
+//! gap scans never start a candidate there, and candidates that overlap them are rejected.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::arm64::CALL_CLOBBERS;
 use crate::{
     DecodedInsn, Decoder, FlowKind, FnContentHashV1, Isa, MemRef, MemRefKind, PageOp, Prologue,
-    decoder_for, fn_content_hash_v1,
+    arm32, decoder_for, fn_content_hash_v1, jumptable,
 };
 
-/// A contiguous range of executable bytes mapped at `va`.
+/// A contiguous range of bytes mapped at `va`: executable code, or read-only data in
+/// [`AnalysisInput::data_regions`].
 #[derive(Clone, Copy, Debug)]
 pub struct CodeRegion<'a> {
     /// Virtual address of `bytes[0]`.
@@ -129,10 +135,16 @@ impl Default for AnalysisOptions {
 /// Input of [`analyze`].
 #[derive(Clone, Debug)]
 pub struct AnalysisInput<'a> {
-    /// Instruction set of every region.
+    /// Instruction set of every region. For AArch32 ([`Isa::Arm32`] or [`Isa::Thumb`]) this is the
+    /// state of seeds whose low bit is clear; a seed with the low bit set is a Thumb entry at the
+    /// even address (see [`Isa`]).
     pub isa: Isa,
     /// Executable regions (sections or segments). Order does not matter.
     pub regions: Vec<CodeRegion<'a>>,
+    /// Read-only data regions (`.rodata`, `__const`, `.rdata`, ...) from which jump-table entries
+    /// may be read. Code regions are always readable and need not be repeated. Pass only bytes
+    /// that hold their final values at run time (no unrelocated or writable data).
+    pub data_regions: Vec<CodeRegion<'a>>,
     /// Trusted entry points.
     pub seeds: Vec<Seed>,
     /// Byte ranges `(va, len)` patched by relocations or chained fixups. Instruction operand
@@ -150,6 +162,7 @@ impl<'a> AnalysisInput<'a> {
         AnalysisInput {
             isa,
             regions: vec![CodeRegion { va, bytes }],
+            data_regions: Vec::new(),
             seeds: Vec::new(),
             relocs: Vec::new(),
             noreturn: Vec::new(),
@@ -210,27 +223,65 @@ pub struct DataXref {
     pub addr_taken: bool,
 }
 
+/// A jump table (or computed branch) recovered for an indirect jump.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JumpTable {
+    /// Address of the indirect jump.
+    pub jump_va: u64,
+    /// Address of the first reachable entry (for a computed branch, of the first branch slot).
+    /// When the index has a known lower bound this is past the entries below it.
+    pub table_va: u64,
+    /// Bytes per entry.
+    pub entry_size: u8,
+    /// True when the dispatch reads its entries from memory; false for a computed branch into a
+    /// run of branch instructions (A32 `add pc, pc, rN, lsl #2`).
+    pub is_data: bool,
+    /// Case targets in index order (duplicates kept, so `targets.len()` is the entry count).
+    pub targets: Vec<u64>,
+    /// True when the code limits the index (a compare and branch, a conditional select, a mask,
+    /// or a first-level table whose own index is limited, joined over every path). False when
+    /// the index is only limited by its width (a byte load, as in a Rust `match` on an enum) or
+    /// not at all, and the entries were read until the first invalid one (at most 512); such a
+    /// table may be incomplete or include entries past its end, and the function keeps
+    /// [`Function::has_unresolved_indirect`].
+    pub bounded: bool,
+}
+
+impl JumpTable {
+    /// One past the last byte of the table.
+    pub fn end_va(&self) -> u64 {
+        self.table_va
+            .wrapping_add(self.targets.len() as u64 * u64::from(self.entry_size))
+    }
+}
+
 /// A recovered function.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Function {
     /// Entry address (part of the function identity together with the slice).
     pub entry_va: u64,
+    /// Instruction set of the function's code: the analysis ISA, except that AArch32 analyses
+    /// report [`Isa::Arm32`] or [`Isa::Thumb`] per function.
+    pub isa: Isa,
     /// Why this address is an entry.
     pub source: EntrySource,
     /// Basic blocks sorted by start address.
     pub blocks: Vec<BasicBlock>,
     /// Outgoing calls and tail calls sorted by source address.
     pub calls: Vec<CallEdge>,
-    /// Data references sorted by source address.
+    /// Data references sorted by source address, including one [`MemRefKind::JumpTable`]
+    /// reference from each recovered table dispatch to its table.
     pub xrefs: Vec<DataXref>,
+    /// Recovered jump tables sorted by jump address.
+    pub jump_tables: Vec<JumpTable>,
     /// `fn_content_hash` v1.
     pub content_hash: FnContentHashV1,
     /// True when no path returns to the caller.
     pub noreturn: bool,
     /// True when descent stopped at bytes that do not decode.
     pub has_invalid: bool,
-    /// True when the function has an indirect jump whose targets are not resolved (a jump
-    /// table or computed goto).
+    /// True when the function has an indirect jump whose targets are not fully resolved: a
+    /// computed goto, or a jump table without a recognised bounds check.
     pub has_unresolved_indirect: bool,
     /// True when any instruction belongs to the FP/SIMD class.
     pub uses_fp_simd: bool,
@@ -354,23 +405,46 @@ fn span_of(blocks: &[BasicBlock]) -> (u64, u64) {
 
 struct Memory<'a> {
     regions: Vec<CodeRegion<'a>>,
+    /// Read-only data regions (jump tables).
+    data: Vec<CodeRegion<'a>>,
+}
+
+fn sorted_regions<'a>(regions: &[CodeRegion<'a>]) -> Vec<CodeRegion<'a>> {
+    let mut regions: Vec<_> = regions
+        .iter()
+        .copied()
+        .filter(|r| !r.bytes.is_empty())
+        .collect();
+    regions.sort_by_key(|r| r.va);
+    regions
+}
+
+fn find_region<'r, 'a>(regions: &'r [CodeRegion<'a>], va: u64) -> Option<&'r CodeRegion<'a>> {
+    let i = regions.partition_point(|r| r.va <= va);
+    let r = regions.get(i.checked_sub(1)?)?;
+    r.contains(va).then_some(r)
 }
 
 impl<'a> Memory<'a> {
-    fn new(regions: &[CodeRegion<'a>]) -> Self {
-        let mut regions: Vec<_> = regions
-            .iter()
-            .copied()
-            .filter(|r| !r.bytes.is_empty())
-            .collect();
-        regions.sort_by_key(|r| r.va);
-        Memory { regions }
+    fn new(regions: &[CodeRegion<'a>], data: &[CodeRegion<'a>]) -> Self {
+        Memory {
+            regions: sorted_regions(regions),
+            data: sorted_regions(data),
+        }
     }
 
     fn region(&self, va: u64) -> Option<&CodeRegion<'a>> {
-        let i = self.regions.partition_point(|r| r.va <= va);
-        let r = self.regions.get(i.checked_sub(1)?)?;
-        r.contains(va).then_some(r)
+        find_region(&self.regions, va)
+    }
+
+    /// Read `width` (1..=8) little-endian bytes from code or read-only data.
+    fn read(&self, va: u64, width: u8) -> Option<u64> {
+        let r = self.region(va).or_else(|| find_region(&self.data, va))?;
+        let off = usize::try_from(va - r.va).ok()?;
+        let bytes = r.bytes.get(off..off.checked_add(usize::from(width))?)?;
+        let mut buf = [0u8; 8];
+        buf.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        Some(u64::from_le_bytes(buf))
     }
 
     fn slice_at(&self, va: u64) -> Option<&'a [u8]> {
@@ -459,6 +533,17 @@ impl Coverage {
         self.starts.insert(insn.va);
     }
 
+    /// Add a function's instructions and its data inside code (no instruction starts there, so
+    /// candidates overlapping it conflict).
+    fn insert_fn(&mut self, st: &FnState) {
+        for i in st.func.insns() {
+            self.insert(i);
+        }
+        for &(lo, hi) in &st.data {
+            self.bytes.insert(lo, hi);
+        }
+    }
+
     fn find(&self, va: u64) -> Option<(u64, u64)> {
         self.bytes.find(va)
     }
@@ -488,6 +573,8 @@ struct Meta {
     truncated: bool,
     indirect_branch: bool,
     call_targets: Vec<u64>,
+    /// Instruction set of each call target (AArch32 calls may switch state).
+    target_isas: Vec<(u64, Isa)>,
     tail_targets: Vec<u64>,
     promoted: Vec<(u64, EntrySource)>,
 }
@@ -496,11 +583,11 @@ struct FnState {
     func: Function,
     meta: Meta,
     span: (u64, u64),
+    /// Data inside code regions: jump tables and AArch32 literal-pool words.
+    data: Vec<(u64, u64)>,
 }
 
 struct Ctx<'e, 'm> {
-    isa: Isa,
-    dec: &'static dyn Decoder,
     mem: &'e Memory<'m>,
     entries: &'e BTreeMap<u64, EntrySource>,
     noreturn: &'e HashSet<u64>,
@@ -509,7 +596,7 @@ struct Ctx<'e, 'm> {
 }
 
 impl Ctx<'_, '_> {
-    fn apply_relocs(&self, insn: &mut DecodedInsn) {
+    fn apply_relocs(&self, dec: &dyn Decoder, insn: &mut DecodedInsn) {
         if self.relocs.is_empty() {
             return;
         }
@@ -527,38 +614,42 @@ impl Ctx<'_, '_> {
             }
             let lo = rva.saturating_sub(insn.va) as usize;
             let hi = (rend.min(end) - insn.va) as usize;
-            self.dec.mask_relocation(insn, lo, hi);
+            dec.mask_relocation(insn, lo, hi);
         }
     }
 
     /// When the code after a call at `next` is (after padding) a function prologue, the call does
     /// not return and the prologue starts a new function. Returns that function's entry.
-    fn function_after_call(&self, next: u64) -> Option<u64> {
+    fn function_after_call(&self, isa: Isa, dec: &dyn Decoder, next: u64) -> Option<u64> {
         let mut pc = next;
         let mut padded = false;
         for _ in 0..64 {
-            let n = self.dec.padding_len(self.mem.slice_at(pc)?);
+            let n = dec.padding_len(self.mem.slice_at(pc)?);
             if n == 0 {
                 break;
             }
             pc = pc.checked_add(n as u64)?;
             padded = true;
         }
-        let hit = match self.dec.prologue(self.mem.slice_at(pc)?) {
-            // On x86-64 an `endbr64` directly after a call marks a setjmp-style return point.
-            Prologue::LandingPad => padded || self.isa == Isa::Aarch64,
+        let hit = match dec.prologue(self.mem.slice_at(pc)?) {
+            // On x86 an `endbr64`/`endbr32` directly after a call marks a setjmp-style return
+            // point.
+            Prologue::LandingPad => padded || isa == Isa::Aarch64,
             Prologue::Strong => true,
             // A64 compilers emit no stack adjustment right after a returning call, and functions
             // are packed without padding.
-            Prologue::Weak => padded || self.isa == Isa::Aarch64,
+            Prologue::Weak => padded || isa == Isa::Aarch64,
             Prologue::None => false,
         };
-        (hit && pc.is_multiple_of(self.isa.insn_align())).then_some(pc)
+        (hit && pc.is_multiple_of(isa.insn_align())).then_some(pc)
     }
 }
 
 struct Builder<'c, 'e, 'm> {
     ctx: &'c Ctx<'e, 'm>,
+    /// Instruction set of this function's code.
+    isa: Isa,
+    dec: &'static dyn Decoder,
     entry: u64,
     insns: BTreeMap<u64, DecodedInsn>,
     leaders: BTreeSet<u64>,
@@ -567,10 +658,25 @@ struct Builder<'c, 'e, 'm> {
     calls: Vec<CallEdge>,
     meta: Meta,
     has_invalid: bool,
-    unresolved: bool,
+    /// Indirect jumps that do not go through a fixed pointer slot, in discovery order.
+    indirect: Vec<u64>,
+    /// Recovered jump tables by jump address.
+    tables: BTreeMap<u64, JumpTable>,
 }
 
 impl Builder<'_, '_, '_> {
+    /// The address and instruction set of a call target. AArch32 call targets carry the Thumb
+    /// state in the low bit.
+    fn call_dest(&self, target: u64) -> (u64, Isa) {
+        if !self.isa.is_aarch32() {
+            (target, self.isa)
+        } else if target & 1 == 1 {
+            (target & !1, Isa::Thumb)
+        } else {
+            (target, Isa::Arm32)
+        }
+    }
+
     fn branch_target(&mut self, from: u64, target: u64, conditional: bool) {
         let ctx = self.ctx;
         if target == self.entry {
@@ -581,7 +687,7 @@ impl Builder<'_, '_, '_> {
             self.tail(from, target);
             return;
         }
-        if !target.is_multiple_of(ctx.isa.insn_align()) {
+        if !target.is_multiple_of(self.isa.insn_align()) {
             self.has_invalid = true;
             return;
         }
@@ -590,7 +696,7 @@ impl Builder<'_, '_, '_> {
             && ctx
                 .mem
                 .slice_at(target)
-                .is_some_and(|b| ctx.dec.prologue(b) == Prologue::LandingPad)
+                .is_some_and(|b| self.dec.prologue(b) == Prologue::LandingPad)
         {
             self.tail(from, target);
             self.meta
@@ -614,9 +720,10 @@ impl Builder<'_, '_, '_> {
     /// Record a call at `pc` and decide whether it ends the block (a no-return call).
     fn call(&mut self, pc: u64, target: Option<u64>, next: u64) -> bool {
         let ctx = self.ctx;
+        let target = target.map(|t| self.call_dest(t));
         self.calls.push(CallEdge {
             from_va: pc,
-            target,
+            target: target.map(|t| t.0),
             kind: if target.is_some() {
                 CallKind::Call
             } else {
@@ -624,11 +731,12 @@ impl Builder<'_, '_, '_> {
             },
         });
         let mut stop = false;
-        if let Some(t) = target {
+        if let Some((t, isa)) = target {
             self.meta.call_targets.push(t);
+            self.meta.target_isas.push((t, isa));
             stop = ctx.noreturn.contains(&t);
         }
-        if !stop && let Some(n) = ctx.function_after_call(next) {
+        if !stop && let Some(n) = ctx.function_after_call(self.isa, self.dec, next) {
             stop = true;
             self.meta.promoted.push((n, EntrySource::Prologue));
         }
@@ -640,10 +748,13 @@ impl Builder<'_, '_, '_> {
 
     fn descend(&mut self) {
         let ctx = self.ctx;
-        let align = ctx.isa.insn_align();
+        let align = self.isa.insn_align();
+        let thumb = self.isa == Isa::Thumb;
         while let Some(start) = self.work.pop() {
             let mut pc = start;
             let mut prev: Option<u64> = None;
+            // Instructions left in the current T32 `IT` block.
+            let mut it_left = 0u8;
             loop {
                 if self.insns.contains_key(&pc) {
                     if prev.is_some() {
@@ -674,18 +785,32 @@ impl Builder<'_, '_, '_> {
                     self.meta.truncated = true;
                     break;
                 }
-                let mut insn = ctx.dec.decode(pc, bytes);
+                let mut insn = self.dec.decode(pc, bytes);
                 if !insn.is_valid() {
                     self.has_invalid = true;
                     break;
                 }
-                ctx.apply_relocs(&mut insn);
+                ctx.apply_relocs(self.dec, &mut insn);
+                if thumb {
+                    if it_left > 0 {
+                        insn.conditional = true;
+                        if let FlowKind::UncondBranch(t) = insn.flow {
+                            insn.flow = FlowKind::CondBranch(t);
+                        }
+                        it_left -= 1;
+                    } else if insn.len == 2
+                        && let Some(n) = arm32::it_block_len(insn.word() as u16)
+                    {
+                        it_left = n;
+                    }
+                }
                 let next = insn.end_va();
+                let conditional = insn.conditional;
                 let mut stop = false;
                 match insn.flow {
                     FlowKind::Fallthrough => {}
                     // `call $+len`: a get-PC idiom, not a call.
-                    FlowKind::Call(Some(t)) if t == next => {}
+                    FlowKind::Call(Some(t)) if self.call_dest(t).0 == next => {}
                     FlowKind::Call(target) => stop = self.call(pc, target, next),
                     FlowKind::IndirectCall => stop = self.call(pc, None, next),
                     FlowKind::CondBranch(target) => {
@@ -704,7 +829,12 @@ impl Builder<'_, '_, '_> {
                         self.meta.indirect_branch = true;
                         let through_slot = insn.mem_refs.iter().any(|m| {
                             !m.addr_taken
-                                && matches!(m.kind, MemRefKind::RipRelative | MemRefKind::Absolute)
+                                && matches!(
+                                    m.kind,
+                                    MemRefKind::RipRelative
+                                        | MemRefKind::Absolute
+                                        | MemRefKind::PcRelative
+                                )
                         });
                         if through_slot {
                             self.calls.push(CallEdge {
@@ -713,15 +843,19 @@ impl Builder<'_, '_, '_> {
                                 kind: CallKind::IndirectTailCall,
                             });
                         } else {
-                            self.unresolved = true;
+                            self.indirect.push(pc);
                         }
-                        stop = true;
+                        stop = !conditional;
                     }
                     FlowKind::Return => {
                         self.meta.direct_return = true;
-                        stop = true;
+                        stop = !conditional;
                     }
-                    FlowKind::Trap | FlowKind::Invalid => stop = true,
+                    FlowKind::Trap => stop = !conditional,
+                    FlowKind::Invalid => stop = true,
+                }
+                if conditional && insn.flow.ends_block() {
+                    self.leaders.insert(next);
                 }
                 self.insns.insert(pc, insn);
                 if stop {
@@ -735,6 +869,171 @@ impl Builder<'_, '_, '_> {
 
     fn is_leader(&self, va: u64) -> bool {
         self.leaders.contains(&va) && self.insns.contains_key(&va)
+    }
+
+    /// The code address of a raw case target. Interworking jumps (`ldr pc`, `bx`, A32
+    /// `add pc`) select the state with the low bit; a case must stay in the function's state.
+    fn case_addr(&self, raw: u64, interwork: bool) -> Option<u64> {
+        match (self.isa, interwork) {
+            (Isa::Thumb, true) => (raw & 1 == 1).then_some(raw & !1),
+            (Isa::Arm32, true) => (raw & 1 == 0).then_some(raw),
+            _ => Some(raw),
+        }
+    }
+
+    /// True when `t` can be a case of the jump at `jump`: inside the jump's code region, aligned,
+    /// not another function's entry, outside the table bytes `table`, and decodable. Cases of a
+    /// table without a bounds check must also lie between the neighbouring known entries and not
+    /// split a known instruction.
+    fn valid_case(&self, jump: u64, t: u64, table: (u64, u64), bounded: bool) -> bool {
+        let ctx = self.ctx;
+        let Some(region) = ctx.mem.region(jump) else {
+            return false;
+        };
+        if !region.contains(t)
+            || !t.is_multiple_of(self.isa.insn_align())
+            || (t != self.entry && ctx.entries.contains_key(&t))
+            || (table.0 <= t && t < table.1)
+        {
+            return false;
+        }
+        if !bounded {
+            let prev = ctx.entries.range(..self.entry).next_back().map(|e| *e.0);
+            let next = ctx.entries.range(self.entry + 1..).next().map(|e| *e.0);
+            if prev.is_some_and(|p| t <= p) || next.is_some_and(|n| t >= n) {
+                return false;
+            }
+            if let Some((&va, insn)) = self.insns.range(..=t).next_back()
+                && va != t
+                && t < insn.end_va()
+            {
+                return false;
+            }
+        }
+        ctx.mem
+            .slice_at(t)
+            .is_some_and(|b| self.dec.decode(t, b).is_valid())
+    }
+
+    /// True when the bytes `lo..hi` overlap a decoded instruction of this function.
+    fn overlaps_code(&self, lo: u64, hi: u64) -> bool {
+        self.insns
+            .range(..hi)
+            .next_back()
+            .is_some_and(|(_, i)| i.end_va() > lo)
+    }
+
+    /// Validate the cases of the dispatch `plan` of the jump at `jump`. Without a bounds check
+    /// the entries are read until the first invalid one, at most `plan.count` (no more than
+    /// [`jumptable::MAX_SCANNED_ENTRIES`]); with one, every entry must be valid.
+    fn recover(&self, jump: u64, plan: &jumptable::Plan) -> Option<JumpTable> {
+        let ctx = self.ctx;
+        let read = |va: u64, width: u8| ctx.mem.read(va, width);
+        let bounded = plan.bounded;
+        let count = plan.count;
+        let size = u64::from(plan.entry_size());
+        let table_va = plan.slot(0);
+        // Data tables inside code must not overlap the function's instructions.
+        let in_code = plan.is_data() && ctx.mem.contains(table_va);
+        let full = (table_va, table_va.wrapping_add(count.wrapping_mul(size)));
+        if bounded && in_code && self.overlaps_code(full.0, full.1) {
+            return None;
+        }
+        // Addresses that start some other datum end a scanned table.
+        let labels: HashSet<u64> = if bounded {
+            HashSet::new()
+        } else {
+            self.insns
+                .values()
+                .flat_map(|i| i.mem_refs.iter().map(|m| m.target))
+                .chain(self.tables.values().map(|t| t.table_va))
+                .collect()
+        };
+        let mut targets = Vec::new();
+        let mut seen = HashSet::new();
+        for i in 0..count {
+            let slot = plan.slot(i);
+            let end = slot.wrapping_add(size);
+            if !bounded
+                && i > 0
+                && (labels.contains(&slot)
+                    || (plan.is_data()
+                        && (seen.contains(&slot) || (in_code && self.overlaps_code(slot, end)))))
+            {
+                break;
+            }
+            let table = if !plan.is_data() {
+                (0, 0)
+            } else if bounded {
+                full
+            } else {
+                (table_va, end)
+            };
+            let case = plan
+                .target(i, &read)
+                .and_then(|raw| self.case_addr(raw, plan.interwork))
+                .filter(|&t| self.valid_case(jump, t, table, bounded));
+            match case {
+                Some(t) => {
+                    seen.insert(t);
+                    targets.push(t);
+                }
+                None if bounded => return None,
+                None => break,
+            }
+        }
+        if targets.is_empty() {
+            return None;
+        }
+        Some(JumpTable {
+            jump_va: jump,
+            table_va,
+            entry_size: plan.entry_size(),
+            is_data: plan.is_data(),
+            targets,
+            bounded,
+        })
+    }
+
+    /// Run the data-flow pass over the blocks found so far, recover the tables of unresolved
+    /// indirect jumps (those with a bounds check first; scans without one only when no bounded
+    /// table resolves), and queue their cases. Returns true when a table was recovered.
+    fn resolve_tables(&mut self) -> bool {
+        let pending: Vec<u64> = self
+            .indirect
+            .iter()
+            .copied()
+            .filter(|j| !self.tables.contains_key(j))
+            .collect();
+        if pending.is_empty() {
+            return false;
+        }
+        let ctx = self.ctx;
+        let read = |va: u64, width: u8| ctx.mem.read(va, width);
+        let code = |va: u64| ctx.mem.slice_at(va);
+        let blocks = self.blocks();
+        let plans = jumptable::evaluate(self.isa, &blocks, self.entry, &pending, &read, &code);
+        let mut progress = false;
+        for bounded in [true, false] {
+            for (jump, plan) in plans.iter().filter(|p| p.1.bounded == bounded) {
+                let Some(table) = self.recover(*jump, plan) else {
+                    continue;
+                };
+                let mut queued = HashSet::new();
+                for &t in &table.targets {
+                    self.leaders.insert(t);
+                    if !self.insns.contains_key(&t) && queued.insert(t) {
+                        self.work.push(t);
+                    }
+                }
+                self.tables.insert(*jump, table);
+                progress = true;
+            }
+            if progress {
+                break;
+            }
+        }
+        progress
     }
 
     fn blocks(&self) -> Vec<BasicBlock> {
@@ -764,7 +1063,23 @@ impl Builder<'_, '_, '_> {
                         FlowKind::UncondBranch(Some(t)) if self.is_leader(t) => {
                             block.succs.push(t);
                         }
+                        FlowKind::IndirectBranch => {
+                            if let Some(table) = self.tables.get(&pc) {
+                                block
+                                    .succs
+                                    .extend(table.targets.iter().filter(|&&t| self.is_leader(t)));
+                            }
+                        }
                         _ => {}
+                    }
+                    if insn.conditional
+                        && matches!(
+                            flow,
+                            FlowKind::Return | FlowKind::IndirectBranch | FlowKind::Trap
+                        )
+                        && self.is_leader(next)
+                    {
+                        block.succs.push(next);
                     }
                     break;
                 }
@@ -783,9 +1098,11 @@ impl Builder<'_, '_, '_> {
     }
 }
 
-fn build(ctx: &Ctx<'_, '_>, entry: u64, source: EntrySource) -> FnState {
+fn build(ctx: &Ctx<'_, '_>, entry: u64, isa: Isa, source: EntrySource) -> FnState {
     let mut b = Builder {
         ctx,
+        isa,
+        dec: decoder_for(isa),
         entry,
         insns: BTreeMap::new(),
         leaders: BTreeSet::from([entry]),
@@ -794,11 +1111,15 @@ fn build(ctx: &Ctx<'_, '_>, entry: u64, source: EntrySource) -> FnState {
         calls: Vec::new(),
         meta: Meta::default(),
         has_invalid: false,
-        unresolved: false,
+        indirect: Vec::new(),
+        tables: BTreeMap::new(),
     };
     b.descend();
+    while b.resolve_tables() {
+        b.descend();
+    }
     let mut blocks = b.blocks();
-    if ctx.isa == Isa::Aarch64 && !blocks.is_empty() {
+    if isa == Isa::Aarch64 && !blocks.is_empty() {
         pair_pages(&mut blocks, entry);
     }
 
@@ -813,9 +1134,34 @@ fn build(ctx: &Ctx<'_, '_>, entry: u64, source: EntrySource) -> FnState {
                 addr_taken: m.addr_taken,
             })
         })
+        .chain(b.tables.values().filter(|t| t.is_data).map(|t| DataXref {
+            from_va: t.jump_va,
+            to_va: t.table_va,
+            kind: MemRefKind::JumpTable,
+            addr_taken: false,
+        }))
         .collect();
     xrefs.sort_unstable();
     xrefs.dedup();
+
+    // Data inside code regions: jump tables and AArch32 literal-pool words.
+    let mut data: Vec<(u64, u64)> = b
+        .tables
+        .values()
+        .filter(|t| t.is_data && ctx.mem.contains(t.table_va))
+        .map(|t| (t.table_va, t.end_va()))
+        .collect();
+    if isa.is_aarch32() {
+        for i in blocks.iter().flat_map(|bb| &bb.insns) {
+            for m in &i.mem_refs {
+                if m.kind == MemRefKind::PcRelative && !m.addr_taken && ctx.mem.contains(m.target) {
+                    data.push((m.target, m.target + arm32::literal_len(isa, i)));
+                }
+            }
+        }
+    }
+    data.sort_unstable();
+    data.dedup();
 
     let mut calls = b.calls;
     calls.sort_unstable();
@@ -826,27 +1172,37 @@ fn build(ctx: &Ctx<'_, '_>, entry: u64, source: EntrySource) -> FnState {
         v.sort_unstable();
         v.dedup();
     }
+    meta.target_isas.sort_unstable();
+    meta.target_isas.dedup();
 
+    let unresolved = b
+        .indirect
+        .iter()
+        .any(|j| !b.tables.get(j).is_some_and(|t| t.bounded));
+    let jump_tables: Vec<JumpTable> = b.tables.into_values().collect();
     let uses_fp_simd = blocks.iter().flat_map(|bb| &bb.insns).any(|i| i.is_fp_simd);
     let span = span_of(&blocks);
     FnState {
         func: Function {
             entry_va: entry,
+            isa,
             source,
             blocks,
             calls,
             xrefs,
+            jump_tables,
             content_hash: FnContentHashV1 {
                 alg_version: crate::FN_HASH_ALG_V1,
                 hash: [0; 32],
             },
             noreturn: false,
             has_invalid: b.has_invalid,
-            has_unresolved_indirect: b.unresolved,
+            has_unresolved_indirect: unresolved,
             uses_fp_simd,
         },
         meta,
         span,
+        data,
     }
 }
 
@@ -965,12 +1321,14 @@ fn pair_pages(blocks: &mut [BasicBlock], entry: u64) {
 }
 
 struct Engine<'a> {
+    /// The input ISA (for AArch32, the state of seeds without the Thumb bit).
     isa: Isa,
-    dec: &'static dyn Decoder,
     mem: Memory<'a>,
     relocs: Vec<(u64, u8)>,
     opts: AnalysisOptions,
     entries: BTreeMap<u64, EntrySource>,
+    /// Instruction set of each entry.
+    isas: HashMap<u64, Isa>,
     hints: HashSet<u64>,
     noreturn: HashSet<u64>,
     funcs: BTreeMap<u64, FnState>,
@@ -982,18 +1340,18 @@ struct Engine<'a> {
 
 impl<'a> Engine<'a> {
     fn new(input: &AnalysisInput<'a>) -> Self {
-        let mem = Memory::new(&input.regions);
+        let mem = Memory::new(&input.regions, &input.data_regions);
         let mut relocs = input.relocs.clone();
         relocs.retain(|r| r.1 > 0);
         relocs.sort_unstable();
         let hints: HashSet<u64> = input.noreturn.iter().copied().collect();
         let mut engine = Engine {
             isa: input.isa,
-            dec: decoder_for(input.isa),
             mem,
             relocs,
             opts: input.options,
             entries: BTreeMap::new(),
+            isas: HashMap::new(),
             noreturn: hints.clone(),
             hints,
             funcs: BTreeMap::new(),
@@ -1010,8 +1368,9 @@ impl<'a> Engine<'a> {
         let mut seeds = input.seeds.clone();
         seeds.sort_unstable();
         for seed in seeds {
-            if !engine.add_entry(seed.va, EntrySource::Seed(seed.kind))
-                && !engine.entries.contains_key(&seed.va)
+            let (va, isa) = engine.code_pointer(seed.va, engine.isa);
+            if !engine.add_entry(va, isa, EntrySource::Seed(seed.kind))
+                && !engine.entries.contains_key(&va)
             {
                 engine.stats.seeds_ignored += 1;
             }
@@ -1022,8 +1381,6 @@ impl<'a> Engine<'a> {
 
     fn ctx(&self) -> Ctx<'_, 'a> {
         Ctx {
-            isa: self.isa,
-            dec: self.dec,
             mem: &self.mem,
             entries: &self.entries,
             noreturn: &self.noreturn,
@@ -1032,31 +1389,46 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn add_entry(&mut self, va: u64, source: EntrySource) -> bool {
+    /// The entry address and instruction set of a code pointer found in code of state `isa`:
+    /// in AArch32 code the low bit selects the Thumb state.
+    fn code_pointer(&self, va: u64, isa: Isa) -> (u64, Isa) {
+        if self.isa.is_aarch32() && va & 1 == 1 {
+            (va & !1, Isa::Thumb)
+        } else {
+            (va, isa)
+        }
+    }
+
+    fn entry_isa(&self, va: u64) -> Isa {
+        self.isas.get(&va).copied().unwrap_or(self.isa)
+    }
+
+    fn add_entry(&mut self, va: u64, isa: Isa, source: EntrySource) -> bool {
         if !self.mem.contains(va)
-            || !va.is_multiple_of(self.isa.insn_align())
+            || !va.is_multiple_of(isa.insn_align())
             || self.entries.contains_key(&va)
         {
             return false;
         }
         self.entries.insert(va, source);
+        self.isas.insert(va, isa);
         self.queue.push(va);
         true
     }
 
-    fn absorb(&mut self, meta: &Meta) {
-        for &t in &meta.call_targets {
-            self.add_entry(t, EntrySource::CallTarget);
+    fn absorb(&mut self, meta: &Meta, isa: Isa) {
+        for &(t, target_isa) in &meta.target_isas {
+            self.add_entry(t, target_isa, EntrySource::CallTarget);
         }
         for &(t, src) in &meta.promoted {
-            self.add_entry(t, src);
+            self.add_entry(t, isa, src);
         }
     }
 
     fn rebuild(&mut self, entry: u64) {
         let source = self.entries[&entry];
-        let st = build(&self.ctx(), entry, source);
-        self.absorb(&st.meta);
+        let st = build(&self.ctx(), entry, self.entry_isa(entry), source);
+        self.absorb(&st.meta, st.func.isa);
         self.insert_fn(entry, st);
     }
 
@@ -1064,11 +1436,7 @@ impl<'a> Engine<'a> {
     fn insert_fn(&mut self, entry: u64, st: FnState) {
         let fresh = !self.funcs.contains_key(&entry);
         match (&mut self.cov, fresh) {
-            (Some(cov), true) => {
-                for i in st.func.insns() {
-                    cov.insert(i);
-                }
-            }
+            (Some(cov), true) => cov.insert_fn(&st),
             _ => self.cov = None,
         }
         self.funcs.insert(entry, st);
@@ -1167,9 +1535,7 @@ impl<'a> Engine<'a> {
     fn coverage(&self) -> Coverage {
         let mut cov = Coverage::default();
         for st in self.funcs.values() {
-            for i in st.func.insns() {
-                cov.insert(i);
-            }
+            cov.insert_fn(st);
         }
         cov
     }
@@ -1177,11 +1543,17 @@ impl<'a> Engine<'a> {
     /// Build a candidate function and keep it only if it decodes cleanly, does not start with a
     /// trap (data words such as jump-table entries decode as `udf`), contains no rare instruction,
     /// and does not clash with covered code (see [`Coverage::conflicts`]).
-    fn try_speculative(&mut self, va: u64, source: EntrySource, covered: &mut Coverage) -> bool {
+    fn try_speculative(
+        &mut self,
+        va: u64,
+        isa: Isa,
+        source: EntrySource,
+        covered: &mut Coverage,
+    ) -> bool {
         if self.entries.contains_key(&va) || !self.mem.contains(va) {
             return false;
         }
-        let st = build(&self.ctx(), va, source);
+        let st = build(&self.ctx(), va, isa, source);
         let entry_ok = st
             .func
             .blocks
@@ -1198,11 +1570,10 @@ impl<'a> Engine<'a> {
             self.stats.speculative_rejected += 1;
             return false;
         }
-        for i in st.func.insns() {
-            covered.insert(i);
-        }
+        covered.insert_fn(&st);
         self.entries.insert(va, source);
-        self.absorb(&st.meta);
+        self.isas.insert(va, isa);
+        self.absorb(&st.meta, isa);
         // `covered` (taken out of the cache by the caller) already includes the new bytes.
         self.funcs.insert(va, st);
         true
@@ -1211,36 +1582,34 @@ impl<'a> Engine<'a> {
     /// Build a queued (trusted) entry during a scan, updating the scan's coverage.
     fn build_queued(&mut self, va: u64, covered: &mut Coverage) {
         let source = self.entries[&va];
-        let st = build(&self.ctx(), va, source);
-        for i in st.func.insns() {
-            covered.insert(i);
-        }
-        self.absorb(&st.meta);
+        let isa = self.entry_isa(va);
+        let st = build(&self.ctx(), va, isa, source);
+        covered.insert_fn(&st);
+        self.absorb(&st.meta, isa);
         self.funcs.insert(va, st);
     }
 
     fn scan_code_pointers(&mut self) -> bool {
         let mut covered = self.take_coverage();
-        let align = self.isa.insn_align();
-        let mut candidates = BTreeSet::new();
+        let mut candidates = BTreeMap::new();
         for st in self.funcs.values() {
             for x in st.func.xrefs.iter().filter(|x| x.addr_taken) {
-                let t = x.to_va;
+                let (t, isa) = self.code_pointer(x.to_va, st.func.isa);
                 let inside_referrer = st.span.0 <= t && t < st.span.1;
                 if !inside_referrer
-                    && t % align == 0
+                    && t % isa.insn_align() == 0
                     && self.mem.contains(t)
                     && !self.entries.contains_key(&t)
                     && covered.find(t).is_none()
                 {
-                    candidates.insert(t);
+                    candidates.entry(t).or_insert(isa);
                 }
             }
         }
         let mut found = false;
-        for t in candidates {
+        for (t, isa) in candidates {
             if covered.find(t).is_none() {
-                found |= self.try_speculative(t, EntrySource::CodePointer, &mut covered);
+                found |= self.try_speculative(t, isa, EntrySource::CodePointer, &mut covered);
             }
         }
         self.cov = Some(covered);
@@ -1266,8 +1635,14 @@ impl<'a> Engine<'a> {
                 block_ends.entry(b.end_va).or_default().push(e);
                 block_starts.entry(b.start_va).or_default().push(e);
                 let Some(last) = b.insns.last() else { continue };
+                let resolved = st
+                    .func
+                    .jump_tables
+                    .iter()
+                    .any(|t| t.jump_va == last.va && t.bounded);
                 let unresolved = last.flow == FlowKind::IndirectBranch
-                    && last.mem_refs.iter().all(|m| m.addr_taken);
+                    && last.mem_refs.iter().all(|m| m.addr_taken)
+                    && !resolved;
                 if unresolved {
                     after_indirect.insert(b.end_va);
                 }
@@ -1282,7 +1657,6 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        let align = self.isa.insn_align();
         let regions: Vec<(u64, u64)> = self.mem.regions.iter().map(|r| (r.va, r.end())).collect();
         let mut found = false;
         for (rlo, rhi) in regions {
@@ -1291,6 +1665,15 @@ impl<'a> Engine<'a> {
                     (Some(a), Some(b)) => a.iter().any(|e| b.contains(e)),
                     _ => false,
                 };
+                // AArch32 gaps are scanned in the state of the function that precedes them.
+                let isa = block_ends
+                    .get(&g0)
+                    .and_then(|owners| owners.first())
+                    .and_then(|e| self.funcs.get(e))
+                    .map_or(self.isa, |st| st.func.isa);
+                let dec = decoder_for(isa);
+                let align = isa.insn_align();
+                let fixed_width = isa == Isa::Aarch64;
                 let mut pos = g0.next_multiple_of(align);
                 // At the gap start, after padding, or after an accepted function.
                 let mut at_boundary = true;
@@ -1320,7 +1703,7 @@ impl<'a> Engine<'a> {
                         break;
                     };
                     let bytes = &bytes[..bytes.len().min((g1 - pos) as usize)];
-                    let pad = self.dec.padding_len(bytes);
+                    let pad = dec.padding_len(bytes);
                     if pad > 0 {
                         pos = (pos + pad as u64).next_multiple_of(align);
                         at_boundary = true;
@@ -1328,8 +1711,8 @@ impl<'a> Engine<'a> {
                         at_head = false;
                         continue;
                     }
-                    let p = self.dec.prologue(bytes);
-                    let aligned = self.isa == Isa::Aarch64 || pos % 16 == 0;
+                    let p = dec.prologue(bytes);
+                    let aligned = fixed_width || pos % 16 == 0;
                     let eligible = match p {
                         Prologue::LandingPad => self.opts.gap_prologue_scan,
                         // A frame setup is specific enough to try anywhere.
@@ -1343,7 +1726,7 @@ impl<'a> Engine<'a> {
                                 && at_boundary
                                 && !interior
                                 && !(at_head && after_indirect.contains(&g0))
-                                && (self.isa == Isa::Aarch64
+                                && (fixed_width
                                     || after_padding
                                     || pos % 16 == 0
                                     || (at_head && clean_end.contains(&g0)))
@@ -1355,7 +1738,7 @@ impl<'a> Engine<'a> {
                         } else {
                             EntrySource::GapStart
                         };
-                        if self.try_speculative(pos, source, &mut covered) {
+                        if self.try_speculative(pos, isa, source, &mut covered) {
                             found = true;
                             at_boundary = true;
                             after_padding = false;
@@ -1394,7 +1777,7 @@ impl<'a> Engine<'a> {
                 stats.empty_entries += 1;
                 continue;
             }
-            f.content_hash = fn_content_hash_v1(isa, e, &f.blocks);
+            f.content_hash = fn_content_hash_v1(f.isa, e, &f.blocks);
             f.noreturn = self.noreturn.contains(&e);
             *stats.by_source.entry(f.source).or_default() += 1;
             functions.push(f);

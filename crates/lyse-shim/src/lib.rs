@@ -7,7 +7,7 @@
 //! - Zero external crates beyond `std` and `lyse-proto` (zero `serde`).
 //! - Exposes **exactly one tool**: `lyse(command: string)`.
 //! - **Never invokes a shell** (`sh -c` is forbidden): tokenizes `command` in Rust with strict
-//!   quoting rules, rejects shell metacharacters, enforces the closed 8-verb allowlist and per-verb
+//!   quoting rules, rejects shell metacharacters, enforces the closed 10-verb allowlist and per-verb
 //!   flag allowlist, and executes `lyse` directly via `Command::new(&lyse_bin).args(&argv)` with
 //!   bounded timeout and bounded output cap.
 //! - Supports both newline-delimited JSON-RPC and `Content-Length` stdio framing.
@@ -40,16 +40,21 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
 /// Description of the single `lyse` tool (kept short: it is sent on every `tools/list`).
-pub const TOOL_DESCRIPTION: &str = "Run one lyse verb (open, status, view, q, mem, claim, check, run). \
+/// Mirrors the `tips:` lines of `lyse status`; at most 850 bytes.
+pub const TOOL_DESCRIPTION: &str = "Run one lyse verb (open status view q query diff mem claim check run). \
 Symbols/strings are redacted (sym@/str@, fn.name=sub_<va>). \
-`view --match <name> --c --wait` (code + framed symbol), `view --all --c`, \
-`view 0xA --depth 2 --c --rodata --deref-syms`, batch `view 0xA 0xB --c --wait`, `--lines S:E`; \
+view/claim/check block until done; --no-wait returns a job ID. \
+`view --match <name> --c` (code + framed symbol), `view --all --c`, \
+`view 0xA --depth 2 --c --rodata --deref-syms`, batch `view 0xA 0xB --c`, `--lines S:E`, \
+big fn `view 0xA --c --outline`, deep decompile `view 0xA --c --t3`; \
 search `view idx/functions.tsv --match s`, `view idx/strings.tsv --match s`; \
-verify `claim impl 0xA '<C>' --check equiv --wait`.";
+audit `query paths --to <import|0xA>`, `query consts <hex|0xIMM|text>`, `query suspicious`, `q '<sql>'`; \
+`diff <ws_old>` (status lists sibling_ws); `open <bin> --preanalyze`; \
+verify `claim impl 0xA '<C>' --check equiv`.";
 
-/// Exact 8 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1).
-pub const ALLOWED_VERBS: [&str; 8] = [
-    "open", "status", "view", "q", "mem", "claim", "check", "run",
+/// Exact 10 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1, plus `query` and `diff`).
+pub const ALLOWED_VERBS: [&str; 10] = [
+    "open", "status", "view", "q", "query", "diff", "mem", "claim", "check", "run",
 ];
 
 /// Configuration for [`ShimServer`].
@@ -102,7 +107,7 @@ impl fmt::Display for ParseCommandError {
             Self::InvalidEscape => f.write_str("E_INVALID_REQUEST: invalid escape sequence"),
             Self::DisallowedVerb(v) => write!(
                 f,
-                "E_INVALID_REQUEST: disallowed verb '{v}' (allowed: open|status|view|q|mem|claim|check|run)"
+                "E_INVALID_REQUEST: disallowed verb '{v}' (allowed: open|status|view|q|query|diff|mem|claim|check|run)"
             ),
             Self::DisallowedFlag(flag) => {
                 write!(f, "E_INVALID_REQUEST: disallowed flag '{flag}'")
@@ -128,8 +133,8 @@ impl std::error::Error for ParseCommandError {}
 ///   inside double quotes or `$(` / `` ` `` anywhere.
 /// - Optional single leading `"lyse"` token stripped.
 /// - Optional leading `--ws <hex>` (or `--ws=<hex>`) validated before the verb.
-/// - Verb MUST be one of the 8 allowed verbs: `open`, `status`, `view`, `q`, `mem`, `claim`,
-///   `check`, `run`.
+/// - Verb MUST be one of the 10 allowed verbs: `open`, `status`, `view`, `q`, `query`, `diff`,
+///   `mem`, `claim`, `check`, `run`.
 /// - Every flag token MUST be in the closed per-verb allowlist.
 pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandError> {
     if command.len() > MAX_COMMAND_BYTES {
@@ -232,12 +237,15 @@ fn verb_flag_is_bool(verb: &str, flag: &str) -> bool {
         return ALLOWED_VERBS.contains(&verb);
     }
     match verb {
-        "open" => matches!(flag, "--wait"),
+        "open" => matches!(flag, "--wait" | "--preanalyze"),
         "view" => matches!(
             flag,
             "--c"
                 | "--asm"
                 | "--wait"
+                | "--no-wait"
+                | "--outline"
+                | "--t3"
                 | "--verify"
                 | "--ctx"
                 | "--no-ctx"
@@ -249,10 +257,14 @@ fn verb_flag_is_bool(verb: &str, flag: &str) -> bool {
                 | "--all"
                 | "--rodata"
         ),
-        "q" => matches!(flag, "--verify" | "--header" | "--hex"),
+        "q" | "query" => matches!(flag, "--verify" | "--header" | "--hex"),
+        "diff" => matches!(flag, "--c" | "--asm"),
         "mem" => matches!(flag, "--ascii"),
-        "claim" => matches!(flag, "--propose-human" | "--wait" | "--dry-run"),
-        "check" => matches!(flag, "--wait"),
+        "claim" => matches!(
+            flag,
+            "--propose-human" | "--wait" | "--no-wait" | "--dry-run"
+        ),
+        "check" => matches!(flag, "--wait" | "--no-wait"),
         "run" => matches!(flag, "--entry" | "--wait"),
         "status" => matches!(flag, "--verify"),
         _ => false,
@@ -270,6 +282,8 @@ fn verb_flag_takes_value(verb: &str, flag: &str) -> bool {
             "--timeout" | "--max-bytes" | "--lines" | "--match" | "--sort" | "--depth"
         ),
         "q" => false,
+        "query" => matches!(flag, "--to" | "--max-depth" | "--limit"),
+        "diff" => matches!(flag, "--fn"),
         "mem" => matches!(flag, "--max-bytes"),
         "claim" => matches!(
             flag,
@@ -1150,7 +1164,7 @@ impl ShimServer {
                                 (
                                     "description".to_string(),
                                     JsonValue::String(
-                                        "lyse CLI arguments starting with optional `--ws <prefix>` and one of the 8 verbs (open|status|view|q|mem|claim|check|run)."
+                                        "lyse CLI arguments starting with optional `--ws <prefix>` and one of the 10 verbs (open|status|view|q|query|diff|mem|claim|check|run)."
                                             .to_string(),
                                     ),
                                 ),
@@ -1442,7 +1456,7 @@ mod tests {
     }
 
     #[test]
-    fn tokenizer_accepts_all_8_verbs_and_safe_quoting() {
+    fn tokenizer_accepts_all_10_verbs_and_safe_quoting() {
         let valid = [
             (
                 "open /tmp/sample.bin --wait --timeout 10",
@@ -1503,6 +1517,62 @@ mod tests {
                     "auto",
                     "--wait",
                 ],
+            ),
+            (
+                "open /tmp/sample.bin --preanalyze",
+                vec!["open", "/tmp/sample.bin", "--preanalyze"],
+            ),
+            (
+                "view 0x401000 --c --outline --no-wait",
+                vec!["view", "0x401000", "--c", "--outline", "--no-wait"],
+            ),
+            (
+                "view 0x401000 --c --t3 --timeout 240",
+                vec!["view", "0x401000", "--c", "--t3", "--timeout", "240"],
+            ),
+            (
+                "query paths --to memcpy --max-depth 6",
+                vec!["query", "paths", "--to", "memcpy", "--max-depth", "6"],
+            ),
+            (
+                "query consts 0x6a09e667",
+                vec!["query", "consts", "0x6a09e667"],
+            ),
+            (
+                "query 'expand 32-byte k'",
+                vec!["query", "expand 32-byte k"],
+            ),
+            (
+                "query suspicious --limit=10",
+                vec!["query", "suspicious", "--limit=10"],
+            ),
+            (
+                "query 'SELECT count(*) FROM fn' --header --hex",
+                vec!["query", "SELECT count(*) FROM fn", "--header", "--hex"],
+            ),
+            (
+                "diff 1a2b3c4d --fn 0x401000 --asm",
+                vec!["diff", "1a2b3c4d", "--fn", "0x401000", "--asm"],
+            ),
+            (
+                "--ws abcd diff 1a2b3c4d ef01 --c",
+                vec!["--ws", "abcd", "diff", "1a2b3c4d", "ef01", "--c"],
+            ),
+            (
+                "claim impl 0x401000 'int f(int x) { return x; }' --check equiv --no-wait",
+                vec![
+                    "claim",
+                    "impl",
+                    "0x401000",
+                    "int f(int x) { return x; }",
+                    "--check",
+                    "equiv",
+                    "--no-wait",
+                ],
+            ),
+            (
+                "check 42 --mode bytes --no-wait",
+                vec!["check", "42", "--mode", "bytes", "--no-wait"],
             ),
             (
                 "claim note 0x401000 --tag crypto \"AES key schedule\"",
@@ -1581,6 +1651,17 @@ mod tests {
             "--ws not-hex status",
             "status --",
             "claim --ws",
+            // New flags stay scoped to the verbs that parse them.
+            "diff aaaa --t3",
+            "diff aaaa --fn",
+            "query paths --wait",
+            "query paths --to",
+            "q paths --to memcpy",
+            "status --no-wait",
+            "mem 0x401000 16 --outline",
+            "run --preanalyze",
+            "open /tmp/x --no-wait",
+            "check 1 --outline",
         ];
         for bad in disallowed_flags {
             assert!(
@@ -1834,20 +1915,32 @@ mod tests {
             .unwrap();
         let tools = reply.get("result").unwrap().to_json_string();
         assert!(
-            tools.len() < 750,
+            TOOL_DESCRIPTION.len() <= 850,
+            "TOOL_DESCRIPTION is {} bytes",
+            TOOL_DESCRIPTION.len()
+        );
+        assert!(
+            tools.len() < 1200,
             "tools/list result is {} bytes",
             tools.len()
         );
         for needle in [
-            "--wait",
+            "--no-wait",
             "--lines",
             "idx/strings.tsv --match",
             "idx/functions.tsv --match",
-            "--check",
-            "view --match <name> --c --wait",
+            "view --match <name> --c",
             "view --all --c",
             "--depth 2 --c --rodata --deref-syms",
-            "--check equiv --wait",
+            "--outline",
+            "--t3",
+            "query paths --to",
+            "query consts",
+            "query suspicious",
+            "diff <ws_old>",
+            "sibling_ws",
+            "--preanalyze",
+            "--check equiv",
         ] {
             assert!(
                 TOOL_DESCRIPTION.contains(needle),
@@ -1855,5 +1948,21 @@ mod tests {
             );
         }
         assert_eq!(DEFAULT_TIMEOUT, Duration::from_secs(180));
+        // The description lists exactly the allowed verbs.
+        let listed = TOOL_DESCRIPTION
+            .split_once('(')
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(verbs, _)| verbs)
+            .unwrap();
+        assert_eq!(listed, ALLOWED_VERBS.join(" "));
+    }
+
+    #[test]
+    fn disallowed_verb_error_lists_all_allowed_verbs() {
+        let err = parse_lyse_command("lyse-trust confirm 1").unwrap_err();
+        let msg = err.to_string();
+        for verb in ALLOWED_VERBS {
+            assert!(msg.contains(verb), "{msg} lacks {verb}");
+        }
     }
 }

@@ -25,14 +25,19 @@ use crate::abi::STUB_TRAMPOLINE_BASE;
 use crate::binary::{ParsedTarget, parse_target_slice};
 use crate::bytes_mode::{check_const_bytes, check_impl_bytes};
 use crate::compile::{CompileError, compile_candidate_object, relocate_candidate_object};
+use crate::dictionary::root_dictionary;
 use crate::harness::{FD_CAND_RX, FD_CAND_TX, FD_TARGET_RX, FD_TARGET_TX};
 use crate::ipc::{
     EmuInit, EmuReady, EmuRole, HarnessInit, HarnessResult, LoadedStub, read_ipc_frame,
     write_ipc_frame,
 };
 
-/// Default per-case instruction budget for `icicle-vm` emulation.
+/// Default per-case instruction budget for `icicle-vm` emulation, shared by the root function
+/// and every in-binary callee it reaches.
 pub const DEFAULT_INSN_BUDGET: u64 = 100_000;
+
+/// Maximum call nesting below the root function in `target-emu` closure mode.
+pub const MAX_CLOSURE_CALL_DEPTH: u32 = 32;
 
 /// Runtime configuration for `w-verify`.
 #[derive(Debug, Clone)]
@@ -345,10 +350,11 @@ fn build_equiv_assumptions(
     format_isa: TargetFormatIsa,
     claim: &ImplClaimValue,
 ) -> Vec<AssumptionCode> {
+    // Integer SIMD executes under its SLEIGH semantics, so no `NoSimd` assumption is made;
+    // floating-point p-code still ends a case (`NoFloatingPoint`).
     let mut a = vec![
         AssumptionCode::BoundedCorpus,
         AssumptionCode::NoFloatingPoint,
-        AssumptionCode::NoSimd,
         AssumptionCode::SingleThreaded,
         AssumptionCode::DeterministicMemory,
     ];
@@ -477,15 +483,9 @@ fn run_equiv_check(
         });
     }
 
-    // Collect target basic blocks, FP/SIMD instruction VAs, and function code ranges.
+    // Coverage is anchored on the root function's blocks (switch case blocks included, via the
+    // jump tables recovered from `data_regions`); execution may run through the whole closure.
     let target_blocks: Vec<u64> = func.blocks.iter().map(|b| b.start_va).collect();
-    let fn_code_ranges: Vec<(u64, u64)> =
-        func.blocks.iter().map(|b| (b.start_va, b.end_va)).collect();
-    let fp_simd_vas: Vec<u64> = func
-        .insns()
-        .filter(|i| i.is_fp_simd)
-        .map(|i| i.va)
-        .collect();
 
     let mut sorted_domain = claim.input_domain.clone();
     sorted_domain.sort_by_key(|d| d.param_index);
@@ -509,8 +509,8 @@ fn run_equiv_check(
         segments: target.target_segments.clone(),
         stubs: target_stubs,
         target_blocks,
-        fp_simd_vas,
-        fn_code_ranges,
+        closure_code_ranges: target.closure_code_ranges.clone(),
+        max_call_depth: MAX_CLOSURE_CALL_DEPTH,
         input_param_types: input_param_types.clone(),
         insn_budget: config.insn_budget,
     };
@@ -528,8 +528,8 @@ fn run_equiv_check(
         segments: cand_segments,
         stubs: cand_stubs,
         target_blocks: Vec::new(),
-        fp_simd_vas: Vec::new(),
-        fn_code_ranges: Vec::new(),
+        closure_code_ranges: Vec::new(),
+        max_call_depth: 0,
         input_param_types,
         insn_budget: config.insn_budget,
     };
@@ -541,6 +541,7 @@ fn run_equiv_check(
         min_block_coverage_bps: req.min_block_coverage_bps,
         total_blocks,
         base_assumptions: assumptions.clone(),
+        dictionary: root_dictionary(&func),
     };
 
     let exe = resolve_worker_exe(config.worker_exe.as_deref())?;

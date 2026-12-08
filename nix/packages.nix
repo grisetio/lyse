@@ -149,6 +149,10 @@ let
         "reads tests/eval, which is not in src";
       "eval::tests::hard_dev_references_pass_their_oracle_and_mutants_fail" =
         "reads tests/eval, which is not in src";
+      "eval::suite::tests::hard_tier3_mirror_suite_parses_with_five_tasks_outside_the_holdout_lock" =
+        "reads tests/eval, which is not in src";
+      "eval::tests::hard_tier3_mirror_references_pass_their_oracle_and_mutants_fail" =
+        "reads tests/eval, which is not in src";
     };
     extra.meta.mainProgram = "lyse-bench";
   };

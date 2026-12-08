@@ -175,7 +175,9 @@ pub enum Zone3Target {
 }
 
 impl Zone3Target {
-    /// Map a workspace target format. PE and unknown formats have no Zone 3 backend.
+    /// Map a workspace target format. PE, unknown, and 32-bit or non-x86/Arm64 formats
+    /// (`ElfX86`, `ElfArm32`, `PeX86`, `ElfRiscv64`, `ElfRiscv32`, `ElfMips`) have no
+    /// Zone 3 backend: no guest image runs them.
     pub const fn from_format(f: TargetFormatIsa) -> Option<Self> {
         match f {
             TargetFormatIsa::ElfX86_64 => Some(Self::LinuxElf(GuestArch::X86_64)),
@@ -186,7 +188,14 @@ impl Zone3Target {
             }
             TargetFormatIsa::IosIpa => Some(Self::IosApp(GuestArch::Aarch64)),
             TargetFormatIsa::AndroidApk => Some(Self::AndroidApk(None)),
-            TargetFormatIsa::PeX86_64 | TargetFormatIsa::Other => None,
+            TargetFormatIsa::PeX86_64
+            | TargetFormatIsa::Other
+            | TargetFormatIsa::ElfX86
+            | TargetFormatIsa::ElfArm32
+            | TargetFormatIsa::PeX86
+            | TargetFormatIsa::ElfRiscv64
+            | TargetFormatIsa::ElfRiscv32
+            | TargetFormatIsa::ElfMips => None,
         }
     }
 
@@ -2283,6 +2292,16 @@ mod tests {
         );
         assert_eq!(Zone3Target::from_format(TargetFormatIsa::PeX86_64), None);
         assert_eq!(Zone3Target::from_format(TargetFormatIsa::Other), None);
+        for f in [
+            TargetFormatIsa::ElfX86,
+            TargetFormatIsa::ElfArm32,
+            TargetFormatIsa::PeX86,
+            TargetFormatIsa::ElfRiscv64,
+            TargetFormatIsa::ElfRiscv32,
+            TargetFormatIsa::ElfMips,
+        ] {
+            assert_eq!(Zone3Target::from_format(f), None, "{f:?}");
+        }
     }
 
     #[test]

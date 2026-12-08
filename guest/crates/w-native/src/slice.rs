@@ -2,8 +2,9 @@
 
 //! Slice scanner (`WorkerRequest::SliceScan` -> `WorkerResponse::SliceTable`, §3.6, INV-OPEN-3).
 //!
-//! Recognizes thin ELF (`x86_64`, `aarch64`), Mach-O (`x86_64`, `arm64`, `arm64e`),
-//! PE (`x86_64`), and Universal Mach-O fat binaries (32-bit and 64-bit).
+//! Recognizes thin ELF (`x86_64`, `aarch64`, `i386`, `arm`, `riscv32`, `riscv64`, `mips*`),
+//! Mach-O (`x86_64`, `arm64`, `arm64e`), PE (`x86_64`, `i386`), and Universal Mach-O fat
+//! binaries (32-bit and 64-bit).
 //! Any unsupported container or architecture returns `ErrorCode::Unsupported`.
 //! Any FairPlay-encrypted Mach-O slice (`LC_ENCRYPTION_INFO{,_64}` with `cryptid != 0`),
 //! thin or inside a universal binary, fails closed with `ErrorCode::FairplayEncrypted`.
@@ -138,15 +139,43 @@ pub fn classify_thin_slice(bytes: &[u8]) -> Result<TargetFormatIsa, TypedError> 
     }
 
     let parsed = File::parse(bytes).map_err(|_| TypedError::new(ErrorCode::Unsupported, 2))?;
-    let fmt = match (parsed.format(), parsed.architecture()) {
+    classify_parsed(
+        parsed.format(),
+        parsed.architecture(),
+        parsed.is_little_endian(),
+    )
+    .ok_or_else(|| TypedError::new(ErrorCode::Unsupported, 3))
+}
+
+/// Classify a parsed `(format, architecture, byte order)` triple.
+///
+/// ELF `EM_386` maps to [`TargetFormatIsa::ElfX86`], `EM_ARM` (little-endian only: the AArch32
+/// decoders read little-endian instruction words) to [`TargetFormatIsa::ElfArm32`], `EM_RISCV`
+/// to [`TargetFormatIsa::ElfRiscv32`] or [`TargetFormatIsa::ElfRiscv64`] by `EI_CLASS`, and
+/// `EM_MIPS` of either width and byte order to [`TargetFormatIsa::ElfMips`]. PE
+/// `IMAGE_FILE_MACHINE_I386` maps to [`TargetFormatIsa::PeX86`].
+pub fn classify_parsed(
+    format: BinaryFormat,
+    arch: Architecture,
+    little_endian: bool,
+) -> Option<TargetFormatIsa> {
+    Some(match (format, arch) {
         (BinaryFormat::Elf, Architecture::X86_64) => TargetFormatIsa::ElfX86_64,
         (BinaryFormat::Elf, Architecture::Aarch64) => TargetFormatIsa::ElfAarch64,
+        (BinaryFormat::Elf, Architecture::I386) => TargetFormatIsa::ElfX86,
+        (BinaryFormat::Elf, Architecture::Arm) if little_endian => TargetFormatIsa::ElfArm32,
+        (BinaryFormat::Elf, Architecture::Riscv64) => TargetFormatIsa::ElfRiscv64,
+        (BinaryFormat::Elf, Architecture::Riscv32) => TargetFormatIsa::ElfRiscv32,
+        (
+            BinaryFormat::Elf,
+            Architecture::Mips | Architecture::Mips64 | Architecture::Mips64_N32,
+        ) => TargetFormatIsa::ElfMips,
         (BinaryFormat::Pe, Architecture::X86_64) => TargetFormatIsa::PeX86_64,
+        (BinaryFormat::Pe, Architecture::I386) => TargetFormatIsa::PeX86,
         (BinaryFormat::MachO, Architecture::X86_64) => TargetFormatIsa::MachoX86_64,
         (BinaryFormat::MachO, Architecture::Aarch64) => TargetFormatIsa::MachoArm64,
-        _ => return Err(TypedError::new(ErrorCode::Unsupported, 3)),
-    };
-    Ok(fmt)
+        _ => return None,
+    })
 }
 
 fn scan_fat_arches<A: FatArch>(bytes: &[u8], arches: &[A]) -> Result<SliceScanResult, TypedError> {
@@ -266,6 +295,73 @@ mod tests {
         // ZIP / APK header
         let zip = b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
         assert_eq!(scan_slices(zip).unwrap_err().code, ErrorCode::Unsupported);
+    }
+
+    #[test]
+    fn classifies_32_bit_and_v3_elf_and_pe_machines() {
+        use BinaryFormat::{Elf, MachO, Pe};
+        let cases = [
+            (Elf, Architecture::I386, true, Some(TargetFormatIsa::ElfX86)),
+            (
+                Elf,
+                Architecture::Arm,
+                true,
+                Some(TargetFormatIsa::ElfArm32),
+            ),
+            (Elf, Architecture::Arm, false, None),
+            (
+                Elf,
+                Architecture::Riscv64,
+                true,
+                Some(TargetFormatIsa::ElfRiscv64),
+            ),
+            (
+                Elf,
+                Architecture::Riscv32,
+                true,
+                Some(TargetFormatIsa::ElfRiscv32),
+            ),
+            (
+                Elf,
+                Architecture::Mips,
+                false,
+                Some(TargetFormatIsa::ElfMips),
+            ),
+            (
+                Elf,
+                Architecture::Mips,
+                true,
+                Some(TargetFormatIsa::ElfMips),
+            ),
+            (
+                Elf,
+                Architecture::Mips64,
+                false,
+                Some(TargetFormatIsa::ElfMips),
+            ),
+            (
+                Elf,
+                Architecture::Mips64_N32,
+                true,
+                Some(TargetFormatIsa::ElfMips),
+            ),
+            (Pe, Architecture::I386, true, Some(TargetFormatIsa::PeX86)),
+            (
+                Pe,
+                Architecture::X86_64,
+                true,
+                Some(TargetFormatIsa::PeX86_64),
+            ),
+            (Elf, Architecture::PowerPc64, false, None),
+            (MachO, Architecture::I386, true, None),
+        ];
+        for (format, arch, le, want) in cases {
+            assert_eq!(
+                classify_parsed(format, arch, le),
+                want,
+                "{format:?} {arch:?} le={le}"
+            );
+        }
     }
 
     #[test]

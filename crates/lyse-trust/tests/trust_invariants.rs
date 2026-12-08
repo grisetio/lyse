@@ -31,6 +31,7 @@ use lyse_proto::wire::{
 };
 use rusqlite::{Connection, OpenFlags};
 
+use lyse_trust::closure::ClosureUnknown;
 use lyse_trust::crypto::{
     CheckpointRecord, CryptoError, HostSecrets, compute_key_id, is_uid_in_group, load_human_key,
     lookup_user_primary_gid, random_bytes, read_trust_pub, save_human_key, sign_human_confirm,
@@ -50,6 +51,9 @@ use lyse_trust::spawner::{
 };
 use lyse_trust::store::{
     DEFAULT_PUBLISH_INTERVAL, NewClaimParams, StoreError, TrustStore, verify_database_chain,
+};
+use lyse_trust::transfer::{
+    ClosureEvidence, ImplClosureStatus, TransferOutcome, TransferSide, execute_transfer,
 };
 
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -4106,6 +4110,25 @@ fn w2_transfer_unique_hash_downgrades_verified_and_human_without_copying_attesta
     assert_eq!(att_count_before, 1);
     assert_eq!(check_count_before, 1);
 
+    // The `impl` claim transfers only with closure evidence: publish `facts.db` for both
+    // slices (one function, no callees, no data references).
+    write_closure_facts(
+        tmp.path(),
+        src_slice,
+        &ClosureFacts {
+            fns: &[(src_fn.entry_va, 0x40, unique_hash)],
+            ..ClosureFacts::default()
+        },
+    );
+    write_closure_facts(
+        tmp.path(),
+        dst_slice,
+        &ClosureFacts {
+            fns: &[(dst_fn.entry_va, 0x40, unique_hash)],
+            ..ClosureFacts::default()
+        },
+    );
+
     // 3. Transfer claims from `src_slice` to `dst_slice`.
     let transfer_req = TransferClaimsRequest {
         src_slice_sha256: src_slice,
@@ -4668,6 +4691,407 @@ fn w2_transfer_skips_const_claims_and_caps_human_notes_at_guess() {
         ClaimTier::Guess,
         "Human Note must be capped at Guess on transfer (§4.4)"
     );
+}
+
+// ===========================================================================
+// 29b. V3-1C: `impl` transfer requires an unchanged closure (callees + referenced data)
+// ===========================================================================
+
+/// `facts.db` tables read by the `impl` closure check, copied from `lysed`'s DDL.
+const CLOSURE_FACTS_DDL: &str = r#"
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE seg (
+    va INTEGER PRIMARY KEY, size INTEGER NOT NULL, file_off INTEGER NOT NULL,
+    file_size INTEGER NOT NULL, perm TEXT NOT NULL, kind TEXT NOT NULL,
+    slice_off INTEGER NOT NULL, name TEXT
+);
+CREATE TABLE fn (
+    entry_va INTEGER PRIMARY KEY, size INTEGER NOT NULL, name TEXT NOT NULL,
+    lib INTEGER NOT NULL DEFAULT 0, n_blocks INTEGER NOT NULL DEFAULT 0,
+    fn_hash_ver INTEGER NOT NULL DEFAULT 1, fn_hash TEXT NOT NULL, fn_hash_alg TEXT NOT NULL,
+    fn_content_hash TEXT NOT NULL, c_need_gen INTEGER NOT NULL DEFAULT 1,
+    asm_need_gen INTEGER NOT NULL DEFAULT 1, engine TEXT NOT NULL, sym TEXT,
+    flags INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE call (
+    caller_va INTEGER NOT NULL, site_va INTEGER NOT NULL, callee_va INTEGER NOT NULL,
+    kind TEXT NOT NULL
+);
+CREATE TABLE xref (
+    from_va INTEGER NOT NULL, to_va INTEGER NOT NULL, fn_va INTEGER NOT NULL,
+    kind TEXT NOT NULL
+);
+CREATE TABLE imp (
+    slot_va INTEGER PRIMARY KEY, stub_va INTEGER NOT NULL, lib TEXT, sym TEXT NOT NULL,
+    handle TEXT NOT NULL, safe_token TEXT, ordinal INTEGER NOT NULL DEFAULT 0,
+    file_off INTEGER NOT NULL DEFAULT 0, len INTEGER NOT NULL DEFAULT 0,
+    byte_len INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE sym (
+    handle TEXT PRIMARY KEY, va INTEGER, file_off INTEGER NOT NULL,
+    byte_len INTEGER NOT NULL, safe_token TEXT
+);
+"#;
+
+/// Rows of one published `facts.db`.
+#[derive(Default)]
+struct ClosureFacts<'a> {
+    /// `(entry_va, size, fn_content_hash)`.
+    fns: &'a [(u64, u64, FnContentHash)],
+    /// `(caller_va, site_va, callee_va, kind)`.
+    calls: &'a [(u64, u64, u64, &'a str)],
+    /// `(fn_va, from_va, to_va, kind)`.
+    xrefs: &'a [(u64, u64, u64, &'a str)],
+    /// `(va, size, file_off, file_size, perm, kind)`.
+    segs: &'a [(u64, u64, u64, u64, &'a str, &'a str)],
+}
+
+/// Publish `<state>/ws/<slice>/facts.db` the way `lysed` lays it out.
+fn write_closure_facts(state: &Path, slice: SliceSha256, facts: &ClosureFacts<'_>) {
+    let dir = state.join("ws").join(slice.to_string());
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("facts.db");
+    let _ = fs::remove_file(&path);
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(CLOSURE_FACTS_DDL).unwrap();
+    c.execute(
+        "INSERT INTO meta(key, value) VALUES ('slice_sha256', ?1)",
+        [slice.to_string()],
+    )
+    .unwrap();
+    for &(va, size, h) in facts.fns {
+        c.execute(
+            "INSERT INTO fn(entry_va, size, name, fn_hash_ver, fn_hash, fn_hash_alg,
+                            fn_content_hash, engine)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?5, 'lyse-disasm')",
+            rusqlite::params![
+                va as i64,
+                size as i64,
+                format!("sub_{va:x}"),
+                h.alg as i64,
+                h.hash.to_hex(),
+                h.alg.as_str(),
+            ],
+        )
+        .unwrap();
+    }
+    for &(caller, site, callee, kind) in facts.calls {
+        c.execute(
+            "INSERT INTO call VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![caller as i64, site as i64, callee as i64, kind],
+        )
+        .unwrap();
+    }
+    for &(fn_va, from, to, kind) in facts.xrefs {
+        c.execute(
+            "INSERT INTO xref(from_va, to_va, fn_va, kind) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![from as i64, to as i64, fn_va as i64, kind],
+        )
+        .unwrap();
+    }
+    for &(va, size, file_off, file_size, perm, kind) in facts.segs {
+        c.execute(
+            "INSERT INTO seg VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, NULL)",
+            rusqlite::params![
+                va as i64,
+                size as i64,
+                file_off as i64,
+                file_size as i64,
+                perm,
+                kind
+            ],
+        )
+        .unwrap();
+    }
+}
+
+const CL_CODE_SIZE: u64 = 0x400;
+const CL_RO_SIZE: u64 = 0x100;
+
+/// A thin slice for the closure scenarios:
+/// - `caller` at `code_va` calls `helper` at `code_va + 0x100` and reads a 256-byte table
+///   at `ro_va`;
+/// - `helper` tail-calls `caller` and calls itself (a cyclic call graph).
+///
+/// `code_fill` stands in for code bytes that differ between builds (displacements), so the
+/// two slices have different `slice_sha256` even when the closure is unchanged.
+struct ClosureSlice {
+    bytes: Vec<u8>,
+    caller: FnId,
+    slice: SliceSha256,
+    fns: Vec<TransferFnEntry>,
+}
+
+fn closure_slice(
+    state: &Path,
+    code_va: u64,
+    ro_va: u64,
+    code_fill: u8,
+    helper_hash: FnContentHash,
+    table: &[u8],
+    publish_facts: bool,
+) -> ClosureSlice {
+    assert_eq!(table.len() as u64, CL_RO_SIZE);
+    // `caller` is byte-identical (equal `fn_content_hash`) in every scenario.
+    let caller_hash = FnContentHash {
+        alg: FnHashAlg::LyseFnHashV1,
+        hash: Sha256::digest(b"closure-caller-body"),
+    };
+    let mut bytes = vec![code_fill; CL_CODE_SIZE as usize];
+    bytes.extend_from_slice(table);
+    let (caller, slice) = sample_fn_id(&bytes, code_va);
+    let helper = FnId {
+        entry_va: code_va + 0x100,
+        ..caller
+    };
+
+    // Content-addressed slice copy, as `lysed` stores it under `<state>/samples/`.
+    let samples = state.join("samples");
+    fs::create_dir_all(&samples).unwrap();
+    fs::write(samples.join(slice.to_string()), &bytes).unwrap();
+
+    if publish_facts {
+        write_closure_facts(
+            state,
+            slice,
+            &ClosureFacts {
+                fns: &[
+                    (caller.entry_va, 0x40, caller_hash),
+                    (helper.entry_va, 0x40, helper_hash),
+                ],
+                calls: &[
+                    (
+                        caller.entry_va,
+                        caller.entry_va + 0x10,
+                        helper.entry_va,
+                        "direct",
+                    ),
+                    (
+                        helper.entry_va,
+                        helper.entry_va + 0x08,
+                        helper.entry_va,
+                        "direct",
+                    ),
+                    (
+                        helper.entry_va,
+                        helper.entry_va + 0x20,
+                        caller.entry_va,
+                        "tail",
+                    ),
+                ],
+                xrefs: &[(caller.entry_va, caller.entry_va + 0x18, ro_va, "addr")],
+                segs: &[
+                    (code_va, CL_CODE_SIZE, 0, CL_CODE_SIZE, "r-x", "code"),
+                    (ro_va, CL_RO_SIZE, CL_CODE_SIZE, CL_RO_SIZE, "r--", "rodata"),
+                ],
+            },
+        );
+    }
+
+    ClosureSlice {
+        bytes,
+        caller,
+        slice,
+        fns: vec![
+            TransferFnEntry {
+                fn_id: caller,
+                fn_content_hash: caller_hash,
+            },
+            TransferFnEntry {
+                fn_id: helper,
+                fn_content_hash: helper_hash,
+            },
+        ],
+    }
+}
+
+fn crc_like_table() -> Vec<u8> {
+    (0..CL_RO_SIZE as u32)
+        .map(|i| (i.wrapping_mul(0xedb8_8320) >> 13) as u8)
+        .collect()
+}
+
+enum DstChange {
+    None,
+    Callee,
+    Table,
+    MissingFacts,
+}
+
+/// Run one source -> destination transfer where `caller` carries a `Name` and an `impl`
+/// claim. Returns the dry-run outcome (closure decisions) and the committed wire summary.
+fn run_closure_transfer(
+    label: &str,
+    change: DstChange,
+) -> (
+    TransferOutcome,
+    lyse_proto::wire::TransferClaimsResponse,
+    Vec<ClaimValue>,
+) {
+    let tmp = TempDir::new(label);
+    let helper_hash = FnContentHash {
+        alg: FnHashAlg::LyseFnHashV1,
+        hash: Sha256::digest(b"closure-helper-body"),
+    };
+    let changed_helper_hash = FnContentHash {
+        alg: FnHashAlg::LyseFnHashV1,
+        hash: Sha256::digest(b"closure-helper-body-v2"),
+    };
+    let table = crc_like_table();
+    let mut dst_table = table.clone();
+    let mut dst_helper = helper_hash;
+    match change {
+        DstChange::Callee => dst_helper = changed_helper_hash,
+        DstChange::Table => dst_table[0xc7] ^= 0x5a,
+        DstChange::None | DstChange::MissingFacts => {}
+    }
+
+    let src = closure_slice(
+        tmp.path(),
+        0x40_1000,
+        0x40_8000,
+        0xcc,
+        helper_hash,
+        &table,
+        true,
+    );
+    // The destination build moves both code and data.
+    let dst = closure_slice(
+        tmp.path(),
+        0x50_2000,
+        0x50_c000,
+        0x90,
+        dst_helper,
+        &dst_table,
+        !matches!(change, DstChange::MissingFacts),
+    );
+
+    let (secrets, cfg) = setup_trust_env(tmp.path(), &src.bytes, 1001, 1002, 1003, 1004);
+    let src_slice = src.slice;
+    let runner = MockZone2BRunner::new(IsolationTier::MicrovmStrict, move |inp| {
+        Ok(make_passing_verdict(inp, src_slice))
+    });
+    let store = TrustStore::open(tmp.path(), secrets, Duration::ZERO).unwrap();
+    let mut engine = TrustEngine::new(store, cfg, runner);
+
+    let name_val = ClaimValue::Name("crc32_update".to_string());
+    assert!(matches!(
+        engine.handle_trust_request(
+            1002,
+            submit_name_req(src.caller, src.slice, "crc32_update", 0)
+        ),
+        TrustResponse::ClaimCommitted { .. }
+    ));
+    let impl_val = sample_impl_value();
+    submit_evidenced(&mut engine, 1002, src.caller, src.slice, impl_val.clone());
+
+    let mut req = TransferClaimsRequest {
+        src_slice_sha256: src.slice,
+        dst_slice_sha256: dst.slice,
+        src_fns: src.fns.clone(),
+        dst_fns: dst.fns.clone(),
+        dry_run: true,
+    };
+
+    // Dry run through the library API to read the closure decisions.
+    let state = tmp.path().to_path_buf();
+    let samples = state.join("samples");
+    let outcome = execute_transfer(
+        engine.store_mut(),
+        &req,
+        ClosureEvidence {
+            state_dir: &state,
+            samples_dir: &samples,
+        },
+    )
+    .unwrap();
+    assert!(!outcome.mutated);
+
+    // Real transfer through `trustd.sock` semantics.
+    req.dry_run = false;
+    let resp = match engine.handle_trust_request(1002, TrustRequest::TransferClaims(Box::new(req)))
+    {
+        TrustResponse::TransferCompleted(r) => r,
+        other => panic!("expected TransferCompleted, got {other:?}"),
+    };
+    let dst_values: Vec<ClaimValue> = engine
+        .store()
+        .list_claims_for_slice(&dst.slice)
+        .unwrap()
+        .into_iter()
+        .map(|c| {
+            assert_eq!(c.fn_id, dst.caller);
+            c.value
+        })
+        .collect();
+    assert!(dst_values.contains(&name_val), "Name always transfers");
+    assert_eq!(
+        resp.matched_fns,
+        if matches!(change, DstChange::Callee) {
+            1
+        } else {
+            2
+        }
+    );
+    (outcome, resp, dst_values)
+}
+
+#[test]
+fn v3_impl_transfers_when_caller_callees_and_rodata_are_unchanged() {
+    let (outcome, resp, dst_values) = run_closure_transfer("v3-closure-same", DstChange::None);
+    assert_eq!(outcome.impl_closure.len(), 1);
+    let d = outcome.impl_closure[0];
+    assert_eq!((d.src_entry_va, d.dst_entry_va), (0x40_1000, 0x50_2000));
+    assert!(matches!(d.status, ImplClosureStatus::Unchanged { .. }));
+    assert_eq!(outcome.skipped_impl_changed_closure, 0);
+    assert_eq!(outcome.skipped_impl_unknown_closure, 0);
+    assert_eq!(outcome.response.transferred_claims, 2);
+    assert_eq!(resp.transferred_claims, 2);
+    assert!(dst_values.contains(&sample_impl_value()));
+}
+
+#[test]
+fn v3_byte_identical_caller_with_changed_callee_transfers_name_but_not_impl() {
+    let (outcome, resp, dst_values) = run_closure_transfer("v3-closure-callee", DstChange::Callee);
+    assert_eq!(outcome.impl_closure.len(), 1);
+    let ImplClosureStatus::Changed { src_key, dst_key } = outcome.impl_closure[0].status else {
+        panic!(
+            "expected changed closure, got {:?}",
+            outcome.impl_closure[0].status
+        );
+    };
+    assert_ne!(src_key, dst_key);
+    assert_eq!(outcome.skipped_impl_changed_closure, 1);
+    assert_eq!(resp.transferred_claims, 1);
+    assert!(!dst_values.contains(&sample_impl_value()));
+}
+
+#[test]
+fn v3_byte_identical_caller_with_changed_rodata_transfers_name_but_not_impl() {
+    let (outcome, resp, dst_values) = run_closure_transfer("v3-closure-rodata", DstChange::Table);
+    assert!(matches!(
+        outcome.impl_closure[0].status,
+        ImplClosureStatus::Changed { .. }
+    ));
+    assert_eq!(outcome.skipped_impl_changed_closure, 1);
+    assert_eq!(resp.transferred_claims, 1);
+    assert!(!dst_values.contains(&sample_impl_value()));
+}
+
+#[test]
+fn v3_missing_closure_evidence_refuses_impl_but_transfers_name() {
+    let (outcome, resp, dst_values) =
+        run_closure_transfer("v3-closure-missing", DstChange::MissingFacts);
+    assert_eq!(
+        outcome.impl_closure[0].status,
+        ImplClosureStatus::Unknown {
+            side: TransferSide::Destination,
+            reason: ClosureUnknown::FactsUnavailable,
+        }
+    );
+    assert_eq!(outcome.skipped_impl_unknown_closure, 1);
+    assert_eq!(resp.transferred_claims, 1);
+    assert!(!dst_values.contains(&sample_impl_value()));
 }
 
 // ===========================================================================

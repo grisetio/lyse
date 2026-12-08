@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! `lyse` — fast, read-direct 8-verb CLI for agent-native reverse engineering (§3.1–§3.9).
+//! `lyse` — fast, read-direct CLI for agent-native reverse engineering (§3.1–§3.9).
 
 mod attest;
 mod cmds;
@@ -8,6 +8,7 @@ mod daemon;
 mod db;
 mod env;
 mod error;
+mod graph;
 mod output;
 
 use std::io::{self, Write};
@@ -24,21 +25,25 @@ USAGE:
   lyse [--ws <slice_sha256_prefix>] <verb> [args...]
 
 VERBS:
-  open   <path> [--wait] [--timeout <s>]
-  view   <0xVA|VA>... [--c] [--asm] [--wait] [--timeout <s>] [--lines S[:E]] [--depth 0..2] [--no-ctx] [--deref-strings] [--deref-syms] [--rodata] [--verify]
-  view   (--match <s> | --all) [--c] [--asm] [--wait] [--timeout <s>] [--lines S[:E]] [--depth 0..2] [--deref-syms] [--rodata]
+  open   <path> [--wait] [--timeout <s>] [--preanalyze]
+  view   <0xVA|VA>... [--c] [--asm] [--lines S[:E]] [--depth 0..2] [--no-ctx] [--deref-strings] [--deref-syms] [--rodata] [--outline] [--t3] [--verify]
+  view   (--match <s> | --all) [--c] [--asm] [--lines S[:E]] [--depth 0..2] [--deref-syms] [--rodata] [--outline]
   view   idx/strings.tsv [--match <s>] [--referenced] [--deref] [--lines S[:E]]
   view   idx/functions.tsv [--match <s>] [--deref-syms] [--app-only] [--sort centrality|size|va] [--lines S[:E]]
   view   <idx/NAME|claim@ID|att@ID|str@...|sym@...>... [--max-bytes <n>] [--verify]
   q      '<sql>' [--header] [--hex] [--verify]
+  query  paths --to <import|0xVA> [--max-depth N] | consts <hex|0xIMM|str:text> | suspicious [--limit N]
+  diff   <ws_old> [ws_new] [--fn 0xVA] [--c|--asm]
   mem    <va> [len] [--ascii] [--max-bytes <n>]
-  claim  <name|sig|type|const|impl|note> <VA> <value> [--wait] [--check bytes|equiv]
+  claim  <name|sig|type|const|impl|note> <VA> <value> [--check bytes|equiv]
   claim  impl <VA> (<source> | --file <path|-> | --src <path|->) [--domain <spec>] [--stub <spec>]...
   claim  --retract <id> | transfer --from <slice> [--to <slice>] [--dry-run]
-  check  <claim_id|j-JOB> --mode bytes|equiv [--wait] [--timeout <s>]
+  check  <claim_id|j-JOB> --mode bytes|equiv
   run    [--bp 0xVA]... [--entry] [--mem 0xVA:LEN]... [--regs N] [--max-stops N] [--timeout-ms N] [--backend auto|firecracker|lume|cold-linux] [--wait]
   status [job_id] [--verify]
 
+  view, claim, and check block by default (view 15 s, --t3 120 s, claim/check 30 s);
+  --no-wait queues and prints the job ID; --wait [--timeout <s>] blocks up to 300 s.
   `lyse <verb> --help` prints one verb's flags.
 ";
 
@@ -84,14 +89,16 @@ fn run() -> Result<ExitCode, CliError> {
                 return match verb.as_str() {
                     "open" => cmds::open::execute(&mut parser, &mut ws_flag),
                     "view" => cmds::view::execute(&mut parser, &mut ws_flag),
-                    "q" => cmds::query::execute(&mut parser, &mut ws_flag),
+                    "q" => cmds::query::execute(&mut parser, &mut ws_flag, "q"),
+                    "query" => cmds::query::execute(&mut parser, &mut ws_flag, "query"),
+                    "diff" => cmds::diff::execute(&mut parser, &mut ws_flag),
                     "mem" => cmds::mem::execute(&mut parser, &mut ws_flag),
                     "claim" => cmds::claim::execute(&mut parser, &mut ws_flag),
                     "check" => cmds::check::execute(&mut parser, &mut ws_flag),
                     "run" => cmds::run::execute(&mut parser, &mut ws_flag),
                     "status" => cmds::status::execute(&mut parser, &mut ws_flag),
                     _ => Err(CliError::usage(format!(
-                        "E_INVALID_REQUEST: unknown verb '{verb}' (expected open|view|q|mem|claim|check|run|status)"
+                        "E_INVALID_REQUEST: unknown verb '{verb}' (expected open|status|view|q|query|diff|mem|claim|check|run)"
                     ))),
                 };
             }

@@ -1120,44 +1120,372 @@ uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }
     }
 }
 
-#[test]
-fn equiv_inconclusive_unstubbed_call() {
-    let target_src = r#"
-#include <stdint.h>
-__attribute__((noinline))
-uint64_t external_unlisted(uint64_t x) { return x * 3ULL + 1ULL; }
-uint64_t caller(uint64_t x) { return external_unlisted(x) ^ 7ULL; }
-"#;
-    let elf = build_elf("x86_64-unknown-linux-gnu", "caller", target_src);
-    let (va, hash) = fn_va_and_hash(&elf, "caller");
-
-    // Empty stub_spec: calling `external_unlisted` outside `caller`'s blocks must
-    // trigger `Inconclusive(UnstubbedCall)`!
-    let req = VerifyRequest {
-        nonce: [0x21; 32],
-        seed: [0x31; 32],
+/// `Equiv` request for `entry_sym` in `elf` against `cand_src`.
+fn equiv_req(
+    elf: &[u8],
+    entry_sym: &str,
+    cand_src: &str,
+    input_domain: Vec<InputParamDomain>,
+    min_block_coverage_bps: u32,
+    max_cases: u32,
+) -> VerifyRequest {
+    let (va, hash) = fn_va_and_hash(elf, entry_sym);
+    VerifyRequest {
+        nonce: [0x5c; 32],
+        seed: [0x3d; 32],
         fn_id: FnId {
-            binary_sha256: BinarySha256::digest(&elf),
+            binary_sha256: BinarySha256::digest(elf),
             slice_id: SliceId::Thin,
             entry_va: va,
         },
         expected_fn_hash: hash,
         mode: CheckMode::Equiv,
         claim_value: ClaimValue::Impl(ImplClaimValue {
-            source: "unsigned long long c(unsigned long long x) { return x; }".to_string(),
+            source: cand_src.to_string(),
             stub_spec: Vec::new(),
-            input_domain: vec![u64_domain(0, 0, 10, vec![0])],
+            input_domain,
         }),
-        min_block_coverage_bps: 9000,
-        max_cases: 32,
-    };
+        min_block_coverage_bps,
+        max_cases,
+    }
+}
 
-    let verdict = run_verify_check(&test_config(), &elf, &req).unwrap();
-    assert_eq!(
-        verdict.verdict,
-        Verdict::Inconclusive(InconclusiveReason::UnstubbedCall)
+fn buf_domain(idx: u8, ty: DomainParamType, len: i64) -> InputParamDomain {
+    InputParamDomain {
+        param_index: idx,
+        param_type: ty,
+        min_val: len,
+        max_val: len,
+        allow_null: false,
+        boundary_values: Vec::new(),
+    }
+}
+
+/// Calls that leave the binary's executable code (an unresolved weak import that
+/// links to address 0, a raw `syscall`) are `Inconclusive(UnstubbedCall)`.
+#[test]
+fn equiv_inconclusive_unstubbed_call() {
+    let import_src = r#"
+#include <stdint.h>
+extern uint64_t external_unlisted(uint64_t x) __attribute__((weak));
+uint64_t caller(uint64_t x) { return external_unlisted(x) ^ 7ULL; }
+"#;
+    let syscall_src = r#"
+#include <stdint.h>
+uint64_t raw_getpid(uint64_t x) {
+    uint64_t ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(39ULL) : "rcx", "r11", "memory");
+    return ret ^ x;
+}
+"#;
+    for (src, sym) in [(import_src, "caller"), (syscall_src, "raw_getpid")] {
+        let elf = build_elf("x86_64-unknown-linux-gnu", sym, src);
+        let req = equiv_req(
+            &elf,
+            sym,
+            "unsigned long long c(unsigned long long x) { return x; }",
+            vec![u64_domain(0, 0, 10, vec![0])],
+            9000,
+            32,
+        );
+        let verdict = run_verify_check(&test_config(), &elf, &req).unwrap();
+        assert_eq!(
+            verdict.verdict,
+            Verdict::Inconclusive(InconclusiveReason::UnstubbedCall),
+            "{sym}: {verdict:?}"
+        );
+        assert!(verdict.unstubbed_calls > 0);
+        assert!(verdict.fail_feedback.is_none());
+    }
+}
+
+/// Closure mode: internal callees run natively (no stubs needed). A correct
+/// candidate passes; a candidate that differs only inside a callee fails.
+#[test]
+fn equiv_closure_runs_internal_callees_natively() {
+    let target_src = r#"
+#include <stdint.h>
+__attribute__((noinline)) uint64_t leaf_mix(uint64_t x) { return x * 3ULL + 1ULL; }
+__attribute__((noinline)) uint64_t mid_fold(uint64_t x, uint64_t y) {
+    return leaf_mix(x) ^ (y << 2);
+}
+__attribute__((noinline)) uint64_t rec_sum(uint64_t n) {
+    return n == 0 ? 0 : n + rec_sum(n - 1);
+}
+uint64_t root_fn(uint64_t x, uint64_t y) {
+    uint64_t a = mid_fold(x, y);
+    if (a & 1ULL) {
+        a += leaf_mix(y);
+    }
+    return a + rec_sum(y & 15ULL);
+}
+"#;
+    let good_cand = r#"
+static uint64_t sum_to(uint64_t n) { return n * (n + 1) / 2; }
+uint64_t cand(uint64_t x, uint64_t y) {
+    uint64_t a = (3 * x + 1) ^ (y << 2);
+    if (a % 2) a += 3 * y + 1;
+    return a + sum_to(y % 16);
+}
+"#;
+    let mutant_cand = r#"
+static uint64_t sum_to(uint64_t n) { return n * (n + 1) / 2; }
+uint64_t cand(uint64_t x, uint64_t y) {
+    uint64_t a = (3 * x + 1) ^ (y << 2);
+    if (a % 2) a += 3 * y + 2;
+    return a + sum_to(y % 16);
+}
+"#;
+    let domain = || {
+        vec![
+            u64_domain(0, 0, 1 << 20, vec![0, 1]),
+            u64_domain(1, 0, 1 << 20, vec![0, 1]),
+        ]
+    };
+    for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let elf = build_elf(triple, "root_fn", target_src);
+        let req = equiv_req(&elf, "root_fn", good_cand, domain(), 9000, 256);
+        let v = run_verify_check(&test_config(), &elf, &req).unwrap();
+        assert_eq!(v.verdict, Verdict::Pass, "{triple}: {v:?}");
+        assert_eq!(v.unstubbed_calls, 0);
+        assert!(!v.budget_exhausted);
+
+        let req = equiv_req(&elf, "root_fn", mutant_cand, domain(), 9000, 256);
+        let v = run_verify_check(&test_config(), &elf, &req).unwrap();
+        assert_eq!(v.verdict, Verdict::Fail, "{triple}: {v:?}");
+        assert_eq!(
+            v.fail_feedback.expect("fail feedback").observable,
+            ObservableKind::ReturnValue
+        );
+    }
+}
+
+/// Unbounded recursion inside the closure stops at the call-depth bound and is
+/// `Inconclusive(BudgetExhausted)`, not a crash or an `UnstubbedCall`.
+#[test]
+fn equiv_closure_call_depth_is_bounded() {
+    let target_src = r#"
+#include <stdint.h>
+__attribute__((noinline)) uint64_t deep(uint64_t n) {
+    if (n == 0) return 1;
+    uint64_t r = deep(n - 1);
+    return r * r + n;
+}
+uint64_t deep_root(uint64_t n) { return deep(n + 1000); }
+"#;
+    let elf = build_elf("x86_64-unknown-linux-gnu", "deep_root", target_src);
+    let req = equiv_req(
+        &elf,
+        "deep_root",
+        "unsigned long long c(unsigned long long n) { return n + 1000; }",
+        vec![u64_domain(0, 0, 10, vec![0])],
+        9000,
+        16,
     );
-    assert!(verdict.unstubbed_calls > 0);
+    let v = run_verify_check(&test_config(), &elf, &req).unwrap();
+    assert_eq!(
+        v.verdict,
+        Verdict::Inconclusive(InconclusiveReason::BudgetExhausted),
+        "{v:?}"
+    );
+}
+
+/// `-O2` auto-vectorized integer buffer code (SSE2 / NEON integer lanes) runs
+/// natively: no `FpSimd` abort, and an off-by-one in one lane is caught.
+#[test]
+fn equiv_o2_vectorized_integer_buffer_code_passes() {
+    let target_src = r#"
+#include <stdint.h>
+uint64_t lane_mix(const uint32_t *restrict in, uint8_t *restrict out) {
+    uint32_t acc = 0;
+    for (int i = 0; i < 64; i++) {
+        uint32_t v = (in[i] ^ 0x9e3779b9u) + (in[i] >> 3);
+        acc += v;
+        out[i] = (uint8_t)(v ^ (uint32_t)i);
+    }
+    return acc;
+}
+"#;
+    let good_cand = r#"
+uint64_t cand(const uint32_t *in, uint8_t *out) {
+    uint32_t acc = 0;
+    for (unsigned i = 0; i < 64; i++) {
+        uint32_t w = in[i];
+        uint32_t v = (w >> 3) + (w ^ 0x9e3779b9u);
+        out[i] = (uint8_t)(v ^ (uint32_t)i);
+        acc = acc + v;
+    }
+    return acc;
+}
+"#;
+    let mutant_cand = r#"
+uint64_t cand(const uint32_t *in, uint8_t *out) {
+    uint32_t acc = 0;
+    for (int i = 0; i < 64; i++) {
+        uint32_t v = (in[i] ^ 0x9e3779b9u) + (in[i] >> 3);
+        acc += v;
+        out[i] = (uint8_t)(v ^ (uint32_t)i ^ (i == 37 ? 1u : 0u));
+    }
+    return acc;
+}
+"#;
+    let domain = || {
+        vec![
+            buf_domain(0, DomainParamType::PtrConstBuf, 256),
+            buf_domain(1, DomainParamType::PtrMutBuf, 64),
+        ]
+    };
+    for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let elf = build_elf(triple, "lane_mix", target_src);
+        let req = equiv_req(&elf, "lane_mix", good_cand, domain(), 9000, 128);
+        let v = run_verify_check(&test_config(), &elf, &req).unwrap();
+        assert_eq!(v.verdict, Verdict::Pass, "{triple}: {v:?}");
+        assert_eq!(v.fp_simd_insns, 0);
+        assert!(!v.assumptions.contains(&AssumptionCode::NoSimd));
+
+        let req = equiv_req(&elf, "lane_mix", mutant_cand, domain(), 9000, 128);
+        let v = run_verify_check(&test_config(), &elf, &req).unwrap();
+        assert_eq!(v.verdict, Verdict::Fail, "{triple}: {v:?}");
+        assert_eq!(
+            v.fail_feedback.expect("fail feedback").observable,
+            ObservableKind::OutBuffer
+        );
+    }
+}
+
+/// A 16-case switch compiled to a jump table behind a 32-bit magic-constant guard:
+/// greybox mutation with the root function's immediates reaches every block.
+#[test]
+fn equiv_switch_jump_table_and_magic_constant_reach_full_coverage() {
+    let target_src = r#"
+#include <stdint.h>
+uint64_t dispatch(uint64_t key, uint64_t sel, uint64_t x) {
+    if (key != 0x5eed1234ULL) {
+        return x ^ key;
+    }
+    switch (sel) {
+    case 0: return x * 3 + 1;
+    case 1: return x ^ 0x55;
+    case 2: return (x << 4) | 7;
+    case 3: return x - 9;
+    case 4: return (x >> 2) + 11;
+    case 5: return x * x;
+    case 6: return ~x;
+    case 7: return x + 0x1234;
+    case 8: return (x & 0xff) * 17;
+    case 9: return x | 0x8000;
+    case 10: return x * 5 - 3;
+    case 11: return (x ^ 0xabcd) + 2;
+    case 12: return x << 9;
+    case 13: return x / 7;
+    case 14: return x % 13;
+    case 15: return x + (x >> 5);
+    default: return 0;
+    }
+}
+"#;
+    let good_cand = r#"
+uint64_t cand(uint64_t key, uint64_t sel, uint64_t x) {
+    if (key != 0x5eed1234ULL) return x ^ key;
+    if (sel == 0) return x * 3 + 1;
+    if (sel == 1) return x ^ 0x55;
+    if (sel == 2) return (x << 4) | 7;
+    if (sel == 3) return x - 9;
+    if (sel == 4) return (x >> 2) + 11;
+    if (sel == 5) return x * x;
+    if (sel == 6) return ~x;
+    if (sel == 7) return x + 0x1234;
+    if (sel == 8) return (x & 0xff) * 17;
+    if (sel == 9) return x | 0x8000;
+    if (sel == 10) return x * 5 - 3;
+    if (sel == 11) return (x ^ 0xabcd) + 2;
+    if (sel == 12) return x << 9;
+    if (sel == 13) return x / 7;
+    if (sel == 14) return x % 13;
+    if (sel == 15) return x + (x >> 5);
+    return 0;
+}
+"#;
+    let mutant_cand = good_cand.replace("return x % 13;", "return x % 11;");
+    let domain = || {
+        vec![
+            u64_domain(0, 0, u32::MAX as i64, vec![]),
+            u64_domain(1, 0, 4095, vec![]),
+            u64_domain(2, 0, 1 << 30, vec![]),
+        ]
+    };
+    for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let elf = build_elf(triple, "dispatch", target_src);
+        let parsed = parse_target_slice(&elf, SliceId::Thin).unwrap();
+        let (func, _) = parsed.analyze_function(parsed.symbols["dispatch"]).unwrap();
+        assert!(
+            func.jump_tables.iter().any(|jt| jt.targets.len() >= 16),
+            "{triple}: no 16-entry jump table recovered: {:?}",
+            func.jump_tables
+        );
+
+        let req = equiv_req(&elf, "dispatch", good_cand, domain(), 10_000, 1024);
+        let v = run_verify_check(&test_config(), &elf, &req).unwrap();
+        assert_eq!(v.verdict, Verdict::Pass, "{triple}: {v:?}");
+        assert_eq!(v.coverage.hit_blocks, v.coverage.total_blocks, "{triple}");
+
+        let req = equiv_req(&elf, "dispatch", &mutant_cand, domain(), 10_000, 1024);
+        let v = run_verify_check(&test_config(), &elf, &req).unwrap();
+        assert_eq!(v.verdict, Verdict::Fail, "{triple}: {v:?}");
+    }
+}
+
+/// 32-bit x86/Arm and RISC-V/MIPS targets parse and hash (so `fn_id` binding works),
+/// but the attestation wire has no triple for them, so every mode is `Unsupported`
+/// and no candidate is compiled or run.
+#[test]
+fn non_64_bit_and_riscv_mips_targets_are_unsupported() {
+    let src = r#"
+#include <stdint.h>
+uint32_t add3(uint32_t x) { return x + 3u; }
+"#;
+    for triple in [
+        "i386-unknown-linux-gnu",
+        "armv7a-unknown-linux-gnueabihf",
+        "riscv64-unknown-linux-gnu",
+        "mipsel-unknown-linux-gnu",
+    ] {
+        let elf = build_elf(triple, "add3", src);
+        let parsed = parse_target_slice(&elf, SliceId::Thin).expect("parse target");
+        let va = parsed.symbols["add3"] & !1;
+        let hash = parsed.analyze_function(va).map(|(_, h)| h);
+        // Native disassembly (and so hashing) exists for x86 and AArch32 only.
+        assert_eq!(
+            hash.is_some(),
+            triple.starts_with("i386") || triple.starts_with("armv7"),
+            "{triple}"
+        );
+        let req = VerifyRequest {
+            nonce: [0x6e; 32],
+            seed: [0x6f; 32],
+            fn_id: FnId {
+                binary_sha256: BinarySha256::digest(&elf),
+                slice_id: SliceId::Thin,
+                entry_va: va,
+            },
+            expected_fn_hash: hash.unwrap_or(FnContentHash {
+                alg: FnHashAlg::LyseFnHashV1,
+                hash: Sha256([0; 32]),
+            }),
+            mode: CheckMode::Equiv,
+            claim_value: ClaimValue::Impl(ImplClaimValue {
+                source: "unsigned c(unsigned x) { return x + 3u; }".to_string(),
+                stub_spec: Vec::new(),
+                input_domain: vec![u64_domain(0, 0, 10, vec![0])],
+            }),
+            min_block_coverage_bps: 9000,
+            max_cases: 16,
+        };
+        let v = run_verify_check(&test_config(), &elf, &req).unwrap();
+        assert_eq!(v.verdict, Verdict::Unsupported, "{triple}: {v:?}");
+        assert_eq!(v.cases_run, 0);
+        assert!(v.fail_feedback.is_none());
+    }
 }
 
 #[test]

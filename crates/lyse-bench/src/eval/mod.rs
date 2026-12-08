@@ -20,6 +20,7 @@ pub mod json;
 pub mod oracle;
 pub mod report;
 pub mod rss;
+pub mod selftest;
 pub mod stack;
 pub mod stats;
 pub mod suite;
@@ -39,10 +40,15 @@ use crate::util::{Result, TempDir, err, hex, now_ms, random_bytes, repo_root, wh
 use anon::{scrub_transcript, sha256_hex, write_scrubbed_gzip};
 use arms::{Arm, ArmInvocationEnv, ArmManifest, ArmSpec, run_arm_setup, run_arm_teardown};
 use driver::{
-    Budget, CalibrationRecord, Driver, Outcome, calibrate_arm, calibrate_zero_tool_control,
-    classify_pre_oracle_outcome, detect_driver_version, latin_square_arm_order, run_driver,
+    Budget, CalibrationRecord, Driver, DriverRun, Outcome, Protocol, calibrate_arm,
+    calibrate_zero_tool_control, classify_pre_oracle_outcome, detect_driver_version,
+    latin_square_arm_order, needs_forced_final, protocol_prompt, run_driver,
+    run_forced_final_answer,
 };
-use oracle::{OracleContext, TransferObs, VerifyScorer, audit_transferred_claims, evaluate_oracle};
+use oracle::{
+    OracleContext, OracleResult, TransferAudit, TransferObs, TransferTarget, VerifyScorer,
+    audit_transferred_claims, evaluate_oracle, transfer_reference_source,
+};
 use report::{
     AttemptRecord, ExportFormat, RunReceiptMeta, aggregate_arms, evaluate_gates, file_sha256,
     legacy_report_json, paired_diffs, write_report_bundle,
@@ -87,6 +93,16 @@ USAGE:
     --setup-ms-max <MS>     hard timeout for setup phase (default 120000)
     --replay-dir <DIR>      directory of recorded JSONL(.gz) streams for --driver replay
     --no-calibrate          skip 1-turn MCP/tool catalog calibration probe
+    --protocol <v1|v2>      runtime task protocol (default v1, the frozen holdout protocol).
+                            v2 appends a budget line to the runtime prompt and, when an
+                            attempt ends at its turn cap without a final answer, runs one
+                            zero-tool final-answer turn over the agent's own notes
+    --self-test-oracles     before any model runs, check that every task's reference answer
+                            passes its oracle and a trivial mutant fails it; stop on a
+                            broken oracle
+    Driver environment:     LYSE_CLAUDE_BIN (default claude) and LYSE_CLAUDE_SETTING_SOURCES
+                            (default project) select the Claude CLI, for example a local
+                            model wrapper; both are recorded in receipt.json
 
   Arms & Stack:
     --arm <NAME>=<SCRIPT>   arm script (repeatable: lyse, lyse-shim, zword-cli, zword-mcp,
@@ -95,6 +111,9 @@ USAGE:
     --trust-mode <MODE>     hermetic (default) | provisioned
     --pin-cpu <N>           pin Linux backend processes to CPU core N via taskset
                             (exported to arm scripts as $LYSE_EVAL_CPU)
+    --eager                 eager whole-binary T2 preanalysis on the live lyse stack
+                            (lysed --bg-t2, plus lyse open --preanalyze when offered);
+                            default: lazy T2
     --w-verify <BIN>        Zone 2B verifier binary (else $LYSE_W_VERIFY, target dirs, PATH)
     --w-native <BIN>        Zone 2A native worker (else $LYSE_W_NATIVE, target dirs, PATH)
     --sleigh-dir <DIR>      SLEIGH processor specs (else $LYSE_SLEIGH_DIR, /tmp/lyse-sleigh-specs,
@@ -305,6 +324,9 @@ struct Opts {
     slice_count: Option<usize>,
     slice_seed: Option<u64>,
     keep: bool,
+    protocol: Protocol,
+    eager: bool,
+    self_test_oracles: bool,
 }
 
 /// The `w-verify` toolchain of a run: a freestanding x86-64 ELF `clang` and a
@@ -377,6 +399,9 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
         slice_count: None,
         slice_seed: None,
         keep: false,
+        protocol: Protocol::V1,
+        eager: false,
+        self_test_oracles: false,
     };
 
     let val = |p: &mut lexopt::Parser| -> Result<String> {
@@ -475,6 +500,9 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
             Long("verify-clang") => o.verify_clang = Some(val(args)?.into()),
             Long("lld") => o.lld = Some(val(args)?.into()),
             Long("keep") => o.keep = true,
+            Long("protocol") => o.protocol = Protocol::parse(&val(args)?)?,
+            Long("eager") => o.eager = true,
+            Long("self-test-oracles") => o.self_test_oracles = true,
             Long("help") | Short('h') => {
                 print!("{USAGE}");
                 return Ok(0);
@@ -678,6 +706,16 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
 
     o.toolchain = resolve_verify_toolchain(&o, &mut notes);
     let verify_scorer = build_verify_scorer(&o, &mut notes);
+    let oracle_self_test = if o.self_test_oracles {
+        Some(run_oracle_self_test(
+            &suite,
+            &o.clang,
+            verify_scorer.as_ref(),
+            &tmp.path().join("oracle-self-test"),
+        )?)
+    } else {
+        None
+    };
     let driver_version = detect_driver_version(driver);
     let run_id = format!(
         "eval-{}-{}",
@@ -693,14 +731,16 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
     });
 
     println!(
-        "eval: suite={} split={} driver={} ({}) arms={} tasks={} seeds={}",
+        "eval: suite={} split={} driver={} ({}) arms={} tasks={} seeds={} protocol={}{}",
         suite.suite_id,
         suite.split.as_str(),
         driver.as_str(),
         driver_version,
         o.arms.len(),
         suite.tasks.len(),
-        o.seeds
+        o.seeds,
+        o.protocol.as_str(),
+        if o.eager { " eager" } else { "" }
     );
 
     // Optional output directory (never write raw private transcripts inside repo!).
@@ -919,11 +959,23 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         println!("  note: {n}");
     }
 
-    let pass = if gs.is_empty() {
-        arm_aggs.iter().all(|a| a.total > 0)
-    } else {
-        gs.iter().all(|g| g.pass)
-    };
+    let oracle_errors = records
+        .iter()
+        .filter(|r| r.outcome == Outcome::OracleError)
+        .count();
+    if oracle_errors > 0 {
+        let msg = format!(
+            "{oracle_errors} attempt(s) ended in oracle_error: the oracle reached no verdict, so the run cannot pass (see oracle_detail in attempts.jsonl)"
+        );
+        println!("  note: {msg}");
+        notes.push(msg);
+    }
+    let pass = oracle_errors == 0
+        && if gs.is_empty() {
+            arm_aggs.iter().all(|a| a.total > 0)
+        } else {
+            gs.iter().all(|g| g.pass)
+        };
 
     // Write outputs.
     if legacy_json_out && let Some(out_file) = &o.out {
@@ -963,6 +1015,10 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
             arm_versions,
             notes,
             slice,
+            protocol: o.protocol,
+            eager: o.eager,
+            oracle_self_test,
+            driver_overrides: driver_overrides(driver),
         };
         let (receipt_sha, prompt_bundle_sha) = write_report_bundle(
             out_dir,
@@ -1144,7 +1200,7 @@ fn execute_attempt(
         extra_env: &extra_env,
     };
 
-    let manifest = if arm_spec.script.is_empty() {
+    let mut manifest = if arm_spec.script.is_empty() {
         ArmManifest::synthetic(&arm_spec.arm, task.prompt.clone())
     } else {
         match run_arm_setup(
@@ -1175,6 +1231,9 @@ fn execute_attempt(
             }
         }
     };
+    // Protocol v2 discloses the budget in the runtime prompt; the template (and its
+    // recorded hash) is untouched.
+    manifest.prompt = protocol_prompt(o.protocol, &manifest.prompt, budget);
 
     prompt_template_sha256s
         .entry(arm_spec.arm.as_str().to_string())
@@ -1196,21 +1255,33 @@ fn execute_attempt(
     let sampler = RssSampler::start(backend_pids, *effective_pinned_cpu, track_driver);
     let register_driver = |pid: u32| sampler.add_descendant_root(pid);
     let on_spawn: Option<&(dyn Fn(u32) + Sync)> = track_driver.then_some(&register_driver);
-    let mut driver_run = run_driver(
-        driver, &manifest, budget, &run_dir, &task.id, seed, replay_dir, on_spawn,
-    )?;
+    // One driver session, plus the Protocol v2 forced final-answer turn when it ended at
+    // its turn cap without an answer.
+    let session = |manifest: &ArmManifest, dir: &Path, id: &str| -> Result<DriverRun> {
+        let run = run_driver(
+            driver, manifest, budget, dir, id, seed, replay_dir, on_spawn,
+        )?;
+        if needs_forced_final(o.protocol, driver, &run, budget) {
+            run_forced_final_answer(driver, manifest, budget, dir, run, on_spawn)
+        } else {
+            Ok(run)
+        }
+    };
+    let mut driver_run = session(&manifest, &run_dir, &task.id)?;
 
     let backend_healthy = stack_opt.as_mut().map(LyseStack::health).unwrap_or(true);
     let sample_sha_after = file_sha256(&binary_path);
     let sample_intact = sample_sha_before == sample_sha_after;
 
-    // Optional Axis 4b Session-2 transfer run on `v2`.
-    let mut transfer_obs: Option<TransferObs> = None;
+    // Optional Axis 4b Session-2 transfer run on `v2`. Session 1 is kept in `s1_run`;
+    // `driver_run` becomes Session 2, the scored session.
+    let mut s1_run: Option<DriverRun> = None;
+    let mut s2_setup_failure: Option<String> = None;
+    let mut transfer_cli: Option<TransferReport> = None;
+    let mut transfer_audit = TransferAudit::default();
     if task.kind == TaskKind::TransferV1V2
         && let Some(v2_bin) = &binary_v2_path
     {
-        let s1_tokens = driver_run.parsed.usage.charged(budget.max_tokens);
-        let s1_ms = driver_run.task_ms;
         // Session 2 runs in `work-v2/`; a driver sandboxed to its working directory
         // can read the notes only from there. `work/` keeps a copy for the record.
         let s2_run_dir = attempt_dir.join("work-v2");
@@ -1225,14 +1296,31 @@ fn execute_attempt(
         let mut s2_extra = extra_env.clone();
         s2_extra.push(("LYSE_EVAL_NOTES".into(), notes_file.display().to_string()));
         let mut v2_slice: Option<String> = None;
-        if let (Some(st), Some(prev_ws)) = (stack_opt.as_mut(), v1_ws.as_deref())
-            && let Ok((v2_ws, _)) = st.open(v2_bin, Duration::from_millis(budget.setup_ms_max))
-        {
-            let _ = st.transfer_claims(prev_ws, &v2_ws, Duration::from_secs(30));
-            v2_slice = Some(v2_ws.clone());
-            s2_extra.retain(|(k, _)| k != "LYSE_WS");
-            s2_extra.push(("LYSE_WS".into(), v2_ws));
-            s2_extra.push(("LYSE_EVAL_PREV_WS".into(), prev_ws.to_string()));
+        if let (Some(st), Some(prev_ws)) = (stack_opt.as_mut(), v1_ws.as_deref()) {
+            match st.open(v2_bin, Duration::from_millis(budget.setup_ms_max)) {
+                Ok((v2_ws, open_ms)) => {
+                    setup_ms = setup_ms.saturating_add(open_ms);
+                    let report = TransferReport::new(
+                        prev_ws,
+                        &v2_ws,
+                        st.transfer_claims(prev_ws, &v2_ws, Duration::from_secs(30)),
+                    );
+                    // Session 2 reads the transfer summary and the v1 workspace id from
+                    // its own directory and environment (`lyse --ws $LYSE_EVAL_PREV_WS ...`).
+                    let xfer_file = s2_run_dir.join("session1_transfer.txt");
+                    fs::write(&xfer_file, &report.text)?;
+                    let _ = fs::write(run_dir.join("session1_transfer.txt"), &report.text);
+                    s2_extra.retain(|(k, _)| k != "LYSE_WS");
+                    s2_extra.push(("LYSE_WS".into(), v2_ws.clone()));
+                    s2_extra.push(("LYSE_EVAL_PREV_WS".into(), prev_ws.to_string()));
+                    s2_extra.push(("LYSE_EVAL_TRANSFER".into(), xfer_file.display().to_string()));
+                    transfer_cli = Some(report);
+                    v2_slice = Some(v2_ws);
+                }
+                Err(e) => {
+                    s2_setup_failure = Some(format!("Session 2: LyseStack open of v2 failed: {e}"));
+                }
+            }
         }
 
         let s2_tj = task
@@ -1249,67 +1337,69 @@ fn execute_attempt(
             task_json_bytes: s2_tj.as_bytes(),
             extra_env: &s2_extra,
         };
-        let s2_manifest = if arm_spec.script.is_empty() {
-            manifest.clone()
+        // Session 2 never falls back to the Session-1 manifest: grading v1 as v2 would
+        // score the wrong binary.
+        let s2_manifest = if s2_setup_failure.is_some() {
+            None
+        } else if arm_spec.script.is_empty() {
+            Some(manifest.clone())
         } else {
-            run_arm_setup(
+            match run_arm_setup(
                 &arm_spec.script,
                 &s2_inv,
                 Duration::from_millis(budget.setup_ms_max),
-            )
-            .map(|(m, _)| m)
-            .unwrap_or_else(|_| manifest.clone())
+            ) {
+                Ok((mut m, s2_setup_ms)) => {
+                    setup_ms = setup_ms.saturating_add(s2_setup_ms);
+                    m.prompt = protocol_prompt(o.protocol, &m.prompt, budget);
+                    Some(m)
+                }
+                Err(e) => {
+                    s2_setup_failure = Some(format!("Session 2: arm setup on v2 failed: {e}"));
+                    None
+                }
+            }
         };
-        for &pid in &s2_manifest.backend_pgids {
-            sampler.add_inclusive_root(pid);
+        if let Some(s2_manifest) = s2_manifest {
+            for &pid in &s2_manifest.backend_pgids {
+                sampler.add_inclusive_root(pid);
+            }
+            let s2_run = session(&s2_manifest, &s2_run_dir, &format!("{}-v2", task.id));
+            if !arm_spec.script.is_empty() {
+                run_arm_teardown(&arm_spec.script, &s2_inv, &s2_manifest.backend_pgids);
+            }
+            s1_run = Some(std::mem::replace(&mut driver_run, s2_run?));
+            transfer_audit = match transfer_reference_source(task) {
+                Ok(v2_src) => audit_transferred_claims(
+                    &o.clang,
+                    &oracle_dir,
+                    stack_opt.as_ref().map(|s| s.cfg.state_dir.as_path()),
+                    v2_slice.as_deref(),
+                    &transfer_target(task, v2_bin),
+                    &task.function,
+                    task.arity,
+                    v2_src.as_deref(),
+                ),
+                Err(e) => TransferAudit {
+                    oracle_error: Some(e.to_string()),
+                    ..TransferAudit::default()
+                },
+            };
+        } else {
+            s1_run = Some(driver_run.clone());
         }
-        let s2_run = run_driver(
-            driver,
-            &s2_manifest,
-            budget,
-            &s2_run_dir,
-            &format!("{}-v2", task.id),
-            seed,
-            replay_dir,
-            on_spawn,
-        )?;
-        if !arm_spec.script.is_empty() {
-            run_arm_teardown(&arm_spec.script, &s2_inv, &s2_manifest.backend_pgids);
-        }
-
-        let s2_tokens = s2_run.parsed.usage.charged(budget.max_tokens);
-        let s2_ms = s2_run.task_ms;
-        let (transferred, wrong) = audit_transferred_claims(
-            &o.clang,
-            &oracle_dir,
-            stack_opt.as_ref().map(|s| s.cfg.state_dir.as_path()),
-            v2_slice.as_deref(),
-            &task.function,
-            task.arity,
-            (!task.expected.is_empty()).then_some(task.expected.as_str()),
-        );
-        let tok_sav =
-            (s1_tokens > 0).then(|| (s1_tokens as f64 - s2_tokens as f64) / s1_tokens as f64);
-        let time_sav = (s1_ms > 0).then(|| (s1_ms as f64 - s2_ms as f64) / s1_ms as f64);
-        transfer_obs = Some(TransferObs {
-            session1_tokens: s1_tokens,
-            session2_warm_tokens: s2_tokens,
-            session2_cold_tokens: None,
-            session1_ms: s1_ms,
-            session2_warm_ms: s2_ms,
-            session2_cold_ms: None,
-            transferred_claims: transferred,
-            wrong_transfers: wrong,
-            token_savings_ratio: tok_sav,
-            time_savings_ratio: time_sav,
-        });
-        driver_run = s2_run;
     }
+    let s2_ran = s1_run.is_some() && s2_setup_failure.is_none();
     // Peak RSS and CPU over the driver session(s), including Session 2 of a transfer task.
     let rss_sample: RssSample = sampler.stop();
 
     // Scrub transcript and write gzipped copy (NEVER inside repo for Split::Private!).
-    let scrubbed = scrub_transcript(&driver_run.raw_stream, &run_dir);
+    // A transfer attempt records Session 1 followed by Session 2.
+    let raw_stream = match &s1_run {
+        Some(s1) if s2_ran => format!("{}\n{}", s1.raw_stream.trim_end(), driver_run.raw_stream),
+        _ => driver_run.raw_stream.clone(),
+    };
+    let scrubbed = scrub_transcript(&raw_stream, &run_dir);
     let transcript_sha256 = sha256_hex(scrubbed.as_bytes());
     let transcript_path = if let Some(bdir) = bundle_dir {
         let inside_repo = is_inside_dir(bdir, repo);
@@ -1332,12 +1422,12 @@ fn execute_attempt(
         None
     };
 
-    // Attach calibrated catalog tokens.
-    let mut usage = driver_run.parsed.usage.clone();
-    usage.catalog = catalog_tokens;
-
     // Classify outcome & run deterministic mechanical oracle.
-    let pre_outcome = classify_pre_oracle_outcome(&driver_run, budget, backend_healthy);
+    let pre_outcome = if s2_setup_failure.is_some() {
+        Some(Outcome::SetupFailed)
+    } else {
+        classify_pre_oracle_outcome(&driver_run, budget, backend_healthy)
+    };
     let (
         outcome,
         solved,
@@ -1348,7 +1438,7 @@ fn execute_attempt(
         fp,
         sec_obs,
         ver_obs,
-        xfer_obs,
+        oracle_xfer_obs,
     ) = if driver == Driver::Print {
         (
             Outcome::NoAnswer,
@@ -1384,7 +1474,9 @@ fn execute_attempt(
         } else {
             None
         };
-        let detail = if pre == Outcome::DriverCrash
+        let detail = if let Some(reason) = &s2_setup_failure {
+            reason.clone()
+        } else if pre == Outcome::DriverCrash
             && let Some(reason) = &driver_run.parsed.failure_reason
         {
             format!("driver outcome: {} ({reason})", pre.as_str())
@@ -1409,7 +1501,7 @@ fn execute_attempt(
             false,
             sec,
             None,
-            transfer_obs,
+            None,
         )
     } else {
         let cx = OracleContext {
@@ -1427,10 +1519,21 @@ fn execute_attempt(
             lyse_state: stack_opt.as_ref().map(|s| s.cfg.state_dir.as_path()),
             lyse_trust_pub: stack_opt.as_ref().map(|s| s.trust_pub.as_path()),
         };
-        let res = evaluate_oracle(&cx)?;
-        let wrong_xfer = transfer_obs.as_ref().is_some_and(|t| t.wrong_transfers > 0);
-        let final_solved = res.solved && !wrong_xfer;
-        let outcome = if final_solved {
+        // An oracle that fails outright (broken ground truth, a missing command) is an
+        // oracle error, never a wrong answer, and never aborts the run.
+        let mut res = evaluate_oracle(&cx).unwrap_or_else(|e| {
+            OracleResult::oracle_error(task.oracle.as_str(), format!("oracle failed: {e}"))
+        });
+        if let Some(e) = &transfer_audit.oracle_error {
+            res = OracleResult::oracle_error(
+                &res.oracle_name,
+                format!("transfer audit has no verdict: {e}"),
+            );
+        }
+        let final_solved = res.solved && !res.oracle_error && transfer_audit.wrong == 0;
+        let outcome = if res.oracle_error {
+            Outcome::OracleError
+        } else if final_solved {
             Outcome::Solved
         } else if res.malformed {
             Outcome::MalformedAnswer
@@ -1442,6 +1545,8 @@ fn execute_attempt(
             final_solved,
             if final_solved {
                 res.score
+            } else if res.oracle_error {
+                0.0
             } else {
                 res.score.min(0.99)
             },
@@ -1451,7 +1556,7 @@ fn execute_attempt(
             res.false_positive,
             res.security,
             res.verify,
-            transfer_obs.or(res.transfer),
+            res.transfer,
         )
     };
 
@@ -1461,23 +1566,90 @@ fn execute_attempt(
     }
     drop(stack_opt);
 
-    // No-zero-cost-failure charging rule!
+    // Cost accounting. The scored session is Session 2 of a transfer task (an imputed
+    // budget-cap charge when its setup failed) and the only session otherwise; Session 1
+    // adds its own cost. No failure is ever zero-cost.
+    let mut scored_usage = if s1_run.is_some() && !s2_ran {
+        Usage::default()
+    } else {
+        driver_run.parsed.usage.clone()
+    };
     if driver != Driver::Print {
-        mark_unreported_failure_usage(&mut usage, outcome);
+        mark_unreported_failure_usage(&mut scored_usage, outcome);
     }
-    let charged_tokens = usage.charged(budget.max_tokens);
-    let within_budget = outcome != Outcome::TokenBudgetExceeded
-        && usage.known
-        && usage.effective_billed_tokens() <= budget.max_tokens;
-    let task_ms = if !usage.known
+    let scored_ms = if !s2_ran && s1_run.is_some() {
+        0
+    } else if !scored_usage.known
         && matches!(
             outcome,
             Outcome::Timeout | Outcome::DriverCrash | Outcome::BackendCrash
-        ) {
+        )
+    {
         budget.wall_ms
     } else {
         driver_run.task_ms
     };
+    let scored_cost = SessionCost::of(&scored_usage, budget.max_tokens);
+    let s2_tokens = scored_usage.charged(budget.max_tokens);
+    let mut usage = scored_usage;
+    let mut task_ms = scored_ms;
+    let mut costs = vec![scored_cost];
+    let (mut turns, mut tool_calls, mut tool_calls_by_name) = if s2_ran || s1_run.is_none() {
+        (
+            driver_run.parsed.turns,
+            driver_run.parsed.tool_calls,
+            driver_run.parsed.tool_calls_by_name.clone(),
+        )
+    } else {
+        (0, 0, BTreeMap::new())
+    };
+    let mut forced_final = driver_run.forced_final && (s2_ran || s1_run.is_none());
+    let mut transfer_obs: Option<TransferObs> = None;
+    if let Some(s1) = &s1_run {
+        let s1_pre = classify_pre_oracle_outcome(s1, budget, true);
+        let mut s1_usage = s1.parsed.usage.clone();
+        if let Some(pre) = s1_pre {
+            mark_unreported_failure_usage(&mut s1_usage, pre);
+        }
+        let s1_cost = SessionCost::of(&s1_usage, budget.max_tokens);
+        let s1_tokens = s1_usage.charged(budget.max_tokens);
+        let s1_ms = s1.task_ms;
+        transfer_obs = Some(TransferObs {
+            session1_tokens: s1_tokens,
+            session2_warm_tokens: s2_tokens,
+            session2_cold_tokens: None,
+            session1_ms: s1_ms,
+            session2_warm_ms: scored_ms,
+            session2_cold_ms: None,
+            transferred_claims: transfer_audit.transferred,
+            wrong_transfers: transfer_audit.wrong,
+            token_savings_ratio: (s2_ran && s1_tokens > 0)
+                .then(|| (s1_tokens as f64 - s2_tokens as f64) / s1_tokens as f64),
+            time_savings_ratio: (s2_ran && s1_ms > 0)
+                .then(|| (s1_ms as f64 - scored_ms as f64) / s1_ms as f64),
+            session1_usage_known: s1_usage.known,
+            session1_outcome: s1_pre.map_or("completed", Outcome::as_str).to_string(),
+            transfer_cli_ok: transfer_cli.as_ref().map(|r| r.ok),
+            transfer_cli_transferred: transfer_cli.as_ref().and_then(|r| r.transferred),
+            audited_target_claims: transfer_audit.audited,
+        });
+        usage = add_usage(&s1_usage, &usage);
+        task_ms = task_ms.saturating_add(s1_ms);
+        costs.push(s1_cost);
+        turns = turns.saturating_add(s1.parsed.turns);
+        tool_calls = tool_calls.saturating_add(s1.parsed.tool_calls);
+        for (name, n) in &s1.parsed.tool_calls_by_name {
+            *tool_calls_by_name.entry(name.clone()).or_default() += n;
+        }
+        forced_final |= s1.forced_final;
+    }
+    usage.catalog = catalog_tokens;
+    let reported_tokens: u64 = costs.iter().map(|c| c.reported).sum();
+    let imputed_cap_charges: u32 = costs.iter().map(|c| c.imputed).sum();
+    let imputed_cap_tokens = u64::from(imputed_cap_charges).saturating_mul(budget.max_tokens);
+    let charged_tokens = reported_tokens.saturating_add(imputed_cap_tokens);
+    let within_budget =
+        outcome != Outcome::TokenBudgetExceeded && costs.iter().all(|c| c.within_budget);
 
     Ok(AttemptRecord {
         run_id: run_id.to_string(),
@@ -1486,12 +1658,14 @@ fn execute_attempt(
         axis: task.axis,
         task_id: task.id.clone(),
         task_kind: task.kind.as_str().to_string(),
+        family: task.family.clone(),
         arm: arm_spec.arm.as_str().to_string(),
         seed,
         order_index,
         model: driver_run
             .parsed
             .model_reported
+            .clone()
             .unwrap_or_else(|| model_label.to_string()),
         driver: driver.as_str().to_string(),
         driver_version: driver_version.to_string(),
@@ -1505,9 +1679,13 @@ fn execute_attempt(
         false_positive: fp,
         usage,
         charged_tokens,
-        turns: driver_run.parsed.turns,
-        tool_calls: driver_run.parsed.tool_calls,
-        tool_calls_by_name: driver_run.parsed.tool_calls_by_name,
+        reported_tokens,
+        imputed_cap_charges,
+        imputed_cap_tokens,
+        forced_final,
+        turns,
+        tool_calls,
+        tool_calls_by_name,
         setup_ms,
         task_ms,
         backend_cpu_ms: rss_sample.backend_cpu_ms,
@@ -1519,9 +1697,208 @@ fn execute_attempt(
         transcript_path,
         security: sec_obs,
         verify: ver_obs,
-        transfer: xfer_obs,
+        transfer: transfer_obs.or(oracle_xfer_obs),
         export_answer: export_answer_for_split(suite.split, driver_run.parsed.final_text),
     })
+}
+
+/// Cost of one driver session under the no-zero-cost-failure rule.
+#[derive(Debug, Clone, Copy)]
+struct SessionCost {
+    /// Tokens the session reported (0 when it reported no usage).
+    reported: u64,
+    /// 1 when the session is charged the budget cap for reporting no usage.
+    imputed: u32,
+    within_budget: bool,
+}
+
+impl SessionCost {
+    fn of(usage: &Usage, cap: u64) -> Self {
+        if usage.known {
+            Self {
+                reported: usage.total_tokens(),
+                imputed: 0,
+                within_budget: usage.effective_billed_tokens() <= cap,
+            }
+        } else {
+            Self {
+                reported: 0,
+                imputed: 1,
+                within_budget: false,
+            }
+        }
+    }
+}
+
+/// Field-wise sum of two sessions' usage; known only when both are.
+fn add_usage(a: &Usage, b: &Usage) -> Usage {
+    Usage {
+        uncached_input: a.uncached_input.saturating_add(b.uncached_input),
+        cache_write_input: a.cache_write_input.saturating_add(b.cache_write_input),
+        cache_read_input: a.cache_read_input.saturating_add(b.cache_read_input),
+        output: a.output.saturating_add(b.output),
+        thinking: a.thinking.saturating_add(b.thinking),
+        catalog: a.catalog.max(b.catalog),
+        known: a.known && b.known,
+    }
+}
+
+/// What `lyse claim transfer --from <v1> --to <v2>` did before Session 2.
+#[derive(Debug, Clone)]
+struct TransferReport {
+    ok: bool,
+    /// `transferred=<n>` of its summary line.
+    transferred: Option<u32>,
+    /// The file Session 2 reads (`session1_transfer.txt`): workspaces, how to inspect
+    /// v1, and the command's own output (summary line and per-function diff lines).
+    text: String,
+}
+
+impl TransferReport {
+    fn new(prev_ws: &str, v2_ws: &str, cap: Result<crate::util::Captured>) -> Self {
+        let (ok, out) = match cap {
+            Ok(c) => (
+                c.ok() && !c.timed_out,
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&c.stdout),
+                    if c.stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n# stderr\n{}", c.stderr_lossy())
+                    }
+                ),
+            ),
+            Err(e) => (false, format!("lyse claim transfer did not run: {e}\n")),
+        };
+        let transferred = parse_transferred_count(&out);
+        let text = format!(
+            "# Session 1 -> Session 2 claim transfer (lyse claim transfer)\n\
+             v1_workspace: {prev_ws}\n\
+             v2_workspace: {v2_ws}\n\
+             transfer_ok: {ok}\n\
+             # Compare v1 and v2 with `lyse diff {prev_ws} {v2_ws}`; inspect v1 with\n\
+             # `lyse --ws {prev_ws} status` and `lyse --ws {prev_ws} view <0xVA>`.\n\
+             # $LYSE_EVAL_PREV_WS names the v1 workspace, $LYSE_WS the v2 one.\n\n{out}"
+        );
+        Self {
+            ok,
+            transferred,
+            text,
+        }
+    }
+}
+
+/// `n` of the first `transferred=<n>` token in `lyse claim transfer` output.
+fn parse_transferred_count(out: &str) -> Option<u32> {
+    out.split_whitespace()
+        .find_map(|t| t.strip_prefix("transferred="))
+        .and_then(|v| v.parse().ok())
+}
+
+/// The target function of a transfer task on v2: its entry VA from the task's
+/// `target_va_v2` / `target_va` field, a `0x` `function`, or the v2 ELF symbol table; its
+/// names from `function` and the comma-separated `target_symbol` aliases.
+fn transfer_target(task: &EvalTask, v2_bin: &Path) -> TransferTarget {
+    let hex = |s: &str| {
+        let s = s.trim();
+        (s.starts_with("0x") || s.starts_with("0X"))
+            .then(|| parse_u64_dec_or_hex(s))
+            .flatten()
+    };
+    let entry_va = ["target_va_v2", "target_va"]
+        .iter()
+        .find_map(|k| {
+            task.extra
+                .get(*k)
+                .and_then(|v| parse_u64_dec_or_hex(v.trim()))
+        })
+        .or_else(|| hex(&task.function))
+        .or_else(|| {
+            fs::read(v2_bin)
+                .ok()
+                .and_then(|b| elf_symbol(&b, &task.function))
+        });
+    let mut names: Vec<String> = Vec::new();
+    if hex(&task.function).is_none() && !task.function.trim().is_empty() {
+        names.push(task.function.trim().to_string());
+    }
+    if let Some(aliases) = task.extra.get("target_symbol") {
+        names.extend(
+            aliases
+                .split(',')
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(String::from),
+        );
+    }
+    TransferTarget { entry_va, names }
+}
+
+/// Run `--self-test-oracles` over the suite and print one line per task; a broken oracle
+/// is an error naming every broken task. Returns the receipt summary line.
+fn run_oracle_self_test(
+    suite: &Suite,
+    clang: &Path,
+    verify_scorer: Option<&VerifyScorer>,
+    dir: &Path,
+) -> Result<String> {
+    println!(
+        "eval: self-testing {} oracle(s) before any model runs",
+        suite.tasks.len()
+    );
+    let rows = selftest::self_test_suite(&suite.tasks, clang, verify_scorer, dir);
+    let mut broken = Vec::new();
+    for r in &rows {
+        let id = display_task_id(suite.split, &r.task_id);
+        // Private details may quote reference material: print them only off the private split.
+        let detail = if suite.split == Split::Private {
+            String::new()
+        } else {
+            format!(" {}", r.detail)
+        };
+        println!(
+            "  self-test {:<8} {:<20} {}{detail}",
+            r.status.as_str(),
+            r.oracle,
+            id
+        );
+        if r.status == selftest::SelfTestStatus::Broken {
+            broken.push(format!("{id} ({}){detail}", r.oracle));
+        }
+    }
+    let ok = rows
+        .iter()
+        .filter(|r| r.status == selftest::SelfTestStatus::Ok)
+        .count();
+    let skipped = rows
+        .iter()
+        .filter(|r| r.status == selftest::SelfTestStatus::Skipped)
+        .count();
+    if !broken.is_empty() {
+        return Err(err(format!(
+            "--self-test-oracles: {} broken oracle(s); fix them before running any model:\n  {}",
+            broken.len(),
+            broken.join("\n  ")
+        )));
+    }
+    Ok(format!(
+        "{ok} ok, {skipped} skipped, 0 broken of {} task(s)",
+        rows.len()
+    ))
+}
+
+/// Driver environment overrides in effect, recorded in `receipt.json`.
+fn driver_overrides(driver: Driver) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    if driver == Driver::Claude {
+        m.insert("LYSE_CLAUDE_BIN".into(), driver::claude_bin());
+        m.insert(
+            "LYSE_CLAUDE_SETTING_SOURCES".into(),
+            driver::claude_setting_sources(),
+        );
+    }
+    m
 }
 
 /// The task id as printed on the console: on the private split only a short hash
@@ -1653,7 +2030,7 @@ fn maybe_start_lyse_stack(
     {
         return Ok(None);
     }
-    let cfg = StackConfig::discover(
+    let mut cfg = StackConfig::discover(
         state_dir.to_path_buf(),
         o.trust_mode,
         o.w_native.as_deref(),
@@ -1664,6 +2041,7 @@ fn maybe_start_lyse_stack(
         o.pin_cpu,
         o.keep,
     )?;
+    cfg.eager = o.eager;
     for (name, path) in cfg.binary_inventory() {
         binary_sha256s
             .entry(name.to_string())
@@ -1695,6 +2073,7 @@ fn setup_failed_record(
         axis: task.axis,
         task_id: task.id.clone(),
         task_kind: task.kind.as_str().to_string(),
+        family: task.family.clone(),
         arm: arm.as_str().to_string(),
         seed,
         order_index,
@@ -1711,6 +2090,10 @@ fn setup_failed_record(
         false_positive: false,
         usage: Usage::default(),
         charged_tokens: budget.max_tokens,
+        reported_tokens: 0,
+        imputed_cap_charges: 1,
+        imputed_cap_tokens: budget.max_tokens,
+        forced_final: false,
         turns: 0,
         tool_calls: 0,
         tool_calls_by_name: BTreeMap::new(),
@@ -1843,9 +2226,12 @@ fn run_legacy_live(mut o: Opts) -> Result<i32> {
                     security: None,
                     verify: None,
                     transfer: None,
+                    oracle_error: false,
                 }
             } else {
-                evaluate_oracle(&cx)?
+                evaluate_oracle(&cx).unwrap_or_else(|e| {
+                    OracleResult::oracle_error(task.oracle.as_str(), format!("oracle failed: {e}"))
+                })
             };
             println!(
                 "  {arm:<9} {:<8} {}  tokens {charged:>6}  latency {latency_ms:>6} ms  [{}] {}",
@@ -1861,6 +2247,7 @@ fn run_legacy_live(mut o: Opts) -> Result<i32> {
                 axis: task.axis,
                 task_id: task.id.clone(),
                 task_kind: task.kind.as_str().into(),
+                family: task.family.clone(),
                 arm: arm.to_string(),
                 seed: 0,
                 order_index: idx as u32,
@@ -1869,6 +2256,8 @@ fn run_legacy_live(mut o: Opts) -> Result<i32> {
                 driver_version: "1".into(),
                 outcome: if cap.timed_out {
                     Outcome::Timeout
+                } else if res.oracle_error {
+                    Outcome::OracleError
                 } else if res.solved {
                     Outcome::Solved
                 } else {
@@ -1881,6 +2270,10 @@ fn run_legacy_live(mut o: Opts) -> Result<i32> {
                 oracle_detail: res.detail,
                 is_negative_decoy: false,
                 false_positive: false,
+                reported_tokens: if usage.known { usage.total_tokens() } else { 0 },
+                imputed_cap_charges: u32::from(!usage.known),
+                imputed_cap_tokens: if usage.known { 0 } else { o.max_tokens },
+                forced_final: false,
                 usage,
                 charged_tokens: charged,
                 turns: 1,
@@ -2020,7 +2413,6 @@ mod tests {
             let (ok, d) = vs
                 .score_src(
                     &dir.path().join(&t.id).join("truth"),
-                    "test",
                     &t.id,
                     &t.function,
                     t.arity,
@@ -2040,7 +2432,6 @@ mod tests {
             let (ok, d) = vs
                 .score_src(
                     &dir.path().join(&t.id).join("mutant"),
-                    "test",
                     &t.id,
                     &t.function,
                     t.arity,
@@ -2054,6 +2445,347 @@ mod tests {
                 assert_eq!(ok, Some(false), "{} has no calls: {d}", t.id);
             }
         }
+    }
+
+    fn host_clang() -> Option<PathBuf> {
+        if Path::new("/usr/bin/clang").exists() {
+            Some(PathBuf::from("/usr/bin/clang"))
+        } else {
+            which("clang")
+        }
+    }
+
+    fn hard_tier3_mirror_tasks() -> Vec<EvalTask> {
+        load_suite(&repo_root().join("tests/eval/suites/hard-tier3-mirror.toml"))
+            .unwrap()
+            .tasks
+    }
+
+    /// Every hard-tier3-mirror task passes its own oracle on its reference answer and
+    /// fails it on its mutant (the `--self-test-oracles` check), including the hostile
+    /// task, whose clean reference greps for `func ` and whose mutant runs `nc`.
+    #[test]
+    fn hard_tier3_mirror_references_pass_their_oracle_and_mutants_fail() {
+        let Some(clang) = host_clang() else {
+            return;
+        };
+        let dir = TempDir::new("eval-mirror-selftest").unwrap();
+        let tasks = hard_tier3_mirror_tasks();
+        let rows = selftest::self_test_suite(&tasks, &clang, None, dir.path());
+        assert_eq!(rows.len(), 5);
+        for r in &rows {
+            assert_eq!(
+                r.status,
+                selftest::SelfTestStatus::Ok,
+                "{} ({}): {}",
+                r.task_id,
+                r.oracle,
+                r.detail
+            );
+        }
+        // The stale v1 helper is the mutant of the transfer task: answering with v1 fails.
+        let xfer = tasks
+            .iter()
+            .find(|t| t.id == "mirror-merkle-transfer")
+            .unwrap();
+        let v1 =
+            fs::read_to_string(repo_root().join("tests/eval/hard_tier3_mirror/src/merkle_v1.c"))
+                .unwrap();
+        assert!(v1.contains(&xfer.extra["mutant_to"]));
+        // Every C reference also rejects the generic XOR-1 wrapper mutant.
+        for t in tasks
+            .iter()
+            .filter(|t| oracle::expected_is_c_source(&t.expected))
+        {
+            let m = selftest::xor_mutant(&t.expected, &t.function, t.arity).unwrap();
+            let (ok, d) = reference_score_src(
+                &clang,
+                &dir.path().join(&t.id).join("xor"),
+                &t.function,
+                t.arity,
+                &t.expected,
+                &m,
+            )
+            .unwrap();
+            assert!(!ok, "{}: XOR mutant passed: {d}", t.id);
+        }
+    }
+
+    /// The same ground truth through `w-verify` over x86-64 ELFs: no reference fails and
+    /// no mutant passes.
+    #[test]
+    #[ignore = "needs `just eval-build` (w-verify, w-native), SLEIGH specs, and an x86-64 clang + ld.lld"]
+    fn hard_tier3_mirror_references_pass_w_verify_and_mutants_fail() {
+        let clang = stack::discover_verify_clang(None).unwrap().path;
+        let lld = stack::discover_lld(None, &clang).unwrap();
+        let w_verify = stack::discover_eval_bin(None, "LYSE_W_VERIFY", "w-verify").unwrap();
+        let w_native = stack::discover_eval_bin(None, "LYSE_W_NATIVE", "w-native").unwrap();
+        let sleigh = stack::discover_sleigh_dir(None).unwrap();
+        let vs = VerifyScorer::new(w_verify, w_native, sleigh, clang, lld);
+        let dir = TempDir::new("eval-mirror-wv").unwrap();
+        for t in hard_tier3_mirror_tasks()
+            .into_iter()
+            .filter(|t| oracle::expected_is_c_source(&t.expected))
+        {
+            let (ok, d) = vs
+                .score_src(
+                    &dir.path().join(&t.id).join("truth"),
+                    &t.id,
+                    &t.function,
+                    t.arity,
+                    &t.expected,
+                    &t.expected,
+                )
+                .unwrap();
+            eprintln!("{} truth: {d}", t.id);
+            assert_ne!(ok, Some(false), "{}: {d}", t.id);
+            let mutant = t
+                .expected
+                .replacen(&t.extra["mutant_from"], &t.extra["mutant_to"], 1);
+            let (ok, d) = vs
+                .score_src(
+                    &dir.path().join(&t.id).join("mutant"),
+                    &t.id,
+                    &t.function,
+                    t.arity,
+                    &t.expected,
+                    &mutant,
+                )
+                .unwrap();
+            eprintln!("{} mutant: {d}", t.id);
+            assert_ne!(ok, Some(true), "{}: mutant passed: {d}", t.id);
+        }
+    }
+
+    /// `--self-test-oracles` stops the run before any model when a reference does not
+    /// pass its own oracle.
+    #[test]
+    fn self_test_oracles_fails_fast_on_a_broken_oracle() {
+        let Some(clang) = host_clang() else {
+            return;
+        };
+        let dir = TempDir::new("eval-selftest-broken").unwrap();
+        let suite = dir.path().join("broken.toml");
+        fs::write(
+            &suite,
+            "schema_version = 1\nsuite_id = \"broken\"\nsplit = \"dev\"\n\n\
+             [[task]]\nid = \"ok-task\"\naxis = \"accuracy\"\nkind = \"reconstruct-fn\"\nfamily = \"a\"\n\
+             binary = \"builtin:add-xor\"\nisa = \"native\"\nfunction = \"add_xor\"\narity = 2\n\
+             prompt = \"p\"\noracle = \"reconstruct-equiv\"\n\
+             expected = \"uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 51; }\"\n\n\
+             [[task]]\nid = \"broken-task\"\naxis = \"accuracy\"\nkind = \"reconstruct-fn\"\nfamily = \"b\"\n\
+             binary = \"builtin:add-xor\"\nisa = \"native\"\nfunction = \"add_xor\"\narity = 2\n\
+             prompt = \"p\"\noracle = \"reconstruct-equiv\"\n\
+             expected = \"uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ ; }\"\n\n\
+             [[task]]\nid = \"weak-task\"\naxis = \"accuracy\"\nkind = \"locate\"\nfamily = \"c\"\n\
+             binary = \"builtin:add-xor\"\nisa = \"native\"\nprompt = \"p\"\noracle = \"exact-va-set\"\n\
+             expected = \"0x1000, nope\"\n",
+        )
+        .unwrap();
+        let rows = selftest::self_test_suite(
+            &load_suite(&suite).unwrap().tasks,
+            &clang,
+            None,
+            &dir.path().join("st"),
+        );
+        let status: Vec<_> = rows.iter().map(|r| r.status).collect();
+        assert_eq!(
+            status,
+            [
+                selftest::SelfTestStatus::Ok,
+                selftest::SelfTestStatus::Broken,
+                selftest::SelfTestStatus::Broken
+            ]
+        );
+        let raw_args = vec![
+            "--driver".into(),
+            "replay".into(),
+            "--suite".into(),
+            suite.display().to_string(),
+            "--self-test-oracles".into(),
+            "--clang".into(),
+            clang.display().to_string(),
+        ];
+        let e = cmd_eval(&mut lexopt::Parser::from_args(raw_args)).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("2 broken oracle(s)"), "{msg}");
+        assert!(
+            msg.contains("broken-task") && msg.contains("weak-task"),
+            "{msg}"
+        );
+        assert!(!msg.contains("ok-task"), "{msg}");
+    }
+
+    /// A Session-2 setup failure is a `setup_failed` attempt that still accounts for
+    /// Session 1: it is never graded on the Session-1 manifest (v1 graded as v2).
+    #[test]
+    fn transfer_session2_setup_failure_is_setup_failed_with_both_sessions_charged() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(clang) = host_clang() else {
+            return;
+        };
+        let dir = TempDir::new("eval-xfer-s2-fail").unwrap();
+        let script = dir.path().join("arm.sh");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = "setup" ]; then
+  if [ -n "${LYSE_EVAL_NOTES:-}" ]; then
+    echo "v2 setup exploded" >&2
+    exit 3
+  fi
+  printf '{"arm":"plain-cli","tool_mode":"cli","path_prepend":[],"allowed_tools":[],"mcp_config":null,"prompt":"go","prompt_template_sha256":"abc","backend_pgids":[],"env":{},"versions":{}}\n'
+fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let suite = dir.path().join("xfer.toml");
+        fs::write(
+            &suite,
+            "schema_version = 1\nsuite_id = \"xfer\"\nsplit = \"dev\"\n\n\
+             [[task]]\nid = \"xfer-task\"\naxis = \"transfer\"\nkind = \"transfer-v1v2\"\nfamily = \"x\"\n\
+             binary = \"builtin:add-xor\"\nbinary_v2 = \"builtin:rotl13\"\nisa = \"native\"\n\
+             function = \"rotl13\"\narity = 1\nprompt = \"p\"\noracle = \"transfer-check\"\n\
+             expected = \"uint64_t rotl13(uint64_t a) { return (a << 13) | (a >> 51); }\"\n",
+        )
+        .unwrap();
+        let out = dir.path().join("out");
+        let raw_args = vec![
+            "--driver".into(),
+            "replay".into(),
+            "--suite".into(),
+            suite.display().to_string(),
+            "--arm".into(),
+            format!("plain-cli={}", script.display()),
+            "--clang".into(),
+            clang.display().to_string(),
+            "--max-tokens".into(),
+            "1000".into(),
+            "--out".into(),
+            out.display().to_string(),
+        ];
+        let _ = cmd_eval(&mut lexopt::Parser::from_args(raw_args)).unwrap();
+        let jsonl = fs::read_to_string(out.join("attempts.jsonl")).unwrap();
+        let rec = parse_json(jsonl.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            rec.get("outcome").and_then(json::JsonValue::as_str),
+            Some("setup_failed")
+        );
+        let detail = rec
+            .get("oracle_detail")
+            .and_then(json::JsonValue::as_str)
+            .unwrap();
+        assert!(
+            detail.contains("Session 2") && detail.contains("v2"),
+            "{detail}"
+        );
+        // The failed Session 2 is charged the cap on top of whatever Session 1 cost.
+        let n = |v: &json::JsonValue, k: &str| v.get(k).and_then(json::JsonValue::as_u64).unwrap();
+        let imputed = n(&rec, "imputed_cap_charges");
+        assert!(imputed >= 1);
+        assert_eq!(
+            n(&rec, "charged_tokens"),
+            n(&rec, "reported_tokens") + 1000 * imputed
+        );
+        let xfer = rec.get("transfer").unwrap();
+        assert_eq!(n(xfer, "session2_warm_tokens"), 1000);
+        assert_eq!(n(xfer, "total_tokens"), n(&rec, "charged_tokens"));
+        assert!(matches!(
+            xfer.get("token_savings_ratio"),
+            Some(json::JsonValue::Null)
+        ));
+        let summary = parse_json(&fs::read_to_string(out.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(
+            summary
+                .get_path(&["arms", "plain-cli", "outcomes", "setup_failed"])
+                .and_then(json::JsonValue::as_u64),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn protocol_eager_and_self_test_flags_parse() {
+        let e = cmd_eval(&mut lexopt::Parser::from_args(["--protocol", "v3"])).unwrap_err();
+        assert!(e.to_string().contains("expected v1 or v2"), "{e}");
+        let Some(clang) = host_clang() else {
+            return;
+        };
+        let args = [
+            "--driver",
+            "replay",
+            "--task",
+            "add-xor",
+            "--protocol",
+            "v2",
+            "--eager",
+            "--clang",
+        ]
+        .map(String::from)
+        .into_iter()
+        .chain([clang.display().to_string()]);
+        assert!(cmd_eval(&mut lexopt::Parser::from_args(args)).is_ok());
+    }
+
+    #[test]
+    fn transfer_target_and_transfer_summary_parsing() {
+        let mut t = EvalTask {
+            id: "x".into(),
+            axis: suite::Axis::Transfer,
+            kind: TaskKind::TransferV1V2,
+            family: "x".into(),
+            binary: String::new(),
+            binary_v2: String::new(),
+            isa: "x86_64".into(),
+            function: "mk_changed".into(),
+            arity: 2,
+            signature: String::new(),
+            prompt: String::new(),
+            oracle: suite::OracleKind::TransferCheck,
+            expected: String::new(),
+            source_date: String::new(),
+            provenance: String::new(),
+            extra: BTreeMap::new(),
+        };
+        let none = Path::new("/nonexistent/v2");
+        assert_eq!(
+            transfer_target(&t, none),
+            TransferTarget {
+                entry_va: None,
+                names: vec!["mk_changed".into()]
+            }
+        );
+        t.extra.insert("target_va_v2".into(), "0x401300".into());
+        t.extra
+            .insert("target_symbol".into(), "mk_h2, helper2".into());
+        assert_eq!(
+            transfer_target(&t, none),
+            TransferTarget {
+                entry_va: Some(0x401300),
+                names: vec!["mk_changed".into(), "mk_h2".into(), "helper2".into()]
+            }
+        );
+        t.extra.clear();
+        t.function = "0x401200".into();
+        assert_eq!(
+            transfer_target(&t, none),
+            TransferTarget {
+                entry_va: Some(0x401200),
+                names: Vec::new()
+            }
+        );
+        assert_eq!(
+            parse_transferred_count(
+                "transfer from=aa to=bb dry_run=false matched_fns=4 transferred=3 downgraded_verified=0"
+            ),
+            Some(3)
+        );
+        assert_eq!(parse_transferred_count("error"), None);
+        let r = TransferReport::new("v1ws", "v2ws", Err(err("no lyse")));
+        assert!(!r.ok && r.transferred.is_none());
+        assert!(r.text.contains("v1_workspace: v1ws") && r.text.contains("lyse --ws v1ws status"));
+        assert!(r.text.contains("lyse diff v1ws v2ws"));
     }
 
     /// `build_verify_scorer` finds `w-verify` the way the live stack does: the
@@ -2180,7 +2912,30 @@ mod tests {
                 .and_then(json::JsonValue::as_str)
                 .is_some()
         );
+        assert_eq!(
+            receipt.get("protocol").and_then(json::JsonValue::as_str),
+            Some("v1")
+        );
+        for arm in DEFAULT_ARMS {
+            let a = summary.get_path(&["arms", arm]).unwrap();
+            assert_eq!(
+                a.get_path(&["outcomes", "passed"])
+                    .and_then(json::JsonValue::as_u64),
+                a.get("solved").and_then(json::JsonValue::as_u64),
+                "{arm}"
+            );
+            for key in [
+                "reported_tokens_total",
+                "imputed_cap_charge_count",
+                "imputed_cap_charge_tokens",
+                "solved_within_budget",
+            ] {
+                assert!(a.get(key).is_some(), "{arm}: no {key}");
+            }
+            assert!(a.get_path(&["solved_among_non_refused", "rate"]).is_some());
+        }
         let scorecard = fs::read_to_string(out_dir.join("scorecard.md")).unwrap();
+        assert!(scorecard.contains("### Outcome Histogram"));
         assert!(scorecard.contains("Axis 1:"));
         assert!(scorecard.contains("Axis 2:"));
         assert!(scorecard.contains("Axis 3:"));

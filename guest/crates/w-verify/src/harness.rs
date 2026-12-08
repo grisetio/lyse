@@ -8,7 +8,7 @@
 //! five observable classes, aggregates target basic-block coverage, and emits stingy
 //! `FailFeedback` on divergence.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter};
 use std::os::fd::FromRawFd;
@@ -163,17 +163,38 @@ fn compare_traces(target: &CaseTrace, cand: &CaseTrace) -> CaseOutcome {
         CaseExecStatus::BudgetExhausted { .. } => {
             return CaseOutcome::Inconclusive(InconclusiveReason::BudgetExhausted);
         }
-        CaseExecStatus::Fault { kind: tk, pc } => match cand.status {
+        CaseExecStatus::Fault { .. } | CaseExecStatus::Ok => {}
+    }
+
+    // An emulator limit on the candidate side proves no divergence either way, so it is
+    // inconclusive, never a `Fail` (and never a `Pass`).
+    match cand.status {
+        CaseExecStatus::FpSimd { .. } => {
+            return CaseOutcome::Inconclusive(InconclusiveReason::FpSimd);
+        }
+        CaseExecStatus::UnsupportedInsn { .. } => {
+            return CaseOutcome::Inconclusive(InconclusiveReason::UnsupportedInsn);
+        }
+        CaseExecStatus::BudgetExhausted { .. } => {
+            return CaseOutcome::Inconclusive(InconclusiveReason::BudgetExhausted);
+        }
+        CaseExecStatus::Ok
+        | CaseExecStatus::Fault { .. }
+        | CaseExecStatus::UnstubbedCall { .. } => {}
+    }
+
+    if let CaseExecStatus::Fault { kind: tk, pc } = target.status {
+        return match cand.status {
             CaseExecStatus::Fault { kind: ck, .. } if tk == ck => {
                 // Both faulted with the same fault class; still verify stub call sequence.
                 if target.stub_calls != cand.stub_calls {
-                    return CaseOutcome::Diverged(ObservableKind::StubCallSeq, pc);
+                    CaseOutcome::Diverged(ObservableKind::StubCallSeq, pc)
+                } else {
+                    CaseOutcome::Matched
                 }
-                return CaseOutcome::Matched;
             }
-            _ => return CaseOutcome::Diverged(ObservableKind::Fault, pc),
-        },
-        CaseExecStatus::Ok => {}
+            _ => CaseOutcome::Diverged(ObservableKind::Fault, pc),
+        };
     }
 
     // Target succeeded; check candidate status.
@@ -623,35 +644,248 @@ fn build_boundary_cases(domain: &[InputParamDomain]) -> Vec<CaseInput> {
         .collect()
 }
 
+/// Executes one concrete case on both emulators and returns `(target, candidate)` traces.
+trait PairRunner {
+    fn run_pair(&mut self, input: &CaseInput) -> io::Result<(CaseTrace, CaseTrace)>;
+}
+
+impl PairRunner for DualEmuPipes {
+    fn run_pair(&mut self, input: &CaseInput) -> io::Result<(CaseTrace, CaseTrace)> {
+        DualEmuPipes::run_pair(self, input)
+    }
+}
+
+/// Maximum number of stacked mutations applied to one corpus entry.
+const MAX_STACKED_MUTATIONS: u64 = 4;
+
+/// Maximum retained coverage-increasing corpus entries.
+const MAX_CORPUS: usize = 256;
+
+/// Maximum queued deterministic dictionary cases.
+const MAX_DICT_QUEUE: usize = 8192;
+
+/// Coverage-guided greybox mutator (INV-2B-5).
+///
+/// Mutates corpus inputs that reached new target blocks, splicing in immediates and
+/// switch bounds of the root function so magic-constant comparisons and jump-table
+/// cases are reached without blind sampling. Every produced value stays inside the
+/// claim's declared parameter domain.
+struct Mutator<'a> {
+    domain: &'a [InputParamDomain],
+    /// Per parameter: dictionary values (as ABI bit patterns) inside that parameter's domain.
+    int_dict: Vec<Vec<u64>>,
+    /// Raw dictionary for buffer splicing.
+    dict: &'a [u64],
+}
+
+impl<'a> Mutator<'a> {
+    fn new(domain: &'a [InputParamDomain], dict: &'a [u64]) -> Self {
+        let int_dict = domain
+            .iter()
+            .map(|dom| {
+                let mut vals: Vec<u64> = dict
+                    .iter()
+                    .flat_map(|&v| sign_extended_variants(v))
+                    .filter(|&v| int_in_domain(dom, v))
+                    .collect();
+                vals.sort_unstable();
+                vals.dedup();
+                vals
+            })
+            .collect();
+        Self {
+            domain,
+            int_dict,
+            dict,
+        }
+    }
+
+    /// Deterministic dictionary stage (AFL-style): `parent` with each integer
+    /// parameter replaced in turn by every in-domain dictionary value.
+    fn dictionary_variants(&self, parent: &CaseInput) -> impl Iterator<Item = CaseInput> + '_ {
+        let parent = parent.clone();
+        (0..self.int_dict.len().min(parent.params.len())).flat_map(move |i| {
+            let parent = parent.clone();
+            self.int_dict[i].iter().filter_map(move |&v| {
+                if parent.params[i] == ConcreteParam::Int(v) {
+                    return None;
+                }
+                let mut child = parent.clone();
+                child.params[i] = ConcreteParam::Int(v);
+                Some(child)
+            })
+        })
+    }
+
+    fn mutate(&self, rng: &mut impl Rng, parent: &CaseInput) -> CaseInput {
+        let mut child = parent.clone();
+        if self.domain.is_empty() || child.params.len() != self.domain.len() {
+            return child;
+        }
+        let rounds = 1 + rng.next_u64() % MAX_STACKED_MUTATIONS;
+        for _ in 0..rounds {
+            let i = (rng.next_u64() % self.domain.len() as u64) as usize;
+            let dom = &self.domain[i];
+            let param = &mut child.params[i];
+            match dom.param_type {
+                DomainParamType::PtrConstBuf | DomainParamType::PtrMutBuf => {
+                    self.mutate_buf(rng, dom, param);
+                }
+                _ => self.mutate_int(rng, i, dom, param),
+            }
+        }
+        child
+    }
+
+    fn mutate_int(
+        &self,
+        rng: &mut impl Rng,
+        i: usize,
+        dom: &InputParamDomain,
+        param: &mut ConcreteParam,
+    ) {
+        let ConcreteParam::Int(cur) = *param else {
+            *param = default_param_value(dom);
+            return;
+        };
+        let dict = &self.int_dict[i];
+        let next = match rng.next_u64() % 5 {
+            0 | 1 if !dict.is_empty() => dict[(rng.next_u64() % dict.len() as u64) as usize],
+            0..=2 => cur ^ (1u64 << (rng.next_u64() % 64)),
+            // Fresh value of a random bit width.
+            3 => rng.next_u64() >> (rng.next_u64() % 64),
+            _ => {
+                let delta = 1 + rng.next_u64() % 16;
+                if rng.next_u64() & 1 == 0 {
+                    cur.wrapping_add(delta)
+                } else {
+                    cur.wrapping_sub(delta)
+                }
+            }
+        };
+        if int_in_domain(dom, next) {
+            *param = ConcreteParam::Int(next);
+        }
+    }
+
+    fn mutate_buf(&self, rng: &mut impl Rng, dom: &InputParamDomain, param: &mut ConcreteParam) {
+        let min_len = dom.min_val.clamp(0, 4096) as usize;
+        let max_len = dom.max_val.clamp(min_len as i64, 4096) as usize;
+        let ConcreteParam::Buf(slot) = param else {
+            *param = default_param_value(dom);
+            return;
+        };
+        let Some(buf) = slot else {
+            *slot = Some(vec![0u8; min_len]);
+            return;
+        };
+        match rng.next_u64() % 5 {
+            0 if dom.allow_null && rng.next_u64().is_multiple_of(8) => *slot = None,
+            0 | 1 => {
+                // Resize within the declared length domain.
+                let span = (max_len - min_len) as u64 + 1;
+                let len = min_len + (rng.next_u64() % span) as usize;
+                buf.resize(len, 0);
+            }
+            2 if !self.dict.is_empty() && !buf.is_empty() => {
+                // Splice a dictionary value little-endian at a random offset.
+                let v = self.dict[(rng.next_u64() % self.dict.len() as u64) as usize];
+                let width = 1usize << (rng.next_u64() % 4);
+                let width = width.min(buf.len());
+                let off = (rng.next_u64() % (buf.len() - width + 1) as u64) as usize;
+                buf[off..off + width].copy_from_slice(&v.to_le_bytes()[..width]);
+            }
+            _ if !buf.is_empty() => {
+                let off = (rng.next_u64() % buf.len() as u64) as usize;
+                if rng.next_u64() & 1 == 0 {
+                    buf[off] ^= 1 << (rng.next_u64() % 8);
+                } else {
+                    buf[off] = rng.next_u64() as u8;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A dictionary immediate plus its 8/16/32-bit sign extensions, so a decoded
+/// `cmp w0, #-5` or `cmp eax, 0xfffffffb` also matches signed parameters.
+fn sign_extended_variants(v: u64) -> [u64; 4] {
+    [
+        v,
+        v as u8 as i8 as i64 as u64,
+        v as u16 as i16 as i64 as u64,
+        v as u32 as i32 as i64 as u64,
+    ]
+}
+
+/// Whether the ABI bit pattern `v` lies inside an integer parameter's domain.
+fn int_in_domain(dom: &InputParamDomain, v: u64) -> bool {
+    match dom.param_type {
+        DomainParamType::PtrConstBuf | DomainParamType::PtrMutBuf => false,
+        _ => {
+            if let Some((lo, hi)) = u64_wide_bounds(dom) {
+                return (lo..=hi).contains(&v);
+            }
+            let (lo, hi) = int_domain_bounds(dom);
+            (lo..=hi).contains(&(v as i64))
+        }
+    }
+}
+
 fn execute_differential_campaign(
     init: &HarnessInit,
-    pipes: &mut DualEmuPipes,
+    pipes: &mut impl PairRunner,
 ) -> io::Result<HarnessResult> {
     let mut sorted_domain = init.input_domain.clone();
     sorted_domain.sort_by_key(|d| d.param_index);
 
     let mut hit_blocks: BTreeSet<u32> = BTreeSet::new();
+    let mut covered_blocks: u32 = 0;
     let mut cases_run: u32 = 0;
     let mut unsupported_insns: u32 = 0;
     let mut fp_simd_insns: u32 = 0;
     let mut unstubbed_calls: u32 = 0;
     let mut budget_exhausted = false;
     let mut fail_feedback: Option<FailFeedback> = None;
+    // Inputs that reached at least one previously unhit target block.
+    let mut corpus: Vec<CaseInput> = Vec::new();
+    // Deterministic dictionary variants of new corpus entries, run before random mutation.
+    let mut dict_queue: VecDeque<CaseInput> = VecDeque::new();
+    let mutator = Mutator::new(&sorted_domain, &init.dictionary);
 
-    let mut eval_one = |input: &CaseInput, pipes: &mut DualEmuPipes| -> io::Result<CaseOutcome> {
+    // Returns the outcome and whether the case reached a new target block.
+    let mut eval_one = |input: &CaseInput,
+                        pipes: &mut dyn PairRunner,
+                        covered: &mut u32|
+     -> io::Result<(CaseOutcome, bool)> {
         let (target_trace, cand_trace) = pipes.run_pair(input)?;
+        let mut new_cov = false;
         for &b in &target_trace.hit_blocks {
             if b < init.total_blocks {
-                hit_blocks.insert(b);
+                new_cov |= hit_blocks.insert(b);
             }
         }
-        Ok(compare_traces(&target_trace, &cand_trace))
+        *covered = hit_blocks.len() as u32;
+        Ok((compare_traces(&target_trace, &cand_trace), new_cov))
+    };
+    let remember = |corpus: &mut Vec<CaseInput>,
+                    dict_queue: &mut VecDeque<CaseInput>,
+                    input: &CaseInput,
+                    new_cov: bool| {
+        if new_cov && corpus.len() < MAX_CORPUS {
+            corpus.push(input.clone());
+            let room = MAX_DICT_QUEUE.saturating_sub(dict_queue.len());
+            dict_queue.extend(mutator.dictionary_variants(input).take(room));
+        }
     };
 
     // 1. Run boundary cases first (§7.3).
     let boundary_cases = build_boundary_cases(&sorted_domain);
     for case in &boundary_cases {
-        match eval_one(case, pipes)? {
+        let (outcome, new_cov) = eval_one(case, pipes, &mut covered_blocks)?;
+        remember(&mut corpus, &mut dict_queue, case, new_cov);
+        match outcome {
             CaseOutcome::Matched => {}
             CaseOutcome::Diverged(obs, target_pc) => {
                 fail_feedback = Some(FailFeedback {
@@ -674,7 +908,9 @@ fn execute_differential_campaign(
         }
     }
 
-    // 2. Run `max_cases` (default 1024) proptest-generated cases strictly seeded by `init.seed`.
+    // 2. Run `max_cases` (default 1024) cases strictly seeded by `init.seed`: proptest
+    //    samples interleaved with greybox mutations of the coverage corpus (deterministic
+    //    dictionary variants of each new corpus entry first, then stacked random mutation).
     let has_early_stop = fail_feedback.is_some()
         || unsupported_insns > 0
         || fp_simd_insns > 0
@@ -691,8 +927,51 @@ fn execute_differential_campaign(
         } else {
             param_strategies.boxed()
         };
+        for iter in 0..init.max_cases {
+            // Mutation slots stay on after full coverage: deep paths behind magic
+            // constants are reachable only from the corpus, so blind samples alone
+            // would test each of them with one or two inputs.
+            if !corpus.is_empty() && iter % 2 == 1 {
+                // The dictionary stage serves coverage; once every block is hit, the
+                // remaining slots go to random mutation of the deep corpus paths.
+                if covered_blocks >= init.total_blocks {
+                    dict_queue.clear();
+                }
+                let case = match dict_queue.pop_front() {
+                    Some(case) => case,
+                    None => {
+                        let rng = runner.rng();
+                        let parent = &corpus[(rng.next_u64() % corpus.len() as u64) as usize];
+                        mutator.mutate(rng, parent)
+                    }
+                };
+                cases_run = cases_run.saturating_add(1);
+                let (outcome, new_cov) = eval_one(&case, pipes, &mut covered_blocks)?;
+                remember(&mut corpus, &mut dict_queue, &case, new_cov);
+                match outcome {
+                    CaseOutcome::Matched => {}
+                    CaseOutcome::Diverged(obs, target_pc) => {
+                        fail_feedback = Some(FailFeedback {
+                            diverging_input: encode_diverging_input(&case),
+                            observable: obs,
+                            target_pc,
+                        });
+                        break;
+                    }
+                    CaseOutcome::Inconclusive(reason) => {
+                        record_inconclusive(
+                            reason,
+                            &mut unsupported_insns,
+                            &mut fp_simd_insns,
+                            &mut unstubbed_calls,
+                            &mut budget_exhausted,
+                        );
+                        break;
+                    }
+                }
+                continue;
+            }
 
-        for _ in 0..init.max_cases {
             let mut tree = tuple_strategy
                 .new_tree(&mut runner)
                 .map_err(|e| io::Error::other(format!("proptest generation failed: {e}")))?;
@@ -701,7 +980,9 @@ fn execute_differential_campaign(
             };
             cases_run = cases_run.saturating_add(1);
 
-            match eval_one(&case, pipes)? {
+            let (outcome, new_cov) = eval_one(&case, pipes, &mut covered_blocks)?;
+            remember(&mut corpus, &mut dict_queue, &case, new_cov);
+            match outcome {
                 CaseOutcome::Matched => {}
                 CaseOutcome::Diverged(mut best_obs, mut best_pc) => {
                     // Bounded proptest shrinking for a minimal diverging input (still stingy!).
@@ -713,7 +994,7 @@ fn execute_differential_campaign(
                         let shrunk = CaseInput {
                             params: tree.current(),
                         };
-                        match eval_one(&shrunk, pipes)? {
+                        match eval_one(&shrunk, pipes, &mut covered_blocks)?.0 {
                             CaseOutcome::Diverged(obs, pc) => {
                                 best_input = shrunk;
                                 best_obs = obs;
@@ -748,7 +1029,7 @@ fn execute_differential_campaign(
     }
 
     let coverage = BlockCoverage {
-        hit_blocks: (hit_blocks.len() as u32).min(init.total_blocks),
+        hit_blocks: covered_blocks.min(init.total_blocks),
         total_blocks: init.total_blocks,
     };
 
@@ -1063,5 +1344,194 @@ mod tests {
             large_mag >= 100,
             "expected large magnitudes, got {large_mag}"
         );
+    }
+
+    fn int_dom(idx: u8, ty: DomainParamType, min: i64, max: i64) -> InputParamDomain {
+        InputParamDomain {
+            param_index: idx,
+            param_type: ty,
+            min_val: min,
+            max_val: max,
+            allow_null: false,
+            boundary_values: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mutator_keeps_values_inside_domain_and_sign_extends_dictionary() {
+        let domain = vec![int_dom(0, DomainParamType::I32, -100, 100)];
+        let dict = [0xffff_fffb, 0xdead_beef, 7];
+        let m = Mutator::new(&domain, &dict);
+        // `-17` is the 8-bit sign extension of `0xdead_beef`'s low byte `0xef`.
+        assert_eq!(m.int_dict[0], vec![7, (-17i64) as u64, (-5i64) as u64]);
+        let mut rng = TestRng::from_seed(RngAlgorithm::ChaCha, &[3; 32]);
+        let mut cur = CaseInput {
+            params: vec![ConcreteParam::Int(0)],
+        };
+        let mut saw = BTreeSet::new();
+        for _ in 0..2000 {
+            cur = m.mutate(&mut rng, &cur);
+            let ConcreteParam::Int(v) = cur.params[0] else {
+                panic!("int param became a buffer");
+            };
+            assert!((-100..=100).contains(&(v as i64)), "{v:#x} out of domain");
+            saw.insert(v as i64);
+        }
+        assert!(saw.contains(&-5) && saw.contains(&7));
+    }
+
+    #[test]
+    fn mutator_buffers_stay_in_length_bounds_and_splice_dictionary() {
+        let domain = vec![InputParamDomain {
+            param_index: 0,
+            param_type: DomainParamType::PtrConstBuf,
+            min_val: 4,
+            max_val: 16,
+            allow_null: true,
+            boundary_values: Vec::new(),
+        }];
+        let dict = [0x4c59_5345];
+        let m = Mutator::new(&domain, &dict);
+        let mut rng = TestRng::from_seed(RngAlgorithm::ChaCha, &[5; 32]);
+        let mut cur = CaseInput {
+            params: vec![ConcreteParam::Buf(Some(vec![0; 8]))],
+        };
+        let mut spliced = false;
+        for _ in 0..4000 {
+            cur = m.mutate(&mut rng, &cur);
+            if let ConcreteParam::Buf(Some(b)) = &cur.params[0] {
+                assert!((4..=16).contains(&b.len()), "len {}", b.len());
+                spliced |= b.windows(4).any(|w| w == 0x4c59_5345u32.to_le_bytes());
+            }
+        }
+        assert!(spliced, "dictionary value never spliced into the buffer");
+    }
+
+    /// Fake emulator pair: block 0 always, block 1 only on the magic constant,
+    /// blocks `2..18` for switch cases `0..16`. The candidate optionally diverges on
+    /// the magic constant.
+    struct MagicSwitch {
+        candidate_bug: bool,
+    }
+
+    const MAGIC: u64 = 0x1bad_cafe;
+
+    impl PairRunner for MagicSwitch {
+        fn run_pair(&mut self, input: &CaseInput) -> io::Result<(CaseTrace, CaseTrace)> {
+            let ConcreteParam::Int(x) = input.params[0] else {
+                return Err(io::Error::other("expected an int"));
+            };
+            let mut blocks = vec![0];
+            if x == MAGIC {
+                blocks.push(1);
+            }
+            if x < 16 {
+                blocks.push(2 + x as u32);
+            }
+            let trace = |ret: u64| CaseTrace {
+                status: CaseExecStatus::Ok,
+                return_value: ret,
+                out_buffers: Vec::new(),
+                written_pages: Vec::new(),
+                stub_calls: Vec::new(),
+                hit_blocks: blocks.clone(),
+                last_pc: 0x1000,
+            };
+            let cand_ret = if self.candidate_bug && x == MAGIC {
+                1
+            } else {
+                0
+            };
+            Ok((trace(0), trace(cand_ret)))
+        }
+    }
+
+    fn magic_init(dictionary: Vec<u64>) -> HarnessInit {
+        HarnessInit {
+            seed: [9; 32],
+            input_domain: vec![int_dom(0, DomainParamType::U32, 0, u32::MAX as i64)],
+            max_cases: 1024,
+            min_block_coverage_bps: 10_000,
+            total_blocks: 18,
+            base_assumptions: Vec::new(),
+            dictionary,
+        }
+    }
+
+    #[test]
+    fn greybox_dictionary_reaches_magic_constant_and_every_switch_case() {
+        let dict: Vec<u64> = std::iter::once(MAGIC).chain(0..16).collect();
+        let res = execute_differential_campaign(
+            &magic_init(dict.clone()),
+            &mut MagicSwitch {
+                candidate_bug: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(res.coverage.hit_blocks, 18);
+        assert_eq!(res.cases_run, 1024);
+        assert_eq!(res.verdict, Verdict::Pass);
+
+        // Without the dictionary, blind sampling never hits the 32-bit magic value.
+        let blind = execute_differential_campaign(
+            &magic_init(Vec::new()),
+            &mut MagicSwitch {
+                candidate_bug: false,
+            },
+        )
+        .unwrap();
+        assert!(blind.coverage.hit_blocks < 18);
+        assert_ne!(blind.verdict, Verdict::Pass);
+
+        // A candidate that differs only behind the magic check is caught.
+        let mutant = execute_differential_campaign(
+            &magic_init(dict),
+            &mut MagicSwitch {
+                candidate_bug: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(mutant.verdict, Verdict::Fail);
+        let fb = mutant.fail_feedback.expect("fail feedback");
+        assert_eq!(fb.observable, ObservableKind::ReturnValue);
+    }
+
+    #[test]
+    fn candidate_emulator_limits_are_inconclusive_never_fail() {
+        let trace = |status| CaseTrace {
+            status,
+            return_value: 0,
+            out_buffers: Vec::new(),
+            written_pages: Vec::new(),
+            stub_calls: Vec::new(),
+            hit_blocks: Vec::new(),
+            last_pc: 0,
+        };
+        let ok = trace(CaseExecStatus::Ok);
+        for (status, reason) in [
+            (
+                CaseExecStatus::UnsupportedInsn { pc: 1 },
+                InconclusiveReason::UnsupportedInsn,
+            ),
+            (CaseExecStatus::FpSimd { pc: 1 }, InconclusiveReason::FpSimd),
+            (
+                CaseExecStatus::BudgetExhausted { pc: 1 },
+                InconclusiveReason::BudgetExhausted,
+            ),
+        ] {
+            assert!(matches!(
+                compare_traces(&ok, &trace(status)),
+                CaseOutcome::Inconclusive(r) if r == reason
+            ));
+        }
+        // A candidate fault the target does not have is still a divergence.
+        let fault = trace(CaseExecStatus::Fault {
+            kind: crate::ipc::FaultKind::ReadFault,
+            pc: 1,
+        });
+        assert!(matches!(
+            compare_traces(&ok, &fault),
+            CaseOutcome::Diverged(ObservableKind::Fault, _)
+        ));
     }
 }

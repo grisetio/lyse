@@ -1631,3 +1631,65 @@ fn header_roundtrips_for_every_kind_and_engine() {
         }
     }
 }
+
+#[test]
+fn ilp32_type_layout_uses_4_byte_long_and_pointers() {
+    assert_eq!(
+        DataModel::from_attest(lyse_proto::attest::DataModel::Ilp32),
+        DataModel::Ilp32
+    );
+    assert_eq!(
+        DataModel::from_attest(lyse_proto::attest::DataModel::Lp64),
+        DataModel::Lp64
+    );
+    assert_eq!(
+        DataModel::from_attest(lyse_proto::attest::DataModel::Llp64),
+        DataModel::Llp64
+    );
+
+    use lyse_proto::caps::TargetFormatIsa as F;
+    for f in F::ALL {
+        let want = match f {
+            F::PeX86_64 => DataModel::Llp64,
+            F::ElfX86 | F::PeX86 | F::ElfArm32 | F::ElfRiscv32 | F::ElfMips => DataModel::Ilp32,
+            _ => DataModel::Lp64,
+        };
+        assert_eq!(DataModel::for_target(f), want, "{f:?}");
+    }
+
+    let mut o = ClaimsOverlay::new(DataModel::Ilp32);
+    assert_eq!(o.data_model(), DataModel::Ilp32);
+    o.set_winner(
+        ClaimSubject::Type(1),
+        &ClaimValue::Type(
+            "struct s { long a; int *p; size_t n; uintptr_t u; uint8_t tag; long b; }".into(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(o.field_name(1, 0), Some("a"));
+    assert_eq!(o.field_name(1, 4), Some("p"));
+    assert_eq!(o.field_name(1, 8), Some("n"));
+    assert_eq!(o.field_name(1, 12), Some("u"));
+    assert_eq!(o.field_name(1, 16), Some("tag"));
+    assert_eq!(o.field_name(1, 20), Some("b"));
+
+    // An 8-byte scalar at an offset that is 4 mod 8 lands where the ABI decides
+    // (i386 System V: 4, Arm EABI: 8), so the layout stops there.
+    o.set_winner(
+        ClaimSubject::Type(2),
+        &ClaimValue::Type("struct t { int a; uint64_t b; int c; }".into()),
+    )
+    .unwrap();
+    assert_eq!(o.field_name(2, 0), Some("a"));
+    assert_eq!(o.field_name(2, 4), None);
+    assert_eq!(o.field_name(2, 8), None);
+
+    // Already 8-aligned: every ILP32 ABI agrees.
+    o.set_winner(
+        ClaimSubject::Type(3),
+        &ClaimValue::Type("struct u { int a; int b; uint64_t c; int d; }".into()),
+    )
+    .unwrap();
+    assert_eq!(o.field_name(3, 8), Some("c"));
+    assert_eq!(o.field_name(3, 16), Some("d"));
+}

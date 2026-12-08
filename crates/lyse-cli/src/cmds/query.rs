@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! `lyse q '<sql>' [--verify]` (§3.3, INV-OUT-1, INV-OUT-2).
+//! `lyse q '<sql>' [--verify]` (§3.3, INV-OUT-1, INV-OUT-2), plus the built-in audit
+//! queries `lyse query paths|consts|suspicious` (see [`crate::cmds::audit`]).
 
 use std::collections::BTreeSet;
 use std::io::{self, Write};
@@ -11,6 +12,8 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Error as SqlError, ErrorCode as SqlErrorCode};
 
 use crate::attest::TrustVerifier;
+use crate::cmds::audit::{AuditKind, AuditOpts};
+use crate::cmds::flag_value;
 use crate::db::{
     WorkspaceSnapshot, attach_claims_ro, install_query_guards, load_check_by_att_id,
     open_immutable_ro, query_timeout_from_env, table_columns,
@@ -19,51 +22,107 @@ use crate::env::LyseEnv;
 use crate::error::CliError;
 use crate::output::BoundedSpillWriter;
 
+/// Flag summary printed after a parse error (one line).
+const FLAGS_HINT: &str = "'<sql>' [--header] [--hex] [--verify] | paths --to <import|0xVA> [--max-depth N] | consts <hex|0xIMM|text> | suspicious [--limit N]";
+
+const USAGE: &str = "\
+usage: lyse q '<sql>' [--header] [--hex] [--verify]
+       lyse query paths --to <import|sym@...|0xVA> [--max-depth 1..16]   shortest call paths from roots
+       lyse query consts <hex bytes|0xIMM|text> [--limit N]             functions using a constant
+       lyse query suspicious [--limit N]                                ranked audit starting points
+  `q` and `query` are the same verb; a first argument other than paths|consts|suspicious is SQL.";
+
+/// `lyse q` / `lyse query`: read-only SQL, or one of the built-in audit queries.
 pub fn execute(
     parser: &mut lexopt::Parser,
     ws_flag: &mut Option<String>,
+    verb: &str,
 ) -> Result<ExitCode, CliError> {
-    let mut sql: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
     let mut verify = false;
     let mut header = false;
     let mut hex = false;
+    let mut audit = AuditOpts::default();
 
     while let Some(arg) = parser
         .next()
-        .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
+        .map_err(|e| crate::cmds::parse_err(verb, e, FLAGS_HINT))?
     {
         match arg {
-            Long("ws") => {
-                let v = parser
-                    .value()
-                    .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
-                    .string()
-                    .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?;
-                *ws_flag = Some(v);
-            }
-            Short('h') | Long("help") => {
-                return crate::cmds::print_verb_help(
-                    "usage: lyse q '<sql>' [--header] [--hex] [--verify]",
-                );
-            }
+            Long("ws") => *ws_flag = Some(flag_value(parser)?),
+            Short('h') | Long("help") => return crate::cmds::print_verb_help(USAGE),
             Long("verify") => verify = true,
             Long("header") => header = true,
             Long("hex") => hex = true,
-            Value(val) if sql.is_none() => {
+            Long("to") => audit.to = Some(flag_value(parser)?),
+            Long("max-depth") => {
+                let v = flag_value(parser)?;
+                audit.max_depth = Some(
+                    v.parse::<usize>()
+                        .ok()
+                        .filter(|d| (1..=16).contains(d))
+                        .ok_or_else(|| {
+                            CliError::usage(format!(
+                                "E_INVALID_REQUEST: invalid --max-depth '{v}' (expected 1..=16)"
+                            ))
+                        })?,
+                );
+            }
+            Long("limit") => {
+                let v = flag_value(parser)?;
+                audit.limit = Some(
+                    v.parse::<usize>()
+                        .ok()
+                        .filter(|n| (1..=100).contains(n))
+                        .ok_or_else(|| {
+                            CliError::usage(format!(
+                                "E_INVALID_REQUEST: invalid --limit '{v}' (expected 1..=100)"
+                            ))
+                        })?,
+                );
+            }
+            Value(val) => {
                 let s = val
                     .into_string()
-                    .map_err(|_| CliError::usage("E_INVALID_REQUEST: non-UTF-8 SQL string"))?;
-                sql = Some(s);
+                    .map_err(|_| CliError::usage("E_INVALID_REQUEST: non-UTF-8 argument"))?;
+                positional.push(s);
             }
-            _ => {
-                return Err(CliError::usage(format!(
-                    "E_INVALID_REQUEST: unexpected argument to `q`: {}",
-                    arg.unexpected()
-                )));
-            }
+            _ => return Err(crate::cmds::unexpected_arg(verb, arg, FLAGS_HINT)),
         }
     }
 
+    let sub = positional.first().map(String::as_str);
+    if let Some(kind) = sub.and_then(AuditKind::parse) {
+        if verify || header || hex {
+            return Err(CliError::usage(format!(
+                "E_INVALID_REQUEST: --verify, --header, and --hex apply to SQL, not `{verb} {}`",
+                positional[0]
+            )));
+        }
+        let env = LyseEnv::from_process(ws_flag.clone());
+        return crate::cmds::audit::run(&env, kind, &positional[1..], &audit);
+    }
+    if audit.to.is_some() || audit.max_depth.is_some() || audit.limit.is_some() {
+        return Err(CliError::usage(
+            "E_INVALID_REQUEST: --to, --max-depth, and --limit apply to `query paths|consts|suspicious`",
+        ));
+    }
+    if positional.len() > 1 {
+        return Err(CliError::usage(format!(
+            "E_INVALID_REQUEST: `{verb}` takes one quoted SQL statement\n# hint: lyse {verb} {FLAGS_HINT}"
+        )));
+    }
+    let sql = positional.pop();
+    run_sql(ws_flag, sql, verify, header, hex)
+}
+
+fn run_sql(
+    ws_flag: &mut Option<String>,
+    sql: Option<String>,
+    verify: bool,
+    header: bool,
+    hex: bool,
+) -> Result<ExitCode, CliError> {
     let sql = sql.ok_or_else(|| {
         CliError::usage("E_INVALID_REQUEST: usage: lyse q '<sql>' [--header] [--hex] [--verify]")
     })?;

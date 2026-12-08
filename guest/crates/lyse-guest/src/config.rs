@@ -220,6 +220,14 @@ impl WorkerKind {
         matches!(self, WorkerKind::Native | WorkerKind::Kuna)
     }
 
+    /// `true` for a worker a guest image may legitimately omit: `w-ghidra`
+    /// needs a JDK that slim images do not ship. A request for an optional
+    /// worker whose program is not installed is answered `Unsupported`, like
+    /// an unconfigured one, instead of as a failed spawn.
+    pub const fn is_optional(self) -> bool {
+        matches!(self, WorkerKind::Ghidra)
+    }
+
     /// The zone that may run this worker.
     pub const fn zone(self) -> Zone {
         match self {

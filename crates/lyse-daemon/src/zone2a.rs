@@ -72,6 +72,13 @@ pub trait Zone2ATransport: Send + Sync {
         req: &WorkerRequest,
     ) -> Result<WorkerResponse, TypedError>;
 
+    /// Whether a T3 worker (`w-ghidra`) answers `DecompileT3` in this transport's
+    /// sessions: `Some(true)` or `Some(false)` when the transport knows, `None` when it
+    /// cannot tell (the daemon then follows `DaemonConfig::enable_background_t3`).
+    fn t3_provisioned(&self) -> Option<bool> {
+        None
+    }
+
     /// Evict any Zone 2A sessions idle longer than the configured idle timeout (§5.5).
     /// Returns the `BinarySha256` keys of evicted sessions.
     fn evict_idle(&self) -> Vec<BinarySha256> {
@@ -709,6 +716,10 @@ impl LocalGuestZone2A {
 impl Zone2ATransport for LocalGuestZone2A {
     fn isolation_tier(&self) -> IsolationTier {
         self.config.isolation_tier
+    }
+
+    fn t3_provisioned(&self) -> Option<bool> {
+        Some(self.config.w_ghidra_bin.is_some())
     }
 
     fn prove_capabilities(&self) -> CapabilityMatrix {

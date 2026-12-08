@@ -10,7 +10,9 @@
 //! | `VerifyCheck` | `w-verify` | own jails (INV-2B-5) | 2B |
 //!
 //! A request for the other zone is refused with `Unauthorized` and never
-//! reaches a worker. Zone 2B answers exactly one frame and then ends the
+//! reaches a worker. A request for a worker that is not configured, or for an
+//! optional one ([`WorkerKind::is_optional`], `w-ghidra`) whose program is not
+//! installed, is answered `Unsupported` without starting anything. Zone 2B answers exactly one frame and then ends the
 //! session (INV-2B-1). Every reply is one closed `WorkerResponse`; worker
 //! bytes reach the host only after they decode under the closed schema and
 //! answer the request that was sent.
@@ -229,6 +231,11 @@ impl Supervisor {
         let Some(wcmd_orig) = self.cfg.worker(kind) else {
             return Err(TypedError::new(ErrorCode::Unsupported, request_tag(req)));
         };
+        // An optional worker the image does not ship (`w-ghidra` without a JDK) is
+        // unsupported, not a failed spawn. One `stat` per request; nothing is started.
+        if kind.is_optional() && !is_executable_file(&wcmd_orig.program) {
+            return Err(TypedError::new(ErrorCode::Unsupported, request_tag(req)));
+        }
         let scratch = &self.cfg.scratch;
         let timeout = self.cfg.timeout;
         // Pass the requested slice's saved facts to `w-kuna` so its HandleIndex
@@ -461,6 +468,12 @@ pub fn check_response(req: &WorkerRequest, resp: &WorkerResponse) -> Result<(), 
         }
         _ => Err(mismatch::KIND),
     }
+}
+
+/// `true` if `path` is a regular file with an execute bit set.
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(test)]

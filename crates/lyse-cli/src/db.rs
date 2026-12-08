@@ -1044,12 +1044,12 @@ pub struct FactsSchema {
     pub seg_cols: Vec<String>,
 }
 
-fn has(cols: &[String], name: &str) -> bool {
+pub(crate) fn has(cols: &[String], name: &str) -> bool {
     cols.iter().any(|c| c == name)
 }
 
 /// First of `candidates` present in `cols`, qualified by `alias`, else `fallback`.
-fn pick(cols: &[String], alias: &str, candidates: &[&str], fallback: &str) -> String {
+pub(crate) fn pick(cols: &[String], alias: &str, candidates: &[&str], fallback: &str) -> String {
     candidates
         .iter()
         .find(|c| has(cols, c))
@@ -1070,12 +1070,12 @@ impl FactsSchema {
         }
     }
 
-    fn has_call_graph(&self) -> bool {
+    pub(crate) fn has_call_graph(&self) -> bool {
         has(&self.call_cols, "caller_va") && has(&self.call_cols, "callee_va")
     }
 
     /// `str.va` joins `xref.to_va`; needed for every string cross-reference.
-    fn has_str_va(&self) -> bool {
+    pub(crate) fn has_str_va(&self) -> bool {
         has(&self.str_cols, "va") && has(&self.xref_cols, "to_va")
     }
 
@@ -1093,15 +1093,15 @@ impl FactsSchema {
         }
     }
 
-    fn lib_expr(&self, alias: &str) -> String {
+    pub(crate) fn lib_expr(&self, alias: &str) -> String {
         pick(&self.fn_cols, alias, &["lib", "is_lib"], "0")
     }
 
-    fn flags_expr(&self, alias: &str) -> String {
+    pub(crate) fn flags_expr(&self, alias: &str) -> String {
         pick(&self.fn_cols, alias, &["flags"], "0")
     }
 
-    fn hash_expr(&self, alias: &str) -> String {
+    pub(crate) fn hash_expr(&self, alias: &str) -> String {
         pick(
             &self.fn_cols,
             alias,
@@ -1111,7 +1111,7 @@ impl FactsSchema {
     }
 
     /// Expression matching an `imp` row aliased `i` to a callee VA expression.
-    fn imp_match(&self, callee: &str) -> Option<String> {
+    pub(crate) fn imp_match(&self, callee: &str) -> Option<String> {
         let mut conds = Vec::new();
         for col in ["slot_va", "stub_va"] {
             if has(&self.imp_cols, col) {
@@ -1126,16 +1126,16 @@ impl FactsSchema {
     }
 }
 
-fn sql_u64(v: Option<i64>) -> u64 {
+pub(crate) fn sql_u64(v: Option<i64>) -> u64 {
     v.unwrap_or(0).max(0) as u64
 }
 
 /// `fn.flags` as the `u32` bitmask it is written as; out-of-range values read as 0.
-fn sql_flags(v: Option<i64>) -> u32 {
+pub(crate) fn sql_flags(v: Option<i64>) -> u32 {
     v.and_then(|f| u32::try_from(f).ok()).unwrap_or(0)
 }
 
-fn opt_text(val: ValueRef<'_>) -> Option<String> {
+pub(crate) fn opt_text(val: ValueRef<'_>) -> Option<String> {
     match val {
         ValueRef::Null => None,
         other => Some(value_ref_to_string(other)).filter(|s| !s.is_empty()),
@@ -1149,7 +1149,7 @@ fn short_hash(full: Option<String>) -> Option<String> {
     })
 }
 
-fn ctx_err(what: &str, e: rusqlite::Error) -> CliError {
+pub(crate) fn ctx_err(what: &str, e: rusqlite::Error) -> CliError {
     CliError::internal(format!("E_INTERNAL: {what} query failed: {e}"))
 }
 
@@ -1697,7 +1697,7 @@ pub fn is_canonical_handle(s: &str) -> bool {
 }
 
 /// Pick a printable callee name: an allowlisted safe token, else a canonical handle.
-fn safe_callee_name(
+pub(crate) fn safe_callee_name(
     tok: Option<String>,
     fn_name: Option<String>,
     imp_handle: Option<String>,

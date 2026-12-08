@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! `lyse check <claim_id|j-JOB> --mode bytes|equiv [--wait] [--timeout <s>]` (§3.1, §3.8, §7.2).
+//! `lyse check <claim_id|j-JOB> --mode bytes|equiv [--wait|--no-wait] [--timeout <s>]`
+//! (§3.1, §3.8, §7.2). Blocks by default, up to [`CHECK_DEFAULT_WAIT_SECS`].
 
 use std::io::{self, Write};
 
@@ -12,10 +13,8 @@ use lyse_proto::hash::hex_encode;
 use lyse_proto::id::{JobId, JobState, SliceSha256};
 use lyse_proto::wire::{DaemonRequest, DaemonResponse, ErrorCode, TypedError};
 
-use crate::cmds::{parse_claim_id_u64, parse_timeout_secs};
-use crate::daemon::{
-    DEFAULT_WAIT_TIMEOUT_SECS, TerminalJob, job_status_once, send_request, wait_for_job,
-};
+use crate::cmds::{CHECK_DEFAULT_WAIT_SECS, WaitMode, parse_claim_id_u64, parse_timeout_secs};
+use crate::daemon::{TerminalJob, job_status_once, send_request, wait_for_job};
 use crate::db::{
     CheckRow, WorkspaceSnapshot, load_attested_checks_for_request, load_claim_by_id,
     load_claim_input_domain, load_job_outcome, open_immutable_ro, read_claims_seq,
@@ -23,18 +22,21 @@ use crate::db::{
 use crate::env::LyseEnv;
 use crate::error::CliError;
 
+/// Flag summary printed after a parse error (one line).
+const FLAGS_HINT: &str = "<claim_id|j-JOB> --mode bytes|equiv [--wait|--no-wait] [--timeout <s>]";
+
 pub fn execute(
     parser: &mut lexopt::Parser,
     ws_flag: &mut Option<String>,
 ) -> Result<ExitCode, CliError> {
     let mut claim_arg: Option<String> = None;
     let mut mode: Option<CheckMode> = None;
-    let mut wait = false;
+    let mut wait = WaitMode::Default;
     let mut timeout_secs: Option<u32> = None;
 
     while let Some(arg) = parser
         .next()
-        .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
+        .map_err(|e| crate::cmds::parse_err("check", e, FLAGS_HINT))?
     {
         match arg {
             Short('h') | Long("help") => return crate::cmds::print_verb_help(USAGE),
@@ -58,7 +60,8 @@ pub fn execute(
                     ))
                 })?);
             }
-            Long("wait") => wait = true,
+            Long("wait") => wait.set(true)?,
+            Long("no-wait") => wait.set(false)?,
             Long("timeout") => {
                 let v = parser
                     .value()
@@ -73,12 +76,7 @@ pub fn execute(
                     .map_err(|_| CliError::usage("E_INVALID_REQUEST: non-UTF-8 claim id"))?;
                 claim_arg = Some(s);
             }
-            _ => {
-                return Err(CliError::usage(format!(
-                    "E_INVALID_REQUEST: unexpected argument to `check`: {}",
-                    arg.unexpected()
-                )));
-            }
+            _ => return Err(crate::cmds::unexpected_arg("check", arg, FLAGS_HINT)),
         }
     }
 
@@ -100,8 +98,20 @@ pub fn execute(
     run_check_for_claim(&env, claim_id, mode, wait, timeout_secs)
 }
 
-const USAGE: &str =
-    "usage: lyse check <claim_id|claim@ID|j-JOB> --mode bytes|equiv [--wait] [--timeout <s>]";
+const USAGE: &str = "usage: lyse check <claim_id|claim@ID|j-JOB> --mode bytes|equiv [--no-wait | --wait] [--timeout <s>]
+  blocks by default (up to 30 s) and maps the verdict to the exit code; --no-wait prints the job ID";
+
+/// After the implicit wait bound, a timeout names the still-running job and how to
+/// keep waiting. `--wait` and `--timeout` keep the plain `E_TIMEOUT` error.
+pub fn still_running_error(e: CliError, wait: WaitMode, job_id: JobId) -> CliError {
+    if e.code != ExitCode::Timeout || wait != WaitMode::Default {
+        return e;
+    }
+    CliError::timeout(format!(
+        "{}\n# hint: {job_id} keeps running; rerun the same command with --timeout <s> (e.g. 300) to wait longer",
+        e.message
+    ))
+}
 
 /// Resolve the `claim_id` produced by a `lyse claim` job (`j-...`).
 ///
@@ -110,7 +120,7 @@ const USAGE: &str =
 fn resolve_claim_job(
     env: &LyseEnv,
     job_id: JobId,
-    wait: bool,
+    wait: WaitMode,
     timeout_secs: Option<u32>,
 ) -> Result<u64, CliError> {
     if let Some((state, Some(rid), _)) = load_job_outcome(&env.jobs_db(), &job_id)
@@ -119,19 +129,16 @@ fn resolve_claim_job(
         return Ok(rid);
     }
     let sock = env.daemon_sock();
-    let terminal = if wait {
-        Some(wait_for_job(
-            &sock,
-            job_id,
-            timeout_secs.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS),
-        )?)
+    let terminal = if wait.blocks() {
+        let t = wait.timeout_secs(timeout_secs, CHECK_DEFAULT_WAIT_SECS);
+        Some(wait_for_job(&sock, job_id, t).map_err(|e| still_running_error(e, wait, job_id))?)
     } else {
         job_status_once(&sock, job_id)?
     };
     let Some(terminal) = terminal else {
         return Err(CliError::new(
             ExitCode::Miss,
-            format!("# claim job {job_id} still running; pass --wait to block on it"),
+            format!("# claim job {job_id} still running; drop --no-wait to block on it"),
         ));
     };
     match (terminal.state, terminal.result_id) {
@@ -146,17 +153,18 @@ fn resolve_claim_job(
     }
 }
 
-/// Request a `bytes`/`equiv` check of `claim_id` and, with `wait`, map the attested
-/// verdict to the §3.8 exit code. Shared by `lyse check` and `lyse claim --check`.
+/// Request a `bytes`/`equiv` check of `claim_id` and, unless `--no-wait`, map the
+/// attested verdict to the §3.8 exit code. Shared by `lyse check` and `lyse claim --check`.
 pub fn run_check_for_claim(
     env: &LyseEnv,
     claim_id: u64,
     mode: CheckMode,
-    wait: bool,
+    wait_mode: WaitMode,
     timeout_secs: Option<u32>,
 ) -> Result<ExitCode, CliError> {
     let sock = env.daemon_sock();
-    let t_secs = timeout_secs.unwrap_or(if wait { DEFAULT_WAIT_TIMEOUT_SECS } else { 0 });
+    let wait = wait_mode.blocks();
+    let t_secs = wait_mode.timeout_secs(timeout_secs, CHECK_DEFAULT_WAIT_SECS);
     let req = DaemonRequest::Check {
         claim_id,
         mode,
@@ -178,7 +186,8 @@ pub fn run_check_for_claim(
                 return Ok(ExitCode::Success);
             }
 
-            let terminal = wait_for_job(&sock, job_id, t_secs)?;
+            let terminal = wait_for_job(&sock, job_id, t_secs)
+                .map_err(|e| still_running_error(e, wait_mode, job_id))?;
             if let Some(err) = terminal.error
                 && is_unsupported(err)
             {

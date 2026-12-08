@@ -157,10 +157,22 @@ pub enum TargetFormatIsa {
     /// iOS application archive container (ZIP). Embedded Mach-O slices are analyzed under
     /// their own native ISA rows.
     IosIpa = 9,
+    /// 32-bit x86 (i386) ELF.
+    ElfX86 = 10,
+    /// 32-bit Arm (A32/T32) ELF.
+    ElfArm32 = 11,
+    /// 32-bit x86 (i386) PE/COFF.
+    PeX86 = 12,
+    /// RV64 ELF.
+    ElfRiscv64 = 13,
+    /// RV32 ELF.
+    ElfRiscv32 = 14,
+    /// MIPS ELF (either endianness; the worker reads width and byte order from the header).
+    ElfMips = 15,
 }
 
 impl TargetFormatIsa {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 15] = [
         Self::ElfX86_64,
         Self::ElfAarch64,
         Self::MachoX86_64,
@@ -170,6 +182,12 @@ impl TargetFormatIsa {
         Self::Other,
         Self::AndroidApk,
         Self::IosIpa,
+        Self::ElfX86,
+        Self::ElfArm32,
+        Self::PeX86,
+        Self::ElfRiscv64,
+        Self::ElfRiscv32,
+        Self::ElfMips,
     ];
 
     pub const fn as_u8(self) -> u8 {
@@ -187,6 +205,12 @@ impl TargetFormatIsa {
             7 => Some(Self::Other),
             8 => Some(Self::AndroidApk),
             9 => Some(Self::IosIpa),
+            10 => Some(Self::ElfX86),
+            11 => Some(Self::ElfArm32),
+            12 => Some(Self::PeX86),
+            13 => Some(Self::ElfRiscv64),
+            14 => Some(Self::ElfRiscv32),
+            15 => Some(Self::ElfMips),
             _ => None,
         }
     }
@@ -202,6 +226,12 @@ impl TargetFormatIsa {
             Self::Other => "other",
             Self::AndroidApk => "android-apk",
             Self::IosIpa => "ios-ipa",
+            Self::ElfX86 => "elf-x86",
+            Self::ElfArm32 => "elf-arm32",
+            Self::PeX86 => "pe-x86",
+            Self::ElfRiscv64 => "elf-riscv64",
+            Self::ElfRiscv32 => "elf-riscv32",
+            Self::ElfMips => "elf-mips",
         }
     }
 }
@@ -226,6 +256,12 @@ impl FromStr for TargetFormatIsa {
             "other" => Ok(Self::Other),
             "android-apk" => Ok(Self::AndroidApk),
             "ios-ipa" => Ok(Self::IosIpa),
+            "elf-x86" => Ok(Self::ElfX86),
+            "elf-arm32" => Ok(Self::ElfArm32),
+            "pe-x86" => Ok(Self::PeX86),
+            "elf-riscv64" => Ok(Self::ElfRiscv64),
+            "elf-riscv32" => Ok(Self::ElfRiscv32),
+            "elf-mips" => Ok(Self::ElfMips),
             _ => Err(CapsError::InvalidTarget(s.to_string())),
         }
     }
@@ -545,9 +581,15 @@ impl CapabilityMatrix {
         self.cells.is_empty()
     }
 
-    /// Return the planned Wave 1 capability matrix from §8.1 for all three supported
+    /// Return the planned capability matrix from §8.1 for all three supported
     /// host/guest pairs (`macos-arm64`/`linux-arm64`, `linux-arm64`/`linux-arm64`,
     /// `linux-x86_64`/`linux-x86_64`).
+    ///
+    /// Native rows: `elf-x86`, `elf-arm32`, and `pe-x86` match their 64-bit peers for
+    /// `index`, `disasm`, `decomp-fast`, `decomp-deep`, and `mech-check`, while `check-bytes`
+    /// and `check-equiv` are `unsupported` until 32-bit verifier triples exist. The embedded
+    /// rows `elf-riscv64`, `elf-riscv32`, and `elf-mips` declare T0 (`index`), T1 (`disasm`),
+    /// and T3 (`decomp-deep`) only: no T2 engine and no verification path covers them.
     pub fn wave1_default() -> Self {
         let mut matrix = Self::new();
         for host in HostOsIsa::ALL {
@@ -581,6 +623,24 @@ impl CapabilityMatrix {
                         (TargetFormatIsa::Other, _) | (_, Operation::Run) => {
                             CapabilityCell::unsupported()
                         }
+                        (
+                            TargetFormatIsa::ElfRiscv64
+                            | TargetFormatIsa::ElfRiscv32
+                            | TargetFormatIsa::ElfMips,
+                            Operation::Index | Operation::Disasm | Operation::DecompDeep,
+                        ) => CapabilityCell::supported(test_name),
+                        (
+                            TargetFormatIsa::ElfRiscv64
+                            | TargetFormatIsa::ElfRiscv32
+                            | TargetFormatIsa::ElfMips,
+                            _,
+                        ) => CapabilityCell::unsupported(),
+                        (
+                            TargetFormatIsa::ElfX86
+                            | TargetFormatIsa::ElfArm32
+                            | TargetFormatIsa::PeX86,
+                            Operation::CheckBytes | Operation::CheckEquiv,
+                        ) => CapabilityCell::unsupported(),
                         (TargetFormatIsa::MachoArm64e, Operation::CheckEquiv) => {
                             CapabilityCell::degraded(vec![DegradedReason::PacIgnored], test_name)
                         }
@@ -713,7 +773,7 @@ mod tests {
     #[test]
     fn wave1_default_matches_section_8_1_and_roundtrips_tsv() {
         let m = CapabilityMatrix::wave1_default();
-        assert_eq!(m.len(), 3 * 9 * 8);
+        assert_eq!(m.len(), 3 * 15 * 8);
 
         for host in HostOsIsa::ALL {
             let guest = host.default_guest();
@@ -799,12 +859,15 @@ mod tests {
             }
         }
 
-        // per host: 6 native targets * 7 non-run ops supported/degraded + 2 mobile index
+        // per host: 6 64-bit native targets * 7 non-run ops, 3 32-bit native targets * 5 ops
+        // (index, disasm, decomp-fast, decomp-deep, mech-check; check-bytes/equiv unsupported
+        // until 32-bit target triples exist), 3 embedded targets * 3 ops (index, disasm,
+        // decomp-deep), and 2 mobile index cells.
         let non_unsupported = m
             .iter()
             .filter(|(_, c)| c.level != SupportLevel::Unsupported)
             .count();
-        assert_eq!(non_unsupported, 3 * (6 * 7 + 2));
+        assert_eq!(non_unsupported, 3 * (6 * 7 + 3 * 5 + 3 * 3 + 2));
 
         let tsv = m.to_tsv();
         let parsed = CapabilityMatrix::from_tsv(&tsv).unwrap();
@@ -812,8 +875,140 @@ mod tests {
     }
 
     #[test]
+    fn v3_native_rows_mirror_their_64_bit_peers() {
+        let m = CapabilityMatrix::wave1_default();
+        for host in HostOsIsa::ALL {
+            let guest = host.default_guest();
+            let cell = |target, op| {
+                m.lookup(CapabilityKey {
+                    host,
+                    guest,
+                    target,
+                    op,
+                })
+            };
+            for (narrow, wide) in [
+                (TargetFormatIsa::ElfX86, TargetFormatIsa::ElfX86_64),
+                (TargetFormatIsa::ElfArm32, TargetFormatIsa::ElfAarch64),
+                (TargetFormatIsa::PeX86, TargetFormatIsa::PeX86_64),
+            ] {
+                for op in Operation::ALL {
+                    let n = cell(narrow, op);
+                    if matches!(op, Operation::CheckBytes | Operation::CheckEquiv) {
+                        assert_eq!(n.level, SupportLevel::Unsupported, "{narrow} {op}");
+                        assert!(n.conformance_test.is_none(), "{narrow} {op}");
+                        continue;
+                    }
+                    let w = cell(wide, op);
+                    assert_eq!(n.level, w.level, "{narrow} {op}");
+                    assert_eq!(n.reasons, w.reasons, "{narrow} {op}");
+                    let expected_test = (op != Operation::Run).then(|| {
+                        format!(
+                            "conformance::{}::{}",
+                            narrow.as_str().replace('-', "_"),
+                            op.as_str().replace('-', "_")
+                        )
+                    });
+                    assert_eq!(n.conformance_test, expected_test, "{narrow} {op}");
+                }
+            }
+            for target in [
+                TargetFormatIsa::ElfX86,
+                TargetFormatIsa::ElfArm32,
+                TargetFormatIsa::PeX86,
+            ] {
+                assert_eq!(
+                    cell(target, Operation::CheckBytes).level,
+                    SupportLevel::Unsupported
+                );
+                assert_eq!(
+                    cell(target, Operation::CheckEquiv).level,
+                    SupportLevel::Unsupported
+                );
+            }
+            for op in [
+                Operation::Index,
+                Operation::Disasm,
+                Operation::DecompFast,
+                Operation::DecompDeep,
+                Operation::MechCheck,
+            ] {
+                assert_eq!(
+                    cell(TargetFormatIsa::PeX86, op).level,
+                    SupportLevel::Supported
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v3_embedded_rows_declare_t0_t1_t3_only() {
+        let m = CapabilityMatrix::wave1_default();
+        for host in HostOsIsa::ALL {
+            let guest = host.default_guest();
+            for target in [
+                TargetFormatIsa::ElfRiscv64,
+                TargetFormatIsa::ElfRiscv32,
+                TargetFormatIsa::ElfMips,
+            ] {
+                for op in Operation::ALL {
+                    let c = m.lookup(CapabilityKey {
+                        host,
+                        guest,
+                        target,
+                        op,
+                    });
+                    if matches!(
+                        op,
+                        Operation::Index | Operation::Disasm | Operation::DecompDeep
+                    ) {
+                        assert_eq!(
+                            c,
+                            CapabilityCell::supported(format!(
+                                "conformance::{}::{}",
+                                target.as_str().replace('-', "_"),
+                                op.as_str().replace('-', "_")
+                            ))
+                        );
+                    } else {
+                        assert_eq!(c, CapabilityCell::unsupported(), "{target} {op}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn process_jailed_tier_covers_v3_rows_and_roundtrips_tsv() {
+        let m = CapabilityMatrix::wave1_default().with_process_jailed_degraded();
+        let c = m.lookup(CapabilityKey {
+            host: HostOsIsa::LinuxX86_64,
+            guest: GuestOsIsa::LinuxX86_64,
+            target: TargetFormatIsa::PeX86,
+            op: Operation::DecompFast,
+        });
+        assert_eq!(c.level, SupportLevel::Degraded);
+        assert_eq!(c.reasons, vec![DegradedReason::ProcessJailed]);
+        let c = m.lookup(CapabilityKey {
+            host: HostOsIsa::LinuxX86_64,
+            guest: GuestOsIsa::LinuxX86_64,
+            target: TargetFormatIsa::PeX86,
+            op: Operation::CheckEquiv,
+        });
+        assert_eq!(c, CapabilityCell::unsupported());
+        let c = m.lookup(CapabilityKey {
+            host: HostOsIsa::LinuxArm64,
+            guest: GuestOsIsa::LinuxArm64,
+            target: TargetFormatIsa::ElfMips,
+            op: Operation::DecompFast,
+        });
+        assert_eq!(c, CapabilityCell::unsupported());
+        assert_eq!(CapabilityMatrix::from_tsv(&m.to_tsv()).unwrap(), m);
+    }
+
+    #[test]
     fn target_format_isa_codes_and_strings_roundtrip() {
-        assert_eq!(TargetFormatIsa::ALL.len(), 9);
+        assert_eq!(TargetFormatIsa::ALL.len(), 15);
         for (i, t) in TargetFormatIsa::ALL.into_iter().enumerate() {
             assert_eq!(t.as_u8() as usize, i + 1);
             assert_eq!(TargetFormatIsa::from_u8(t.as_u8()), Some(t));
@@ -822,8 +1017,43 @@ mod tests {
         }
         assert_eq!(TargetFormatIsa::AndroidApk.as_str(), "android-apk");
         assert_eq!(TargetFormatIsa::IosIpa.as_str(), "ios-ipa");
+        // Frozen codes and names: existing 1..=9 never move, V3 rows are additive.
+        for (t, code, name) in [
+            (TargetFormatIsa::ElfX86_64, 1, "elf-x86_64"),
+            (TargetFormatIsa::ElfAarch64, 2, "elf-aarch64"),
+            (TargetFormatIsa::MachoX86_64, 3, "macho-x86_64"),
+            (TargetFormatIsa::MachoArm64, 4, "macho-arm64"),
+            (TargetFormatIsa::MachoArm64e, 5, "macho-arm64e"),
+            (TargetFormatIsa::PeX86_64, 6, "pe-x86_64"),
+            (TargetFormatIsa::Other, 7, "other"),
+            (TargetFormatIsa::AndroidApk, 8, "android-apk"),
+            (TargetFormatIsa::IosIpa, 9, "ios-ipa"),
+            (TargetFormatIsa::ElfX86, 10, "elf-x86"),
+            (TargetFormatIsa::ElfArm32, 11, "elf-arm32"),
+            (TargetFormatIsa::PeX86, 12, "pe-x86"),
+            (TargetFormatIsa::ElfRiscv64, 13, "elf-riscv64"),
+            (TargetFormatIsa::ElfRiscv32, 14, "elf-riscv32"),
+            (TargetFormatIsa::ElfMips, 15, "elf-mips"),
+        ] {
+            assert_eq!(t.as_u8(), code);
+            assert_eq!(t.as_str(), name);
+        }
         assert_eq!(TargetFormatIsa::from_u8(0), None);
-        assert_eq!(TargetFormatIsa::from_u8(10), None);
+        assert_eq!(TargetFormatIsa::from_u8(16), None);
+        assert_eq!(TargetFormatIsa::from_u8(u8::MAX), None);
+        for near_miss in [
+            "elf-i386",
+            "elf-x86-64",
+            "elf-arm",
+            "elf-riscv",
+            "elf-mipsel",
+            "pe-i386",
+        ] {
+            assert_eq!(
+                near_miss.parse::<TargetFormatIsa>(),
+                Err(CapsError::InvalidTarget(near_miss.to_string()))
+            );
+        }
         assert_eq!(
             "apk".parse::<TargetFormatIsa>(),
             Err(CapsError::InvalidTarget("apk".to_string()))

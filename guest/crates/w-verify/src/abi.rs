@@ -266,8 +266,9 @@ impl AbiRegs {
         out
     }
 
-    /// Write the return value and execute an ABI-compliant return to the caller.
-    pub fn return_from_stub(&self, cpu: &mut Cpu, retval: u64) -> Result<(), String> {
+    /// Write the return value and execute an ABI-compliant return to the caller, returning the
+    /// return address.
+    pub fn return_from_stub(&self, cpu: &mut Cpu, retval: u64) -> Result<u64, String> {
         cpu.write_reg(self.ret_reg, retval);
         match self.kind {
             AbiKind::SysVAmd64 | AbiKind::Win64 => {
@@ -279,13 +280,13 @@ impl AbiRegs {
                 let ret_addr = u64::from_le_bytes(buf);
                 cpu.write_reg(self.sp_reg, sp.wrapping_add(8));
                 cpu.write_pc(ret_addr);
-                Ok(())
+                Ok(ret_addr)
             }
             AbiKind::Aapcs64 => {
                 let lr = self.lr_reg.ok_or_else(|| "missing x30".to_string())?;
                 let ret_addr = cpu.read_reg(lr);
                 cpu.write_pc(ret_addr);
-                Ok(())
+                Ok(ret_addr)
             }
         }
     }

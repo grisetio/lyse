@@ -547,6 +547,12 @@ fn diff_target_bytes_via_objdiff(
 }
 
 /// Mask operand bytes covered by `reloc_ranges` in both `cand` and `target` (§7.4).
+///
+/// x86 relocations patch whole operand bytes, which are zeroed. On AArch64 and AArch32,
+/// relocations patch operand bitfields inside an instruction, so only those bits are cleared
+/// (`lyse-disasm`'s relocation mask) and the opcode bits are kept. AArch64 and A32 instructions
+/// are the aligned 4-byte word holding the patched byte; a T32 instruction (2 or 4 bytes) is
+/// found by decoding from `entry_va` on each side.
 fn mask_relocations_in_place(
     isa: Isa,
     entry_va: u64,
@@ -555,33 +561,43 @@ fn mask_relocations_in_place(
     reloc_ranges: &[(usize, usize)],
 ) {
     let dec = decoder_for(isa);
+    // Instruction `(offset, len)` containing byte `off` of `bytes`.
+    let containing = |bytes: &[u8], off: usize| -> Option<(usize, usize)> {
+        match isa {
+            Isa::Aarch64 | Isa::Arm32 => {
+                let insn_off = off & !3;
+                (insn_off + 4 <= bytes.len()).then_some((insn_off, 4))
+            }
+            Isa::Thumb => decode_insn_spans(isa, entry_va, bytes)
+                .into_iter()
+                .find(|&(o, l)| off >= o && off < o + l),
+            Isa::X86_64 | Isa::X86 => None,
+        }
+    };
     for &(off, len) in reloc_ranges {
         match isa {
-            Isa::X86_64 => {
+            Isa::X86_64 | Isa::X86 => {
                 let end = off.saturating_add(len).min(cand.len()).min(target.len());
                 if off < end {
                     cand[off..end].fill(0);
                     target[off..end].fill(0);
                 }
             }
-            Isa::Aarch64 => {
-                // On AArch64, relocations patch operand bitfields inside a 4-byte
-                // instruction word; use `lyse-disasm`'s relocation mask to zero only
-                // the operand bits while keeping the opcode bits intact.
-                let insn_off = off & !3;
-                if insn_off + 4 <= cand.len() && insn_off + 4 <= target.len() {
+            Isa::Aarch64 | Isa::Arm32 | Isa::Thumb => {
+                for side in [&mut *cand, &mut *target] {
+                    let Some((insn_off, insn_len)) = containing(side, off) else {
+                        continue;
+                    };
                     let lo = off - insn_off;
-                    let hi = (lo + len).min(4);
-                    let mut c_insn =
-                        dec.decode(entry_va + insn_off as u64, &cand[insn_off..insn_off + 4]);
-                    let mut t_insn =
-                        dec.decode(entry_va + insn_off as u64, &target[insn_off..insn_off + 4]);
-                    dec.mask_relocation(&mut c_insn, lo, hi);
-                    dec.mask_relocation(&mut t_insn, lo, hi);
-                    let c_norm = c_insn.normalized();
-                    let t_norm = t_insn.normalized();
-                    cand[insn_off..insn_off + 4].copy_from_slice(&c_norm[..4]);
-                    target[insn_off..insn_off + 4].copy_from_slice(&t_norm[..4]);
+                    let hi = (lo + len).min(insn_len);
+                    let mut insn = dec.decode(
+                        entry_va + insn_off as u64,
+                        &side[insn_off..insn_off + insn_len],
+                    );
+                    dec.mask_relocation(&mut insn, lo, hi);
+                    let norm = insn.normalized();
+                    let n = norm.len().min(insn_len);
+                    side[insn_off..insn_off + n].copy_from_slice(&norm[..n]);
                 }
             }
         }
@@ -1028,6 +1044,8 @@ mod s1_s2_tests {
             target_segments: Vec::new(),
             candidate_data_segments: Vec::new(),
             code_regions: Vec::new(),
+            data_regions: Vec::new(),
+            closure_code_ranges: Vec::new(),
             code_relocs: Vec::new(),
             seeds: Vec::new(),
             symbols: HashMap::new(),

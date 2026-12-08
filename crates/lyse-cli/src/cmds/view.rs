@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! `lyse view <target>... [--c] [--asm] [--wait] [--timeout <s>] [--verify] [--max-bytes <n>]
-//! [--lines S[:E]] [--ctx|--no-ctx] [--deref-strings] [--deref-syms] [--rodata] [--depth N]`,
+//! `lyse view <target>... [--c] [--asm] [--wait|--no-wait] [--timeout <s>] [--verify]
+//! [--max-bytes <n>] [--lines S[:E]] [--ctx|--no-ctx] [--deref-strings] [--deref-syms]
+//! [--rodata] [--depth N] [--outline] [--t3]`,
 //! the target-less `lyse view --match <s>|--all` function selections, and the zero-leak
 //! `idx/` search modes (§3.1, §3.2, §3.5, §4.4, §6.5, §7.1, INV-OUT-1, INV-RED-1..7).
 
@@ -20,17 +21,18 @@ use lyse_proto::exit_code::ExitCode;
 use lyse_proto::handle::{Handle, HandleKind};
 use lyse_proto::hash::hex_encode;
 use lyse_proto::id::{JobId, JobState};
-use lyse_proto::manifest::{FnFileHeader, FnRenderKind};
+use lyse_proto::manifest::{FnFileHeader, FnRenderKind, RenderEngine};
 use lyse_proto::token::is_safe_token;
 use lyse_proto::wire::{DaemonRequest, DaemonResponse, TypedError};
 
 use crate::attest::TrustVerifier;
 use crate::cmds::check::decode_fail_args;
 use crate::cmds::{
-    flag_value, parse_claim_tier, parse_hex_va, parse_isolation_tier, parse_max_bytes,
-    parse_timeout_secs, parse_u64_any, print_verb_help,
+    VIEW_DEFAULT_WAIT_SECS, VIEW_T3_DEFAULT_WAIT_SECS, WaitMode, flag_value, outline,
+    parse_claim_tier, parse_hex_va, parse_isolation_tier, parse_max_bytes, parse_timeout_secs,
+    parse_u64_any, print_verb_help, rodata,
 };
-use crate::daemon::{DEFAULT_WAIT_TIMEOUT_SECS, send_request, wait_for_job};
+use crate::daemon::{job_status_once, send_request, wait_for_job};
 use crate::db::{
     CheckRow, ClaimRow, FnContext, FnRow, FnSort, WorkspaceSnapshot, is_canonical_handle,
     load_check_by_att_id, load_checks_for_claim, load_claim_by_id, load_claim_impl_source,
@@ -61,16 +63,19 @@ const BATCH_NOTE_BYTES: usize = 384;
 /// Deepest `--depth` call-graph slice.
 const MAX_SLICE_DEPTH: u8 = 2;
 
-/// Read-only data references previewed by `--rodata`, and bytes per preview.
-const MAX_RODATA_REFS: usize = 6;
-const RODATA_PREVIEW_BYTES: u64 = 32;
+/// Most functions one `--t3` view may escalate (T3 is expensive).
+const MAX_T3_TARGETS: usize = 8;
 
 const USAGE: &str = "\
 usage: lyse view <target>... [flags]
        lyse view --match <substr> | --all  [function flags]
   targets: 0xVA|VA (batch: 0xA 0xB ...), idx/NAME, claim@ID, att@ID, str@..., sym@...
-  function: [--c] [--asm] [--wait] [--timeout <s>] [--lines S[:E]] [--no-ctx] [--deref-strings]
-            [--deref-syms] [--rodata] [--depth 0..2] [--verify]
+  function: [--c] [--asm] [--lines S[:E]] [--no-ctx] [--deref-strings] [--deref-syms]
+            [--rodata] [--depth 0..2] [--outline] [--t3] [--verify]
+            [--no-wait | --wait] [--timeout <s>]  (blocks up to 15 s by default; --t3 120 s)
+  --outline: skeleton of a big function with exact --lines S:E per switch/loop/if block
+  --rodata: referenced tables up to 1 KiB as hex / C arrays, tagged (aes-sbox, crc32-table, ...)
+  --t3: escalate --c to T3 (w-ghidra) decompilation
   no target: --match <substr> (fn names + verified symbols, framed) | --all (app functions)
   idx/strings.tsv: [--match <substr>] [--referenced] [--deref] [--lines S[:E]]
   idx/functions.tsv: [--match <substr>] [--deref-syms] [--app-only] [--sort centrality|size|va] [--lines S[:E]]
@@ -81,7 +86,7 @@ usage: lyse view <target>... [flags]
 struct ViewOpts {
     want_c: bool,
     want_asm: bool,
-    wait: bool,
+    wait: WaitMode,
     timeout_secs: Option<u32>,
     verify: bool,
     max_bytes: usize,
@@ -97,6 +102,8 @@ struct ViewOpts {
     all: bool,
     rodata: bool,
     depth: u8,
+    outline: bool,
+    t3: bool,
 }
 
 enum Target {
@@ -137,6 +144,9 @@ fn classify_target(s: &str) -> Result<Target, CliError> {
     )))
 }
 
+/// Flag summary printed after a parse error (one line).
+const FLAGS_HINT: &str = "<0xVA>... [--c] [--asm] [--depth 0..2] [--rodata] [--deref-syms] [--deref-strings] [--outline] [--t3] [--lines S:E] [--no-ctx] [--no-wait] [--timeout <s>] | --match <s> | --all | idx/NAME | str@/sym@/claim@/att@";
+
 pub fn execute(
     parser: &mut lexopt::Parser,
     ws_flag: &mut Option<String>,
@@ -145,7 +155,7 @@ pub fn execute(
     let mut opts = ViewOpts {
         want_c: false,
         want_asm: false,
-        wait: false,
+        wait: WaitMode::Default,
         timeout_secs: None,
         verify: false,
         max_bytes: DEFAULT_MAX_BYTES,
@@ -161,18 +171,23 @@ pub fn execute(
         all: false,
         rodata: false,
         depth: 0,
+        outline: false,
+        t3: false,
     };
 
     while let Some(arg) = parser
         .next()
-        .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
+        .map_err(|e| crate::cmds::parse_err("view", e, FLAGS_HINT))?
     {
         match arg {
             Short('h') | Long("help") => return print_verb_help(USAGE),
             Long("ws") => *ws_flag = Some(flag_value(parser)?),
             Long("c") => opts.want_c = true,
             Long("asm") => opts.want_asm = true,
-            Long("wait") => opts.wait = true,
+            Long("wait") => opts.wait.set(true)?,
+            Long("no-wait") => opts.wait.set(false)?,
+            Long("outline") => opts.outline = true,
+            Long("t3") => opts.t3 = true,
             Long("verify") => opts.verify = true,
             Long("ctx") => opts.ctx = true,
             Long("no-ctx") => opts.ctx = false,
@@ -221,15 +236,18 @@ pub fn execute(
                     .map_err(|_| CliError::usage("E_INVALID_REQUEST: non-UTF-8 view target"))?;
                 raw_targets.push(s);
             }
-            _ => {
-                return Err(CliError::usage(format!(
-                    "E_INVALID_REQUEST: unexpected argument to `view`: {}",
-                    arg.unexpected()
-                )));
-            }
+            _ => return Err(crate::cmds::unexpected_arg("view", arg, FLAGS_HINT)),
         }
     }
 
+    if opts.t3 && opts.want_asm && !opts.want_c {
+        return Err(CliError::usage(
+            "E_INVALID_REQUEST: --t3 escalates C decompilation; pass --c (with or without --asm)",
+        ));
+    }
+    if opts.t3 {
+        opts.want_c = true;
+    }
     if raw_targets.is_empty() {
         if !opts.all && opts.needle.is_none() {
             return Err(CliError::usage(format!("E_INVALID_REQUEST: {USAGE}")));
@@ -318,15 +336,18 @@ pub fn execute(
     }
 }
 
-fn fn_only_flags(opts: &ViewOpts) -> [(&'static str, bool); 7] {
+fn fn_only_flags(opts: &ViewOpts) -> [(&'static str, bool); 10] {
     [
         ("--c", opts.want_c),
         ("--asm", opts.want_asm),
-        ("--wait", opts.wait),
+        ("--wait", opts.wait == WaitMode::Explicit),
+        ("--no-wait", opts.wait == WaitMode::NoWait),
         ("--deref-strings", opts.deref_strings),
         ("--all", opts.all),
         ("--rodata", opts.rodata),
         ("--depth", opts.depth > 0),
+        ("--outline", opts.outline),
+        ("--t3", opts.t3),
     ]
 }
 
@@ -518,6 +539,11 @@ fn view_functions(
     opts: &ViewOpts,
     notes: &[String],
 ) -> Result<ExitCode, CliError> {
+    if opts.t3 && vas.len() > MAX_T3_TARGETS {
+        return Err(CliError::usage(format!(
+            "E_INVALID_REQUEST: --t3 escalates at most {MAX_T3_TARGETS} functions per call"
+        )));
+    }
     let kinds: &[FnRenderKind] = match (opts.want_c, opts.want_asm) {
         (true, true) => &[FnRenderKind::C, FnRenderKind::Asm],
         (false, true) => &[FnRenderKind::Asm],
@@ -533,11 +559,20 @@ fn view_functions(
         })?);
     }
 
+    // `--t3` wants a T3 (`w-ghidra`) C render. A fresh render from another engine is kept
+    // as a fallback to show while the T3 job runs or when it yields nothing.
+    let deep = |kind: FnRenderKind| opts.t3 && kind == FnRenderKind::C;
+    let is_deep_render = |content: &str| file_engine(content) == Some(RenderEngine::Ghidra);
     let mut files: HashMap<(u64, FnRenderKind), (PathBuf, String)> = HashMap::new();
+    let mut fallback: HashMap<(u64, FnRenderKind), (PathBuf, String)> = HashMap::new();
     let mut misses: Vec<(u64, FnRenderKind)> = Vec::new();
     for row in &rows {
         for &kind in kinds {
             match read_fresh_fn_file(&snap.ws_dir, row.entry_va, kind, need_gen(row, kind)) {
+                Some(hit) if deep(kind) && !is_deep_render(&hit.1) => {
+                    fallback.insert((row.entry_va, kind), hit);
+                    misses.push((row.entry_va, kind));
+                }
                 Some(hit) => {
                     files.insert((row.entry_va, kind), hit);
                 }
@@ -548,30 +583,38 @@ fn view_functions(
 
     let single_unit = vas.len() * kinds.len() == 1;
     let mut miss_state: HashMap<(u64, FnRenderKind), MissState> = HashMap::new();
+    // First job still running when the implicit wait bound expired, and that bound.
+    let mut still_running: Option<(JobId, u32)> = None;
     if !misses.is_empty() {
         // Dispatch every miss before waiting on any: `lysed` coalesces and runs them concurrently.
         let sock = env.daemon_sock();
-        let t_secs = opts.timeout_secs.unwrap_or(if opts.wait {
-            DEFAULT_WAIT_TIMEOUT_SECS
+        let implicit = if opts.t3 {
+            VIEW_T3_DEFAULT_WAIT_SECS
         } else {
-            0
-        });
+            VIEW_DEFAULT_WAIT_SECS
+        };
+        let t_secs = opts.wait.timeout_secs(opts.timeout_secs, implicit);
+        let blocks = opts.wait.blocks();
         let mut jobs: Vec<JobId> = Vec::new();
         for &(va, kind) in &misses {
-            let job_id = dispatch_view_miss(&sock, &snap, va, kind, opts.wait, t_secs)?;
+            let job_id = if deep(kind) {
+                dispatch_view_deep(&sock, &snap, va)?
+            } else {
+                dispatch_view_miss(&sock, &snap, va, kind, blocks, t_secs)?
+            };
             if !jobs.contains(&job_id) {
                 jobs.push(job_id);
             }
             miss_state.insert((va, kind), MissState::Queued(job_id));
         }
 
-        if !opts.wait {
+        if !blocks {
             let first = jobs[0];
             let _ = writeln!(
                 io::stderr(),
-                "# miss: queued {first}; pass --wait to block and print (batch: lyse view 0xA 0xB --c --wait)"
+                "# miss: queued {first}; drop --no-wait to block and print (view blocks by default)"
             );
-            if files.is_empty() {
+            if files.is_empty() && fallback.is_empty() {
                 let mut out = io::stdout().lock();
                 for j in &jobs {
                     writeln!(out, "{j}").map_err(io_err)?;
@@ -582,14 +625,30 @@ fn view_functions(
             let deadline = Instant::now() + std::time::Duration::from_secs(u64::from(t_secs));
             let mut outcome: HashMap<JobId, (JobState, Option<TypedError>)> = HashMap::new();
             for &job_id in &jobs {
+                if still_running.is_some() {
+                    // The implicit bound passed: pick up jobs that already ended, without waiting.
+                    if let Ok(Some(t)) = job_status_once(&sock, job_id) {
+                        outcome.insert(job_id, (t.state, t.error));
+                    }
+                    continue;
+                }
                 let left_ms = deadline
                     .saturating_duration_since(Instant::now())
                     .as_millis();
                 let left = u32::try_from(left_ms.div_ceil(1000)).unwrap_or(u32::MAX);
-                let terminal = wait_for_job(&sock, job_id, left.max(1))?;
-                outcome.insert(job_id, (terminal.state, terminal.error));
+                match wait_for_job(&sock, job_id, left.max(1)) {
+                    Ok(terminal) => {
+                        outcome.insert(job_id, (terminal.state, terminal.error));
+                    }
+                    // Only the implicit bound degrades to a miss; `--wait` keeps E_TIMEOUT.
+                    Err(e) if e.code == ExitCode::Timeout && opts.wait == WaitMode::Default => {
+                        still_running = Some((job_id, t_secs));
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             if single_unit
+                && fallback.is_empty()
                 && let Some((state, err)) = outcome.get(&jobs[0])
                 && matches!(state, JobState::Failed | JobState::Canceled)
             {
@@ -606,36 +665,75 @@ fn view_functions(
                 let Some(MissState::Queued(job_id)) = miss_state.remove(&(va, kind)) else {
                     continue;
                 };
-                let (state, err) = outcome
-                    .get(&job_id)
-                    .cloned()
-                    .unwrap_or((JobState::Done, None));
-                if matches!(state, JobState::Failed | JobState::Canceled) {
-                    miss_state.insert((va, kind), MissState::Failed(job_id, err));
-                    continue;
-                }
+                let finished = match outcome.get(&job_id) {
+                    Some((JobState::Failed | JobState::Canceled, err)) => {
+                        miss_state.insert((va, kind), MissState::Failed(job_id, *err));
+                        continue;
+                    }
+                    Some(_) => true,
+                    None => false,
+                };
                 let fresh_need = snap.lookup_fn(va)?.map_or(0, |r| need_gen(&r, kind));
-                match read_fresh_fn_file(&snap.ws_dir, va, kind, fresh_need) {
-                    Some(hit) => {
+                let state = match read_fresh_fn_file(&snap.ws_dir, va, kind, fresh_need) {
+                    Some(hit) if !deep(kind) || is_deep_render(&hit.1) => {
+                        fallback.remove(&(va, kind));
                         files.insert((va, kind), hit);
+                        continue;
                     }
-                    None => {
-                        miss_state.insert((va, kind), MissState::NotRendered(job_id));
+                    Some(hit) => {
+                        fallback.insert((va, kind), hit);
+                        if finished {
+                            MissState::NotRendered(job_id)
+                        } else {
+                            MissState::Queued(job_id)
+                        }
                     }
-                }
+                    None if finished => MissState::NotRendered(job_id),
+                    None => MissState::Queued(job_id),
+                };
+                miss_state.insert((va, kind), state);
             }
             if files.is_empty()
+                && fallback.is_empty()
                 && miss_state
                     .values()
-                    .all(|m| matches!(m, MissState::NotRendered(_)))
+                    .all(|m| matches!(m, MissState::NotRendered(_) | MissState::Queued(_)))
             {
                 let mut out = io::stdout().lock();
                 for j in &jobs {
                     writeln!(out, "{j}").map_err(io_err)?;
                 }
+                drop(out);
+                still_running_hint(still_running);
                 return Ok(ExitCode::Miss);
             }
         }
+    }
+
+    // `--t3` units without a T3 render show the freshest other render, labeled.
+    let mut unit_notes: HashMap<(u64, FnRenderKind), String> = HashMap::new();
+    for (key, hit) in fallback {
+        if files.contains_key(&key) {
+            continue;
+        }
+        let engine = file_engine(&hit.1).map_or("unknown", |e| e.as_str());
+        let why = match miss_state.get(&key) {
+            Some(MissState::Queued(j)) => format!("T3 job {j} queued"),
+            Some(MissState::Failed(j, Some(e))) => format!("T3 job {j} failed: {e}"),
+            Some(MissState::Failed(j, None)) => format!("T3 job {j} failed"),
+            Some(MissState::NotRendered(j)) => {
+                format!("T3 job {j} finished without a w-ghidra render")
+            }
+            None => "no T3 render".to_string(),
+        };
+        if matches!(miss_state.get(&key), Some(MissState::NotRendered(_))) {
+            miss_state.remove(&key);
+        }
+        unit_notes.insert(
+            key,
+            format!("// t3 0x{:x}: {why}; showing engine={engine}", key.0),
+        );
+        files.insert(key, hit);
     }
 
     // Render every VA under one shared INV-OUT-1 budget, split fairly between targets.
@@ -643,6 +741,7 @@ fn view_functions(
     let mut remaining = Budget::FULL;
     let mut integrity_failed = false;
     let mut saw_sym_handle = false;
+    let mut capped: Vec<String> = Vec::new();
     for note in notes {
         if remaining.fits(note, Budget { lines: 0, bytes: 0 }) {
             buf.extend_from_slice(note.as_bytes());
@@ -676,11 +775,14 @@ fn view_functions(
                 .collect();
             let mut flags: Vec<&str> = kinds.iter().map(|&k| kind_flag(k)).collect();
             for (flag, set) in [
-                ("--wait", opts.wait),
+                ("--wait", opts.wait == WaitMode::Explicit),
+                ("--no-wait", opts.wait == WaitMode::NoWait),
                 ("--no-ctx", !opts.ctx),
                 ("--deref-syms", opts.deref_syms),
                 ("--deref-strings", opts.deref_strings),
                 ("--rodata", opts.rodata),
+                ("--outline", opts.outline),
+                ("--t3", opts.t3),
             ] {
                 if set {
                     flags.push(flag);
@@ -709,7 +811,7 @@ fn view_functions(
         // Keep every trailer unit atomic so framed untrusted blocks (`--deref-strings`,
         // `--deref-syms`) are never split mid-frame (INV-RED-6).
         let mut trailer: Vec<Vec<String>> = Vec::new();
-        if (opts.ctx || opts.deref_strings || opts.deref_syms || opts.rodata)
+        if (opts.ctx || opts.deref_strings || opts.deref_syms || opts.rodata || opts.outline)
             && let Some(mut ctx) = snap.load_fn_context(row.entry_va)?
         {
             filter_nul_terminated_data_refs(env, &snap, &mut ctx.data_refs);
@@ -734,8 +836,14 @@ fn view_functions(
                     trailer.push(vec![notice]);
                 }
             }
-            if opts.ctx {
+            if opts.ctx || opts.outline {
                 trailer.extend(ctx_lines(&ctx).into_iter().map(|l| vec![l]));
+            }
+            if opts.outline
+                && !opts.rodata
+                && let Some(line) = rodata::table_summary(env, &snap, &ctx)
+            {
+                trailer.push(vec![line]);
             }
             if opts.deref_strings {
                 let (groups, bad) = deref_fn_strings(env, &snap, &ctx, opts.max_bytes, disclose);
@@ -746,7 +854,7 @@ fn view_functions(
                 trailer.extend(groups);
             }
             if opts.rodata {
-                trailer.extend(rodata_previews(env, &snap, &ctx, disclose));
+                trailer.extend(rodata::previews(env, &snap, &ctx, disclose));
             }
         }
         let mut claims_buf: Vec<u8> = Vec::new();
@@ -787,15 +895,41 @@ fn view_functions(
         let code_budget = share.saturating_sub(trailer_cost);
         let mut used = Budget { lines: 0, bytes: 0 };
         for (ki, &kind) in kinds.iter().enumerate() {
-            let kshare = code_budget.saturating_sub(used).share(kinds.len() - ki);
+            let mut kshare = code_budget.saturating_sub(used).share(kinds.len() - ki);
             if kshare.lines == 0 || kshare.bytes == 0 {
                 break;
             }
             let key = (row.entry_va, kind);
             if let Some((path, content)) = files.get(&key) {
+                if let Some(note) = unit_notes.get(&key)
+                    && kshare.lines > 1
+                    && note.len() + 1 < kshare.bytes
+                {
+                    buf.extend_from_slice(note.as_bytes());
+                    buf.push(b'\n');
+                    let cost = Budget::of_lines(std::slice::from_ref(note));
+                    used.lines += cost.lines;
+                    used.bytes += cost.bytes;
+                    kshare = kshare.saturating_sub(cost);
+                }
                 let next_cmd = format!("lyse view 0x{:x} {}", row.entry_va, kind_flag(kind));
-                let u =
-                    write_fn_file_bounded(path, content, opts.lines, kshare, &next_cmd, &mut buf)?;
+                let skeleton = if opts.outline && opts.lines.is_none() {
+                    outline::outline_lines(row.entry_va, kind, content)
+                } else {
+                    None
+                };
+                let u = match skeleton {
+                    Some(lines) => write_lines_bounded(&lines, kshare, &mut buf),
+                    None => {
+                        let u = write_fn_file_bounded(
+                            path, content, opts.lines, kshare, &next_cmd, &mut buf,
+                        )?;
+                        if opts.lines.is_none() && u.lines < content.lines().count() {
+                            capped.push(format!("0x{:x} {}", row.entry_va, kind_flag(kind)));
+                        }
+                        u
+                    }
+                };
                 used.lines += u.lines;
                 used.bytes += u.bytes;
             } else {
@@ -859,7 +993,16 @@ fn view_functions(
             "# note: this binary has redacted symbol names (sym@...); do not guess which sub_<va> matches a function name — resolve via: lyse view <sym@...> or lyse view idx/functions.tsv --match <name>"
         );
     }
+    if let Some(first) = capped.first() {
+        let _ = writeln!(
+            io::stderr(),
+            "# hint: {} function view(s) hit the 200-line cap; skeleton with exact --lines ranges: lyse view {first} --outline",
+            capped.len()
+        );
+    }
     out.flush().map_err(io_err)?;
+    drop(out);
+    still_running_hint(still_running);
 
     if integrity_failed {
         return Err(CliError::integrity(
@@ -878,6 +1021,82 @@ fn view_functions(
     Ok(ExitCode::Success)
 }
 
+/// Stderr note for a job still running after the implicit wait bound expired.
+fn still_running_hint(still_running: Option<(JobId, u32)>) {
+    if let Some((job, secs)) = still_running {
+        let _ = writeln!(
+            io::stderr(),
+            "# miss: {job} still running after {secs}s; rerun the same command to keep waiting (or pass --timeout <s>)"
+        );
+    }
+}
+
+/// Write generated lines within `budget`; the last kept line says how many were dropped.
+fn write_lines_bounded(lines: &[String], budget: Budget, buf: &mut Vec<u8>) -> Budget {
+    let mut used = Budget { lines: 0, bytes: 0 };
+    let inner = Budget {
+        lines: budget.lines.saturating_sub(1),
+        bytes: budget.bytes.saturating_sub(96),
+    };
+    for (i, line) in lines.iter().enumerate() {
+        if !inner.fits(line, used) {
+            let note = format!("// outline truncated: {} more line(s)", lines.len() - i);
+            if budget.fits(&note, used) {
+                buf.extend_from_slice(note.as_bytes());
+                buf.push(b'\n');
+                used.lines += 1;
+                used.bytes += note.len() + 1;
+            }
+            break;
+        }
+        buf.extend_from_slice(line.as_bytes());
+        buf.push(b'\n');
+        used.lines += 1;
+        used.bytes += line.len() + 1;
+    }
+    used
+}
+
+/// Engine named in a `fn/` file's `// lyse gen=` header.
+fn file_engine(content: &str) -> Option<RenderEngine> {
+    content
+        .lines()
+        .next()
+        .and_then(|l| FnFileHeader::parse_line(l).ok())
+        .map(|h| h.engine)
+}
+
+/// Send one `ViewDeep` (T3, `w-ghidra`) request and return the accepted job.
+/// Always sends `wait: false` so `lysed` returns `JobAccepted` immediately and the
+/// caller waits via `wait_for_job` under its shared deadline.
+fn dispatch_view_deep(sock: &Path, snap: &WorkspaceSnapshot, va: u64) -> Result<JobId, CliError> {
+    let req = DaemonRequest::ViewDeep {
+        slice_sha256: snap.slice_sha256,
+        entry_va: va,
+        wait: false,
+        timeout_secs: 0,
+    };
+    accepted_job(send_request(sock, &req)?, "ViewDeep")
+}
+
+/// The job of a `JobAccepted` answer; every other answer is an error.
+fn accepted_job(resp: DaemonResponse, what: &str) -> Result<JobId, CliError> {
+    match resp {
+        DaemonResponse::JobAccepted { job_id, .. } => Ok(job_id),
+        DaemonResponse::Unsupported { reasons } => {
+            let rs: Vec<&str> = reasons.iter().map(|r| r.as_str()).collect();
+            Err(CliError::unsupported(format!(
+                "E_UNSUPPORTED({})",
+                rs.join(",")
+            )))
+        }
+        DaemonResponse::Error(err) => Err(CliError::from_typed_error(err)),
+        DaemonResponse::JobStatus { .. } => Err(CliError::internal(format!(
+            "E_INTERNAL: unexpected JobStatus response to {what}"
+        ))),
+    }
+}
+
 /// Send one `ViewMiss` and return the accepted job.
 fn dispatch_view_miss(
     sock: &Path,
@@ -894,20 +1113,7 @@ fn dispatch_view_miss(
         wait,
         timeout_secs,
     };
-    match send_request(sock, &req)? {
-        DaemonResponse::JobAccepted { job_id, .. } => Ok(job_id),
-        DaemonResponse::Unsupported { reasons } => {
-            let rs: Vec<&str> = reasons.iter().map(|r| r.as_str()).collect();
-            Err(CliError::unsupported(format!(
-                "E_UNSUPPORTED({})",
-                rs.join(",")
-            )))
-        }
-        DaemonResponse::Error(err) => Err(CliError::from_typed_error(err)),
-        DaemonResponse::JobStatus { .. } => Err(CliError::internal(
-            "E_INTERNAL: unexpected JobStatus response to ViewMiss",
-        )),
-    }
+    accepted_job(send_request(sock, &req)?, "ViewMiss")
 }
 
 fn is_hex_text(s: &str) -> bool {
@@ -1070,7 +1276,7 @@ fn deref_fn_sym(
 /// immediately after the run is NUL (a real C string). Binary tables whose prefix
 /// happens to be printable ASCII (such as the AES S-box `63 7c 77 7b f2`, `"c|w{"`)
 /// have a non-NUL byte after the run and stay visible to `data_refs=` and `--rodata`.
-fn filter_nul_terminated_data_refs(
+pub(crate) fn filter_nul_terminated_data_refs(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
     refs: &mut Vec<crate::db::DataRef>,
@@ -1092,43 +1298,6 @@ fn filter_nul_terminated_data_refs(
         let mut next_byte = [0u8; 1];
         read_exact_at(f, &mut next_byte, d.file_off + slen).is_ok() && next_byte[0] != 0
     });
-}
-
-/// `--rodata`: hex-only previews of up to 32 bytes at each read-only data reference.
-///
-/// Bytes are printed as hex only, never decoded to text, so no target text reaches the
-/// output (INV-RED-7). One line per reference, within `budget`.
-fn rodata_previews(
-    env: &LyseEnv,
-    snap: &WorkspaceSnapshot,
-    ctx: &FnContext,
-    budget: Budget,
-) -> Vec<Vec<String>> {
-    if ctx.data_refs.is_empty() {
-        return Vec::new();
-    }
-    let sample = File::open(env.sample_path(&snap.slice_sha256)).ok();
-    let mut out: Vec<Vec<String>> = Vec::new();
-    let mut used = Budget { lines: 0, bytes: 0 };
-    for d in ctx.data_refs.iter().take(MAX_RODATA_REFS) {
-        let n = d.max_avail.min(RODATA_PREVIEW_BYTES) as usize;
-        let mut raw = vec![0u8; n];
-        let read = sample
-            .as_ref()
-            .is_some_and(|f| read_exact_at(f, &mut raw, d.file_off).is_ok());
-        let line = if read {
-            format!("// rodata 0x{:x} ({n}B): {}", d.va, hex_encode(&raw))
-        } else {
-            format!("// rodata 0x{:x}: unreadable", d.va)
-        };
-        if !budget.fits(&line, used) {
-            break;
-        }
-        used.lines += 1;
-        used.bytes += line.len() + 1;
-        out.push(vec![line]);
-    }
-    out
 }
 
 /// First token of a CLI error message (`E_...`), never any target text.
@@ -1227,7 +1396,7 @@ fn read_verified_handle(
 }
 
 /// Read `fn/<addr>.{c,asm}` and verify INV-GEN-2 freshness (`header.gen >= need_gen`).
-fn read_fresh_fn_file(
+pub(crate) fn read_fresh_fn_file(
     ws_dir: &Path,
     va: u64,
     kind: FnRenderKind,

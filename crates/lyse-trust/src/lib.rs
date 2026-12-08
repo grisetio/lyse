@@ -10,6 +10,7 @@
 //! - `INV-AUTH-1..3`, `INV-TIER-2..3`, `INV-CLM-1..2`, `INV-ID-1`, `INV-ID-4`, `INV-2B-1..4`,
 //!   `INV-ATT-1..5`.
 
+pub mod closure;
 pub mod crypto;
 pub mod engine;
 pub mod event;

@@ -547,14 +547,17 @@ impl TrustEngine {
     }
 
     fn handle_transfer_claims(&mut self, req: TransferClaimsRequest) -> TrustResponse {
-        let (resp, mutated) = match crate::transfer::execute_transfer(&mut self.store, &req) {
-            Ok(pair) => pair,
+        let evidence = crate::transfer::ClosureEvidence::from_config(&self.config);
+        let outcome = match crate::transfer::execute_transfer(&mut self.store, &req, evidence) {
+            Ok(outcome) => outcome,
             Err(err) => return TrustResponse::Error(err),
         };
-        if mutated && let Err(e) = self.publish_after_commit() {
+        if outcome.mutated
+            && let Err(e) = self.publish_after_commit()
+        {
             return TrustResponse::Error(e.to_typed_error());
         }
-        TrustResponse::TransferCompleted(resp)
+        TrustResponse::TransferCompleted(outcome.response)
     }
 
     fn handle_request_check(&mut self, claim_id: u64, mode: CheckMode) -> TrustResponse {

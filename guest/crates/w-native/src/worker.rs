@@ -24,7 +24,8 @@ pub const MAX_REQUEST_LEN: usize = 1024 * 1024;
 struct CachedSlice {
     bytes: Arc<[u8]>,
     t0: T0Output,
-    analysis: Analysis,
+    /// `None` for a slice without a native disassembler (RISC-V, MIPS).
+    analysis: Option<Analysis>,
 }
 
 /// Stateful Zone 2A native binary worker serving `SliceScan`, `AnalyzeT0T1`, and `MechCheck`.
@@ -255,7 +256,7 @@ impl NativeWorker {
         };
         let res = run_mech_check(
             &cached.t0,
-            &cached.analysis,
+            cached.analysis.as_ref(),
             &cached.bytes,
             entry_va,
             claim_kind,

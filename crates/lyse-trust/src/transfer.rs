@@ -15,17 +15,181 @@
 //!    bytes per INV-ID-2(c)). `Verified` and `Human` claims are downgraded; `Guess`
 //!    stays `Guess`; `Evidenced` stays `Evidenced`; contradicted (`Refuted`) and
 //!    retracted claims are skipped.
+//!
+//! `ClaimKind::Impl` additionally requires equal *closure keys* (see [`crate::closure`]):
+//! `fn_content_hash` v1 zeroes call targets and relocated operands, so a byte-identical
+//! caller can sit on top of a changed callee or a changed constant table. An `impl` claim
+//! transfers only when the closure key of the source function equals the closure key of
+//! the destination function; a changed or unknown closure skips the `impl` claim while
+//! `Name`, `Sig`, `Type`, and `Note` still transfer on the `fn_content_hash` match. The
+//! closure inputs are the published `ws/<slice>/facts.db` of each slice and its
+//! content-addressed slice copy `samples/<slice_sha256>`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use lyse_proto::claim::{ClaimCandidate, ClaimKind, ClaimTier, select_winning_claim};
-use lyse_proto::id::{FnContentHash, FnHashAlg, FnId, Sha256};
+use lyse_proto::id::{FnContentHash, FnHashAlg, FnId, Sha256, SliceSha256};
 use lyse_proto::wire::{
     ErrorCode, TransferClaimsRequest, TransferClaimsResponse, TransferFnEntry, TypedError,
 };
 
+use crate::closure::{ClosureUnknown, SliceBytes, SliceClosureFacts};
+use crate::engine::TrustConfig;
 use crate::event::encode_claim_value;
 use crate::store::{PlannedTransferClaim, StoredClaim, TrustStore};
+
+/// Where `lyse-trustd` reads the closure evidence of a slice for `impl` transfer.
+#[derive(Debug, Clone, Copy)]
+pub struct ClosureEvidence<'a> {
+    /// `$LYSE_STATE`; the published facts live at `<state>/ws/<slice_sha256>/facts.db`.
+    pub state_dir: &'a Path,
+    /// Content-addressed sample store; the slice copy is `<samples_dir>/<slice_sha256>`.
+    pub samples_dir: &'a Path,
+}
+
+impl<'a> ClosureEvidence<'a> {
+    pub fn from_config(config: &'a TrustConfig) -> Self {
+        Self {
+            state_dir: &config.state_dir,
+            samples_dir: &config.samples_src_dir,
+        }
+    }
+
+    pub fn facts_db_path(&self, slice: &SliceSha256) -> PathBuf {
+        self.state_dir
+            .join("ws")
+            .join(slice.to_string())
+            .join("facts.db")
+    }
+
+    pub fn slice_path(&self, slice: &SliceSha256) -> PathBuf {
+        self.samples_dir.join(slice.to_string())
+    }
+
+    fn load(
+        &self,
+        slice: &SliceSha256,
+        fns: &[TransferFnEntry],
+    ) -> Result<SliceClosureFacts, ClosureUnknown> {
+        SliceClosureFacts::load(
+            &self.facts_db_path(slice),
+            slice,
+            fns,
+            SliceBytes::content_addressed_file(self.slice_path(slice), *slice),
+        )
+    }
+}
+
+/// Which slice of a transfer a closure problem was found in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransferSide {
+    Source,
+    Destination,
+}
+
+/// Outcome of the closure check for one matched pair whose `impl` claim was considered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImplClosureStatus {
+    /// Both closure keys are known and equal: the `impl` claim may transfer.
+    Unchanged { key: Sha256 },
+    /// Both closure keys are known and differ (`changed_closure`): `impl` is skipped.
+    Changed { src_key: Sha256, dst_key: Sha256 },
+    /// A closure key could not be computed: `impl` is skipped.
+    Unknown {
+        side: TransferSide,
+        reason: ClosureUnknown,
+    },
+}
+
+/// Closure decision for one matched `(src, dst)` pair with a transferable `impl` claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImplClosureDecision {
+    pub src_entry_va: u64,
+    pub dst_entry_va: u64,
+    pub fn_content_hash: FnContentHash,
+    pub status: ImplClosureStatus,
+}
+
+/// Full result of [`execute_transfer`].
+///
+/// `response` is the closed wire summary. The `impl` closure fields are not on the wire
+/// yet: carrying them needs new `TransferClaimsResponse` fields in `lyse-proto`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferOutcome {
+    pub response: TransferClaimsResponse,
+    /// `true` iff at least one claim was committed to `claims.db`.
+    pub mutated: bool,
+    /// Matched pairs whose `impl` claim was skipped because the closure keys differ.
+    pub skipped_impl_changed_closure: u32,
+    /// Matched pairs whose `impl` claim was skipped because a closure key is unknown.
+    pub skipped_impl_unknown_closure: u32,
+    /// One entry per matched pair whose winning `impl` claim reached the closure check,
+    /// in source `entry_va` order.
+    pub impl_closure: Vec<ImplClosureDecision>,
+}
+
+/// Lazily loaded closure facts for both slices of one transfer.
+struct ImplClosureGate<'a> {
+    evidence: ClosureEvidence<'a>,
+    req: &'a TransferClaimsRequest,
+    src: Option<Result<SliceClosureFacts, ClosureUnknown>>,
+    dst: Option<Result<SliceClosureFacts, ClosureUnknown>>,
+}
+
+impl<'a> ImplClosureGate<'a> {
+    fn new(evidence: ClosureEvidence<'a>, req: &'a TransferClaimsRequest) -> Self {
+        Self {
+            evidence,
+            req,
+            src: None,
+            dst: None,
+        }
+    }
+
+    fn decide(&mut self, m: &UniqueFnMatch) -> ImplClosureDecision {
+        let src = self.src.get_or_insert_with(|| {
+            self.evidence
+                .load(&self.req.src_slice_sha256, &self.req.src_fns)
+        });
+        let src_key = src
+            .as_mut()
+            .map_err(|e| *e)
+            .and_then(|f| f.closure_key(m.src_fn_id.entry_va));
+        let status = match src_key {
+            Err(reason) => ImplClosureStatus::Unknown {
+                side: TransferSide::Source,
+                reason,
+            },
+            Ok(src_key) => {
+                let dst = self.dst.get_or_insert_with(|| {
+                    self.evidence
+                        .load(&self.req.dst_slice_sha256, &self.req.dst_fns)
+                });
+                match dst
+                    .as_mut()
+                    .map_err(|e| *e)
+                    .and_then(|f| f.closure_key(m.dst_fn_id.entry_va))
+                {
+                    Err(reason) => ImplClosureStatus::Unknown {
+                        side: TransferSide::Destination,
+                        reason,
+                    },
+                    Ok(dst_key) if dst_key == src_key => {
+                        ImplClosureStatus::Unchanged { key: src_key }
+                    }
+                    Ok(dst_key) => ImplClosureStatus::Changed { src_key, dst_key },
+                }
+            }
+        };
+        ImplClosureDecision {
+            src_entry_va: m.src_fn_id.entry_va,
+            dst_entry_va: m.dst_fn_id.entry_va,
+            fn_content_hash: m.fn_content_hash,
+            status,
+        }
+    }
+}
 
 /// Typed reason why a source function entry was not eligible for transfer (§4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -195,12 +359,14 @@ pub fn match_unique_functions(
 
 /// Execute (or dry-run) a `fn_content_hash` claim transfer against `store` (§4.3).
 ///
-/// Returns `(response, mutated)` where `mutated` is `true` iff at least one claim was
-/// committed to `claims.db` (so the caller should publish a fresh snapshot).
+/// `impl` claims additionally pass the closure check against `evidence`. When
+/// `outcome.mutated` is `true`, at least one claim was committed to `claims.db`, so the
+/// caller should publish a fresh snapshot.
 pub fn execute_transfer(
     store: &mut TrustStore,
     req: &TransferClaimsRequest,
-) -> Result<(TransferClaimsResponse, bool), TypedError> {
+    evidence: ClosureEvidence<'_>,
+) -> Result<TransferOutcome, TypedError> {
     if store.is_rollback_locked() {
         return Err(TypedError::new(ErrorCode::RollbackDetected, 0));
     }
@@ -245,6 +411,10 @@ pub fn execute_transfer(
     let mut downgraded_from_human = 0u32;
     let mut skipped_existing = 0u32;
     let mut skipped_refuted = 0u32;
+    let mut gate = ImplClosureGate::new(evidence, req);
+    let mut impl_closure = Vec::new();
+    let mut skipped_impl_changed_closure = 0u32;
+    let mut skipped_impl_unknown_closure = 0u32;
 
     for m in &plan.matches {
         // `ClaimKind::Const` is intentionally excluded: `const` asserts exact bytes,
@@ -302,6 +472,26 @@ pub fn execute_transfer(
 
             if dst_value.validate().is_err() {
                 continue;
+            }
+
+            // `impl` describes the whole computation: require an unchanged closure
+            // (callees, imports, referenced data), not only an equal own body.
+            if kind == ClaimKind::Impl {
+                let decision = gate.decide(m);
+                impl_closure.push(decision);
+                match decision.status {
+                    ImplClosureStatus::Unchanged { .. } => {}
+                    ImplClosureStatus::Changed { .. } => {
+                        skipped_impl_changed_closure =
+                            skipped_impl_changed_closure.saturating_add(1);
+                        continue;
+                    }
+                    ImplClosureStatus::Unknown { .. } => {
+                        skipped_impl_unknown_closure =
+                            skipped_impl_unknown_closure.saturating_add(1);
+                        continue;
+                    }
+                }
             }
 
             let dst_val_blob = encode_claim_value(&dst_value);
@@ -368,5 +558,11 @@ pub fn execute_transfer(
         skipped_invalid_hash: plan.skipped_invalid_hash,
     };
 
-    Ok((resp, mutated))
+    Ok(TransferOutcome {
+        response: resp,
+        mutated,
+        skipped_impl_changed_closure,
+        skipped_impl_unknown_closure,
+        impl_closure,
+    })
 }

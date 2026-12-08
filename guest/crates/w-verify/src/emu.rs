@@ -6,6 +6,20 @@
 //! Runs `icicle-vm` in pure-Rust interpreter mode (`enable_jit = false`) so
 //! neither emulator process ever maps `PROT_EXEC` memory and both can lock down
 //! under `lyse-jail`'s `strict-rust` profile on Linux.
+//!
+//! `target-emu` runs in closure mode: every in-binary code range
+//! ([`EmuInit::closure_code_ranges`]) executes natively, so the root function's internal callees
+//! run without stubs, under one shared instruction budget and a bounded call depth (tracked on
+//! `icicle-vm`'s shadow stack). Control that leaves the closure (an import thunk, an unresolved
+//! GOT/IAT slot, unmapped memory) or a system call ends the case as an unstubbed call; a
+//! `--stub` address is answered by its stub wherever it lies.
+//!
+//! Integer SIMD (SSE/AVX/NEON loads, stores, shuffles, and lane arithmetic, as emitted by
+//! `clang -O2` vectorized loops and struct copies) executes under its SLEIGH semantics. Only
+//! floating-point p-code (`FloatAdd`, `IntToFloat`, ...) ends a target case as `FpSimd`: the
+//! integer-only harness ABI passes no floating-point arguments, and rounding of compiled
+//! floating-point code depends on contraction and evaluation choices the candidate need not
+//! share.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -32,6 +46,7 @@ use crate::ipc::{
 
 const EVENT_FP_SIMD: u64 = 1;
 const EVENT_UNSTUBBED_CALL: u64 = 2;
+const EVENT_CALL_DEPTH: u64 = 3;
 const EVENT_STUB_BASE: u64 = 0x1000;
 
 /// Per-case mutable state shared between `icicle-vm` hooks and `VerifyEnv`.
@@ -43,6 +58,7 @@ struct CaseRunState {
     fp_simd_pc: Option<u64>,
     unstubbed_pc: Option<u64>,
     stub_trap_pc: Option<u64>,
+    call_depth_pc: Option<u64>,
     last_target_pc: u64,
 }
 
@@ -54,6 +70,7 @@ impl CaseRunState {
         self.fp_simd_pc = None;
         self.unstubbed_pc = None;
         self.stub_trap_pc = None;
+        self.call_depth_pc = None;
         self.last_target_pc = entry_va;
     }
 }
@@ -76,7 +93,7 @@ impl Environment for VerifyEnv {
         }
         let val = cpu.exception.value;
         match val {
-            EVENT_FP_SIMD | EVENT_UNSTUBBED_CALL => Some(VmExit::Halt),
+            EVENT_FP_SIMD | EVENT_UNSTUBBED_CALL | EVENT_CALL_DEPTH => Some(VmExit::Halt),
             v if v >= EVENT_STUB_BASE => {
                 let idx = (v - EVENT_STUB_BASE) as usize;
                 let Some(stub) = self.stubs.get(idx).cloned() else {
@@ -97,11 +114,16 @@ impl Environment for VerifyEnv {
                         return Some(VmExit::Halt);
                     }
                 };
-                if self.abi_regs.return_from_stub(cpu, retval).is_err() {
-                    return Some(VmExit::UnhandledException((
-                        ExceptionCode::ReadUnmapped,
-                        cpu.read_reg(self.abi_regs.sp_reg),
-                    )));
+                match self.abi_regs.return_from_stub(cpu, retval) {
+                    // The stub returned without a `ret`: drop the shadow-stack entry its call
+                    // pushed, so call depth stays exact across repeated stub calls.
+                    Ok(ret_addr) => cpu.pop_shadow_stack(ret_addr),
+                    Err(_) => {
+                        return Some(VmExit::UnhandledException((
+                            ExceptionCode::ReadUnmapped,
+                            cpu.read_reg(self.abi_regs.sp_reg),
+                        )));
+                    }
                 }
                 Some(VmExit::Running)
             }
@@ -141,27 +163,52 @@ fn is_float_pcode_op(op: Op) -> bool {
     )
 }
 
+/// `[lo, hi)` code ranges with a sorted binary-search lookup.
+#[derive(Clone, Debug, Default)]
+struct CodeRanges(Vec<(u64, u64)>);
+
+impl CodeRanges {
+    fn new(mut ranges: Vec<(u64, u64)>) -> Self {
+        ranges.retain(|&(lo, hi)| lo < hi);
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (lo, hi) in ranges {
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        Self(merged)
+    }
+
+    fn contains(&self, va: u64) -> bool {
+        let idx = self.0.partition_point(|&(lo, _)| lo <= va);
+        idx > 0 && va < self.0[idx - 1].1
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// Code injector for `target-emu`:
-/// - Tracks executed `lyse-disasm` basic blocks (`hit_blocks`)
-/// - Flags any executed FP/SIMD instruction (via both `lyse-disasm` VAs and lifted p-code ops)
-/// - Flags any execution jumping outside `fn_code_ranges` / stubs / sentinel (`UnstubbedCall`)
+/// - Tracks executed root-function basic blocks (`hit_blocks`)
+/// - Flags executed floating-point p-code (`FpSimd`); integer SIMD runs natively
+/// - Flags control reaching code outside the closure that is not a stub or the return sentinel
+///   (`UnstubbedCall`)
+/// - Checks the call depth at every lifted block group entry inside the closure
 struct TargetCodeInjector {
     block_va_set: HashSet<u64>,
-    fp_simd_vas: HashSet<u64>,
     stub_vas: HashSet<u64>,
-    fn_code_ranges: Vec<(u64, u64)>,
+    closure: CodeRanges,
     block_hook: pcode::HookId,
     fp_hook: pcode::HookId,
     unstubbed_hook: pcode::HookId,
+    depth_hook: Option<pcode::HookId>,
     tmp_block: pcode::Block,
-}
-
-impl TargetCodeInjector {
-    fn in_fn_code(&self, va: u64) -> bool {
-        self.fn_code_ranges
-            .iter()
-            .any(|&(lo, hi)| va >= lo && va < hi)
-    }
 }
 
 impl CodeInjector for TargetCodeInjector {
@@ -169,12 +216,13 @@ impl CodeInjector for TargetCodeInjector {
         let entry_block = &mut code.blocks[group.blocks.0];
         let start = entry_block.start;
 
-        // If target jumps into executable memory outside the function's blocks,
-        // not a registered stub, and not the return sentinel -> UnstubbedCall!
+        // Control left the binary's own code: an import thunk, an unresolved pointer slot, or a
+        // non-code address -> UnstubbedCall. Stubs and the return sentinel are handled by
+        // their own hooks.
         if start != RETURN_SENTINEL_VA
             && !self.stub_vas.contains(&start)
-            && !self.fn_code_ranges.is_empty()
-            && !self.in_fn_code(start)
+            && !self.closure.is_empty()
+            && !self.closure.contains(start)
         {
             entry_block
                 .pcode
@@ -191,6 +239,7 @@ impl CodeInjector for TargetCodeInjector {
             self.tmp_block.next_tmp = block.pcode.next_tmp;
 
             let mut fp_injected_for_insn = false;
+            let mut first_insn = id == group.blocks.0;
 
             for stmt in block.pcode.instructions.drain(..) {
                 if let Op::InstructionMarker = stmt.op {
@@ -198,20 +247,20 @@ impl CodeInjector for TargetCodeInjector {
                     fp_injected_for_insn = false;
                     self.tmp_block.push(stmt);
 
+                    if first_insn {
+                        first_insn = false;
+                        if let Some(depth_hook) = self.depth_hook {
+                            self.tmp_block.push(Op::Hook(depth_hook));
+                            changed = true;
+                        }
+                    }
                     if self.block_va_set.contains(&current_insn_va) {
                         self.tmp_block.push(Op::Hook(self.block_hook));
-                        changed = true;
-                    }
-                    if self.fp_simd_vas.contains(&current_insn_va) {
-                        self.tmp_block.push(Op::Hook(self.fp_hook));
-                        fp_injected_for_insn = true;
                         changed = true;
                     }
                     continue;
                 }
 
-                // Defense in depth: catch any floating-point p-code operation even if not in
-                // the static `fp_simd_vas` list.
                 if !fp_injected_for_insn && is_float_pcode_op(stmt.op) {
                     self.tmp_block.push(Op::Hook(self.fp_hook));
                     fp_injected_for_insn = true;
@@ -437,6 +486,10 @@ pub fn run_emulator_role(expected_role: EmuRole, no_jail_for_test: bool) -> io::
 
 struct EmulatorSession {
     role: EmuRole,
+    /// `target-emu` closure ranges (empty for `candidate-emu`).
+    closure: CodeRanges,
+    /// Addresses outside the closure that are not escapes: stubs and the return sentinel.
+    escape_exempt: HashSet<u64>,
     entry_va: u64,
     insn_budget: u64,
     param_types: Vec<DomainParamType>,
@@ -451,7 +504,14 @@ fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
     let mut config = Config::from_target_triple(abi_kind.icicle_triple());
     // Pure-Rust interpreter mode: compatible with `lyse-jail` `strict-rust` (no PROT_EXEC).
     config.enable_jit = false;
-    config.shadow_stack = ShadowStackState::Disabled;
+    // `target-emu` keeps a shadow stack of return addresses (pushed by lifted calls, popped by
+    // returns, never checked) whose depth bounds closure recursion.
+    let track_depth = init.role == EmuRole::Target && init.max_call_depth > 0;
+    config.shadow_stack = if track_depth {
+        ShadowStackState::Debug
+    } else {
+        ShadowStackState::Disabled
+    };
     config.track_uninitialized = false;
 
     let mut vm = icicle_vm::build_with_path(&config, Path::new(&init.sleigh_processors_dir))
@@ -587,14 +647,27 @@ fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
             cpu.exception = Exception::new(ExceptionCode::Environment, EVENT_UNSTUBBED_CALL);
         });
 
+        let depth_hook = track_depth.then(|| {
+            let max_depth = init.max_call_depth as usize;
+            let state_depth = Rc::clone(&state);
+            vm.cpu.add_hook(move |cpu: &mut Cpu, addr: u64| {
+                if cpu.shadow_stack.depth() > max_depth {
+                    let mut st = state_depth.borrow_mut();
+                    st.call_depth_pc = Some(addr);
+                    st.last_target_pc = addr;
+                    cpu.exception = Exception::new(ExceptionCode::Environment, EVENT_CALL_DEPTH);
+                }
+            })
+        });
+
         let injector = TargetCodeInjector {
             block_va_set: init.target_blocks.iter().copied().collect(),
-            fp_simd_vas: init.fp_simd_vas.iter().copied().collect(),
             stub_vas,
-            fn_code_ranges: init.fn_code_ranges.clone(),
+            closure: CodeRanges::new(init.closure_code_ranges.clone()),
             block_hook,
             fp_hook,
             unstubbed_hook,
+            depth_hook,
             tmp_block: pcode::Block::new(),
         };
         vm.add_injector(injector);
@@ -608,8 +681,13 @@ fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
 
     let base_snapshot = vm.snapshot();
 
+    let mut escape_exempt: HashSet<u64> = init.stubs.iter().map(|s| s.va).collect();
+    escape_exempt.insert(RETURN_SENTINEL_VA);
+
     Ok(EmulatorSession {
         role: init.role,
+        closure: CodeRanges::new(init.closure_code_ranges.clone()),
+        escape_exempt,
         entry_va: init.entry_va,
         insn_budget: init.insn_budget,
         param_types: init.input_param_types.clone(),
@@ -694,12 +772,22 @@ impl EmulatorSession {
         let exit = self.vm.step(self.insn_budget);
         let cur_pc = self.vm.cpu.read_pc();
 
-        let (fp_pc, unstub_pc, trap_pc, hit_blocks, stub_calls, hooked_written, last_target_pc) = {
+        let (
+            fp_pc,
+            unstub_pc,
+            trap_pc,
+            depth_pc,
+            hit_blocks,
+            stub_calls,
+            hooked_written,
+            last_target_pc,
+        ) = {
             let st = self.state.borrow();
             (
                 st.fp_simd_pc,
                 st.unstubbed_pc,
                 st.stub_trap_pc,
+                st.call_depth_pc,
                 st.hit_blocks.iter().copied().collect::<Vec<_>>(),
                 st.stub_calls.clone(),
                 st.written_pages.iter().copied().collect::<Vec<_>>(),
@@ -707,10 +795,34 @@ impl EmulatorSession {
             )
         };
 
+        // In closure mode, a fault while fetching from outside the binary's code (a call
+        // through an unresolved GOT/IAT slot into unmapped or non-executable memory) is a call
+        // that left the binary, and a system call is an external effect: both are unstubbed.
+        let escaped_pc = match exit {
+            VmExit::UnhandledException((code, _))
+                if self.role == EmuRole::Target && !self.closure.is_empty() =>
+            {
+                let fetch_fault = matches!(
+                    code,
+                    ExceptionCode::ExecViolation
+                        | ExceptionCode::ExecUnaligned
+                        | ExceptionCode::ReadUnmapped
+                        | ExceptionCode::ReadPerm
+                        | ExceptionCode::InvalidInstruction
+                );
+                let outside =
+                    !self.closure.contains(cur_pc) && !self.escape_exempt.contains(&cur_pc);
+                (code == ExceptionCode::Syscall || (fetch_fault && outside)).then_some(cur_pc)
+            }
+            _ => None,
+        };
+
         let status = if let Some(pc) = fp_pc {
             CaseExecStatus::FpSimd { pc }
-        } else if let Some(pc) = unstub_pc {
+        } else if let Some(pc) = unstub_pc.or(escaped_pc) {
             CaseExecStatus::UnstubbedCall { pc }
+        } else if let Some(pc) = depth_pc {
+            CaseExecStatus::BudgetExhausted { pc }
         } else if let Some(pc) = trap_pc {
             CaseExecStatus::Fault {
                 kind: FaultKind::Trap,

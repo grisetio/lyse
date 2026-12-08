@@ -87,6 +87,10 @@ pub struct StackConfig {
     pub verify_lld: Option<PathBuf>,
     pub pinned_cpu: Option<u32>,
     pub keep_state: bool,
+    /// `--eager`: eager whole-binary T2 preanalysis. `lysed` runs with `--bg-t2`, and
+    /// `lyse open` gets `--preanalyze` when the CLI offers it. Default `false`: T2 stays
+    /// lazy (a cold `lyse view` miss decompiles on demand).
+    pub eager: bool,
 }
 
 impl StackConfig {
@@ -171,6 +175,7 @@ impl StackConfig {
             verify_lld,
             pinned_cpu,
             keep_state,
+            eager: false,
         })
     }
 
@@ -770,6 +775,8 @@ pub struct LyseStack {
     lysed: Child,
     seen_workspaces: BTreeSet<String>,
     pub start_ms: u64,
+    /// `lyse open --help` lists `--preanalyze` (probed only when `cfg.eager`).
+    open_preanalyze: bool,
 }
 
 impl LyseStack {
@@ -929,6 +936,7 @@ impl LyseStack {
             return Err(e);
         }
 
+        let open_preanalyze = cfg.eager && lyse_open_offers_preanalyze(&cfg.lyse_bin);
         let start_ms = t0.elapsed().as_millis() as u64;
         Ok(Self {
             cfg,
@@ -939,6 +947,7 @@ impl LyseStack {
             lysed,
             seen_workspaces: BTreeSet::new(),
             start_ms,
+            open_preanalyze,
         })
     }
 
@@ -949,9 +958,11 @@ impl LyseStack {
         let t0 = Instant::now();
         let mut cmd = Command::new(&self.cfg.lyse_bin);
         apply_single_core_env(&mut cmd);
-        cmd.arg("open")
-            .arg(binary)
-            .arg("--wait")
+        cmd.arg("open").arg(binary);
+        if self.open_preanalyze {
+            cmd.arg("--preanalyze");
+        }
+        cmd.arg("--wait")
             .arg("--timeout")
             .arg(secs.to_string())
             .env("LYSE_STATE", &self.cfg.state_dir)
@@ -1111,7 +1122,24 @@ fn lysed_args(
         a.extend(["--w-kuna".into(), wk.into(), "--kuna-bin".into(), kb.into()]);
     }
     a.extend(["--workers", "1", "--max-live-vms", "1", "--disable-bg-t3"].map(OsString::from));
+    if cfg.eager {
+        a.push("--bg-t2".into());
+    }
     a
+}
+
+/// True when `lyse open --help` names a `--preanalyze` flag.
+fn lyse_open_offers_preanalyze(lyse: &Path) -> bool {
+    run_capture_pg(
+        Command::new(lyse).args(["open", "--help"]),
+        None,
+        Duration::from_secs(5),
+        None,
+    )
+    .is_ok_and(|c| {
+        String::from_utf8_lossy(&c.stdout).contains("--preanalyze")
+            || c.stderr_lossy().contains("--preanalyze")
+    })
 }
 
 /// Environment for `lyse-trustd` naming the verify toolchain: `LYSE_VERIFY_CLANG` and
@@ -1249,6 +1277,7 @@ mod tests {
             verify_lld: Some(PathBuf::from("/t/ld.lld")),
             pinned_cpu: None,
             keep_state: false,
+            eager: false,
         }
     }
 
@@ -1280,6 +1309,15 @@ mod tests {
         // Without a kuna binary, w-kuna is not configured at all.
         let a = args_of(&test_cfg(Some("/b/w-kuna"), None));
         assert!(!a.iter().any(|x| x == "--w-kuna" || x == "--kuna-bin"));
+    }
+
+    #[test]
+    fn eager_stack_warms_t2_in_the_background() {
+        let mut cfg = test_cfg(Some("/b/w-kuna"), Some("/b/kuna"));
+        cfg.eager = true;
+        let a = args_of(&cfg);
+        assert_eq!(a.iter().filter(|x| *x == "--bg-t2").count(), 1, "{a:?}");
+        assert!(a.iter().any(|x| x == "--disable-bg-t3"));
     }
 
     #[test]

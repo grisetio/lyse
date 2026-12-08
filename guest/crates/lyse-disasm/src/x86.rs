@@ -1,4 +1,4 @@
-//! x86-64 backend on `iced-x86` (decoder + instr_info features only).
+//! x86-64 and 32-bit x86 backends on `iced-x86` (decoder + instr_info features only).
 
 use iced_x86::{
     CpuidFeature, Decoder as IcedDecoder, DecoderOptions, EncodingKind, FlowControl, Instruction,
@@ -17,87 +17,21 @@ const MIN_POINTER_IMM: u64 = 0x1_0000;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct X86_64Decoder;
 
+/// 32-bit x86 decoder backed by `iced-x86`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct X86Decoder;
+
 impl Decoder for X86_64Decoder {
     fn isa(&self) -> Isa {
         Isa::X86_64
     }
 
     fn decode(&self, va: u64, bytes: &[u8]) -> DecodedInsn {
-        let window = &bytes[..bytes.len().min(MAX_X86_LEN)];
-        let mut decoder = IcedDecoder::with_ip(64, window, va, DecoderOptions::NONE);
-        let ins = decoder.decode();
-        if ins.is_invalid() || ins.len() == 0 {
-            return DecodedInsn::invalid(va, window, 1);
-        }
-        let len = ins.len();
-        let mut out = DecodedInsn::new(va, &window[..len]);
-        out.mnemonic_id = ins.mnemonic() as u16;
-        out.flow = flow_of(&ins);
-        out.is_fp_simd = is_fp_simd(&ins);
-        out.rare = is_rare(&ins);
-
-        let offsets = decoder.get_constant_offsets(&ins);
-
-        // Branch and call targets: iced reports the relative displacement of near branches as an
-        // immediate operand.
-        if has_near_branch(&ins) && offsets.has_immediate() {
-            let lo = offsets.immediate_offset();
-            out.mask_bytes(lo, lo + offsets.immediate_size());
-        }
-
-        let has_mem = ins.op_kinds().any(|k| k == OpKind::Memory);
-        if has_mem && ins.is_ip_rel_memory_operand() {
-            if offsets.has_displacement() {
-                let lo = offsets.displacement_offset();
-                out.mask_bytes(lo, lo + offsets.displacement_size());
-            }
-            out.mem_refs.push(MemRef {
-                target: ins.ip_rel_memory_address(),
-                kind: MemRefKind::RipRelative,
-                addr_taken: ins.mnemonic() == Mnemonic::Lea,
-            });
-        } else if has_mem
-            && ins.memory_base() == Register::None
-            && ins.memory_index() == Register::None
-            && !matches!(ins.memory_segment(), Register::FS | Register::GS)
-            && ins.memory_displ_size() >= 4
-        {
-            out.mem_refs.push(MemRef {
-                target: ins.memory_displacement64(),
-                kind: MemRefKind::Absolute,
-                addr_taken: ins.mnemonic() == Mnemonic::Lea,
-            });
-        }
-
-        if let Some(value) = pointer_immediate(&ins) {
-            out.mem_refs.push(MemRef {
-                target: value,
-                kind: MemRefKind::Immediate,
-                addr_taken: true,
-            });
-        }
-        out
+        decode(64, va, bytes)
     }
 
     fn padding_len(&self, bytes: &[u8]) -> usize {
-        match bytes {
-            [] => 0,
-            [0xCC, ..] | [0x90, ..] => 1,
-            // Zero fill; shorter runs are usually the tail of an immediate.
-            [0x00, 0x00, 0x00, 0x00, ..] => bytes.iter().take_while(|&&b| b == 0).count(),
-            // Multi-byte nops start with 0F 1F or with prefixes (66, segment overrides).
-            [0x0F | 0x66 | 0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65, ..] => {
-                let window = &bytes[..bytes.len().min(MAX_X86_LEN)];
-                let mut decoder = IcedDecoder::with_ip(64, window, 0, DecoderOptions::NONE);
-                let ins = decoder.decode();
-                if !ins.is_invalid() && ins.mnemonic() == Mnemonic::Nop {
-                    ins.len()
-                } else {
-                    0
-                }
-            }
-            _ => 0,
-        }
+        padding_len(64, bytes)
     }
 
     fn prologue(&self, bytes: &[u8]) -> Prologue {
@@ -121,6 +55,133 @@ impl Decoder for X86_64Decoder {
     fn mask_relocation(&self, insn: &mut DecodedInsn, lo: usize, hi: usize) {
         // x86 relocations patch exactly the operand bytes they cover.
         insn.mask_bytes(lo, hi);
+    }
+}
+
+impl Decoder for X86Decoder {
+    fn isa(&self) -> Isa {
+        Isa::X86
+    }
+
+    fn decode(&self, va: u64, bytes: &[u8]) -> DecodedInsn {
+        decode(32, va, bytes)
+    }
+
+    fn padding_len(&self, bytes: &[u8]) -> usize {
+        match bytes {
+            // gcc's 32-bit padding: `mov esi, esi`, `lea esi, [esi]`, `lea edi, [edi]`, and
+            // `lea esi, [esi + eiz]` in their disp8 and disp32 forms.
+            [0x89, 0xF6, ..] => 2,
+            [0x8D, 0x76 | 0x7F, 0x00, ..] => 3,
+            [0x8D, 0x74 | 0x7C, 0x26 | 0x27, 0x00, ..] => 4,
+            [0x8D, 0xB6 | 0xBF, 0, 0, 0, 0, ..] => 6,
+            [0x8D, 0xB4 | 0xBC, 0x26 | 0x27, 0, 0, 0, 0, ..] => 7,
+            _ => padding_len(32, bytes),
+        }
+    }
+
+    fn prologue(&self, bytes: &[u8]) -> Prologue {
+        match bytes {
+            // endbr32
+            [0xF3, 0x0F, 0x1E, 0xFB, ..] => Prologue::LandingPad,
+            // push ebp; mov ebp, esp (both encodings)
+            [0x55, 0x89, 0xE5, ..] | [0x55, 0x8B, 0xEC, ..] => Prologue::Strong,
+            // push of a callee-saved register (ebx, ebp, esi, edi) followed by another push or a
+            // stack adjustment
+            [0x53 | 0x55..=0x57, 0x53 | 0x55..=0x57, ..]
+            | [0x53 | 0x55..=0x57, 0x83 | 0x81, 0xEC, ..] => Prologue::Weak,
+            // sub esp, imm8 / imm32
+            [0x83, 0xEC, ..] | [0x81, 0xEC, ..] => Prologue::Weak,
+            _ => Prologue::None,
+        }
+    }
+
+    fn mask_relocation(&self, insn: &mut DecodedInsn, lo: usize, hi: usize) {
+        insn.mask_bytes(lo, hi);
+    }
+}
+
+/// Decode one instruction in 64-bit or 32-bit mode.
+fn decode(bitness: u32, va: u64, bytes: &[u8]) -> DecodedInsn {
+    let window = &bytes[..bytes.len().min(MAX_X86_LEN)];
+    let mut decoder = IcedDecoder::with_ip(bitness, window, va, DecoderOptions::NONE);
+    let ins = decoder.decode();
+    if ins.is_invalid() || ins.len() == 0 {
+        return DecodedInsn::invalid(va, window, 1);
+    }
+    let len = ins.len();
+    let mut out = DecodedInsn::new(va, &window[..len]);
+    out.mnemonic_id = ins.mnemonic() as u16;
+    out.flow = flow_of(&ins);
+    out.is_fp_simd = is_fp_simd(&ins);
+    out.rare = is_rare(&ins);
+
+    let offsets = decoder.get_constant_offsets(&ins);
+
+    // Branch and call targets: iced reports the relative displacement of near branches as an
+    // immediate operand.
+    if has_near_branch(&ins) && offsets.has_immediate() {
+        let lo = offsets.immediate_offset();
+        out.mask_bytes(lo, lo + offsets.immediate_size());
+    }
+
+    let has_mem = ins.op_kinds().any(|k| k == OpKind::Memory);
+    if has_mem && ins.is_ip_rel_memory_operand() {
+        if offsets.has_displacement() {
+            let lo = offsets.displacement_offset();
+            out.mask_bytes(lo, lo + offsets.displacement_size());
+        }
+        out.mem_refs.push(MemRef {
+            target: ins.ip_rel_memory_address(),
+            kind: MemRefKind::RipRelative,
+            addr_taken: ins.mnemonic() == Mnemonic::Lea,
+        });
+    } else if has_mem
+        && ins.memory_base() == Register::None
+        && ins.memory_index() == Register::None
+        && !matches!(ins.memory_segment(), Register::FS | Register::GS)
+        && ins.memory_displ_size() >= 4
+    {
+        let target = match bitness {
+            64 => ins.memory_displacement64(),
+            _ => u64::from(ins.memory_displacement32()),
+        };
+        out.mem_refs.push(MemRef {
+            target,
+            kind: MemRefKind::Absolute,
+            addr_taken: ins.mnemonic() == Mnemonic::Lea,
+        });
+    }
+
+    if let Some(value) = pointer_immediate(&ins) {
+        out.mem_refs.push(MemRef {
+            target: value,
+            kind: MemRefKind::Immediate,
+            addr_taken: true,
+        });
+    }
+    out
+}
+
+/// Length of the padding instruction or run at `bytes[0]` in 64-bit or 32-bit mode.
+fn padding_len(bitness: u32, bytes: &[u8]) -> usize {
+    match bytes {
+        [] => 0,
+        [0xCC, ..] | [0x90, ..] => 1,
+        // Zero fill; shorter runs are usually the tail of an immediate.
+        [0x00, 0x00, 0x00, 0x00, ..] => bytes.iter().take_while(|&&b| b == 0).count(),
+        // Multi-byte nops start with 0F 1F or with prefixes (66, segment overrides).
+        [0x0F | 0x66 | 0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65, ..] => {
+            let window = &bytes[..bytes.len().min(MAX_X86_LEN)];
+            let mut decoder = IcedDecoder::with_ip(bitness, window, 0, DecoderOptions::NONE);
+            let ins = decoder.decode();
+            if !ins.is_invalid() && ins.mnemonic() == Mnemonic::Nop {
+                ins.len()
+            } else {
+                0
+            }
+        }
+        _ => 0,
     }
 }
 

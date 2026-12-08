@@ -27,6 +27,10 @@ use lyse_proto::wire::{
     T0T1Facts, XrefKind, XrefRecord,
 };
 use yaxpeax_arch::{Decoder as _, U8Reader};
+use yaxpeax_arm::armv7::{
+    ConditionCode as A32Cond, InstDecoder as A32Decoder, Opcode as A32Opcode,
+    Operand as A32Operand, Reg as A32Reg,
+};
 use yaxpeax_arm::armv8::a64::{
     InstDecoder as ArmDecoder, Opcode as ArmOpcode, Operand as ArmOperand, SIMDSizeCode,
     ShiftStyle, SizeCode,
@@ -38,17 +42,38 @@ use crate::t0::{CodeRegionSpan, RedactedSymMeta, T0Output, read_virtual_bytes};
 
 /// Complete T1 output pairing wire-ready [`T0T1Facts`] with the [`Analysis`] (kept
 /// in-process for mechanical checks and testing).
+///
+/// `analysis` is `None` for a slice whose ISA has no native disassembler (RISC-V, MIPS): its
+/// facts carry the T0 index (segments, symbols, strings, imports) and no functions.
 pub struct T1Output {
-    pub analysis: Analysis,
+    pub analysis: Option<Analysis>,
     pub facts: T0T1Facts,
 }
 
 /// Run T1 disassembly, FLIRT library tagging, and closed Token IR generation on T0 output.
 pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Output {
-    let regions = t0.borrow_code_regions(slice_bytes);
+    let Some(isa) = t0.isa else {
+        let facts = T0T1Facts {
+            format: t0.format,
+            segs: t0.segs,
+            fns: Vec::new(),
+            calls: Vec::new(),
+            xrefs: Vec::new(),
+            strs: t0.strs,
+            imps: t0.imps,
+            syms: t0.syms,
+            asm_streams: Vec::new(),
+        };
+        return T1Output {
+            analysis: None,
+            facts,
+        };
+    };
     let input = AnalysisInput {
-        isa: t0.isa,
-        regions,
+        isa,
+        regions: t0.borrow_code_regions(slice_bytes),
+        // Read-only data the jump-table recovery may read entries from.
+        data_regions: t0.borrow_data_regions(slice_bytes),
         seeds: t0.seeds.clone(),
         relocs: t0.relocs.clone(),
         noreturn: t0.noreturn.clone(),
@@ -61,7 +86,6 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
     let known_fns: HashSet<u64> = analysis.functions.iter().map(|f| f.entry_va).collect();
     let object_starts = data_object_starts(&analysis, &t0);
     let flag_ctx = FlagCtx::new(
-        t0.isa,
         &t0.segs,
         slice_bytes,
         &t0.code_regions,
@@ -144,7 +168,9 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
             if xrefs.len() >= MAX_XREFS {
                 break;
             }
-            let kind = if xr.addr_taken {
+            // A recovered jump table is read by its dispatch (`MemRefKind::JumpTable`, from the
+            // indirect jump to entry 0); case targets are intra-function block edges.
+            let kind = if xr.addr_taken && xr.kind != MemRefKind::JumpTable {
                 XrefKind::Addr
             } else {
                 XrefKind::Read
@@ -157,8 +183,7 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
         }
 
         if asm_streams.len() < MAX_FN_TOKEN_STREAMS {
-            let tokens =
-                emit_function_tokens(t0.isa, func, &known_fns, &t0.sym_by_va, &t0.str_by_va);
+            let tokens = emit_function_tokens(func, &known_fns, &t0.sym_by_va, &t0.str_by_va);
             asm_streams.push(FnTokenStream {
                 entry_va: func.entry_va,
                 tokens,
@@ -178,7 +203,10 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
         asm_streams,
     };
 
-    T1Output { analysis, facts }
+    T1Output {
+        analysis: Some(analysis),
+        facts,
+    }
 }
 
 // ===========================================================================
@@ -266,7 +294,6 @@ fn data_object_starts(analysis: &Analysis, t0: &T0Output) -> Vec<u64> {
 
 /// Read-only view of the T0 facts that [`compute_fn_flags`] needs.
 struct FlagCtx<'a> {
-    isa: Isa,
     segs: &'a [SegRecord],
     slice_bytes: &'a [u8],
     /// Executable section spans `[va, end)`. Read-only data can share an `r-x` segment with
@@ -280,7 +307,6 @@ struct FlagCtx<'a> {
 
 impl<'a> FlagCtx<'a> {
     fn new(
-        isa: Isa,
         segs: &'a [SegRecord],
         slice_bytes: &'a [u8],
         code_regions: &[CodeRegionSpan],
@@ -296,7 +322,6 @@ impl<'a> FlagCtx<'a> {
             .collect();
         let str_len_by_va = strs.iter().filter_map(|s| Some((s.va?, s.len))).collect();
         Self {
-            isa,
             segs,
             slice_bytes,
             code_spans,
@@ -362,13 +387,15 @@ fn compute_fn_flags(ctx: &FlagCtx<'_>, func: &Function) -> u32 {
     if cfg_has_cycle(func) {
         flags |= FN_FLAG_LOOP;
     }
-    if has_switch(ctx.isa, func) {
+    if has_switch(func) {
         flags |= FN_FLAG_SWITCH;
     }
 
-    let scan = match ctx.isa {
-        Isa::X86_64 => scan_x86_insns(func),
+    let scan = match func.isa {
+        Isa::X86_64 => scan_x86_insns(func, 64),
+        Isa::X86 => scan_x86_insns(func, 32),
         Isa::Aarch64 => scan_arm64_insns(func),
+        Isa::Arm32 | Isa::Thumb => scan_arm32_insns(func),
     };
     if scan.crypto_isa {
         flags |= FN_FLAG_CRYPTO_ISA;
@@ -455,9 +482,16 @@ fn cfg_has_cycle(func: &Function) -> bool {
     false
 }
 
-/// True when the function ends a block with an indirect jump that is not a tail call through a
-/// fixed pointer slot (import thunk, `jmp [rip+X]`, Mach-O `__stubs`, arm64e `braa`).
-fn has_switch(isa: Isa, func: &Function) -> bool {
+/// True when the function has a recovered jump table, or ends a block with an indirect jump that
+/// is not a tail call through a fixed pointer slot (import thunk, `jmp [rip+X]`, Mach-O
+/// `__stubs`, arm64e `braa`).
+///
+/// On AArch32 only recovered tables count: `bx rN`, `ldr pc, [ip, #n]!` (PLT), and `mov pc, rN`
+/// are as often tail calls and thunks as dispatches.
+fn has_switch(func: &Function) -> bool {
+    if !func.jump_tables.is_empty() {
+        return true;
+    }
     func.blocks.iter().any(|blk| {
         let Some((last, body)) = blk.insns.split_last() else {
             return false;
@@ -465,9 +499,10 @@ fn has_switch(isa: Isa, func: &Function) -> bool {
         if last.flow != FlowKind::IndirectBranch || last.mem_refs.iter().any(|m| !m.addr_taken) {
             return false;
         }
-        match isa {
-            Isa::X86_64 => true,
+        match func.isa {
+            Isa::X86_64 | Isa::X86 => true,
             Isa::Aarch64 => !arm64_is_slot_branch(last, body),
+            Isa::Arm32 | Isa::Thumb => false,
         }
     })
 }
@@ -525,7 +560,7 @@ fn insn_word(insn: &DecodedInsn) -> u32 {
     u32::from_le_bytes([insn.bytes[0], insn.bytes[1], insn.bytes[2], insn.bytes[3]])
 }
 
-fn scan_x86_insns(func: &Function) -> InsnScan {
+fn scan_x86_insns(func: &Function, bitness: u32) -> InsnScan {
     let mut scan = InsnScan::default();
     let mut imms = ImmTracker::default();
     for insn in func.blocks.iter().flat_map(|b| &b.insns) {
@@ -539,7 +574,7 @@ fn scan_x86_insns(func: &Function) -> InsnScan {
         if x86_is_crypto_isa(m) {
             scan.crypto_isa = true;
         }
-        if x86_is_bitmix(m) && !(x86_is_xor_family(m) && x86_is_zero_idiom(insn)) {
+        if x86_is_bitmix(m) && !(x86_is_xor_family(m) && x86_is_zero_idiom(insn, bitness)) {
             scan.bitmix += 1;
         }
         // Immediates (imm32 and both halves of imm64) are little-endian inside the encoding.
@@ -672,8 +707,8 @@ fn x86_is_bitmix(m: IcedMnemonic) -> bool {
 }
 
 /// True for `xor r, r` / `pxor x, x` style register-zeroing idioms (not data mixing).
-fn x86_is_zero_idiom(insn: &DecodedInsn) -> bool {
-    let mut decoder = IcedDecoder::with_ip(64, insn.raw(), insn.va, DecoderOptions::NONE);
+fn x86_is_zero_idiom(insn: &DecodedInsn, bitness: u32) -> bool {
+    let mut decoder = IcedDecoder::with_ip(bitness, insn.raw(), insn.va, DecoderOptions::NONE);
     let ins = decoder.decode();
     if ins.is_invalid() || ins.op0_kind() != OpKind::Register {
         return false;
@@ -718,6 +753,114 @@ fn scan_arm64_insns(func: &Function) -> InsnScan {
     }
     scan.crypto_imm = imms.hit();
     scan
+}
+
+/// The `yaxpeax-arm` AArch32 decoder for a function's instruction set.
+fn a32_decoder(isa: Isa) -> A32Decoder {
+    if isa == Isa::Thumb {
+        A32Decoder::default_thumb()
+    } else {
+        A32Decoder::default()
+    }
+}
+
+/// AArch32 statistics: shifts, rotates, and `eor` (including shifted-register operands) count as
+/// bit mixing; `movw`/`movt` pairs build immediates per register; the Armv8 AES/SHA-1/SHA-256
+/// Advanced SIMD encodings (which `yaxpeax-arm` 0.5 does not decode) count as crypto ISA.
+fn scan_arm32_insns(func: &Function) -> InsnScan {
+    let mut scan = InsnScan::default();
+    let mut imms = ImmTracker::default();
+    let decoder = a32_decoder(func.isa);
+    for blk in &func.blocks {
+        let mut regs: [Option<u32>; 16] = [None; 16];
+        for insn in &blk.insns {
+            scan.total += 1;
+            if !insn.is_valid() {
+                continue;
+            }
+            if arm32_is_crypto_isa(func.isa, insn) {
+                scan.crypto_isa = true;
+            }
+            let mut reader = U8Reader::new(insn.raw());
+            let Ok(decoded) = decoder.decode(&mut reader) else {
+                continue;
+            };
+            let shifted_operand = decoded
+                .operands
+                .iter()
+                .any(|op| matches!(op, A32Operand::RegShift(_)));
+            if matches!(
+                decoded.opcode,
+                A32Opcode::EOR
+                    | A32Opcode::LSL
+                    | A32Opcode::LSR
+                    | A32Opcode::ASR
+                    | A32Opcode::ROR
+                    | A32Opcode::RRX
+            ) || (shifted_operand
+                && matches!(
+                    decoded.opcode,
+                    A32Opcode::ADD | A32Opcode::ORR | A32Opcode::AND | A32Opcode::BIC
+                ))
+            {
+                scan.bitmix += 1;
+            }
+            // `movw` decodes as `mov rd, #imm16`; `movt` replaces the top half.
+            match (decoded.opcode, decoded.operands[0], decoded.operands[1]) {
+                (A32Opcode::MOV, A32Operand::Reg(rd), A32Operand::Imm32(v)) => {
+                    regs[usize::from(rd.number() & 0xF)] = Some(v);
+                    imms.observe(v);
+                }
+                (A32Opcode::MOVT, A32Operand::Reg(rd), A32Operand::Imm32(v)) => {
+                    let r = usize::from(rd.number() & 0xF);
+                    let value = (regs[r].unwrap_or(0) & 0xFFFF) | ((v & 0xFFFF) << 16);
+                    regs[r] = Some(value);
+                    imms.observe(value);
+                }
+                (_, _, A32Operand::Imm32(v)) => imms.observe(v),
+                _ => {
+                    for (r, slot) in regs.iter_mut().enumerate() {
+                        if insn.gpr_writes & (1 << r) != 0 {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    scan.crypto_imm = imms.hit();
+    scan
+}
+
+/// Armv8 AArch32 cryptographic extension (`AESE`, `AESD`, `AESMC`, `AESIMC`, `SHA1*`, `SHA256*`)
+/// and `VMULL.P64`, from the raw A32 or T32 encoding.
+fn arm32_is_crypto_isa(isa: Isa, insn: &DecodedInsn) -> bool {
+    if insn.len != 4 {
+        return false;
+    }
+    let raw = insn_word(insn);
+    // T32 stores the first halfword in bits 15:0; the A32-equivalent Advanced SIMD encoding
+    // replaces the leading `0xEF`/`0xFF` prefix byte with `0xF2`/`0xF3`.
+    let word = if isa == Isa::Thumb {
+        let hw = raw.rotate_right(16);
+        match hw >> 24 {
+            0xEF => (hw & 0x00FF_FFFF) | 0xF200_0000,
+            0xFF => (hw & 0x00FF_FFFF) | 0xF300_0000,
+            _ => return false,
+        }
+    } else {
+        raw
+    };
+    // AESE/AESD/AESMC/AESIMC: 1111 0011 1D11 0000 Vd 0011 xxM0 Vm.
+    let aes = word & 0xFFBF_0F10 == 0xF3B0_0300;
+    // SHA1H: 1111 0011 1D11 1001 Vd 0010 11M0 Vm; SHA1SU1 / SHA256SU0: ... 1010 Vd 0011 1xM0 Vm.
+    let sha_unary = word & 0xFFBF_0FD0 == 0xF3B9_02C0 || word & 0xFFBF_0F90 == 0xF3BA_0380;
+    // SHA1C/P/M/SU0 (1111 0010 0Dxx ...) and SHA256H/H2/SU1 (1111 0011 0Dxx ...):
+    // Vn Vd 1100 N1M0 Vm.
+    let sha_three = word & 0xFE80_0F50 == 0xF200_0C40;
+    // VMULL.P64: 1111 0010 1D10 Vn Vd 1110 N0M0 Vm.
+    let pmull64 = word & 0xFFB0_0F50 == 0xF2A0_0E00;
+    aes || sha_unary || sha_three || pmull64
 }
 
 /// Follow `movz`/`movk` (`mov w8, #0xe667; movk w8, #0x6a09, lsl #16`) and report every
@@ -881,7 +1024,6 @@ fn resolve_target_token(
 }
 
 fn emit_function_tokens(
-    isa: Isa,
     func: &Function,
     known_fns: &HashSet<u64>,
     sym_by_va: &HashMap<u64, RedactedSymMeta>,
@@ -925,8 +1067,9 @@ fn emit_function_tokens(
             out.push(Token::Punct(Punct::Colon));
             out.push(Token::Layout(Layout::Space));
 
-            match isa {
-                Isa::X86_64 => emit_x86_insn_tokens(
+            match func.isa {
+                Isa::X86_64 | Isa::X86 => emit_x86_insn_tokens(
+                    func.isa.address_bits(),
                     insn,
                     &block_labels,
                     known_fns,
@@ -935,6 +1078,15 @@ fn emit_function_tokens(
                     &mut out,
                 ),
                 Isa::Aarch64 => emit_arm64_insn_tokens(
+                    insn,
+                    &block_labels,
+                    known_fns,
+                    sym_by_va,
+                    str_by_va,
+                    &mut out,
+                ),
+                Isa::Arm32 | Isa::Thumb => emit_arm32_insn_tokens(
+                    func.isa,
                     insn,
                     &block_labels,
                     known_fns,
@@ -1209,6 +1361,7 @@ pub(crate) fn iced_reg_to_table(r: IcedReg) -> Option<u16> {
 }
 
 fn emit_x86_insn_tokens(
+    bitness: u32,
     insn: &DecodedInsn,
     block_labels: &HashMap<u64, u32>,
     known_fns: &HashSet<u64>,
@@ -1216,7 +1369,7 @@ fn emit_x86_insn_tokens(
     str_by_va: &HashMap<u64, lyse_proto::handle::Handle>,
     out: &mut Vec<Token>,
 ) {
-    let mut decoder = IcedDecoder::with_ip(64, insn.raw(), insn.va, DecoderOptions::NONE);
+    let mut decoder = IcedDecoder::with_ip(bitness, insn.raw(), insn.va, DecoderOptions::NONE);
     let ins = decoder.decode();
     if ins.is_invalid() {
         out.push(Token::Diag(DiagCode::UnknownIntrinsic));
@@ -1422,11 +1575,28 @@ fn emit_x86_insn_tokens(
                                 });
                             }
                         } else {
-                            out.push(Token::Number {
-                                value: ins.memory_displacement64(),
-                                width: 64,
-                                radix: Radix::Hex,
-                            });
+                            // Absolute address (`[abs32]` on i386, `[disp32]` on x86-64): name it
+                            // like a RIP-relative operand when it is a known string, symbol, or
+                            // function.
+                            let abs = ins.memory_displacement64();
+                            if str_by_va.contains_key(&abs)
+                                || sym_by_va.contains_key(&abs)
+                                || known_fns.contains(&abs)
+                            {
+                                out.push(resolve_target_token(
+                                    abs,
+                                    block_labels,
+                                    known_fns,
+                                    sym_by_va,
+                                    str_by_va,
+                                ));
+                            } else {
+                                out.push(Token::Number {
+                                    value: abs,
+                                    width: 64,
+                                    radix: Radix::Hex,
+                                });
+                            }
                         }
                     }
                 }
@@ -1435,6 +1605,254 @@ fn emit_x86_insn_tokens(
             _ => {
                 out.push(Token::Diag(DiagCode::UnknownIntrinsic));
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AArch32 (A32 / T32) Token Emitter
+// ---------------------------------------------------------------------------
+
+/// Host-table token of an AArch32 core register: `fp` (r11), `sp`, `lr`, `pc`, and `r0`..`r12`
+/// when the host register table names them. Anything else is a closed diagnostic.
+fn arm32_reg_token(reg: A32Reg) -> Token {
+    let name = match reg.number() {
+        11 => "fp".to_string(),
+        13 => "sp".to_string(),
+        14 => "lr".to_string(),
+        15 => "pc".to_string(),
+        n => format!("r{n}"),
+    };
+    lookup_register(&name).map_or(Token::Diag(DiagCode::UnknownIntrinsic), Token::Register)
+}
+
+/// Host-table mnemonic of an AArch32 instruction: the base mnemonic, or `b.<cond>` for a
+/// conditional branch (the condition of other conditional instructions is not rendered).
+fn arm32_mnemonic_token(opcode: A32Opcode, cond: A32Cond) -> Token {
+    let base = opcode.to_string().to_ascii_lowercase();
+    let name = if opcode == A32Opcode::B && cond != A32Cond::AL {
+        let c = match cond {
+            A32Cond::EQ => "eq",
+            A32Cond::NE => "ne",
+            A32Cond::HS => "cs",
+            A32Cond::LO => "cc",
+            A32Cond::MI => "mi",
+            A32Cond::PL => "pl",
+            A32Cond::VS => "vs",
+            A32Cond::VC => "vc",
+            A32Cond::HI => "hi",
+            A32Cond::LS => "ls",
+            A32Cond::GE => "ge",
+            A32Cond::LT => "lt",
+            A32Cond::GT => "gt",
+            A32Cond::LE => "le",
+            A32Cond::AL => "al",
+        };
+        format!("b.{c}")
+    } else {
+        base
+    };
+    lookup_mnemonic(&name).map_or(Token::Diag(DiagCode::UnknownIntrinsic), Token::Mnemonic)
+}
+
+fn push_arm32_imm(
+    value: u64,
+    block_labels: &HashMap<u64, u32>,
+    known_fns: &HashSet<u64>,
+    sym_by_va: &HashMap<u64, RedactedSymMeta>,
+    str_by_va: &HashMap<u64, lyse_proto::handle::Handle>,
+    out: &mut Vec<Token>,
+) {
+    out.push(Token::Punct(Punct::Hash));
+    if value >= 0x1_0000
+        && (str_by_va.contains_key(&value)
+            || sym_by_va.contains_key(&value)
+            || known_fns.contains(&value))
+    {
+        out.push(resolve_target_token(
+            value,
+            block_labels,
+            known_fns,
+            sym_by_va,
+            str_by_va,
+        ));
+    } else {
+        out.push(Token::Number {
+            value,
+            width: 32,
+            radix: Radix::Hex,
+        });
+    }
+}
+
+/// Emit one A32 or T32 instruction. Branch and call targets come from the `lyse-disasm` flow
+/// (Thumb bit cleared), PC-relative literal operands from its memory references, and every
+/// other operand from `yaxpeax-arm`.
+fn emit_arm32_insn_tokens(
+    isa: Isa,
+    insn: &DecodedInsn,
+    block_labels: &HashMap<u64, u32>,
+    known_fns: &HashSet<u64>,
+    sym_by_va: &HashMap<u64, RedactedSymMeta>,
+    str_by_va: &HashMap<u64, lyse_proto::handle::Handle>,
+    out: &mut Vec<Token>,
+) {
+    let mut reader = U8Reader::new(insn.raw());
+    let Ok(decoded) = a32_decoder(isa).decode(&mut reader) else {
+        out.push(Token::Diag(DiagCode::UnknownIntrinsic));
+        return;
+    };
+    out.push(arm32_mnemonic_token(decoded.opcode, decoded.condition));
+
+    let flow_target = match insn.flow {
+        FlowKind::UncondBranch(t) | FlowKind::CondBranch(t) | FlowKind::Call(t) => t,
+        _ => None,
+    };
+    let pc_ref = insn
+        .mem_refs
+        .iter()
+        .find(|m| m.kind == MemRefKind::PcRelative)
+        .map(|m| m.target);
+    let resolve = |va: u64| resolve_target_token(va, block_labels, known_fns, sym_by_va, str_by_va);
+
+    let mut first = true;
+    for op in decoded.operands {
+        if matches!(op, A32Operand::Nothing) {
+            break;
+        }
+        out.push(if first {
+            Token::Layout(Layout::Space)
+        } else {
+            Token::Punct(Punct::Comma)
+        });
+        if !first {
+            out.push(Token::Layout(Layout::Space));
+        }
+        first = false;
+        match op {
+            A32Operand::Reg(r) => out.push(arm32_reg_token(r)),
+            A32Operand::RegWBack(r, wback) => {
+                out.push(arm32_reg_token(r));
+                if wback {
+                    out.push(Token::Punct(Punct::Bang));
+                }
+            }
+            A32Operand::RegList(mask) => {
+                out.push(Token::Punct(Punct::LBrace));
+                let mut first_reg = true;
+                for n in 0..16u8 {
+                    if mask & (1 << n) == 0 {
+                        continue;
+                    }
+                    if !first_reg {
+                        out.push(Token::Punct(Punct::Comma));
+                        out.push(Token::Layout(Layout::Space));
+                    }
+                    first_reg = false;
+                    out.push(arm32_reg_token(A32Reg::from_u8(n)));
+                }
+                out.push(Token::Punct(Punct::RBrace));
+            }
+            A32Operand::RegDeref(r) => {
+                out.push(Token::Punct(Punct::LBracket));
+                out.push(arm32_reg_token(r));
+                out.push(Token::Punct(Punct::RBracket));
+            }
+            A32Operand::RegDerefPreindexOffset(r, imm, add, wback) => {
+                out.push(Token::Punct(Punct::LBracket));
+                match pc_ref {
+                    // A literal-pool load or PC-relative `vldr`: name the literal.
+                    Some(target) if r.number() == 15 => out.push(resolve(target)),
+                    _ => {
+                        out.push(arm32_reg_token(r));
+                        if imm != 0 {
+                            out.push(Token::Operator(if add {
+                                Operator::Add
+                            } else {
+                                Operator::Sub
+                            }));
+                            out.push(Token::Number {
+                                value: u64::from(imm),
+                                width: 16,
+                                radix: Radix::Hex,
+                            });
+                        }
+                    }
+                }
+                out.push(Token::Punct(Punct::RBracket));
+                if wback {
+                    out.push(Token::Punct(Punct::Bang));
+                }
+            }
+            A32Operand::RegDerefPostindexOffset(r, imm, add, _) => {
+                out.push(Token::Punct(Punct::LBracket));
+                out.push(arm32_reg_token(r));
+                out.push(Token::Punct(Punct::RBracket));
+                out.push(Token::Punct(Punct::Comma));
+                out.push(Token::Layout(Layout::Space));
+                if !add {
+                    out.push(Token::Operator(Operator::Sub));
+                }
+                out.push(Token::Number {
+                    value: u64::from(imm),
+                    width: 16,
+                    radix: Radix::Hex,
+                });
+            }
+            A32Operand::RegDerefPreindexReg(r, m, add, wback) => {
+                out.push(Token::Punct(Punct::LBracket));
+                out.push(arm32_reg_token(r));
+                out.push(Token::Operator(if add {
+                    Operator::Add
+                } else {
+                    Operator::Sub
+                }));
+                out.push(arm32_reg_token(m));
+                out.push(Token::Punct(Punct::RBracket));
+                if wback {
+                    out.push(Token::Punct(Punct::Bang));
+                }
+            }
+            A32Operand::RegDerefPostindexReg(r, m, add, _) => {
+                out.push(Token::Punct(Punct::LBracket));
+                out.push(arm32_reg_token(r));
+                out.push(Token::Punct(Punct::RBracket));
+                out.push(Token::Punct(Punct::Comma));
+                out.push(Token::Layout(Layout::Space));
+                if !add {
+                    out.push(Token::Operator(Operator::Sub));
+                }
+                out.push(arm32_reg_token(m));
+            }
+            A32Operand::Imm12(v) => push_arm32_imm(
+                u64::from(v),
+                block_labels,
+                known_fns,
+                sym_by_va,
+                str_by_va,
+                out,
+            ),
+            A32Operand::Imm32(v) => {
+                // `adr` is decoded as `add`/`sub` from pc with an immediate: name the address.
+                match pc_ref {
+                    Some(target) if insn.mem_refs.iter().any(|m| m.addr_taken) => {
+                        out.push(resolve(target));
+                    }
+                    _ => push_arm32_imm(
+                        u64::from(v),
+                        block_labels,
+                        known_fns,
+                        sym_by_va,
+                        str_by_va,
+                        out,
+                    ),
+                }
+            }
+            A32Operand::BranchOffset(_) | A32Operand::BranchThumbOffset(_) => match flow_target {
+                Some(t) => out.push(resolve(t & !1)),
+                None => out.push(Token::Diag(DiagCode::UnknownIntrinsic)),
+            },
+            _ => out.push(Token::Diag(DiagCode::UnknownIntrinsic)),
         }
     }
 }
@@ -2005,6 +2423,7 @@ mod tests {
                 va: 0x1000,
                 bytes: &bytes,
             }],
+            data_regions: Vec::new(),
             seeds: vec![Seed {
                 va: 0x1000,
                 kind: SeedKind::Symbol,
@@ -2245,6 +2664,7 @@ mod tests {
                     va: CODE_VA,
                     bytes: &self.slice[..self.code_len],
                 }],
+                data_regions: Vec::new(),
                 seeds: vec![Seed {
                     va: CODE_VA,
                     kind: SeedKind::Symbol,
@@ -2273,14 +2693,7 @@ mod tests {
             starts.extend(&self.extra_starts);
             starts.sort_unstable();
             starts.dedup();
-            let ctx = FlagCtx::new(
-                self.isa,
-                &self.segs,
-                &self.slice,
-                &spans,
-                &self.strs,
-                starts,
-            );
+            let ctx = FlagCtx::new(&self.segs, &self.slice, &spans, &self.strs, starts);
             let flags = compute_fn_flags(&ctx, &func);
             assert_eq!(
                 flags & !FN_FLAGS_KNOWN,

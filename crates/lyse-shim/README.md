@@ -7,7 +7,7 @@ Optional single-tool MCP / JSON-RPC 2.0 stdio shim for `lyse` (`docs/ARCHITECTUR
 ## Security & Design Guarantees
 
 - `#![forbid(unsafe_code)]`, zero external crates beyond `std` and `lyse-proto` (no `serde`, no async runtime).
-- **Never invokes a shell** (`sh -c` is forbidden). The `command` string is tokenized in Rust with strict quoting rules, rejects shell metacharacters and disallowed flags, permits only the 8 `lyse` verbs (`open`, `status`, `view`, `q`, `mem`, `claim`, `check`, `run`), and executes `lyse` directly via `Command::new(lyse_bin).args(&argv)`.
+- **Never invokes a shell** (`sh -c` is forbidden). The `command` string is tokenized in Rust with strict quoting rules, rejects shell metacharacters and disallowed flags, permits only the 10 `lyse` verbs (`open`, `status`, `view`, `q`, `query`, `diff`, `mem`, `claim`, `check`, `run`), and executes `lyse` directly via `Command::new(lyse_bin).args(&argv)`.
 - Enforces bounded wall-clock execution timeouts (default 180 s) and bounded output caps (default 32 KiB, matching `INV-OUT-1`).
 - Supports both newline-delimited JSON-RPC and `Content-Length` stdio framing.
 

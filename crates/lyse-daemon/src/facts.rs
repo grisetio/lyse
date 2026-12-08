@@ -361,16 +361,12 @@ fn is_allowed_enum_or_meta_key(val: &str) -> bool {
             // isolation tiers
             | "microvm-strict"
             | "process-jailed-degraded"
-            // target format ISAs
-            | "elf-x86_64"
-            | "elf-aarch64"
-            | "macho-x86_64"
-            | "macho-arm64"
-            | "macho-arm64e"
-            | "pe-x86_64"
-            | "android-apk"
-            | "ios-ipa"
     ) {
+        return true;
+    }
+    // Target format ISAs: every closed `TargetFormatIsa` value, so new capability rows
+    // (`elf-x86`, `elf-arm32`, `pe-x86`, `elf-riscv64`, `elf-riscv32`, `elf-mips`) ingest.
+    if TargetFormatIsa::ALL.iter().any(|f| f.as_str() == val) {
         return true;
     }
 
@@ -722,10 +718,9 @@ impl WorkspaceStore {
 
     pub fn data_model(&self) -> Result<DataModel, FactsError> {
         let fmt = self.lookup_meta("format")?;
-        Ok(match fmt.as_deref() {
-            Some("pe-x86_64") => DataModel::Llp64,
-            _ => DataModel::Lp64,
-        })
+        Ok(fmt
+            .and_then(|s| s.parse::<TargetFormatIsa>().ok())
+            .map_or(DataModel::Lp64, DataModel::for_target))
     }
 
     pub fn has_function(&self, entry_va: u64) -> Result<bool, FactsError> {

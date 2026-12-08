@@ -84,6 +84,16 @@ pub const BG_T2_MAX_FNS: usize = 48;
 /// Upper bound on one `WaitJob` block.
 pub const MAX_WAIT_JOB_SECS: u32 = 3600;
 
+/// Application functions decompiled by one opt-in `Preanalyze` job (`lyse open
+/// --preanalyze`). Bounds the job's run time; already-cached functions are not counted,
+/// so a repeated `Preanalyze` continues where the last one stopped.
+pub const PREANALYZE_MAX_FNS: usize = 16_384;
+
+/// Functions per `DecompileT2Batch` round trip inside a `Preanalyze` job. Larger than
+/// [`BG_T2_BATCH`] because the user asked for the whole binary, so fewer published
+/// generations matter more than the latency a concurrent view miss sees.
+pub const PREANALYZE_BATCH: usize = lyse_proto::wire::MAX_T2_BATCH_VAS;
+
 impl DaemonConfig {
     pub fn new(state_dir: PathBuf) -> Self {
         let sock_path = state_dir.join("run").join("lysed.sock");
@@ -130,6 +140,16 @@ struct SharedState {
 }
 
 type JobWaiter = Arc<(Mutex<bool>, Condvar)>;
+
+/// Decompiler route for one `FnRenderKind::C` view (see [`SharedState::c_route`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CRoute {
+    /// T2 (`w-kuna`). With `t3_fallback`, a T2 error, timeout, or empty token stream
+    /// retries on T3 (`w-ghidra`); the T2 result stands when T3 also fails.
+    T2 { t3_fallback: bool },
+    /// The row has no T2 engine (`decomp-fast` unsupported): T3 only.
+    T3Only,
+}
 
 fn current_host_os_isa() -> Option<HostOsIsa> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -297,6 +317,29 @@ impl SharedState {
             }
         }
         Err(Vec::new())
+    }
+
+    /// T3 (`w-ghidra`) may be used without an explicit request: background T3 and the
+    /// automatic `T2 -> T3` view fallback. A transport that knows whether `w-ghidra` is
+    /// present decides; otherwise `--disable-bg-t3` (`enable_background_t3 = false`)
+    /// means the operator did not provision T3.
+    fn t3_provisioned(&self) -> bool {
+        self.transport
+            .t3_provisioned()
+            .unwrap_or(self.config.enable_background_t3)
+    }
+
+    /// Route a `FnRenderKind::C` view of `target` (§8.2): T2 when the row supports
+    /// `decomp-fast`, with T3 as fallback when T3 is provisioned and the row supports
+    /// `decomp-deep`; T3 alone when only `decomp-deep` is supported (RISC-V, MIPS).
+    fn c_route(&self, target: Option<TargetFormatIsa>) -> Result<CRoute, Vec<DegradedReason>> {
+        let t3 =
+            self.t3_provisioned() && self.check_capability(Operation::DecompDeep, target).is_ok();
+        match self.check_capability(Operation::DecompFast, target) {
+            Ok(()) => Ok(CRoute::T2 { t3_fallback: t3 }),
+            Err(_) if t3 => Ok(CRoute::T3Only),
+            Err(reasons) => Err(reasons),
+        }
     }
 
     /// Validate agent-supplied `(binary_sha256, slice_id, slice_sha256)` strictly against
@@ -1074,14 +1117,20 @@ fn dispatch_request(
             kind,
             ..
         } => {
-            let (op, job_kind) = match kind {
-                FnRenderKind::C => (Operation::DecompFast, JobKind::DecompT2),
-                FnRenderKind::Asm => (Operation::Disasm, JobKind::RenderAsm),
-            };
             let target = shared.workspace_target_format(slice_sha256);
-            if let Err(reasons) = shared.check_capability(op, target) {
-                return DaemonResponse::Unsupported { reasons };
-            }
+            let job_kind = match kind {
+                FnRenderKind::C => match shared.c_route(target) {
+                    Ok(CRoute::T2 { .. }) => JobKind::DecompT2,
+                    Ok(CRoute::T3Only) => JobKind::DecompT3,
+                    Err(reasons) => return DaemonResponse::Unsupported { reasons },
+                },
+                FnRenderKind::Asm => {
+                    if let Err(reasons) = shared.check_capability(Operation::Disasm, target) {
+                        return DaemonResponse::Unsupported { reasons };
+                    }
+                    JobKind::RenderAsm
+                }
+            };
             let mut args = [0u8; 9];
             args[..8].copy_from_slice(&entry_va.to_le_bytes());
             args[8] = kind.as_u8();
@@ -1092,6 +1141,54 @@ fn dispatch_request(
                 kind,
             };
             enqueue_interactive(shared, job_kind, Some(slice_sha256), key, &payload)
+        }
+
+        // Explicit T3 of one function. Library functions are decompiled too (§8.2 Rule 4
+        // only limits background T3).
+        DaemonRequest::ViewDeep {
+            slice_sha256,
+            entry_va,
+            wait,
+            timeout_secs,
+        } => {
+            let target = shared.workspace_target_format(slice_sha256);
+            if let Err(reasons) = shared.check_capability(Operation::DecompDeep, target) {
+                return DaemonResponse::Unsupported { reasons };
+            }
+            if shared.transport.t3_provisioned() == Some(false) {
+                return DaemonResponse::Unsupported {
+                    reasons: Vec::new(),
+                };
+            }
+            let mut args = [0u8; 9];
+            args[0] = b'D';
+            args[1..].copy_from_slice(&entry_va.to_le_bytes());
+            let key = job_key(JobKind::DecompT3, Some(&slice_sha256), &args);
+            let payload = JobPayload::ViewDeep {
+                slice_sha256,
+                entry_va,
+            };
+            let resp =
+                enqueue_interactive(shared, JobKind::DecompT3, Some(slice_sha256), key, &payload);
+            wait_if_requested(shared, resp, wait, timeout_secs)
+        }
+
+        // Opt-in eager T2 of the whole binary. `Open` stays lazy; only this request
+        // decompiles functions nobody has viewed.
+        DaemonRequest::Preanalyze {
+            slice_sha256,
+            wait,
+            timeout_secs,
+        } => {
+            let target = shared.workspace_target_format(slice_sha256);
+            if let Err(reasons) = shared.check_capability(Operation::DecompFast, target) {
+                return DaemonResponse::Unsupported { reasons };
+            }
+            let key = job_key(JobKind::DecompT2, Some(&slice_sha256), b"P");
+            let payload = JobPayload::Preanalyze { slice_sha256 };
+            let resp =
+                enqueue_interactive(shared, JobKind::DecompT2, Some(slice_sha256), key, &payload);
+            wait_if_requested(shared, resp, wait, timeout_secs)
         }
 
         DaemonRequest::Claim {
@@ -1206,6 +1303,22 @@ fn job_status_response(shared: &SharedState, job_id: JobId) -> DaemonResponse {
         },
         Ok(None) => DaemonResponse::Error(TypedError::new(ErrorCode::NotFound, 0)),
         Err(_) => DaemonResponse::Error(TypedError::new(ErrorCode::Internal, 2)),
+    }
+}
+
+/// With `wait`, turn a `JobAccepted` into the `JobStatus` that [`wait_job`] returns once
+/// the job is terminal or `timeout_secs` elapses. Other answers pass through.
+fn wait_if_requested(
+    shared: &SharedState,
+    resp: DaemonResponse,
+    wait: bool,
+    timeout_secs: u32,
+) -> DaemonResponse {
+    match resp {
+        DaemonResponse::JobAccepted { job_id, .. } if wait => {
+            wait_job(shared, job_id, timeout_secs)
+        }
+        other => other,
     }
 }
 
@@ -1400,6 +1513,11 @@ fn execute_job(shared: &SharedState, job: QueuedJob) {
             slice_sha256,
             entry_vas,
         } => run_decomp_t2_batch(shared, slice_sha256, &entry_vas),
+        JobPayload::ViewDeep {
+            slice_sha256,
+            entry_va,
+        } => run_view_deep(shared, slice_sha256, entry_va),
+        JobPayload::Preanalyze { slice_sha256 } => run_preanalyze(shared, slice_sha256),
     };
 
     if let Ok(mut jobs) = shared.jobs.lock() {
@@ -1570,10 +1688,7 @@ fn index_native_slices(
         };
 
         let format = facts.format;
-        let data_model = match format {
-            lyse_proto::caps::TargetFormatIsa::PeX86_64 => lyse_render::DataModel::Llp64,
-            _ => lyse_render::DataModel::Lp64,
-        };
+        let data_model = lyse_render::DataModel::for_target(format);
 
         let ws_arc = shared.get_or_open_workspace(stored_slice.slice_sha256)?;
         let (t3_candidates, t2_candidates) = {
@@ -1614,6 +1729,7 @@ fn index_native_slices(
             }
 
             let t3 = if shared.config.enable_background_t3
+                && shared.transport.t3_provisioned() != Some(false)
                 && shared
                     .check_capability(Operation::DecompDeep, Some(format))
                     .is_ok()
@@ -1901,40 +2017,60 @@ fn run_open_mobile_container(
     Ok(None)
 }
 
+/// Open the workspace of `slice_sha256` for one function and return it with the
+/// sample's `binary_sha256` and the slice's data model. Fails `NotFound(not_found)`
+/// without a workspace and `NotFound(entry_va)` without the function; internal errors
+/// use `internal..=internal + 2`.
+fn open_fn_workspace(
+    shared: &SharedState,
+    slice_sha256: SliceSha256,
+    entry_va: u64,
+    not_found: u64,
+    internal: u64,
+) -> Result<
+    (
+        Arc<Mutex<WorkspaceStore>>,
+        BinarySha256,
+        lyse_render::DataModel,
+    ),
+    TypedError,
+> {
+    if !shared.workspace_exists_on_disk(slice_sha256) {
+        return Err(TypedError::new(ErrorCode::NotFound, not_found));
+    }
+    let ws_arc = shared.get_or_open_workspace(slice_sha256)?;
+    let (binary_sha256, data_model) = {
+        let ws = ws_arc
+            .lock()
+            .map_err(|_| TypedError::new(ErrorCode::Internal, internal))?;
+        if !ws
+            .has_function(entry_va)
+            .map_err(|_| TypedError::new(ErrorCode::Internal, internal + 1))?
+        {
+            return Err(TypedError::new(ErrorCode::NotFound, entry_va));
+        }
+        let bin = ws
+            .binary_sha256()
+            .map_err(|_| TypedError::new(ErrorCode::Internal, internal + 2))?
+            .unwrap_or(BinarySha256(*slice_sha256.as_sha256()));
+        (bin, ws.data_model().unwrap_or_default())
+    };
+    Ok((ws_arc, binary_sha256, data_model))
+}
+
 fn run_view_miss(
     shared: &SharedState,
     slice_sha256: SliceSha256,
     entry_va: u64,
     kind: FnRenderKind,
 ) -> Result<Option<u64>, TypedError> {
-    if !shared.workspace_exists_on_disk(slice_sha256) {
-        return Err(TypedError::new(ErrorCode::NotFound, 2));
-    }
-
-    let ws_arc = shared.get_or_open_workspace(slice_sha256)?;
-    let (binary_sha256, data_model) = {
-        let ws = ws_arc
-            .lock()
-            .map_err(|_| TypedError::new(ErrorCode::Internal, 110))?;
-        if !ws
-            .has_function(entry_va)
-            .map_err(|_| TypedError::new(ErrorCode::Internal, 111))?
-        {
-            return Err(TypedError::new(ErrorCode::NotFound, entry_va));
-        }
-        let bin = ws
-            .binary_sha256()
-            .map_err(|_| TypedError::new(ErrorCode::Internal, 112))?
-            .unwrap_or(BinarySha256(*slice_sha256.as_sha256()));
-        let dm = ws.data_model().unwrap_or_default();
-        (bin, dm)
-    };
-
-    let tier = shared.transport.isolation_tier();
-    let claims_db = shared.config.claims_db_path();
+    let (ws_arc, binary_sha256, data_model) =
+        open_fn_workspace(shared, slice_sha256, entry_va, 2, 110)?;
 
     match kind {
         FnRenderKind::Asm => {
+            let tier = shared.transport.isolation_tier();
+            let claims_db = shared.config.claims_db_path();
             let mut ws = ws_arc
                 .lock()
                 .map_err(|_| TypedError::new(ErrorCode::Internal, 113))?;
@@ -1948,52 +2084,161 @@ fn run_view_miss(
             Ok(None)
         }
         FnRenderKind::C => {
-            let sample_path = shared.samples.binary_path(&binary_sha256);
-            let resp = shared.transport.send_request(
-                binary_sha256,
-                &sample_path,
-                &WorkerRequest::DecompileT2 {
-                    slice_sha256,
-                    entry_va,
-                },
-            )?;
-            let (engine, tokens) = match resp {
-                WorkerResponse::DecompileResult {
-                    entry_va: got,
-                    engine,
-                    tokens,
-                } => {
-                    if got != entry_va {
-                        return Err(TypedError::new(ErrorCode::WorkerFailed, 114));
+            let route = shared
+                .c_route(shared.workspace_target_format(slice_sha256))
+                .map_err(|_| TypedError::new(ErrorCode::Unsupported, 118))?;
+            let (engine, tokens) = match route {
+                CRoute::T3Only => (
+                    RenderEngine::Ghidra,
+                    request_t3_tokens(shared, binary_sha256, slice_sha256, entry_va)?,
+                ),
+                CRoute::T2 { t3_fallback } => {
+                    match request_t2_tokens(shared, binary_sha256, slice_sha256, entry_va) {
+                        Ok((engine, tokens)) if !tokens.is_empty() || !t3_fallback => {
+                            (engine, tokens)
+                        }
+                        Err(err) if !t3_fallback => return Err(err),
+                        // T2 failed, timed out, or produced no tokens: retry on T3 and keep
+                        // the T2 outcome when T3 has nothing better.
+                        t2 => {
+                            match request_t3_tokens(shared, binary_sha256, slice_sha256, entry_va) {
+                                Ok(tokens) if !tokens.is_empty() => (RenderEngine::Ghidra, tokens),
+                                _ => t2?,
+                            }
+                        }
                     }
-                    (engine, tokens)
                 }
-                WorkerResponse::Error(err) => return Err(err),
-                _ => return Err(TypedError::new(ErrorCode::WorkerFailed, 115)),
             };
-
-            let mut ws = ws_arc
-                .lock()
-                .map_err(|_| TypedError::new(ErrorCode::Internal, 116))?;
-            // INV-GEN-3 & S19: load ClaimsOverlay AFTER the long-running Zone 2A RPC completes,
-            // WHILE holding the per-workspace lock, and enforce monotonic `claims_seq`!
-            let (claims_seq, overlay) =
-                load_claims_overlay_checked(&claims_db, &slice_sha256, data_model, 116)?;
-            let effective_claims_seq = claims_seq.max(ws.current_claims_seq());
-            ws.publish_decompiled_fn(
+            // INV-GEN-3 & S19: the overlay is loaded AFTER the long-running Zone 2A RPC.
+            publish_c_tokens(
+                shared,
+                &ws_arc,
+                slice_sha256,
+                data_model,
                 entry_va,
                 engine,
                 &tokens,
-                &overlay,
-                effective_claims_seq,
-                tier,
-                false,
-                true,
-            )
-            .map_err(|_| TypedError::new(ErrorCode::Internal, 117))?;
+                116,
+            )?;
             Ok(None)
         }
     }
+}
+
+/// One `DecompileT2` round trip to `w-kuna`.
+fn request_t2_tokens(
+    shared: &SharedState,
+    binary_sha256: BinarySha256,
+    slice_sha256: SliceSha256,
+    entry_va: u64,
+) -> Result<(RenderEngine, Vec<lyse_proto::token::Token>), TypedError> {
+    let sample_path = shared.samples.binary_path(&binary_sha256);
+    let resp = shared.transport.send_request(
+        binary_sha256,
+        &sample_path,
+        &WorkerRequest::DecompileT2 {
+            slice_sha256,
+            entry_va,
+        },
+    )?;
+    match resp {
+        WorkerResponse::DecompileResult {
+            entry_va: got,
+            engine,
+            tokens,
+        } => {
+            if got != entry_va {
+                return Err(TypedError::new(ErrorCode::WorkerFailed, 114));
+            }
+            Ok((engine, tokens))
+        }
+        WorkerResponse::Error(err) => Err(err),
+        _ => Err(TypedError::new(ErrorCode::WorkerFailed, 115)),
+    }
+}
+
+/// One `DecompileT3` round trip to `w-ghidra`; only a `Ghidra` result for `entry_va`
+/// is accepted.
+fn request_t3_tokens(
+    shared: &SharedState,
+    binary_sha256: BinarySha256,
+    slice_sha256: SliceSha256,
+    entry_va: u64,
+) -> Result<Vec<lyse_proto::token::Token>, TypedError> {
+    let sample_path = shared.samples.binary_path(&binary_sha256);
+    let resp = shared.transport.send_request(
+        binary_sha256,
+        &sample_path,
+        &WorkerRequest::DecompileT3 {
+            slice_sha256,
+            entry_va,
+        },
+    )?;
+    match resp {
+        WorkerResponse::DecompileResult {
+            entry_va: got,
+            engine: RenderEngine::Ghidra,
+            tokens,
+        } if got == entry_va => Ok(tokens),
+        WorkerResponse::Error(err) => Err(err),
+        _ => Err(TypedError::new(ErrorCode::WorkerFailed, 123)),
+    }
+}
+
+/// Store and publish one decompiled C token stream. Locks the workspace FIRST, then
+/// loads the ClaimsOverlay under that lock with a monotonic `claims_seq` (INV-GEN-3,
+/// S19). A T3 (`Ghidra`) result raises `c_need_gen` (§8.2 Rule 3). An empty token
+/// stream is a worker failure (`WorkerFailed(119)`); other errors use `Internal(detail)`
+/// and `Internal(detail + 1)`.
+#[allow(clippy::too_many_arguments)]
+fn publish_c_tokens(
+    shared: &SharedState,
+    ws_arc: &Mutex<WorkspaceStore>,
+    slice_sha256: SliceSha256,
+    data_model: lyse_render::DataModel,
+    entry_va: u64,
+    engine: RenderEngine,
+    tokens: &[lyse_proto::token::Token],
+    detail: u64,
+) -> Result<(), TypedError> {
+    if tokens.is_empty() {
+        return Err(TypedError::new(ErrorCode::WorkerFailed, 119));
+    }
+    let tier = shared.transport.isolation_tier();
+    let claims_db = shared.config.claims_db_path();
+    let mut ws = ws_arc
+        .lock()
+        .map_err(|_| TypedError::new(ErrorCode::Internal, detail))?;
+    let (claims_seq, overlay) =
+        load_claims_overlay_checked(&claims_db, &slice_sha256, data_model, detail)?;
+    let effective_claims_seq = claims_seq.max(ws.current_claims_seq());
+    ws.publish_decompiled_fn(
+        entry_va,
+        engine,
+        tokens,
+        &overlay,
+        effective_claims_seq,
+        tier,
+        engine == RenderEngine::Ghidra,
+        true,
+    )
+    .map_err(|_| TypedError::new(ErrorCode::Internal, detail + 1))?;
+    Ok(())
+}
+
+/// `true` when `entry_va` already has T3 (`Ghidra`) C tokens cached.
+fn has_t3_c_tokens(
+    ws_arc: &Mutex<WorkspaceStore>,
+    entry_va: u64,
+    detail: u64,
+) -> Result<bool, TypedError> {
+    let ws = ws_arc
+        .lock()
+        .map_err(|_| TypedError::new(ErrorCode::Internal, detail))?;
+    Ok(ws
+        .load_cached_tokens(entry_va, FnRenderKind::C)
+        .map_err(|_| TypedError::new(ErrorCode::Internal, detail))?
+        .is_some_and(|c| c.engine == RenderEngine::Ghidra))
 }
 
 /// Background T2 warm-up of several functions in one `DecompileT2Batch` round trip,
@@ -2119,54 +2364,87 @@ fn run_decomp_t3(
         (bin, dm, is_lib)
     };
 
-    // §8.2 Rule 4: library functions are skipped by background T3.
-    if is_lib {
+    // §8.2 Rule 4: library functions are skipped by background T3. A function that an
+    // explicit `ViewDeep` or a `T2 -> T3` fallback already decompiled is skipped too.
+    if is_lib || has_t3_c_tokens(&ws_arc, entry_va, 126)? {
         return Ok(None);
     }
 
-    let sample_path = shared.samples.binary_path(&binary_sha256);
-    let resp = shared.transport.send_request(
-        binary_sha256,
-        &sample_path,
-        &WorkerRequest::DecompileT3 {
-            slice_sha256,
-            entry_va,
-        },
-    )?;
-
-    let tokens = match resp {
-        WorkerResponse::DecompileResult {
-            entry_va: got,
-            engine: RenderEngine::Ghidra,
-            tokens,
-        } if got == entry_va => tokens,
-        WorkerResponse::Error(err) => return Err(err),
-        _ => return Err(TypedError::new(ErrorCode::WorkerFailed, 123)),
-    };
-
-    let tier = shared.transport.isolation_tier();
-    let claims_db = shared.config.claims_db_path();
-
-    // §8.2 Rule 3 & INV-GEN-3 & S19: lock workspace FIRST, load ClaimsOverlay while holding the
-    // workspace lock, enforce monotonic `claims_seq`, raise `c_need_gen`, and publish!
-    let mut ws = ws_arc
-        .lock()
-        .map_err(|_| TypedError::new(ErrorCode::Internal, 124))?;
-    let (claims_seq, overlay) =
-        load_claims_overlay_checked(&claims_db, &slice_sha256, data_model, 124)?;
-    let effective_claims_seq = claims_seq.max(ws.current_claims_seq());
-    ws.publish_decompiled_fn(
+    let tokens = request_t3_tokens(shared, binary_sha256, slice_sha256, entry_va)?;
+    publish_c_tokens(
+        shared,
+        &ws_arc,
+        slice_sha256,
+        data_model,
         entry_va,
         RenderEngine::Ghidra,
         &tokens,
-        &overlay,
-        effective_claims_seq,
-        tier,
-        true,
-        true,
-    )
-    .map_err(|_| TypedError::new(ErrorCode::Internal, 125))?;
+        124,
+    )?;
     Ok(None)
+}
+
+/// Explicit T3 (`ViewDeep`) of one function, library functions included.
+fn run_view_deep(
+    shared: &SharedState,
+    slice_sha256: SliceSha256,
+    entry_va: u64,
+) -> Result<Option<u64>, TypedError> {
+    let (ws_arc, binary_sha256, data_model) =
+        open_fn_workspace(shared, slice_sha256, entry_va, 5, 180)?;
+    if has_t3_c_tokens(&ws_arc, entry_va, 183)? {
+        return Ok(None);
+    }
+    let tokens = request_t3_tokens(shared, binary_sha256, slice_sha256, entry_va)?;
+    publish_c_tokens(
+        shared,
+        &ws_arc,
+        slice_sha256,
+        data_model,
+        entry_va,
+        RenderEngine::Ghidra,
+        &tokens,
+        184,
+    )?;
+    Ok(None)
+}
+
+/// Opt-in eager T2 (`Preanalyze`): decompile up to [`PREANALYZE_MAX_FNS`] application
+/// functions without cached C, in [`PREANALYZE_BATCH`]-function `DecompileT2Batch`
+/// round trips ordered by centrality and size. A failed batch does not stop the run;
+/// the job fails only when every batch failed. Daemon shutdown ends the run with
+/// `DaemonUnavailable`; a later `Preanalyze` skips the functions already done.
+fn run_preanalyze(
+    shared: &SharedState,
+    slice_sha256: SliceSha256,
+) -> Result<Option<u64>, TypedError> {
+    if !shared.workspace_exists_on_disk(slice_sha256) {
+        return Err(TypedError::new(ErrorCode::NotFound, 6));
+    }
+    let ws_arc = shared.get_or_open_workspace(slice_sha256)?;
+    let todo = ws_arc
+        .lock()
+        .map_err(|_| TypedError::new(ErrorCode::Internal, 190))?
+        .select_top_app_fns_for_bg_t2(PREANALYZE_MAX_FNS)
+        .map_err(|_| TypedError::new(ErrorCode::Internal, 191))?;
+
+    let mut first_err = None;
+    let mut ok_batches = 0usize;
+    for chunk in todo.chunks(PREANALYZE_BATCH) {
+        if shared.shutdown.load(Ordering::Relaxed) {
+            return Err(TypedError::new(ErrorCode::DaemonUnavailable, 5));
+        }
+        match run_decomp_t2_batch(shared, slice_sha256, chunk) {
+            Ok(_) => ok_batches += 1,
+            Err(err) => {
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    match first_err {
+        Some(err) if ok_batches == 0 => Err(err),
+        _ => Ok(None),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

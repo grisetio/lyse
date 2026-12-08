@@ -700,6 +700,22 @@ pub enum DaemonRequest {
         job_id: JobId,
         timeout_secs: u32,
     },
+    /// Explicit T3 (`w-ghidra`) decompilation of one function (`lyse view 0xVA --c --t3`).
+    /// Answered like [`DaemonRequest::ViewMiss`]: `JobAccepted`, `JobStatus`,
+    /// `Unsupported`, or `Error`. Tag 11.
+    ViewDeep {
+        slice_sha256: SliceSha256,
+        entry_va: u64,
+        wait: bool,
+        timeout_secs: u32,
+    },
+    /// Opt-in eager whole-binary T2 decompilation of `slice_sha256`
+    /// (`lyse open --preanalyze`). Answered like [`DaemonRequest::ViewMiss`]. Tag 12.
+    Preanalyze {
+        slice_sha256: SliceSha256,
+        wait: bool,
+        timeout_secs: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1834,6 +1850,28 @@ impl WireCodec for DaemonRequest {
                 enc.put_raw(&job_id.to_bytes());
                 enc.put_u32(*timeout_secs);
             }
+            Self::ViewDeep {
+                slice_sha256,
+                entry_va,
+                wait,
+                timeout_secs,
+            } => {
+                enc.put_u8(11);
+                enc.put_raw(slice_sha256.as_bytes());
+                enc.put_u64(*entry_va);
+                enc.put_bool(*wait);
+                enc.put_u32(*timeout_secs);
+            }
+            Self::Preanalyze {
+                slice_sha256,
+                wait,
+                timeout_secs,
+            } => {
+                enc.put_u8(12);
+                enc.put_raw(slice_sha256.as_bytes());
+                enc.put_bool(*wait);
+                enc.put_u32(*timeout_secs);
+            }
         }
         Ok(())
     }
@@ -1883,6 +1921,17 @@ impl WireCodec for DaemonRequest {
             }),
             10 => Ok(Self::WaitJob {
                 job_id: JobId::from_bytes(dec.fixed::<16>()?),
+                timeout_secs: dec.u32()?,
+            }),
+            11 => Ok(Self::ViewDeep {
+                slice_sha256: SliceSha256::from_bytes(dec.fixed::<32>()?),
+                entry_va: dec.u64()?,
+                wait: dec.bool()?,
+                timeout_secs: dec.u32()?,
+            }),
+            12 => Ok(Self::Preanalyze {
+                slice_sha256: SliceSha256::from_bytes(dec.fixed::<32>()?),
+                wait: dec.bool()?,
                 timeout_secs: dec.u32()?,
             }),
             t => Err(WireError::UnknownTag(t)),
@@ -4247,6 +4296,17 @@ mod tests {
                 entry_va: 0x401000,
             },
             DaemonRequest::JobStatus { job_id: jid },
+            DaemonRequest::ViewDeep {
+                slice_sha256: ws,
+                entry_va: 0x401000,
+                wait: true,
+                timeout_secs: 120,
+            },
+            DaemonRequest::Preanalyze {
+                slice_sha256: ws,
+                wait: false,
+                timeout_secs: 0,
+            },
         ];
         for r in &reqs {
             roundtrip(r);
@@ -5511,6 +5571,19 @@ mod mobile_container_tests {
     }
 
     #[test]
+    fn mobile_container_result_carries_32_bit_native_slices() {
+        let mut facts = apk_facts();
+        facts.embedded_slices = vec![
+            slice(3, TargetFormatIsa::ElfAarch64, true),
+            slice(4, TargetFormatIsa::ElfArm32, false),
+            slice(5, TargetFormatIsa::ElfX86_64, false),
+            slice(7, TargetFormatIsa::ElfX86, false),
+            slice(9, TargetFormatIsa::ElfRiscv64, false),
+        ];
+        roundtrip(&WorkerResponse::MobileContainerResult(Box::new(facts)));
+    }
+
+    #[test]
     fn mobile_container_result_rejects_forged_bytes_on_decode() {
         let base = apk_facts();
 
@@ -5556,10 +5629,10 @@ mod mobile_container_tests {
         let format_off = first + 4 + 16;
         let primary_off = format_off + 1 + 8 + 32;
 
-        // Unknown target format byte.
+        // Unknown target format byte (first code past `TargetFormatIsa::ElfMips`).
         let f = forged_facts_frame(&no_handles, |b| {
             assert_eq!(b[format_off], TargetFormatIsa::ElfAarch64.as_u8());
-            b[format_off] = 10;
+            b[format_off] = 16;
         });
         assert_eq!(
             WorkerResponse::decode_frame(&f, MAX_FRAME_LEN).unwrap_err(),
@@ -6001,10 +6074,156 @@ mod wave1_symbols_and_batch_tests {
             assert_eq!(&bytes[5..21], &jid.to_bytes());
             assert_eq!(&bytes[21..], &timeout_secs.to_le_bytes());
         }
-        assert_eq!(
-            DaemonRequest::decode_frame(&frame(&[11]), MAX_FRAME_LEN).unwrap_err(),
-            WireError::UnknownTag(11)
-        );
+    }
+
+    #[test]
+    fn view_deep_roundtrips_and_has_a_fixed_layout() {
+        let ws = SliceSha256::digest(b"slice");
+        for (entry_va, wait, timeout_secs) in [
+            (0, false, 0),
+            (0x401000, true, 30),
+            (u64::MAX, false, u32::MAX),
+        ] {
+            let req = DaemonRequest::ViewDeep {
+                slice_sha256: ws,
+                entry_va,
+                wait,
+                timeout_secs,
+            };
+            let bytes = roundtrip(&req);
+            assert_eq!(bytes.len(), 4 + 1 + 32 + 8 + 1 + 4);
+            assert_eq!(&bytes[..4], &((bytes.len() - 4) as u32).to_le_bytes());
+            assert_eq!(bytes[4], 11);
+            assert_eq!(&bytes[5..37], ws.as_bytes());
+            assert_eq!(&bytes[37..45], &entry_va.to_le_bytes());
+            assert_eq!(bytes[45], u8::from(wait));
+            assert_eq!(&bytes[46..], &timeout_secs.to_le_bytes());
+
+            // A non-canonical bool byte is rejected.
+            let mut forged = bytes.clone();
+            forged[45] = 2;
+            assert_eq!(
+                DaemonRequest::decode_frame(&forged, MAX_FRAME_LEN).unwrap_err(),
+                WireError::InvalidEnum
+            );
+        }
+    }
+
+    #[test]
+    fn preanalyze_roundtrips_and_has_a_fixed_layout() {
+        let ws = SliceSha256::digest(b"whole-binary");
+        for (wait, timeout_secs) in [(false, 0), (true, 1), (true, u32::MAX)] {
+            let req = DaemonRequest::Preanalyze {
+                slice_sha256: ws,
+                wait,
+                timeout_secs,
+            };
+            let bytes = roundtrip(&req);
+            assert_eq!(bytes.len(), 4 + 1 + 32 + 1 + 4);
+            assert_eq!(bytes[4], 12);
+            assert_eq!(&bytes[5..37], ws.as_bytes());
+            assert_eq!(bytes[37], u8::from(wait));
+            assert_eq!(&bytes[38..], &timeout_secs.to_le_bytes());
+
+            let mut forged = bytes.clone();
+            forged[37] = 0xff;
+            assert_eq!(
+                DaemonRequest::decode_frame(&forged, MAX_FRAME_LEN).unwrap_err(),
+                WireError::InvalidEnum
+            );
+        }
+    }
+
+    #[test]
+    fn view_deep_and_preanalyze_do_not_collide_with_view_miss() {
+        let ws = SliceSha256::digest(b"slice");
+        let miss = DaemonRequest::ViewMiss {
+            slice_sha256: ws,
+            entry_va: 0x1000,
+            kind: FnRenderKind::C,
+            wait: true,
+            timeout_secs: 5,
+        }
+        .encode_frame()
+        .unwrap();
+        let deep = DaemonRequest::ViewDeep {
+            slice_sha256: ws,
+            entry_va: 0x1000,
+            wait: true,
+            timeout_secs: 5,
+        }
+        .encode_frame()
+        .unwrap();
+        assert_eq!(miss[4], 2);
+        assert_eq!(deep[4], 11);
+        assert_ne!(miss, deep);
+
+        // Body of tag 12 decoded as tag 11 is short, and vice versa leaves trailing bytes.
+        let mut pre_as_deep = DaemonRequest::Preanalyze {
+            slice_sha256: ws,
+            wait: false,
+            timeout_secs: 0,
+        }
+        .encode_frame()
+        .unwrap();
+        pre_as_deep[4] = 11;
+        assert!(DaemonRequest::decode_frame(&pre_as_deep, MAX_FRAME_LEN).is_err());
+        let mut deep_as_pre = deep.clone();
+        deep_as_pre[4] = 12;
+        assert!(DaemonRequest::decode_frame(&deep_as_pre, MAX_FRAME_LEN).is_err());
+    }
+
+    #[test]
+    fn daemon_request_tags_after_preanalyze_are_unknown() {
+        for tag in [0u8, 13, 14, u8::MAX] {
+            assert_eq!(
+                DaemonRequest::decode_frame(&frame(&[tag]), MAX_FRAME_LEN).unwrap_err(),
+                WireError::UnknownTag(tag)
+            );
+        }
+    }
+
+    // ------------------------------------------------- V3 TargetFormatIsa rows
+
+    #[test]
+    fn every_target_format_isa_roundtrips_in_worker_responses() {
+        for format in TargetFormatIsa::ALL {
+            let bytes = roundtrip(&WorkerResponse::SliceTable {
+                format,
+                slices: vec![SliceRecord {
+                    slice_id: SliceId::Thin,
+                    offset: 0,
+                    length: 4096,
+                }],
+            });
+            assert_eq!(bytes[4], 1);
+            assert_eq!(bytes[5], format.as_u8());
+
+            let mut facts = empty_facts();
+            facts.format = format;
+            let bytes = roundtrip(&facts_msg(facts));
+            assert_eq!(bytes[4], 2);
+            assert_eq!(bytes[5], format.as_u8());
+        }
+    }
+
+    #[test]
+    fn unknown_target_format_isa_codes_are_rejected_on_decode() {
+        let good = WorkerResponse::SliceTable {
+            format: TargetFormatIsa::ElfMips,
+            slices: vec![],
+        }
+        .encode_frame()
+        .unwrap();
+        assert_eq!(good[5], 15);
+        for code in [0u8, 16, u8::MAX] {
+            let mut forged = good.clone();
+            forged[5] = code;
+            assert_eq!(
+                WorkerResponse::decode_frame(&forged, MAX_FRAME_LEN).unwrap_err(),
+                WireError::InvalidEnum
+            );
+        }
     }
 
     // ------------------------------------------------------- DecompileT2Batch

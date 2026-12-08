@@ -56,9 +56,15 @@ pub struct EmuInit {
     pub entry_va: u64,
     pub segments: Vec<MappedSegment>,
     pub stubs: Vec<LoadedStub>,
+    /// Root function basic-block starts (coverage is counted on these only).
     pub target_blocks: Vec<u64>,
-    pub fp_simd_vas: Vec<u64>,
-    pub fn_code_ranges: Vec<(u64, u64)>,
+    /// `target-emu` closure: `[lo, hi)` ranges of in-binary code executed natively. Control that
+    /// reaches any other address (import thunk, unresolved slot, unmapped memory) is an
+    /// unstubbed call. Empty for `candidate-emu`.
+    pub closure_code_ranges: Vec<(u64, u64)>,
+    /// Maximum nesting of calls below the root (`target-emu`; 0 = unbounded). Deeper calls end
+    /// the case as `BudgetExhausted`.
+    pub max_call_depth: u32,
     pub input_param_types: Vec<DomainParamType>,
     pub insn_budget: u64,
 }
@@ -140,7 +146,14 @@ pub struct HarnessInit {
     pub min_block_coverage_bps: u32,
     pub total_blocks: u32,
     pub base_assumptions: Vec<AssumptionCode>,
+    /// Greybox mutation dictionary: immediates and switch bounds of the root function's
+    /// instructions (target code constants only, never target outputs; at most
+    /// [`MAX_DICTIONARY`]).
+    pub dictionary: Vec<u64>,
 }
+
+/// Maximum [`HarnessInit::dictionary`] length.
+pub const MAX_DICTIONARY: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarnessResult {
@@ -340,15 +353,12 @@ impl EmuInit {
         for &va in &self.target_blocks {
             e.u64(va);
         }
-        e.u32(self.fp_simd_vas.len() as u32);
-        for &va in &self.fp_simd_vas {
-            e.u64(va);
-        }
-        e.u32(self.fn_code_ranges.len() as u32);
-        for &(lo, hi) in &self.fn_code_ranges {
+        e.u32(self.closure_code_ranges.len() as u32);
+        for &(lo, hi) in &self.closure_code_ranges {
             e.u64(lo);
             e.u64(hi);
         }
+        e.u32(self.max_call_depth);
         e.u32(self.input_param_types.len() as u32);
         for &t in &self.input_param_types {
             e.u8(t.as_u8());
@@ -422,23 +432,15 @@ impl EmuInit {
             target_blocks.push(d.u64()?);
         }
 
-        let fp_count = d.u32()? as usize;
-        if fp_count > MAX_BLOCKS {
-            return Err(inv("too many fp vas"));
-        }
-        let mut fp_simd_vas = Vec::with_capacity(fp_count);
-        for _ in 0..fp_count {
-            fp_simd_vas.push(d.u64()?);
-        }
-
         let range_count = d.u32()? as usize;
         if range_count > MAX_BLOCKS {
             return Err(inv("too many ranges"));
         }
-        let mut fn_code_ranges = Vec::with_capacity(range_count);
+        let mut closure_code_ranges = Vec::with_capacity(range_count);
         for _ in 0..range_count {
-            fn_code_ranges.push((d.u64()?, d.u64()?));
+            closure_code_ranges.push((d.u64()?, d.u64()?));
         }
+        let max_call_depth = d.u32()?;
 
         let param_count = d.u32()? as usize;
         if param_count > MAX_PARAMS {
@@ -460,8 +462,8 @@ impl EmuInit {
             segments,
             stubs,
             target_blocks,
-            fp_simd_vas,
-            fn_code_ranges,
+            closure_code_ranges,
+            max_call_depth,
             input_param_types,
             insn_budget,
         })
@@ -701,6 +703,10 @@ impl HarnessInit {
         for &a in &self.base_assumptions {
             e.u16(a.as_u16());
         }
+        e.u32(self.dictionary.len() as u32);
+        for &v in &self.dictionary {
+            e.u64(v);
+        }
         e.0
     }
 
@@ -748,6 +754,14 @@ impl HarnessInit {
             base_assumptions
                 .push(AssumptionCode::from_u16(d.u16()?).ok_or_else(|| inv("invalid assumption"))?);
         }
+        let dc = d.u32()? as usize;
+        if dc > MAX_DICTIONARY {
+            return Err(inv("dictionary too large"));
+        }
+        let mut dictionary = Vec::with_capacity(dc);
+        for _ in 0..dc {
+            dictionary.push(d.u64()?);
+        }
         d.finish()?;
 
         Ok(Self {
@@ -757,6 +771,7 @@ impl HarnessInit {
             min_block_coverage_bps,
             total_blocks,
             base_assumptions,
+            dictionary,
         })
     }
 }

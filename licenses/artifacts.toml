@@ -458,10 +458,10 @@ kind = "image"
 status = "pinned"
 # /bin: lyse-guest, lyse-jail, w-native, w-kuna, w-dex, w-apple (static musl);
 # kuna at /usr/bin/kuna with its closure under /nix/store.
-# rootfs.squashfs sha256 aa8bd3dc512038646238b77280b975d926c69a1906c49f5e622e67ee24b25ab0
+# rootfs.squashfs sha256 77ee4a74d1b23cef8c4125a249f07d5ffa88bc28a5926b60959c0217734f1d52
 version = "0.1.0"
 source_url = "https://github.com/grisetio/lyse/tree/main/nix"
-source_hash = "sha256-qovT3FEgOGRiOLdygLl12SbGmhkGxJ9eYi5n7iSyWrA="
+source_hash = "sha256-d+5KdNGyPO+MQSWiSfB9X/qIvCilkmtglZwCF3NPHVI="
 spdx = "LicenseRef-lyse-aggregate"
 use = "Root filesystem of Zone 2A analysis microVMs (T0, T1, T2)"
 redistributed = true
@@ -476,13 +476,13 @@ kind = "image"
 status = "pinned"
 # /bin: lyse-guest, lyse-jail, w-verify (static musl); the closures of the
 # unwrapped clang, ld.lld, and ghidra-sleigh-specs under /nix/store.
-# rootfs.squashfs sha256 825cb90d067da93a492082678e1f0ac0f6c146a5288b2fa9a28e58f884ee867c
+# rootfs.squashfs sha256 f05d62571d2e59efbd7cd82ea69555d555139a85c25884714ca3ab5417de36d3
 version = "0.1.0"
 source_url = "https://github.com/grisetio/lyse/tree/main/nix"
-source_hash = "sha256-gly5DQZ9qTpJIIJnjh8KwPbBRqUoiy+poo5Y+ITuhnw="
+source_hash = "sha256-8F1iVx0uWe+9fNguppVV1VUTmoXCWIRxTKOrVBfeNtM="
 # SHA-256 of rootfs.squashfs that lyse-trust records as verifier_image_hash
 # in attestations (aarch64-linux guest).
-verifier_image_hash = "825cb90d067da93a492082678e1f0ac0f6c146a5288b2fa9a28e58f884ee867c"
+verifier_image_hash = "f05d62571d2e59efbd7cd82ea69555d555139a85c25884714ca3ab5417de36d3"
 spdx = "LicenseRef-lyse-aggregate"
 use = "Root filesystem of the ephemeral Zone 2B verifier microVM (w-verify)"
 redistributed = true
@@ -498,10 +498,10 @@ status = "pinned"
 # /bin: lyse-guest, lyse-jail, w-ghidra (static musl); the closures of the
 # trimmed OpenJDK and Ghidra under /nix/store; Java scripts at
 # /usr/share/lyse/ghidra-scripts. No shell.
-# rootfs.squashfs sha256 5132e1def03afd8d51e3c6b0629850ad8c8ecd232e34ee7c478f265092fdba71
+# rootfs.squashfs sha256 c234bb3180def6495fd13599957f49dbb1631e1d7e877ccc1b009c9ea35ddb66
 version = "0.1.0"
 source_url = "https://github.com/grisetio/lyse/tree/main/nix"
-source_hash = "sha256-UTLh3vA6/Y1R48awYphQrYyOzSMuNO58R48mUJL9unE="
+source_hash = "sha256-wjS7MYDe9klf0TWZlX9J27FjHh1+h3zMGwCcnqNd22Y="
 spdx = "LicenseRef-lyse-aggregate"
 use = "Root filesystem of the Zone 2A T3 microVM (headless Ghidra under the jvm-decompiler profile)"
 redistributed = true

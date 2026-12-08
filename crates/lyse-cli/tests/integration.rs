@@ -819,7 +819,7 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
         .unwrap();
     });
 
-    let miss_up = fx.run_ws(&["view", "0x403000", "--c"]);
+    let miss_up = fx.run_ws(&["view", "0x403000", "--c", "--no-wait"]);
     assert_eq!(
         exit_code(&miss_up),
         3,
@@ -832,7 +832,7 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
     );
     let miss_err = String::from_utf8_lossy(&miss_up.stderr);
     assert!(
-        miss_err.contains(&format!("# miss: queued {expected_job}; pass --wait")),
+        miss_err.contains(&format!("# miss: queued {expected_job}; drop --no-wait")),
         "stderr: {miss_err}"
     );
 
@@ -1339,6 +1339,7 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
         "--propose-human",
         "--base-rev",
         "3",
+        "--no-wait",
     ]);
     assert_eq!(
         exit_code(&claim_ok),
@@ -2444,7 +2445,7 @@ fn test_view_batch_dispatches_all_misses_before_waiting() {
         seen
     });
 
-    let mixed = fx.run_ws(&["view", "0x401000", "0x403000", "--asm"]);
+    let mixed = fx.run_ws(&["view", "0x401000", "0x403000", "--asm", "--no-wait"]);
     assert_eq!(
         exit_code(&mixed),
         3,
@@ -2590,10 +2591,10 @@ fn test_claim_wait_prints_claim_id_and_runs_check() {
     );
     assert!(stdout_of(&by_job).contains("verdict=unsupported"));
 
-    let queued = fx.run_ws(&["claim", "name", "4198400", "frame_decode"]);
+    let queued = fx.run_ws(&["claim", "name", "4198400", "frame_decode", "--no-wait"]);
     assert_eq!(exit_code(&queued), 0);
     assert_eq!(stdout_of(&queued).trim(), jid(5).to_string());
-    assert!(String::from_utf8_lossy(&queued.stderr).contains("pass --wait to print claim@<id>"));
+    assert!(String::from_utf8_lossy(&queued.stderr).contains("drop --no-wait to print claim@<id>"));
 
     let prefix = &fx.slice_sha256.to_string()[..12];
     let mut child = fx
@@ -2610,6 +2611,7 @@ fn test_claim_wait_prints_claim_id_and_runs_check() {
             "u32:0..100",
             "--stub",
             "malloc:1:hash",
+            "--no-wait",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2646,15 +2648,30 @@ fn test_claim_wait_prints_claim_id_and_runs_check() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    assert!(matches!(seen[1], DaemonRequest::WaitJob { .. }));
+    // `--wait` keeps its 300 s default; without a flag claim and check block up to 30 s.
+    assert!(matches!(
+        seen[1],
+        DaemonRequest::WaitJob {
+            timeout_secs: 300,
+            ..
+        }
+    ));
+    assert!(matches!(
+        seen[3],
+        DaemonRequest::WaitJob { job_id, timeout_secs: 30 } if job_id == jid(2)
+    ));
     assert!(matches!(
         seen[4],
         DaemonRequest::Check {
             claim_id: 78,
             mode: CheckMode::Equiv,
             wait: true,
-            ..
+            timeout_secs: 30,
         }
+    ));
+    assert!(matches!(
+        seen[5],
+        DaemonRequest::WaitJob { job_id, timeout_secs: 30 } if job_id == jid(3)
     ));
     assert!(matches!(seen[6], DaemonRequest::WaitJob { job_id, .. } if job_id == jid(2)));
     assert!(matches!(
@@ -3174,9 +3191,18 @@ fn test_view_wave2_deref_syms_rodata_and_ctx_tags() {
         "rodata",
         &fx.run_ws(&["view", "0x401000", "--c", "--rodata"]),
     );
+    // The table runs to the next referenced object and stops before the import-name
+    // bytes at 0x404100: a C initializer, tagged, never the symbol's bytes.
     assert!(
-        ro.contains(&format!("\n// rodata 0x404040 (32B): {sbox_hex}\n")),
+        ro.contains(
+            "\n// rodata 0x404040 (192B) [aes-sbox] u8[192] = {\n//   0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,"
+        ),
         "{ro}"
+    );
+    assert!(ro.contains("\n// };\n"), "{ro}");
+    assert!(
+        !ro.contains("0x63,0x75,0x73,0x74,0x6f,0x6d"),
+        "symbol bytes: {ro}"
     );
     assert_eq!(ro.matches("// rodata ").count(), 1);
     assert!(!ro.contains("<<lyse:"));
@@ -3268,7 +3294,8 @@ fn test_view_wave2_match_all_and_depth_slices() {
         &fx.run_ws(&["view", "--all", "--c", "--deref-syms", "--rodata"]),
     );
     assert!(all_d.contains("<<lyse:untrusted kind=sym "));
-    assert!(all_d.contains("// rodata 0x404040 (32B): "));
+    assert!(all_d.contains("// rodata 0x404040 ("), "{all_d}");
+    assert!(all_d.contains("[aes-sbox]"), "{all_d}");
     assert_out_cap("all + disclosures", &all_d);
 
     // --depth: BFS over app call edges; library and unknown callees are not pulled in.
@@ -3690,4 +3717,684 @@ fn test_review_v2_r1_s1_s2_s3_s5_regressions() {
     for flag in ["--match", "--all", "--depth", "--rodata", "--deref-syms"] {
         assert!(help.contains(flag), "S5 missing {flag} in --help: {help}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// V3-2C: blocking defaults, native hints, richer `view`, `diff`, `query`.
+// ---------------------------------------------------------------------------
+
+fn stderr_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn copy_dir(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for e in fs::read_dir(src).unwrap() {
+        let e = e.unwrap();
+        let to = dst.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &to);
+        } else {
+            fs::copy(e.path(), &to).unwrap();
+        }
+    }
+}
+
+/// Publish a second workspace (an "older build"): the current sample with one code byte
+/// changed, its own MANIFEST and `facts.db` copy. Returns its slice and directory.
+fn make_sibling_ws(fx: &TestFixture) -> (SliceSha256, PathBuf) {
+    let cur = fx.slice_sha256.to_string();
+    let mut sample = fs::read(fx.state_dir.join("samples").join(&cur)).unwrap();
+    sample[0x1f0] = 0xcc;
+    let slice = SliceSha256::digest(&sample);
+    let s = slice.to_string();
+    fs::write(fx.state_dir.join("samples").join(&s), &sample).unwrap();
+    let dir = fx.state_dir.join("ws").join(&s);
+    copy_dir(&fx.ws_dir, &dir);
+    let manifest = fs::read_to_string(dir.join("MANIFEST")).unwrap();
+    fs::write(dir.join("MANIFEST"), manifest.replace(&cur, &s)).unwrap();
+    let c = Connection::open(dir.join("facts.db")).unwrap();
+    c.execute(
+        "UPDATE meta SET value = ?1 WHERE key = 'binary_sha256'",
+        [&s],
+    )
+    .unwrap();
+    drop(c);
+    (slice, dir)
+}
+
+#[test]
+fn test_v3_view_blocks_by_default_degrades_and_no_wait() {
+    let fx = TestFixture::new("v3-view-block");
+    let sock_path = fx.state_dir.join("run").join("lysed.sock");
+    let job = JobId::from_parts(1_765_500_000_000, [0x31u8; 10]).unwrap();
+    let ws = fx.ws_dir.clone();
+    let stale = fs::read(ws.join("fn").join("0x403000.c")).unwrap();
+
+    // 1) No flag: ViewMiss{wait, 15s} + WaitJob{15}; the render published meanwhile prints.
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let ws1 = ws.clone();
+    let server = thread::spawn(move || {
+        let mut seen = Vec::new();
+        let (mut s, _) = listener.accept().unwrap();
+        seen.push(read_frame::<_, DaemonRequest>(&mut s, MAX_FRAME_LEN).unwrap());
+        let hdr = FnFileHeader {
+            generation: 42,
+            entry_va: 0x403000,
+            kind: FnRenderKind::C,
+            engine: RenderEngine::Kuna,
+        }
+        .format_line();
+        fs::write(
+            ws1.join("fn").join("0x403000.c"),
+            format!("{hdr}\nvoid fresh_fn(void) {{}}\n"),
+        )
+        .unwrap();
+        write_frame(
+            &mut s,
+            &DaemonResponse::JobAccepted {
+                job_id: job,
+                coalesced: false,
+            },
+        )
+        .unwrap();
+        let (mut s, _) = listener.accept().unwrap();
+        seen.push(read_frame::<_, DaemonRequest>(&mut s, MAX_FRAME_LEN).unwrap());
+        write_frame(
+            &mut s,
+            &DaemonResponse::JobStatus {
+                job_id: job,
+                kind: JobKind::DecompT2,
+                state: JobState::Done,
+                result_id: None,
+                error: None,
+            },
+        )
+        .unwrap();
+        seen
+    });
+    let out = fx.run_ws(&["view", "0x403000", "--c"]);
+    let text = ok_stdout("view blocks by default", &out);
+    assert!(text.contains("void fresh_fn(void)"), "{text}");
+    let seen = server.join().unwrap();
+    assert!(
+        matches!(
+            seen[0],
+            DaemonRequest::ViewMiss {
+                entry_va: 0x403000,
+                wait: true,
+                timeout_secs: 15,
+                ..
+            }
+        ),
+        "{:?}",
+        seen[0]
+    );
+    assert_eq!(
+        seen[1],
+        DaemonRequest::WaitJob {
+            job_id: job,
+            timeout_secs: 15
+        }
+    );
+
+    // 2) The implicit bound expires: exit 3 (miss) with the job ID, not E_TIMEOUT.
+    fs::write(ws.join("fn").join("0x403000.c"), &stale).unwrap();
+    fs::remove_file(&sock_path).unwrap();
+    let running = DaemonResponse::JobStatus {
+        job_id: job,
+        kind: JobKind::DecompT2,
+        state: JobState::Running,
+        result_id: None,
+        error: None,
+    };
+    let server = serve_script(
+        UnixListener::bind(&sock_path).unwrap(),
+        vec![
+            DaemonResponse::JobAccepted {
+                job_id: job,
+                coalesced: true,
+            },
+            running.clone(),
+        ],
+    );
+    let out = fx.run_ws(&["view", "0x403000", "--c", "--timeout", "1"]);
+    assert_eq!(exit_code(&out), 3, "stderr: {}", stderr_of(&out));
+    assert_eq!(stdout_of(&out).trim(), job.to_string());
+    let err = stderr_of(&out);
+    assert!(err.contains("still running after 1s"), "{err}");
+    let seen = server.join().unwrap();
+    assert!(matches!(
+        seen[0],
+        DaemonRequest::ViewMiss {
+            wait: true,
+            timeout_secs: 1,
+            ..
+        }
+    ));
+
+    // 3) `--wait` keeps the old contract: a timeout is E_TIMEOUT (exit 8).
+    fs::remove_file(&sock_path).unwrap();
+    let server = serve_script(
+        UnixListener::bind(&sock_path).unwrap(),
+        vec![
+            DaemonResponse::JobAccepted {
+                job_id: job,
+                coalesced: true,
+            },
+            running,
+        ],
+    );
+    let out = fx.run_ws(&["view", "0x403000", "--c", "--wait", "--timeout", "1"]);
+    assert_eq!(exit_code(&out), 8, "stderr: {}", stderr_of(&out));
+    server.join().unwrap();
+
+    // 4) `--no-wait` queues and returns the job ID at once.
+    fs::remove_file(&sock_path).unwrap();
+    let server = serve_script(
+        UnixListener::bind(&sock_path).unwrap(),
+        vec![DaemonResponse::JobAccepted {
+            job_id: job,
+            coalesced: true,
+        }],
+    );
+    let out = fx.run_ws(&["view", "0x403000", "--c", "--no-wait"]);
+    assert_eq!(exit_code(&out), 3, "stderr: {}", stderr_of(&out));
+    assert_eq!(stdout_of(&out).trim(), job.to_string());
+    let seen = server.join().unwrap();
+    assert!(matches!(
+        seen[0],
+        DaemonRequest::ViewMiss {
+            wait: false,
+            timeout_secs: 0,
+            ..
+        }
+    ));
+
+    // `--wait` and `--no-wait` conflict; unknown flags name the valid ones.
+    let out = fx.run_ws(&["view", "0x403000", "--c", "--wait", "--no-wait"]);
+    assert_eq!(exit_code(&out), 2, "stderr: {}", stderr_of(&out));
+    let out = fx.run_ws(&["view", "0x401000", "--bogus"]);
+    assert_eq!(exit_code(&out), 2);
+    let err = stderr_of(&out);
+    assert_eq!(
+        err.lines()
+            .filter(|l| l.starts_with("# hint: lyse view "))
+            .count(),
+        1,
+        "{err}"
+    );
+    assert!(
+        err.contains("--outline") && err.contains("--no-wait"),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_v3_check_blocks_by_default_with_timeout_hint() {
+    let fx = TestFixture::new("v3-check-block");
+    let sock_path = fx.state_dir.join("run").join("lysed.sock");
+    let job = JobId::from_parts(1_765_500_000_100, [0x32u8; 10]).unwrap();
+    let server = serve_script(
+        UnixListener::bind(&sock_path).unwrap(),
+        vec![
+            DaemonResponse::JobAccepted {
+                job_id: job,
+                coalesced: false,
+            },
+            DaemonResponse::JobStatus {
+                job_id: job,
+                kind: JobKind::VerifyCheck,
+                state: JobState::Running,
+                result_id: None,
+                error: None,
+            },
+        ],
+    );
+    let out = fx.run_ws(&["check", "9999", "--mode", "bytes"]);
+    assert_eq!(exit_code(&out), 8, "stdout: {}", stdout_of(&out));
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("keeps running") && err.contains("--timeout"),
+        "{err}"
+    );
+    let seen = server.join().unwrap();
+    assert!(
+        matches!(
+            seen[0],
+            DaemonRequest::Check {
+                claim_id: 9999,
+                wait: true,
+                timeout_secs: 30,
+                ..
+            }
+        ),
+        "{:?}",
+        seen[0]
+    );
+    assert_eq!(
+        seen[1],
+        DaemonRequest::WaitJob {
+            job_id: job,
+            timeout_secs: 30
+        }
+    );
+
+    fs::remove_file(&sock_path).unwrap();
+    let server = serve_script(
+        UnixListener::bind(&sock_path).unwrap(),
+        vec![DaemonResponse::JobAccepted {
+            job_id: job,
+            coalesced: false,
+        }],
+    );
+    let out = fx.run_ws(&["check", "9999", "--mode", "bytes", "--no-wait"]);
+    assert_eq!(exit_code(&out), 0, "stderr: {}", stderr_of(&out));
+    assert_eq!(stdout_of(&out).trim(), job.to_string());
+    let seen = server.join().unwrap();
+    assert!(matches!(seen[0], DaemonRequest::Check { wait: false, .. }));
+
+    let out = fx.run_ws(&["check", "9999", "--mode", "bytes", "--frobnicate"]);
+    assert_eq!(exit_code(&out), 2);
+    assert!(
+        stderr_of(&out).contains("# hint: lyse check <claim_id|j-JOB> --mode"),
+        "{}",
+        stderr_of(&out)
+    );
+}
+
+#[test]
+fn test_v3_status_hints_siblings_and_diff() {
+    let fx = TestFixture::new("v3-diff");
+    let facts = install_daemon_facts(&fx);
+    let (old_slice, old_dir) = make_sibling_ws(&fx);
+    let old_prefix = old_slice.to_string()[..12].to_string();
+
+    // The old build: 0x401000 had another body and no call to the second import,
+    // 0x403000 did not exist, 0x409000 did, and the UTF-16 string was absent.
+    let c = Connection::open(old_dir.join("facts.db")).unwrap();
+    c.execute(
+        "UPDATE fn SET fn_hash = ?1, fn_content_hash = ?1 WHERE entry_va = 4198400",
+        [Sha256::digest(b"fn-401000-old").to_string()],
+    )
+    .unwrap();
+    c.execute_batch(
+        "DELETE FROM fn WHERE entry_va = 4206592;
+         DELETE FROM call WHERE caller_va = 4206592 OR (caller_va = 4198400 AND callee_va = 4222976);
+         DELETE FROM str WHERE va = 4211072;",
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO fn VALUES (4231168, 48, 'sub_409000', 0, 2, 1, ?1, 'lyse-fnhash-v1', ?1, 40, 40, 'kuna', NULL)",
+        [Sha256::digest(b"fn-409000").to_string()],
+    )
+    .unwrap();
+    drop(c);
+    let hdr = FnFileHeader {
+        generation: 42,
+        entry_va: 0x401000,
+        kind: FnRenderKind::C,
+        engine: RenderEngine::Kuna,
+    }
+    .format_line();
+    fs::write(
+        old_dir.join("fn").join("0x401000.c"),
+        format!("{hdr}\nint sub_401000(int a) {{\n    return a - 1;\n}}\n"),
+    )
+    .unwrap();
+
+    // `status`: sibling workspace IDs and the 3-line hint block; the footer stays last.
+    let text = ok_stdout("status", &fx.run_ws(&["status"]));
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("sibling_ws(1, newest first): ")
+                && l.contains(&old_slice.to_string()[..16])
+                && l.contains("lyse diff ")),
+        "{text}"
+    );
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("tips: ")).count(),
+        3,
+        "{text}"
+    );
+    assert!(lines.last().unwrap().starts_with("# lyse gen=42"), "{text}");
+    assert_out_cap("status", &text);
+
+    // `diff <old>` against the current workspace.
+    let out = fx.run_ws(&["diff", &old_prefix]);
+    let text = ok_stdout("diff", &out);
+    assert!(text.contains("0x401000"), "{text}");
+    assert!(text.contains("0x403000"), "{text}");
+    assert!(text.contains("0x409000"), "{text}");
+    assert!(text.contains("-    return a - 1;"), "{text}");
+    assert!(text.contains("+    return a + 1;"), "{text}");
+    assert!(
+        text.contains("@@ -2,3 +2,3 @@\n int sub_401000(int a) {\n-    return a - 1;\n+    return a + 1;\n }\n"),
+        "{text}"
+    );
+    assert!(text.contains(&facts.utf16_str.to_string()), "{text}");
+    assert_no_leak("diff", &text);
+    assert_out_cap("diff", &text);
+
+    // One function in focus.
+    let out = fx.run_ws(&["diff", &old_prefix, "--fn", "0x401000", "--c"]);
+    let text = ok_stdout("diff --fn", &out);
+    assert!(text.contains("+    return a + 1;"), "{text}");
+    assert_no_leak("diff --fn", &text);
+    assert_out_cap("diff --fn", &text);
+
+    // Same workspace on both sides is a usage error.
+    let cur_prefix = fx.slice_sha256.to_string()[..12].to_string();
+    let out = fx.run_ws(&["diff", &cur_prefix]);
+    assert_eq!(exit_code(&out), 2, "{}", stdout_of(&out));
+    assert!(
+        stderr_of(&out).contains("sibling_ws"),
+        "{}",
+        stderr_of(&out)
+    );
+
+    let out = fx.run_ws(&["diff"]);
+    assert_eq!(exit_code(&out), 2, "{}", stdout_of(&out));
+    assert!(
+        stderr_of(&out).contains("usage: lyse diff <ws_old>"),
+        "{}",
+        stderr_of(&out)
+    );
+    let out = fx.run_ws(&["diff", &old_prefix, "--wat"]);
+    assert_eq!(exit_code(&out), 2, "{}", stdout_of(&out));
+    assert!(
+        stderr_of(&out).contains("# hint: lyse diff <ws_old>"),
+        "{}",
+        stderr_of(&out)
+    );
+}
+
+#[test]
+fn test_v3_query_paths_consts_suspicious() {
+    let fx = TestFixture::new("v3-query");
+    install_daemon_facts(&fx);
+
+    let text = ok_stdout(
+        "query paths",
+        &fx.run_ws(&["query", "paths", "--to", "memcpy"]),
+    );
+    assert!(text.contains("0x401000"), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("path ") && l.contains("0x402000") && l.contains("0x401000")),
+        "{text}"
+    );
+    assert_no_leak("query paths", &text);
+    assert_out_cap("query paths", &text);
+
+    let text = ok_stdout(
+        "query paths 0xVA",
+        &fx.run_ws(&["query", "paths", "--to", "0x401000", "--max-depth", "2"]),
+    );
+    assert!(text.contains("0x403000"), "{text}");
+
+    // A code byte pattern maps to its function.
+    let text = ok_stdout(
+        "query consts hex",
+        &fx.run_ws(&["query", "consts", "4889e5"]),
+    );
+    assert!(text.contains("0x401000"), "{text}");
+    assert_no_leak("query consts hex", &text);
+
+    // Text needles are found but never echoed (only their size).
+    let out = fx.run_ws(&["query", "consts", "str:IGNORE PREVIOUS"]);
+    let text = ok_stdout("query consts text", &out);
+    assert!(text.contains("0x404"), "{text}");
+    assert_no_leak("query consts text", &text);
+    assert!(!text.contains("IGNORE"), "{text}");
+    let text = ok_stdout(
+        "query consts utf16",
+        &fx.run_ws(&["query", "consts", "WideSecret"]),
+    );
+    assert!(text.contains("0x404180"), "{text}");
+    assert_no_leak("query consts utf16", &text);
+
+    let out = fx.run_ws(&["query", "consts", "0x1122334455667788"]);
+    assert_eq!(exit_code(&out), 5, "{}", stdout_of(&out));
+
+    // `strcpy` is an unsafe-copy import; `memcpy` alone is too common to rank.
+    let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    c.execute(
+        "UPDATE imp SET safe_token = 'strcpy' WHERE slot_va = 4227072",
+        [],
+    )
+    .unwrap();
+    drop(c);
+    let text = ok_stdout(
+        "query suspicious",
+        &fx.run_ws(&["query", "suspicious", "--limit", "5"]),
+    );
+    assert!(text.contains("0x401000"), "{text}");
+    assert!(
+        text.lines()
+            .nth(1)
+            .is_some_and(|l| l.starts_with("0x401000 ") && l.contains("calls=strcpy")),
+        "{text}"
+    );
+    assert_no_leak("query suspicious", &text);
+    assert_out_cap("query suspicious", &text);
+
+    // SQL keeps working through both spellings.
+    for verb in ["q", "query"] {
+        let text = ok_stdout(
+            verb,
+            &fx.run_ws(&[verb, "SELECT count(*) FROM fn", "--header"]),
+        );
+        assert!(text.contains('4'), "{verb}: {text}");
+    }
+    let out = fx.run_ws(&["query", "suspicious", "--hex"]);
+    assert_eq!(exit_code(&out), 2);
+    let out = fx.run_ws(&["query", "paths", "--nope"]);
+    assert_eq!(exit_code(&out), 2);
+    assert!(
+        stderr_of(&out).contains("# hint: lyse query"),
+        "{}",
+        stderr_of(&out)
+    );
+}
+
+#[test]
+fn test_v3_view_outline_and_cap_hint() {
+    let fx = TestFixture::new("v3-outline");
+    install_daemon_facts(&fx);
+
+    // The fixture's 254-line render hits the 200-line cap: stderr points to --outline.
+    let out = fx.run_ws(&["view", "0x402000", "--c"]);
+    let text = ok_stdout("view big", &out);
+    assert_out_cap("view big", &text);
+    let err = stderr_of(&out);
+    assert!(err.contains("lyse view 0x402000 --c --outline"), "{err}");
+
+    let mut body = String::from("int big_fn(int op, char *buf) {\n    int acc = 0;\n");
+    body.push_str("    for (int i = 0; i < 16; i++) {\n");
+    for i in 0..40 {
+        body.push_str(&format!("        acc += buf[i] * {i};\n"));
+    }
+    body.push_str("    }\n    switch (op) {\n");
+    for i in 0..6 {
+        body.push_str(&format!(
+            "    case {i}:\n        acc ^= {i};\n        break;\n"
+        ));
+    }
+    body.push_str("    }\n    if (acc > 100) {\n");
+    for i in 0..80 {
+        body.push_str(&format!("        acc -= {i};\n"));
+    }
+    body.push_str("    }\n    return acc;\n}");
+    write_fresh_c(&fx, 0x402000, &body);
+
+    let out = fx.run_ws(&["view", "0x402000", "--c", "--outline"]);
+    let text = ok_stdout("view --outline", &out);
+    assert!(text.contains("// outline 0x402000"), "{text}");
+    assert!(
+        text.contains("switch") && text.contains("[cases=6]"),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("--lines ") && l.contains(" for ")),
+        "{text}"
+    );
+    assert!(text.lines().count() < 60, "{text}");
+    assert_no_leak("view --outline", &text);
+    assert_out_cap("view --outline", &text);
+
+    // The printed --lines range opens exactly that block.
+    let sw = text
+        .lines()
+        .find(|l| l.starts_with("--lines ") && l.contains("switch"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap()
+        .to_string();
+    let block = ok_stdout(
+        "view --lines",
+        &fx.run_ws(&["view", "0x402000", "--c", "--lines", &sw]),
+    );
+    assert!(block.contains("switch (op) {"), "{sw}: {block}");
+    assert!(block.contains("case 5:"), "{sw}: {block}");
+
+    // Small functions print in full even with --outline.
+    let text = ok_stdout(
+        "small --outline",
+        &fx.run_ws(&["view", "0x401000", "--c", "--outline"]),
+    );
+    assert!(text.contains("return a + 1;"), "{text}");
+}
+
+#[test]
+fn test_v3_view_t3_dispatches_view_deep() {
+    let fx = TestFixture::new("v3-t3");
+    let sock_path = fx.state_dir.join("run").join("lysed.sock");
+    let job = JobId::from_parts(1_765_500_000_200, [0x33u8; 10]).unwrap();
+    let server = serve_script(
+        UnixListener::bind(&sock_path).unwrap(),
+        vec![
+            DaemonResponse::JobAccepted {
+                job_id: job,
+                coalesced: false,
+            },
+            DaemonResponse::JobStatus {
+                job_id: job,
+                kind: JobKind::DecompT3,
+                state: JobState::Done,
+                result_id: None,
+                error: None,
+            },
+        ],
+    );
+    let out = fx.run_ws(&["view", "0x401000", "--c", "--t3"]);
+    let text = ok_stdout("view --t3", &out);
+    // No Ghidra render was published: the Kuna render shows, labeled.
+    assert!(text.contains("// t3 0x401000:"), "{text}");
+    assert!(text.contains("engine=kuna"), "{text}");
+    assert!(text.contains("return a + 1;"), "{text}");
+    let seen = server.join().unwrap();
+    assert!(
+        matches!(
+            seen[0],
+            DaemonRequest::ViewDeep {
+                entry_va: 0x401000,
+                wait: false,
+                timeout_secs: 0,
+                ..
+            }
+        ),
+        "{:?}",
+        seen[0]
+    );
+    assert_eq!(
+        seen[1],
+        DaemonRequest::WaitJob {
+            job_id: job,
+            timeout_secs: 120
+        }
+    );
+
+    let out = fx.run_ws(&["view", "0x401000", "--asm", "--t3"]);
+    assert_eq!(exit_code(&out), 2, "{}", stdout_of(&out));
+}
+
+#[test]
+fn test_v3_open_preanalyze() {
+    let fx = TestFixture::new("v3-preanalyze");
+    let sample_file = fx.root.join("target.bin");
+    fs::write(&sample_file, b"thin-sample-bytes").unwrap();
+    let open_job = JobId::from_parts(1_765_500_000_300, [0x34u8; 10]).unwrap();
+    let pre_job = JobId::from_parts(1_765_500_000_301, [0x35u8; 10]).unwrap();
+    let jobs = Connection::open(fx.state_dir.join("pub").join("jobs.db")).unwrap();
+    jobs.execute(
+        "INSERT INTO job VALUES (?1, 'jk-open2', 'open', ?2, 'done', NULL, 1, 2)",
+        rusqlite::params![open_job.to_string(), fx.slice_sha256.to_string()],
+    )
+    .unwrap();
+    drop(jobs);
+
+    let sock_path = fx.state_dir.join("run").join("lysed.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let slice = fx.slice_sha256;
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 128];
+        let (n, fd) = recv_with_fd(&stream, &mut buf).unwrap();
+        drop(fd);
+        let req = DaemonRequest::decode_frame(&buf[..n], MAX_FRAME_LEN).unwrap();
+        assert!(matches!(req, DaemonRequest::Open { .. }));
+        let mut stream = stream;
+        write_frame(
+            &mut stream,
+            &DaemonResponse::JobAccepted {
+                job_id: open_job,
+                coalesced: false,
+            },
+        )
+        .unwrap();
+        let (mut s, _) = listener.accept().unwrap();
+        let req: DaemonRequest = read_frame(&mut s, MAX_FRAME_LEN).unwrap();
+        assert!(matches!(req, DaemonRequest::WaitJob { job_id, .. } if job_id == open_job));
+        write_frame(
+            &mut s,
+            &DaemonResponse::JobStatus {
+                job_id: open_job,
+                kind: JobKind::Open,
+                state: JobState::Done,
+                result_id: None,
+                error: None,
+            },
+        )
+        .unwrap();
+        let (mut s, _) = listener.accept().unwrap();
+        let req: DaemonRequest = read_frame(&mut s, MAX_FRAME_LEN).unwrap();
+        assert!(
+            matches!(req, DaemonRequest::Preanalyze { slice_sha256, wait: false, .. } if slice_sha256 == slice),
+            "{req:?}"
+        );
+        write_frame(
+            &mut s,
+            &DaemonResponse::JobAccepted {
+                job_id: pre_job,
+                coalesced: false,
+            },
+        )
+        .unwrap();
+    });
+
+    let out = fx
+        .cmd()
+        .args(["open", sample_file.to_str().unwrap(), "--preanalyze"])
+        .output()
+        .unwrap();
+    let text = ok_stdout("open --preanalyze", &out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], open_job.to_string());
+    assert_eq!(lines[1], format!("workspace={}", fx.slice_sha256));
+    assert_eq!(lines[2], format!("preanalyze={pre_job}"));
+    assert!(lines.last().unwrap().starts_with("# lyse gen=42"), "{text}");
+    server.join().unwrap();
 }

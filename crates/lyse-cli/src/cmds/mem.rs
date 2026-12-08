@@ -19,6 +19,9 @@ use crate::output::BoundedSpillWriter;
 const DEFAULT_MEM_LEN: usize = 64;
 const MAX_MEM_LEN: usize = 64 * 1024;
 
+/// Flag summary printed after a parse error (one line).
+const FLAGS_HINT: &str = "<va> [len] [--ascii] [--max-bytes <n>]";
+
 pub fn execute(
     parser: &mut lexopt::Parser,
     ws_flag: &mut Option<String>,
@@ -30,7 +33,7 @@ pub fn execute(
 
     while let Some(arg) = parser
         .next()
-        .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
+        .map_err(|e| crate::cmds::parse_err("mem", e, FLAGS_HINT))?
     {
         match arg {
             Short('h') | Long("help") => {
@@ -67,12 +70,7 @@ pub fn execute(
                     .map_err(|_| CliError::usage("E_INVALID_REQUEST: non-UTF-8 length"))?;
                 len_arg = Some(s);
             }
-            _ => {
-                return Err(CliError::usage(format!(
-                    "E_INVALID_REQUEST: unexpected argument to `mem`: {}",
-                    arg.unexpected()
-                )));
-            }
+            _ => return Err(crate::cmds::unexpected_arg("mem", arg, FLAGS_HINT)),
         }
     }
 

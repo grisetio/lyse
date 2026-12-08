@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! `lyse open <path> [--wait] [--timeout <s>]` (§3.6, INV-OUT-2).
+//! `lyse open <path> [--wait] [--timeout <s>] [--preanalyze]` (§3.6, INV-OUT-2).
+//!
+//! `--preanalyze` waits for the open, then asks `lysed` for eager whole-binary T2
+//! decompilation of the opened slice (`DaemonRequest::Preanalyze`) and prints its job.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -14,13 +17,16 @@ use lexopt::prelude::*;
 use lyse_frame::Sha256Hasher;
 use lyse_proto::exit_code::ExitCode;
 use lyse_proto::id::{JobId, JobState, SliceSha256};
-use lyse_proto::wire::DaemonResponse;
+use lyse_proto::wire::{DaemonRequest, DaemonResponse};
 
 use crate::cmds::parse_timeout_secs;
-use crate::daemon::{DEFAULT_WAIT_TIMEOUT_SECS, send_open_with_fd, wait_for_job};
+use crate::daemon::{DEFAULT_WAIT_TIMEOUT_SECS, send_open_with_fd, send_request, wait_for_job};
 use crate::db::{WorkspaceSnapshot, load_job_outcome};
 use crate::env::LyseEnv;
 use crate::error::CliError;
+
+/// Flag summary printed after a parse error (one line).
+const FLAGS_HINT: &str = "<path> [--wait] [--timeout <s>] [--preanalyze]";
 
 pub fn execute(
     parser: &mut lexopt::Parser,
@@ -28,16 +34,17 @@ pub fn execute(
 ) -> Result<ExitCode, CliError> {
     let mut path: Option<PathBuf> = None;
     let mut wait = false;
+    let mut preanalyze = false;
     let mut timeout_secs: Option<u32> = None;
 
     while let Some(arg) = parser
         .next()
-        .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
+        .map_err(|e| crate::cmds::parse_err("open", e, FLAGS_HINT))?
     {
         match arg {
             Short('h') | Long("help") => {
                 return crate::cmds::print_verb_help(
-                    "usage: lyse open <path> [--wait] [--timeout <s>]",
+                    "usage: lyse open <path> [--wait] [--timeout <s>] [--preanalyze]\n  --preanalyze: wait for the open, then queue eager whole-binary T2 decompilation",
                 );
             }
             Long("ws") => {
@@ -49,6 +56,7 @@ pub fn execute(
                 *ws_flag = Some(v);
             }
             Long("wait") => wait = true,
+            Long("preanalyze") => preanalyze = true,
             Long("timeout") => {
                 let v = parser
                     .value()
@@ -60,18 +68,17 @@ pub fn execute(
             Value(val) if path.is_none() => {
                 path = Some(PathBuf::from(val));
             }
-            _ => {
-                return Err(CliError::usage(format!(
-                    "E_INVALID_REQUEST: unexpected argument to `open`: {}",
-                    arg.unexpected()
-                )));
-            }
+            _ => return Err(crate::cmds::unexpected_arg("open", arg, FLAGS_HINT)),
         }
     }
 
     let target_path = path.ok_or_else(|| {
-        CliError::usage("E_INVALID_REQUEST: usage: lyse open <path> [--wait] [--timeout <s>]")
+        CliError::usage(
+            "E_INVALID_REQUEST: usage: lyse open <path> [--wait] [--timeout <s>] [--preanalyze]",
+        )
     })?;
+    // The slice to preanalyze is known only once the open job is done.
+    let wait = wait || preanalyze;
 
     // §3.6 step 1: CLI opens target with O_RDONLY and passes FD via SCM_RIGHTS.
     let file = File::open(&target_path).map_err(|e| {
@@ -115,10 +122,18 @@ pub fn execute(
                         match resolve_opened_snapshot(&env, job_id, &file) {
                             Some(snap) => {
                                 writeln!(out, "workspace={}", snap.slice_sha256).map_err(io_err)?;
+                                if preanalyze {
+                                    writeln!(out, "{}", request_preanalyze(&env, &snap))
+                                        .map_err(io_err)?;
+                                }
                                 writeln!(out, "{}", snap.manifest.format_footer())
                                     .map_err(io_err)?;
                             }
                             None => {
+                                if preanalyze {
+                                    writeln!(out, "preanalyze=skipped (workspace unknown)")
+                                        .map_err(io_err)?;
+                                }
                                 writeln!(
                                     out,
                                     "# lyse gen=0 tier=microvm-strict coverage: pseudocode 0/0 app functions; 0 library filtered; asm 0/0"
@@ -162,6 +177,31 @@ pub fn execute(
         DaemonResponse::JobStatus { .. } => Err(CliError::internal(
             "E_INTERNAL: unexpected JobStatus response to open",
         )),
+    }
+}
+
+/// Queue `Preanalyze` for the opened slice without waiting on it. The open itself
+/// succeeded, so a refusal is reported on the result line, never as a failed open.
+fn request_preanalyze(env: &LyseEnv, snap: &WorkspaceSnapshot) -> String {
+    let req = DaemonRequest::Preanalyze {
+        slice_sha256: snap.slice_sha256,
+        wait: false,
+        timeout_secs: 0,
+    };
+    match send_request(&env.daemon_sock(), &req) {
+        Ok(DaemonResponse::JobAccepted { job_id, .. }) => format!("preanalyze={job_id}"),
+        Ok(DaemonResponse::Unsupported { reasons }) => {
+            let rs: Vec<&str> = reasons.iter().map(|r| r.as_str()).collect();
+            format!("preanalyze=unsupported({})", rs.join(","))
+        }
+        Ok(DaemonResponse::Error(err)) => format!("preanalyze=error({err})"),
+        Ok(DaemonResponse::JobStatus { job_id, state, .. }) => {
+            format!("preanalyze={job_id} state={state}")
+        }
+        Err(e) => format!(
+            "preanalyze=error({})",
+            e.message.split([':', ' ']).next().unwrap_or("E_INTERNAL")
+        ),
     }
 }
 

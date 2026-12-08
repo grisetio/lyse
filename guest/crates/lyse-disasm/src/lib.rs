@@ -2,14 +2,16 @@
 //!
 //! The crate has three layers:
 //!
-//! 1. [`Decoder`]: one-instruction decoding behind a single trait, with an x86-64 backend on
-//!    `iced-x86` ([`X86_64Decoder`]) and an AArch64 backend on `yaxpeax-arm` plus a raw-encoding
-//!    classifier ([`Aarch64Decoder`]). Each decoded instruction carries its control flow, its
-//!    PC-relative data references, an FP/SIMD flag (for the `equiv` rule of §7.3), and a byte mask
-//!    that zeroes position-dependent operand bits.
+//! 1. [`Decoder`]: one-instruction decoding behind a single trait, with x86-64 and 32-bit x86
+//!    backends on `iced-x86` ([`X86_64Decoder`], [`X86Decoder`]), an AArch64 backend on
+//!    `yaxpeax-arm` plus a raw-encoding classifier ([`Aarch64Decoder`]), and A32 and T32 (Thumb)
+//!    backends built the same way ([`Arm32Decoder`], [`ThumbDecoder`]). Each decoded instruction
+//!    carries its control flow, its PC-relative data references, an FP/SIMD flag (for the `equiv`
+//!    rule of §7.3), and a byte mask that zeroes position-dependent operand bits.
 //! 2. [`analyze`] / [`analyze_code_section`]: function boundary and basic-block recovery by
 //!    recursive descent from seeds, call-target discovery, tail-call detection, no-return
-//!    inference, code-pointer discovery, and prologue scanning of uncovered gaps.
+//!    inference, jump-table recovery, code-pointer discovery, and prologue scanning of uncovered
+//!    gaps.
 //! 3. [`fn_content_hash_v1`]: the `fn_content_hash` algorithm version 1 of §4.3.
 //!
 //! Everything is pure Rust and deterministic: the same input bytes, seeds, and relocations always
@@ -18,8 +20,10 @@
 #![deny(unsafe_code)]
 
 mod analysis;
+mod arm32;
 mod arm64;
 mod hash;
+mod jumptable;
 mod x86;
 
 #[cfg(test)]
@@ -27,27 +31,45 @@ mod tests;
 
 pub use analysis::{
     Analysis, AnalysisInput, AnalysisOptions, AnalysisStats, BasicBlock, CallEdge, CallKind,
-    CodeRegion, DataXref, EntrySource, Function, Seed, SeedKind, analyze, analyze_code_section,
+    CodeRegion, DataXref, EntrySource, Function, JumpTable, Seed, SeedKind, analyze,
+    analyze_code_section,
 };
+pub use arm32::{Arm32Decoder, ThumbDecoder};
 pub use arm64::Aarch64Decoder;
 pub use hash::{FN_HASH_ALG_V1, FN_HASH_DOMAIN, FnContentHashV1, fn_content_hash_v1};
-pub use x86::X86_64Decoder;
+pub use x86::{X86_64Decoder, X86Decoder};
 
-/// Maximum number of bytes kept per instruction. x86-64 instructions are at most 15 bytes and
-/// AArch64 instructions are exactly 4 bytes.
+/// Maximum number of bytes kept per instruction. x86 instructions are at most 15 bytes, AArch64
+/// and A32 instructions are exactly 4 bytes, and T32 instructions are 2 or 4 bytes.
 pub const MAX_INSN_LEN: usize = 16;
 
 /// `mnemonic_id` value for an instruction that is valid but that the backend cannot name
-/// (for example SVE and SME encodings, which `yaxpeax-arm` 0.5 does not decode).
+/// (for example SVE, SME, VFP, and Advanced SIMD encodings that `yaxpeax-arm` 0.5 does not
+/// decode).
 pub const MNEMONIC_UNKNOWN: u16 = u16::MAX;
 
 /// The instruction set of a code region.
+///
+/// AArch32 code mixes two instruction sets. An analysis whose [`AnalysisInput::isa`] is
+/// [`Isa::Arm32`] or [`Isa::Thumb`] tracks the state of every function separately: a seed or
+/// code pointer with the low bit set is a Thumb entry at the even address, a seed with the low bit
+/// clear uses the input ISA, `BLX <label>` switches state, and every other transfer keeps it. The
+/// state of each recovered function is [`Function::isa`].
+///
+/// [`AnalysisInput::isa`]: crate::AnalysisInput::isa
+/// [`Function::isa`]: crate::Function::isa
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Isa {
     /// x86-64 in 64-bit mode.
     X86_64,
     /// AArch64 (A64), including arm64e PAC instructions.
     Aarch64,
+    /// 32-bit x86 (IA-32 protected mode).
+    X86,
+    /// AArch32 in ARM state (A32, 4-byte instructions).
+    Arm32,
+    /// AArch32 in Thumb state (T32: Thumb and Thumb-2, 2- and 4-byte instructions).
+    Thumb,
 }
 
 impl Isa {
@@ -56,14 +78,39 @@ impl Isa {
         match self {
             Isa::X86_64 => b"x86_64",
             Isa::Aarch64 => b"aarch64",
+            Isa::X86 => b"x86",
+            Isa::Arm32 => b"arm",
+            Isa::Thumb => b"thumb",
         }
     }
 
     /// Required alignment of an instruction address.
     pub const fn insn_align(self) -> u64 {
         match self {
-            Isa::X86_64 => 1,
-            Isa::Aarch64 => 4,
+            Isa::X86_64 | Isa::X86 => 1,
+            Isa::Aarch64 | Isa::Arm32 => 4,
+            Isa::Thumb => 2,
+        }
+    }
+
+    /// True for the two AArch32 instruction sets, whose functions may switch between them.
+    pub const fn is_aarch32(self) -> bool {
+        matches!(self, Isa::Arm32 | Isa::Thumb)
+    }
+
+    /// Width of a code or data address in bits.
+    pub const fn address_bits(self) -> u32 {
+        match self {
+            Isa::X86_64 | Isa::Aarch64 => 64,
+            Isa::X86 | Isa::Arm32 | Isa::Thumb => 32,
+        }
+    }
+
+    /// Mask that truncates a computed address to [`Isa::address_bits`].
+    pub const fn address_mask(self) -> u64 {
+        match self.address_bits() {
+            64 => u64::MAX,
+            _ => 0xFFFF_FFFF,
         }
     }
 }
@@ -106,16 +153,20 @@ impl FlowKind {
 pub enum MemRefKind {
     /// x86-64 RIP-relative memory operand (`[rip + disp32]`), including `lea`.
     RipRelative,
-    /// AArch64 PC-relative reference: `ADR` or a load from a literal (`LDR <Rt>, <label>`).
+    /// AArch64 or AArch32 PC-relative reference: `ADR` or a load from a literal
+    /// (`LDR <Rt>, <label>`, `VLDR`).
     PcRelative,
     /// AArch64 `ADRP` page whose page-offset consumer was not found.
     PageBase,
     /// AArch64 `ADRP` page plus the page offset of a paired `ADD` or load/store.
     PagePair,
-    /// x86-64 absolute memory operand without base or index register.
+    /// x86 absolute memory operand without base or index register.
     Absolute,
-    /// x86-64 immediate operand whose value lies at or above 64 KiB (a possible pointer).
+    /// x86 immediate operand whose value lies at or above 64 KiB (a possible pointer).
     Immediate,
+    /// The table read by a recovered jump-table dispatch. Only [`crate::DataXref`] records use
+    /// it, from the indirect jump to entry 0 of the table; see [`crate::JumpTable`].
+    JumpTable,
 }
 
 /// A data or code address referenced by an instruction operand.
@@ -168,27 +219,35 @@ pub struct DecodedInsn {
     pub len: u8,
     /// Raw bytes; entries at index `len` and beyond are zero.
     pub bytes: [u8; MAX_INSN_LEN],
-    /// Backend mnemonic number: `iced_x86::Mnemonic` for x86-64, the `yaxpeax_arm` `Opcode`
-    /// discriminant for AArch64, or [`MNEMONIC_UNKNOWN`].
+    /// Backend mnemonic number: `iced_x86::Mnemonic` for x86-64 and x86, the `yaxpeax_arm`
+    /// `Opcode` discriminant for AArch64, the declaration index of the `yaxpeax_arm` A32/T32
+    /// `Opcode` for AArch32, or [`MNEMONIC_UNKNOWN`].
     pub mnemonic_id: u16,
     /// Control flow.
     pub flow: FlowKind,
     /// PC-relative, absolute, and page-relative data references.
     pub mem_refs: Vec<MemRef>,
     /// True when the instruction belongs to the floating-point or SIMD class
-    /// (x87, MMX, SSE, AVX, AVX-512, AMX; AArch64 scalar FP, Advanced SIMD, SVE, SME).
+    /// (x87, MMX, SSE, AVX, AVX-512, AMX; AArch64 scalar FP, Advanced SIMD, SVE, SME; AArch32
+    /// VFP and Advanced SIMD).
     pub is_fp_simd: bool,
     /// Per-byte AND mask for `fn_content_hash` normalization: `normalized[i] = bytes[i] &
     /// norm_mask[i]`. Position-dependent operand bits are 0, all other bits are 1.
     pub norm_mask: [u8; MAX_INSN_LEN],
     /// AArch64 page-relative role.
     pub page_op: PageOp,
-    /// AArch64 bit set of general registers `x0..=x30` that the instruction writes. Always 0 on
-    /// x86-64.
+    /// AArch64 bit set of general registers `x0..=x30` that the instruction writes; on AArch32 the
+    /// bit set of `r0..=r14`. Always 0 on x86.
     pub gpr_writes: u32,
     /// True for privileged or rarely compiler-emitted instructions. Speculative gap analysis
     /// rejects candidate functions that contain one.
     pub rare: bool,
+    /// True when the instruction executes only if a condition holds and otherwise continues at
+    /// the next instruction: an A32 instruction with a condition other than `AL`, or a T32
+    /// instruction inside an `IT` block (set by the analysis, which tracks `IT` state). A
+    /// conditional `Return`, `IndirectBranch`, or `Trap` therefore also falls through. Always
+    /// false on x86 and AArch64, whose conditional branches are [`FlowKind::CondBranch`].
+    pub conditional: bool,
 }
 
 impl DecodedInsn {
@@ -211,6 +270,7 @@ impl DecodedInsn {
             page_op: PageOp::None,
             gpr_writes: 0,
             rare: false,
+            conditional: false,
         }
     }
 
@@ -261,7 +321,8 @@ impl DecodedInsn {
         }
     }
 
-    /// The first four bytes as a little-endian word (the AArch64 instruction word).
+    /// The first four bytes as a little-endian word (the AArch64 or A32 instruction word; for
+    /// T32, the first halfword in bits 15:0 and the second in bits 31:16).
     pub(crate) fn word(&self) -> u32 {
         u32::from_le_bytes([self.bytes[0], self.bytes[1], self.bytes[2], self.bytes[3]])
     }
@@ -311,5 +372,8 @@ pub fn decoder_for(isa: Isa) -> &'static dyn Decoder {
     match isa {
         Isa::X86_64 => &X86_64Decoder,
         Isa::Aarch64 => &Aarch64Decoder,
+        Isa::X86 => &X86Decoder,
+        Isa::Arm32 => &Arm32Decoder,
+        Isa::Thumb => &ThumbDecoder,
     }
 }

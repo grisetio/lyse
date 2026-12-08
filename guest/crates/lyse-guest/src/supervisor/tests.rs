@@ -879,6 +879,19 @@ fn missing_or_unconfigured_workers() {
         wf(detail::SPAWN, libc::ENOENT as u64)
     );
     assert_eq!(sup.handle(&t3(1)), err(ErrorCode::Unsupported, 4));
+
+    // `w-ghidra` is optional: configured but not installed (or not executable) is
+    // `Unsupported`, never a spawn failure.
+    let not_exec = tmp.path().join("w-ghidra-noexec");
+    std::fs::write(&not_exec, b"#!/bin/sh\n").unwrap();
+    for program in [PathBuf::from("/nonexistent/w-ghidra"), not_exec] {
+        let mut cfg = config(Zone::Analysis, tmp.path());
+        cfg.set_worker(WorkerKind::Ghidra, WorkerCmd::new(program));
+        assert_eq!(
+            Supervisor::new(cfg).handle(&t3(1)),
+            err(ErrorCode::Unsupported, 4)
+        );
+    }
 }
 
 fn is_gone(pid: i32) -> bool {

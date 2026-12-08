@@ -2,11 +2,20 @@
 
 //! T0 Fast Indexing (`docs/ARCHITECTURE.md` §8.2, budget `< 2 s` per binary).
 //!
-//! Parses ELF (`x86_64`, `aarch64`), Mach-O (`x86_64`, `arm64`, `arm64e`), and PE
-//! (`x86_64`) slices using `object`, `gimli` (`.eh_frame`), `macho-unwind-info`
-//! (`__unwind_info`), Clean-room #3 (`LC_DYLD_CHAINED_FIXUPS`, `LC_FUNCTION_STARTS`,
-//! `LC_CODE_SIGNATURE`), PE `.pdata`, ASCII/UTF-16LE string scanning, packer/entropy
-//! heuristics, and `auditable-info` provenance counts.
+//! Parses ELF (`x86_64`, `aarch64`, `i386`, `arm`, `riscv32`, `riscv64`, `mips*`), Mach-O
+//! (`x86_64`, `arm64`, `arm64e`), and PE (`x86_64`, `i386`) slices using `object`, `gimli`
+//! (`.eh_frame`), `macho-unwind-info` (`__unwind_info`), Clean-room #3
+//! (`LC_DYLD_CHAINED_FIXUPS`, `LC_FUNCTION_STARTS`, `LC_CODE_SIGNATURE`), PE `.pdata`, ARM EHABI
+//! `.ARM.exidx`, ASCII/UTF-16LE string scanning, packer/entropy heuristics, and `auditable-info`
+//! provenance counts.
+//!
+//! RISC-V and MIPS slices index segments, symbols, strings, and imports, but have no native
+//! disassembler: their [`T0Output::isa`] is `None` and T1 emits no functions for them (T3
+//! decompilation still works on the indexed slice).
+//!
+//! AArch32 function symbols, entry points, and `.ARM.exidx` entries carry the Thumb state in the
+//! low address bit. Seeds keep that bit (it selects the decoder in `lyse-disasm`); every VA that
+//! names a function (`sym_by_va`, `SymRecord::va`) has it cleared.
 //!
 //! Redaction guarantee (`INV-RED-1..7`, `INV-DB-5`): zero raw strings, symbol names,
 //! section names, or crate names escape this module.
@@ -24,7 +33,7 @@ use lyse_proto::wire::{
 use macho_unwind_info::UnwindInfo;
 use object::elf::{PF_R, PF_W, PF_X, PT_LOAD, SHF_EXECINSTR, SHF_WRITE};
 use object::pe::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE};
-use object::read::elf::ProgramHeader;
+use object::read::elf::{ElfFile, FileHeader, ProgramHeader};
 use object::{
     Endianness, ExportTarget, File, NameOrOrdinal, Object, ObjectSection, ObjectSegment,
     ObjectSymbol, RelocationTarget, SectionFlags, SectionKind, SegmentFlags, SymbolKind,
@@ -214,13 +223,19 @@ pub struct T0Metadata {
 #[derive(Debug, Clone)]
 pub struct T0Output {
     pub format: TargetFormatIsa,
-    pub isa: Isa,
+    /// Instruction set for `lyse-disasm`, or `None` for a format without a native disassembler
+    /// (RISC-V, MIPS). AArch32 is always [`Isa::Arm32`]: Thumb seeds carry the low address bit, and
+    /// the A32 PLT must decode in ARM state even in an all-Thumb binary.
+    pub isa: Option<Isa>,
     pub segs: Vec<SegRecord>,
     pub strs: Vec<StrRecord>,
     pub imps: Vec<ImpRecord>,
     /// Defined symbols with re-verifiable name bytes (`sym` table).
     pub syms: Vec<SymRecord>,
     pub code_regions: Vec<CodeRegionSpan>,
+    /// Readable, non-writable, non-executable file-backed data ranges (`.rodata`, `.rdata`,
+    /// `__TEXT,__const`, ...) whose bytes hold their run-time values, for jump-table recovery.
+    pub data_regions: Vec<CodeRegionSpan>,
     pub seeds: Vec<Seed>,
     pub relocs: Vec<(u64, u8)>,
     pub noreturn: Vec<u64>,
@@ -236,29 +251,48 @@ pub struct T0Output {
 impl T0Output {
     /// Borrow executable [`CodeRegion`] views into `slice_bytes` for `lyse-disasm`.
     pub fn borrow_code_regions<'a>(&self, slice_bytes: &'a [u8]) -> Vec<CodeRegion<'a>> {
-        self.code_regions
-            .iter()
-            .filter_map(|span| {
-                let bytes = slice_bytes.get(span.file_start..span.file_end)?;
-                if bytes.is_empty() {
-                    None
-                } else {
-                    Some(CodeRegion { va: span.va, bytes })
-                }
-            })
-            .collect()
+        borrow_spans(&self.code_regions, slice_bytes)
+    }
+
+    /// Borrow read-only data [`CodeRegion`] views into `slice_bytes` for jump-table recovery
+    /// ([`lyse_disasm::AnalysisInput::data_regions`]).
+    pub fn borrow_data_regions<'a>(&self, slice_bytes: &'a [u8]) -> Vec<CodeRegion<'a>> {
+        borrow_spans(&self.data_regions, slice_bytes)
     }
 }
 
-/// Map Wave 1 [`TargetFormatIsa`] to [`lyse_disasm::Isa`].
-pub fn isa_for_format(format: TargetFormatIsa) -> Result<Isa, TypedError> {
+fn borrow_spans<'a>(spans: &[CodeRegionSpan], slice_bytes: &'a [u8]) -> Vec<CodeRegion<'a>> {
+    spans
+        .iter()
+        .filter_map(|span| {
+            let bytes = slice_bytes.get(span.file_start..span.file_end)?;
+            if bytes.is_empty() {
+                None
+            } else {
+                Some(CodeRegion { va: span.va, bytes })
+            }
+        })
+        .collect()
+}
+
+/// Map a native [`TargetFormatIsa`] to its [`lyse_disasm::Isa`].
+///
+/// `Ok(None)` for a native format that `lyse-disasm` cannot decode (RISC-V, MIPS): T0 still
+/// indexes it. AArch32 maps to [`Isa::Arm32`], with Thumb entries marked by the low address bit
+/// of their seeds. Containers and unknown formats are `Unsupported`.
+pub fn isa_for_format(format: TargetFormatIsa) -> Result<Option<Isa>, TypedError> {
     match format {
         TargetFormatIsa::ElfX86_64 | TargetFormatIsa::MachoX86_64 | TargetFormatIsa::PeX86_64 => {
-            Ok(Isa::X86_64)
+            Ok(Some(Isa::X86_64))
         }
         TargetFormatIsa::ElfAarch64
         | TargetFormatIsa::MachoArm64
-        | TargetFormatIsa::MachoArm64e => Ok(Isa::Aarch64),
+        | TargetFormatIsa::MachoArm64e => Ok(Some(Isa::Aarch64)),
+        TargetFormatIsa::ElfX86 | TargetFormatIsa::PeX86 => Ok(Some(Isa::X86)),
+        TargetFormatIsa::ElfArm32 => Ok(Some(Isa::Arm32)),
+        TargetFormatIsa::ElfRiscv64 | TargetFormatIsa::ElfRiscv32 | TargetFormatIsa::ElfMips => {
+            Ok(None)
+        }
         TargetFormatIsa::Other | TargetFormatIsa::AndroidApk | TargetFormatIsa::IosIpa => {
             Err(TypedError::new(ErrorCode::Unsupported, 100))
         }
@@ -383,28 +417,12 @@ fn extract_segments(file: &File<'_>, slice_offset: u64) -> Vec<SegRecord> {
 
     match file {
         File::Elf64(elf) => {
-            let endian = elf.endian();
-            let mut found_load = false;
-            for ph in elf.elf_program_headers() {
-                if ph.p_type(endian) != PT_LOAD {
-                    continue;
-                }
-                found_load = true;
-                let flags = ph.p_flags(endian);
-                let perms = u8::from((flags.0 & PF_R.0) != 0)
-                    | (u8::from((flags.0 & PF_W.0) != 0) << 1)
-                    | (u8::from((flags.0 & PF_X.0) != 0) << 2);
-                push_seg_with_bss_split(
-                    &mut segs,
-                    ph.p_vaddr(endian),
-                    ph.p_memsz(endian),
-                    ph.p_offset(endian),
-                    ph.p_filesz(endian),
-                    perms,
-                    slice_offset,
-                );
+            if !extract_elf_load_segments(elf, slice_offset, &mut segs) {
+                extract_segments_from_sections(file, slice_offset, &mut segs);
             }
-            if !found_load {
+        }
+        File::Elf32(elf) => {
+            if !extract_elf_load_segments(elf, slice_offset, &mut segs) {
                 extract_segments_from_sections(file, slice_offset, &mut segs);
             }
         }
@@ -445,6 +463,36 @@ fn extract_segments(file: &File<'_>, slice_offset: u64) -> Vec<SegRecord> {
 
     segs.sort_by_key(|s| (s.va, s.file_off));
     segs
+}
+
+/// Push every `PT_LOAD` program header of an ELF32 or ELF64 file; `false` when there is none.
+fn extract_elf_load_segments<Elf: FileHeader<Endian = Endianness>>(
+    elf: &ElfFile<'_, Elf>,
+    slice_offset: u64,
+    segs: &mut Vec<SegRecord>,
+) -> bool {
+    let endian = elf.endian();
+    let mut found_load = false;
+    for ph in elf.elf_program_headers() {
+        if ph.p_type(endian) != PT_LOAD {
+            continue;
+        }
+        found_load = true;
+        let flags = ph.p_flags(endian);
+        let perms = u8::from((flags.0 & PF_R.0) != 0)
+            | (u8::from((flags.0 & PF_W.0) != 0) << 1)
+            | (u8::from((flags.0 & PF_X.0) != 0) << 2);
+        push_seg_with_bss_split(
+            segs,
+            ph.p_vaddr(endian).into(),
+            ph.p_memsz(endian).into(),
+            ph.p_offset(endian).into(),
+            ph.p_filesz(endian).into(),
+            perms,
+            slice_offset,
+        );
+    }
+    found_load
 }
 
 fn extract_segments_from_sections(file: &File<'_>, slice_offset: u64, segs: &mut Vec<SegRecord>) {
@@ -587,6 +635,45 @@ fn is_string_scan_section(sec: &object::Section<'_, '_>, name: &str) -> bool {
     )
 }
 
+/// True for an allocated, file-backed, read-only, non-executable section whose bytes are final at
+/// run time: ELF `.rodata*` (not `.data.rel.ro`, which the loader relocates), PE `.rdata`, and
+/// Mach-O `__TEXT` data sections (`__TEXT,__const`, `__cstring`; not `__DATA_CONST`, which chained
+/// fixups rewrite). These may hold jump tables.
+fn is_final_rodata_section(sec: &object::Section<'_, '_>) -> bool {
+    if sec.file_range().is_none() {
+        return false;
+    }
+    match sec.flags() {
+        SectionFlags::Elf { sh_flags, .. } => {
+            let alloc = sh_flags.0 & object::elf::SHF_ALLOC.0 != 0;
+            let write = sh_flags.0 & SHF_WRITE.0 != 0;
+            let exec = sh_flags.0 & SHF_EXECINSTR.0 != 0;
+            alloc
+                && !write
+                && !exec
+                && matches!(
+                    sec.kind(),
+                    SectionKind::ReadOnlyData | SectionKind::ReadOnlyString
+                )
+        }
+        SectionFlags::Coff { characteristics } => {
+            characteristics.0 & IMAGE_SCN_MEM_READ.0 != 0
+                && characteristics.0 & (IMAGE_SCN_MEM_WRITE.0 | IMAGE_SCN_MEM_EXECUTE.0) == 0
+                && characteristics.0 & object::pe::IMAGE_SCN_CNT_INITIALIZED_DATA.0 != 0
+        }
+        SectionFlags::MachO { flags, .. } => {
+            // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+            flags.0 & 0x8000_0400 == 0
+                && sec.segment_name().ok().flatten() == Some("__TEXT")
+                && matches!(
+                    sec.kind(),
+                    SectionKind::ReadOnlyData | SectionKind::ReadOnlyString
+                )
+        }
+        _ => false,
+    }
+}
+
 #[inline]
 fn is_ascii_string_byte(b: u8) -> bool {
     (0x20..=0x7e).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r')
@@ -716,7 +803,8 @@ fn extract_eh_frame_seeds(file: &File<'_>, text_va: Option<u64>, seeds: &mut Vec
         bases = bases.set_got(got.address());
     }
 
-    let eh_frame = EhFrame::new(data, LittleEndian);
+    let mut eh_frame = EhFrame::new(data, LittleEndian);
+    eh_frame.set_address_size(if file.is_64() { 8 } else { 4 });
     let mut entries = eh_frame.entries(&bases);
     let mut count = 0usize;
     while count < 262_144 {
@@ -795,6 +883,110 @@ fn extract_pe_pdata_seeds(file: &File<'_>, seeds: &mut Vec<Seed>) {
     }
 }
 
+/// Extract function start VAs from the ARM EHABI index table (`.ARM.exidx`).
+///
+/// Each 8-byte entry starts with a `prel31` offset to its function, relocated by `R_ARM_PREL31`
+/// (`((S + A) | T) - P`), so the low bit is set for a Thumb function and the seed keeps it.
+fn extract_arm_exidx_seeds(file: &File<'_>, seeds: &mut Vec<Seed>) {
+    let Some(sec) = file.section_by_name(".ARM.exidx") else {
+        return;
+    };
+    let Ok(data) = sec.data() else {
+        return;
+    };
+    let base = sec.address();
+    for (i, entry) in data.as_chunks::<8>().0.iter().take(262_144).enumerate() {
+        let word = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+        if word & 0x8000_0000 != 0 {
+            continue;
+        }
+        // Sign-extend the 31-bit offset.
+        let offset = i64::from(((word << 1) as i32) >> 1);
+        let place = base.wrapping_add(8 * i as u64);
+        let va = place.wrapping_add(offset as u64) & 0xFFFF_FFFF;
+        if va != 0 {
+            seeds.push(Seed {
+                va,
+                kind: SeedKind::Unwind,
+            });
+        }
+    }
+}
+
+/// Rotated 8-bit immediate of an A32 data-processing instruction (`ror(imm8, 2 * rot)`).
+fn a32_rotated_imm(word: u32) -> u32 {
+    (word & 0xFF).rotate_right(((word >> 8) & 0xF) * 2)
+}
+
+/// GOT slot read by an A32 PLT entry at `va`, and the entry length.
+///
+/// Recognizes the GNU ld / lld short form (`add ip, pc, #a; add ip, ip, #b; ldr pc, [ip, #c]!`)
+/// and the lld long form (`ldr ip, [pc, #4]; add ip, ip, pc; ldr pc, [ip]; .word offset`).
+fn arm32_plt_slot(bytes: &[u8], va: u64) -> Option<(u64, usize)> {
+    let word = |i: usize| -> Option<u32> {
+        let b = bytes.get(i * 4..i * 4 + 4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let w0 = word(0)?;
+    let w1 = word(1)?;
+    let w2 = word(2)?;
+    // `add ip, pc, #imm` (cond AL, S = 0, Rn = pc, Rd = ip).
+    if w0 & 0xFFFF_F000 == 0xE28F_C000 {
+        let mut ip = va
+            .wrapping_add(8)
+            .wrapping_add(u64::from(a32_rotated_imm(w0)));
+        let mut next = 1;
+        // Any number of `add ip, ip, #imm` (two in practice).
+        let mut w = w1;
+        while w & 0xFFFF_F000 == 0xE28C_C000 && next < 4 {
+            ip = ip.wrapping_add(u64::from(a32_rotated_imm(w)));
+            next += 1;
+            w = word(next)?;
+        }
+        // `ldr pc, [ip, #+/-imm12]` with or without writeback.
+        if w & 0xFF5F_F000 == 0xE51C_F000 {
+            let imm = u64::from(w & 0xFFF);
+            let slot = if w & (1 << 23) != 0 {
+                ip.wrapping_add(imm)
+            } else {
+                ip.wrapping_sub(imm)
+            };
+            return Some((slot & 0xFFFF_FFFF, (next + 1) * 4));
+        }
+        return None;
+    }
+    // lld long form.
+    if w0 == 0xE59F_C004 && w1 == 0xE08C_C00F && w2 == 0xE59C_F000 {
+        let lit = word(3)?;
+        let slot = u64::from(lit).wrapping_add(va.wrapping_add(4).wrapping_add(8));
+        return Some((slot & 0xFFFF_FFFF, 16));
+    }
+    None
+}
+
+/// GOT slot read by an i386 PLT entry at `bytes[0]`, and the entry length.
+///
+/// Recognizes `[endbr32;] jmp *slot` (non-PIC, `ff 25 abs32`) and `[endbr32;] jmp *disp(%ebx)`
+/// (PIC, `ff a3 disp32`, relative to `.got.plt`).
+fn x86_plt_slot(bytes: &[u8], got_plt_va: Option<u64>) -> Option<(u64, usize)> {
+    let p = if bytes.starts_with(&[0xF3, 0x0F, 0x1E, 0xFB]) {
+        4
+    } else {
+        0
+    };
+    let insn = bytes.get(p..p + 6)?;
+    if insn[0] != 0xFF {
+        return None;
+    }
+    let disp = u32::from_le_bytes([insn[2], insn[3], insn[4], insn[5]]);
+    let slot = match insn[1] {
+        0x25 => u64::from(disp),
+        0xA3 => got_plt_va?.wrapping_add(u64::from(disp)) & 0xFFFF_FFFF,
+        _ => return None,
+    };
+    Some((slot, p + 6))
+}
+
 /// Inspect stub sections (`.plt`, `.plt.sec`, `__stubs`, `__auth_stubs`) to resolve
 /// indirect jumps to GOT/import slots. This maps stub VAs to their target import
 /// metadata (so calls to `bl _exit` or `call printf@plt` get `CallKind::Import`,
@@ -803,6 +995,7 @@ fn extract_pe_pdata_seeds(file: &File<'_>, seeds: &mut Vec<Seed>) {
 /// Returns the resolved `(stub_va, slot_va)` pairs.
 fn resolve_stub_imports(
     isa: Isa,
+    got_plt_va: Option<u64>,
     slice_bytes: &[u8],
     code_regions: &[CodeRegionSpan],
     sym_by_va: &mut HashMap<u64, RedactedSymMeta>,
@@ -931,6 +1124,44 @@ fn resolve_stub_imports(
                     off += usize::from(insn.len).max(1);
                 }
             }
+            Isa::X86 => {
+                // i386 `.plt` / `.plt.sec`: `[endbr32;] jmp *slot` or `jmp *disp(%ebx)`.
+                let mut off = 0usize;
+                while off < bytes.len() {
+                    if let Some((slot_va, len)) = x86_plt_slot(&bytes[off..], got_plt_va)
+                        && let Some(&meta) = sym_by_va.get(&slot_va)
+                    {
+                        let stub_va = span.va.wrapping_add(off as u64);
+                        resolved_stubs.push((stub_va, slot_va, meta));
+                        seeds.push(Seed {
+                            va: stub_va,
+                            kind: SeedKind::Relocation,
+                        });
+                        off += len;
+                        continue;
+                    }
+                    off += 1;
+                }
+            }
+            Isa::Arm32 | Isa::Thumb => {
+                // A32 `.plt` entries are word aligned (the PLT is A32 even in Thumb binaries).
+                let mut off = 0usize;
+                while off + 12 <= bytes.len() {
+                    let stub_va = span.va.wrapping_add(off as u64);
+                    if let Some((slot_va, len)) = arm32_plt_slot(&bytes[off..], stub_va)
+                        && let Some(&meta) = sym_by_va.get(&slot_va)
+                    {
+                        resolved_stubs.push((stub_va, slot_va, meta));
+                        seeds.push(Seed {
+                            va: stub_va,
+                            kind: SeedKind::Relocation,
+                        });
+                        off += len;
+                        continue;
+                    }
+                    off += 4;
+                }
+            }
         }
     }
 
@@ -946,24 +1177,41 @@ fn resolve_stub_imports(
     pairs
 }
 
-/// One imported function of a PE64 image: its IAT slot VA and its name bytes (`None` when
+/// One imported function of a PE image: its IAT slot VA and its name bytes (`None` when
 /// imported by ordinal, carrying the ordinal instead).
 struct PeIatImport<'data> {
     slot_va: u64,
     name: Result<&'data [u8], u16>,
 }
 
-/// Walk the PE64 `IMAGE_IMPORT_DESCRIPTOR` table. Each imported function's IAT slot is
-/// `image_base + FirstThunk + 8 * i`, the target of `call qword ptr [rip + slot]`.
+/// Walk the PE `IMAGE_IMPORT_DESCRIPTOR` table of a PE32+ or PE32 image. Each imported
+/// function's IAT slot is `image_base + FirstThunk + W * i` (`W` = 8 for PE32+, 4 for PE32), the
+/// target of `call qword ptr [rip + slot]` or `call dword ptr [slot]`.
 fn pe_iat_imports<'data>(file: &File<'data>) -> Vec<PeIatImport<'data>> {
-    use object::pe::ImageNtHeaders64;
+    use object::pe::{ImageNtHeaders32, ImageNtHeaders64};
+    match file {
+        File::Pe64(pe) => pe_iat_imports_of::<ImageNtHeaders64>(
+            pe.relative_address_base(),
+            pe.import_table().ok().flatten(),
+            8,
+        ),
+        File::Pe32(pe) => pe_iat_imports_of::<ImageNtHeaders32>(
+            pe.relative_address_base(),
+            pe.import_table().ok().flatten(),
+            4,
+        ),
+        _ => Vec::new(),
+    }
+}
+
+fn pe_iat_imports_of<'data, Pe: object::read::pe::ImageNtHeaders>(
+    image_base: u64,
+    table: Option<object::read::pe::ImportTable<'data>>,
+    slot_size: u64,
+) -> Vec<PeIatImport<'data>> {
     use object::read::pe::Import;
 
-    let File::Pe64(pe) = file else {
-        return Vec::new();
-    };
-    let image_base = pe.relative_address_base();
-    let Ok(Some(table)) = pe.import_table() else {
+    let Some(table) = table else {
         return Vec::new();
     };
     let Ok(mut descriptors) = table.descriptors() else {
@@ -982,10 +1230,10 @@ fn pe_iat_imports<'data>(file: &File<'data>) -> Vec<PeIatImport<'data>> {
         };
         let mut slot_rva = u64::from(first_thunk);
         while out.len() < MAX_IMPS {
-            let Ok(Some(thunk)) = thunks.next::<ImageNtHeaders64>() else {
+            let Ok(Some(thunk)) = thunks.next::<Pe>() else {
                 break;
             };
-            let name = match table.import::<ImageNtHeaders64>(thunk) {
+            let name = match table.import::<Pe>(thunk) {
                 Ok(Import::Name(_, name)) => Ok(name),
                 Ok(Import::Ordinal(ord)) => Err(ord),
                 Err(_) => break,
@@ -994,7 +1242,7 @@ fn pe_iat_imports<'data>(file: &File<'data>) -> Vec<PeIatImport<'data>> {
                 slot_va: image_base.wrapping_add(slot_rva),
                 name,
             });
-            slot_rva += 8;
+            slot_rva += slot_size;
         }
     }
     out
@@ -1014,6 +1262,15 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
     let file =
         File::parse(slice_bytes).map_err(|_| TypedError::new(ErrorCode::ValidationFailed, 10))?;
     let demangler = CompositeDemangler;
+    // AArch32 function symbols carry the Thumb state in bit 0: seeds keep it, names drop it.
+    let is_aarch32 = isa.is_some_and(Isa::is_aarch32);
+    let name_va = |kind: SymbolKind, va: u64| {
+        if is_aarch32 && kind == SymbolKind::Text {
+            va & !1
+        } else {
+            va
+        }
+    };
 
     // 1. Segments.
     let segs = extract_segments(&file, slice_offset);
@@ -1028,6 +1285,7 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
 
     // 3. Code regions, string scanning, relocations, and packer/entropy heuristics.
     let mut code_regions: Vec<CodeRegionSpan> = Vec::new();
+    let mut data_regions: Vec<CodeRegionSpan> = Vec::new();
     let mut strs: Vec<StrRecord> = Vec::new();
     let mut str_by_va: HashMap<u64, Handle> = HashMap::new();
     let mut relocs: Vec<(u64, u8)> = Vec::new();
@@ -1078,10 +1336,20 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
                     metadata.packer_flags.insert(PackerFlag::PackedHighEntropy);
                 }
             }
-        } else if sec_bytes.len() >= 4096 {
-            let ent = shannon_entropy(sec_bytes);
-            if ent >= 7.6 {
-                metadata.packer_flags.insert(PackerFlag::HighDataEntropy);
+        } else {
+            if sec_bytes.len() >= 4096 {
+                let ent = shannon_entropy(sec_bytes);
+                if ent >= 7.6 {
+                    metadata.packer_flags.insert(PackerFlag::HighDataEntropy);
+                }
+            }
+            if !sec_bytes.is_empty() && is_final_rodata_section(&sec) {
+                data_regions.push(CodeRegionSpan {
+                    va: sec.address(),
+                    file_start,
+                    file_end,
+                    is_stub_section: false,
+                });
             }
         }
 
@@ -1116,6 +1384,26 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
                         text_va = Some(seg.va);
                     }
                     code_regions.push(CodeRegionSpan {
+                        va: seg.va,
+                        file_start: start,
+                        file_end: end,
+                        is_stub_section: false,
+                    });
+                }
+            }
+        }
+    }
+
+    // Fallback: without section headers, every read-only file-backed segment is data.
+    if data_regions.is_empty() && file.sections().next().is_none() {
+        for seg in &segs {
+            if seg.kind == SegKind::RoData && seg.perms == 0b001 && seg.file_size > 0 {
+                let start = seg.file_off as usize;
+                let end = start
+                    .saturating_add(seg.file_size as usize)
+                    .min(slice_bytes.len());
+                if start < end {
+                    data_regions.push(CodeRegionSpan {
                         va: seg.va,
                         file_start: start,
                         file_end: end,
@@ -1192,7 +1480,8 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
         if raw_name.is_empty() {
             continue;
         }
-        let va = sym.address();
+        let seed_va = sym.address();
+        let va = name_va(sym.kind(), seed_va);
         // Undefined symbols have no VA: locate them by their name bytes when possible.
         let loc = if va != 0 {
             HandleLoc::Va(va)
@@ -1214,7 +1503,7 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
             syms.push(va, &meta);
             if sym.is_definition() && sym.kind() == SymbolKind::Text {
                 seeds.push(Seed {
-                    va,
+                    va: seed_va,
                     kind: SeedKind::Symbol,
                 });
             }
@@ -1223,7 +1512,8 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
 
     for sym in file.symbols() {
         let raw_name = sym.name_bytes().unwrap_or(b"");
-        let va = sym.address();
+        let seed_va = sym.address();
+        let va = name_va(sym.kind(), seed_va);
         if va == 0 {
             continue;
         }
@@ -1242,7 +1532,7 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
                     .any(|r| va >= r.va && va < r.va + (r.file_end - r.file_start) as u64))
         {
             seeds.push(Seed {
-                va,
+                va: seed_va,
                 kind: SeedKind::Symbol,
             });
         }
@@ -1251,8 +1541,22 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
     // Exports (PE / Mach-O / ELF).
     if let Ok(exports) = file.exports() {
         for exp in exports.flatten() {
-            let ExportTarget::Address { address: va, .. } = exp.target() else {
+            let ExportTarget::Address {
+                address: seed_va, ..
+            } = exp.target()
+            else {
                 continue;
+            };
+            let in_code = |va: u64| {
+                code_regions
+                    .iter()
+                    .any(|r| va >= r.va && va < r.va + (r.file_end - r.file_start) as u64)
+            };
+            // An AArch32 export in code is a function: its odd address is a Thumb entry.
+            let va = if is_aarch32 && in_code(seed_va & !1) {
+                seed_va & !1
+            } else {
+                seed_va
             };
             if va == 0 {
                 continue;
@@ -1266,12 +1570,9 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
                 insert_sym_meta(&mut sym_by_va, va, meta);
                 syms.push(va, &meta);
             }
-            if code_regions
-                .iter()
-                .any(|r| va >= r.va && va < r.va + (r.file_end - r.file_start) as u64)
-            {
+            if in_code(va) {
                 seeds.push(Seed {
-                    va,
+                    va: seed_va,
                     kind: SeedKind::Symbol,
                 });
             }
@@ -1399,14 +1700,23 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
 
     // Resolve `.plt` / `__stubs` entries to their GOT import slots, and record the lowest
     // stub per slot on its import so `imp.stub_va` matches `CallRecord.to_va`.
-    for (stub_va, slot_va) in resolve_stub_imports(
-        isa,
-        slice_bytes,
-        &code_regions,
-        &mut sym_by_va,
-        &mut noreturn,
-        &mut seeds,
-    ) {
+    let got_plt_va = file
+        .section_by_name(".got.plt")
+        .or_else(|| file.section_by_name(".got"))
+        .map(|s| s.address());
+    let resolved = match isa {
+        Some(isa) => resolve_stub_imports(
+            isa,
+            got_plt_va,
+            slice_bytes,
+            &code_regions,
+            &mut sym_by_va,
+            &mut noreturn,
+            &mut seeds,
+        ),
+        None => Vec::new(),
+    };
+    for (stub_va, slot_va) in resolved {
         if let Some(imp) = imps_by_va.get_mut(&slot_va)
             && imp.va == slot_va
         {
@@ -1424,6 +1734,9 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
     if format == TargetFormatIsa::PeX86_64 {
         extract_pe_pdata_seeds(&file, &mut seeds);
     }
+    if is_aarch32 {
+        extract_arm_exidx_seeds(&file, &mut seeds);
+    }
 
     // 6. Rust `auditable-info` provenance count (typed integer only, never crate names).
     if let Ok(audit) = auditable_info::audit_info_from_slice(slice_bytes, 8 * 1024 * 1024) {
@@ -1432,6 +1745,8 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
 
     // Deduplicate and sort outputs deterministically.
     code_regions.sort_by_key(|r| (r.va, r.file_start));
+    data_regions.sort_by_key(|r| (r.va, r.file_start));
+    data_regions.dedup();
     seeds.sort();
     seeds.dedup();
     relocs.sort();
@@ -1451,6 +1766,7 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
         imps,
         syms,
         code_regions,
+        data_regions,
         seeds,
         relocs,
         noreturn,

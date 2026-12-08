@@ -212,3 +212,52 @@ fn assembler_fixups_decode_to_the_intended_targets() {
         ]
     );
 }
+
+/// 32-bit x86: absolute memory operands, a table jump without a slot reference, and the
+/// `push ebp; mov ebp, esp` and `endbr32` prologues.
+#[test]
+fn x86_32_flows_references_and_prologues() {
+    use crate::X86Decoder;
+    let d = X86Decoder;
+    let one32 = |va: u64, bytes: &[u8]| {
+        let insn = d.decode(va, bytes);
+        assert!(insn.is_valid(), "invalid: {bytes:02x?}");
+        assert_eq!(usize::from(insn.len), bytes.len(), "length of {bytes:02x?}");
+        insn
+    };
+    let va = 0x804_8000;
+    // call rel32 to tgt (0x8048025)
+    assert_eq!(
+        one32(va + 3, &[0xE8, 0x1D, 0, 0, 0]).flow,
+        FlowKind::Call(Some(0x804_8025))
+    );
+    // jmp [0x8049000]: an import-style slot
+    let slot = one32(va + 8, &[0xFF, 0x25, 0x00, 0x90, 0x04, 0x08]);
+    assert_eq!(slot.flow, FlowKind::IndirectBranch);
+    assert_eq!(slot.mem_refs.len(), 1);
+    assert_eq!(slot.mem_refs[0].target, 0x804_9000);
+    assert_eq!(slot.mem_refs[0].kind, MemRefKind::Absolute);
+    // jmp [0x8049000 + eax*4]: a jump table, not a slot
+    let table = one32(va + 0xE, &[0xFF, 0x24, 0x85, 0x00, 0x90, 0x04, 0x08]);
+    assert_eq!(table.flow, FlowKind::IndirectBranch);
+    assert!(table.mem_refs.is_empty());
+    // mov eax, [0x804a000]
+    let load = one32(va + 0x15, &[0xA1, 0x00, 0xA0, 0x04, 0x08]);
+    assert_eq!(load.mem_refs[0].target, 0x804_A000);
+    assert_eq!(load.mem_refs[0].kind, MemRefKind::Absolute);
+    // call eax, jmp/je rel8, ret
+    assert_eq!(one32(va + 0x1A, &[0xFF, 0xD0]).flow, FlowKind::IndirectCall);
+    assert_eq!(
+        one32(va + 0x1C, &[0xEB, 0x07]).flow,
+        FlowKind::UncondBranch(Some(0x804_8025))
+    );
+    assert_eq!(
+        one32(va + 0x1E, &[0x74, 0x05]).flow,
+        FlowKind::CondBranch(Some(0x804_8025))
+    );
+    assert_eq!(one32(va + 0x20, &[0xC3]).flow, FlowKind::Return);
+    // In 32-bit mode 0x48 is `dec eax`, not a REX prefix.
+    assert_eq!(one32(va, &[0x48]).flow, FlowKind::Fallthrough);
+    assert_eq!(d.prologue(&[0x55, 0x89, 0xE5]), Prologue::Strong);
+    assert_eq!(d.prologue(&[0xF3, 0x0F, 0x1E, 0xFB]), Prologue::LandingPad);
+}

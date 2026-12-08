@@ -1,13 +1,17 @@
 #![forbid(unsafe_code)]
 
-//! Subcommand implementations for all 8 `lyse` verbs (§3.1).
+//! Subcommand implementations for every `lyse` verb (§3.1).
 
+pub mod audit;
 pub mod check;
 pub mod claim;
 pub mod claim_spec;
+pub mod diff;
 pub mod mem;
 pub mod open;
+pub mod outline;
 pub mod query;
+pub mod rodata;
 pub mod run;
 pub mod status;
 pub mod view;
@@ -15,7 +19,79 @@ pub mod view;
 use lyse_proto::attest::IsolationTier;
 use lyse_proto::claim::ClaimTier;
 
+use crate::daemon::DEFAULT_WAIT_TIMEOUT_SECS;
 use crate::error::CliError;
+
+/// Implicit wait bound for `lyse view --c|--asm` misses (cold T2 decompilation).
+pub const VIEW_DEFAULT_WAIT_SECS: u32 = 15;
+/// Implicit wait bound for `lyse view --t3` (T3 `w-ghidra` decompilation is slower).
+pub const VIEW_T3_DEFAULT_WAIT_SECS: u32 = 120;
+/// Implicit wait bound for `lyse claim` submission and `lyse check` / `claim --check`.
+pub const CHECK_DEFAULT_WAIT_SECS: u32 = 30;
+
+/// How a verb waits on the daemon job it starts.
+///
+/// Verbs block by default with a short bound so a cold job never costs the agent a
+/// separate round trip. `--wait` keeps its historical meaning (block, default timeout
+/// [`DEFAULT_WAIT_TIMEOUT_SECS`], timeout is an error) and `--no-wait` restores the
+/// asynchronous path (print the job ID and return).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitMode {
+    /// No flag: block up to the verb's implicit bound.
+    Default,
+    /// `--wait`.
+    Explicit,
+    /// `--no-wait`.
+    NoWait,
+}
+
+impl WaitMode {
+    /// Apply `--wait` (`explicit = true`) or `--no-wait`; giving both is a usage error.
+    pub fn set(&mut self, explicit: bool) -> Result<(), CliError> {
+        let want = if explicit {
+            Self::Explicit
+        } else {
+            Self::NoWait
+        };
+        if *self != Self::Default && *self != want {
+            return Err(CliError::usage(
+                "E_INVALID_REQUEST: --wait and --no-wait conflict; pass one",
+            ));
+        }
+        *self = want;
+        Ok(())
+    }
+
+    pub fn blocks(self) -> bool {
+        self != Self::NoWait
+    }
+
+    /// Seconds to wait: `--timeout` when given, else `--wait`'s historical default,
+    /// else the verb's implicit bound (`0` for `--no-wait`).
+    pub fn timeout_secs(self, flag: Option<u32>, implicit_secs: u32) -> u32 {
+        match (flag, self) {
+            (Some(t), _) => t,
+            (None, Self::Explicit) => DEFAULT_WAIT_TIMEOUT_SECS,
+            (None, Self::Default) => implicit_secs,
+            (None, Self::NoWait) => 0,
+        }
+    }
+}
+
+/// Usage error for an unexpected argument plus a one-line hint naming the verb's flags.
+pub fn unexpected_arg(verb: &str, arg: lexopt::Arg<'_>, valid: &str) -> CliError {
+    CliError::usage(format!(
+        "E_INVALID_REQUEST: unexpected argument to `{verb}`: {}\n# hint: lyse {verb} {valid}",
+        arg.unexpected()
+    ))
+}
+
+/// Usage error for a `lexopt` parse failure plus the same one-line flag hint.
+pub fn parse_err(verb: &str, e: lexopt::Error, valid: &str) -> CliError {
+    CliError::usage(format!(
+        "E_INVALID_REQUEST: {e}\n# hint: lyse {verb} {valid}"
+    ))
+}
 
 /// Parse a `0x...` hex virtual address strictly.
 pub fn parse_hex_va(s: &str) -> Result<u64, CliError> {

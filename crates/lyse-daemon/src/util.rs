@@ -3,9 +3,13 @@
 //! Shared OS, CSPRNG, ULID, socket-activation, and atomic SQLite snapshot helpers.
 //!
 //! `unsafe` in `lyse-daemon` is strictly isolated to OS CSPRNG (`getentropy` / `getrandom`),
-//! `LISTEN_FDS` socket-activation FD adoption, plain `fsync(2)` on Apple targets
-//! ([`sync_file_data`], [`sync_dir_data`]), returning freed heap pages to the OS
-//! ([`release_allocator_pages`]), and signal installation in `main.rs`.
+//! `LISTEN_FDS` socket-activation FD adoption (`fstat`, `fcntl(FD_CLOEXEC)`,
+//! `UnixListener::from_raw_fd`), plain `fsync(2)` on Apple targets ([`sync_file_data`],
+//! [`sync_dir_data`]), returning freed heap pages to the OS ([`release_allocator_pages`]),
+//! `poll(2)` on the listener ([`poll_listener_readable`]), `fstat(2)` on an `SCM_RIGHTS`
+//! sample FD ([`is_regular_file_fd`]), and signal installation in `main.rs`. `std` has no
+//! safe equivalent for any of these, so this module keeps `allow(unsafe_code)` while every
+//! other library module is `forbid(unsafe_code)`.
 
 use std::fs::{self, File};
 use std::io::{self, Read};

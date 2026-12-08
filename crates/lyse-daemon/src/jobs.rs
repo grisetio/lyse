@@ -146,6 +146,14 @@ pub enum JobPayload {
         slice_sha256: SliceSha256,
         entry_vas: Vec<u64>,
     },
+    /// Explicit interactive T3 (`w-ghidra`) decompilation (`lyse view 0xVA --c --t3`).
+    /// Unlike [`JobPayload::DecompT3`], library functions are decompiled too.
+    ViewDeep {
+        slice_sha256: SliceSha256,
+        entry_va: u64,
+    },
+    /// Opt-in eager whole-binary T2 decompilation (`lyse open --preanalyze`).
+    Preanalyze { slice_sha256: SliceSha256 },
 }
 
 impl JobPayload {
@@ -231,6 +239,18 @@ impl JobPayload {
                 for va in entry_vas {
                     out.extend_from_slice(&va.to_le_bytes());
                 }
+            }
+            Self::ViewDeep {
+                slice_sha256,
+                entry_va,
+            } => {
+                out.push(9);
+                out.extend_from_slice(slice_sha256.as_bytes());
+                out.extend_from_slice(&entry_va.to_le_bytes());
+            }
+            Self::Preanalyze { slice_sha256 } => {
+                out.push(10);
+                out.extend_from_slice(slice_sha256.as_bytes());
             }
         }
         Ok(out)
@@ -354,6 +374,26 @@ impl JobPayload {
                 Ok(Self::DecompT2Batch {
                     slice_sha256: SliceSha256::from_bytes(hash),
                     entry_vas,
+                })
+            }
+            9 => {
+                if rest.len() != 40 {
+                    return Err(JobStoreError::Codec("bad ViewDeep length".into()));
+                }
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&rest[..32]);
+                let entry_va = u64::from_le_bytes(rest[32..40].try_into().unwrap());
+                Ok(Self::ViewDeep {
+                    slice_sha256: SliceSha256::from_bytes(hash),
+                    entry_va,
+                })
+            }
+            10 => {
+                let hash: [u8; 32] = rest
+                    .try_into()
+                    .map_err(|_| JobStoreError::Codec("bad Preanalyze length".into()))?;
+                Ok(Self::Preanalyze {
+                    slice_sha256: SliceSha256::from_bytes(hash),
                 })
             }
             other => Err(JobStoreError::Codec(format!(
@@ -848,6 +888,32 @@ mod tests {
         zero[33] = 0;
         zero[34] = 0;
         assert!(JobPayload::decode(&zero).is_err());
+    }
+
+    #[test]
+    fn view_deep_and_preanalyze_payloads_roundtrip_and_reject_bad_lengths() {
+        let slice = SliceSha256::digest(b"slice");
+        let deep = JobPayload::ViewDeep {
+            slice_sha256: slice,
+            entry_va: u64::MAX - 7,
+        };
+        let bytes = deep.encode().unwrap();
+        assert_eq!(bytes.len(), 1 + 32 + 8);
+        assert_eq!(bytes[0], 9);
+        assert_eq!(JobPayload::decode(&bytes).unwrap(), deep);
+        assert!(JobPayload::decode(&bytes[..bytes.len() - 1]).is_err());
+
+        let pre = JobPayload::Preanalyze {
+            slice_sha256: slice,
+        };
+        let bytes = pre.encode().unwrap();
+        assert_eq!(bytes.len(), 1 + 32);
+        assert_eq!(bytes[0], 10);
+        assert_eq!(JobPayload::decode(&bytes).unwrap(), pre);
+        assert!(JobPayload::decode(&bytes[..bytes.len() - 1]).is_err());
+        let mut long = bytes.clone();
+        long.push(0);
+        assert!(JobPayload::decode(&long).is_err());
     }
 
     #[test]

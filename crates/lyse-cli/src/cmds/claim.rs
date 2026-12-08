@@ -24,12 +24,16 @@ use lyse_proto::wire::{
 use crate::cmds::check::run_check_for_claim;
 use crate::cmds::claim_spec;
 use crate::cmds::{
-    flag_value, parse_claim_id_u64, parse_timeout_secs, parse_u64_any, print_verb_help,
+    CHECK_DEFAULT_WAIT_SECS, WaitMode, flag_value, parse_claim_id_u64, parse_timeout_secs,
+    parse_u64_any, print_verb_help,
 };
-use crate::daemon::{DEFAULT_WAIT_TIMEOUT_SECS, send_request, send_transfer_claims, wait_for_job};
+use crate::daemon::{send_request, send_transfer_claims, wait_for_job};
 use crate::db::{WorkspaceSnapshot, load_app_fn_hashes, open_immutable_ro};
 use crate::env::LyseEnv;
 use crate::error::CliError;
+
+/// Flag summary printed after a parse error (one line).
+const FLAGS_HINT: &str = "<name|sig|type|const|impl|note> <0xVA> <value> [--src <path|->] [--domain <spec>] [--stub <spec>] [--check bytes|equiv] [--tag <t>] [--wait|--no-wait] [--timeout <s>] | --retract <id> | transfer --from <ws>";
 
 pub fn execute(
     parser: &mut lexopt::Parser,
@@ -47,13 +51,13 @@ pub fn execute(
     let mut domain_spec: Option<String> = None;
     let mut stub_specs: Vec<String> = Vec::new();
     let mut check_mode: Option<CheckMode> = None;
-    let mut wait = false;
+    let mut wait = WaitMode::Default;
     let mut timeout_secs: Option<u32> = None;
     let mut positional: Vec<String> = Vec::new();
 
     while let Some(arg) = parser
         .next()
-        .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
+        .map_err(|e| crate::cmds::parse_err("claim", e, FLAGS_HINT))?
     {
         match arg {
             Long("ws") => {
@@ -131,7 +135,8 @@ pub fn execute(
                 })?);
             }
             Short('h') | Long("help") => return print_verb_help(USAGE),
-            Long("wait") => wait = true,
+            Long("wait") => wait.set(true)?,
+            Long("no-wait") => wait.set(false)?,
             Long("timeout") => {
                 let v = parser
                     .value()
@@ -146,12 +151,7 @@ pub fn execute(
                     .map_err(|_| CliError::usage("E_INVALID_REQUEST: non-UTF-8 claim argument"))?;
                 positional.push(s);
             }
-            _ => {
-                return Err(CliError::usage(format!(
-                    "E_INVALID_REQUEST: unexpected argument to `claim`: {}",
-                    arg.unexpected()
-                )));
-            }
+            _ => return Err(crate::cmds::unexpected_arg("claim", arg, FLAGS_HINT)),
         }
     }
 
@@ -172,7 +172,7 @@ pub fn execute(
             || domain_spec.is_some()
             || !stub_specs.is_empty()
             || check_mode.is_some()
-            || wait
+            || wait != WaitMode::Default
             || timeout_secs.is_some()
         {
             return Err(CliError::usage(
@@ -238,8 +238,8 @@ pub fn execute(
     }
 
     // `--check` submits, waits for the claim id, then runs the check (INV-AUTH-1..2:
-    // the check request carries only the claim id and mode).
-    let wait = wait || check_mode.is_some();
+    // the check request carries only the claim id and mode). `--no-wait` then applies
+    // to the check only.
 
     // Retract path: `lyse claim --retract <claim_id>`
     if let Some(claim_id) = retract_id {
@@ -401,7 +401,7 @@ pub fn execute(
 struct Submit {
     base_rev: u64,
     propose_human: bool,
-    wait: bool,
+    wait: WaitMode,
     timeout_secs: Option<u32>,
     check_mode: Option<CheckMode>,
 }
@@ -475,12 +475,13 @@ fn finish_claim_submit(
     )
 }
 
-/// Send a claim request. Without `wait`, print the job ID. With `wait`, print
-/// `claim@<id>` from the finished job and, for `--check`, run the check on it.
+/// Send a claim request. With `--no-wait` (and no `--check`), print the job ID.
+/// Otherwise wait, print `claim@<id>` from the finished job and, for `--check`, run the
+/// check on it (`--no-wait` then queues the check without waiting on it).
 fn dispatch_claim_request(
     env: &LyseEnv,
     req: &DaemonRequest,
-    wait: bool,
+    wait: WaitMode,
     timeout_secs: Option<u32>,
     check_mode: Option<CheckMode>,
 ) -> Result<ExitCode, CliError> {
@@ -489,16 +490,22 @@ fn dispatch_claim_request(
 
     match resp {
         DaemonResponse::JobAccepted { job_id, .. } => {
-            if !wait {
+            if !wait.blocks() && check_mode.is_none() {
                 writeln!(io::stdout().lock(), "{job_id}").map_err(io_err)?;
                 let _ = writeln!(
                     io::stderr(),
-                    "# queued {job_id}; pass --wait to print claim@<id>"
+                    "# queued {job_id}; drop --no-wait to print claim@<id>"
                 );
                 return Ok(ExitCode::Success);
             }
-            let t = timeout_secs.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS);
-            let terminal = wait_for_job(&sock, job_id, t)?;
+            let submit_wait = if wait.blocks() {
+                wait
+            } else {
+                WaitMode::Default
+            };
+            let t = submit_wait.timeout_secs(timeout_secs, CHECK_DEFAULT_WAIT_SECS);
+            let terminal = wait_for_job(&sock, job_id, t)
+                .map_err(|e| crate::cmds::check::still_running_error(e, wait, job_id))?;
             match terminal.state {
                 JobState::Done => {
                     let Some(claim_id) = terminal.result_id else {
@@ -516,7 +523,7 @@ fn dispatch_claim_request(
                         out.flush().map_err(io_err)?;
                     }
                     match check_mode {
-                        Some(mode) => run_check_for_claim(env, claim_id, mode, true, timeout_secs),
+                        Some(mode) => run_check_for_claim(env, claim_id, mode, wait, timeout_secs),
                         None => Ok(ExitCode::Success),
                     }
                 }
@@ -667,10 +674,11 @@ fn diff_fn_hashes(src: &[(u64, String)], dst: &[(u64, String)]) -> Vec<String> {
 }
 
 const USAGE: &str = "\
-usage: lyse claim <name|sig|type|const|impl|note> <VA> <value> [--tag <tag>] [--propose-human] [--base-rev <n>] [--wait] [--timeout <s>] [--check bytes|equiv]
-       lyse claim impl <VA> (<source> | --file <path|-> | --src <path|->) [--domain <spec>] [--stub <spec>]... [--wait] [--check bytes|equiv]
-       lyse claim --retract <claim_id> [--wait]
+usage: lyse claim <name|sig|type|const|impl|note> <VA> <value> [--tag <tag>] [--propose-human] [--base-rev <n>] [--no-wait | --wait] [--timeout <s>] [--check bytes|equiv]
+       lyse claim impl <VA> (<source> | --file <path|-> | --src <path|->) [--domain <spec>] [--stub <spec>]... [--check bytes|equiv]
+       lyse claim --retract <claim_id>
        lyse claim transfer --from <slice> [--to <slice>] [--dry-run]
+  blocks by default (up to 30 s) and prints claim@<id>; --no-wait prints the job ID instead
   --domain: u64,ptr_const:0..64,ptr_mut:0..256:null (default: inferred from the C signature)
   --stub:   0x401000:2:const(0) | malloc:1:hash | <target>:<arity>:arg(N)|trap[:name]";
 

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use lyse_proto::id::Sha256;
 
 use super::arms::Arm;
-use super::driver::{Budget, CalibrationRecord, Outcome};
+use super::driver::{Budget, CalibrationRecord, Outcome, Protocol};
 use super::json::{JsonValue, escape_json_str};
 use super::oracle::{SecurityObs, TransferObs, VerifyObs, extract_code_block, extract_json_block};
 use super::stack::TrustMode;
@@ -71,6 +71,8 @@ pub struct AttemptRecord {
     pub axis: Axis,
     pub task_id: String,
     pub task_kind: String,
+    /// Task family, the cluster of the bootstrap ([`cluster_key`]).
+    pub family: String,
     pub arm: String,
     pub seed: u32,
     pub order_index: u32,
@@ -86,7 +88,18 @@ pub struct AttemptRecord {
     pub is_negative_decoy: bool,
     pub false_positive: bool,
     pub usage: Usage,
+    /// `reported_tokens + imputed_cap_tokens`: tokens the driver sessions reported, plus
+    /// the budget cap for every session that reported no usage.
     pub charged_tokens: u64,
+    /// Tokens the driver sessions of this attempt reported (both sessions of a transfer).
+    pub reported_tokens: u64,
+    /// Driver sessions charged the budget cap because they reported no usage (setup
+    /// failures included).
+    pub imputed_cap_charges: u32,
+    /// Tokens charged for those sessions.
+    pub imputed_cap_tokens: u64,
+    /// Protocol v2 forced one final-answer turn after the turn cap.
+    pub forced_final: bool,
     pub turns: u32,
     pub tool_calls: u32,
     pub tool_calls_by_name: BTreeMap<String, u32>,
@@ -130,6 +143,7 @@ impl AttemptRecord {
             ("axis", JsonValue::from(self.axis.as_str())),
             ("task_id", JsonValue::from(self.task_id.as_str())),
             ("task_kind", JsonValue::from(self.task_kind.as_str())),
+            ("family", JsonValue::from(self.family.as_str())),
             ("arm", JsonValue::from(self.arm.as_str())),
             ("seed", JsonValue::from(self.seed)),
             ("order_index", JsonValue::from(self.order_index)),
@@ -152,6 +166,16 @@ impl AttemptRecord {
             ("false_positive", JsonValue::from(self.false_positive)),
             ("usage", self.usage.to_json()),
             ("charged_tokens", JsonValue::from(self.charged_tokens)),
+            ("reported_tokens", JsonValue::from(self.reported_tokens)),
+            (
+                "imputed_cap_charges",
+                JsonValue::from(self.imputed_cap_charges),
+            ),
+            (
+                "imputed_cap_tokens",
+                JsonValue::from(self.imputed_cap_tokens),
+            ),
+            ("forced_final", JsonValue::from(self.forced_final)),
             ("turns", JsonValue::from(self.turns)),
             ("tool_calls", JsonValue::from(self.tool_calls)),
             ("tool_calls_by_name", tools_map),
@@ -220,6 +244,16 @@ pub fn max_rss_by_proc<'a>(
     out
 }
 
+/// Bootstrap cluster of an attempt: its task family when set, else its task id. Tasks of
+/// one family share a generator or a binary, so they resample together.
+pub fn cluster_key(r: &AttemptRecord) -> &str {
+    if r.family.trim().is_empty() {
+        &r.task_id
+    } else {
+        &r.family
+    }
+}
+
 /// Per-arm statistical summary across all attempts.
 #[derive(Debug, Clone)]
 pub struct ArmAggregate {
@@ -231,8 +265,22 @@ pub struct ArmAggregate {
     pub solved_within_budget: usize,
     pub solve_rate_within_budget: f64,
     pub wilson_ci95: Ci95,
+    /// Family-clustered bootstrap ([`cluster_key`]).
     pub bootstrap_ci95: Ci95,
     pub mean_score: f64,
+    /// Attempts per outcome, every [`Outcome::ALL`] key in order (zeros included).
+    pub outcomes: Vec<(&'static str, usize)>,
+    /// Attempts that were not refused, and the solved ones among them.
+    pub non_refused_total: usize,
+    pub solved_among_non_refused: usize,
+    pub solve_rate_among_non_refused: Option<f64>,
+    /// Tokens the drivers reported, and the budget-cap charges imputed for sessions
+    /// that reported none: `charged_tokens_total = reported + imputed tokens`.
+    pub reported_tokens_total: u64,
+    pub imputed_cap_charge_count: u64,
+    pub imputed_cap_charge_tokens: u64,
+    /// Attempts scored after a Protocol v2 forced final-answer turn.
+    pub forced_final_total: usize,
     pub decoy_total: usize,
     pub decoy_fp: usize,
     pub fpr: Option<f64>,
@@ -326,11 +374,12 @@ pub fn aggregate_arms(records: &[AttemptRecord], rng_seed: u64) -> Vec<ArmAggreg
             };
             let wilson = wilson_ci95(solved, total);
 
-            // Group solved indicators by task_id for task-cluster bootstrap.
+            // Group solved indicators by task family (else task id) for the
+            // family-clustered bootstrap.
             let mut by_task: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
             for r in &rows {
                 by_task
-                    .entry(r.task_id.as_str())
+                    .entry(cluster_key(r))
                     .or_default()
                     .push(if r.solved { 1.0 } else { 0.0 });
             }
@@ -341,6 +390,31 @@ pub fn aggregate_arms(records: &[AttemptRecord], rng_seed: u64) -> Vec<ArmAggreg
                 DEFAULT_BOOTSTRAP_RESAMPLES,
                 rng_seed ^ ((arm_idx as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95)),
             );
+
+            let outcomes: Vec<(&'static str, usize)> = Outcome::ALL
+                .iter()
+                .map(|&o| {
+                    (
+                        o.histogram_key(),
+                        rows.iter().filter(|r| r.outcome == o).count(),
+                    )
+                })
+                .collect();
+            let non_refused_total = rows
+                .iter()
+                .filter(|r| r.outcome != Outcome::Refused)
+                .count();
+            let solved_among_non_refused = rows
+                .iter()
+                .filter(|r| r.outcome != Outcome::Refused && r.solved)
+                .count();
+            let solve_rate_among_non_refused = (non_refused_total > 0)
+                .then(|| solved_among_non_refused as f64 / non_refused_total as f64);
+            let reported_tokens_total = rows.iter().map(|r| r.reported_tokens).sum();
+            let imputed_cap_charge_count =
+                rows.iter().map(|r| u64::from(r.imputed_cap_charges)).sum();
+            let imputed_cap_charge_tokens = rows.iter().map(|r| r.imputed_cap_tokens).sum();
+            let forced_final_total = rows.iter().filter(|r| r.forced_final).count();
 
             let decoy_total = rows.iter().filter(|r| r.is_negative_decoy).count();
             let decoy_fp = rows
@@ -429,6 +503,14 @@ pub fn aggregate_arms(records: &[AttemptRecord], rng_seed: u64) -> Vec<ArmAggreg
                 wilson_ci95: wilson,
                 bootstrap_ci95: boot,
                 mean_score,
+                outcomes,
+                non_refused_total,
+                solved_among_non_refused,
+                solve_rate_among_non_refused,
+                reported_tokens_total,
+                imputed_cap_charge_count,
+                imputed_cap_charge_tokens,
+                forced_final_total,
                 decoy_total,
                 decoy_fp,
                 fpr,
@@ -514,16 +596,16 @@ pub fn paired_diffs(records: &[AttemptRecord], rng_seed: u64) -> Vec<PairedDiff>
                 } else if !lr.solved && r.solved {
                     c += 1;
                 }
-                rate_clusters.entry(r.task_id.as_str()).or_default().push((
+                rate_clusters.entry(cluster_key(r)).or_default().push((
                     if lr.solved { 1.0 } else { 0.0 },
                     if r.solved { 1.0 } else { 0.0 },
                 ));
                 tok_clusters
-                    .entry(r.task_id.as_str())
+                    .entry(cluster_key(r))
                     .or_default()
                     .push((lr.charged_tokens as f64, r.charged_tokens as f64));
                 ms_clusters
-                    .entry(r.task_id.as_str())
+                    .entry(cluster_key(r))
                     .or_default()
                     .push((lr.task_ms as f64, r.task_ms as f64));
                 l_tok.push(lr.charged_tokens as f64);
@@ -644,6 +726,15 @@ pub struct RunReceiptMeta {
     pub notes: Vec<String>,
     /// The pinned slice of `--slice-count` / `--slice-seed`, if any.
     pub slice: Option<SliceSpec>,
+    /// Runtime task protocol (`--protocol`).
+    pub protocol: Protocol,
+    /// `--eager`: eager whole-binary T2 preanalysis on the live stack.
+    pub eager: bool,
+    /// One-line result of `--self-test-oracles`, when it ran.
+    pub oracle_self_test: Option<String>,
+    /// Driver executable overrides in effect (`LYSE_CLAUDE_BIN`,
+    /// `LYSE_CLAUDE_SETTING_SOURCES`), by variable.
+    pub driver_overrides: BTreeMap<String, String>,
 }
 
 /// Deterministic SHA-256 over the sorted `arm=prompt_template_sha256` pairs.
@@ -800,6 +891,11 @@ fn q_json(q: Quantiles) -> JsonValue {
     ])
 }
 
+/// `{"passed": n, "wrong_answer": n, ...}` of an outcome histogram.
+fn outcomes_json(h: &[(&'static str, usize)]) -> JsonValue {
+    JsonValue::obj(h.iter().map(|&(k, n)| (k, JsonValue::from(n))))
+}
+
 fn render_summary_json(
     arms: &[ArmAggregate],
     diffs: &[PairedDiff],
@@ -822,7 +918,30 @@ fn render_summary_json(
             ),
             ("wilson_ci95", ci_json(a.wilson_ci95)),
             ("bootstrap_ci95", ci_json(a.bootstrap_ci95)),
+            ("bootstrap_cluster", JsonValue::from("family")),
             ("mean_score", JsonValue::from(a.mean_score)),
+            ("outcomes", outcomes_json(&a.outcomes)),
+            (
+                "solved_among_non_refused",
+                JsonValue::obj([
+                    ("solved", JsonValue::from(a.solved_among_non_refused)),
+                    ("total", JsonValue::from(a.non_refused_total)),
+                    ("rate", JsonValue::opt_f64(a.solve_rate_among_non_refused)),
+                ]),
+            ),
+            (
+                "reported_tokens_total",
+                JsonValue::from(a.reported_tokens_total),
+            ),
+            (
+                "imputed_cap_charge_count",
+                JsonValue::from(a.imputed_cap_charge_count),
+            ),
+            (
+                "imputed_cap_charge_tokens",
+                JsonValue::from(a.imputed_cap_charge_tokens),
+            ),
+            ("forced_final_total", JsonValue::from(a.forced_final_total)),
             ("decoy_total", JsonValue::from(a.decoy_total)),
             ("decoy_fp", JsonValue::from(a.decoy_fp)),
             ("fpr", JsonValue::opt_f64(a.fpr)),
@@ -948,6 +1067,7 @@ fn render_summary_json(
         ("split", JsonValue::from(meta.split_audit.split.as_str())),
         ("driver", JsonValue::from(meta.driver.as_str())),
         ("model", JsonValue::from(meta.model.as_str())),
+        ("protocol", JsonValue::from(meta.protocol.as_str())),
         ("seeds", JsonValue::from(meta.seeds)),
         ("arms", arms_obj),
         ("paired_diffs_lyse_minus_baseline", diffs_arr),
@@ -992,6 +1112,13 @@ pub fn render_scorecard_md(
         md,
         "- **Seeds:** {} (`rng_seed = 0x{:x}`)",
         meta.seeds, meta.rng_seed
+    );
+    let _ = writeln!(
+        md,
+        "- **Protocol:** `{}` (eager T2 preanalysis: {}; oracle self-test: {})",
+        meta.protocol.as_str(),
+        meta.eager,
+        meta.oracle_self_test.as_deref().unwrap_or("not run")
     );
     let _ = writeln!(
         md,
@@ -1051,6 +1178,53 @@ pub fn render_scorecard_md(
             a.bootstrap_ci95.high,
             a.mean_score,
             fpr_str
+        );
+    }
+
+    // Outcome histogram: every way an attempt ended, so failures never hide in a rate.
+    let _ = writeln!(md, "\n### Outcome Histogram\n");
+    let keys: Vec<&str> = Outcome::ALL.iter().map(|o| o.histogram_key()).collect();
+    let _ = writeln!(md, "| Arm | Total | {} |", keys.join(" | "));
+    let _ = writeln!(md, "| --- | ---: |{}", " ---: |".repeat(keys.len()));
+    for a in arms {
+        let cells: Vec<String> = a.outcomes.iter().map(|(_, n)| n.to_string()).collect();
+        let _ = writeln!(md, "| `{}` | {} | {} |", a.arm, a.total, cells.join(" | "));
+    }
+
+    // Refusals and imputed budget-cap charges, next to the raw rates.
+    let _ = writeln!(md, "\n### Refusals & Token Accounting\n");
+    let _ = writeln!(
+        md,
+        "| Arm | Solved / Total | Solved In Budget | Solved / Non-Refused | Reported Tok | Imputed Cap Charges | Imputed Cap Tok | Charged Tok | Forced Final |"
+    );
+    let _ = writeln!(
+        md,
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    );
+    for a in arms {
+        let non_refused = match a.solve_rate_among_non_refused {
+            Some(r) => format!(
+                "{}/{} ({r:.3})",
+                a.solved_among_non_refused, a.non_refused_total
+            ),
+            None => "0/0 (n/a)".to_string(),
+        };
+        let _ = writeln!(
+            md,
+            "| `{}` | {}/{} ({:.3}) | {}/{} ({:.3}) | {} | {} | {} | {} | {} | {} |",
+            a.arm,
+            a.solved,
+            a.total,
+            a.solve_rate,
+            a.solved_within_budget,
+            a.total,
+            a.solve_rate_within_budget,
+            non_refused,
+            a.reported_tokens_total,
+            a.imputed_cap_charge_count,
+            a.imputed_cap_charge_tokens,
+            a.charged_tokens_total,
+            a.forced_final_total,
         );
     }
 
@@ -1287,6 +1461,20 @@ fn render_receipt_json(
             JsonValue::from(meta.driver_version.as_str()),
         ),
         ("model", JsonValue::from(meta.model.as_str())),
+        ("protocol", JsonValue::from(meta.protocol.as_str())),
+        ("eager", JsonValue::from(meta.eager)),
+        (
+            "oracle_self_test",
+            JsonValue::opt_str(meta.oracle_self_test.as_deref()),
+        ),
+        (
+            "driver_overrides",
+            JsonValue::obj(
+                meta.driver_overrides
+                    .iter()
+                    .map(|(k, v)| (k.clone(), JsonValue::from(v.as_str()))),
+            ),
+        ),
         (
             "budget",
             JsonValue::obj([
@@ -1573,6 +1761,7 @@ mod tests {
             axis,
             task_id: task_id.into(),
             task_kind: kind.into(),
+            family: String::new(),
             arm: arm.into(),
             seed: 1,
             order_index: 0,
@@ -1589,6 +1778,10 @@ mod tests {
             false_positive: false,
             usage: Usage::default(),
             charged_tokens: 500_000,
+            reported_tokens: 0,
+            imputed_cap_charges: 1,
+            imputed_cap_tokens: 500_000,
+            forced_final: false,
             turns: 0,
             tool_calls: 0,
             tool_calls_by_name: BTreeMap::new(),
@@ -1681,8 +1874,8 @@ mod tests {
         );
 
         let md = render_scorecard_md(&aggs, &[], &[], &[], &meta(Split::Dev, 0));
-        assert!(md.contains("| `zword-cli` | 3 | 0 | 1 | 0 |"), "{md}");
-        assert!(md.contains("| `plain-cli` | 3 | 0 | 0 | 3 |"), "{md}");
+        assert!(md.contains("| `zword-cli` | 3 | 0 | 1 | 0 |\n"), "{md}");
+        assert!(md.contains("| `plain-cli` | 3 | 0 | 0 | 3 |\n"), "{md}");
     }
 
     fn meta(split: Split, holdout_runs_to_date: usize) -> RunReceiptMeta {
@@ -1714,7 +1907,162 @@ mod tests {
             arm_versions: BTreeMap::new(),
             notes: Vec::new(),
             slice: None,
+            protocol: Protocol::V1,
+            eager: false,
+            oracle_self_test: None,
+            driver_overrides: BTreeMap::new(),
         }
+    }
+
+    /// An attempt that reported `tokens` (or none: the budget cap is imputed).
+    fn costed(
+        arm: &str,
+        task: &str,
+        family: &str,
+        outcome: Outcome,
+        tokens: Option<u64>,
+    ) -> AttemptRecord {
+        let mut r = record(arm, task, Axis::Accuracy, "reconstruct-fn", outcome);
+        r.family = family.into();
+        match tokens {
+            Some(t) => {
+                r.usage = Usage {
+                    uncached_input: t,
+                    known: true,
+                    ..Usage::default()
+                };
+                r.reported_tokens = t;
+                r.imputed_cap_charges = 0;
+                r.imputed_cap_tokens = 0;
+                r.charged_tokens = t;
+            }
+            None => {
+                r.reported_tokens = 0;
+                r.imputed_cap_charges = 1;
+                r.imputed_cap_tokens = 500_000;
+                r.charged_tokens = 500_000;
+            }
+        }
+        r
+    }
+
+    #[test]
+    fn outcome_histogram_and_token_accounting_are_explicit() {
+        let records = vec![
+            costed("lyse", "t1", "f1", Outcome::Solved, Some(1_000)),
+            costed("lyse", "t2", "f1", Outcome::Wrong, Some(2_000)),
+            costed("lyse", "t3", "f2", Outcome::Refused, None),
+            costed("lyse", "t4", "f2", Outcome::OracleError, Some(500)),
+            costed("lyse", "t5", "f3", Outcome::Timeout, None),
+        ];
+        let aggs = aggregate_arms(&records, 7);
+        let a = &aggs[0];
+        let h: BTreeMap<&str, usize> = a.outcomes.iter().copied().collect();
+        assert_eq!(h.len(), Outcome::ALL.len());
+        assert_eq!(h["passed"], 1);
+        assert_eq!(h["wrong_answer"], 1);
+        assert_eq!(h["refused"], 1);
+        assert_eq!(h["oracle_error"], 1);
+        assert_eq!(h["wall_timeout"], 1);
+        assert_eq!(h["malformed_answer"], 0);
+        assert_eq!(a.outcomes.iter().map(|(_, n)| n).sum::<usize>(), a.total);
+        assert_eq!(a.reported_tokens_total, 3_500);
+        assert_eq!(a.imputed_cap_charge_count, 2);
+        assert_eq!(a.imputed_cap_charge_tokens, 1_000_000);
+        assert_eq!(
+            a.charged_tokens_total,
+            a.reported_tokens_total + a.imputed_cap_charge_tokens
+        );
+        assert_eq!((a.solved_among_non_refused, a.non_refused_total), (1, 4));
+        assert_eq!(a.solve_rate_among_non_refused, Some(0.25));
+
+        let m = meta(Split::Dev, 0);
+        let summary = render_summary_json(&aggs, &[], &[], &m, false);
+        let arm = summary.get_path(&["arms", "lyse"]).unwrap();
+        assert_eq!(
+            arm.get_path(&["outcomes", "oracle_error"])
+                .and_then(JsonValue::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            arm.get("reported_tokens_total").and_then(JsonValue::as_u64),
+            Some(3_500)
+        );
+        assert_eq!(
+            arm.get("imputed_cap_charge_count")
+                .and_then(JsonValue::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            arm.get_path(&["solved_among_non_refused", "total"])
+                .and_then(JsonValue::as_u64),
+            Some(4)
+        );
+        assert_eq!(
+            summary.get("protocol").and_then(JsonValue::as_str),
+            Some("v1")
+        );
+        let md = render_scorecard_md(&aggs, &[], &[], &[], &m);
+        assert!(md.contains("### Outcome Histogram"), "{md}");
+        assert!(md.contains("| oracle_error |"), "{md}");
+        assert!(
+            md.contains("| `lyse` | 5 | 1 | 1 | 0 | 0 | 1 | 0 | 1 | 0 | 0 | 0 | 1 | 0 |\n"),
+            "{md}"
+        );
+        assert!(md.contains("### Refusals & Token Accounting"), "{md}");
+        assert!(
+            md.contains("| 1/4 (0.250) | 3500 | 2 | 1000000 | 1003500 | 0 |"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn bootstrap_resamples_whole_families() {
+        assert_eq!(
+            cluster_key(&costed("a", "t1", "", Outcome::Solved, Some(1))),
+            "t1"
+        );
+        assert_eq!(
+            cluster_key(&costed("a", "t1", "fam", Outcome::Solved, Some(1))),
+            "fam"
+        );
+        // One family holding a solved and a failed task: every resample draws both.
+        let one_family = vec![
+            costed("lyse", "t1", "fam", Outcome::Solved, Some(1)),
+            costed("lyse", "t2", "fam", Outcome::Wrong, Some(1)),
+        ];
+        let ci = aggregate_arms(&one_family, 3)[0].bootstrap_ci95;
+        assert_eq!((ci.low, ci.high), (0.5, 0.5));
+        // The same tasks in their own clusters resample independently.
+        let two = vec![
+            costed("lyse", "t1", "", Outcome::Solved, Some(1)),
+            costed("lyse", "t2", "", Outcome::Wrong, Some(1)),
+        ];
+        let ci = aggregate_arms(&two, 3)[0].bootstrap_ci95;
+        assert_eq!((ci.low, ci.high), (0.0, 1.0));
+    }
+
+    #[test]
+    fn receipt_records_protocol_eager_and_driver_overrides() {
+        let mut m = meta(Split::Dev, 0);
+        m.protocol = Protocol::V2;
+        m.eager = true;
+        m.oracle_self_test = Some("5 ok, 0 skipped, 0 broken of 5 task(s)".into());
+        m.driver_overrides
+            .insert("LYSE_CLAUDE_BIN".into(), "/opt/local/claude".into());
+        let r = render_receipt_json(&m, "a", "p");
+        assert_eq!(r.get("protocol").and_then(JsonValue::as_str), Some("v2"));
+        assert_eq!(r.get("eager").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            r.get_path(&["driver_overrides", "LYSE_CLAUDE_BIN"])
+                .and_then(JsonValue::as_str),
+            Some("/opt/local/claude")
+        );
+        assert!(
+            r.get("oracle_self_test")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|s| s.contains("0 broken"))
+        );
     }
 
     #[test]

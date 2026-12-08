@@ -33,6 +33,58 @@ pub enum DataModel {
     Lp64,
     /// PE on x86-64: `long` is 4 bytes.
     Llp64,
+    /// 32-bit targets (i386 ELF and PE, Arm32, RV32, MIPS o32): `int`, `long`, and
+    /// pointers are 4 bytes.
+    Ilp32,
+}
+
+impl DataModel {
+    /// Data model recorded in an attestation's `target_arch_abi` (§7.1), so both
+    /// enums stay variant-for-variant in sync.
+    pub const fn from_attest(m: lyse_proto::attest::DataModel) -> Self {
+        match m {
+            lyse_proto::attest::DataModel::Lp64 => Self::Lp64,
+            lyse_proto::attest::DataModel::Llp64 => Self::Llp64,
+            lyse_proto::attest::DataModel::Ilp32 => Self::Ilp32,
+        }
+    }
+
+    /// Data model of a workspace target format. 32-bit rows (`elf-x86`, `pe-x86`,
+    /// `elf-arm32`, `elf-riscv32`, `elf-mips`) are ILP32, `pe-x86_64` is LLP64, and
+    /// every other row is LP64. `elf-mips` covers both widths; it maps to the o32
+    /// ABI, so MIPS64 n64 layouts are laid out as ILP32.
+    pub const fn for_target(f: lyse_proto::caps::TargetFormatIsa) -> Self {
+        use lyse_proto::caps::TargetFormatIsa as F;
+        match f {
+            F::PeX86_64 => Self::Llp64,
+            F::ElfX86 | F::PeX86 | F::ElfArm32 | F::ElfRiscv32 | F::ElfMips => Self::Ilp32,
+            F::ElfX86_64
+            | F::ElfAarch64
+            | F::MachoX86_64
+            | F::MachoArm64
+            | F::MachoArm64e
+            | F::ElfRiscv64
+            | F::Other
+            | F::AndroidApk
+            | F::IosIpa => Self::Lp64,
+        }
+    }
+
+    /// Size of `long` in bytes.
+    pub const fn long_bytes(self) -> u64 {
+        match self {
+            Self::Lp64 => 8,
+            Self::Llp64 | Self::Ilp32 => 4,
+        }
+    }
+
+    /// Size of a data pointer, `size_t`, and `intptr_t` in bytes.
+    pub const fn pointer_bytes(self) -> u64 {
+        match self {
+            Self::Lp64 | Self::Llp64 => 8,
+            Self::Ilp32 => 4,
+        }
+    }
 }
 
 /// Errors when inserting into a [`ClaimsOverlay`].
@@ -336,10 +388,7 @@ fn base_size(words: &[&str], model: DataModel) -> Option<u64> {
         return Some(8);
     }
     if longs == 1 {
-        return Some(match model {
-            DataModel::Lp64 => 8,
-            DataModel::Llp64 => 4,
-        });
+        return Some(model.long_bytes());
     }
     let rest: Vec<&str> = words
         .iter()
@@ -359,7 +408,8 @@ fn base_size(words: &[&str], model: DataModel) -> Option<u64> {
             "char" | "bool" | "_Bool" | "int8_t" | "uint8_t" => Some(1),
             "int16_t" | "uint16_t" => Some(2),
             "int32_t" | "uint32_t" | "float" => Some(4),
-            "int64_t" | "uint64_t" | "size_t" | "ssize_t" | "intptr_t" | "uintptr_t" => Some(8),
+            "int64_t" | "uint64_t" => Some(8),
+            "size_t" | "ssize_t" | "intptr_t" | "uintptr_t" => Some(model.pointer_bytes()),
             _ => None,
         },
         _ => None,
@@ -396,7 +446,7 @@ fn member<'a>(toks: &[Tok<'a>], model: DataModel) -> Option<(&'a str, Option<(u6
         })
         .collect();
     let elem = if pointers > 0 {
-        Some(8)
+        Some(model.pointer_bytes())
     } else {
         base_size(&words, model)
     };
@@ -453,6 +503,12 @@ pub(crate) fn layout_type(decl: &str, model: DataModel) -> Option<TypeLayout> {
         let Some((size, align)) = sized else {
             break;
         };
+        // ILP32 ABIs disagree on the alignment of 8-byte scalars inside a struct
+        // (i386 System V uses 4; MSVC x86, Arm EABI, RV32, and MIPS o32 use 8). Stop
+        // the layout where that choice would move the member rather than guess.
+        if !is_union && model == DataModel::Ilp32 && align > 4 && !cursor.is_multiple_of(align) {
+            break;
+        }
         let off = if is_union {
             0
         } else {

@@ -1462,6 +1462,12 @@ fn format_word(f: TargetFormatIsa) -> &'static str {
         TargetFormatIsa::Other => "other",
         TargetFormatIsa::AndroidApk => "android-apk",
         TargetFormatIsa::IosIpa => "ios-ipa",
+        TargetFormatIsa::ElfX86 => "elf-x86",
+        TargetFormatIsa::ElfArm32 => "elf-arm32",
+        TargetFormatIsa::PeX86 => "pe-x86",
+        TargetFormatIsa::ElfRiscv64 => "elf-riscv64",
+        TargetFormatIsa::ElfRiscv32 => "elf-riscv32",
+        TargetFormatIsa::ElfMips => "elf-mips",
     }
 }
 
@@ -1472,6 +1478,12 @@ fn isa_word(f: TargetFormatIsa) -> &'static str {
         }
         TargetFormatIsa::ElfAarch64 | TargetFormatIsa::MachoArm64 => "aarch64",
         TargetFormatIsa::MachoArm64e => "arm64e",
+        TargetFormatIsa::ElfX86 | TargetFormatIsa::PeX86 => "x86",
+        TargetFormatIsa::ElfArm32 => "arm32",
+        TargetFormatIsa::ElfRiscv64 => "riscv64",
+        TargetFormatIsa::ElfRiscv32 => "riscv32",
+        // Width and byte order come from the ELF header, not the format row.
+        TargetFormatIsa::ElfMips => "mips",
         // Containers carry no single ISA; their native entries are analyzed separately.
         TargetFormatIsa::Other | TargetFormatIsa::AndroidApk | TargetFormatIsa::IosIpa => "other",
     }
@@ -2420,6 +2432,20 @@ fn scan_trust(sc: &mut Scanner, root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_and_isa_words_cover_every_target_row() {
+        for f in TargetFormatIsa::ALL {
+            assert_eq!(format_word(f), f.as_str(), "{f}");
+            assert!(!isa_word(f).is_empty(), "{f}");
+        }
+        assert_eq!(isa_word(TargetFormatIsa::ElfX86), "x86");
+        assert_eq!(isa_word(TargetFormatIsa::PeX86), "x86");
+        assert_eq!(isa_word(TargetFormatIsa::ElfArm32), "arm32");
+        assert_eq!(isa_word(TargetFormatIsa::ElfRiscv64), "riscv64");
+        assert_eq!(isa_word(TargetFormatIsa::ElfRiscv32), "riscv32");
+        assert_eq!(isa_word(TargetFormatIsa::ElfMips), "mips");
+    }
 
     #[test]
     fn repository_channel_list_is_well_formed() {

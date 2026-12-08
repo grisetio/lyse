@@ -1188,6 +1188,12 @@ fn expected_format(matrix_key: &str) -> Option<TargetFormatIsa> {
         "macho-arm64" => TargetFormatIsa::MachoArm64,
         "macho-arm64e" => TargetFormatIsa::MachoArm64e,
         "pe-x86_64" => TargetFormatIsa::PeX86_64,
+        "elf-x86" => TargetFormatIsa::ElfX86,
+        "elf-arm32" => TargetFormatIsa::ElfArm32,
+        "pe-x86" => TargetFormatIsa::PeX86,
+        "elf-riscv64" => TargetFormatIsa::ElfRiscv64,
+        "elf-riscv32" => TargetFormatIsa::ElfRiscv32,
+        "elf-mips" => TargetFormatIsa::ElfMips,
         _ => return None,
     })
 }
@@ -3038,6 +3044,20 @@ size = 0
             ["macho-x86_64-tiny-debug", "macho-arm64-tiny-debug"]
         );
         assert!(u.purposes.is_empty());
+    }
+
+    #[test]
+    fn expected_format_covers_every_native_row() {
+        for f in TargetFormatIsa::ALL {
+            let want = match f {
+                TargetFormatIsa::Other | TargetFormatIsa::AndroidApk | TargetFormatIsa::IosIpa => {
+                    None
+                }
+                native => Some(native),
+            };
+            assert_eq!(expected_format(f.as_str()), want, "{f}");
+        }
+        assert_eq!(expected_format("container"), None);
     }
 
     #[test]

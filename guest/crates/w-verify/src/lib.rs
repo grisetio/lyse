@@ -6,7 +6,10 @@
 //! - Slice extraction and `fn_content_hash` v1 recomputation via `lyse-disasm` (`INV-2B-7`)
 //! - `bytes` mode for `const` and `impl` claims (`§7.4`)
 //! - 3-process candidate isolation (`harness`, `target-emu`, `candidate-emu`) (`INV-2B-5`, `INV-2B-6`)
-//! - `proptest` HMAC-seeded 1,024-case + boundary differential `equiv` checking (`§7.3`)
+//! - `proptest` HMAC-seeded 1,024-case + boundary differential `equiv` checking (`§7.3`), with
+//!   coverage-guided greybox mutation toward the root function's own constants
+//! - Closure-mode target execution: in-binary callees run natively; only imports, `--stub`
+//!   addresses, and system calls are external
 //! - Stingy failure feedback (`INV-ATT-5`)
 
 pub mod abi;
@@ -14,6 +17,7 @@ pub mod binary;
 pub mod bytes_mode;
 pub mod compile;
 pub mod coordinator;
+pub mod dictionary;
 pub mod emu;
 pub mod harness;
 pub mod ipc;

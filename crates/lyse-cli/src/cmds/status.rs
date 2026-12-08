@@ -20,6 +20,9 @@ use crate::db::{
 use crate::env::LyseEnv;
 use crate::error::CliError;
 
+/// Flag summary printed after a parse error (one line).
+const FLAGS_HINT: &str = "[job_id] [--verify]";
+
 pub fn execute(
     parser: &mut lexopt::Parser,
     ws_flag: &mut Option<String>,
@@ -29,7 +32,7 @@ pub fn execute(
 
     while let Some(arg) = parser
         .next()
-        .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
+        .map_err(|e| crate::cmds::parse_err("status", e, FLAGS_HINT))?
     {
         match arg {
             Short('h') | Long("help") => {
@@ -50,12 +53,7 @@ pub fn execute(
                     .map_err(|_| CliError::usage("E_INVALID_REQUEST: non-UTF-8 job_id"))?;
                 job_id_arg = Some(s);
             }
-            _ => {
-                return Err(CliError::usage(format!(
-                    "E_INVALID_REQUEST: unexpected argument to `status`: {}",
-                    arg.unexpected()
-                )));
-            }
+            _ => return Err(crate::cmds::unexpected_arg("status", arg, FLAGS_HINT)),
         }
     }
 
@@ -216,9 +214,64 @@ fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
         writeln!(out, "attestations_verified={verified_count}").map_err(io_err)?;
     }
 
+    // Sibling workspaces (earlier versions, other slices) so `lyse diff` needs no lookup.
+    let (siblings, total) = sibling_workspaces(&env.ws_root(), &snap.slice_sha256.to_string());
+    if !siblings.is_empty() {
+        writeln!(
+            out,
+            "sibling_ws({total}, newest first): {}; compare: lyse diff {}",
+            siblings.join(" "),
+            siblings[0]
+        )
+        .map_err(io_err)?;
+    }
+    for line in HINT_LINES {
+        writeln!(out, "{line}").map_err(io_err)?;
+    }
+
     // INV-OUT-2 exact coverage footer (also carries the coverage counts).
     writeln!(out, "{}", snap.manifest.format_footer()).map_err(io_err)?;
     Ok(ExitCode::Success)
+}
+
+/// Most sibling workspaces listed by `lyse status`.
+const MAX_SIBLINGS: usize = 4;
+/// Hex digits of a listed sibling workspace (enough for `--ws` and `lyse diff`).
+const SIBLING_PREFIX_LEN: usize = 16;
+
+/// Up to [`MAX_SIBLINGS`] other workspace prefixes under `ws_root`, newest `MANIFEST`
+/// first, and how many there are. Names are 64-hex slice digests only, so nothing
+/// target-derived is listed; one `read_dir` plus one `stat` per workspace.
+fn sibling_workspaces(ws_root: &std::path::Path, current: &str) -> (Vec<String>, usize) {
+    let Ok(entries) = fs::read_dir(ws_root) else {
+        return (Vec::new(), 0);
+    };
+    let mut found: Vec<(std::time::SystemTime, String)> = Vec::new();
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name == current
+            || name.len() != 64
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(e.path().join("MANIFEST")) else {
+            continue;
+        };
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        found.push((mtime, name[..SIBLING_PREFIX_LEN].to_string()));
+    }
+    let total = found.len();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let list = found
+        .into_iter()
+        .take(MAX_SIBLINGS)
+        .map(|(_, p)| p)
+        .collect();
+    (list, total)
 }
 
 /// Compact triage block: only enums, numbers, VAs, and allowlisted safe tokens.
@@ -272,7 +325,6 @@ fn write_triage<W: Write>(t: &TriageSummary, out: &mut W) -> Result<(), CliError
         .map_err(io_err)?;
     }
     writeln!(out, "{SCHEMA_LINE}").map_err(io_err)?;
-    writeln!(out, "{TIPS_LINE}").map_err(io_err)?;
     Ok(())
 }
 
@@ -286,7 +338,13 @@ fn is_closed_label(s: &str) -> bool {
 
 const SCHEMA_LINE: &str = "schema: fn(entry_va,size,name,lib,n_blocks,sym,flags) call(caller_va,site_va,callee_va) xref(from_va,to_va,fn_va,kind) str(va,len,enc,handle) imp(slot_va,stub_va,handle,safe_token) sym(handle,va,safe_token) seg(va,size,perm,kind) claims.claim(id,entry_va,kind,value,tier,rev,retracted) claims.\"check\"(claim_id,mode,verdict,att_id)";
 
-const TIPS_LINE: &str = "tips: lyse view --match <name> --c --wait | lyse view 0xA --depth 2 --c --wait | lyse view --all --c | lyse view idx/strings.tsv --match <s> | lyse q '<sql>' --header --hex | lyse claim impl 0xVA --src - --check equiv --wait";
+/// Runtime reference: the highest-leverage commands, three compact lines (INV-OUT-1).
+/// view, claim, and check block by default (bounded); `--no-wait` returns a job ID.
+const HINT_LINES: [&str; 3] = [
+    "tips: view 0xVA --c --depth 2 --rodata --deref-syms | view --match <pat> --c | view --all --c | view 0xVA --c --outline (big fn: --lines S:E map) | view 0xVA --c --t3 (deep decompile)",
+    "tips: diff <ws_old> [ws_new] | query paths --to <import|0xVA> | query consts <hex|0xIMM|text> | query suspicious | q '<sql>' --header --hex | view idx/strings.tsv --match <s>",
+    "tips: claim impl 0xVA --src - --check equiv (blocks; verdict = exit code) | open <bin> --preanalyze | add --no-wait to any view/claim/check to queue and return a job ID",
+];
 
 fn current_host_os_isa() -> Option<HostOsIsa> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

@@ -33,6 +33,13 @@ pub struct ParsedTarget {
     pub candidate_data_segments: Vec<MappedSegment>,
     /// Executable code regions for `lyse-disasm`.
     pub code_regions: Vec<(u64, Vec<u8>)>,
+    /// Read-only data whose bytes are final at run time (`.rodata`, `.rdata`, `__TEXT,__const`),
+    /// from which `lyse-disasm` reads jump-table entries.
+    pub data_regions: Vec<(u64, Vec<u8>)>,
+    /// `[lo, hi)` ranges of in-binary code that `target-emu` executes natively (closure mode):
+    /// every executable section except import thunks (`.plt*`, `__stubs`, `__auth_stubs`,
+    /// `__stub_helper`, ...). Control reaching any other address is an unstubbed call.
+    pub closure_code_ranges: Vec<(u64, u64)>,
     /// Relocations `(va, byte_len)` in executable regions.
     pub code_relocs: Vec<(u64, u8)>,
     /// Trusted function entry seeds from symbols and entry point.
@@ -115,11 +122,25 @@ fn is_macho_arm64e(slice: &[u8]) -> bool {
     false
 }
 
+/// Classify the slice. `arch_abi` is `None` for every format without a wire
+/// [`TargetTriple`]: 32-bit x86 and Arm (whose functions `lyse-disasm` still recovers and hashes)
+/// and RISC-V / MIPS (no native disassembler). Their checks report `Verdict::Unsupported`.
 fn classify_target(
     file: &File<'_>,
     slice: &[u8],
 ) -> (TargetFormatIsa, Option<Isa>, Option<TargetArchAbi>) {
     match (file.format(), file.architecture()) {
+        (BinaryFormat::Elf, Architecture::I386) => (TargetFormatIsa::ElfX86, Some(Isa::X86), None),
+        (BinaryFormat::Pe, Architecture::I386) => (TargetFormatIsa::PeX86, Some(Isa::X86), None),
+        (BinaryFormat::Elf, Architecture::Arm) if file.is_little_endian() => {
+            (TargetFormatIsa::ElfArm32, Some(Isa::Arm32), None)
+        }
+        (BinaryFormat::Elf, Architecture::Riscv64) => (TargetFormatIsa::ElfRiscv64, None, None),
+        (BinaryFormat::Elf, Architecture::Riscv32) => (TargetFormatIsa::ElfRiscv32, None, None),
+        (
+            BinaryFormat::Elf,
+            Architecture::Mips | Architecture::Mips64 | Architecture::Mips64_N32,
+        ) => (TargetFormatIsa::ElfMips, None, None),
         (BinaryFormat::Elf, Architecture::X86_64) => (
             TargetFormatIsa::ElfX86_64,
             Some(Isa::X86_64),
@@ -253,6 +274,52 @@ fn segment_perms(flags: SegmentFlags) -> (bool, bool, bool) {
     }
 }
 
+/// Import thunk sections: calls into them leave the binary (PLT, Mach-O stubs).
+fn is_import_stub_section(name: &str) -> bool {
+    matches!(
+        name,
+        ".plt"
+            | ".plt.got"
+            | ".plt.sec"
+            | ".iplt"
+            | "__stubs"
+            | "__stub_helper"
+            | "__auth_stubs"
+            | "__symbol_stub1"
+            | "__picsymbolstub4"
+    )
+}
+
+/// True for an allocated, file-backed, read-only, non-executable section whose bytes are final at
+/// run time (ELF `.rodata*` but not `.data.rel.ro`; PE `.rdata`; Mach-O `__TEXT` data sections
+/// but not `__DATA_CONST`, which chained fixups rewrite).
+fn is_final_rodata_section(sec: &object::Section<'_, '_>) -> bool {
+    if sec.file_range().is_none() || section_is_exec(sec) || section_is_writable(sec) {
+        return false;
+    }
+    match sec.flags() {
+        SectionFlags::Elf { sh_flags, .. } => {
+            sh_flags.0 & object::elf::SHF_ALLOC.0 != 0
+                && matches!(
+                    sec.kind(),
+                    SectionKind::ReadOnlyData | SectionKind::ReadOnlyString
+                )
+        }
+        SectionFlags::Coff { characteristics } => {
+            characteristics.0 & object::pe::IMAGE_SCN_MEM_READ.0 != 0
+                && characteristics.0 & object::pe::IMAGE_SCN_CNT_INITIALIZED_DATA.0 != 0
+        }
+        SectionFlags::MachO { .. } => {
+            sec.segment_name().ok().flatten() == Some("__TEXT")
+                && matches!(
+                    sec.kind(),
+                    SectionKind::ReadOnlyData | SectionKind::ReadOnlyString
+                )
+        }
+        _ => false,
+    }
+}
+
 fn page_range(va: u64, size: u64) -> (u64, u64) {
     let lo = va & !0xfff;
     let hi = (va.saturating_add(size).saturating_add(0xfff)) & !0xfff;
@@ -273,6 +340,8 @@ pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarg
     let mut target_segments = Vec::new();
     let mut candidate_data_segments = Vec::new();
     let mut code_regions = Vec::new();
+    let mut data_regions = Vec::new();
+    let mut closure_code_ranges = Vec::new();
     let mut code_relocs = Vec::new();
     let mut seeds = Vec::new();
     let mut symbols = HashMap::new();
@@ -335,10 +404,18 @@ pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarg
                 let va = sec.address();
                 section_exec_pages.push(page_range(va, bytes.len() as u64));
                 code_regions.push((va, bytes.to_vec()));
+                if !is_import_stub_section(sec.name().unwrap_or("")) {
+                    closure_code_ranges.push((va, va.saturating_add(bytes.len() as u64)));
+                }
                 for (off, reloc) in sec.relocations() {
                     let rlen = (reloc.size() / 8).clamp(1, 16);
                     code_relocs.push((va.saturating_add(off), rlen));
                 }
+            } else if is_final_rodata_section(&sec)
+                && let Ok(bytes) = sec.data()
+                && !bytes.is_empty()
+            {
+                data_regions.push((sec.address(), bytes.to_vec()));
             }
         }
 
@@ -375,6 +452,7 @@ pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarg
             for seg in &target_segments {
                 if seg.exec && !seg.data.is_empty() {
                     code_regions.push((seg.va, seg.data.clone()));
+                    closure_code_ranges.push((seg.va, seg.va.saturating_add(seg.mem_size)));
                 }
             }
         }
@@ -427,6 +505,7 @@ pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarg
             if exec {
                 exec_page_intervals.push(page_range(va, sec.size()));
                 code_regions.push((va, data.clone()));
+                closure_code_ranges.push((va, va.saturating_add(sec.size())));
                 for (off, reloc) in sec.relocations() {
                     let rlen = (reloc.size() / 8).clamp(1, 16);
                     code_relocs.push((va.saturating_add(off), rlen));
@@ -488,6 +567,8 @@ pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarg
         target_segments,
         candidate_data_segments,
         code_regions,
+        data_regions,
+        closure_code_ranges,
         code_relocs,
         seeds,
         symbols,
@@ -507,14 +588,28 @@ impl ParsedTarget {
                 bytes: bytes.as_slice(),
             })
             .collect();
+        let data_regions: Vec<CodeRegion<'_>> = self
+            .data_regions
+            .iter()
+            .map(|(va, bytes)| CodeRegion {
+                va: *va,
+                bytes: bytes.as_slice(),
+            })
+            .collect();
         let mut seeds = self.seeds.clone();
-        seeds.push(Seed {
-            va: entry_va,
-            kind: SeedKind::Other,
-        });
+        // An AArch32 Thumb function is seeded at its odd address by its symbol; seeding the even
+        // address too would decode it a second time in ARM state.
+        if !(isa.is_aarch32() && seeds.iter().any(|s| s.va == entry_va | 1)) {
+            seeds.push(Seed {
+                va: entry_va,
+                kind: SeedKind::Other,
+            });
+        }
         let mut input = AnalysisInput {
             isa,
             regions,
+            // Root switch jump tables in `.rodata` add their case blocks to `fn_blocks`.
+            data_regions,
             seeds,
             relocs: self.code_relocs.clone(),
             noreturn: Vec::new(),
