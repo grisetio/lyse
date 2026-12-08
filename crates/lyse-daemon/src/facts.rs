@@ -3,7 +3,7 @@
 //! Workspace facts store (`facts.db`), strict `INV-DB-5` cell allowlist validation,
 //! `lyse-render` integration, and atomic `INV-GEN-1` generation publication.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, Permissions};
 use std::io;
@@ -24,8 +24,9 @@ use lyse_proto::wire::{
 use lyse_render::{
     CallRow, CallTarget, ClaimsOverlay, DataModel, FnOrigin, FunctionRow, IdxFile, ImportRow,
     PublishMode, SegKind as RenderSegKind, SegPerms, SegmentRow, StrEncoding, StringRow,
-    WorkspaceFacts, XrefKind as RenderXrefKind, XrefRow, idx_manifest_entries, publish_fn_file,
-    publish_idx_files, render_function_asm, render_function_c, render_idx_files, write_atomic,
+    WorkspaceFacts, XrefKind as RenderXrefKind, XrefRow, idx_manifest_entries,
+    publish_fn_file_batch, publish_idx_files_cached, render_function_asm, render_function_c,
+    render_idx_files, sync_dir_data, write_atomic_synced_data,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
@@ -64,7 +65,8 @@ CREATE TABLE IF NOT EXISTS fn (
     fn_content_hash TEXT NOT NULL,
     c_need_gen INTEGER NOT NULL DEFAULT 1,
     asm_need_gen INTEGER NOT NULL DEFAULT 1,
-    engine TEXT NOT NULL
+    engine TEXT NOT NULL,
+    sym TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_fn_lib_entry
@@ -130,6 +132,17 @@ CREATE INDEX IF NOT EXISTS idx_imp_sym
 
 CREATE INDEX IF NOT EXISTS idx_imp_handle
     ON imp(handle);
+
+CREATE TABLE IF NOT EXISTS sym (
+    handle TEXT PRIMARY KEY,
+    va INTEGER,
+    file_off INTEGER NOT NULL,
+    byte_len INTEGER NOT NULL,
+    safe_token TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_sym_va
+    ON sym(va);
 
 CREATE TABLE IF NOT EXISTS type (
     id INTEGER PRIMARY KEY,
@@ -258,6 +271,15 @@ pub fn validate_facts_text_cell(val: &str) -> Result<(), FactsError> {
         return Ok(());
     }
     Err(FactsError::DisallowedTextCell(val.to_string()))
+}
+
+/// `INV-DB-5` for `fn.sym` and `sym.handle`: a canonical `sym@` handle and nothing else.
+pub fn validate_sym_handle_cell(val: &str) -> Result<(), FactsError> {
+    if val.starts_with("sym@") && is_valid_handle_str(val) {
+        Ok(())
+    } else {
+        Err(FactsError::DisallowedTextCell(val.to_string()))
+    }
 }
 
 fn is_allowed_enum_or_meta_key(val: &str) -> bool {
@@ -423,6 +445,28 @@ pub struct WorkspaceStore {
     generation: u64,
     claims_seq: u64,
     target_format: Option<TargetFormatIsa>,
+    /// SHA-256 of each `idx/*.tsv` last published by this store, so an unchanged file
+    /// is not rewritten (`publish_idx_files_cached`).
+    last_idx_hashes: HashMap<String, [u8; 32]>,
+}
+
+/// Add `fn.sym` to a private `facts.db` created before the column existed.
+/// `CREATE TABLE IF NOT EXISTS` never alters an existing table.
+fn migrate_facts_schema(conn: &Connection) -> Result<(), FactsError> {
+    let mut has_sym = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(fn)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            if r.get::<_, String>(1)? == "sym" {
+                has_sym = true;
+            }
+        }
+    }
+    if !has_sym {
+        conn.execute_batch("ALTER TABLE fn ADD COLUMN sym TEXT")?;
+    }
+    Ok(())
 }
 
 impl WorkspaceStore {
@@ -471,6 +515,7 @@ impl WorkspaceStore {
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(FACTS_SCHEMA_SQL)?;
+        migrate_facts_schema(&conn)?;
 
         let tokens_db = private_dir.join("tokens.db");
         let tokens_conn = Connection::open_with_flags(
@@ -519,6 +564,7 @@ impl WorkspaceStore {
             generation: existing_gen,
             claims_seq: existing_claims_seq,
             target_format: existing_format,
+            last_idx_hashes: HashMap::new(),
         })
     }
 
@@ -746,7 +792,7 @@ impl WorkspaceStore {
             let tx = self.conn.unchecked_transaction()?;
             tx.execute_batch(
                 "DELETE FROM seg; DELETE FROM fn; DELETE FROM call;
-                 DELETE FROM xref; DELETE FROM str; DELETE FROM imp;",
+                 DELETE FROM xref; DELETE FROM str; DELETE FROM imp; DELETE FROM sym;",
             )?;
 
             set_meta_in_tx(&tx, "gen", &gen_str)?;
@@ -783,21 +829,27 @@ impl WorkspaceStore {
                 let mut stmt = tx.prepare(
                     "INSERT OR REPLACE INTO fn(
                         entry_va, size, name, lib, n_blocks, fn_hash_ver, fn_hash,
-                        fn_hash_alg, fn_content_hash, c_need_gen, asm_need_gen, engine
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        fn_hash_alg, fn_content_hash, c_need_gen, asm_need_gen, engine, sym
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 )?;
                 let eng = RenderEngine::LyseDisasm.as_str();
                 validate_facts_text_cell(eng)?;
                 for f in &facts.fns {
-                    let name = match f.lib_safe_token {
-                        Some(idx) => safe_token_name(idx)
-                            .map(str::to_string)
-                            .unwrap_or_else(|| format!("sub_{:x}", f.entry_va)),
-                        None => format!("sub_{:x}", f.entry_va),
-                    };
+                    // Library signature name first, then the allowlisted symbol name, else
+                    // the host default. `lib` comes from `is_lib` only: a symbol match such
+                    // as `main` or `_start` never marks a function as library code.
+                    let name = f
+                        .lib_safe_token
+                        .or(f.sym_safe_token)
+                        .and_then(safe_token_name)
+                        .map_or_else(|| format!("sub_{:x}", f.entry_va), str::to_string);
+                    let sym = f.sym.map(|h| h.to_string());
                     let alg_str = f.fn_content_hash.alg.as_str();
                     let hash_hex = f.fn_content_hash.hash.to_hex();
                     validate_facts_text_cell(&name)?;
+                    if let Some(h) = &sym {
+                        validate_sym_handle_cell(h)?;
+                    }
                     validate_facts_text_cell(alg_str)?;
                     validate_facts_text_cell(&hash_hex)?;
 
@@ -814,6 +866,7 @@ impl WorkspaceStore {
                         next_gen as i64,
                         next_gen as i64,
                         eng,
+                        sym.as_deref(),
                     ])?;
                 }
             }
@@ -880,7 +933,7 @@ impl WorkspaceStore {
                 let mut stmt = tx.prepare(
                     "INSERT OR REPLACE INTO imp(
                         slot_va, stub_va, lib, sym, handle, safe_token, ordinal, file_off, len, byte_len
-                     ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, 0, 0, 0, 0)",
+                     ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, 0, ?6, ?7, ?7)",
                 )?;
                 for imp in &facts.imps {
                     let handle_str = imp.handle.to_string();
@@ -891,9 +944,33 @@ impl WorkspaceStore {
                     }
                     stmt.execute(params![
                         imp.va as i64,
-                        imp.va as i64,
+                        imp.stub_va.unwrap_or(imp.va) as i64,
                         &handle_str,
                         &handle_str,
+                        safe_tok,
+                        imp.file_off as i64,
+                        i64::from(imp.byte_len),
+                    ])?;
+                }
+            }
+
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT OR REPLACE INTO sym(handle, va, file_off, byte_len, safe_token)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for sym in &facts.syms {
+                    let handle_str = sym.handle.to_string();
+                    validate_sym_handle_cell(&handle_str)?;
+                    let safe_tok = sym.safe_token.and_then(safe_token_name);
+                    if let Some(st) = safe_tok {
+                        validate_facts_text_cell(st)?;
+                    }
+                    stmt.execute(params![
+                        &handle_str,
+                        sym.va.map(|v| v as i64),
+                        sym.file_off as i64,
+                        i64::from(sym.byte_len),
                         safe_tok,
                     ])?;
                 }
@@ -930,6 +1007,8 @@ impl WorkspaceStore {
             tx.commit()?;
         }
 
+        // Every `fn/*.asm` is renamed into place (immediately readable), then `fn/` is
+        // synced once for the whole batch instead of twice per file (INV-GEN-1 Step 1).
         for stream in &facts.asm_streams {
             let header = FnFileHeader {
                 generation: next_gen,
@@ -938,7 +1017,10 @@ impl WorkspaceStore {
                 engine: RenderEngine::LyseDisasm,
             };
             let rendered = render_function_asm(&header, &stream.tokens, overlay)?;
-            publish_fn_file(&fn_dir, &header, &rendered)?;
+            publish_fn_file_batch(&fn_dir, &header, &rendered)?;
+        }
+        if !facts.asm_streams.is_empty() {
+            sync_dir_data(&fn_dir)?;
         }
 
         self.publish_generation_inner(next_gen, overlay, effective_claims_seq, tier, true)
@@ -991,7 +1073,8 @@ impl WorkspaceStore {
                 let ws_facts = self.load_workspace_facts()?;
                 let overlay = ClaimsOverlay::new(self.data_model().unwrap_or_default());
                 let idx_files: Vec<IdxFile> = render_idx_files(&ws_facts, &overlay)?;
-                publish_idx_files(&self.idx_dir(), &idx_files)?;
+                let idx_dir = self.idx_dir();
+                publish_idx_files_cached(&idx_dir, &idx_files, &mut self.last_idx_hashes)?;
                 idx_manifest_entries(&idx_files, next_gen)
             }
         };
@@ -1015,7 +1098,7 @@ impl WorkspaceStore {
 
         // INV-GEN-1 Step 3: atomically publish `ws/<slice>/MANIFEST`.
         let manifest_kv = manifest.to_kv_string()?;
-        write_atomic(
+        write_atomic_synced_data(
             &self.pub_dir,
             "MANIFEST",
             manifest_kv.as_bytes(),
@@ -1069,7 +1152,7 @@ impl WorkspaceStore {
             let tx = self.conn.unchecked_transaction()?;
             tx.execute_batch(
                 "DELETE FROM seg; DELETE FROM fn; DELETE FROM call;
-                 DELETE FROM xref; DELETE FROM str; DELETE FROM imp;",
+                 DELETE FROM xref; DELETE FROM str; DELETE FROM imp; DELETE FROM sym;",
             )?;
             set_meta_in_tx(&tx, "gen", &gen_str)?;
             set_meta_in_tx(&tx, "slice_sha256", &slice_hex)?;
@@ -1111,45 +1194,112 @@ impl WorkspaceStore {
         if !self.has_function(entry_va)? {
             return Err(FactsError::NotFound);
         }
+        self.publish_decompiled_fns_batch(
+            engine,
+            &[(entry_va, tokens)],
+            overlay,
+            claims_seq,
+            tier,
+            raise_need_gen,
+            immediate,
+        )
+    }
+
+    /// Store a batch of decompiled C token streams from one engine and publish them as ONE
+    /// generation (`INV-GEN-1`):
+    /// 1. cache every stream in private `tokens.db` (one transaction),
+    /// 2. render each `fn/0x<va>.c` with `write_atomic_batch_file`, then sync `fn/` once,
+    /// 3. update `fn.engine` (and `c_need_gen` when `raise_need_gen`) in one transaction,
+    /// 4. one `publish_generation_inner` (`facts.db` snapshot, changed `idx/`, `MANIFEST`).
+    ///
+    /// Entries whose `entry_va` is not a known function, or whose token stream is empty,
+    /// are skipped. Returns [`FactsError::NotFound`] when no entry remains.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_decompiled_fns_batch(
+        &mut self,
+        engine: RenderEngine,
+        results: &[(u64, &[Token])],
+        overlay: &ClaimsOverlay,
+        claims_seq: u64,
+        tier: IsolationTier,
+        raise_need_gen: bool,
+        immediate: bool,
+    ) -> Result<Manifest, FactsError> {
+        let mut seen = HashSet::new();
+        let mut accepted: Vec<(u64, &[Token])> = Vec::with_capacity(results.len());
+        for &(entry_va, tokens) in results {
+            if tokens.is_empty() || !seen.insert(entry_va) || !self.has_function(entry_va)? {
+                continue;
+            }
+            accepted.push((entry_va, tokens));
+        }
+        if accepted.is_empty() {
+            return Err(FactsError::NotFound);
+        }
 
         let next_gen = self.generation + 1;
         let eng_str = engine.as_str();
         validate_facts_text_cell(eng_str)?;
 
-        // Cache tokens in private `tokens.db` so future claim updates can re-render.
-        let frame = WorkerResponse::DecompileResult {
-            entry_va,
-            engine,
-            tokens: tokens.to_vec(),
+        // Render every file first so a render error publishes nothing.
+        let mut rendered: Vec<(FnFileHeader, String)> = Vec::with_capacity(accepted.len());
+        for &(entry_va, tokens) in &accepted {
+            let header = FnFileHeader {
+                generation: next_gen,
+                entry_va,
+                kind: FnRenderKind::C,
+                engine,
+            };
+            let text = render_function_c(&header, tokens, overlay)?;
+            rendered.push((header, text));
         }
-        .encode_frame()?;
-        self.tokens_conn.execute(
-            "INSERT OR REPLACE INTO fn_tokens(entry_va, kind, engine, frame)
-             VALUES (?1, 'c', ?2, ?3)",
-            params![entry_va as i64, eng_str, &frame],
-        )?;
 
-        // INV-GEN-1 Step 1: render & atomically publish `fn/0x<va>.c` BEFORE `facts.db` & `MANIFEST`.
-        let header = FnFileHeader {
-            generation: next_gen,
-            entry_va,
-            kind: FnRenderKind::C,
-            engine,
-        };
-        let rendered = render_function_c(&header, tokens, overlay)?;
-        publish_fn_file(&self.fn_dir(), &header, &rendered)?;
+        // Cache tokens in private `tokens.db` so future claim updates can re-render.
+        {
+            let tx = self.tokens_conn.unchecked_transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT OR REPLACE INTO fn_tokens(entry_va, kind, engine, frame)
+                     VALUES (?1, 'c', ?2, ?3)",
+                )?;
+                for &(entry_va, tokens) in &accepted {
+                    let frame = WorkerResponse::DecompileResult {
+                        entry_va,
+                        engine,
+                        tokens: tokens.to_vec(),
+                    }
+                    .encode_frame()?;
+                    stmt.execute(params![entry_va as i64, eng_str, &frame])?;
+                }
+            }
+            tx.commit()?;
+        }
 
-        // Update `fn` row in private `facts.db`.
-        if raise_need_gen {
-            self.conn.execute(
-                "UPDATE fn SET engine = ?2, c_need_gen = ?3 WHERE entry_va = ?1",
-                params![entry_va as i64, eng_str, next_gen as i64],
-            )?;
-        } else {
-            self.conn.execute(
-                "UPDATE fn SET engine = ?2 WHERE entry_va = ?1",
-                params![entry_va as i64, eng_str],
-            )?;
+        // INV-GEN-1 Step 1: publish every `fn/0x<va>.c` BEFORE `facts.db` & `MANIFEST`.
+        let fn_dir = self.fn_dir();
+        for (header, text) in &rendered {
+            publish_fn_file_batch(&fn_dir, header, text)?;
+        }
+        sync_dir_data(&fn_dir)?;
+
+        // Update `fn` rows in private `facts.db`.
+        {
+            let tx = self.conn.unchecked_transaction()?;
+            {
+                let mut stmt = if raise_need_gen {
+                    tx.prepare("UPDATE fn SET engine = ?2, c_need_gen = ?3 WHERE entry_va = ?1")?
+                } else {
+                    tx.prepare("UPDATE fn SET engine = ?2 WHERE entry_va = ?1")?
+                };
+                for &(entry_va, _) in &accepted {
+                    if raise_need_gen {
+                        stmt.execute(params![entry_va as i64, eng_str, next_gen as i64])?;
+                    } else {
+                        stmt.execute(params![entry_va as i64, eng_str])?;
+                    }
+                }
+            }
+            tx.commit()?;
         }
 
         self.publish_generation_inner(next_gen, overlay, claims_seq, tier, immediate)
@@ -1175,7 +1325,9 @@ impl WorkspaceStore {
             engine: cached.engine,
         };
         let rendered = render_function_asm(&header, &cached.tokens, overlay)?;
-        publish_fn_file(&self.fn_dir(), &header, &rendered)?;
+        let fn_dir = self.fn_dir();
+        publish_fn_file_batch(&fn_dir, &header, &rendered)?;
+        sync_dir_data(&fn_dir)?;
         self.publish_generation_inner(next_gen, overlay, claims_seq, tier, true)
     }
 
@@ -1227,6 +1379,7 @@ impl WorkspaceStore {
         // Re-render any cached `fn/` files for affected functions at `gen = next_gen` (INV-GEN-1 Step 1).
         if rerender_cached_fns {
             let fn_dir = self.fn_dir();
+            let mut wrote_any = false;
             for va in affected_vas {
                 if let Some(cached_c) = self.load_cached_tokens(va, FnRenderKind::C)? {
                     let header = FnFileHeader {
@@ -1236,7 +1389,8 @@ impl WorkspaceStore {
                         engine: cached_c.engine,
                     };
                     let rendered = render_function_c(&header, &cached_c.tokens, overlay)?;
-                    publish_fn_file(&fn_dir, &header, &rendered)?;
+                    publish_fn_file_batch(&fn_dir, &header, &rendered)?;
+                    wrote_any = true;
                 }
                 if let Some(cached_asm) = self.load_cached_tokens(va, FnRenderKind::Asm)? {
                     let header = FnFileHeader {
@@ -1246,8 +1400,12 @@ impl WorkspaceStore {
                         engine: cached_asm.engine,
                     };
                     let rendered = render_function_asm(&header, &cached_asm.tokens, overlay)?;
-                    publish_fn_file(&fn_dir, &header, &rendered)?;
+                    publish_fn_file_batch(&fn_dir, &header, &rendered)?;
+                    wrote_any = true;
                 }
+            }
+            if wrote_any {
+                sync_dir_data(&fn_dir)?;
             }
         }
 
@@ -1346,15 +1504,16 @@ impl WorkspaceStore {
             return Ok(manifest);
         }
 
-        // INV-GEN-1 Step 1: atomically publish `idx/*.tsv` (`0444`).
-        publish_idx_files(&self.idx_dir(), &idx_files)?;
+        // INV-GEN-1 Step 1: atomically publish changed `idx/*.tsv` (`0444`), one dir sync.
+        let idx_dir = self.idx_dir();
+        publish_idx_files_cached(&idx_dir, &idx_files, &mut self.last_idx_hashes)?;
 
         // INV-GEN-1 Step 2: atomically publish `ws/<slice>/facts.db` (`0444`, rollback journal).
         publish_sqlite_snapshot(&self.conn, &self.pub_dir, "facts.db")?;
 
         // INV-GEN-1 Step 3: atomically publish `ws/<slice>/MANIFEST` (`0444`).
         let manifest_kv = manifest.to_kv_string()?;
-        write_atomic(
+        write_atomic_synced_data(
             &self.pub_dir,
             "MANIFEST",
             manifest_kv.as_bytes(),
@@ -1382,6 +1541,46 @@ impl WorkspaceStore {
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             out.push(r.get::<_, i64>(0)? as u64);
+        }
+        Ok(out)
+    }
+
+    /// Return up to `limit` application functions (`lib = 0`) without cached C tokens,
+    /// ordered by call-graph centrality (`in_degree + out_degree` descending), then `size`
+    /// descending, then `entry_va` ascending, for background T2 warm-up.
+    pub fn select_top_app_fns_for_bg_t2(&self, limit: usize) -> Result<Vec<u64>, FactsError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut cached_c = HashSet::new();
+        {
+            let mut stmt = self
+                .tokens_conn
+                .prepare("SELECT entry_va FROM fn_tokens WHERE kind = 'c'")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                cached_c.insert(r.get::<_, i64>(0)? as u64);
+            }
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT f.entry_va,
+                    (SELECT COUNT(*) FROM call c1 WHERE c1.callee_va = f.entry_va) +
+                    (SELECT COUNT(*) FROM call c2 WHERE c2.caller_va = f.entry_va) AS deg
+             FROM fn f
+             WHERE f.lib = 0
+             ORDER BY deg DESC, f.size DESC, f.entry_va ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::with_capacity(limit);
+        while let Some(r) = rows.next()? {
+            let va = r.get::<_, i64>(0)? as u64;
+            if cached_c.contains(&va) {
+                continue;
+            }
+            out.push(va);
+            if out.len() == limit {
+                break;
+            }
         }
         Ok(out)
     }
@@ -1465,6 +1664,12 @@ impl WorkspaceStore {
     }
 
     /// Build `lyse_render::WorkspaceFacts` from private `facts.db` for `render_idx_files`.
+    ///
+    /// Derived columns: function `in_deg` / `out_deg` (rows of `call` by callee / caller),
+    /// `strs` (distinct `str` VAs referenced through `xref` from the function), string
+    /// `xref_cnt` / `first_fn`, import `callers`, and xref `fn_va`. A call is an import
+    /// call when its `callee_va` is an import's `slot_va` or `stub_va` (PLT), so PLT
+    /// calls render as `import <name>` rather than `direct sub_<va>`.
     fn load_workspace_facts(&self) -> Result<WorkspaceFacts, FactsError> {
         let mut out = WorkspaceFacts::default();
 
@@ -1475,10 +1680,194 @@ impl WorkspaceStore {
             .map(|(i, &name)| (name, i as u16))
             .collect();
 
+        // Imports, indexed by both `slot_va` and `stub_va` for call-target resolution.
+        struct Imp {
+            slot_va: u64,
+            stub_va: u64,
+            sym: Handle,
+            safe_token: Option<u16>,
+        }
+        let mut imps: Vec<Imp> = Vec::new();
+        let mut imp_by_slot: HashMap<u64, usize> = HashMap::new();
+        let mut imp_by_stub: HashMap<u64, usize> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT slot_va, stub_va, sym, safe_token FROM imp ORDER BY slot_va ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let slot_va = r.get::<_, i64>(0)? as u64;
+                let stub_va = r.get::<_, i64>(1)? as u64;
+                let sym_s: String = r.get(2)?;
+                let st_opt: Option<String> = r.get(3)?;
+                let Ok(sym) = sym_s.parse::<Handle>() else {
+                    continue;
+                };
+                let safe_token = st_opt.as_deref().and_then(|n| safe_index.get(n).copied());
+                let i = imps.len();
+                imp_by_slot.insert(slot_va, i);
+                imp_by_stub.entry(stub_va).or_insert(i);
+                imps.push(Imp {
+                    slot_va,
+                    stub_va,
+                    sym,
+                    safe_token,
+                });
+            }
+        }
+
+        // Calls, with degree counts and per-import distinct callers.
+        let mut in_deg: HashMap<u64, u32> = HashMap::new();
+        let mut out_deg: HashMap<u64, u32> = HashMap::new();
+        let mut imp_callers: Vec<HashSet<u64>> = imps.iter().map(|_| HashSet::new()).collect();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT caller_va, site_va, callee_va, kind FROM call ORDER BY caller_va, site_va",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let caller_va = r.get::<_, i64>(0)? as u64;
+                let site_va = r.get::<_, i64>(1)? as u64;
+                let callee_va = r.get::<_, i64>(2)? as u64;
+                let kind_s: String = r.get(3)?;
+                *out_deg.entry(caller_va).or_default() += 1;
+                if kind_s != "indirect" {
+                    *in_deg.entry(callee_va).or_default() += 1;
+                }
+                let imp_idx = match kind_s.as_str() {
+                    "indirect" => None,
+                    // An import call may name the GOT/IAT slot or the PLT stub.
+                    "import" => imp_by_slot
+                        .get(&callee_va)
+                        .or_else(|| imp_by_stub.get(&callee_va))
+                        .copied(),
+                    // A direct or tail call into a PLT stub is an import call.
+                    _ => imp_by_stub.get(&callee_va).copied(),
+                };
+                let target = match (kind_s.as_str(), imp_idx) {
+                    ("indirect", _) => CallTarget::Indirect,
+                    (_, Some(i)) => {
+                        if caller_va != 0 {
+                            imp_callers[i].insert(caller_va);
+                        }
+                        CallTarget::Import {
+                            sym: imps[i].sym,
+                            safe_token: imps[i].safe_token,
+                        }
+                    }
+                    (_, None) => CallTarget::Direct(callee_va),
+                };
+                out.calls.push(CallRow {
+                    caller_va,
+                    site_va,
+                    target,
+                });
+            }
+        }
+        for (i, imp) in imps.iter().enumerate() {
+            out.imports.push(ImportRow {
+                slot_va: imp.slot_va,
+                stub_va: Some(imp.stub_va),
+                sym: imp.sym,
+                safe_token: imp.safe_token,
+                callers: imp_callers[i].len() as u32,
+            });
+        }
+
+        // String VAs (the `str` primary key), for string xref statistics.
+        struct Str {
+            handle: Handle,
+            len: u64,
+            encoding: StrEncoding,
+            va: u64,
+        }
+        let mut strs: Vec<Str> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT handle, len, enc, va FROM str ORDER BY va ASC")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let h_s: String = r.get(0)?;
+                let len = r.get::<_, i64>(1)? as u64;
+                let enc_s: String = r.get(2)?;
+                let va = r.get::<_, i64>(3)? as u64;
+                let Ok(handle) = h_s.parse::<Handle>() else {
+                    continue;
+                };
+                let encoding = match enc_s.as_str() {
+                    "ascii" => StrEncoding::Ascii,
+                    "utf16le" => StrEncoding::Utf16Le,
+                    "utf16be" => StrEncoding::Utf16Be,
+                    _ => StrEncoding::Utf8,
+                };
+                strs.push(Str {
+                    handle,
+                    len,
+                    encoding,
+                    va,
+                });
+            }
+        }
+        let str_vas: HashSet<u64> = strs.iter().map(|s| s.va).collect();
+
+        // Xrefs, with per-string reference counts and per-function distinct strings.
+        let mut str_xrefs: HashMap<u64, (u32, Option<u64>)> = HashMap::new();
+        let mut fn_strs: HashSet<(u64, u64)> = HashSet::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT from_va, to_va, fn_va, kind FROM xref ORDER BY from_va, to_va")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let from_va = r.get::<_, i64>(0)? as u64;
+                let to_va = r.get::<_, i64>(1)? as u64;
+                let fn_va = Some(r.get::<_, i64>(2)? as u64).filter(|&v| v != 0);
+                let kind_s: String = r.get(3)?;
+                let kind = match kind_s.as_str() {
+                    "write" => RenderXrefKind::Write,
+                    "addr" => RenderXrefKind::Addr,
+                    "call" => RenderXrefKind::Call,
+                    "branch" | "jump" => RenderXrefKind::Jump,
+                    "str" => RenderXrefKind::Str,
+                    _ => RenderXrefKind::Read,
+                };
+                if str_vas.contains(&to_va) {
+                    let e = str_xrefs.entry(to_va).or_insert((0, None));
+                    e.0 = e.0.saturating_add(1);
+                    if let Some(f) = fn_va {
+                        e.1 = Some(e.1.map_or(f, |cur: u64| cur.min(f)));
+                        fn_strs.insert((f, to_va));
+                    }
+                }
+                out.xrefs.push(XrefRow {
+                    from_va,
+                    to_va,
+                    fn_va,
+                    kind,
+                });
+            }
+        }
+        let mut strs_per_fn: HashMap<u64, u32> = HashMap::new();
+        for (f, _) in &fn_strs {
+            *strs_per_fn.entry(*f).or_default() += 1;
+        }
+        for s in strs {
+            let (xref_cnt, first_fn) = str_xrefs.get(&s.va).copied().unwrap_or((0, None));
+            out.strings.push(StringRow {
+                handle: s.handle,
+                len: s.len,
+                encoding: s.encoding,
+                xref_cnt,
+                first_fn,
+            });
+        }
+
         // Functions
         {
             let mut stmt = self.conn.prepare(
-                "SELECT entry_va, size, name, lib, fn_hash_ver, fn_hash FROM fn ORDER BY entry_va ASC",
+                "SELECT entry_va, size, name, lib, fn_hash_ver, fn_hash, n_blocks, sym
+                 FROM fn ORDER BY entry_va ASC",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
@@ -1488,11 +1877,16 @@ impl WorkspaceStore {
                 let is_lib = r.get::<_, i64>(3)? != 0;
                 let hash_ver = r.get::<_, i64>(4)? as u8;
                 let hash_hex: String = r.get(5)?;
+                let n_blocks = r.get::<_, i64>(6)?;
+                let sym_s: Option<String> = r.get(7)?;
 
-                let lib_match = if is_lib {
-                    safe_index.get(name.as_str()).copied()
+                // `fn.name` holds the library token for `lib = 1` and the symbol token (or
+                // `sub_<va>`) for `lib = 0` (see `ingest_t0_t1_and_publish`).
+                let name_token = safe_index.get(name.as_str()).copied();
+                let (lib_match, sym_safe_token) = if is_lib {
+                    (name_token, None)
                 } else {
-                    None
+                    (None, name_token)
                 };
                 let content_hash = FnHashAlg::from_u8(hash_ver).and_then(|alg| {
                     hash_hex
@@ -1506,59 +1900,13 @@ impl WorkspaceStore {
                     size,
                     origin: if is_lib { FnOrigin::Lib } else { FnOrigin::App },
                     lib_match,
-                    sym: None,
+                    sym: sym_s.and_then(|s| s.parse::<Handle>().ok()),
+                    sym_safe_token,
+                    blocks: u32::try_from(n_blocks.max(0)).unwrap_or(u32::MAX),
+                    in_deg: in_deg.get(&entry_va).copied().unwrap_or(0),
+                    out_deg: out_deg.get(&entry_va).copied().unwrap_or(0),
+                    strs: strs_per_fn.get(&entry_va).copied().unwrap_or(0),
                     content_hash,
-                });
-            }
-        }
-
-        // Imports (also keep map by slot_va for CallTarget::Import lookup)
-        let mut imp_by_va: BTreeMap<u64, (Handle, Option<u16>)> = BTreeMap::new();
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT slot_va, sym, safe_token FROM imp ORDER BY slot_va ASC")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let slot_va = r.get::<_, i64>(0)? as u64;
-                let sym_s: String = r.get(1)?;
-                let st_opt: Option<String> = r.get(2)?;
-                let Ok(sym) = sym_s.parse::<Handle>() else {
-                    continue;
-                };
-                let st_idx = st_opt.as_deref().and_then(|n| safe_index.get(n).copied());
-                imp_by_va.insert(slot_va, (sym, st_idx));
-                out.imports.push(ImportRow {
-                    slot_va,
-                    sym,
-                    safe_token: st_idx,
-                });
-            }
-        }
-
-        // Strings
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT handle, len, enc FROM str ORDER BY va ASC")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let h_s: String = r.get(0)?;
-                let len = r.get::<_, i64>(1)? as u64;
-                let enc_s: String = r.get(2)?;
-                let Ok(handle) = h_s.parse::<Handle>() else {
-                    continue;
-                };
-                let encoding = match enc_s.as_str() {
-                    "ascii" => StrEncoding::Ascii,
-                    "utf16le" => StrEncoding::Utf16Le,
-                    "utf16be" => StrEncoding::Utf16Be,
-                    _ => StrEncoding::Utf8,
-                };
-                out.strings.push(StringRow {
-                    handle,
-                    len,
-                    encoding,
                 });
             }
         }
@@ -1606,59 +1954,6 @@ impl WorkspaceStore {
             }
         }
 
-        // Calls
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT caller_va, site_va, callee_va, kind FROM call ORDER BY caller_va, site_va",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let caller_va = r.get::<_, i64>(0)? as u64;
-                let site_va = r.get::<_, i64>(1)? as u64;
-                let callee_va = r.get::<_, i64>(2)? as u64;
-                let kind_s: String = r.get(3)?;
-                let target = match kind_s.as_str() {
-                    "indirect" => CallTarget::Indirect,
-                    "import" => match imp_by_va.get(&callee_va) {
-                        Some(&(sym, safe_token)) => CallTarget::Import { sym, safe_token },
-                        None => CallTarget::Direct(callee_va),
-                    },
-                    _ => CallTarget::Direct(callee_va),
-                };
-                out.calls.push(CallRow {
-                    caller_va,
-                    site_va,
-                    target,
-                });
-            }
-        }
-
-        // Xrefs
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT from_va, to_va, kind FROM xref ORDER BY from_va, to_va")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let from_va = r.get::<_, i64>(0)? as u64;
-                let to_va = r.get::<_, i64>(1)? as u64;
-                let kind_s: String = r.get(2)?;
-                let kind = match kind_s.as_str() {
-                    "write" => RenderXrefKind::Write,
-                    "addr" => RenderXrefKind::Addr,
-                    "call" => RenderXrefKind::Call,
-                    "branch" | "jump" => RenderXrefKind::Jump,
-                    "str" => RenderXrefKind::Str,
-                    _ => RenderXrefKind::Read,
-                };
-                out.xrefs.push(XrefRow {
-                    from_va,
-                    to_va,
-                    kind,
-                });
-            }
-        }
-
         Ok(out)
     }
 
@@ -1682,7 +1977,7 @@ impl WorkspaceStore {
     /// Helper to validate every `TEXT` cell in a published `facts.db` snapshot (`INV-DB-5`).
     pub fn audit_published_text_cells(facts_db_path: &Path) -> Result<usize, FactsError> {
         let conn = crate::util::open_immutable_ro(facts_db_path)?;
-        let tables: [(&str, &[&str]); 9] = [
+        let tables: [(&str, &[&str]); 10] = [
             ("meta", &["key", "value"]),
             ("seg", &["perm", "kind", "name"]),
             (
@@ -1693,8 +1988,10 @@ impl WorkspaceStore {
                     "fn_hash_alg",
                     "fn_content_hash",
                     "engine",
+                    "sym",
                 ],
             ),
+            ("sym", &["handle", "safe_token"]),
             ("call", &["kind"]),
             ("xref", &["kind"]),
             ("str", &["enc", "handle", "blob_rel"]),
@@ -1708,9 +2005,15 @@ impl WorkspaceStore {
             let mut stmt = conn.prepare(&sql)?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                for i in 0..cols.len() {
+                for (i, &col) in cols.iter().enumerate() {
                     if let Some(val) = row.get::<_, Option<String>>(i)? {
-                        validate_facts_text_cell(&val)?;
+                        match (table, col) {
+                            ("fn", "sym") | ("sym", "handle") => validate_sym_handle_cell(&val)?,
+                            ("sym", "safe_token") if !SAFE_TOKENS.contains(&val.as_str()) => {
+                                return Err(FactsError::DisallowedTextCell(val));
+                            }
+                            _ => validate_facts_text_cell(&val)?,
+                        }
                         checked += 1;
                     }
                 }

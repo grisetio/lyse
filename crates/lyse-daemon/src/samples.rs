@@ -22,7 +22,7 @@ use lyse_proto::hash::Sha256Hasher;
 use lyse_proto::id::{BinarySha256, Sha256, SliceSha256};
 use lyse_proto::wire::{ErrorCode, TypedError};
 
-use crate::util::{ensure_dir_mode, is_regular_file_fd, sync_dir};
+use crate::util::{ensure_dir_mode, is_regular_file_fd, sync_dir_data, sync_file_data};
 
 /// Default sample size cap (§3.6: 2 GiB).
 pub const DEFAULT_MAX_SAMPLE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -210,7 +210,8 @@ impl SampleStore {
                 return Err(SampleError::EmptySample);
             }
 
-            dst.sync_all()?;
+            // Content-addressed and SHA-256 verified: a plain data sync is enough.
+            sync_file_data(&dst)?;
             dst.set_permissions(Permissions::from_mode(0o444))?;
             drop(dst);
 
@@ -222,7 +223,7 @@ impl SampleStore {
                 let _ = fs::remove_file(&tmp_path);
             } else {
                 fs::rename(&tmp_path, &final_path)?;
-                sync_dir(&self.samples_dir)?;
+                sync_dir_data(&self.samples_dir)?;
             }
 
             Ok(StoredSample {
@@ -326,7 +327,8 @@ impl SampleStore {
                 remaining -= read as u64;
             }
 
-            dst.sync_all()?;
+            // Content-addressed and SHA-256 verified: a plain data sync is enough.
+            sync_file_data(&dst)?;
             dst.set_permissions(Permissions::from_mode(0o444))?;
             drop(dst);
 
@@ -337,7 +339,7 @@ impl SampleStore {
                 let _ = fs::remove_file(&tmp_path);
             } else {
                 fs::rename(&tmp_path, &final_path)?;
-                sync_dir(&self.samples_dir)?;
+                sync_dir_data(&self.samples_dir)?;
             }
 
             Ok(StoredSlice {
@@ -396,7 +398,8 @@ impl SampleStore {
                 .open(&tmp_path)?;
 
             dst.write_all(bytes)?;
-            dst.sync_all()?;
+            // Content-addressed and SHA-256 verified: a plain data sync is enough.
+            sync_file_data(&dst)?;
             dst.set_permissions(Permissions::from_mode(0o444))?;
             drop(dst);
 
@@ -405,7 +408,7 @@ impl SampleStore {
                 let _ = fs::remove_file(&tmp_path);
             } else {
                 fs::rename(&tmp_path, &final_path)?;
-                sync_dir(&self.samples_dir)?;
+                sync_dir_data(&self.samples_dir)?;
             }
 
             Ok(StoredSlice {

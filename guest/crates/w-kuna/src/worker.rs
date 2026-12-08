@@ -7,6 +7,14 @@
 //! `WorkerResponse` frame, written in request order. Requests are handled
 //! concurrently up to a bound, so a pipelining supervisor keeps the pool busy;
 //! a strict request/response supervisor sees the same bytes.
+//!
+//! `DecompileT2` and `DecompileT2Batch` go to the sample's persistent
+//! `kuna serve` process ([`KunaPool::serve_request`]); a batch is one request
+//! line. Each function's record goes through the same closed redacting
+//! translation (`INV-RED-2`, `INV-RED-7`). A batch function the server did not
+//! answer (for example because another address in the line was not a function)
+//! is asked for on its own, and one that still fails is reported as an entry with
+//! no tokens and a diagnostic, so one bad function never hides the others.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -18,14 +26,21 @@ use std::thread;
 use lyse_proto::hash::Sha256Hasher;
 use lyse_proto::id::SliceSha256;
 use lyse_proto::manifest::RenderEngine;
-use lyse_proto::token::Token;
+use lyse_proto::token::{DiagCode, Token};
 use lyse_proto::wire::{
-    ErrorCode, MAX_FRAME_LEN, MAX_TOKENS_PER_STREAM, T0T1Facts, TypedError, WireCodec,
+    DecompileBatchEntry, ErrorCode, MAX_DIAGS_PER_BATCH_ENTRY, MAX_FRAME_LEN,
+    MAX_T2_BATCH_VAS, MAX_TOKENS_PER_STREAM, T0T1Facts, TypedError, WireCodec, WireError,
     WorkerRequest, WorkerResponse,
 };
 
-use crate::pool::KunaPool;
-use crate::translate::{HandleIndex, translate_kuna_json};
+use crate::pool::{KunaPool, ServeAnswer};
+use crate::translate::{
+    HandleIndex, append_diags, find_record, translate_kuna_doc_parts, translate_kuna_json_parts,
+    translate_record_parts,
+};
+
+/// One function's tokens and diagnostics, or why it failed.
+type Parts = Result<(Vec<Token>, Vec<DiagCode>), TypedError>;
 
 /// Largest request frame payload accepted. Worker requests are tiny.
 pub const MAX_REQUEST_LEN: usize = 64 * 1024;
@@ -66,18 +81,39 @@ impl Worker {
                 slice_sha256,
                 entry_va,
             } => finalize(*entry_va, self.decompile(slice_sha256, *entry_va)),
+            WorkerRequest::DecompileT2Batch {
+                slice_sha256,
+                entry_vas,
+            } => self.decompile_batch(slice_sha256, entry_vas),
             _ => WorkerResponse::Error(TypedError::new(ErrorCode::Unsupported, 0)),
         }
     }
 
-    fn decompile(&self, slice: &SliceSha256, entry_va: u64) -> Result<Vec<Token>, TypedError> {
-        let sample = self
-            .samples
+    fn sample(&self, slice: &SliceSha256) -> Result<&Sample, TypedError> {
+        self.samples
             .get(slice.as_bytes())
-            .ok_or(TypedError::new(ErrorCode::NotFound, 0))?;
+            .ok_or(TypedError::new(ErrorCode::NotFound, 0))
+    }
+
+    fn decompile(&self, slice: &SliceSha256, entry_va: u64) -> Result<Vec<Token>, TypedError> {
+        let (mut tokens, diags) = self.decompile_parts(self.sample(slice)?, entry_va)?;
+        append_diags(&mut tokens, &diags);
+        Ok(tokens)
+    }
+
+    /// One function, on the sample's `kuna serve` process, or on a one-shot
+    /// `kuna decompile` process when this `kuna` has no `serve` mode.
+    fn decompile_parts(&self, sample: &Sample, entry_va: u64) -> Parts {
+        match self.pool.serve_request(&sample.path, &[entry_va])? {
+            ServeAnswer::Doc(doc) => translate_kuna_doc_parts(&doc, entry_va, &sample.index),
+            ServeAnswer::Unsupported => self.decompile_one_shot(sample, entry_va),
+        }
+    }
+
+    fn decompile_one_shot(&self, sample: &Sample, entry_va: u64) -> Parts {
         let out = self.pool.decompile(&sample.path, entry_va)?;
-        match translate_kuna_json(&out.stdout, entry_va, &sample.index) {
-            Ok(tokens) => Ok(tokens),
+        match translate_kuna_json_parts(&out.stdout, entry_va, &sample.index) {
+            Ok(parts) => Ok(parts),
             // A document that does not parse from a failed process: report the
             // exit, classified by stderr. The engine's text is not forwarded.
             Err(e) if e.code == ErrorCode::WorkerFailed && e.detail == 0 && !out.exit.success() => {
@@ -88,6 +124,117 @@ impl Worker {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Decompile up to [`MAX_T2_BATCH_VAS`] functions of one sample: one
+    /// `kuna serve` request line, then each missing function on its own.
+    fn decompile_batch(&self, slice: &SliceSha256, entry_vas: &[u64]) -> WorkerResponse {
+        let sample = match self.sample(slice) {
+            Ok(s) => s,
+            Err(e) => return WorkerResponse::Error(e),
+        };
+        let distinct = entry_vas
+            .iter()
+            .enumerate()
+            .all(|(i, va)| !entry_vas[..i].contains(va));
+        if entry_vas.is_empty() || entry_vas.len() > MAX_T2_BATCH_VAS || !distinct {
+            return WorkerResponse::Error(TypedError::new(ErrorCode::InvalidRequest, 0));
+        }
+        let mut parts: Vec<Option<Parts>> = vec![None; entry_vas.len()];
+        if let [va] = entry_vas {
+            parts[0] = Some(self.decompile_parts(sample, *va));
+        } else {
+            match self.pool.serve_request(&sample.path, entry_vas) {
+                Ok(ServeAnswer::Doc(doc)) => {
+                    for (slot, &va) in parts.iter_mut().zip(entry_vas) {
+                        if let Some(rec) = find_record(&doc, va) {
+                            *slot = Some(translate_record_parts(rec, va, &sample.index));
+                        }
+                    }
+                }
+                // No `serve` mode: every function runs one-shot below.
+                Ok(ServeAnswer::Unsupported) => {}
+                // No engine at all: nothing below could succeed.
+                Err(e) if e.code == ErrorCode::TierUnavailable => {
+                    return WorkerResponse::Error(e);
+                }
+                // The line failed as a whole (timeout, crash): ask per function,
+                // so the failure stays with the function that caused it.
+                Err(_) => {}
+            }
+            for (slot, &va) in parts.iter_mut().zip(entry_vas) {
+                if slot.is_none() {
+                    *slot = Some(self.decompile_parts(sample, va));
+                }
+            }
+        }
+        let results = entry_vas
+            .iter()
+            .zip(parts)
+            .map(|(&va, p)| {
+                batch_entry(
+                    va,
+                    p.unwrap_or(Err(TypedError::new(ErrorCode::Internal, 0))),
+                )
+            })
+            .collect();
+        finalize_batch(results)
+    }
+}
+
+/// One batch entry. A function that failed, or whose tokens exceed the stream
+/// cap or fail validation, has no tokens and one diagnostic saying the host
+/// should show its disassembly (or that the decompiler ran out of time).
+fn batch_entry(entry_va: u64, parts: Parts) -> DecompileBatchEntry {
+    let failed = |diag| DecompileBatchEntry {
+        entry_va,
+        tokens: Vec::new(),
+        diags: vec![diag],
+    };
+    match parts {
+        Ok((tokens, mut diags)) => {
+            if tokens.len() > MAX_TOKENS_PER_STREAM || tokens.iter().any(|t| t.validate().is_err())
+            {
+                return failed(DiagCode::DecompilerFallbackAsm);
+            }
+            diags.truncate(MAX_DIAGS_PER_BATCH_ENTRY);
+            DecompileBatchEntry {
+                entry_va,
+                tokens,
+                diags,
+            }
+        }
+        Err(e) if e.code == ErrorCode::Timeout => failed(DiagCode::DecompilerTimeout),
+        Err(_) => failed(DiagCode::DecompilerFallbackAsm),
+    }
+}
+
+/// Wrap batch entries in a response that fits one frame: while it does not,
+/// the entry with the most tokens falls back to its disassembly.
+pub fn finalize_batch(mut results: Vec<DecompileBatchEntry>) -> WorkerResponse {
+    loop {
+        let resp = WorkerResponse::DecompileBatchResult {
+            engine: RenderEngine::Kuna,
+            results,
+        };
+        match resp.encode_frame() {
+            Err(WireError::SizeLimitExceeded) => {}
+            Ok(frame) if frame.len() > MAX_FRAME_LEN => {}
+            _ => return resp,
+        }
+        let WorkerResponse::DecompileBatchResult { results: back, .. } = resp else {
+            unreachable!("built above");
+        };
+        results = back;
+        let Some(largest) = results
+            .iter_mut()
+            .filter(|r| !r.tokens.is_empty())
+            .max_by_key(|r| r.tokens.len())
+        else {
+            return WorkerResponse::Error(TypedError::new(ErrorCode::SizeLimitExceeded, 0));
+        };
+        largest.tokens.clear();
+        largest.diags = vec![DiagCode::DecompilerFallbackAsm];
     }
 }
 
@@ -553,6 +700,7 @@ printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1;
             xrefs: vec![],
             strs: vec![],
             imps: vec![],
+            syms: vec![],
             asm_streams: vec![],
         };
         let path = dir.path().join("facts.bin");

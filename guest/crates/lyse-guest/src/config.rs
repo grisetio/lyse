@@ -41,10 +41,13 @@ transport (exactly one; PID 1 defaults to vsock):
   --unix-sock <path>      connect to a Unix socket (process-jailed-degraded tier)
 
 workers:
-  --w-native <path>       SliceScan, AnalyzeT0T1, MechCheck (strict-rust)
-  --w-kuna <path>         DecompileT2. A jail launcher: started directly with
-                          `--jail-bin` and `--jail-arg` options that run every
-                          pooled kuna under strict-rust. Resident: started on
+  --w-native <path>       SliceScan, AnalyzeT0T1, MechCheck (strict-rust).
+                          Resident: started on the first request, reused for
+                          the next ones, and restarted after any failure
+  --w-kuna <path>         DecompileT2, DecompileT2Batch. A jail launcher:
+                          started directly with `--jail-bin` and `--jail-arg`
+                          options that run every pooled kuna under
+                          strict-rust. Resident: started on
                           the first T2 request, reused for the next ones, and
                           restarted after any failure
   --w-ghidra <path>       DecompileT3 (jvm-decompiler)
@@ -177,7 +180,7 @@ impl WorkerKind {
     /// - `w-verify` starts the harness and the two emulators each under
     ///   `lyse-jail` (INV-2B-5).
     /// - `w-kuna` starts every pooled `kuna` process as
-    ///   `lyse-jail --profile strict-rust ... -- kuna decompile ... --json`
+    ///   `lyse-jail --profile strict-rust ... -- kuna serve ... --json`
     ///   ([`WorkerKind::child_profile`]). `kuna` parses the target; `w-kuna`
     ///   reads only the sample's bytes (to hash it) and `kuna`'s JSON, with
     ///   no unsafe code and no external crates.
@@ -206,13 +209,15 @@ impl WorkerKind {
     /// serves many requests over its framed stdin/stdout loop
     /// ([`crate::resident`]).
     ///
-    /// Only `w-kuna`: it hashes the sample and builds its handle index once at
-    /// start, and Zone 2A serves one immutable sample per VM (INV-2A-1), so
-    /// that work is the same for every T2 request. Every other worker stays a
-    /// fresh process per request; `w-verify` must, because each Zone 2B VM
-    /// serves exactly one check (INV-2B-1).
+    /// `w-native` and `w-kuna`: each reads and hashes the sample once at start
+    /// (and `w-native` caches its T0/T1 analysis for `MechCheck`), and Zone 2A
+    /// serves one immutable sample per VM (INV-2A-1), so that work is the same
+    /// for every request. `SliceScan` followed by `AnalyzeT0T1` then reads the
+    /// sample once instead of twice. Every other worker stays a fresh process
+    /// per request; `w-verify` must, because each Zone 2B VM serves exactly
+    /// one check (INV-2B-1).
     pub const fn is_resident(self) -> bool {
-        matches!(self, WorkerKind::Kuna)
+        matches!(self, WorkerKind::Native | WorkerKind::Kuna)
     }
 
     /// The zone that may run this worker.
@@ -239,13 +244,16 @@ impl WorkerKind {
                 kind: ContainerKind::Ipa,
                 ..
             } => WorkerKind::Apple,
-            WorkerRequest::DecompileT2 { .. } => WorkerKind::Kuna,
+            WorkerRequest::DecompileT2 { .. } | WorkerRequest::DecompileT2Batch { .. } => {
+                WorkerKind::Kuna
+            }
             WorkerRequest::DecompileT3 { .. } => WorkerKind::Ghidra,
             WorkerRequest::VerifyCheck { .. } => WorkerKind::Verify,
         }
     }
 
-    const fn index(self) -> usize {
+    /// Position in [`WorkerKind::ALL`].
+    pub(crate) const fn index(self) -> usize {
         self as usize
     }
 }
@@ -262,6 +270,7 @@ pub const fn request_tag(req: &WorkerRequest) -> u64 {
         WorkerRequest::InspectApk { .. } => 7,
         WorkerRequest::InspectIpa { .. } => 8,
         WorkerRequest::ExtractContainerSlice { .. } => 9,
+        WorkerRequest::DecompileT2Batch { .. } => 10,
     }
 }
 
@@ -1053,6 +1062,13 @@ mod tests {
                 WorkerRequest::DecompileT2 {
                     slice_sha256: s,
                     entry_va: 1,
+                },
+                WorkerKind::Kuna,
+            ),
+            (
+                WorkerRequest::DecompileT2Batch {
+                    slice_sha256: s,
+                    entry_vas: vec![1, 2],
                 },
                 WorkerKind::Kuna,
             ),

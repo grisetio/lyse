@@ -33,6 +33,11 @@ pub fn execute(
         .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
     {
         match arg {
+            Short('h') | Long("help") => {
+                return crate::cmds::print_verb_help(
+                    "usage: lyse mem <va> [len] [--ascii] [--max-bytes <n>]",
+                );
+            }
             Long("ws") => {
                 let v = parser
                     .value()

@@ -8,7 +8,8 @@ Performs:
   3. Verifies AgentRE-Bench `version3/verify.py`, hashes the 20 v3.1 PE32+ binaries (Holdout),
      and cross-compiles v1 Linux C samples cleanly via `zig cc -target x86_64-linux-musl` (Dev).
   4. Hashes all 432 CREBench prebuilt binaries + 144 test vectors and freezes the deterministic
-     24-Dev / 24-Holdout cipher split (alphabetical parity split).
+     24-Dev / 24-Holdout cipher split (first 24 alphabetical = dev, last 24 = holdout;
+     matches tests/eval/gen.py).
   5. Builds 6 representative BinaryAudit stripped server + clean-control binaries natively
      without Docker (dnsmasq bug/clean, dropbear bug/clean, caddy backdoor/clean) with exact
      pre-strip `nm` symbol ranges recorded for `oracle-binaryaudit.py`.
@@ -153,8 +154,9 @@ def prepare_crebench() -> dict[str, Any]:
 
     ciphers_root = repo / "CREBench"
     ciphers = sorted(p.name for p in ciphers_root.iterdir() if p.is_dir() and not p.name.startswith("."))
-    dev_ciphers = [c for i, c in enumerate(ciphers) if i % 2 == 0]
-    holdout_ciphers = [c for i, c in enumerate(ciphers) if i % 2 == 1]
+    # Same rule as tests/eval/gen.py `crebench()`: sorted ciphers 0..24 = dev, 24..48 = public-holdout.
+    dev_ciphers = [c for i, c in enumerate(ciphers) if i < 24]
+    holdout_ciphers = [c for i, c in enumerate(ciphers) if i >= 24]
 
     all_bins = sorted(ciphers_root.glob("*/public-*/challenge"))
     all_vecs = sorted(ciphers_root.glob("*/test_vectors-*.json"))
@@ -171,7 +173,7 @@ def prepare_crebench() -> dict[str, Any]:
         "total_test_vectors": vecs_n,
         "binaries_sha256": bins_sha,
         "test_vectors_sha256": vecs_sha,
-        "split_rule": "alphabetical_parity (even=dev, odd=public-holdout)",
+        "split_rule": "alphabetical_halves (sorted index < 24 = dev, >= 24 = public-holdout; matches tests/eval/gen.py)",
         "dev_ciphers": dev_ciphers,
         "public_holdout_ciphers": holdout_ciphers,
     }
@@ -617,7 +619,7 @@ def main() -> int:
         "nixpkgs_rev": NIXPKGS_REV,
         "tiers": {
             "tier1_dev": {
-                "description": "Unrestricted tuning & iteration split (built-in dev fixtures + CREBench even-24 + DecBench stride-25 + AgentRE v1 Linux)",
+                "description": "Unrestricted tuning & iteration split (built-in dev fixtures + CREBench first-24 + DecBench stride-25 + AgentRE v1 Linux)",
                 "crebench_ciphers_count": len(crebench["dev_ciphers"]),
                 "decbench_functions_count": decbench["dev_functions_count"],
                 "agentre_v1_linux_count": agentre["v1_dev_native_built_count"],

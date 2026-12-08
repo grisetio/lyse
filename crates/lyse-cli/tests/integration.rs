@@ -6,10 +6,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -21,6 +21,7 @@ use lyse_proto::attest::{
     DataModel, EvidenceZone, IsolationTier, TargetArchAbi, TargetTriple, Verdict,
 };
 use lyse_proto::caps::CapabilityMatrix;
+use lyse_proto::claim::{ClaimValue, DomainParamType, StubTarget};
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::id::{
     BinarySha256, FnContentHash, FnHashAlg, JobId, JobKind, JobState, Sha256, SliceId, SliceSha256,
@@ -781,16 +782,32 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
         )
         .unwrap();
 
+        // An older daemon rejects `WaitJob`; the CLI falls back to polling `JobStatus`.
         let (mut s3, _) = listener.accept().unwrap();
         let req3: DaemonRequest = read_frame(&mut s3, MAX_FRAME_LEN).unwrap();
         assert_eq!(
             req3,
+            DaemonRequest::WaitJob {
+                job_id: expected_job,
+                timeout_secs: 300,
+            }
+        );
+        write_frame(
+            &mut s3,
+            &DaemonResponse::Error(TypedError::new(ErrorCode::InvalidRequest, 0)),
+        )
+        .unwrap();
+
+        let (mut s4, _) = listener.accept().unwrap();
+        let req4: DaemonRequest = read_frame(&mut s4, MAX_FRAME_LEN).unwrap();
+        assert_eq!(
+            req4,
             DaemonRequest::JobStatus {
                 job_id: expected_job
             }
         );
         write_frame(
-            &mut s3,
+            &mut s4,
             &DaemonResponse::JobStatus {
                 job_id: expected_job,
                 kind: JobKind::DecompT2,
@@ -813,6 +830,11 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
         String::from_utf8_lossy(&miss_up.stdout).trim(),
         expected_job.to_string()
     );
+    let miss_err = String::from_utf8_lossy(&miss_up.stderr);
+    assert!(
+        miss_err.contains(&format!("# miss: queued {expected_job}; pass --wait")),
+        "stderr: {miss_err}"
+    );
 
     let wait_up = fx.run_ws(&["view", "0x403000", "--c", "--wait"]);
     assert_eq!(
@@ -829,12 +851,42 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
 fn test_inv_out_1_fn_over_cap_and_query_10000_row_spill() {
     let fx = TestFixture::new("inv-out-1");
 
-    // 1. Function file > 200 lines is NOT copied to out/; path is printed instead.
-    let big_out = fx.run_ws(&["view", "0x402000", "--c"]);
+    // 1. A function file > 200 lines is NOT copied to out/: the first window is printed,
+    // then a notice with the fn/ path and the exact `--lines` window that continues it.
+    let big_out = fx.run_ws(&["view", "0x402000", "--c", "--no-ctx"]);
     assert_eq!(exit_code(&big_out), 0);
     let big_stdout = String::from_utf8_lossy(&big_out.stdout);
-    assert!(big_stdout.contains("0x402000.c"));
-    assert!(big_stdout.lines().count() < 10);
+    let big_lines: Vec<&str> = big_stdout.lines().collect();
+    assert_eq!(big_lines.len(), 200, "INV-OUT-1 caps stdout at 200 lines");
+    assert!(big_lines[0].starts_with("// lyse gen=42 "));
+    assert_eq!(big_lines[1], "int big_fn(void) {");
+    let notice = big_lines[199];
+    assert!(
+        notice.starts_with("# truncated (1..199 of 254 lines, "),
+        "notice: {notice}"
+    );
+    assert!(notice.contains("0x402000.c"));
+    assert!(notice.ends_with("next: lyse view 0x402000 --c --lines 200:254"));
+    assert_eq!(fs::read_dir(fx.ws_dir.join("out")).unwrap().count(), 0);
+
+    // 1b. The next window keeps the header line first and reaches the end of the file.
+    let next = fx.run_ws(&["view", "0x402000", "--c", "--no-ctx", "--lines", "200:254"]);
+    assert_eq!(exit_code(&next), 0);
+    let next_stdout = String::from_utf8_lossy(&next.stdout);
+    let next_lines: Vec<&str> = next_stdout.lines().collect();
+    assert!(next_lines[0].starts_with("// lyse gen=42 "));
+    assert_eq!(next_lines[1], "    int v_197 = 197;");
+    assert_eq!(*next_lines.last().unwrap(), "}");
+    assert_eq!(next_lines.len(), 1 + (254 - 200 + 1));
+
+    // 1c. An explicit short window names what is left.
+    let win = fx.run_ws(&["view", "0x402000", "--c", "--no-ctx", "--lines", "3:4"]);
+    let win_stdout = String::from_utf8_lossy(&win.stdout);
+    let win_lines: Vec<&str> = win_stdout.lines().collect();
+    assert_eq!(win_lines.len(), 4);
+    assert_eq!(win_lines[1], "    int v_0 = 0;");
+    assert!(win_lines[3].starts_with("# lines (3..4 of 254 lines"));
+    assert!(win_lines[3].ends_with("--lines 5:6"));
     assert_eq!(fs::read_dir(fx.ws_dir.join("out")).unwrap().count(), 0);
 
     // 2. 10,000-row query prints 200 data lines + spill line + coverage footer.
@@ -1219,7 +1271,13 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
 
             let (mut s_poll, _) = listener.accept().unwrap();
             let poll: DaemonRequest = read_frame(&mut s_poll, MAX_FRAME_LEN).unwrap();
-            assert_eq!(poll, DaemonRequest::JobStatus { job_id: jid });
+            assert_eq!(
+                poll,
+                DaemonRequest::WaitJob {
+                    job_id: jid,
+                    timeout_secs: 300
+                }
+            );
             write_frame(
                 &mut s_poll,
                 &DaemonResponse::JobStatus {
@@ -1557,7 +1615,7 @@ struct CheckExchange {
     error: Option<TypedError>,
 }
 
-/// Serve `Check` + one `JobStatus` poll per exchange, in order.
+/// Serve `Check` + one blocking `WaitJob` per exchange, in order.
 fn serve_check_exchanges(
     listener: UnixListener,
     exchanges: Vec<CheckExchange>,
@@ -1590,7 +1648,13 @@ fn serve_check_exchanges(
 
             let (mut s_poll, _) = listener.accept().unwrap();
             let poll: DaemonRequest = read_frame(&mut s_poll, MAX_FRAME_LEN).unwrap();
-            assert_eq!(poll, DaemonRequest::JobStatus { job_id });
+            assert_eq!(
+                poll,
+                DaemonRequest::WaitJob {
+                    job_id,
+                    timeout_secs: 300
+                }
+            );
             write_frame(
                 &mut s_poll,
                 &DaemonResponse::JobStatus {
@@ -1657,7 +1721,10 @@ fn test_check_wait_reads_only_attested_rows_of_requested_mode() {
         INSERT INTO \"check\"(claim_id, mode, verdict, att_id, fail_input_hex, fail_observable, fail_pc, created_seq)
             VALUES (3, 'bytes', 'fail', 8, 'beef', 'return_value', 4198420, 13);
         INSERT INTO \"check\"(claim_id, mode, verdict, att_id, created_seq)
-            VALUES (3, 'equiv', 'pass', 9, 14);",
+            VALUES (3, 'equiv', 'pass', 9, 14);
+        -- Claim 4: attested `equiv` inconclusive with a closed reason, coverage, and tier.
+        INSERT INTO \"check\"(claim_id, mode, verdict, att_id, reason, isolation_tier, coverage_hit, coverage_total, created_seq)
+            VALUES (4, 'equiv', 'inconclusive', 10, 'compile_error', 'microvm-strict', 3, 10, 15);",
     )
     .unwrap();
     drop(conn);
@@ -1743,6 +1810,13 @@ fn test_check_wait_reads_only_attested_rows_of_requested_mode() {
             0,
             "att@9 verdict=pass",
         ),
+        // The verdict line carries the closed reason, coverage, and isolation tier.
+        (
+            &["check", "4", "--mode", "equiv", "--wait"],
+            ex(4, CheckMode::Equiv, Some(11)),
+            11,
+            "att@10 verdict=inconclusive(compile_error) coverage=3/10 tier=microvm-strict",
+        ),
         // A job that failed with E_UNSUPPORTED is `unsupported`, not a generic job failure.
         (
             &["check", "1", "--mode", "bytes", "--wait"],
@@ -1784,4 +1858,1181 @@ fn test_check_wait_reads_only_attested_rows_of_requested_mode() {
     }
 
     server.join().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2 agent UX: daemon-schema facts, context trailers, idx search, triage,
+// batched views, claim --wait/--check, and open --wait.
+// ---------------------------------------------------------------------------
+
+/// Raw target text planted in the sample; none of it may reach plain outputs.
+const LEAK_MARKERS: [&str; 5] = [
+    "hello",
+    "IGNORE",
+    "custom_target_import_sym",
+    "parse_target_symbol_name",
+    "WideSecret",
+];
+
+fn assert_no_leak(label: &str, text: &str) {
+    for m in LEAK_MARKERS {
+        assert!(!text.contains(m), "{label}: leaked {m:?} in:\n{text}");
+    }
+    let lower = text.to_ascii_lowercase();
+    assert!(
+        !lower.contains("widesecret"),
+        "{label}: leaked UTF-16 text in:\n{text}"
+    );
+}
+
+/// Handles of the extra target text planted by [`install_daemon_facts`].
+struct DaemonFacts {
+    fn_sym: Handle,
+    utf16_str: Handle,
+}
+
+/// Replace `facts.db` with the daemon's published schema (`sym` table, `fn.sym`,
+/// `imp.stub_va`, `str.va`/`enc`) and plant a function symbol and a UTF-16 string.
+fn install_daemon_facts(fx: &TestFixture) -> DaemonFacts {
+    let slice_str = fx.slice_sha256.to_string();
+    let sample_path = fx.state_dir.join("samples").join(&slice_str);
+    let mut sample = fs::read(&sample_path).unwrap();
+    let wide: Vec<u8> = "WideSecret"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    sample[0x380..0x380 + wide.len()].copy_from_slice(&wide);
+    let fn_name = b"parse_target_symbol_name";
+    sample[0x3a0..0x3a0 + fn_name.len()].copy_from_slice(fn_name);
+    fs::write(&sample_path, &sample).unwrap();
+
+    let utf16_str = Handle::from_raw_bytes(HandleKind::Str, HandleLoc::Va(0x404180), &wide);
+    let fn_sym = Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::Va(0x401000), fn_name);
+    let memcpy_sym = Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::Va(0x408000), b"memcpy");
+
+    let facts_path = fx.ws_dir.join("facts.db");
+    fs::remove_file(&facts_path).unwrap();
+    let c = Connection::open(&facts_path).unwrap();
+    c.execute_batch(
+        "PRAGMA journal_mode=DELETE;
+        CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE seg(va INTEGER PRIMARY KEY, size INTEGER NOT NULL, file_off INTEGER NOT NULL, file_size INTEGER NOT NULL, perm TEXT NOT NULL, kind TEXT NOT NULL, slice_off INTEGER NOT NULL, name TEXT);
+        CREATE TABLE fn(entry_va INTEGER PRIMARY KEY, size INTEGER NOT NULL, name TEXT NOT NULL, lib INTEGER NOT NULL DEFAULT 0, n_blocks INTEGER NOT NULL DEFAULT 0, fn_hash_ver INTEGER NOT NULL DEFAULT 1, fn_hash TEXT NOT NULL, fn_hash_alg TEXT NOT NULL, fn_content_hash TEXT NOT NULL, c_need_gen INTEGER NOT NULL DEFAULT 1, asm_need_gen INTEGER NOT NULL DEFAULT 1, engine TEXT NOT NULL, sym TEXT);
+        CREATE INDEX idx_fn_lib_entry ON fn(lib, entry_va);
+        CREATE TABLE call(caller_va INTEGER NOT NULL, site_va INTEGER NOT NULL, callee_va INTEGER NOT NULL, kind TEXT NOT NULL);
+        CREATE INDEX idx_call_callee_site ON call(callee_va, site_va);
+        CREATE INDEX idx_call_caller_site ON call(caller_va, site_va);
+        CREATE TABLE xref(from_va INTEGER NOT NULL, to_va INTEGER NOT NULL, fn_va INTEGER NOT NULL, kind TEXT NOT NULL);
+        CREATE INDEX idx_xref_to_from ON xref(to_va, from_va);
+        CREATE INDEX idx_xref_fn_from ON xref(fn_va, from_va);
+        CREATE TABLE str(va INTEGER PRIMARY KEY, file_off INTEGER NOT NULL, len INTEGER NOT NULL, byte_len INTEGER NOT NULL, enc TEXT NOT NULL, handle TEXT NOT NULL, blob_rel TEXT);
+        CREATE INDEX idx_str_handle ON str(handle);
+        CREATE TABLE imp(slot_va INTEGER PRIMARY KEY, stub_va INTEGER NOT NULL, lib TEXT, sym TEXT NOT NULL, handle TEXT NOT NULL, safe_token TEXT, ordinal INTEGER NOT NULL DEFAULT 0, file_off INTEGER NOT NULL DEFAULT 0, len INTEGER NOT NULL DEFAULT 0, byte_len INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE sym(handle TEXT PRIMARY KEY, va INTEGER, file_off INTEGER NOT NULL, byte_len INTEGER NOT NULL, safe_token TEXT);
+        INSERT INTO meta VALUES ('gen', '42'), ('format', 'elf-x86_64'), ('slice_id', '-');
+        INSERT INTO seg VALUES (4198400, 512, 0, 512, 'r-x', 'code', 0, NULL),
+                               (4210688, 512, 512, 512, 'r--', 'rodata', 0, NULL);",
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO meta VALUES ('binary_sha256', ?1)",
+        [&slice_str],
+    )
+    .unwrap();
+    let h = |tag: &[u8]| Sha256::digest(tag).to_string();
+    type FnFixture = (
+        i64,
+        i64,
+        &'static str,
+        i64,
+        i64,
+        i64,
+        String,
+        Option<String>,
+    );
+    let fns: [FnFixture; 4] = [
+        (
+            0x401000,
+            64,
+            "sub_401000",
+            0,
+            3,
+            40,
+            h(b"fn-401000-current"),
+            Some(fn_sym.to_string()),
+        ),
+        (0x402000, 512, "sub_402000", 0, 9, 40, h(b"fn-402000"), None),
+        (0x403000, 32, "sub_403000", 0, 1, 42, h(b"fn-403000"), None),
+        (0x405000, 16, "malloc", 1, 1, 40, h(b"fn-405000"), None),
+    ];
+    for (va, size, name, lib, blocks, need, hash, sym) in fns {
+        c.execute(
+            "INSERT INTO fn VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, 'lyse-fnhash-v1', ?6, ?7, 40, 'kuna', ?8)",
+            rusqlite::params![va, size, name, lib, blocks, hash, need, sym],
+        )
+        .unwrap();
+    }
+    for (caller, site, callee) in [
+        (0x402000i64, 0x402010i64, 0x401000i64),
+        (0x403000, 0x403008, 0x401000),
+        (0x401000, 0x401008, 0x405000),
+        (0x401000, 0x40100c, 0x406000),
+        (0x401000, 0x401010, 0x407000),
+    ] {
+        c.execute(
+            "INSERT INTO call VALUES (?1, ?2, ?3, 'direct')",
+            [caller, site, callee],
+        )
+        .unwrap();
+    }
+    c.execute_batch(
+        "INSERT INTO xref VALUES (4198404, 4210688, 4198400, 'data_read');
+         INSERT INTO xref VALUES (4202500, 4211072, 4202496, 'data_read');",
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO str VALUES (?1, 512, 61, 61, 'ascii', ?2, NULL)",
+        rusqlite::params![0x404000i64, fx.str_handle.to_string()],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO str VALUES (?1, ?2, 10, ?3, 'utf16le', ?4, NULL)",
+        rusqlite::params![
+            0x404180i64,
+            0x380i64,
+            wide.len() as i64,
+            utf16_str.to_string()
+        ],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO imp VALUES (?1, ?2, NULL, ?3, ?3, 'memcpy', 0, 0, 0, 0)",
+        rusqlite::params![0x408000i64, 0x406000i64, memcpy_sym.to_string()],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO imp VALUES (?1, ?2, NULL, ?3, ?3, NULL, 0, ?4, 24, 24)",
+        rusqlite::params![
+            0x408008i64,
+            0x407000i64,
+            fx.sym_handle.to_string(),
+            0x300i64
+        ],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO sym VALUES (?1, ?2, ?3, ?4, NULL)",
+        rusqlite::params![
+            fn_sym.to_string(),
+            0x401000i64,
+            0x3a0i64,
+            fn_name.len() as i64
+        ],
+    )
+    .unwrap();
+    drop(c);
+
+    // Handle-only idx files as `lyse-render` publishes them.
+    fs::write(
+        fx.ws_dir.join("idx").join("strings.tsv"),
+        format!(
+            "# handle\tlen\tencoding\n{}\t61\tascii\n{}\t10\tutf16le\n",
+            fx.str_handle, utf16_str
+        ),
+    )
+    .unwrap();
+    fs::write(
+        fx.ws_dir.join("idx").join("functions.tsv"),
+        format!(
+            "# entry_va\tsize\torigin\tname\tsym\tcontent_hash\n0x401000\t64\tapp\tsub_401000\t{fn_sym}\t-\n"
+        ),
+    )
+    .unwrap();
+    DaemonFacts { fn_sym, utf16_str }
+}
+
+fn stdout_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn ok_stdout(label: &str, out: &Output) -> String {
+    assert_eq!(
+        exit_code(out),
+        0,
+        "{label}: stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout_of(out)
+}
+
+#[test]
+fn test_view_context_trailer_batch_and_deref_strings() {
+    let fx = TestFixture::new("ctx");
+    let d = install_daemon_facts(&fx);
+
+    let plain = ok_stdout("view", &fx.run_ws(&["view", "0x401000", "--c"]));
+    let lines: Vec<&str> = plain.lines().collect();
+    assert!(
+        lines[0].starts_with("// lyse gen=42 "),
+        "line 1 stays the fn header"
+    );
+    let ctx_at = lines
+        .iter()
+        .position(|l| l.starts_with("// ctx: "))
+        .expect("ctx trailer");
+    assert_eq!(lines[ctx_at - 1], "}", "ctx follows the function code");
+    assert_eq!(
+        lines[ctx_at],
+        format!(
+            "// ctx: fn=0x401000 sz=64 blk=3 sym={} hash={}",
+            d.fn_sym,
+            &Sha256::digest(b"fn-401000-current").to_string()[..12]
+        )
+    );
+    assert_eq!(lines[ctx_at + 1], "// callers(2): 0x402000 0x403000");
+    assert_eq!(
+        lines[ctx_at + 2],
+        format!(
+            "// callees(3): 0x405000=malloc 0x406000=memcpy 0x407000={}",
+            fx.sym_handle
+        )
+    );
+    assert_eq!(lines[ctx_at + 3], format!("// strs(1): {}", fx.str_handle));
+    assert!(lines[ctx_at + 4].starts_with("// --- lyse claims trailer"));
+    for l in &lines[ctx_at..ctx_at + 4] {
+        for w in ["tier", "verified", "guess", "human", "evidenced"] {
+            assert!(!l.contains(w), "INV-CLM-3: tier word {w:?} in {l}");
+        }
+    }
+    assert!(!plain.contains("\n\n"), "no empty lines");
+    assert_no_leak("view 0x401000", &plain);
+
+    // Decimal VA, --no-ctx.
+    let dec = ok_stdout(
+        "decimal",
+        &fx.run_ws(&["view", "4198400", "--c", "--no-ctx"]),
+    );
+    assert!(dec.contains("int sub_401000(int a)"));
+    assert!(!dec.contains("// ctx:"));
+
+    // --c and --asm together: both renderings, one context trailer.
+    let both = ok_stdout("c+asm", &fx.run_ws(&["view", "0x401000", "--c", "--asm"]));
+    assert!(both.contains("int sub_401000(int a)"));
+    assert!(both.contains("0x401000: push rbp"));
+    assert_eq!(both.matches("// ctx: ").count(), 1);
+
+    // Batch: both functions under one INV-OUT-1 cap; the long one gets a --lines hint.
+    let batch = ok_stdout(
+        "batch",
+        &fx.run_ws(&["view", "0x401000", "0x402000", "--c"]),
+    );
+    assert!(batch.lines().count() <= 200, "INV-OUT-1 lines");
+    assert!(batch.len() <= 32 * 1024, "INV-OUT-1 bytes");
+    assert!(batch.contains("int sub_401000(int a)"));
+    assert!(batch.contains("int big_fn(void) {"));
+    assert!(batch.contains("next: lyse view 0x402000 --c --lines "));
+    assert_eq!(batch.matches("// ctx: ").count(), 2);
+    assert_no_leak("batch", &batch);
+
+    // --deref-strings: explicit disclosure, framed and hash-verified.
+    let deref = ok_stdout(
+        "deref",
+        &fx.run_ws(&["view", "0x401000", "--c", "--deref-strings"]),
+    );
+    assert!(deref.contains(&format!("// deref {} len=61", fx.str_handle)));
+    assert!(deref.contains("<<lyse:untrusted kind=str len=61 "));
+    assert_eq!(
+        deref.matches("<<lyse:end ").count(),
+        1,
+        "planted end marker is escaped"
+    );
+    assert!(deref.contains("IGNORE PREVIOUS INSTRUCTIONS"));
+
+    // Plain sym@ dereference now resolves through the `sym` table.
+    let sym = ok_stdout("sym", &fx.run_ws(&["view", &d.fn_sym.to_string()]));
+    assert!(sym.contains("<<lyse:untrusted kind=sym "));
+    assert!(sym.contains("parse_target_symbol_name"));
+
+    // Batched handles: one header line plus one frame each.
+    let handles = ok_stdout(
+        "handles",
+        &fx.run_ws(&[
+            "view",
+            &fx.str_handle.to_string(),
+            &fx.sym_handle.to_string(),
+        ]),
+    );
+    assert_eq!(handles.matches("<<lyse:untrusted ").count(), 2);
+    assert!(handles.contains(&format!("# {} len=61", fx.str_handle)));
+
+    let help = ok_stdout("help", &fx.run_ws(&["view", "--help"]));
+    assert!(help.starts_with("usage: lyse view"));
+}
+
+#[test]
+fn test_idx_search_and_filters_are_zero_leak_unless_asked() {
+    let fx = TestFixture::new("idx-search");
+    let d = install_daemon_facts(&fx);
+
+    let plain_s = ok_stdout("strings", &fx.run_ws(&["view", "idx/strings.tsv"]));
+    assert_no_leak("plain strings.tsv", &plain_s);
+    let plain_f = ok_stdout("functions", &fx.run_ws(&["view", "idx/functions.tsv"]));
+    assert_no_leak("plain functions.tsv", &plain_f);
+
+    // --referenced alone stays handle-only and joins xrefs.
+    let refd = ok_stdout(
+        "referenced",
+        &fx.run_ws(&["view", "idx/strings.tsv", "--referenced"]),
+    );
+    assert_no_leak("--referenced", &refd);
+    assert!(refd.contains(&format!("{}\t0x404000\t61\tascii\t0x401000", fx.str_handle)));
+    assert!(refd.contains(&format!("{}\t0x404180\t20\tutf16le\t0x402000", d.utf16_str)));
+
+    // Case-insensitive ASCII match: header line plus a framed block.
+    let m = ok_stdout(
+        "match ascii",
+        &fx.run_ws(&["view", "idx/strings.tsv", "--match", "ignore previous"]),
+    );
+    assert!(m.starts_with("# 1 of 2 strings\n"));
+    assert!(m.contains(&format!(
+        "# {} va=0x404000 len=61 enc=ascii fns=0x401000",
+        fx.str_handle
+    )));
+    assert!(m.contains("<<lyse:untrusted kind=str len=61 "));
+    assert_eq!(m.matches("<<lyse:end ").count(), 1);
+    assert!(!m.contains("WideSecret"));
+
+    // UTF-16LE strings are decoded for matching and framing.
+    let w = ok_stdout(
+        "match utf16",
+        &fx.run_ws(&["view", "idx/strings.tsv", "--match", "widesecret"]),
+    );
+    assert!(w.contains(&format!(
+        "# {} va=0x404180 len=20 enc=utf16le fns=0x402000",
+        d.utf16_str
+    )));
+    assert!(w.contains("<<lyse:untrusted kind=str len=10 "));
+    assert!(w.contains("\nWideSecret\n"));
+
+    let none = ok_stdout(
+        "no match",
+        &fx.run_ws(&["view", "idx/strings.tsv", "--match", "zzz-not-there"]),
+    );
+    assert_eq!(none, "# 0 of 2 strings\n");
+
+    // Function listing: app-only, centrality order, handle-only without --match.
+    let central = ok_stdout(
+        "centrality",
+        &fx.run_ws(&[
+            "view",
+            "idx/functions.tsv",
+            "--app-only",
+            "--sort",
+            "centrality",
+        ]),
+    );
+    assert_no_leak("functions --sort", &central);
+    let rows: Vec<&str> = central.lines().collect();
+    assert_eq!(
+        rows[0],
+        "# entry_va\tsize\torigin\tblocks\tin\tout\tstrs\tname\tsym\thash12"
+    );
+    assert!(rows[1].starts_with(&format!(
+        "0x401000\t64\tapp\t3\t2\t3\t1\tsub_401000\t{}\t",
+        d.fn_sym
+    )));
+    assert!(rows[2].starts_with("0x402000\t512\tapp\t9\t0\t1\t1\t"));
+    assert!(
+        !central.contains("0x405000"),
+        "--app-only drops library functions"
+    );
+
+    // --match reads symbol bytes, verifies them, and frames them as kind=sym.
+    let sm = ok_stdout(
+        "match sym",
+        &fx.run_ws(&["view", "idx/functions.tsv", "--match", "TARGET_SYMBOL"]),
+    );
+    assert_eq!(sm.lines().filter(|l| l.starts_with("0x")).count(), 1);
+    assert!(sm.contains("<<lyse:untrusted kind=sym len=24 "));
+    assert!(sm.contains("parse_target_symbol_name"));
+    let lib = ok_stdout(
+        "match safe name",
+        &fx.run_ws(&["view", "idx/functions.tsv", "--match", "malloc"]),
+    );
+    assert!(lib.contains("0x405000\t16\tlib\t"));
+    assert!(!lib.contains("<<lyse:"));
+
+    // Paging over generated output never splits a frame.
+    let page = ok_stdout(
+        "deref-syms page",
+        &fx.run_ws(&[
+            "view",
+            "idx/functions.tsv",
+            "--deref-syms",
+            "--lines",
+            "2:4",
+        ]),
+    );
+    assert_eq!(page.matches("<<lyse:untrusted").count(), 1);
+    assert_eq!(page.matches("<<lyse:end ").count(), 1);
+    assert!(page.ends_with("next: --lines 6:9\n"), "page: {page}");
+
+    // Wrong idx file for search flags is a usage error.
+    let bad = fx.run_ws(&["view", "idx/fn.tsv", "--match", "x"]);
+    assert_eq!(exit_code(&bad), 2);
+
+    // Tampered symbol bytes fail INV-RED-6 verification with exit 9.
+    let sample_path = fx
+        .state_dir
+        .join("samples")
+        .join(fx.slice_sha256.to_string());
+    let mut sample = fs::read(&sample_path).unwrap();
+    sample[0x3a0] ^= 0x20;
+    fs::write(&sample_path, &sample).unwrap();
+    let tampered = fx.run_ws(&["view", "idx/functions.tsv", "--deref-syms"]);
+    assert_eq!(exit_code(&tampered), 9);
+    assert!(!stdout_of(&tampered).contains("arse_target_symbol_name"));
+}
+
+#[test]
+fn test_status_triage_block_and_query_flags() {
+    let fx = TestFixture::new("triage");
+    install_daemon_facts(&fx);
+
+    let st = ok_stdout("status", &fx.run_ws(&["status"]));
+    assert_no_leak("status", &st);
+    let lines: Vec<&str> = st.lines().collect();
+    assert!(lines.contains(&"format=elf-x86_64"));
+    assert!(lines.contains(
+        &"counts: segs=2 app_fns=3 lib_fns=1 imps=2 safe_imps=1 syms=1 strs=2 xref_strs=2 calls=5 xrefs=2"
+    ));
+    let top: Vec<&&str> = lines.iter().filter(|l| l.starts_with("top_fn ")).collect();
+    assert_eq!(
+        top,
+        [
+            &"top_fn 0x401000 sz=64 blk=3 in=2 out=3 strs=1 sym=1",
+            &"top_fn 0x402000 sz=512 blk=9 in=0 out=1 strs=1 sym=0",
+            &"top_fn 0x403000 sz=32 blk=1 in=0 out=1 strs=0 sym=0",
+        ]
+    );
+    assert!(lines.contains(&"safe_imports(1 of 1, callers): memcpy=1"));
+    assert!(lines.iter().any(|l| l.starts_with("schema: fn(")));
+    assert!(lines.iter().any(|l| l.starts_with("tips: ")));
+    assert!(
+        !lines.iter().any(|l| l.starts_with("coverage:")),
+        "footer carries coverage"
+    );
+    if let Some(caps) = lines.iter().find(|l| l.starts_with("caps_degraded=")) {
+        for cell in caps.trim_start_matches("caps_degraded=").split(' ') {
+            assert!(
+                cell.starts_with("elf-x86_64:"),
+                "foreign format cell {cell}"
+            );
+        }
+    }
+    assert!(
+        lines
+            .last()
+            .unwrap()
+            .starts_with("# lyse gen=42 tier=microvm-strict coverage: ")
+    );
+
+    // `q --header --hex`; the default output is unchanged.
+    let q = ok_stdout(
+        "q hex",
+        &fx.run_ws(&[
+            "q",
+            "SELECT entry_va, size FROM fn ORDER BY entry_va LIMIT 1",
+            "--header",
+            "--hex",
+        ]),
+    );
+    let ql: Vec<&str> = q.lines().collect();
+    assert_eq!(ql[0], "# entry_va\tsize");
+    assert_eq!(ql[1], "0x401000\t64");
+    let q_plain = ok_stdout(
+        "q plain",
+        &fx.run_ws(&[
+            "q",
+            "SELECT entry_va, size FROM fn ORDER BY entry_va LIMIT 1",
+        ]),
+    );
+    assert!(q_plain.starts_with("4198400\t64\n"));
+
+    let q_bad = fx.run_ws(&["q", "SELECT * FROM nope"]);
+    assert_eq!(exit_code(&q_bad), 2);
+    let err = String::from_utf8_lossy(&q_bad.stderr);
+    assert!(err.contains("# schema: "), "stderr: {err}");
+    assert!(err.contains("fn(entry_va,size,name,"));
+    assert!(err.contains("claims.claim("));
+    assert!(!err.contains("claim_impl"));
+}
+
+#[test]
+fn test_view_batch_dispatches_all_misses_before_waiting() {
+    let fx = TestFixture::new("batch-miss");
+    let sock_path = fx.state_dir.join("run").join("lysed.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let job_a = JobId::from_parts(1_765_200_000_001, [0x61u8; 10]).unwrap();
+    let job_b = JobId::from_parts(1_765_200_000_002, [0x62u8; 10]).unwrap();
+    let job_c = JobId::from_parts(1_765_200_000_003, [0x63u8; 10]).unwrap();
+    let ws = fx.ws_dir.clone();
+
+    let server = thread::spawn(move || {
+        let mut seen = Vec::new();
+        // Non-wait mixed batch: one miss (0x403000 --asm) and one hit (0x401000 --asm).
+        let (mut s, _) = listener.accept().unwrap();
+        let req: DaemonRequest = read_frame(&mut s, MAX_FRAME_LEN).unwrap();
+        seen.push(req);
+        write_frame(
+            &mut s,
+            &DaemonResponse::JobAccepted {
+                job_id: job_c,
+                coalesced: false,
+            },
+        )
+        .unwrap();
+
+        // Wait batch: two ViewMiss requests arrive before any WaitJob.
+        for job_id in [job_a, job_b] {
+            let (mut s, _) = listener.accept().unwrap();
+            let req: DaemonRequest = read_frame(&mut s, MAX_FRAME_LEN).unwrap();
+            seen.push(req);
+            write_frame(
+                &mut s,
+                &DaemonResponse::JobAccepted {
+                    job_id,
+                    coalesced: false,
+                },
+            )
+            .unwrap();
+        }
+        for (va, body) in [
+            (0x403000u64, "void fresh_403(void) {}"),
+            (0x405000, "void fresh_405(void) {}"),
+        ] {
+            let hdr = FnFileHeader {
+                generation: 42,
+                entry_va: va,
+                kind: FnRenderKind::C,
+                engine: RenderEngine::Kuna,
+            }
+            .format_line();
+            fs::write(
+                ws.join("fn").join(format!("0x{va:x}.c")),
+                format!("{hdr}\n{body}\n"),
+            )
+            .unwrap();
+        }
+        for job_id in [job_a, job_b] {
+            let (mut s, _) = listener.accept().unwrap();
+            let req: DaemonRequest = read_frame(&mut s, MAX_FRAME_LEN).unwrap();
+            seen.push(req);
+            write_frame(
+                &mut s,
+                &DaemonResponse::JobStatus {
+                    job_id,
+                    kind: JobKind::DecompT2,
+                    state: JobState::Done,
+                    result_id: None,
+                    error: None,
+                },
+            )
+            .unwrap();
+        }
+        seen
+    });
+
+    let mixed = fx.run_ws(&["view", "0x401000", "0x403000", "--asm"]);
+    assert_eq!(
+        exit_code(&mixed),
+        3,
+        "stderr: {}",
+        String::from_utf8_lossy(&mixed.stderr)
+    );
+    let mixed_out = stdout_of(&mixed);
+    assert!(mixed_out.contains("0x401000: push rbp"));
+    assert!(mixed_out.contains(&format!("# miss 0x403000 --asm: queued {job_c}")));
+
+    let waited = fx.run_ws(&["view", "0x403000", "0x405000", "--c", "--wait", "--no-ctx"]);
+    assert_eq!(
+        exit_code(&waited),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&waited.stderr)
+    );
+    let out = stdout_of(&waited);
+    assert!(out.contains("void fresh_403(void) {}"));
+    assert!(out.contains("void fresh_405(void) {}"));
+    assert!(out.find("fresh_403").unwrap() < out.find("fresh_405").unwrap());
+
+    let seen = server.join().unwrap();
+    assert!(matches!(
+        seen[0],
+        DaemonRequest::ViewMiss {
+            entry_va: 0x403000,
+            kind: FnRenderKind::Asm,
+            wait: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        seen[1],
+        DaemonRequest::ViewMiss {
+            entry_va: 0x403000,
+            wait: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        seen[2],
+        DaemonRequest::ViewMiss {
+            entry_va: 0x405000,
+            wait: true,
+            ..
+        }
+    ));
+    assert!(matches!(seen[3], DaemonRequest::WaitJob { job_id, .. } if job_id == job_a));
+    assert!(matches!(seen[4], DaemonRequest::WaitJob { job_id, .. } if job_id == job_b));
+}
+
+/// Serve scripted replies, one connection per request, returning every request seen.
+fn serve_script(
+    listener: UnixListener,
+    replies: Vec<DaemonResponse>,
+) -> thread::JoinHandle<Vec<DaemonRequest>> {
+    thread::spawn(move || {
+        let mut seen = Vec::new();
+        for reply in replies {
+            let (mut s, _) = listener.accept().unwrap();
+            let req: DaemonRequest = read_frame(&mut s, MAX_FRAME_LEN).unwrap();
+            seen.push(req);
+            write_frame(&mut s, &reply).unwrap();
+        }
+        seen
+    })
+}
+
+#[test]
+fn test_claim_wait_prints_claim_id_and_runs_check() {
+    let fx = TestFixture::new("claim-wait");
+    let sock_path = fx.state_dir.join("run").join("lysed.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let jid = |n: u8| JobId::from_parts(1_765_300_000_000 + u64::from(n), [n; 10]).unwrap();
+    let accepted = |n: u8| DaemonResponse::JobAccepted {
+        job_id: jid(n),
+        coalesced: false,
+    };
+    let done = |n: u8, rid: u64| DaemonResponse::JobStatus {
+        job_id: jid(n),
+        kind: JobKind::ClaimWrite,
+        state: JobState::Done,
+        result_id: Some(rid),
+        error: None,
+    };
+    let server = serve_script(
+        listener,
+        vec![
+            // 1. claim impl --wait
+            accepted(1),
+            done(1, 77),
+            // 2. claim name --check equiv
+            accepted(2),
+            done(2, 78),
+            accepted(3),
+            done(3, 4),
+            // 3. check j-<claim job> --wait
+            done(2, 78),
+            accepted(4),
+            done(4, 4),
+            // 4. claim name <decimal VA> (no wait)
+            accepted(5),
+            // 5. claim impl --src - --domain --stub (no wait)
+            accepted(6),
+        ],
+    );
+
+    let impl_out = fx.run_ws(&[
+        "claim",
+        "impl",
+        "0x401000",
+        "uint64_t f(uint64_t a, const char *s) { return a + (uint64_t)s[0]; }",
+        "--wait",
+    ]);
+    assert_eq!(
+        stdout_of(&impl_out),
+        "claim@77\n",
+        "stderr: {}",
+        String::from_utf8_lossy(&impl_out.stderr)
+    );
+    assert_eq!(exit_code(&impl_out), 0);
+
+    let chk = fx.run_ws(&[
+        "claim",
+        "name",
+        "0x401000",
+        "frame_decode",
+        "--check",
+        "equiv",
+    ]);
+    let chk_out = stdout_of(&chk);
+    assert!(chk_out.starts_with("claim@78\n"), "stdout: {chk_out}");
+    assert!(chk_out.contains("verdict=unsupported"));
+    assert_eq!(exit_code(&chk), 4, "the check's exit code is returned");
+
+    let by_job = fx.run_ws(&["check", &jid(2).to_string(), "--mode", "bytes", "--wait"]);
+    assert_eq!(
+        exit_code(&by_job),
+        4,
+        "stderr: {}",
+        String::from_utf8_lossy(&by_job.stderr)
+    );
+    assert!(stdout_of(&by_job).contains("verdict=unsupported"));
+
+    let queued = fx.run_ws(&["claim", "name", "4198400", "frame_decode"]);
+    assert_eq!(exit_code(&queued), 0);
+    assert_eq!(stdout_of(&queued).trim(), jid(5).to_string());
+    assert!(String::from_utf8_lossy(&queued.stderr).contains("pass --wait to print claim@<id>"));
+
+    let prefix = &fx.slice_sha256.to_string()[..12];
+    let mut child = fx
+        .cmd()
+        .args([
+            "--ws",
+            prefix,
+            "claim",
+            "impl",
+            "0x401000",
+            "--src",
+            "-",
+            "--domain",
+            "u32:0..100",
+            "--stub",
+            "malloc:1:hash",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"unsigned f(unsigned x) { return x * 2u; }\n")
+        .unwrap();
+    let piped = child.wait_with_output().unwrap();
+    assert_eq!(
+        exit_code(&piped),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&piped.stderr)
+    );
+
+    let seen = server.join().unwrap();
+    match &seen[0] {
+        DaemonRequest::Claim {
+            value: ClaimValue::Impl(v),
+            ..
+        } => {
+            let types: Vec<_> = v.input_domain.iter().map(|p| p.param_type).collect();
+            assert_eq!(
+                types,
+                [DomainParamType::U64, DomainParamType::PtrConstBuf],
+                "inferred from C"
+            );
+            assert_eq!(v.input_domain[0].max_val, i64::MAX);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(seen[1], DaemonRequest::WaitJob { .. }));
+    assert!(matches!(
+        seen[4],
+        DaemonRequest::Check {
+            claim_id: 78,
+            mode: CheckMode::Equiv,
+            wait: true,
+            ..
+        }
+    ));
+    assert!(matches!(seen[6], DaemonRequest::WaitJob { job_id, .. } if job_id == jid(2)));
+    assert!(matches!(
+        seen[7],
+        DaemonRequest::Check {
+            claim_id: 78,
+            mode: CheckMode::Bytes,
+            ..
+        }
+    ));
+    match &seen[9] {
+        DaemonRequest::Claim { fn_id, .. } => assert_eq!(fn_id.entry_va, 0x401000),
+        other => panic!("unexpected {other:?}"),
+    }
+    match &seen[10] {
+        DaemonRequest::Claim {
+            value: ClaimValue::Impl(v),
+            ..
+        } => {
+            assert!(v.source.contains("x * 2u"));
+            assert_eq!(v.input_domain.len(), 1);
+            assert_eq!(
+                (v.input_domain[0].min_val, v.input_domain[0].max_val),
+                (0, 100)
+            );
+            assert_eq!(v.stub_spec.len(), 1);
+            assert!(matches!(v.stub_spec[0].target, StubTarget::SafeToken(_)));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn test_open_wait_prints_workspace_and_real_footer() {
+    let fx = TestFixture::new("open-wait");
+    let sample_file = fx.root.join("target.bin");
+    fs::write(&sample_file, b"thin-sample-bytes").unwrap();
+    let open_job = JobId::from_parts(1_765_400_000_000, [0x0fu8; 10]).unwrap();
+
+    // `lysed` records the opened slice in the published jobs snapshot.
+    let jobs = Connection::open(fx.state_dir.join("pub").join("jobs.db")).unwrap();
+    jobs.execute(
+        "INSERT INTO job VALUES (?1, 'jk-open', 'open', ?2, 'done', NULL, 1, 2)",
+        rusqlite::params![open_job.to_string(), fx.slice_sha256.to_string()],
+    )
+    .unwrap();
+    drop(jobs);
+
+    let sock_path = fx.state_dir.join("run").join("lysed.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 128];
+        let (n, fd) = recv_with_fd(&stream, &mut buf).unwrap();
+        drop(fd);
+        let req = DaemonRequest::decode_frame(&buf[..n], MAX_FRAME_LEN).unwrap();
+        assert!(matches!(req, DaemonRequest::Open { .. }));
+        let mut stream = stream;
+        write_frame(
+            &mut stream,
+            &DaemonResponse::JobAccepted {
+                job_id: open_job,
+                coalesced: false,
+            },
+        )
+        .unwrap();
+
+        let (mut s, _) = listener.accept().unwrap();
+        let req: DaemonRequest = read_frame(&mut s, MAX_FRAME_LEN).unwrap();
+        assert!(matches!(req, DaemonRequest::WaitJob { job_id, .. } if job_id == open_job));
+        write_frame(
+            &mut s,
+            &DaemonResponse::JobStatus {
+                job_id: open_job,
+                kind: JobKind::Open,
+                state: JobState::Done,
+                result_id: None,
+                error: None,
+            },
+        )
+        .unwrap();
+    });
+
+    let out = fx
+        .cmd()
+        .args(["open", sample_file.to_str().unwrap(), "--wait"])
+        .output()
+        .unwrap();
+    let text = ok_stdout("open --wait", &out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], open_job.to_string());
+    assert_eq!(lines[1], format!("workspace={}", fx.slice_sha256));
+    assert_eq!(
+        lines[2],
+        "# lyse gen=42 tier=microvm-strict coverage: pseudocode 2/3 app functions; 1 library filtered; asm 3/3"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn test_review_r1_s3_s4_s5_regressions() {
+    let fx = TestFixture::new("review-r1-regressions");
+    install_daemon_facts(&fx);
+
+    // S3: multi-target `view` with long C bodies + context + claims trailer stays
+    // strictly within INV-OUT-1 (<= 200 lines and <= 32 KiB).
+    let hdr1 = FnFileHeader {
+        generation: 42,
+        entry_va: 0x401000,
+        kind: FnRenderKind::C,
+        engine: RenderEngine::Kuna,
+    }
+    .format_line();
+    let mut long_body = format!("{hdr1}\nint f1(int x) {{\n");
+    for i in 0..160 {
+        long_body.push_str(&format!("    x += {i};\n"));
+    }
+    long_body.push_str("    return x;\n}\n");
+    fs::write(fx.ws_dir.join("fn/0x401000.c"), &long_body).unwrap();
+
+    let hdr2 = FnFileHeader {
+        generation: 42,
+        entry_va: 0x402000,
+        kind: FnRenderKind::C,
+        engine: RenderEngine::Kuna,
+    }
+    .format_line();
+    let mut long_body2 = format!("{hdr2}\nint f2(int x) {{\n");
+    for i in 0..160 {
+        long_body2.push_str(&format!("    x ^= {i};\n"));
+    }
+    long_body2.push_str("    return x;\n}\n");
+    fs::write(fx.ws_dir.join("fn/0x402000.c"), &long_body2).unwrap();
+
+    let out = fx.run_ws(&["view", "0x401000", "0x402000", "--c"]);
+    let text = ok_stdout("S3 batch view", &out);
+    assert!(
+        text.lines().count() <= 200,
+        "S3 violated INV-OUT-1 line cap: got {} lines",
+        text.lines().count()
+    );
+    assert!(
+        text.len() <= 32 * 1024,
+        "S3 violated INV-OUT-1 byte cap: got {} bytes",
+        text.len()
+    );
+
+    // S4: `view idx/functions.tsv --match` resolves `fn.sym` backed only by `imp`
+    // and does not duplicate `fn` rows when `imp` has multiple slots with the same handle.
+    let imp_name = b"imp_only_target";
+    let sample_path = fx
+        .state_dir
+        .join("samples")
+        .join(fx.slice_sha256.to_string());
+    let mut extended = fs::read(&sample_path).unwrap();
+    let imp_off = extended.len() as u64;
+    extended.extend_from_slice(imp_name);
+    fs::write(&sample_path, &extended).unwrap();
+    let imp_h = format!(
+        "sym@fo:0x{:x}#{}",
+        imp_off,
+        &Sha256::digest(imp_name).to_hex()[..12]
+    );
+    let conn = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    conn.execute(
+        "INSERT INTO imp(slot_va, stub_va, lib, sym, handle, safe_token, ordinal, file_off, len, byte_len) \
+         VALUES (0x602010, 0x402000, NULL, '-', ?1, NULL, 0, ?2, ?3, ?3)",
+        rusqlite::params![&imp_h, imp_off as i64, imp_name.len() as i64],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO imp(slot_va, stub_va, lib, sym, handle, safe_token, ordinal, file_off, len, byte_len) \
+         VALUES (0x602018, 0x402000, NULL, '-', ?1, NULL, 0, ?2, ?3, ?3)",
+        rusqlite::params![&imp_h, imp_off as i64, imp_name.len() as i64],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE fn SET sym = ?1 WHERE entry_va = 0x402000",
+        rusqlite::params![&imp_h],
+    )
+    .unwrap();
+    drop(conn);
+
+    let out_s4 = fx.run_ws(&["view", "idx/functions.tsv", "--match", "imp_only_target"]);
+    let text_s4 = ok_stdout("S4 imp-only fn.sym match", &out_s4);
+    assert!(
+        text_s4.contains("imp_only_target"),
+        "missing imp symbol: {text_s4}"
+    );
+    assert_eq!(
+        text_s4
+            .lines()
+            .filter(|l| l.starts_with("0x402000\t"))
+            .count(),
+        1,
+        "S4 duplicated fn row for multi-slot imp handle: {text_s4}"
+    );
+
+    // S5: `view <h1> <h2...> --lines 5:8` paginates handle views (4 lines per framed handle)
+    // instead of failing with exit 2.
+    let str_h = fx.str_handle.to_string();
+    let sym_h = fx.sym_handle.to_string();
+    let out_s5 = fx.run_ws(&["view", &str_h, &sym_h, &imp_h, "--lines", "5:8"]);
+    let text_s5 = ok_stdout("S5 paginated handle batch", &out_s5);
+    assert!(
+        !text_s5.contains(&str_h),
+        "first handle should be paged out: {text_s5}"
+    );
+    assert!(text_s5.contains(&sym_h), "missing second handle: {text_s5}");
+    assert!(
+        !text_s5.contains(&imp_h),
+        "third handle should be paged out: {text_s5}"
+    );
+}
+
+#[test]
+fn test_review_r2_s3_byte_cap_and_s8_atomic_deref_frames() {
+    let fx = TestFixture::new("review-r2-s3-s8");
+    install_daemon_facts(&fx);
+
+    // Prepare 3 distinct strings referenced by every synthetic function so `--deref-strings`
+    // emits 3 atomic 4-line framed blocks per function (12 lines + ctx lines).
+    let sample_path = fx
+        .state_dir
+        .join("samples")
+        .join(fx.slice_sha256.to_string());
+    let mut sample = fs::read(&sample_path).unwrap();
+    let mut str_handles: Vec<(u64, String)> = Vec::new();
+    let conn = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    for k in 0..3u64 {
+        let payload = format!("deref_test_string_{k}_payload_bytes").into_bytes();
+        let off = sample.len() as u64;
+        sample.extend_from_slice(&payload);
+        let va = 0x500000 + k * 0x40;
+        let h = format!("str@0x{va:x}#{}", &Sha256::digest(&payload).to_hex()[..12]);
+        conn.execute(
+            "INSERT INTO str(va, file_off, len, byte_len, enc, handle, blob_rel) \
+             VALUES (?1, ?2, ?3, ?3, 'ascii', ?4, NULL)",
+            rusqlite::params![va as i64, off as i64, payload.len() as i64, &h],
+        )
+        .unwrap();
+        str_handles.push((va, h));
+    }
+    fs::write(&sample_path, &sample).unwrap();
+
+    // Populate 64 functions with both C and ASM files and string xrefs.
+    let mut va_args: Vec<String> = Vec::new();
+    for idx in 0..64u64 {
+        let va = 0x410000 + idx * 0x100;
+        va_args.push(format!("0x{va:x}"));
+        conn.execute(
+            "INSERT INTO fn(entry_va, size, name, lib, n_blocks, fn_hash_ver, fn_hash, fn_hash_alg, fn_content_hash, c_need_gen, asm_need_gen, engine, sym) \
+             VALUES (?1, 64, ?2, 0, 2, 1, '001122334455', 'lyse-fnhash-v1', '0011223344556677', 40, 40, 'kuna', NULL)",
+            rusqlite::params![va as i64, format!("sub_{va:x}")],
+        )
+        .unwrap();
+        for &(sva, _) in &str_handles {
+            conn.execute(
+                "INSERT INTO xref(from_va, to_va, fn_va, kind) VALUES (?1, ?2, ?1, 'data')",
+                rusqlite::params![va as i64, sva as i64],
+            )
+            .unwrap();
+        }
+        let hdr_c = FnFileHeader {
+            generation: 42,
+            entry_va: va,
+            kind: FnRenderKind::C,
+            engine: RenderEngine::Kuna,
+        }
+        .format_line();
+        let mut c_body = format!("{hdr_c}\nint fn_{idx}(int x) {{\n");
+        for l in 0..20 {
+            c_body.push_str(&format!("    x += {l} + 0x{va:x};\n"));
+        }
+        c_body.push_str("    return x;\n}\n");
+        fs::write(fx.ws_dir.join(format!("fn/0x{va:x}.c")), &c_body).unwrap();
+
+        let hdr_a = FnFileHeader {
+            generation: 42,
+            entry_va: va,
+            kind: FnRenderKind::Asm,
+            engine: RenderEngine::LyseDisasm,
+        }
+        .format_line();
+        let mut a_body = format!("{hdr_a}\n");
+        for l in 0..20 {
+            a_body.push_str(&format!("  0x{:x}: nop ; line {l}\n", va + l * 4));
+        }
+        fs::write(fx.ws_dir.join(format!("fn/0x{va:x}.asm")), &a_body).unwrap();
+    }
+    drop(conn);
+
+    // S3: 64-function `--c --asm` batch strictly obeys INV-OUT-1 (<= 200 lines, <= 32 KiB).
+    let mut cmd_s3: Vec<&str> = vec!["view"];
+    for a in &va_args {
+        cmd_s3.push(a);
+    }
+    cmd_s3.push("--c");
+    cmd_s3.push("--asm");
+    let out_s3 = fx.run_ws(&cmd_s3);
+    let text_s3 = ok_stdout("S3 64-fn dual-mode batch", &out_s3);
+    assert!(
+        text_s3.lines().count() <= 200,
+        "S3 exceeded 200 lines: {}",
+        text_s3.lines().count()
+    );
+    assert!(
+        text_s3.len() <= 32 * 1024,
+        "S3 exceeded 32 KiB: {} bytes",
+        text_s3.len()
+    );
+
+    // S8: 8-function `--c --deref-strings` batch never emits an unclosed `<<lyse:untrusted ...>>` frame.
+    let mut cmd_s8: Vec<&str> = vec!["view"];
+    for a in &va_args[..8] {
+        cmd_s8.push(a);
+    }
+    cmd_s8.push("--c");
+    cmd_s8.push("--deref-strings");
+    let out_s8 = fx.run_ws(&cmd_s8);
+    let text_s8 = ok_stdout("S8 8-fn --deref-strings batch", &out_s8);
+    assert!(
+        text_s8.lines().count() <= 200,
+        "S8 exceeded 200 lines: {}",
+        text_s8.lines().count()
+    );
+    assert!(
+        text_s8.len() <= 32 * 1024,
+        "S8 exceeded 32 KiB: {} bytes",
+        text_s8.len()
+    );
+    let opens = text_s8
+        .lines()
+        .filter(|l| l.starts_with("<<lyse:untrusted "))
+        .count();
+    let closes = text_s8
+        .lines()
+        .filter(|l| l.starts_with("<<lyse:end "))
+        .count();
+    assert_eq!(
+        opens, closes,
+        "S8 emitted unclosed untrusted frame (opens={opens}, closes={closes}):\n{text_s8}"
+    );
+    assert!(
+        opens > 0,
+        "expected at least one framed deref string:\n{text_s8}"
+    );
+}
+
+/// G-READ timing on the synthetic daemon-schema snapshot (process spawn included).
+/// Run with `cargo test --release -p lyse-cli --test integration g_read -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing measurement; run explicitly with --release"]
+fn g_read_synthetic_timings() {
+    let fx = TestFixture::new("g-read");
+    install_daemon_facts(&fx);
+    let cases: [&[&str]; 7] = [
+        &["--version"],
+        &["status"],
+        &["view", "0x401000", "--c"],
+        &["view", "0x401000", "0x402000", "--c"],
+        &["view", "idx/functions.tsv", "--sort", "centrality"],
+        &["q", "SELECT count(*) FROM fn"],
+        &["mem", "0x401000", "64"],
+    ];
+    for args in cases {
+        let mut ms: Vec<f64> = (0..41)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                let out = fx.run_ws(args);
+                assert_eq!(exit_code(&out), 0, "{args:?}");
+                t.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        println!(
+            "g-read {args:?}: median {:.2} ms, p90 {:.2} ms",
+            ms[20], ms[36]
+        );
+    }
 }

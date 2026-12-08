@@ -1,10 +1,10 @@
 //! A resident worker: one long-lived process per VM that answers many
 //! requests over its framed stdin/stdout loop.
 //!
-//! `w-kuna` hashes its sample and builds its handle index once at start, then
-//! serves `WorkerRequest` frames until its stdin closes. Zone 2A serves one
+//! `w-native` and `w-kuna` read and hash their sample once at start, then
+//! serve `WorkerRequest` frames until their stdin closes. Zone 2A serves one
 //! immutable sample per VM (INV-2A-1), so that start-up work is the same for
-//! every T2 request. The supervisor starts the worker on the first request,
+//! every request. The supervisor starts the worker on the first request,
 //! reuses it for the following ones, and replaces it when it fails:
 //!
 //! - A request writes one frame to the worker's stdin and reads exactly one

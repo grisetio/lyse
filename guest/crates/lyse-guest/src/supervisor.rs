@@ -2,8 +2,8 @@
 //!
 //! | Request | Worker | Profile | Zone |
 //! |---|---|---|---|
-//! | `SliceScan`, `AnalyzeT0T1`, `MechCheck` | `w-native` | `strict-rust` | 2A |
-//! | `DecompileT2` | `w-kuna` (resident) | started directly; each `kuna` under `strict-rust` | 2A |
+//! | `SliceScan`, `AnalyzeT0T1`, `MechCheck` | `w-native` (resident) | `strict-rust` | 2A |
+//! | `DecompileT2`, `DecompileT2Batch` | `w-kuna` (resident) | started directly; each `kuna` under `strict-rust` | 2A |
 //! | `DecompileT3` | `w-ghidra` | `jvm-decompiler` | 2A |
 //! | `InspectApk`, `ExtractContainerSlice` of an APK | `w-dex` | `strict-rust` | 2A |
 //! | `InspectIpa`, `ExtractContainerSlice` of an IPA | `w-apple` | `strict-rust` | 2A |
@@ -15,11 +15,12 @@
 //! bytes reach the host only after they decode under the closed schema and
 //! answer the request that was sent.
 //!
-//! Every worker is a fresh process per request except `w-kuna`, which stays
-//! resident for the life of the VM ([`WorkerKind::is_resident`],
-//! [`crate::resident`]). It starts on the first T2 request, serves the next
-//! ones over the same pipes, is replaced after any failure, and is shut down
-//! when the supervisor is dropped.
+//! Every worker is a fresh process per request except `w-native` and
+//! `w-kuna`, which stay resident for the life of the VM
+//! ([`WorkerKind::is_resident`], [`crate::resident`]). Each starts on its
+//! first request, serves the next ones over the same pipes, is replaced after
+//! any failure, and is shut down when the supervisor is dropped. Each kind has
+//! its own slot and lock, so a long T2 request never delays a T0/T1 one.
 
 use std::io::{Read, Write};
 use std::sync::{Mutex, MutexGuard};
@@ -52,7 +53,8 @@ pub enum ServeEnd {
 pub mod mismatch {
     /// The response variant does not answer the request kind.
     pub const KIND: u64 = 1;
-    /// `DecompileResult.entry_va` differs from the request.
+    /// `DecompileResult.entry_va` differs from the request, or
+    /// `DecompileBatchResult` does not answer each requested VA in order.
     pub const ENTRY_VA: u64 = 2;
     /// `DecompileResult.engine` is not the engine of the tier.
     pub const ENGINE: u64 = 3;
@@ -66,12 +68,13 @@ pub mod mismatch {
 
 /// The guest supervisor.
 ///
-/// Dropping it shuts down the resident worker, if one is running.
+/// Dropping it shuts down the resident workers that are running.
 #[derive(Debug)]
 pub struct Supervisor {
     cfg: Config,
-    /// The resident `w-kuna`, once a T2 request started it.
-    resident: Mutex<Option<Resident>>,
+    /// The resident worker of each kind ([`WorkerKind::index`]), once a
+    /// request started it.
+    resident: [Mutex<Option<Resident>>; WorkerKind::ALL.len()],
 }
 
 impl Supervisor {
@@ -79,17 +82,19 @@ impl Supervisor {
     pub fn new(cfg: Config) -> Self {
         Self {
             cfg,
-            resident: Mutex::new(None),
+            resident: std::array::from_fn(|_| Mutex::new(None)),
         }
     }
 
-    /// The process ID of the running resident worker, if any.
-    pub fn resident_pid(&self) -> Option<i32> {
-        self.lock_resident().as_ref().map(Resident::pid)
+    /// The process ID of the running resident worker of `kind`, if any.
+    pub fn resident_pid(&self, kind: WorkerKind) -> Option<i32> {
+        self.lock_resident(kind).as_ref().map(Resident::pid)
     }
 
-    fn lock_resident(&self) -> MutexGuard<'_, Option<Resident>> {
-        self.resident.lock().unwrap_or_else(|p| p.into_inner())
+    fn lock_resident(&self, kind: WorkerKind) -> MutexGuard<'_, Option<Resident>> {
+        self.resident[kind.index()]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// The configuration.
@@ -132,11 +137,31 @@ impl Supervisor {
             // Zone 2A never runs a verifier job; Zone 2B never runs analysis.
             return Err(TypedError::new(ErrorCode::Unauthorized, request_tag(req)));
         }
-        let Some(wcmd) = self.cfg.worker(kind) else {
+        let Some(wcmd_orig) = self.cfg.worker(kind) else {
             return Err(TypedError::new(ErrorCode::Unsupported, request_tag(req)));
         };
         let scratch = &self.cfg.scratch;
         let timeout = self.cfg.timeout;
+        // Pass the saved T0/T1 facts frame to `w-kuna` so its HandleIndex resolves
+        // string literals, imports, and function symbols to real `facts.db` handles.
+        let mut wcmd_owned;
+        let wcmd = if kind == WorkerKind::Kuna {
+            let facts_path = scratch.join("t0t1.facts");
+            if facts_path.is_file()
+                && !wcmd_orig.args.iter().any(|a| a == "--facts")
+                && let Some(pos) = wcmd_orig.args.iter().position(|a| a == "--sample")
+                && pos + 1 < wcmd_orig.args.len()
+            {
+                wcmd_owned = wcmd_orig.clone();
+                wcmd_owned.args.insert(pos + 2, "--facts".into());
+                wcmd_owned.args.insert(pos + 3, facts_path.into_os_string());
+                &wcmd_owned
+            } else {
+                wcmd_orig
+            }
+        } else {
+            wcmd_orig
+        };
         let cmd = match (&self.cfg.launch, kind.profile(), kind.child_profile()) {
             (Launch::Jail(j), Some(p), _) => {
                 worker::build_command(wcmd, Some((j, p)), scratch, timeout)
@@ -157,11 +182,23 @@ impl Supervisor {
             .map_err(|e| TypedError::new(ErrorCode::InvalidRequest, frame::wire_error_detail(e)))?;
         let mismatch =
             |why| TypedError::new(ErrorCode::WorkerFailed, detail::pack(detail::MISMATCH, why));
-        if kind.is_resident() {
-            return self.call_resident(req, cmd, frame, &mismatch);
+        let resp = if kind.is_resident() {
+            self.call_resident(kind, req, cmd, frame, &mismatch)?
+        } else {
+            let resp = worker::run(cmd, frame, self.cfg.timeout, self.cfg.max_response_bytes)?;
+            check_response(req, &resp).map_err(mismatch)?;
+            resp
+        };
+        if matches!(req, WorkerRequest::AnalyzeT0T1 { .. })
+            && matches!(resp, WorkerResponse::T0T1Result(_))
+            && let Ok(encoded) = resp.encode_frame()
+        {
+            let tmp = scratch.join("t0t1.facts.tmp");
+            let dst = scratch.join("t0t1.facts");
+            if std::fs::write(&tmp, &encoded).is_ok() {
+                let _ = std::fs::rename(&tmp, &dst);
+            }
         }
-        let resp = worker::run(cmd, frame, self.cfg.timeout, self.cfg.max_response_bytes)?;
-        check_response(req, &resp).map_err(mismatch)?;
         Ok(resp)
     }
 
@@ -170,6 +207,7 @@ impl Supervisor {
     /// the next request starts a fresh one.
     fn call_resident(
         &self,
+        kind: WorkerKind,
         req: &WorkerRequest,
         cmd: std::process::Command,
         frame: Vec<u8>,
@@ -178,7 +216,7 @@ impl Supervisor {
         let timeout = self.cfg.timeout;
         let max = self.cfg.max_response_bytes;
         let deadline = Instant::now() + timeout;
-        let mut slot = self.lock_resident();
+        let mut slot = self.lock_resident(kind);
         // `cmd` starts at most one worker per request. A second attempt
         // happens only after a reused worker turned out to have exited before
         // it saw this request; the first attempt then did not use `cmd`.
@@ -269,6 +307,20 @@ pub fn check_response(req: &WorkerRequest, resp: &WorkerResponse) -> Result<(), 
                 Err(mismatch::ENTRY_VA)
             } else if *engine != want {
                 Err(mismatch::ENGINE)
+            } else {
+                Ok(())
+            }
+        }
+        (Q::DecompileT2Batch { entry_vas, .. }, R::DecompileBatchResult { engine, results }) => {
+            if *engine != RenderEngine::Kuna {
+                Err(mismatch::ENGINE)
+            } else if results.len() != entry_vas.len()
+                || results
+                    .iter()
+                    .zip(entry_vas)
+                    .any(|(r, va)| r.entry_va != *va)
+            {
+                Err(mismatch::ENTRY_VA)
             } else {
                 Ok(())
             }

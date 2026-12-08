@@ -25,13 +25,20 @@ USAGE:
 
 VERBS:
   open   <path> [--wait] [--timeout <s>]
-  view   <0xVA|idx/NAME|claim@ID|att@ID|str@...|sym@...> [--c|--asm] [--wait] [--timeout <s>] [--verify] [--max-bytes <n>]
-  q      '<sql>' [--verify]
+  view   <0xVA|VA>... [--c] [--asm] [--wait] [--timeout <s>] [--lines S[:E]] [--no-ctx] [--deref-strings] [--verify]
+  view   idx/strings.tsv [--match <s>] [--referenced] [--deref] [--lines S[:E]]
+  view   idx/functions.tsv [--match <s>] [--deref-syms] [--app-only] [--sort centrality|size|va] [--lines S[:E]]
+  view   <idx/NAME|claim@ID|att@ID|str@...|sym@...>... [--max-bytes <n>] [--verify]
+  q      '<sql>' [--header] [--hex] [--verify]
   mem    <va> [len] [--ascii] [--max-bytes <n>]
-  claim  <name|sig|type|const|impl|note> <0xVA> <value> | --retract <id> | transfer --from <slice> [--to <slice>] [--dry-run] [--propose-human] [--base-rev <n>] [--wait] [--timeout <s>]
-  check  <claim_id> --mode bytes|equiv [--wait] [--timeout <s>]
+  claim  <name|sig|type|const|impl|note> <VA> <value> [--wait] [--check bytes|equiv]
+  claim  impl <VA> (<source> | --file <path|-> | --src <path|->) [--domain <spec>] [--stub <spec>]...
+  claim  --retract <id> | transfer --from <slice> [--to <slice>] [--dry-run]
+  check  <claim_id|j-JOB> --mode bytes|equiv [--wait] [--timeout <s>]
   run    [--bp 0xVA]... [--entry] [--mem 0xVA:LEN]... [--regs N] [--max-stops N] [--timeout-ms N] [--backend auto|firecracker|lume|cold-linux] [--wait]
   status [job_id] [--verify]
+
+  `lyse <verb> --help` prints one verb's flags.
 ";
 
 fn main() -> std::process::ExitCode {

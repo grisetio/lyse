@@ -1,8 +1,16 @@
 //! Background process-tree RSS and CPU sampler (zero `unsafe`).
 //!
-//! Samples the backend process tree every 50 ms:
+//! Samples two kinds of roots every 20 ms:
+//! - inclusive roots (backend daemons such as `lysed`, `lyse-trustd`, or an HTTP
+//!   `ghidra-mcp`): the root and all of its descendants;
+//! - descendant-only roots (the spawned `claude` / `codex` driver): every
+//!   descendant at depth >= 1 (MCP servers, `zword`, `objdump`, `lyse`, ...),
+//!   never the driver CLI itself.
+//!
 //! - macOS: `ps -A -o pid=,ppid=,rss=,time=` (`rss_method = "ps-tree-sample"`)
-//! - Linux: `/proc/<pid>/stat` + `/proc/<pid>/status` (`rss_method = "proc-tree-sample"`)
+//! - Linux: `/proc/<pid>/stat` + `/proc/<pid>/status` (`rss_method = "proc-tree-sample"`).
+//!   Each process counts `max(VmHWM, VmRSS)`, so a spike between two samples is
+//!   still seen.
 //!
 //! Also provides single-core environment defaults and optional Linux `taskset`
 //! wrapping for reproducible Axis 2 latency/RSS measurements.
@@ -10,8 +18,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -85,39 +93,72 @@ pub fn command_with_cpu_pin(program: &Path, pinned_cpu: Option<u32>) -> (Command
     (cmd, None)
 }
 
+/// Sampling period of [`RssSampler`].
+pub const SAMPLE_PERIOD: Duration = Duration::from_millis(20);
+
+/// Process roots sampled by [`RssSampler`]; roots may be added while it runs.
+#[derive(Debug, Default)]
+struct Roots {
+    inclusive: Vec<u32>,
+    descendant_only: Vec<u32>,
+}
+
 /// Active background RSS/CPU sampler handle.
 pub struct RssSampler {
     stop: Arc<AtomicBool>,
+    roots: Arc<Mutex<Roots>>,
     handle: Option<JoinHandle<RssSample>>,
     pinned_cpu: Option<u32>,
 }
 
 impl RssSampler {
-    /// Start sampling descendants of `root_pids` every 50 ms.
-    pub fn start(root_pids: Vec<u32>, pinned_cpu: Option<u32>) -> Self {
+    /// Start sampling every [`SAMPLE_PERIOD`]. `inclusive_roots` count with all of
+    /// their descendants. With `track_descendants`, the thread runs even with no
+    /// inclusive root, so roots registered later through
+    /// [`RssSampler::add_descendant_root`] are measured.
+    pub fn start(
+        inclusive_roots: Vec<u32>,
+        pinned_cpu: Option<u32>,
+        track_descendants: bool,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        if root_pids.is_empty() {
+        let roots = Arc::new(Mutex::new(Roots {
+            inclusive: inclusive_roots,
+            descendant_only: Vec::new(),
+        }));
+        let run = track_descendants || !lock(&roots).inclusive.is_empty();
+        if !run {
             return Self {
                 stop,
+                roots,
                 handle: None,
                 pinned_cpu,
             };
         }
         let stop_bg = Arc::clone(&stop);
+        let roots_bg = Arc::clone(&roots);
         let handle = thread::spawn(move || {
             let mut peak_rss_bytes = 0u64;
             let mut max_cpu_ms = 0u64;
             let mut samples = 0u32;
             loop {
-                if let Some((rss_bytes, cpu_ms)) = sample_tree_once(&root_pids) {
+                let (inclusive, descendant_only) = {
+                    let r = lock(&roots_bg);
+                    (r.inclusive.clone(), r.descendant_only.clone())
+                };
+                if (!inclusive.is_empty() || !descendant_only.is_empty())
+                    && let Some((rss_bytes, cpu_ms)) =
+                        sample_tree_once(&inclusive, &descendant_only)
+                {
                     peak_rss_bytes = peak_rss_bytes.max(rss_bytes);
                     max_cpu_ms = max_cpu_ms.max(cpu_ms);
                     samples = samples.saturating_add(1);
                 }
-                if stop_bg.load(Ordering::Relaxed) {
+                if stop_bg.load(Ordering::Acquire) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(50));
+                // `stop` unparks the thread, so shutdown never waits a full period.
+                thread::park_timeout(SAMPLE_PERIOD);
             }
             RssSample {
                 peak_rss_bytes,
@@ -129,18 +170,37 @@ impl RssSampler {
         });
         Self {
             stop,
+            roots,
             handle: Some(handle),
             pinned_cpu,
         }
     }
 
+    /// Measure every descendant of `pid` (depth >= 1), but not `pid` itself.
+    pub fn add_descendant_root(&self, pid: u32) {
+        let mut r = lock(&self.roots);
+        if pid != 0 && !r.descendant_only.contains(&pid) {
+            r.descendant_only.push(pid);
+        }
+    }
+
+    /// Measure `pid` and all of its descendants.
+    pub fn add_inclusive_root(&self, pid: u32) {
+        let mut r = lock(&self.roots);
+        if pid != 0 && !r.inclusive.contains(&pid) {
+            r.inclusive.push(pid);
+        }
+    }
+
     /// Stop the sampler thread and return the peak RSS and CPU measurements.
     pub fn stop(mut self) -> RssSample {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         match self.handle.take() {
-            Some(h) => h
-                .join()
-                .unwrap_or_else(|_| RssSample::empty(self.pinned_cpu)),
+            Some(h) => {
+                h.thread().unpark();
+                h.join()
+                    .unwrap_or_else(|_| RssSample::empty(self.pinned_cpu))
+            }
             None => RssSample::empty(self.pinned_cpu),
         }
     }
@@ -148,11 +208,18 @@ impl RssSampler {
 
 impl Drop for RssSampler {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
+            h.thread().unpark();
             let _ = h.join();
         }
     }
+}
+
+fn lock(roots: &Mutex<Roots>) -> std::sync::MutexGuard<'_, Roots> {
+    roots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -162,13 +229,24 @@ struct ProcEntry {
     cpu_ms: u64,
 }
 
-fn sum_descendants(procs: &BTreeMap<u32, ProcEntry>, roots: &[u32]) -> (u64, u64) {
+/// Total `(rss_bytes, cpu_ms)` of every process reachable from `inclusive` (roots
+/// included) or strictly below a `descendant_only` root. Each process counts once.
+fn sum_tree(
+    procs: &BTreeMap<u32, ProcEntry>,
+    inclusive: &[u32],
+    descendant_only: &[u32],
+) -> (u64, u64) {
     let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (&pid, entry) in procs {
         children.entry(entry.ppid).or_default().push(pid);
     }
     let mut visited = BTreeSet::new();
-    let mut stack: Vec<u32> = roots.to_vec();
+    let mut stack: Vec<u32> = inclusive.to_vec();
+    for root in descendant_only {
+        if let Some(kids) = children.get(root) {
+            stack.extend(kids.iter().copied().filter(|k| k != root));
+        }
+    }
     let mut total_rss = 0u64;
     let mut total_cpu = 0u64;
     while let Some(pid) = stack.pop() {
@@ -187,7 +265,7 @@ fn sum_descendants(procs: &BTreeMap<u32, ProcEntry>, roots: &[u32]) -> (u64, u64
 }
 
 #[cfg(target_os = "macos")]
-fn sample_tree_once(roots: &[u32]) -> Option<(u64, u64)> {
+fn sample_tree_once(inclusive: &[u32], descendant_only: &[u32]) -> Option<(u64, u64)> {
     let out = Command::new("/bin/ps")
         .args(["-A", "-o", "pid=,ppid=,rss=,time="])
         .output()
@@ -197,17 +275,17 @@ fn sample_tree_once(roots: &[u32]) -> Option<(u64, u64)> {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let procs = parse_ps_output(&text);
-    Some(sum_descendants(&procs, roots))
+    Some(sum_tree(&procs, inclusive, descendant_only))
 }
 
 #[cfg(target_os = "linux")]
-fn sample_tree_once(roots: &[u32]) -> Option<(u64, u64)> {
+fn sample_tree_once(inclusive: &[u32], descendant_only: &[u32]) -> Option<(u64, u64)> {
     let procs = read_proc_tree();
-    Some(sum_descendants(&procs, roots))
+    Some(sum_tree(&procs, inclusive, descendant_only))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn sample_tree_once(_roots: &[u32]) -> Option<(u64, u64)> {
+fn sample_tree_once(_inclusive: &[u32], _descendant_only: &[u32]) -> Option<(u64, u64)> {
     None
 }
 
@@ -300,20 +378,9 @@ fn read_proc_tree() -> BTreeMap<u32, ProcEntry> {
             .unwrap_or(0);
         // Linux USER_HZ is universally 100 ticks/sec => 10 ms/tick.
         let cpu_ms = utime.saturating_add(stime).saturating_mul(10);
-        let mut rss_bytes = 0u64;
-        if let Ok(status) = std::fs::read_to_string(base.join("status")) {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:")
-                    && let Some(kb) = rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|v| v.parse::<u64>().ok())
-                {
-                    rss_bytes = kb.saturating_mul(1024);
-                    break;
-                }
-            }
-        }
+        let rss_bytes = std::fs::read_to_string(base.join("status"))
+            .map(|status| status_peak_rss_bytes(&status))
+            .unwrap_or(0);
         map.insert(
             pid,
             ProcEntry {
@@ -324,6 +391,27 @@ fn read_proc_tree() -> BTreeMap<u32, ProcEntry> {
         );
     }
     map
+}
+
+/// `max(VmHWM, VmRSS)` of a `/proc/<pid>/status` text, in bytes: the process's peak
+/// resident set, which a periodic `VmRSS` sample can miss.
+#[cfg(any(test, target_os = "linux"))]
+fn status_peak_rss_bytes(status: &str) -> u64 {
+    let kib = |key: &str| {
+        status.lines().find_map(|line| {
+            line.strip_prefix(key)?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+    };
+    kib("VmHWM:")
+        .into_iter()
+        .chain(kib("VmRSS:"))
+        .max()
+        .unwrap_or(0)
+        .saturating_mul(1024)
 }
 
 #[cfg(test)]
@@ -343,14 +431,56 @@ mod tests {
   200     1  9999  0:09.00
 ";
         let procs = parse_ps_output(ps);
-        let (rss, cpu) = sum_descendants(&procs, &[100]);
+        let (rss, cpu) = sum_tree(&procs, &[100], &[]);
         assert_eq!(rss, (1024 + 2048 + 512) * 1024);
         assert_eq!(cpu, 4000);
+        // A descendant-only root counts its subtree but not itself.
+        let (rss, cpu) = sum_tree(&procs, &[], &[100]);
+        assert_eq!(rss, (2048 + 512) * 1024);
+        assert_eq!(cpu, 3000);
+        // Overlapping roots count each process once.
+        let (rss, _) = sum_tree(&procs, &[101, 200], &[100]);
+        assert_eq!(rss, (2048 + 512 + 9999) * 1024);
+        assert_eq!(sum_tree(&procs, &[], &[102]), (0, 0));
+    }
+
+    #[test]
+    fn status_peak_prefers_high_water_mark() {
+        let st = "Name:\tx\nVmHWM:\t  2048 kB\nVmRSS:\t  1024 kB\n";
+        assert_eq!(status_peak_rss_bytes(st), 2048 * 1024);
+        assert_eq!(status_peak_rss_bytes("VmRSS:\t 10 kB\n"), 10 * 1024);
+        assert_eq!(status_peak_rss_bytes("Name:\tkthread\n"), 0);
+    }
+
+    #[test]
+    fn sampler_tracks_descendants_registered_after_start() {
+        let s = RssSampler::start(Vec::new(), None, true);
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "sleep 2 & wait"])
+            .spawn()
+            .unwrap();
+        s.add_descendant_root(child.id());
+        thread::sleep(Duration::from_millis(200));
+        let res = s.stop();
+        let _ = child.kill();
+        let _ = child.wait();
+        if res.samples == 0 && cfg!(target_os = "macos") {
+            eprintln!("skipped: ps -A blocked in sandbox");
+            return;
+        }
+        assert!(res.samples >= 1, "samples={}", res.samples);
+        assert!(res.peak_rss_bytes > 0, "rss={}", res.peak_rss_bytes);
+    }
+
+    #[test]
+    fn sampler_without_roots_does_not_run() {
+        let res = RssSampler::start(Vec::new(), None, false).stop();
+        assert_eq!(res.samples, 0);
     }
 
     #[test]
     fn sampler_measures_current_process() {
-        let s = RssSampler::start(vec![std::process::id()], None);
+        let s = RssSampler::start(vec![std::process::id()], None, false);
         thread::sleep(Duration::from_millis(80));
         let res = s.stop();
         if res.samples == 0 && cfg!(target_os = "macos") {

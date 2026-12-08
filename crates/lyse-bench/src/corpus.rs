@@ -2311,6 +2311,7 @@ fn kind_of(r: &WorkerResponse) -> &'static str {
         WorkerResponse::ZipContainerDetected => "ZipContainerDetected",
         WorkerResponse::MobileContainerResult(_) => "MobileContainerResult",
         WorkerResponse::SliceChunk { .. } => "SliceChunk",
+        WorkerResponse::DecompileBatchResult { .. } => "DecompileBatchResult",
     }
 }
 
@@ -3286,6 +3287,7 @@ size = 0
             xrefs: Vec::new(),
             strs: Vec::new(),
             imps: Vec::new(),
+            syms: Vec::new(),
         }
     }
 
@@ -3300,6 +3302,8 @@ size = 0
                 hash: Sha256([h; 32]),
             },
             block_count: 1,
+            sym: None,
+            sym_safe_token: None,
         }
     }
 

@@ -10,28 +10,30 @@
 //! - `lysed --state <S> --sock <S>/run/lysed.sock --trust-sock <S>/run/trust.sock
 //!     --backend local-guest --allow-local-guest-for-test --lyse-guest <lyse-guest>
 //!     --w-native <w-native> [--w-kuna <w-kuna> --kuna-bin <kuna>]
-//!     --workers 1 --max-live-vms 1 --disable-bg-t3`
+//!     --workers 1 --max-live-vms 1 --disable-bg-t3 --bg-t2`
 //!
 //! `lyse` always connects to `<LYSE_STATE>/run/lysed.sock`, so the sockets must
 //! live under the state directory. In hermetic mode the state directory itself
 //! is `/tmp/le-<8hex>`, which keeps `<S>/run/lysed.sock` at 31 bytes, far below
 //! macOS's 104-byte `sun_path` limit. Every child runs in its own process group
-//! (`CommandExt::process_group(0)`) killed safely via `/bin/kill -KILL -- -<pgid>`.
+//! (`CommandExt::process_group(0)`) killed with `/bin/sh`'s built-in `kill -KILL -- -<pgid>`.
 
 use std::collections::BTreeSet;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::rss::{apply_single_core_env, command_with_cpu_pin};
 use crate::util::{
-    Captured, Result, err, hex, is_executable, make_tree_writable, random_bytes, repo_root,
+    Captured, Result, err, hex, is_executable, make_tree_writable, random_bytes, repo_root, which,
 };
 
 /// Stack deployment mode recorded in `receipt.json`.
@@ -263,6 +265,84 @@ fn nix_store_sleigh_dir(store: &Path) -> Option<PathBuf> {
     found.pop().map(|(_, p)| p)
 }
 
+/// Locate `ld.lld`: explicit path, `$LYSE_LLD`, `ld.lld` on `PATH`, an `ld.lld`
+/// beside `clang` (or beside the unwrapped compiler a Nix `clang` wrapper script
+/// execs), then the newest `/nix/store/*-lld-<version>/bin/ld.lld`.
+/// An explicit path or `$LYSE_LLD` is returned as given, even if missing, so a
+/// wrong override fails loudly instead of silently picking another linker.
+pub fn discover_lld(explicit: Option<&Path>, clang: &Path) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    if let Some(p) = env::var_os("LYSE_LLD").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    which("ld.lld")
+        .or_else(|| sibling_lld(clang))
+        .or_else(|| nix_store_lld(Path::new("/nix/store")))
+}
+
+/// `ld.lld` in the directory of `clang`, of its resolved symlink target, or of a
+/// compiler named inside it when it is a wrapper script (`#!`).
+fn sibling_lld(clang: &Path) -> Option<PathBuf> {
+    let clang = if clang.components().count() == 1 {
+        which(&clang.to_string_lossy())?
+    } else {
+        clang.to_path_buf()
+    };
+    let name = clang.file_name()?.to_string_lossy().into_owned();
+    let mut compilers = vec![clang.clone()];
+    if let Ok(real) = fs::canonicalize(&clang) {
+        compilers.push(real);
+    }
+    for c in compilers.clone() {
+        let Ok(bytes) = fs::read(&c) else { continue };
+        if !bytes.starts_with(b"#!") {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let suffix = format!("/bin/{name}");
+        compilers.extend(
+            text.split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ';' | '='))
+                .filter(|t| t.starts_with('/') && t.ends_with(&suffix))
+                .map(PathBuf::from),
+        );
+    }
+    compilers
+        .iter()
+        .filter_map(|c| c.parent())
+        .map(|d| d.join("ld.lld"))
+        .find(|p| is_executable(p))
+}
+
+/// Newest `<store>/<hash>-lld-<version>/bin/ld.lld` (by numeric version, then hash).
+fn nix_store_lld(store: &Path) -> Option<PathBuf> {
+    let mut found: Vec<(Vec<u64>, String, PathBuf)> = fs::read_dir(store)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let (hash, rest) = name.split_once('-')?;
+            let version = rest.strip_prefix("lld-")?;
+            if version.ends_with(".drv") || !version.starts_with(|c: char| c.is_ascii_digit()) {
+                return None;
+            }
+            let bin = e.path().join("bin/ld.lld");
+            is_executable(&bin).then(|| (version_key(version), hash.to_string(), bin))
+        })
+        .collect();
+    found.sort();
+    found.pop().map(|(_, _, p)| p)
+}
+
+/// Numeric fields of a version string (`21.1.8` -> `[21, 1, 8]`), for ordering.
+fn version_key(v: &str) -> Vec<u64> {
+    v.split(|c: char| !c.is_ascii_digit())
+        .filter(|f| !f.is_empty())
+        .map(|f| f.parse().unwrap_or(0))
+        .collect()
+}
+
 /// Locate the optional `kuna` decompiler: `$LYSE_KUNA`, the standard target and
 /// `PATH` search, then the Zword evaluation build in
 /// `.work/zword-eval-vision/kuna-target/release/kuna`.
@@ -294,13 +374,23 @@ pub fn kill_process_group(pgid: u32) {
         .status();
 }
 
+/// How long the output pipes may stay open after the child exited normally before
+/// the process group is killed (a leaked descendant holding them would hang the join).
+const PIPE_GRACE: Duration = Duration::from_millis(200);
+
 /// Run a command in its own process group (`CommandExt::process_group(0)`) with
-/// hard wall-clock timeout and full process-group kill so orphaned descendants
-/// can never keep stdout/stderr pipes open.
+/// hard wall-clock timeout and process-group kill so orphaned descendants can
+/// never keep stdout/stderr pipes open.
+///
+/// `on_spawn` receives the child's PID right after spawn (for example to register
+/// it with an [`super::rss::RssSampler`]). After a normal exit the group is killed
+/// only if the pipes stay open past [`PIPE_GRACE`]; after a timeout or a signal it
+/// is always killed.
 pub fn run_capture_pg(
     cmd: &mut Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
+    on_spawn: Option<&(dyn Fn(u32) + Sync)>,
 ) -> Result<Captured> {
     cmd.process_group(0)
         .stdin(if stdin.is_some() {
@@ -315,6 +405,9 @@ pub fn run_capture_pg(
         .spawn()
         .map_err(|e| err(format!("cannot spawn {:?}: {e}", cmd.get_program())))?;
     let pgid = child.id();
+    if let Some(f) = on_spawn {
+        f(pgid);
+    }
 
     let writer = match (stdin, child.stdin.take()) {
         (Some(bytes), Some(mut pipe)) => {
@@ -326,18 +419,10 @@ pub fn run_capture_pg(
         }
         _ => None,
     };
-    let mut out_pipe = child.stdout.take().ok_or_else(|| err("no stdout pipe"))?;
-    let mut err_pipe = child.stderr.take().ok_or_else(|| err("no stderr pipe"))?;
-    let out_t = thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = out_pipe.read_to_end(&mut v);
-        v
-    });
-    let err_t = thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = err_pipe.read_to_end(&mut v);
-        v
-    });
+    let out_pipe = child.stdout.take().ok_or_else(|| err("no stdout pipe"))?;
+    let err_pipe = child.stderr.take().ok_or_else(|| err("no stderr pipe"))?;
+    let out_rx = read_pipe(out_pipe);
+    let err_rx = read_pipe(err_pipe);
 
     let mut timed_out = false;
     let status = loop {
@@ -349,16 +434,37 @@ pub fn run_capture_pg(
                 let _ = child.kill();
                 break child.wait().ok();
             }
-            None => thread::sleep(Duration::from_millis(5)),
+            None => thread::sleep(Duration::from_millis(1)),
         }
     };
-    // Ensure any stray members of the process group are gone before joining pipes.
-    kill_process_group(pgid);
+    // A normal exit (an exit code, not a signal) needs no group kill unless a
+    // leftover member keeps a pipe open.
+    let mut killed = timed_out || !status.is_some_and(|s| s.code().is_some());
+    if killed {
+        kill_process_group(pgid);
+    }
+    let mut collect = |rx: mpsc::Receiver<Vec<u8>>| -> Vec<u8> {
+        if !killed {
+            match rx.recv_timeout(PIPE_GRACE) {
+                Ok(v) => return v,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Vec::new(),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    kill_process_group(pgid);
+                    killed = true;
+                }
+            }
+        }
+        rx.recv().unwrap_or_default()
+    };
+    let stdout = collect(out_rx);
+    let stderr = collect(err_rx);
     if let Some(w) = writer {
+        // A leftover member may hold stdin open without reading it.
+        if !killed && !w.is_finished() {
+            kill_process_group(pgid);
+        }
         let _ = w.join();
     }
-    let stdout = out_t.join().unwrap_or_default();
-    let stderr = err_t.join().unwrap_or_default();
     Ok(Captured {
         status: if timed_out { None } else { status },
         stdout,
@@ -366,6 +472,17 @@ pub fn run_capture_pg(
         timed_out,
         elapsed: start.elapsed(),
     })
+}
+
+/// Read `pipe` to EOF on a thread; the bytes arrive on the returned channel.
+fn read_pipe(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = pipe.read_to_end(&mut v);
+        let _ = tx.send(v);
+    });
+    rx
 }
 
 /// Running live `lyse-trustd` + `lysed` stack.
@@ -439,6 +556,7 @@ impl LyseStack {
                 .arg(&trust_pub),
             None,
             Duration::from_secs(30),
+            None,
         )?;
         if !init_cap.ok() {
             cleanup(&state_dir);
@@ -502,35 +620,7 @@ impl LyseStack {
         // 3. Spawn lysed
         let (mut lysed_cmd, pinned_b) = command_with_cpu_pin(&cfg.lysed_bin, cfg.pinned_cpu);
         lysed_cmd
-            .arg("--state")
-            .arg(&state_dir)
-            .arg("--sock")
-            .arg(&lysed_sock)
-            .arg("--trust-sock")
-            .arg(&trust_sock)
-            .args(["--backend", "local-guest", "--allow-local-guest-for-test"])
-            .arg("--lyse-guest")
-            .arg(&cfg.lyse_guest_bin)
-            .arg("--w-native")
-            .arg(&cfg.w_native_bin);
-        if let (Some(wk), Some(kb)) = (&cfg.w_kuna_bin, &cfg.kuna_bin) {
-            // lysed hands w-kuna only `--sample`; w-kuna would then fall back to
-            // /usr/bin/kuna, so bind the discovered kuna through a wrapper.
-            match write_w_kuna_wrapper(&state_dir, wk, kb) {
-                Ok(wrap) => {
-                    lysed_cmd.arg("--w-kuna").arg(wrap);
-                }
-                Err(e) => {
-                    kill_process_group(trustd.id());
-                    let _ = trustd.kill();
-                    let _ = trustd.wait();
-                    cleanup(&state_dir);
-                    return Err(e);
-                }
-            }
-        }
-        lysed_cmd
-            .args(["--workers", "1", "--max-live-vms", "1", "--disable-bg-t3"])
+            .args(lysed_args(&cfg, &state_dir, &lysed_sock, &trust_sock))
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -583,7 +673,7 @@ impl LyseStack {
             .env("LYSE_STATE", &self.cfg.state_dir)
             .env("LYSE_SOCK", &self.lysed_sock)
             .env("LYSE_TRUST_PUB", &self.trust_pub);
-        let cap = run_capture_pg(&mut cmd, None, timeout + Duration::from_secs(5))?;
+        let cap = run_capture_pg(&mut cmd, None, timeout + Duration::from_secs(5), None)?;
         let open_ms = t0.elapsed().as_millis() as u64;
         if cap.timed_out {
             return Err(err(format!("lyse open timed out after {secs}s")));
@@ -649,7 +739,7 @@ impl LyseStack {
             .env("LYSE_SOCK", &self.lysed_sock)
             .env("LYSE_TRUST_PUB", &self.trust_pub)
             .env("LYSE_WS", to_ws);
-        run_capture_pg(&mut cmd, None, timeout)
+        run_capture_pg(&mut cmd, None, timeout, None)
     }
 
     /// True when both `lyse-trustd` and `lysed` are still alive.
@@ -706,21 +796,47 @@ impl Drop for LyseStack {
 /// macOS `sun_path` capacity (Linux allows 108); paths must be shorter.
 const SUN_PATH_MAX: usize = 104;
 
-/// Write `<state>/w-kuna.sh`, which runs `w-kuna --kuna-bin <kuna> "$@"`.
-fn write_w_kuna_wrapper(state: &Path, w_kuna: &Path, kuna: &Path) -> Result<PathBuf> {
-    let path = state.join("w-kuna.sh");
-    let body = format!(
-        "#!/bin/sh\nexec {} --kuna-bin {} \"$@\"\n",
-        shell_quote(&w_kuna.to_string_lossy()),
-        shell_quote(&kuna.to_string_lossy())
+/// `lysed` arguments for the eval stack.
+///
+/// `kuna` is bound with `--kuna-bin` (forwarded to `w-kuna`), so no shell wrapper
+/// is exec'd per decompile. `--bg-t2` warms T2 pseudocode for the top app
+/// functions in the background after open; `lyse open --wait` does not wait for it.
+fn lysed_args(
+    cfg: &StackConfig,
+    state_dir: &Path,
+    lysed_sock: &Path,
+    trust_sock: &Path,
+) -> Vec<OsString> {
+    let mut a: Vec<OsString> = vec![
+        "--state".into(),
+        state_dir.into(),
+        "--sock".into(),
+        lysed_sock.into(),
+        "--trust-sock".into(),
+        trust_sock.into(),
+        "--backend".into(),
+        "local-guest".into(),
+        "--allow-local-guest-for-test".into(),
+        "--lyse-guest".into(),
+        cfg.lyse_guest_bin.clone().into(),
+        "--w-native".into(),
+        cfg.w_native_bin.clone().into(),
+    ];
+    if let (Some(wk), Some(kb)) = (&cfg.w_kuna_bin, &cfg.kuna_bin) {
+        a.extend(["--w-kuna".into(), wk.into(), "--kuna-bin".into(), kb.into()]);
+    }
+    a.extend(
+        [
+            "--workers",
+            "1",
+            "--max-live-vms",
+            "1",
+            "--disable-bg-t3",
+            "--bg-t2",
+        ]
+        .map(OsString::from),
     );
-    fs::write(&path, body)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-    Ok(path)
-}
-
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+    a
 }
 
 /// Create a fresh `/tmp/le-<8hex>` state directory with mode `0700`.
@@ -758,7 +874,7 @@ fn wait_for_socket(sock: &Path, child: &mut Child, label: &str, deadline: Durati
                 err_text.trim()
             )));
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(1));
     }
     Err(err(format!(
         "{label} did not create {} within {} ms",
@@ -786,22 +902,54 @@ mod tests {
         assert!(len < SUN_PATH_MAX);
     }
 
+    fn test_cfg(w_kuna: Option<&str>, kuna: Option<&str>) -> StackConfig {
+        StackConfig {
+            mode: TrustMode::Hermetic,
+            state_dir: PathBuf::from("/tmp/le-x"),
+            lyse_bin: PathBuf::from("/b/lyse"),
+            lyse_shim_bin: None,
+            lyse_trust_bin: PathBuf::from("/b/lyse-trust"),
+            lyse_trustd_bin: PathBuf::from("/b/lyse-trustd"),
+            lysed_bin: PathBuf::from("/b/lysed"),
+            lyse_guest_bin: PathBuf::from("/b/lyse-guest"),
+            w_native_bin: PathBuf::from("/b/w-native"),
+            w_verify_bin: PathBuf::from("/b/w-verify"),
+            w_kuna_bin: w_kuna.map(PathBuf::from),
+            kuna_bin: kuna.map(PathBuf::from),
+            lyse_jail_bin: None,
+            sleigh_dir: PathBuf::from("/s"),
+            pinned_cpu: None,
+            keep_state: false,
+        }
+    }
+
+    fn args_of(cfg: &StackConfig) -> Vec<String> {
+        lysed_args(
+            cfg,
+            Path::new("/tmp/le-x"),
+            Path::new("/tmp/le-x/run/lysed.sock"),
+            Path::new("/tmp/le-x/run/trust.sock"),
+        )
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
+    }
+
     #[test]
-    fn w_kuna_wrapper_binds_kuna_bin_and_forwards_args() {
-        let tmp = crate::util::TempDir::new("w-kuna-wrap").unwrap();
-        let fake_w_kuna = tmp.path().join("fake-w-kuna.sh");
-        fs::write(&fake_w_kuna, "#!/bin/sh\nprintf '%s\\n' \"$*\"\n").unwrap();
-        fs::set_permissions(&fake_w_kuna, fs::Permissions::from_mode(0o700)).unwrap();
-        let wrap =
-            write_w_kuna_wrapper(tmp.path(), &fake_w_kuna, Path::new("/opt/it's/kuna")).unwrap();
-        let out = Command::new(&wrap)
-            .args(["--sample", "/x y"])
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            "--kuna-bin /opt/it's/kuna --sample /x y\n"
-        );
+    fn lysed_args_bind_kuna_directly_and_warm_t2() {
+        let a = args_of(&test_cfg(Some("/b/w-kuna"), Some("/opt/it's/kuna")));
+        let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
+        assert_eq!(a[pos("--w-kuna") + 1], "/b/w-kuna");
+        assert_eq!(a[pos("--kuna-bin") + 1], "/opt/it's/kuna");
+        assert_eq!(a[pos("--state") + 1], "/tmp/le-x");
+        assert_eq!(a[pos("--sock") + 1], "/tmp/le-x/run/lysed.sock");
+        assert!(a.iter().any(|x| x == "--bg-t2"));
+        assert!(a.iter().any(|x| x == "--disable-bg-t3"));
+        assert!(!a.iter().any(|x| x.ends_with(".sh")), "{a:?}");
+
+        // Without a kuna binary, w-kuna is not configured at all.
+        let a = args_of(&test_cfg(Some("/b/w-kuna"), None));
+        assert!(!a.iter().any(|x| x == "--w-kuna" || x == "--kuna-bin"));
     }
 
     #[test]
@@ -823,6 +971,62 @@ mod tests {
         assert_eq!(nix_store_sleigh_dir(&store.join("missing")), None);
     }
 
+    #[test]
+    fn nix_store_lld_picks_newest_version_with_a_binary() {
+        let tmp = crate::util::TempDir::new("lld-discovery").unwrap();
+        let store = tmp.path();
+        let mk = |name: &str, bin: bool| {
+            let d = store.join(name).join("bin");
+            fs::create_dir_all(&d).unwrap();
+            if bin {
+                let p = d.join("ld.lld");
+                fs::write(&p, "").unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        mk("aaaa-lld-9.0.1", true);
+        mk("bbbb-lld-21.1.8", true);
+        mk("cccc-lld-22.1.8-lib", false);
+        mk("dddd-lld-30.0.0.drv", true);
+        mk("eeee-lldb-40.0", true);
+        assert_eq!(
+            nix_store_lld(store),
+            Some(store.join("bbbb-lld-21.1.8/bin/ld.lld"))
+        );
+        assert_eq!(nix_store_lld(&store.join("missing")), None);
+    }
+
+    #[test]
+    fn sibling_lld_follows_a_wrapper_script_to_the_unwrapped_compiler() {
+        let tmp = crate::util::TempDir::new("lld-sibling").unwrap();
+        let wrap = tmp.path().join("wrapper/bin");
+        let real = tmp.path().join("clang-21/bin");
+        fs::create_dir_all(&wrap).unwrap();
+        fs::create_dir_all(&real).unwrap();
+        let exe = |p: &Path, body: &str| {
+            fs::write(p, body).unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        exe(&real.join("clang"), "");
+        exe(
+            &wrap.join("clang"),
+            &format!(
+                "#!/bin/sh\nexec \"{}\" \"$@\"\n",
+                real.join("clang").display()
+            ),
+        );
+        assert_eq!(sibling_lld(&wrap.join("clang")), None);
+        exe(&real.join("ld.lld"), "");
+        assert_eq!(sibling_lld(&wrap.join("clang")), Some(real.join("ld.lld")));
+        exe(&wrap.join("ld.lld"), "");
+        assert_eq!(sibling_lld(&wrap.join("clang")), Some(wrap.join("ld.lld")));
+        // An explicit path always wins, as given.
+        assert_eq!(
+            discover_lld(Some(Path::new("/x/ld.lld")), &wrap.join("clang")),
+            Some(PathBuf::from("/x/ld.lld"))
+        );
+    }
+
     /// Run the stack's `lyse` CLI the way the `lyse` arm does (env from [`LyseStack::env_vars`]).
     fn lyse(st: &LyseStack, ws: &str, args: &[&str]) -> (bool, String, String) {
         let mut cmd = Command::new(&st.cfg.lyse_bin);
@@ -830,7 +1034,7 @@ mod tests {
         for (k, v) in st.env_vars(Some(ws)) {
             cmd.env(k, v);
         }
-        let cap = run_capture_pg(&mut cmd, None, Duration::from_secs(180)).unwrap();
+        let cap = run_capture_pg(&mut cmd, None, Duration::from_secs(180), None).unwrap();
         (
             cap.ok(),
             String::from_utf8_lossy(&cap.stdout).into_owned(),
@@ -932,6 +1136,7 @@ mod tests {
             Command::new("/bin/sh").args(["-c", "(sleep 30) & wait"]),
             None,
             Duration::from_millis(120),
+            None,
         )
         .unwrap();
         assert!(cap.timed_out);
@@ -940,5 +1145,43 @@ mod tests {
             "hung waiting on leaked pipe: {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn run_capture_pg_reports_spawn_and_reaps_a_leaked_pipe_holder_after_normal_exit() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let seen = AtomicU32::new(0);
+        let record = |pid: u32| seen.store(pid, Ordering::SeqCst);
+        // The shell exits 0 at once while a background sleeper keeps stdout open.
+        let t0 = Instant::now();
+        let cap = run_capture_pg(
+            Command::new("/bin/sh").args(["-c", "echo hi; (sleep 30) & exit 0"]),
+            None,
+            Duration::from_secs(20),
+            Some(&record),
+        )
+        .unwrap();
+        assert!(!cap.timed_out);
+        assert!(cap.ok());
+        assert_eq!(String::from_utf8_lossy(&cap.stdout), "hi\n");
+        assert_ne!(seen.load(Ordering::SeqCst), 0);
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "hung on a leaked pipe: {:?}",
+            t0.elapsed()
+        );
+
+        // A clean exit returns without waiting for the grace period.
+        let t0 = Instant::now();
+        let cap = run_capture_pg(
+            Command::new("/bin/sh").args(["-c", "cat; echo done >&2"]),
+            Some(b"in"),
+            Duration::from_secs(20),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cap.stdout, b"in");
+        assert_eq!(cap.stderr, b"done\n");
+        assert!(t0.elapsed() < PIPE_GRACE * 5, "{:?}", t0.elapsed());
     }
 }

@@ -14,7 +14,8 @@ use lyse_proto::wire::{DaemonRequest, DaemonResponse};
 use crate::attest::TrustVerifier;
 use crate::daemon::send_request;
 use crate::db::{
-    WorkspaceSnapshot, load_all_signed_checks, load_job_from_snapshot, open_immutable_ro,
+    TriageSummary, WorkspaceSnapshot, load_all_signed_checks, load_job_from_snapshot,
+    open_immutable_ro,
 };
 use crate::env::LyseEnv;
 use crate::error::CliError;
@@ -31,6 +32,9 @@ pub fn execute(
         .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
     {
         match arg {
+            Short('h') | Long("help") => {
+                return crate::cmds::print_verb_help("usage: lyse status [job_id] [--verify]");
+            }
             Long("ws") => {
                 let v = parser
                     .value()
@@ -133,24 +137,16 @@ fn status_job(env: &LyseEnv, job_id: JobId) -> Result<ExitCode, CliError> {
 
 fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
     let snap = WorkspaceSnapshot::open(env)?;
+    let triage = snap.load_triage_summary()?;
     let mut out = io::stdout().lock();
 
     writeln!(out, "workspace={}", snap.slice_sha256).map_err(io_err)?;
     writeln!(out, "gen={}", snap.manifest.generation).map_err(io_err)?;
     writeln!(out, "claims_seq={}", snap.manifest.claims_seq).map_err(io_err)?;
     writeln!(out, "tier={}", snap.manifest.tier).map_err(io_err)?;
-    writeln!(
-        out,
-        "coverage: pseudocode={}/{} asm={}/{} lib_filtered={}",
-        snap.manifest.pseudocode_fns,
-        snap.manifest.app_fns,
-        snap.manifest.asm_fns,
-        snap.manifest.app_fns,
-        snap.manifest.lib_fns
-    )
-    .map_err(io_err)?;
 
-    // Capability matrix summary from `pub/caps.tsv` (§8.1, INV-CAP-1).
+    // Capability matrix summary from `pub/caps.tsv` (§8.1, INV-CAP-1). Degraded cells
+    // are listed only for this workspace's target format when `meta.format` is known.
     let caps_path = env.caps_tsv();
     if caps_path.is_file() {
         let caps_text = fs::read_to_string(&caps_path).map_err(|_| {
@@ -163,6 +159,7 @@ fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
             CliError::integrity(format!("E_INTEGRITY_FAILURE: invalid pub/caps.tsv: {e}"))
         })?;
         let host = current_host_os_isa();
+        let format = triage.format.as_deref();
         let mut supported = 0usize;
         let mut degraded = 0usize;
         let mut unsupported = 0usize;
@@ -175,8 +172,10 @@ fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
                 SupportLevel::Supported => supported += 1,
                 SupportLevel::Degraded => {
                     degraded += 1;
-                    let rs: Vec<&str> = cell.reasons.iter().map(|r| r.as_str()).collect();
-                    degraded_notes.push(format!("{}:{}({})", k.target, k.op, rs.join(",")));
+                    if format.is_none_or(|f| f == k.target.as_str()) {
+                        let rs: Vec<&str> = cell.reasons.iter().map(|r| r.as_str()).collect();
+                        degraded_notes.push(format!("{}:{}({})", k.target, k.op, rs.join(",")));
+                    }
                 }
                 SupportLevel::Unsupported => unsupported += 1,
             }
@@ -190,6 +189,8 @@ fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
             writeln!(out, "caps_degraded={}", degraded_notes.join(" ")).map_err(io_err)?;
         }
     }
+
+    write_triage(&triage, &mut out)?;
 
     // §3.2: `--verify` checks Ed25519 signatures of workspace attestations against `trust.pub`.
     if verify {
@@ -215,10 +216,65 @@ fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
         writeln!(out, "attestations_verified={verified_count}").map_err(io_err)?;
     }
 
-    // INV-OUT-2 exact coverage footer.
+    // INV-OUT-2 exact coverage footer (also carries the coverage counts).
     writeln!(out, "{}", snap.manifest.format_footer()).map_err(io_err)?;
     Ok(ExitCode::Success)
 }
+
+/// Compact triage block: only enums, numbers, VAs, and allowlisted safe tokens.
+fn write_triage<W: Write>(t: &TriageSummary, out: &mut W) -> Result<(), CliError> {
+    if let Some(f) = t.format.as_deref().filter(|f| is_closed_label(f)) {
+        writeln!(out, "format={f}").map_err(io_err)?;
+    }
+    if !t.counts.is_empty() {
+        let parts: Vec<String> = t.counts.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        writeln!(out, "counts: {}", parts.join(" ")).map_err(io_err)?;
+    }
+    for f in &t.top_fns {
+        let mut line = format!("top_fn 0x{:x} sz={}", f.va, f.size);
+        if let Some(b) = f.blocks {
+            line.push_str(&format!(" blk={b}"));
+        }
+        line.push_str(&format!(
+            " in={} out={} strs={} sym={}",
+            f.in_deg,
+            f.out_deg,
+            f.strs,
+            u8::from(f.sym_present)
+        ));
+        writeln!(out, "{line}").map_err(io_err)?;
+    }
+    if !t.safe_imports.is_empty() {
+        let parts: Vec<String> = t
+            .safe_imports
+            .iter()
+            .map(|(tok, n)| format!("{tok}={n}"))
+            .collect();
+        writeln!(
+            out,
+            "safe_imports({} of {}, callers): {}",
+            t.safe_imports.len(),
+            t.safe_imports_total,
+            parts.join(" ")
+        )
+        .map_err(io_err)?;
+    }
+    writeln!(out, "{SCHEMA_LINE}").map_err(io_err)?;
+    writeln!(out, "{TIPS_LINE}").map_err(io_err)?;
+    Ok(())
+}
+
+/// `meta.format` values are closed enum labels such as `elf-x86_64`.
+fn is_closed_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+const SCHEMA_LINE: &str = "schema: fn(entry_va,size,name,lib,n_blocks,sym) call(caller_va,site_va,callee_va) xref(from_va,to_va,fn_va,kind) str(va,len,enc,handle) imp(slot_va,stub_va,handle,safe_token) sym(handle,va,safe_token) seg(va,size,perm,kind) claims.claim(id,entry_va,kind,value,tier,rev,retracted) claims.\"check\"(claim_id,mode,verdict,att_id)";
+
+const TIPS_LINE: &str = "tips: lyse view 0xA 0xB --c --wait | lyse view idx/functions.tsv --app-only --sort centrality | lyse view idx/strings.tsv --match <s> | lyse q '<sql>' --header --hex | lyse claim impl 0xVA --file f.c --check equiv";
 
 fn current_host_os_isa() -> Option<HostOsIsa> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

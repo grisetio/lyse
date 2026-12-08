@@ -1064,9 +1064,27 @@ pub fn git_status_info(root: &Path) -> (String, bool) {
     )
     .ok()
     .filter(|c| c.ok())
-    .is_some_and(|c| !String::from_utf8_lossy(&c.stdout).trim().is_empty());
+    .is_some_and(|c| porcelain_is_dirty(&String::from_utf8_lossy(&c.stdout)));
 
     (commit, dirty)
+}
+
+/// Append-only holdout run log that every holdout run writes; it never makes the
+/// tree dirty for the purpose of a run receipt.
+pub const HOLDOUT_RUNS_LOG: &str = "tests/eval/holdout-runs.log";
+
+/// `true` when `git status --porcelain` output names any path other than
+/// [`HOLDOUT_RUNS_LOG`]. Porcelain v1 paths are relative to the repository root.
+fn porcelain_is_dirty(porcelain: &str) -> bool {
+    porcelain.lines().any(|line| {
+        let Some(path) = line.get(3..) else {
+            return !line.trim().is_empty();
+        };
+        // A rename reads `<orig> -> <path>` and touches both; a path with special
+        // bytes is quoted.
+        path.split(" -> ")
+            .any(|p| p.trim().trim_matches('"') != HOLDOUT_RUNS_LOG)
+    })
 }
 
 /// Enforce 3-tier split rules before executing any attempt.
@@ -1738,5 +1756,21 @@ expected = ""
             compute_binaries_commitment(suite_path.parent().unwrap()).unwrap(),
             "9e9d8e78ab11c42c21b322e07ecb03807301e88db14c1abb4daa68b506dc7a5b"
         );
+    }
+
+    #[test]
+    fn holdout_runs_log_alone_is_not_dirty() {
+        assert!(!porcelain_is_dirty(""));
+        assert!(!porcelain_is_dirty(" M tests/eval/holdout-runs.log\n"));
+        assert!(!porcelain_is_dirty("?? tests/eval/holdout-runs.log\n"));
+        assert!(porcelain_is_dirty(
+            " M tests/eval/holdout-runs.log\n M crates/lyse-bench/src/eval/suite.rs\n"
+        ));
+        assert!(porcelain_is_dirty("?? tests/eval/holdout-runs.log.bak\n"));
+        assert!(porcelain_is_dirty(" M tests/eval/holdout.lock\n"));
+        assert!(porcelain_is_dirty("R  a.txt -> tests/eval/x.log\n"));
+        assert!(porcelain_is_dirty(
+            "R  old.log -> tests/eval/holdout-runs.log\n"
+        ));
     }
 }

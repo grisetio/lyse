@@ -56,6 +56,11 @@ OPTIONS:
   --w-ghidra <path>                Optional path to w-ghidra binary (local-guest backend)
   --w-dex <path>                   Optional path to w-dex binary (local-guest backend)
   --w-apple <path>                 Optional path to w-apple binary (local-guest backend)
+  --w-native-arg <arg>             Extra w-native argument (local-guest backend, repeatable)
+  --w-kuna-arg <arg>               Extra w-kuna argument (local-guest backend, repeatable)
+  --w-ghidra-arg <arg>             Extra w-ghidra argument (local-guest backend, repeatable)
+  --kuna-bin <path>                Pinned kuna CLI for w-kuna (same as --w-kuna-arg --kuna-bin
+                                   --w-kuna-arg <path>; local-guest backend)
   --max-live-vms <n>               Maximum concurrent Zone 2A VMs/sessions (default: 4)
   --vm-idle-secs <n>               Idle eviction timeout in seconds (default: 300)
   --workers <n>                    Daemon worker thread count (default: 4)
@@ -63,6 +68,7 @@ OPTIONS:
   --jobs-publish-ms <n>            jobs.db snapshot rate-limit interval in ms (default: 50)
   --facts-publish-ms <n>           facts.db snapshot rate-limit interval in ms (default: 250)
   --disable-bg-t3                  Disable background T3 decompilation queueing
+  --bg-t2                          Warm T2 pseudocode for the top 48 app functions after open
   -h, --help                       Show this help
   -V, --version                    Show version
 ";
@@ -95,6 +101,7 @@ OPTIONS:
   --jobs-publish-ms <n>      jobs.db snapshot rate-limit interval in ms (default: 50)
   --facts-publish-ms <n>     facts.db snapshot rate-limit interval in ms (default: 250)
   --disable-bg-t3            Disable background T3 decompilation queueing
+  --bg-t2                    Warm T2 pseudocode for the top 48 app functions after open
   -h, --help                 Show this help
   -V, --version              Show version
 ";
@@ -135,6 +142,12 @@ fn run() -> Result<(), (u8, String)> {
     let mut w_dex_bin: Option<PathBuf> = None;
     #[cfg(any(debug_assertions, feature = "local-guest-test"))]
     let mut w_apple_bin: Option<PathBuf> = None;
+    #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+    let mut w_native_args: Vec<std::ffi::OsString> = Vec::new();
+    #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+    let mut w_kuna_args: Vec<std::ffi::OsString> = Vec::new();
+    #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+    let mut w_ghidra_args: Vec<std::ffi::OsString> = Vec::new();
     let mut max_live_vms: usize = 4;
     let mut vm_idle_secs: u64 = 300;
     let mut workers: usize = 4;
@@ -142,6 +155,7 @@ fn run() -> Result<(), (u8, String)> {
     let mut jobs_publish_ms: u64 = 50;
     let mut facts_publish_ms: u64 = 250;
     let mut disable_bg_t3 = false;
+    let mut bg_t2 = false;
 
     let mut parser = lexopt::Parser::from_env();
     while let Some(arg) = parser.next().map_err(|e| (2u8, e.to_string()))? {
@@ -190,6 +204,18 @@ fn run() -> Result<(), (u8, String)> {
             Long("w-dex") => w_dex_bin = Some(PathBuf::from(val(&mut parser)?)),
             #[cfg(any(debug_assertions, feature = "local-guest-test"))]
             Long("w-apple") => w_apple_bin = Some(PathBuf::from(val(&mut parser)?)),
+            #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+            Long("w-native-arg") => w_native_args.push(val(&mut parser)?),
+            #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+            Long("w-kuna-arg") => w_kuna_args.push(val(&mut parser)?),
+            #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+            Long("w-ghidra-arg") => w_ghidra_args.push(val(&mut parser)?),
+            #[cfg(any(debug_assertions, feature = "local-guest-test"))]
+            Long("kuna-bin") => {
+                let path = val(&mut parser)?;
+                w_kuna_args.push("--kuna-bin".into());
+                w_kuna_args.push(path);
+            }
             Long("max-live-vms") => max_live_vms = val_parse(&mut parser)?,
             Long("vm-idle-secs") => vm_idle_secs = val_parse(&mut parser)?,
             Long("workers") => workers = val_parse(&mut parser)?,
@@ -197,6 +223,7 @@ fn run() -> Result<(), (u8, String)> {
             Long("jobs-publish-ms") => jobs_publish_ms = val_parse(&mut parser)?,
             Long("facts-publish-ms") => facts_publish_ms = val_parse(&mut parser)?,
             Long("disable-bg-t3") => disable_bg_t3 = true,
+            Long("bg-t2") => bg_t2 = true,
             _ => return Err((2, format!("unexpected argument: {}", arg.unexpected()))),
         }
     }
@@ -213,6 +240,7 @@ fn run() -> Result<(), (u8, String)> {
     cfg.jobs_publish_interval = Duration::from_millis(jobs_publish_ms);
     cfg.facts_publish_interval = Duration::from_millis(facts_publish_ms);
     cfg.enable_background_t3 = !disable_bg_t3;
+    cfg.bg_t2 = bg_t2;
 
     let sock_dir = state_dir.join("daemon").join("vm-sock");
 
@@ -241,6 +269,9 @@ fn run() -> Result<(), (u8, String)> {
             lcfg.w_ghidra_bin = w_ghidra_bin;
             lcfg.w_dex_bin = w_dex_bin;
             lcfg.w_apple_bin = w_apple_bin;
+            lcfg.w_native_args = w_native_args;
+            lcfg.w_kuna_args = w_kuna_args;
+            lcfg.w_ghidra_args = w_ghidra_args;
             lcfg.max_live_vms = max_live_vms.max(1);
             lcfg.idle_timeout = Duration::from_secs(vm_idle_secs);
             Arc::new(LocalGuestZone2A::new(lcfg).map_err(|e| (1, e.to_string()))?)

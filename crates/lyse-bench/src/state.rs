@@ -26,7 +26,7 @@ CREATE TABLE seg(va INTEGER PRIMARY KEY, size INTEGER, file_off INTEGER, file_si
                  perm TEXT, kind TEXT, slice_off INTEGER, name TEXT);
 CREATE TABLE fn(entry_va INTEGER PRIMARY KEY, size INTEGER, name TEXT, lib INTEGER,
                 n_blocks INTEGER, fn_hash_ver INTEGER, fn_hash BLOB,
-                c_need_gen INTEGER, asm_need_gen INTEGER, engine TEXT);
+                c_need_gen INTEGER, asm_need_gen INTEGER, engine TEXT, sym TEXT);
 CREATE INDEX fn_lib ON fn(lib, entry_va);
 CREATE TABLE call(caller_va INTEGER, site_va INTEGER, callee_va INTEGER, kind TEXT);
 CREATE INDEX call_callee ON call(callee_va, site_va);
@@ -39,6 +39,9 @@ CREATE INDEX str_handle ON str(handle);
 CREATE TABLE imp(slot_va INTEGER PRIMARY KEY, stub_va INTEGER, lib TEXT, sym TEXT,
                  ordinal INTEGER, file_off INTEGER, len INTEGER);
 CREATE INDEX imp_sym ON imp(sym);
+CREATE TABLE sym(handle TEXT PRIMARY KEY, va INTEGER, file_off INTEGER, byte_len INTEGER,
+                 safe_token TEXT);
+CREATE INDEX sym_va ON sym(va);
 CREATE TABLE type(id INTEGER PRIMARY KEY, kind TEXT, size INTEGER, name TEXT);
 CREATE INDEX type_name ON type(name);
 ";

@@ -17,3 +17,5 @@ pub mod manifest;
 pub mod scm;
 pub mod token;
 pub mod wire;
+
+pub use wire::SymRecord;

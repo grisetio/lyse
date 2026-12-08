@@ -43,9 +43,10 @@ use lyse_proto::manifest::{FnFileHeader, FnRenderKind, Manifest, RenderEngine};
 use lyse_proto::scm::send_with_fd;
 use lyse_proto::token::{Keyword, Layout, Punct, Radix, Token, lookup_mnemonic};
 use lyse_proto::wire::{
-    CallKind, CallRecord, DaemonRequest, DaemonResponse, ErrorCode, FnRecord, FnTokenStream,
-    ImpRecord, MAX_FRAME_LEN, SegKind, SegRecord, SliceRecord, StrRecord, T0T1Facts, TypedError,
-    WireCodec, WorkerRequest, WorkerResponse, XrefKind, XrefRecord, read_frame, write_frame,
+    CallKind, CallRecord, DaemonRequest, DaemonResponse, DecompileBatchEntry, ErrorCode, FnRecord,
+    FnTokenStream, ImpRecord, MAX_FRAME_LEN, SegKind, SegRecord, SliceRecord, StrRecord, SymRecord,
+    T0T1Facts, TypedError, WireCodec, WorkerRequest, WorkerResponse, XrefKind, XrefRecord,
+    read_frame, write_frame,
 };
 use rusqlite::{Connection, params};
 
@@ -256,6 +257,8 @@ fn synthetic_t0_t1_facts(base_va: u64) -> T0T1Facts {
                     hash: Sha256::digest(&f1.to_le_bytes()),
                 },
                 block_count: 2,
+                sym: None,
+                sym_safe_token: None,
             },
             FnRecord {
                 entry_va: f2,
@@ -267,6 +270,8 @@ fn synthetic_t0_t1_facts(base_va: u64) -> T0T1Facts {
                     hash: Sha256::digest(&f2.to_le_bytes()),
                 },
                 block_count: 3,
+                sym: None,
+                sym_safe_token: None,
             },
             FnRecord {
                 entry_va: f3_lib,
@@ -278,6 +283,8 @@ fn synthetic_t0_t1_facts(base_va: u64) -> T0T1Facts {
                     hash: Sha256::digest(&f3_lib.to_le_bytes()),
                 },
                 block_count: 1,
+                sym: None,
+                sym_safe_token: None,
             },
         ],
         calls: vec![
@@ -307,7 +314,11 @@ fn synthetic_t0_t1_facts(base_va: u64) -> T0T1Facts {
             handle: sym_handle,
             va: imp_va,
             safe_token: Some(29), // printf
+            stub_va: None,
+            file_off: 0,
+            byte_len: 0,
         }],
+        syms: Vec::new(),
         asm_streams: vec![
             FnTokenStream {
                 entry_va: f1,
@@ -357,6 +368,8 @@ struct MockZone2A {
     decomp_gate: Option<Arc<Gate>>,
     decomp_calls: AtomicUsize,
     t3_calls: Mutex<Vec<u64>>,
+    /// Entry VAs of every `DecompileT2Batch` request, in arrival order.
+    batch_calls: Mutex<Vec<Vec<u64>>>,
     /// Maps `binary_sha256 -> (session_id, observed sample paths)` to prove `INV-2A-1`.
     sessions: Mutex<HashMap<BinarySha256, (usize, Vec<PathBuf>)>>,
     next_session_id: AtomicUsize,
@@ -369,6 +382,7 @@ impl MockZone2A {
             decomp_gate: None,
             decomp_calls: AtomicUsize::new(0),
             t3_calls: Mutex::new(Vec::new()),
+            batch_calls: Mutex::new(Vec::new()),
             sessions: Mutex::new(HashMap::new()),
             next_session_id: AtomicUsize::new(1),
         })
@@ -380,6 +394,7 @@ impl MockZone2A {
             decomp_gate: Some(gate),
             decomp_calls: AtomicUsize::new(0),
             t3_calls: Mutex::new(Vec::new()),
+            batch_calls: Mutex::new(Vec::new()),
             sessions: Mutex::new(HashMap::new()),
             next_session_id: AtomicUsize::new(1),
         })
@@ -432,6 +447,20 @@ impl Zone2ATransport for MockZone2A {
                     entry_va: *entry_va,
                     engine: RenderEngine::Kuna,
                     tokens: sample_c_tokens(*entry_va),
+                })
+            }
+            WorkerRequest::DecompileT2Batch { entry_vas, .. } => {
+                self.batch_calls.lock().unwrap().push(entry_vas.clone());
+                Ok(WorkerResponse::DecompileBatchResult {
+                    engine: RenderEngine::Kuna,
+                    results: entry_vas
+                        .iter()
+                        .map(|&va| DecompileBatchEntry {
+                            entry_va: va,
+                            tokens: sample_c_tokens(va),
+                            diags: Vec::new(),
+                        })
+                        .collect(),
                 })
             }
             WorkerRequest::DecompileT3 { entry_va, .. } => {
@@ -2614,4 +2643,583 @@ fn s19_corrupt_claims_db_fails_view_miss_instead_of_publishing_empty_overlay() {
     );
 
     daemon.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2 W2-HostCore: `sym` table, `imp.stub_va`, enriched `idx/`, batched T2,
+// `WaitJob`, background T2 warm-up, and socket bind order
+// ---------------------------------------------------------------------------
+
+/// [`synthetic_t0_t1_facts`] plus a named `main` (f2), a PLT stub for `printf`, a direct
+/// call from f1 into that stub, and two `sym` records.
+fn w2_facts(base_va: u64) -> T0T1Facts {
+    let mut f = synthetic_t0_t1_facts(base_va);
+    let f1 = base_va;
+    let f2 = base_va + 0x100;
+    let stub_va = base_va + 0x3000;
+    let main_sym = Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::FileOff(0x3100), b"main");
+    let printf_sym = Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::FileOff(0x3105), b"printf");
+    f.fns[1].sym = Some(main_sym);
+    f.fns[1].sym_safe_token = lyse_proto::token::lookup_safe_token("main");
+    f.imps[0].safe_token = lyse_proto::token::lookup_safe_token("printf");
+    f.imps[0].stub_va = Some(stub_va);
+    f.imps[0].file_off = 0x3105;
+    f.imps[0].byte_len = 6;
+    f.calls.push(CallRecord {
+        from_va: f1 + 0x10,
+        to_va: stub_va,
+        kind: CallKind::Direct,
+    });
+    f.syms = vec![
+        SymRecord {
+            handle: main_sym,
+            va: Some(f2),
+            file_off: 0x3100,
+            byte_len: 4,
+            safe_token: lyse_proto::token::lookup_safe_token("main"),
+        },
+        SymRecord {
+            handle: printf_sym,
+            va: None,
+            file_off: 0x3105,
+            byte_len: 6,
+            safe_token: lyse_proto::token::lookup_safe_token("printf"),
+        },
+    ];
+    f
+}
+
+fn idx_row<'a>(text: &'a str, first_cell: &str) -> Vec<&'a str> {
+    text.lines()
+        .find(|l| l.split('\t').next() == Some(first_cell))
+        .unwrap_or_else(|| panic!("no idx row starting with {first_cell}:\n{text}"))
+        .split('\t')
+        .collect()
+}
+
+#[test]
+fn w2_ingest_populates_sym_stub_and_enriched_idx_with_cached_publication() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = TempDir::new("w2-ingest");
+    let state = dir.path();
+    let base = 0x1000_4000u64;
+    let (f1, f2, f3) = (base, base + 0x100, base + 0x200);
+    let slice = SliceSha256::digest(b"w2-ingest-slice");
+
+    // A private `facts.db` from before `fn.sym` existed is migrated in place on open.
+    let private = state.join("daemon/ws").join(slice.to_string());
+    fs::create_dir_all(&private).unwrap();
+    Connection::open(private.join("facts.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE fn (entry_va INTEGER PRIMARY KEY, size INTEGER NOT NULL,
+                name TEXT NOT NULL, lib INTEGER NOT NULL DEFAULT 0,
+                n_blocks INTEGER NOT NULL DEFAULT 0, fn_hash_ver INTEGER NOT NULL DEFAULT 1,
+                fn_hash TEXT NOT NULL, fn_hash_alg TEXT NOT NULL, fn_content_hash TEXT NOT NULL,
+                c_need_gen INTEGER NOT NULL DEFAULT 1, asm_need_gen INTEGER NOT NULL DEFAULT 1,
+                engine TEXT NOT NULL);",
+        )
+        .unwrap();
+
+    let facts = w2_facts(base);
+    let mut ws = WorkspaceStore::open(state, slice, Duration::ZERO).unwrap();
+    let overlay = lyse_render::ClaimsOverlay::default();
+    let m1 = ws
+        .ingest_t0_t1_and_publish(
+            BinarySha256::digest(b"w2-ingest-bin"),
+            SliceId::Thin,
+            &facts,
+            &overlay,
+            0,
+            IsolationTier::MicrovmStrict,
+        )
+        .unwrap();
+
+    // facts.db: `fn.sym`, `fn.name` from the symbol safe token, `lib` untouched by it.
+    let pub_facts = ws.published_facts_path();
+    let conn = open_immutable_ro(&pub_facts).unwrap();
+    let fn_row = |va: u64| -> (String, i64, Option<String>) {
+        conn.query_row(
+            "SELECT name, lib, sym FROM fn WHERE entry_va = ?1",
+            params![va as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+    let main_handle = facts.syms[0].handle.to_string();
+    assert_eq!(fn_row(f1), (format!("sub_{f1:x}"), 0, None));
+    assert_eq!(fn_row(f2), ("main".into(), 0, Some(main_handle.clone())));
+    assert_eq!(fn_row(f3), ("malloc".into(), 1, None));
+
+    // `imp.stub_va`, `file_off`, `len`, `byte_len`.
+    let imp: (i64, i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT slot_va, stub_va, file_off, len, byte_len FROM imp",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        imp,
+        ((base + 0x9000) as i64, (base + 0x3000) as i64, 0x3105, 6, 6)
+    );
+
+    // `sym` table, written in the same generation.
+    let mut stmt = conn
+        .prepare("SELECT handle, va, file_off, byte_len, safe_token FROM sym ORDER BY file_off")
+        .unwrap();
+    type SymRow = (String, Option<i64>, i64, i64, Option<String>);
+    let syms: Vec<SymRow> = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        syms,
+        vec![
+            (
+                main_handle.clone(),
+                Some(f2 as i64),
+                0x3100,
+                4,
+                Some("main".into())
+            ),
+            (
+                facts.syms[1].handle.to_string(),
+                None,
+                0x3105,
+                6,
+                Some("printf".into())
+            ),
+        ]
+    );
+    let audited = WorkspaceStore::audit_published_text_cells(&pub_facts).unwrap();
+    assert!(audited > 10);
+    assert!(lyse_daemon::facts::validate_sym_handle_cell(&main_handle).is_ok());
+    assert!(
+        lyse_daemon::facts::validate_sym_handle_cell(&facts.strs[0].handle.to_string()).is_err()
+    );
+    assert!(lyse_daemon::facts::validate_sym_handle_cell("main").is_err());
+    drop(stmt);
+    drop(conn);
+
+    // idx/: enriched compact columns.
+    let idx = ws.idx_dir();
+    let read = |n: &str| fs::read_to_string(idx.join(n)).unwrap();
+    let functions = read("functions.tsv");
+    assert!(functions.starts_with(
+        "# entry_va\tsize\torigin\tname\tsym\tblocks\tin_deg\tout_deg\tstrs\tcontent_hash\n"
+    ));
+    let hash_prefix = |va: u64| {
+        format!(
+            "fnhash1:{}",
+            &Sha256::digest(&va.to_le_bytes()).to_hex()[..12]
+        )
+    };
+    assert_eq!(
+        idx_row(&functions, &format!("0x{f1:x}")),
+        [
+            &format!("0x{f1:x}") as &str,
+            "64",
+            "app",
+            &format!("sub_{f1:x}"),
+            "-",
+            "2",
+            "0",
+            "2",
+            "1",
+            &hash_prefix(f1),
+        ]
+    );
+    assert_eq!(
+        idx_row(&functions, &format!("0x{f2:x}")),
+        [
+            &format!("0x{f2:x}") as &str,
+            "96",
+            "app",
+            "main",
+            &main_handle,
+            "3",
+            "1",
+            "1",
+            "0",
+            &hash_prefix(f2),
+        ]
+    );
+    assert!(!functions.contains("lyse-fnhash-v1"));
+
+    // The PLT call renders as an import, not `direct sub_<stub>`.
+    let calls = read("calls.tsv");
+    let plt_rows: Vec<&str> = calls
+        .lines()
+        .filter(|l| l.contains(&format!("\t0x{:x}\t", f1 + 0x10)))
+        .collect();
+    assert_eq!(plt_rows.len(), 1, "{calls}");
+    assert!(plt_rows[0].ends_with("\timport\t-\tprintf"), "{calls}");
+    // Callers and direct callees use the same names as functions.tsv.
+    assert!(
+        calls.contains(&format!("\tdirect\t0x{f2:x}\tmain\n")),
+        "{calls}"
+    );
+    assert!(calls.contains(&format!("0x{f2:x}\tmain\t")), "{calls}");
+    assert!(
+        !calls.contains(&format!("sub_{:x}", base + 0x3000)),
+        "{calls}"
+    );
+
+    let imports = read("imports.tsv");
+    assert_eq!(
+        imports,
+        format!(
+            "# slot_va\tstub_va\tsym\tname\tcallers\n0x{:x}\t0x{:x}\t{}\tprintf\t2\n",
+            base + 0x9000,
+            base + 0x3000,
+            facts.imps[0].handle
+        )
+    );
+    let strings = read("strings.tsv");
+    assert_eq!(
+        strings,
+        format!(
+            "# handle\tlen\tencoding\txref_cnt\tfirst_fn\n{}\t5\tutf8\t1\t0x{f1:x}\n",
+            facts.strs[0].handle
+        )
+    );
+    let xrefs = read("xrefs.tsv");
+    assert_eq!(
+        xrefs,
+        format!(
+            "# from_va\tto_va\tfn_va\tkind\n0x{:x}\t0x{:x}\t0x{f1:x}\taddr\n",
+            f1 + 4,
+            base + 0x8000
+        )
+    );
+    for f in [
+        "functions.tsv",
+        "imports.tsv",
+        "strings.tsv",
+        "calls.tsv",
+        "xrefs.tsv",
+    ] {
+        let text = read(f);
+        for w in ["guess", "evidenced", "verified", "human", "hello"] {
+            assert!(!text.to_ascii_lowercase().contains(w), "{f} contains {w}");
+        }
+    }
+
+    // MANIFEST records every idx/ file exactly as published.
+    for (name, e) in &m1.idx_files {
+        assert_eq!(e.sha256, Sha256::digest(read(name).as_bytes()), "{name}");
+    }
+
+    // A generation with unchanged idx/ content rewrites no idx/ file.
+    let inodes = |ws: &WorkspaceStore| -> Vec<u64> {
+        lyse_render::IDX_FILE_NAMES
+            .iter()
+            .map(|n| fs::metadata(ws.idx_dir().join(n)).unwrap().ino())
+            .collect()
+    };
+    let before = inodes(&ws);
+    let m2 = ws
+        .sync_claims_seq_and_publish(&overlay, 0, IsolationTier::MicrovmStrict)
+        .unwrap();
+    assert_eq!(m2.generation, m1.generation + 1);
+    assert_eq!(inodes(&ws), before);
+    let on_disk = Manifest::parse(&fs::read_to_string(ws.manifest_path()).unwrap()).unwrap();
+    assert_eq!(on_disk, m2);
+
+    // Every fn/*.asm of the open is on disk.
+    for va in [f1, f2, f3] {
+        assert!(ws.fn_dir().join(format!("0x{va:x}.asm")).is_file());
+    }
+}
+
+#[test]
+fn w2_batch_t2_publication_and_bg_t2_selection() {
+    let dir = TempDir::new("w2-batch");
+    let state = dir.path();
+    let base = 0x1000_4000u64;
+    let (f1, f2) = (base, base + 0x100);
+    let slice = SliceSha256::digest(b"w2-batch-slice");
+    let mut ws = WorkspaceStore::open(state, slice, Duration::ZERO).unwrap();
+    let overlay = lyse_render::ClaimsOverlay::default();
+    let m0 = ws
+        .ingest_t0_t1_and_publish(
+            BinarySha256::digest(b"w2-batch-bin"),
+            SliceId::Thin,
+            &w2_facts(base),
+            &overlay,
+            0,
+            IsolationTier::MicrovmStrict,
+        )
+        .unwrap();
+
+    // Degree ties (2 each) break on size: f2 (0x60) before f1 (0x40). Library f3 is out.
+    assert_eq!(ws.select_top_app_fns_for_bg_t2(48).unwrap(), vec![f2, f1]);
+    assert_eq!(ws.select_top_app_fns_for_bg_t2(1).unwrap(), vec![f2]);
+    assert!(ws.select_top_app_fns_for_bg_t2(0).unwrap().is_empty());
+
+    // Unknown-only batch publishes nothing.
+    let t = sample_c_tokens(0xdead);
+    assert!(matches!(
+        ws.publish_decompiled_fns_batch(
+            RenderEngine::Kuna,
+            &[(0xdead, &t)],
+            &overlay,
+            0,
+            IsolationTier::MicrovmStrict,
+            false,
+            true,
+        ),
+        Err(lyse_daemon::facts::FactsError::NotFound)
+    ));
+    assert_eq!(ws.current_generation(), m0.generation);
+
+    // A batch is one generation with every file on disk and unknown VAs skipped.
+    let (t1, t2) = (sample_c_tokens(f1), sample_c_tokens(f2));
+    let m = ws
+        .publish_decompiled_fns_batch(
+            RenderEngine::Kuna,
+            &[(f1, &t1), (f2, &t2), (0xdead, &t)],
+            &overlay,
+            0,
+            IsolationTier::MicrovmStrict,
+            false,
+            true,
+        )
+        .unwrap();
+    assert_eq!(m.generation, m0.generation + 1);
+    assert_eq!(m.pseudocode_fns, 2);
+    for va in [f1, f2] {
+        let text = fs::read_to_string(ws.fn_dir().join(format!("0x{va:x}.c"))).unwrap();
+        let header = FnFileHeader::parse_line(text.lines().next().unwrap()).unwrap();
+        assert_eq!(header.generation, m.generation);
+        assert_eq!(header.engine, RenderEngine::Kuna);
+    }
+    assert!(!ws.fn_dir().join("0xdead.c").exists());
+    assert!(ws.select_top_app_fns_for_bg_t2(48).unwrap().is_empty());
+}
+
+#[test]
+fn w2_wait_job_blocks_until_terminal_and_open_records_its_slice() {
+    let dir = TempDir::new("w2-wait");
+    let state = dir.path();
+    let bin_bytes = b"W2-WAIT-JOB-sample-binary";
+    let slice_sha = SliceSha256(*BinarySha256::digest(bin_bytes).as_sha256());
+    let src_path = state.join("target.bin");
+    fs::write(&src_path, bin_bytes).unwrap();
+
+    let gate = Gate::new(false);
+    let mut cfg = DaemonConfig::new(state.to_path_buf());
+    cfg.enable_background_t3 = false;
+    let transport = MockZone2A::with_decomp_gate(0x1000_4000, Arc::clone(&gate));
+    let daemon = LyseDaemon::start(cfg, transport).unwrap();
+    let sock = daemon.sock_path().to_path_buf();
+
+    // Unknown job: typed NotFound, no blocking.
+    let missing = JobId::from_parts(1, [7; 10]).unwrap();
+    assert!(matches!(
+        send_daemon_req(
+            &sock,
+            &DaemonRequest::WaitJob {
+                job_id: missing,
+                timeout_secs: 30,
+            }
+        ),
+        DaemonResponse::Error(TypedError {
+            code: ErrorCode::NotFound,
+            ..
+        })
+    ));
+
+    // Open + WaitJob: terminal answer, and `pub/jobs.db` already names the opened slice.
+    let open_job = match send_daemon_open(&sock, &File::open(&src_path).unwrap()) {
+        DaemonResponse::JobAccepted { job_id, .. } => job_id,
+        other => panic!("expected JobAccepted, got {other:?}"),
+    };
+    match send_daemon_req(
+        &sock,
+        &DaemonRequest::WaitJob {
+            job_id: open_job,
+            timeout_secs: 10,
+        },
+    ) {
+        DaemonResponse::JobStatus {
+            job_id,
+            kind,
+            state: st,
+            ..
+        } => {
+            assert_eq!(
+                (job_id, kind, st),
+                (open_job, JobKind::Open, JobState::Done)
+            );
+        }
+        other => panic!("unexpected WaitJob response: {other:?}"),
+    }
+    let jconn = open_immutable_ro(&state.join("pub/jobs.db")).unwrap();
+    let (st, slice): (String, Option<String>) = jconn
+        .query_row(
+            "SELECT state, slice_sha256 FROM job WHERE job_id = ?1",
+            params![open_job.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(st, "done");
+    assert_eq!(slice, Some(slice_sha.to_string()));
+    drop(jconn);
+
+    // A blocked T2 view miss: WaitJob times out non-terminal, then wakes on completion.
+    let vm_job = match send_daemon_req(
+        &sock,
+        &DaemonRequest::ViewMiss {
+            slice_sha256: slice_sha,
+            entry_va: 0x1000_4000,
+            kind: FnRenderKind::C,
+            wait: false,
+            timeout_secs: 0,
+        },
+    ) {
+        DaemonResponse::JobAccepted { job_id, .. } => job_id,
+        other => panic!("expected JobAccepted, got {other:?}"),
+    };
+    let t0 = Instant::now();
+    match send_daemon_req(
+        &sock,
+        &DaemonRequest::WaitJob {
+            job_id: vm_job,
+            timeout_secs: 1,
+        },
+    ) {
+        DaemonResponse::JobStatus { state: st, .. } => assert!(!st.is_terminal(), "{st:?}"),
+        other => panic!("unexpected WaitJob response: {other:?}"),
+    }
+    assert!(
+        t0.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        t0.elapsed()
+    );
+
+    let releaser = {
+        let gate = Arc::clone(&gate);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            gate.release();
+        })
+    };
+    let t1 = Instant::now();
+    let waiters: Vec<_> = (0..3)
+        .map(|_| {
+            let sock = sock.clone();
+            thread::spawn(move || {
+                send_daemon_req(
+                    &sock,
+                    &DaemonRequest::WaitJob {
+                        job_id: vm_job,
+                        timeout_secs: 30,
+                    },
+                )
+            })
+        })
+        .collect();
+    for w in waiters {
+        match w.join().unwrap() {
+            DaemonResponse::JobStatus { state: st, .. } => assert_eq!(st, JobState::Done),
+            other => panic!("unexpected WaitJob response: {other:?}"),
+        }
+    }
+    releaser.join().unwrap();
+    // Woken by the terminal transition, not by the 30 s timeout.
+    assert!(t1.elapsed() < Duration::from_secs(5), "{:?}", t1.elapsed());
+    assert!(
+        state
+            .join("ws")
+            .join(slice_sha.to_string())
+            .join("fn/0x10004000.c")
+            .is_file()
+    );
+}
+
+#[test]
+fn w2_bg_t2_warms_app_functions_in_batches_after_open() {
+    let dir = TempDir::new("w2-bg-t2");
+    let state = dir.path();
+    let bin_bytes = b"W2-BG-T2-sample-binary";
+    let slice_sha = SliceSha256(*BinarySha256::digest(bin_bytes).as_sha256());
+    let src_path = state.join("target.bin");
+    fs::write(&src_path, bin_bytes).unwrap();
+
+    let mut cfg = DaemonConfig::new(state.to_path_buf());
+    cfg.enable_background_t3 = false;
+    cfg.bg_t2 = true;
+    let transport = MockZone2A::new(0x1000_4000);
+    let daemon =
+        LyseDaemon::start(cfg, Arc::clone(&transport) as Arc<dyn Zone2ATransport>).unwrap();
+
+    let open_job = match send_daemon_open(daemon.sock_path(), &File::open(&src_path).unwrap()) {
+        DaemonResponse::JobAccepted { job_id, .. } => job_id,
+        other => panic!("expected JobAccepted, got {other:?}"),
+    };
+    let (st, _, err) = wait_for_job_terminal(daemon.sock_path(), open_job, Duration::from_secs(5));
+    assert_eq!(st, JobState::Done, "{err:?}");
+
+    let fn_dir = state.join("ws").join(slice_sha.to_string()).join("fn");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(fn_dir.join("0x10004000.c").is_file() && fn_dir.join("0x10004100.c").is_file()) {
+        assert!(Instant::now() < deadline, "background T2 never published");
+        thread::sleep(Duration::from_millis(10));
+    }
+    // One batch, app functions only (library 0x10004200 is skipped), no per-function T2.
+    assert_eq!(
+        *transport.batch_calls.lock().unwrap(),
+        vec![vec![0x1000_4100, 0x1000_4000]]
+    );
+    assert_eq!(transport.decomp_calls.load(Ordering::SeqCst), 0);
+    assert!(!fn_dir.join("0x10004200.c").exists());
+
+    // The warm-up job is a background-priority `decomp_t2` job that finishes `done`.
+    let (bg_id, priority): (String, i64) = Connection::open(state.join("daemon/jobs.db"))
+        .unwrap()
+        .query_row(
+            "SELECT job_id, priority FROM job WHERE kind = ?1",
+            params![JobKind::DecompT2.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(priority, lyse_daemon::jobs::PRIORITY_BACKGROUND_T2);
+    let (st, _, err) = wait_for_job_terminal(
+        daemon.sock_path(),
+        bg_id.parse().unwrap(),
+        Duration::from_secs(5),
+    );
+    assert_eq!(st, JobState::Done, "{err:?}");
+}
+
+#[test]
+fn w2_lysed_sock_is_not_bound_when_startup_fails_before_caps_and_jobs() {
+    let dir = TempDir::new("w2-bind-order");
+    let state = dir.path();
+    // `pub/` is a regular file, so publishing `pub/caps.tsv` fails.
+    fs::write(state.join("pub"), b"not a directory").unwrap();
+    let cfg = DaemonConfig::new(state.to_path_buf());
+    let sock = cfg.sock_path.clone();
+    assert!(LyseDaemon::start(cfg, MockZone2A::new(0x1000_4000)).is_err());
+    assert!(!sock.exists(), "lysed.sock bound before startup completed");
+
+    // On success, the socket exists only alongside caps.tsv and jobs.db.
+    fs::remove_file(state.join("pub")).unwrap();
+    let cfg = DaemonConfig::new(state.to_path_buf());
+    let daemon = LyseDaemon::start(cfg, MockZone2A::new(0x1000_4000)).unwrap();
+    assert!(daemon.sock_path().exists());
+    assert!(state.join("pub/caps.tsv").is_file());
+    assert!(state.join("daemon/jobs.db").is_file());
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn w2_render_apple_o_dsync_matches_libc() {
+    assert_eq!(lyse_render::APPLE_O_DSYNC, libc::O_DSYNC);
 }

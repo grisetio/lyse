@@ -30,6 +30,8 @@ use crate::t0::{PackerFlag, index_t0, read_virtual_bytes};
 use crate::t1::analyze_t1;
 use crate::worker::{NativeWorker, serve};
 
+mod symbols;
+
 const CANARY: &str = "LYSE_CANARY_9f4b2e7c1a8d";
 
 fn assert_no_canary_in_bytes(haystack: &[u8], canary: &str, context: &str) {

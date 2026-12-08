@@ -31,13 +31,19 @@ pub const MAX_RPC_FRAME_BYTES: usize = 256 * 1024;
 pub const MAX_COMMAND_BYTES: usize = 128 * 1024;
 
 /// Maximum tokenized argument count for one `lyse(command)` invocation.
-pub const MAX_COMMAND_ARGS: usize = 64;
+pub const MAX_COMMAND_ARGS: usize = 256;
 
 /// Default wall-clock execution timeout per `lyse` invocation.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Default output byte cap (32 KiB, matching `INV-OUT-1`).
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
+
+/// Description of the single `lyse` tool (kept short: it is sent on every `tools/list`).
+pub const TOOL_DESCRIPTION: &str = "Run one lyse verb (open, status, view, q, mem, claim, check, run). \
+Symbols/strings are redacted (sym@/str@, fn.name=sub_<va>): search via \
+`view idx/functions.tsv --match s` (--deref-syms), `view idx/strings.tsv --match s`. \
+Batch `view 0xA 0xB --c --wait`, `--lines S:E`, `claim ... --check equiv`.";
 
 /// Exact 8 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1).
 pub const ALLOWED_VERBS: [&str; 8] = [
@@ -114,7 +120,8 @@ impl std::error::Error for ParseCommandError {}
 /// Safely tokenize and validate a `lyse(command)` string into an argv slice WITHOUT any shell.
 ///
 /// Enforces:
-/// - No control characters (`\0`, `\r`, `\n`, etc.).
+/// - No control characters (`\0`, `\r`, etc.); a newline or tab is accepted only inside a
+///   quoted argument, never as an unquoted separator.
 /// - No unquoted shell metacharacters (`; | & $ \` < > ( ) { } * ? ~ ! \`), and no `$` / `` ` ``
 ///   inside double quotes or `$(` / `` ` `` anywhere.
 /// - Optional single leading `"lyse"` token stripped.
@@ -141,6 +148,10 @@ pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandErro
     }
 
     // Parse optional leading `--ws <prefix>` or `--ws=<prefix>` before the verb.
+    // A lone `--help`/`-h` asks `lyse` for its usage text.
+    if raw_tokens.len() == 1 && matches!(raw_tokens[0].as_str(), "--help" | "-h") {
+        return Ok(raw_tokens);
+    }
     let mut idx = 0usize;
     while idx < raw_tokens.len() && raw_tokens[idx].starts_with('-') {
         let tok = &raw_tokens[idx];
@@ -215,10 +226,26 @@ fn validate_hex_prefix(val: &str) -> Result<(), ParseCommandError> {
 }
 
 fn verb_flag_is_bool(verb: &str, flag: &str) -> bool {
+    if matches!(flag, "--help" | "-h") {
+        return ALLOWED_VERBS.contains(&verb);
+    }
     match verb {
         "open" => matches!(flag, "--wait"),
-        "view" => matches!(flag, "--c" | "--asm" | "--wait" | "--verify"),
-        "q" => matches!(flag, "--verify"),
+        "view" => matches!(
+            flag,
+            "--c"
+                | "--asm"
+                | "--wait"
+                | "--verify"
+                | "--ctx"
+                | "--no-ctx"
+                | "--deref-strings"
+                | "--deref-syms"
+                | "--deref"
+                | "--referenced"
+                | "--app-only"
+        ),
+        "q" => matches!(flag, "--verify" | "--header" | "--hex"),
         "mem" => matches!(flag, "--ascii"),
         "claim" => matches!(flag, "--propose-human" | "--wait" | "--dry-run"),
         "check" => matches!(flag, "--wait"),
@@ -234,12 +261,25 @@ fn verb_flag_takes_value(verb: &str, flag: &str) -> bool {
     }
     match verb {
         "open" => matches!(flag, "--timeout"),
-        "view" => matches!(flag, "--timeout" | "--max-bytes"),
+        "view" => matches!(
+            flag,
+            "--timeout" | "--max-bytes" | "--lines" | "--match" | "--sort"
+        ),
         "q" => false,
         "mem" => matches!(flag, "--max-bytes"),
         "claim" => matches!(
             flag,
-            "--retract" | "--base-rev" | "--tag" | "--file" | "--timeout" | "--from" | "--to"
+            "--retract"
+                | "--base-rev"
+                | "--tag"
+                | "--file"
+                | "--src"
+                | "--domain"
+                | "--stub"
+                | "--check"
+                | "--timeout"
+                | "--from"
+                | "--to"
         ),
         "check" => matches!(flag, "--mode" | "--timeout"),
         "run" => matches!(
@@ -287,8 +327,13 @@ fn tokenize_safe(input: &str) -> Result<Vec<String>, ParseCommandError> {
     let mut chars = input.chars().peekable();
 
     while let Some(c) = chars.next() {
-        // Reject all ASCII control characters everywhere except space/tab as delimiters or inside quotes.
+        // Reject ASCII control characters, except tab as an unquoted delimiter and
+        // newline or tab inside a quoted argument (multi-line `claim impl` sources).
         if (c as u32) < 0x20 || c == '\x7f' {
+            if matches!(c, '\n' | '\t') && mode != Mode::Unquoted {
+                cur.push(c);
+                continue;
+            }
             if c == '\t' && mode == Mode::Unquoted {
                 if in_token {
                     tokens.push(std::mem::take(&mut cur));
@@ -1086,10 +1131,7 @@ impl ShimServer {
             ("name".to_string(), JsonValue::String("lyse".to_string())),
             (
                 "description".to_string(),
-                JsonValue::String(
-                    "Run one lyse CLI verb (open, status, view, q, mem, claim, check, run) without a shell."
-                        .to_string(),
-                ),
+                JsonValue::String(TOOL_DESCRIPTION.to_string()),
             ),
             (
                 "inputSchema".to_string(),
@@ -1216,23 +1258,9 @@ fn tool_call_response(id: JsonValue, output: &ExecOutput) -> JsonValue {
         .unwrap_or("unknown");
     text.push_str(&format!("# exit_code={} ({exit_label})", output.exit_code));
 
-    let structured = JsonValue::Object(vec![
-        (
-            "exit_code".to_string(),
-            JsonValue::int(i64::from(output.exit_code)),
-        ),
-        (
-            "stdout".to_string(),
-            JsonValue::String(output.stdout.clone()),
-        ),
-        (
-            "stderr".to_string(),
-            JsonValue::String(output.stderr.clone()),
-        ),
-        ("truncated".to_string(), JsonValue::Bool(output.truncated)),
-        ("timed_out".to_string(), JsonValue::Bool(output.timed_out)),
-    ]);
-
+    // Emit the output once in `content[0].text` and omit `structuredContent`:
+    // MCP clients that prefer `structuredContent` on non-error calls would otherwise
+    // hide `content[0].text` whenever status-only fields are placed there.
     let result = JsonValue::Object(vec![
         (
             "content".to_string(),
@@ -1243,11 +1271,15 @@ fn tool_call_response(id: JsonValue, output: &ExecOutput) -> JsonValue {
         ),
         (
             "isError".to_string(),
-            JsonValue::Bool(output.exit_code != 0),
+            JsonValue::Bool(is_error_exit(output.exit_code)),
         ),
-        ("structuredContent".to_string(), structured),
     ]);
     jsonrpc_result(id, result)
+}
+
+/// `ExitCode::Miss` (3) means "queued; retry with --wait", not a failure.
+fn is_error_exit(code: i32) -> bool {
+    code != ExitCode::Success.as_i32() && code != ExitCode::Miss.as_i32()
 }
 
 fn jsonrpc_result(id: JsonValue, result: JsonValue) -> JsonValue {
@@ -1566,20 +1598,13 @@ mod tests {
         let call = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"lyse","arguments":{"command":"view 0x401000 --c"}}}"#;
         let reply = server.handle_raw_json(call).unwrap();
         let res = reply.get("result").unwrap();
-        assert_eq!(res.get("isError").and_then(JsonValue::as_bool), Some(true));
-        let sc = res.get("structuredContent").unwrap();
-        assert_eq!(sc.get("exit_code").and_then(JsonValue::as_i64), Some(3));
+        // Exit 3 (miss: queued, retry with --wait) is not an error.
+        assert_eq!(res.get("isError").and_then(JsonValue::as_bool), Some(false));
+        // Output lives solely in `content[0].text` (no `structuredContent` duplication or shadowing).
+        assert_eq!(res.get("structuredContent"), None);
         assert_eq!(
-            sc.get("stdout").and_then(JsonValue::as_str),
-            Some("argc=3 args=view 0x401000 --c\n")
-        );
-        assert_eq!(
-            sc.get("truncated").and_then(JsonValue::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            sc.get("timed_out").and_then(JsonValue::as_bool),
-            Some(false)
+            content_text(&reply),
+            "argc=3 args=view 0x401000 --c\n# exit_code=3 (miss)"
         );
 
         // Verify output truncation cap works on noisy subprocesses.
@@ -1594,24 +1619,18 @@ mod tests {
         });
         let cap_call = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"lyse","arguments":{"command":"status"}}}"#;
         let cap_reply = capped_server.handle_raw_json(cap_call).unwrap();
-        let cap_sc = cap_reply
-            .get("result")
-            .unwrap()
-            .get("structuredContent")
-            .unwrap();
-        assert_eq!(cap_sc.get("exit_code").and_then(JsonValue::as_i64), Some(0));
+        let cap_res = cap_reply.get("result").unwrap();
         assert_eq!(
-            cap_sc.get("truncated").and_then(JsonValue::as_bool),
-            Some(true)
+            cap_res.get("isError").and_then(JsonValue::as_bool),
+            Some(false)
         );
-        assert_eq!(
-            cap_sc
-                .get("stdout")
-                .and_then(JsonValue::as_str)
-                .unwrap()
-                .len(),
-            64
-        );
+        assert_eq!(cap_res.get("structuredContent"), None);
+        let cap_text = content_text(&cap_reply);
+        assert!(cap_text.starts_with(&format!(
+            "{}\n# lyse-shim: output truncated",
+            "A".repeat(64)
+        )));
+        assert!(cap_text.ends_with("# exit_code=0 (success)"));
 
         // Verify wall-clock timeout kills runaway subprocess and returns exit code 8 (Timeout).
         let slow = TempScript::new("slow", "#!/bin/sh\nexec sleep 5\n");
@@ -1621,19 +1640,17 @@ mod tests {
             max_output_bytes: 1024,
         });
         let timeout_reply = fast_timeout_server.handle_raw_json(cap_call).unwrap();
-        let to_sc = timeout_reply
-            .get("result")
-            .unwrap()
-            .get("structuredContent")
-            .unwrap();
+        let to_res = timeout_reply.get("result").unwrap();
         assert_eq!(
-            to_sc.get("exit_code").and_then(JsonValue::as_i64),
-            Some(i64::from(ExitCode::Timeout.as_i32()))
-        );
-        assert_eq!(
-            to_sc.get("timed_out").and_then(JsonValue::as_bool),
+            to_res.get("isError").and_then(JsonValue::as_bool),
             Some(true)
         );
+        let to_text = content_text(&timeout_reply);
+        assert!(to_text.contains("E_TIMEOUT"));
+        assert!(to_text.ends_with(&format!(
+            "# exit_code={} (timeout)",
+            ExitCode::Timeout.as_i32()
+        )));
 
         // Verify rejected tool call (shell injection) never spawns the binary and returns isError=true.
         let bad_call = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"lyse","arguments":{"command":"status; rm -rf /"}}}"#;
@@ -1643,13 +1660,10 @@ mod tests {
             bad_res.get("isError").and_then(JsonValue::as_bool),
             Some(true)
         );
-        assert_eq!(
-            bad_res
-                .get("structuredContent")
-                .and_then(|s| s.get("exit_code"))
-                .and_then(JsonValue::as_i64),
-            Some(i64::from(ExitCode::UsageError.as_i32()))
-        );
+        assert!(content_text(&bad_reply).ends_with(&format!(
+            "# exit_code={} (usage_error)",
+            ExitCode::UsageError.as_i32()
+        )));
 
         // Unknown tool name is rejected with JSON-RPC -32602.
         let wrong_tool = r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"bash","arguments":{"command":"status"}}}"#;
@@ -1661,5 +1675,126 @@ mod tests {
                 .and_then(JsonValue::as_i64),
             Some(-32602)
         );
+    }
+
+    fn content_text(reply: &JsonValue) -> String {
+        reply
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(JsonValue::as_array)
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn real_failures_stay_errors_and_success_is_not() {
+        let cases = [
+            (0, false),
+            (3, false),
+            (1, true),
+            (2, true),
+            (4, true),
+            (6, true),
+            (10, true),
+        ];
+        for (code, expect) in cases {
+            assert_eq!(is_error_exit(code), expect, "exit {code}");
+        }
+    }
+
+    #[test]
+    fn tokenizer_accepts_wave2_flags() {
+        let valid = [
+            "view 0x401000 0x402000 4198400 --c --asm --wait --lines 201:400",
+            "view 0x401000 --c --no-ctx --deref-strings",
+            "view 0x401000 --ctx --lines=1:200",
+            "view idx/strings.tsv --match 'http://' --referenced --deref --lines 1:50",
+            "view idx/functions.tsv --match crypt --deref-syms --app-only --sort centrality",
+            "q 'SELECT entry_va FROM fn' --header --hex",
+            "claim impl 0x401000 --src f.c --domain u64,ptr_const:0..64 --stub 'malloc:1:hash' --check equiv",
+            "claim impl 0x401000 --file - --stub 0x401000:2:const=0 --wait",
+            "check j-01KBW2H4R0B9D5MPJTB9D5MPJT --mode equiv --wait",
+            "view --help",
+            "claim -h",
+            "--help",
+        ];
+        for cmd in valid {
+            parse_lyse_command(cmd).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+        // Flags stay scoped to their verb.
+        for bad in [
+            "status --match x",
+            "q --lines 1:2",
+            "mem 0x1 --deref",
+            "claim name 0x1 x --sort va",
+            "view 0x1 --domain u64",
+            "--help status --evil",
+        ] {
+            assert!(parse_lyse_command(bad).is_err(), "must reject: {bad}");
+        }
+    }
+
+    #[test]
+    fn tokenizer_allows_newlines_only_inside_quotes() {
+        let src = "claim impl 0x401000 'int f(int x) {\n\treturn x + 1;\n}' --wait";
+        let argv = parse_lyse_command(src).unwrap();
+        assert_eq!(argv[3], "int f(int x) {\n\treturn x + 1;\n}");
+        let dq = parse_lyse_command("claim note 0x1 \"line one\nline two\"").unwrap();
+        assert_eq!(dq[3], "line one\nline two");
+
+        for bad in [
+            "status\nid",
+            "view 0x1\n--c",
+            "claim impl 0x1 'a' \n; id",
+            "claim impl 0x1 'ok\n' ; id",
+            "claim impl 0x1 'ok\n' | cat",
+            "claim impl 0x1 'ok\n' && id",
+            "claim impl 0x1 'x\n`id`'",
+            "claim impl 0x1 \"x\n$(id)\"",
+            "claim impl 0x1 'x\r'",
+        ] {
+            assert!(parse_lyse_command(bad).is_err(), "must reject: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn argument_cap_is_256() {
+        let ok = format!("view {}", vec!["0x401000"; MAX_COMMAND_ARGS - 1].join(" "));
+        assert!(parse_lyse_command(&ok).is_ok());
+        let too_many = format!("view {}", vec!["0x401000"; MAX_COMMAND_ARGS].join(" "));
+        assert_eq!(
+            parse_lyse_command(&too_many),
+            Err(ParseCommandError::TooManyArgs)
+        );
+    }
+
+    #[test]
+    fn tools_list_stays_compact() {
+        let server = ShimServer::new(ShimConfig::default());
+        let reply = server
+            .handle_raw_json(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .unwrap();
+        let tools = reply.get("result").unwrap().to_json_string();
+        assert!(
+            tools.len() < 650,
+            "tools/list result is {} bytes",
+            tools.len()
+        );
+        for needle in [
+            "--wait",
+            "--lines",
+            "idx/strings.tsv --match",
+            "idx/functions.tsv --match",
+            "--check",
+        ] {
+            assert!(
+                TOOL_DESCRIPTION.contains(needle),
+                "description lacks {needle}"
+            );
+        }
+        assert_eq!(DEFAULT_TIMEOUT, Duration::from_secs(180));
     }
 }

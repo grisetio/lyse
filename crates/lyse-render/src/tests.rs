@@ -312,6 +312,10 @@ fn claimed_overlay() -> ClaimsOverlay {
     o
 }
 
+fn main_sym() -> Handle {
+    Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::FileOff(0x3100), b"main")
+}
+
 fn sample_facts(h: Handle) -> WorkspaceFacts {
     let sym = Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::Va(FN_VA), b"_parse");
     let imp = Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::Va(0x405000), b"strlen");
@@ -324,6 +328,11 @@ fn sample_facts(h: Handle) -> WorkspaceFacts {
                 origin: FnOrigin::Lib,
                 lib_match: lookup_safe_token("memcpy"),
                 sym: None,
+                sym_safe_token: None,
+                blocks: 1,
+                in_deg: 1,
+                out_deg: 1,
+                strs: 0,
                 content_hash: None,
             },
             FunctionRow {
@@ -332,21 +341,46 @@ fn sample_facts(h: Handle) -> WorkspaceFacts {
                 origin: FnOrigin::App,
                 lib_match: None,
                 sym: Some(sym),
+                sym_safe_token: None,
+                blocks: 5,
+                in_deg: 0,
+                out_deg: 2,
+                strs: 1,
                 content_hash: Some(FnContentHash {
                     alg: FnHashAlg::LyseFnHashV1,
                     hash: Sha256::ZERO,
                 }),
             },
+            FunctionRow {
+                entry_va: 0x401600,
+                size: 0x40,
+                origin: FnOrigin::App,
+                lib_match: None,
+                sym: Some(main_sym()),
+                sym_safe_token: lookup_safe_token("main"),
+                blocks: 3,
+                in_deg: 0,
+                out_deg: 0,
+                strs: 0,
+                content_hash: Some(FnContentHash {
+                    alg: FnHashAlg::RangeV1,
+                    hash: Sha256::digest(b"main"),
+                }),
+            },
         ],
         imports: vec![ImportRow {
             slot_va: 0x405000,
+            stub_va: Some(0x401700),
             sym: imp,
             safe_token: lookup_safe_token("strlen"),
+            callers: 1,
         }],
         strings: vec![StringRow {
             handle: h,
             len: 12,
             encoding: StrEncoding::Ascii,
+            xref_cnt: 1,
+            first_fn: Some(FN_VA),
         }],
         segments: vec![SegmentRow {
             va: 0x400000,
@@ -385,12 +419,20 @@ fn sample_facts(h: Handle) -> WorkspaceFacts {
             XrefRow {
                 from_va: 0x401250,
                 to_va: DATA_VA,
+                fn_va: Some(FN_VA),
                 kind: XrefKind::Write,
             },
             XrefRow {
                 from_va: 0x401244,
                 to_va: 0x403000,
+                fn_va: Some(FN_VA),
                 kind: XrefKind::Str,
+            },
+            XrefRow {
+                from_va: 0x409000,
+                to_va: 0x403000,
+                fn_va: None,
+                kind: XrefKind::Addr,
             },
         ],
     }
@@ -682,6 +724,10 @@ fn inv_red_3_idx_safe_token_bounds() {
 
     let mut f = sample_facts(h);
     f.imports[0].safe_token = Some(bad);
+    assert_eq!(render_idx_files(&f, &o), want);
+
+    let mut f = sample_facts(h);
+    f.functions[2].sym_safe_token = Some(bad);
     assert_eq!(render_idx_files(&f, &o), want);
 
     let mut f = sample_facts(h);
@@ -1160,25 +1206,31 @@ fn idx_files_are_deterministic_and_exact() {
     let sym = Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::Va(FN_VA), b"_parse");
     let imp = Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::Va(0x405000), b"strlen");
     let seg = Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::FileOff(0x40), b"__TEXT");
-    let zero = "0".repeat(64);
+    let main = main_sym();
+    let main_hash = &Sha256::digest(b"main").to_hex()[..IDX_FN_HASH_PREFIX_HEX];
     let expected = [
         format!(
-            "# entry_va\tsize\torigin\tname\tsym\tcontent_hash\n\
-             0x401230\t128\tapp\tparse_header\t{sym}\tlyse-fnhash-v1:{zero}\n\
-             0x401500\t32\tlib\tmemcpy\t-\t-\n"
+            "# entry_va\tsize\torigin\tname\tsym\tblocks\tin_deg\tout_deg\tstrs\tcontent_hash\n\
+             0x401230\t128\tapp\tparse_header\t{sym}\t5\t0\t2\t1\tfnhash1:000000000000\n\
+             0x401500\t32\tlib\tmemcpy\t-\t1\t1\t1\t0\t-\n\
+             0x401600\t64\tapp\tmain\t{main}\t3\t0\t0\t0\trange1:{main_hash}\n"
         ),
-        format!("# slot_va\tsym\tname\n0x405000\t{imp}\tstrlen\n"),
-        format!("# handle\tlen\tencoding\n{h}\t12\tascii\n"),
+        format!("# slot_va\tstub_va\tsym\tname\tcallers\n0x405000\t0x401700\t{imp}\tstrlen\t1\n"),
+        format!("# handle\tlen\tencoding\txref_cnt\tfirst_fn\n{h}\t12\tascii\t1\t0x401230\n"),
         format!(
             "# va\tsize\tfile_off\tfile_size\tperms\tkind\tname\n\
              0x400000\t0x2000\t0x0\t0x2000\tr-x\ttext\t{seg}\n"
         ),
         "# caller_va\tcaller\tsite_va\tkind\tcallee_va\tcallee\n\
-         0x401230\tparse_header\t0x401240\tdirect\t0x401500\tsub_401500\n\
+         0x401230\tparse_header\t0x401240\tdirect\t0x401500\tmemcpy\n\
          0x401230\tparse_header\t0x401260\timport\t-\tstrlen\n\
-         0x401500\tsub_401500\t0x401510\tindirect\t-\t-\n"
+         0x401500\tmemcpy\t0x401510\tindirect\t-\t-\n"
             .to_string(),
-        "# from_va\tto_va\tkind\n0x401244\t0x403000\tstr\n0x401250\t0x402000\twrite\n".to_string(),
+        "# from_va\tto_va\tfn_va\tkind\n\
+         0x401244\t0x403000\t0x401230\tstr\n\
+         0x401250\t0x402000\t0x401230\twrite\n\
+         0x409000\t0x403000\t-\taddr\n"
+            .to_string(),
     ];
     for (file, want) in files.iter().zip(expected) {
         assert_eq!(file.contents, want, "{}", file.name);
@@ -1218,7 +1270,7 @@ fn idx_manifest_entries_feed_manifest() {
     };
     let text = m.to_kv_string().unwrap();
     assert_eq!(Manifest::parse(&text).unwrap(), m);
-    assert!(text.contains("idx.functions.tsv=42:2:"));
+    assert!(text.contains("idx.functions.tsv=42:3:"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1292,6 +1344,177 @@ fn publish_fn_and_idx_files() {
         assert_eq!(on_disk, f.contents);
         assert_eq!(Sha256::digest(on_disk.as_bytes()), f.sha256());
     }
+}
+
+#[test]
+fn idx_function_name_precedence_is_claim_lib_sym_default() {
+    let h = str_handle(b"x");
+    let name_of = |f: &WorkspaceFacts, o: &ClaimsOverlay, va: u64| -> String {
+        let files = render_idx_files(f, o).unwrap();
+        let line = files[0]
+            .contents
+            .lines()
+            .find(|l| l.starts_with(&format!("0x{va:x}\t")))
+            .unwrap()
+            .to_string();
+        line.split('\t').nth(3).unwrap().to_string()
+    };
+
+    // Symbol safe token names an app function with no claim and no library match.
+    let base = sample_facts(h);
+    assert_eq!(name_of(&base, &ClaimsOverlay::default(), 0x401600), "main");
+
+    // A library match wins over the symbol safe token.
+    let mut f = base.clone();
+    f.functions[2].lib_match = lookup_safe_token("memcpy");
+    assert_eq!(name_of(&f, &ClaimsOverlay::default(), 0x401600), "memcpy");
+
+    // A winning claim wins over both.
+    let mut o = ClaimsOverlay::default();
+    assert_eq!(
+        o.set_winner(
+            ClaimSubject::Function(0x401600),
+            &ClaimValue::Name("entry_point".into())
+        ),
+        Ok(ApplyOutcome::Applied)
+    );
+    assert_eq!(name_of(&f, &o, 0x401600), "entry_point");
+
+    // Neither: host default.
+    let mut f = base;
+    f.functions[2].sym_safe_token = None;
+    assert_eq!(
+        name_of(&f, &ClaimsOverlay::default(), 0x401600),
+        "sub_401600"
+    );
+}
+
+#[test]
+fn idx_cells_carry_no_raw_text_or_tier_words() {
+    let h = str_handle(b"secret-string-bytes");
+    let files = render_idx_files(&sample_facts(h), &claimed_overlay()).unwrap();
+    for f in &files {
+        assert!(!contains_tier_word(&f.contents), "{}", f.name);
+        assert!(!f.contents.contains("secret-string-bytes"), "{}", f.name);
+        // The compact hash never spells the full 64-hex digest or its algorithm name.
+        assert!(!f.contents.contains("lyse-fnhash-v1"), "{}", f.name);
+    }
+}
+
+fn dir_names(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn publish_idx_files_cached_skips_unchanged_files() {
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = TempDir::new();
+    let h = str_handle(b"x");
+    let o = ClaimsOverlay::default();
+    let mut cache: HashMap<String, [u8; 32]> = HashMap::new();
+
+    let files = render_idx_files(&sample_facts(h), &o).unwrap();
+    publish_idx_files_cached(&dir.0, &files, &mut cache).unwrap();
+    assert_eq!(cache.len(), IDX_FILE_NAMES.len());
+    for f in &files {
+        assert_eq!(cache[f.name], f.sha256().0);
+        assert_eq!(
+            std::fs::read_to_string(dir.0.join(f.name)).unwrap(),
+            f.contents
+        );
+    }
+    let inode = |name: &str| std::fs::metadata(dir.0.join(name)).unwrap().ino();
+    let before: Vec<u64> = IDX_FILE_NAMES.iter().map(|n| inode(n)).collect();
+
+    // Unchanged input: nothing is rewritten (every inode survives).
+    publish_idx_files_cached(&dir.0, &files, &mut cache).unwrap();
+    let same: Vec<u64> = IDX_FILE_NAMES.iter().map(|n| inode(n)).collect();
+    assert_eq!(before, same);
+
+    // A claim changes only the files that display function names.
+    let changed = render_idx_files(&sample_facts(h), &claimed_overlay()).unwrap();
+    publish_idx_files_cached(&dir.0, &changed, &mut cache).unwrap();
+    for (i, f) in changed.iter().enumerate() {
+        assert_eq!(
+            std::fs::read_to_string(dir.0.join(f.name)).unwrap(),
+            f.contents
+        );
+        let rewritten = inode(f.name) != before[i];
+        assert_eq!(rewritten, f.contents != files[i].contents, "{}", f.name);
+    }
+
+    // A cached file deleted behind the cache's back is written again.
+    std::fs::remove_file(dir.0.join("segments.tsv")).unwrap();
+    publish_idx_files_cached(&dir.0, &changed, &mut cache).unwrap();
+    assert!(dir.0.join("segments.tsv").is_file());
+
+    // The uncached wrapper always writes, and no temporary files are left.
+    publish_idx_files(&dir.0, &files).unwrap();
+    assert_eq!(dir_names(&dir.0), {
+        let mut v: Vec<String> = IDX_FILE_NAMES.iter().map(|s| s.to_string()).collect();
+        v.sort();
+        v
+    });
+}
+
+#[test]
+fn fast_atomic_helpers_publish_with_mode_and_no_leftovers() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new();
+    let mode_of = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+    let a = write_atomic_synced_data(&dir.0, "MANIFEST", b"one\n", PublishMode::ReadOnly).unwrap();
+    assert_eq!(std::fs::read(&a).unwrap(), b"one\n");
+    assert_eq!(mode_of(&a), 0o444);
+    write_atomic_synced_data(&dir.0, "MANIFEST", b"two\n", PublishMode::OwnerWritable).unwrap();
+    assert_eq!(std::fs::read(&a).unwrap(), b"two\n");
+    assert_eq!(mode_of(&a), 0o644);
+
+    for i in 0..16u32 {
+        let name = format!("0x{i:x}.asm");
+        let p =
+            write_atomic_batch_file(&dir.0, &name, name.as_bytes(), PublishMode::ReadOnly).unwrap();
+        // Visible immediately, before the batch's directory sync.
+        assert_eq!(std::fs::read(&p).unwrap(), name.as_bytes());
+        assert_eq!(mode_of(&p), 0o444);
+    }
+    sync_dir_data(&dir.0).unwrap();
+
+    for bad in ["", ".", "..", "../x", "a/b", ".hidden"] {
+        assert!(write_atomic_synced_data(&dir.0, bad, b"x", PublishMode::ReadOnly).is_err());
+        assert!(write_atomic_batch_file(&dir.0, bad, b"x", PublishMode::ReadOnly).is_err());
+    }
+    let missing = dir.0.join("missing");
+    assert!(write_atomic_synced_data(&missing, "a", b"x", PublishMode::ReadOnly).is_err());
+    assert!(write_atomic_batch_file(&missing, "a", b"x", PublishMode::ReadOnly).is_err());
+    assert!(sync_dir_data(&missing).is_err());
+
+    let names = dir_names(&dir.0);
+    assert_eq!(names.len(), 17);
+    assert!(names.iter().all(|n| !n.starts_with('.')), "{names:?}");
+}
+
+#[test]
+fn publish_fn_file_batch_checks_header() {
+    let dir = TempDir::new();
+    let o = claimed_overlay();
+    let asm_h = asm_header(FN_VA);
+    let asm = render_function_asm(&asm_h, &arm64_tokens(), &o).unwrap();
+    let p = publish_fn_file_batch(&dir.0, &asm_h, &asm).unwrap();
+    assert_eq!(p, dir.0.join("0x401230.asm"));
+    assert_header_roundtrip(&std::fs::read_to_string(&p).unwrap(), &asm_h);
+    let mut other = asm_h;
+    other.generation += 1;
+    assert!(publish_fn_file_batch(&dir.0, &other, &asm).is_err());
+    sync_dir_data(&dir.0).unwrap();
+    assert_eq!(dir_names(&dir.0), ["0x401230.asm"]);
 }
 
 #[test]

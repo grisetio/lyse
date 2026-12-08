@@ -7,7 +7,7 @@ use lyse_proto::claim::NoteClaimValue;
 use lyse_proto::manifest::{FnFileHeader, FnRenderKind};
 use lyse_proto::token::{Layout, Punct, Radix, Token, mnemonic_name, register_name};
 
-use crate::atomic::{PublishMode, write_atomic};
+use crate::atomic::{PublishMode, write_atomic, write_atomic_batch_file};
 use crate::overlay::ClaimsOverlay;
 use crate::{HostTable, RenderError, safe_token};
 
@@ -248,16 +248,30 @@ pub fn publish_fn_file(
     header: &FnFileHeader,
     contents: &str,
 ) -> io::Result<PathBuf> {
-    let first = contents.lines().next().unwrap_or("");
-    match FnFileHeader::parse_line(first) {
-        Ok(h) if h == *header => {}
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "fn file header does not match",
-            ));
-        }
-    }
+    check_fn_header(header, contents)?;
     let name = fn_file_name(header.entry_va, header.kind);
     write_atomic(fn_dir, &name, contents.as_bytes(), PublishMode::ReadOnly)
+}
+
+/// Like [`publish_fn_file`], but one file of a batch: no per-file sync. Call
+/// [`sync_dir_data`](crate::sync_dir_data) on `fn_dir` once after the batch.
+pub fn publish_fn_file_batch(
+    fn_dir: &Path,
+    header: &FnFileHeader,
+    contents: &str,
+) -> io::Result<PathBuf> {
+    check_fn_header(header, contents)?;
+    let name = fn_file_name(header.entry_va, header.kind);
+    write_atomic_batch_file(fn_dir, &name, contents.as_bytes(), PublishMode::ReadOnly)
+}
+
+fn check_fn_header(header: &FnFileHeader, contents: &str) -> io::Result<()> {
+    let first = contents.lines().next().unwrap_or("");
+    match FnFileHeader::parse_line(first) {
+        Ok(h) if h == *header => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "fn file header does not match",
+        )),
+    }
 }

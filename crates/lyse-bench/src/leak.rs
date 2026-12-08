@@ -70,8 +70,8 @@ lyse-bench leak: unique-marker leak suite (ARCHITECTURE.md 9.5, INV-RED-7)
 
 USAGE:
   lyse-bench leak [--corpus <TOML>] [--suite <DIR>] [--w-native <BIN>] [--w-kuna <BIN>]
-                  [--w-ghidra <BIN>] [--lyse-cli <BIN>] [--clang <BIN>] [--corpus-dir <DIR>]
-                  [--keep] [--verbose]
+                  [--w-ghidra <BIN>] [--lyse-cli <BIN>] [--clang <BIN>] [--lld <BIN>]
+                  [--corpus-dir <DIR>] [--keep] [--verbose]
 
   --corpus <TOML>   corpus manifest (default tests/corpus/manifest.toml)
   --suite <DIR>     suite directory with channels.tsv (default tests/leak)
@@ -79,7 +79,9 @@ USAGE:
   --w-kuna <BIN>    Zone 2A T2 worker (else $LYSE_W_KUNA, ...)
   --w-ghidra <BIN>  Zone 2A T3 worker (else $LYSE_W_GHIDRA, ...)
   --lyse-cli <BIN>  lyse CLI (else $LYSE_CLI, ...)
-  --clang <BIN>     compiler for the canaries (default /usr/bin/clang)
+  --clang <BIN>     compiler for the canaries (default clang on PATH, else /usr/bin/clang)
+  --lld <BIN>       ELF linker for the .so canaries (else $LYSE_LLD, ld.lld on PATH,
+                    beside clang, /nix/store/*-lld-*/bin/ld.lld)
   --corpus-dir <DIR> also scan the real compiled leak fixtures of the built corpus
                     (`nix build .#corpus`): <DIR>/bin/<id> for every `leak` target of
                     the manifest, each with its own marker from <DIR>/markers.json
@@ -107,6 +109,7 @@ struct Opts {
     w_ghidra: Option<PathBuf>,
     lyse: Option<PathBuf>,
     clang: PathBuf,
+    lld: Option<PathBuf>,
     corpus_dir: Option<PathBuf>,
     keep: bool,
     verbose: bool,
@@ -132,9 +135,31 @@ struct Scanner {
     truncated_frames: usize,
     verbose: bool,
     repeats: BTreeMap<String, usize>,
+    /// `lyse view sym@` calls on `fn.sym` handles, and the framed marker occurrences
+    /// they produced (positive control for the function-symbol channel).
+    fn_sym_views: usize,
+    fn_sym_hits: usize,
 }
 
 impl Scanner {
+    fn new(marker: Marker, impl_token: String, verbose: bool) -> Self {
+        Self {
+            marker,
+            impl_token,
+            channels: BTreeMap::new(),
+            leaks: Vec::new(),
+            failures: Vec::new(),
+            notes: Vec::new(),
+            allowed_hits: 0,
+            frames: 0,
+            truncated_frames: 0,
+            verbose,
+            repeats: BTreeMap::new(),
+            fn_sym_views: 0,
+            fn_sym_hits: 0,
+        }
+    }
+
     fn count(&mut self, class: &str, bytes: &[u8]) {
         let s = self.channels.entry(class.to_string()).or_default();
         s.scans += 1;
@@ -309,6 +334,7 @@ pub fn cmd_leak(args: &mut lexopt::Parser) -> Result<i32> {
         w_ghidra: None,
         lyse: None,
         clang: crate::util::which("clang").unwrap_or_else(|| PathBuf::from("/usr/bin/clang")),
+        lld: None,
         corpus_dir: None,
         keep: false,
         verbose: false,
@@ -325,6 +351,7 @@ pub fn cmd_leak(args: &mut lexopt::Parser) -> Result<i32> {
             Long("w-ghidra") => o.w_ghidra = Some(v(args)?),
             Long("lyse-cli") => o.lyse = Some(v(args)?),
             Long("clang") => o.clang = v(args)?,
+            Long("lld") => o.lld = Some(v(args)?),
             Long("corpus-dir") => o.corpus_dir = Some(v(args)?),
             Long("keep") => o.keep = true,
             Long("verbose") | Short('v') => o.verbose = true,
@@ -415,19 +442,7 @@ fn run(o: Opts) -> Result<i32> {
                 .map_or("(not found)".to_string(), |p| p.display().to_string())
         );
     }
-    let mut sc = Scanner {
-        marker,
-        impl_token: format!("INJI_{}", random_token(12)?),
-        channels: BTreeMap::new(),
-        leaks: Vec::new(),
-        failures: Vec::new(),
-        notes: Vec::new(),
-        allowed_hits: 0,
-        frames: 0,
-        truncated_frames: 0,
-        verbose: o.verbose,
-        repeats: BTreeMap::new(),
-    };
+    let mut sc = Scanner::new(marker, format!("INJI_{}", random_token(12)?), o.verbose);
     self_test(&mut sc);
 
     // ---- canaries --------------------------------------------------------
@@ -437,7 +452,8 @@ fn run(o: Opts) -> Result<i32> {
             o.clang.display()
         )));
     }
-    let set = build_canaries(&o.clang, &sc.marker, &work)?;
+    let lld = crate::eval::stack::discover_lld(o.lld.as_deref(), &o.clang);
+    let set = build_canaries(&o.clang, lld.as_deref(), &sc.marker, &work)?;
     for (id, why) in &set.skipped {
         sc.notes.push(format!("canary {id} not built: {why}"));
     }
@@ -707,6 +723,27 @@ fn run(o: Opts) -> Result<i32> {
             ));
         }
     }
+    if lyse.is_some() {
+        println!(
+            "  fn.sym: {} views of function symbol handles, {} framed marker occurrences",
+            sc.fn_sym_views, sc.fn_sym_hits
+        );
+    }
+    if lyse.is_some() && w_native.is_some() {
+        // Canary functions are named after the marker (`<marker>_export`): their
+        // `fn.sym` handles must disclose it, framed, through `lyse view sym@`.
+        if sc.fn_sym_views == 0 {
+            sc.failures.push(
+                "positive control: no fn.sym handle was published, so lyse view sym@ on a function symbol was never exercised"
+                    .into(),
+            );
+        } else if sc.fn_sym_hits == 0 {
+            sc.failures.push(format!(
+                "positive control: {} lyse view sym@ calls on fn.sym handles never showed the marker in a sym frame",
+                sc.fn_sym_views
+            ));
+        }
+    }
     if lyse.is_some() && sc.allowed_hits == 0 {
         sc.failures.push(
             "positive control: the marker never surfaced through view str@/sym@ or mem --ascii; the pipeline or the scanner is vacuous"
@@ -833,19 +870,11 @@ pub fn cmd_eval_state(args: &mut lexopt::Parser) -> Result<i32> {
         )));
     }
     // The publisher checks rendered text against a marker; a fresh one never matches.
-    let mut sc = Scanner {
-        marker: Marker::generate()?,
-        impl_token: format!("INJI_{}", random_token(12)?),
-        channels: BTreeMap::new(),
-        leaks: Vec::new(),
-        failures: Vec::new(),
-        notes: Vec::new(),
-        allowed_hits: 0,
-        frames: 0,
-        truncated_frames: 0,
-        verbose: false,
-        repeats: BTreeMap::new(),
-    };
+    let mut sc = Scanner::new(
+        Marker::generate()?,
+        format!("INJI_{}", random_token(12)?),
+        false,
+    );
     let scratch = TempDir::new("eval-state")?;
     let empty = ClaimsOverlay::new(RenderDataModel::Lp64);
     for (k, s) in facts.iter().enumerate() {
@@ -1002,19 +1031,7 @@ fn scan_corpus_fixtures(
             ));
             continue;
         }
-        let mut sub = Scanner {
-            marker,
-            impl_token: sc.impl_token.clone(),
-            channels: BTreeMap::new(),
-            leaks: Vec::new(),
-            failures: Vec::new(),
-            notes: Vec::new(),
-            allowed_hits: 0,
-            frames: 0,
-            truncated_frames: 0,
-            verbose: sc.verbose,
-            repeats: BTreeMap::new(),
-        };
+        let mut sub = Scanner::new(marker, sc.impl_token.clone(), sc.verbose);
         let layout = StateLayout::new(&scratch.join(id));
         layout.create_skeleton()?;
         layout.write_caps()?;
@@ -1090,7 +1107,15 @@ fn scan_corpus_fixtures(
         for (k, n) in sub.repeats {
             *sc.repeats.entry(format!("corpus/{id}/{k}")).or_insert(0) += n;
         }
+        if sub.fn_sym_views > 0 && sub.fn_sym_hits == 0 {
+            sc.notes.push(format!(
+                "corpus {id}: {} fn.sym views showed no framed marker (its function names may not carry it)",
+                sub.fn_sym_views
+            ));
+        }
         sc.allowed_hits += sub.allowed_hits;
+        sc.fn_sym_views += sub.fn_sym_views;
+        sc.fn_sym_hits += sub.fn_sym_hits;
         sc.frames += sub.frames;
         sc.truncated_frames += sub.truncated_frames;
         scanned += 1;
@@ -1512,12 +1537,164 @@ fn str_encoding(bytes: &[u8], off: u64, len: u64) -> StrEncoding {
     }
 }
 
-fn containing_fn(facts: &T0T1Facts, va: u64) -> u64 {
+fn fn_containing(facts: &T0T1Facts, va: u64) -> Option<u64> {
     facts
         .fns
         .iter()
         .find(|f| f.entry_va <= va && va < f.entry_va + f.size.max(1))
-        .map_or(va, |f| f.entry_va)
+        .map(|f| f.entry_va)
+}
+
+fn containing_fn(facts: &T0T1Facts, va: u64) -> u64 {
+    fn_containing(facts, va).unwrap_or(va)
+}
+
+/// `idx/` rows for one slice, derived the way `lysed` derives them from `facts.db`
+/// (`load_workspace_facts`): `in_deg` counts non-indirect calls by callee, `out_deg`
+/// every call by caller, `strs` the distinct strings a function references; an import
+/// call names the import's slot or its stub, and a direct or tail call into a stub is
+/// an import call.
+fn workspace_rows(f: &T0T1Facts, bytes: &[u8]) -> WorkspaceFacts {
+    use std::collections::{HashMap, HashSet};
+
+    let mut imp_by_slot: HashMap<u64, usize> = HashMap::new();
+    let mut imp_by_stub: HashMap<u64, usize> = HashMap::new();
+    for (i, r) in f.imps.iter().enumerate() {
+        imp_by_slot.entry(r.va).or_insert(i);
+        if let Some(stub) = r.stub_va {
+            imp_by_stub.entry(stub).or_insert(i);
+        }
+    }
+    let mut in_deg: HashMap<u64, u32> = HashMap::new();
+    let mut out_deg: HashMap<u64, u32> = HashMap::new();
+    let mut imp_callers: Vec<HashSet<u64>> = vec![HashSet::new(); f.imps.len()];
+    let mut calls = Vec::with_capacity(f.calls.len());
+    for c in &f.calls {
+        let caller_va = containing_fn(f, c.from_va);
+        *out_deg.entry(caller_va).or_default() += 1;
+        if c.kind != CallKind::Indirect {
+            *in_deg.entry(c.to_va).or_default() += 1;
+        }
+        let imp = match c.kind {
+            CallKind::Indirect => None,
+            CallKind::Import => imp_by_slot
+                .get(&c.to_va)
+                .or_else(|| imp_by_stub.get(&c.to_va))
+                .copied(),
+            CallKind::Direct | CallKind::Tail => imp_by_stub.get(&c.to_va).copied(),
+        };
+        let target = match (c.kind, imp) {
+            (CallKind::Indirect, _) => CallTarget::Indirect,
+            (_, Some(i)) => {
+                imp_callers[i].insert(caller_va);
+                CallTarget::Import {
+                    sym: f.imps[i].handle,
+                    safe_token: f.imps[i].safe_token,
+                }
+            }
+            // An import call whose slot is unknown has no resolvable target.
+            (CallKind::Import, None) => CallTarget::Indirect,
+            (_, None) => CallTarget::Direct(c.to_va),
+        };
+        calls.push(CallRow {
+            caller_va,
+            site_va: c.from_va,
+            target,
+        });
+    }
+
+    let str_vas: HashSet<u64> = f.strs.iter().filter_map(|r| r.va).collect();
+    let mut str_xrefs: HashMap<u64, (u32, Option<u64>)> = HashMap::new();
+    let mut fn_strs: HashSet<(u64, u64)> = HashSet::new();
+    let mut xrefs = Vec::with_capacity(f.xrefs.len());
+    for x in &f.xrefs {
+        let fn_va = fn_containing(f, x.from_va);
+        if str_vas.contains(&x.to_va) {
+            let e = str_xrefs.entry(x.to_va).or_insert((0, None));
+            e.0 = e.0.saturating_add(1);
+            if let Some(fv) = fn_va {
+                e.1 = Some(e.1.map_or(fv, |cur| cur.min(fv)));
+                fn_strs.insert((fv, x.to_va));
+            }
+        }
+        xrefs.push(XrefRow {
+            from_va: x.from_va,
+            to_va: x.to_va,
+            fn_va,
+            kind: xref_kind(x.kind),
+        });
+    }
+    let mut strs_per_fn: HashMap<u64, u32> = HashMap::new();
+    for (fv, _) in &fn_strs {
+        *strs_per_fn.entry(*fv).or_default() += 1;
+    }
+
+    WorkspaceFacts {
+        functions: f
+            .fns
+            .iter()
+            .map(|r| FunctionRow {
+                entry_va: r.entry_va,
+                size: r.size,
+                origin: if r.is_lib {
+                    FnOrigin::Lib
+                } else {
+                    FnOrigin::App
+                },
+                lib_match: r.lib_safe_token,
+                sym: r.sym,
+                sym_safe_token: r.sym_safe_token,
+                blocks: r.block_count,
+                in_deg: in_deg.get(&r.entry_va).copied().unwrap_or(0),
+                out_deg: out_deg.get(&r.entry_va).copied().unwrap_or(0),
+                strs: strs_per_fn.get(&r.entry_va).copied().unwrap_or(0),
+                content_hash: Some(r.fn_content_hash),
+            })
+            .collect(),
+        imports: f
+            .imps
+            .iter()
+            .enumerate()
+            .map(|(i, r)| ImportRow {
+                slot_va: r.va,
+                stub_va: r.stub_va,
+                sym: r.handle,
+                safe_token: r.safe_token,
+                callers: imp_callers[i].len() as u32,
+            })
+            .collect(),
+        strings: f
+            .strs
+            .iter()
+            .map(|r| {
+                let (xref_cnt, first_fn) =
+                    r.va.and_then(|v| str_xrefs.get(&v).copied())
+                        .unwrap_or((0, None));
+                StringRow {
+                    handle: r.handle,
+                    len: r.len as u64,
+                    encoding: str_encoding(bytes, r.file_off, r.len as u64),
+                    xref_cnt,
+                    first_fn,
+                }
+            })
+            .collect(),
+        segments: f
+            .segs
+            .iter()
+            .map(|g| SegmentRow {
+                va: g.va,
+                size: g.size,
+                file_off: g.file_off,
+                file_size: g.file_size,
+                perms: perms(g.perms),
+                kind: seg_kind(g.kind),
+                name: None,
+            })
+            .collect(),
+        calls,
+        xrefs,
+    }
 }
 
 fn publish_workspace(
@@ -1576,10 +1753,18 @@ fn publish_workspace(
     }
 
     // facts.db
+    // The worker reports each import name's location; older facts without one fall back
+    // to recovering it from the slice bytes.
     let imp_ranges: Vec<Option<(u64, u64)>> = f
         .imps
         .iter()
-        .map(|i| handle_range(&s.bytes, f, &i.handle))
+        .map(|i| {
+            if i.byte_len > 0 {
+                Some((i.file_off, u64::from(i.byte_len)))
+            } else {
+                handle_range(&s.bytes, f, &i.handle)
+            }
+        })
         .collect();
     let unresolved = imp_ranges.iter().filter(|r| r.is_none()).count();
     if unresolved > 0 {
@@ -1615,18 +1800,35 @@ fn publish_workspace(
                     g.slice_offset as i64
                 ])?;
             }
-            let mut st = tx.prepare("INSERT OR IGNORE INTO fn VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'lyse-disasm')")?;
+            let mut st = tx.prepare("INSERT OR IGNORE INTO fn VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'lyse-disasm', ?10)")?;
             for r in &f.fns {
+                // Library token, then the allowlisted symbol token, as in the daemon; a
+                // name off the allowlist stays NULL. `fn.sym` holds only the `sym@` handle.
+                let name = r
+                    .lib_safe_token
+                    .or(r.sym_safe_token)
+                    .and_then(safe_token_name);
                 st.execute(params![
                     r.entry_va as i64,
                     r.size as i64,
-                    r.lib_safe_token.and_then(safe_token_name),
+                    name,
                     r.is_lib as i64,
                     r.block_count as i64,
                     r.fn_content_hash.alg as i64,
                     &r.fn_content_hash.hash.0[..],
                     GEN as i64,
-                    GEN as i64
+                    GEN as i64,
+                    r.sym.map(|h| h.to_string())
+                ])?;
+            }
+            let mut st = tx.prepare("INSERT OR IGNORE INTO sym VALUES (?1, ?2, ?3, ?4, ?5)")?;
+            for y in &f.syms {
+                st.execute(params![
+                    y.handle.to_string(),
+                    y.va.map(|v| v as i64),
+                    y.file_off as i64,
+                    i64::from(y.byte_len),
+                    y.safe_token.and_then(safe_token_name)
                 ])?;
             }
             let mut st = tx.prepare("INSERT INTO call VALUES (?1, ?2, ?3, ?4)")?;
@@ -1658,7 +1860,7 @@ fn publish_workspace(
                 ])?;
             }
             let mut st =
-                tx.prepare("INSERT OR IGNORE INTO imp VALUES (?1, NULL, NULL, ?2, NULL, ?3, ?4)")?;
+                tx.prepare("INSERT OR IGNORE INTO imp VALUES (?1, ?2, NULL, ?3, NULL, ?4, ?5)")?;
             for (i, r) in f.imps.iter().enumerate() {
                 let (off, len) =
                     imp_ranges[i].map_or((None, None), |(o, l)| (Some(o as i64), Some(l as i64)));
@@ -1666,91 +1868,20 @@ fn publish_workspace(
                     .safe_token
                     .and_then(safe_token_name)
                     .map_or_else(|| r.handle.to_string(), str::to_string);
-                st.execute(params![r.va as i64, sym, off, len])?;
+                st.execute(params![
+                    r.va as i64,
+                    r.stub_va.map(|v| v as i64),
+                    sym,
+                    off,
+                    len
+                ])?;
             }
         }
         tx.commit()?;
     }
 
     // idx/
-    let imports: Vec<ImportRow> = f
-        .imps
-        .iter()
-        .map(|i| ImportRow {
-            slot_va: i.va,
-            sym: i.handle,
-            safe_token: i.safe_token,
-        })
-        .collect();
-    let rows = WorkspaceFacts {
-        functions: f
-            .fns
-            .iter()
-            .map(|r| FunctionRow {
-                entry_va: r.entry_va,
-                size: r.size,
-                origin: if r.is_lib {
-                    FnOrigin::Lib
-                } else {
-                    FnOrigin::App
-                },
-                lib_match: r.lib_safe_token,
-                sym: None,
-                content_hash: Some(r.fn_content_hash),
-            })
-            .collect(),
-        imports: imports.clone(),
-        strings: f
-            .strs
-            .iter()
-            .map(|r| StringRow {
-                handle: r.handle,
-                len: r.len as u64,
-                encoding: str_encoding(&s.bytes, r.file_off, r.len as u64),
-            })
-            .collect(),
-        segments: f
-            .segs
-            .iter()
-            .map(|g| SegmentRow {
-                va: g.va,
-                size: g.size,
-                file_off: g.file_off,
-                file_size: g.file_size,
-                perms: perms(g.perms),
-                kind: seg_kind(g.kind),
-                name: None,
-            })
-            .collect(),
-        calls: f
-            .calls
-            .iter()
-            .map(|c| CallRow {
-                caller_va: containing_fn(f, c.from_va),
-                site_va: c.from_va,
-                target: match c.kind {
-                    CallKind::Direct | CallKind::Tail => CallTarget::Direct(c.to_va),
-                    CallKind::Import => imports.iter().find(|i| i.slot_va == c.to_va).map_or(
-                        CallTarget::Indirect,
-                        |i| CallTarget::Import {
-                            sym: i.sym,
-                            safe_token: i.safe_token,
-                        },
-                    ),
-                    CallKind::Indirect => CallTarget::Indirect,
-                },
-            })
-            .collect(),
-        xrefs: f
-            .xrefs
-            .iter()
-            .map(|x| XrefRow {
-                from_va: x.from_va,
-                to_va: x.to_va,
-                kind: xref_kind(x.kind),
-            })
-            .collect(),
-    };
+    let rows = workspace_rows(f, &s.bytes);
     let idx = match render_idx_files(&rows, overlay) {
         Ok(i) => i,
         Err(e) => {
@@ -1758,6 +1889,19 @@ fn publish_workspace(
             Vec::new()
         }
     };
+    if let Some(funcs) = idx.iter().find(|i| i.name == "functions.tsv") {
+        let missing = f
+            .fns
+            .iter()
+            .filter_map(|r| r.sym)
+            .filter(|h| !funcs.contents.contains(&h.to_string()))
+            .count();
+        if missing > 0 {
+            sc.failures.push(format!(
+                "idx/functions.tsv for {slice_hex} omits {missing} fn.sym handles"
+            ));
+        }
+    }
     for file in &idx {
         if contains_tier_word(&file.contents) {
             sc.failures.push(format!(
@@ -1955,6 +2099,7 @@ fn run_cli(
             "xref",
             "str",
             "imp",
+            "sym",
             "type",
             "claims.claim",
             "claims.\"check\"",
@@ -2026,12 +2171,49 @@ fn run_cli(
             st.query_map([], |r| r.get(0))?
                 .collect::<std::result::Result<_, _>>()?
         };
+        // Function symbols (`fn.sym`), then the other rows of the `sym` table.
+        let fn_syms: Vec<String> = {
+            let mut st = conn.prepare(
+                "SELECT DISTINCT sym FROM fn WHERE sym IS NOT NULL ORDER BY sym LIMIT 200",
+            )?;
+            st.query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        let table_syms: Vec<String> = {
+            let mut st = conn.prepare(
+                "SELECT handle FROM sym WHERE handle NOT IN \
+                 (SELECT sym FROM fn WHERE sym IS NOT NULL) ORDER BY handle LIMIT 200",
+            )?;
+            st.query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?
+        };
         drop(conn);
         for (_, _, h) in &strs {
             go(sc, "cli.view-str", w, &["view", h])?;
         }
-        for h in &syms {
+        for h in syms.iter().chain(&table_syms) {
             go(sc, "cli.view-sym", w, &["view", h])?;
+        }
+        for h in &fn_syms {
+            let before = sc.allowed_hits;
+            let r = go(sc, "cli.view-sym", w, &["view", h])?;
+            sc.fn_sym_views += 1;
+            sc.fn_sym_hits += sc.allowed_hits - before;
+            let framed = parse_frames(&r.stdout)
+                .map(|f| f.iter().any(|f| f.kind == "sym"))
+                .unwrap_or(false);
+            if r.code() != 0 || !framed {
+                sc.fail_once(
+                    "cli.view-sym",
+                    "fn-sym",
+                    format!(
+                        "lyse view {h} (fn.sym) exited {} with{} a sym frame: {}",
+                        r.code(),
+                        if framed { "" } else { "out" },
+                        r.stderr_lossy().trim()
+                    ),
+                );
+            }
         }
         // mem: raw (hex) and --ascii (framed) over the string area
         let sample = fs::read(layout.root.join("samples").join(ws)).unwrap_or_default();
@@ -2250,19 +2432,7 @@ mod tests {
     #[test]
     fn scan_text_allows_only_framed_occurrences_in_allowed_classes() {
         let marker = Marker::from_random("abcdefghijklmnopqrstuvwx");
-        let mut sc = Scanner {
-            impl_token: "INJI_zzzzzzzzzzzz".into(),
-            marker,
-            channels: BTreeMap::new(),
-            leaks: Vec::new(),
-            failures: Vec::new(),
-            notes: Vec::new(),
-            allowed_hits: 0,
-            frames: 0,
-            truncated_frames: 0,
-            verbose: false,
-            repeats: BTreeMap::new(),
-        };
+        let mut sc = Scanner::new(marker, "INJI_zzzzzzzzzzzz".into(), false);
         let body = format!("x {} y", sc.marker.text);
         let framed =
             lyse_frame::frame_default(lyse_frame::FrameKind::Str, body.as_bytes()).to_string();

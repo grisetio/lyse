@@ -128,6 +128,40 @@ pub(crate) fn strip_platform_decorations(raw: &str) -> &str {
         .unwrap_or(s)
 }
 
+/// Strip glibc source-compatibility and fortify wrappers to the function they wrap:
+/// `__isoc99_sscanf` / `__isoc23_strtol` -> `sscanf` / `strtol`, and
+/// `__memcpy_chk` / `__longjmp_chk` -> `memcpy` / `longjmp`.
+///
+/// Returns `None` when `name` is not such a wrapper.
+pub(crate) fn strip_libc_wrapper(name: &str) -> Option<&str> {
+    if let Some(base) = name
+        .strip_prefix("__isoc99_")
+        .or_else(|| name.strip_prefix("__isoc23_"))
+    {
+        return (!base.is_empty()).then_some(base);
+    }
+    let base = name.strip_prefix("__")?.strip_suffix("_chk")?;
+    (!base.is_empty() && !base.starts_with('_')).then_some(base)
+}
+
+/// Candidate allowlist spellings of a raw symbol, most exact first: the decorated-stripped
+/// name, without its Mach-O leading `_`, then the same two with glibc wrappers removed.
+///
+/// Exact spellings win so allowlisted wrappers such as `__memcpy_chk` keep their own token
+/// (their argument lists differ from the wrapped function).
+fn allowlist_candidates(raw: &str) -> impl Iterator<Item = &str> {
+    let cleaned = strip_platform_decorations(raw);
+    let unprefixed = cleaned.strip_prefix('_');
+    [
+        Some(cleaned),
+        unprefixed,
+        strip_libc_wrapper(cleaned),
+        unprefixed.and_then(strip_libc_wrapper),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 /// Match a raw symbol name (or its demangled form) against `lyse_proto::token::SAFE_TOKENS`.
 ///
 /// Always returns an index into the host-owned allowlist or `None`; raw symbol bytes
@@ -137,18 +171,11 @@ pub fn match_safe_token(raw: &str, demangler: &dyn Demangler) -> Option<u16> {
         return None;
     }
 
-    let cleaned = strip_platform_decorations(raw);
-
-    // Exact match first (handles `_exit`, `_start`, `_Unwind_Resume`, `__stack_chk_fail`, etc.).
-    if let Some(idx) = lookup_safe_token(cleaned) {
-        return Some(idx);
-    }
-
-    // Mach-O C symbols carry a leading underscore (`_malloc` -> `malloc`,
-    // `___stack_chk_fail` -> `__stack_chk_fail`, `__exit` -> `_exit`).
-    if let Some(stripped) = cleaned.strip_prefix('_')
-        && let Some(idx) = lookup_safe_token(stripped)
-    {
+    // Exact match first (handles `_exit`, `_start`, `_Unwind_Resume`, `__stack_chk_fail`, etc.),
+    // then Mach-O C symbols without their leading underscore (`_malloc` -> `malloc`,
+    // `___stack_chk_fail` -> `__stack_chk_fail`, `__exit` -> `_exit`), then glibc
+    // fortify / ISO C wrappers (`__read_chk` -> `read`, `__isoc99_sscanf` -> `sscanf`).
+    if let Some(idx) = allowlist_candidates(raw).find_map(lookup_safe_token) {
         return Some(idx);
     }
 
@@ -206,13 +233,7 @@ pub fn is_known_noreturn(raw: &str, demangler: &dyn Demangler) -> bool {
     if raw.is_empty() {
         return false;
     }
-    let cleaned = strip_platform_decorations(raw);
-    if KNOWN_NORETURN.contains(&cleaned) {
-        return true;
-    }
-    if let Some(stripped) = cleaned.strip_prefix('_')
-        && KNOWN_NORETURN.contains(&stripped)
-    {
+    if allowlist_candidates(raw).any(|name| KNOWN_NORETURN.contains(&name)) {
         return true;
     }
     if let Some(demangled) = demangler.demangle(raw) {
@@ -261,6 +282,31 @@ mod tests {
             Some("open")
         );
         assert_eq!(match_safe_token("_my_secret_canary_fn", &d), None);
+    }
+
+    #[test]
+    fn matches_glibc_fortify_and_isoc_wrappers() {
+        let d = CompositeDemangler;
+        let name = |raw: &str| match_safe_token(raw, &d).and_then(safe_token_name);
+        // Allowlisted wrappers keep their own exact token.
+        assert_eq!(name("__snprintf_chk"), Some("__snprintf_chk"));
+        assert_eq!(name("__memcpy_chk@GLIBC_2.3.4"), Some("__memcpy_chk"));
+        assert_eq!(name("___memcpy_chk"), Some("__memcpy_chk"));
+        // Unlisted wrappers fall back to the wrapped function.
+        assert_eq!(name("__read_chk"), Some("read"));
+        assert_eq!(name("__strncpy_chk@GLIBC_2.3.4"), Some("strncpy"));
+        assert_eq!(name("___strncpy_chk"), Some("strncpy"));
+        assert_eq!(name("__isoc99_sscanf"), Some("sscanf"));
+        assert_eq!(name("__isoc99_sscanf@GLIBC_2.7"), Some("sscanf"));
+        assert_eq!(name("__isoc23_sscanf"), Some("sscanf"));
+        // Non-wrappers are untouched.
+        assert_eq!(name("__stack_chk_fail"), Some("__stack_chk_fail"));
+        assert_eq!(strip_libc_wrapper("__chk"), None);
+        assert_eq!(strip_libc_wrapper("___chk"), None);
+        assert_eq!(strip_libc_wrapper("__isoc99_"), None);
+        assert_eq!(name("__my_secret_chk"), None);
+        assert!(is_known_noreturn("__longjmp_chk", &d));
+        assert!(is_known_noreturn("__longjmp_chk@GLIBC_2.11", &d));
     }
 
     #[test]

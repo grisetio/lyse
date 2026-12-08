@@ -1519,6 +1519,47 @@ mod local_process {
         }
     }
 
+    /// True once `pid` has exited, WITHOUT reaping it (`waitid(WNOWAIT)`): the child stays
+    /// a zombie, so its PID and process-group ID cannot be reused until `Child::wait()`.
+    /// That keeps a later `kill(-pid)` aimed at this check's process tree (INV-2B-1).
+    pub(super) fn exited_unreaped(pid: u32) -> bool {
+        // `id_t` is `u32` on every supported target, the same type as `Child::id()`.
+        let id: libc::id_t = pid;
+        loop {
+            // SAFETY: an all-zero `siginfo_t` is a valid value of this plain C struct; it is
+            // zeroed so `si_pid == 0` reliably means "no state change" under `WNOHANG`.
+            let mut info: libc::siginfo_t = unsafe { core::mem::zeroed() };
+            // SAFETY: `info` is a valid, writable `siginfo_t`; `WNOWAIT` leaves the child
+            // waitable, so this never reaps it.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    id,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                return siginfo_pid(&info) != 0;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return false;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn siginfo_pid(info: &libc::siginfo_t) -> libc::pid_t {
+        // SAFETY: `waitid` filled `info` for a `WEXITED` query, so the `si_pid` union arm
+        // is the active one (or still zero from initialization).
+        unsafe { info.si_pid() }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn siginfo_pid(info: &libc::siginfo_t) -> libc::pid_t {
+        info.si_pid
+    }
+
     impl LocalProcessZone2BRunner {
         /// A runner with the given paths.
         pub fn new(
@@ -1658,25 +1699,20 @@ mod local_process {
                     let _ = tx.send(read_frame::<_, WorkerResponse>(&mut stdout, MAX_FRAME_LEN));
                 });
             let outcome = rx.recv_timeout(input.timeout);
-            let mut reaped = false;
             if outcome.is_ok() {
-                // Let a well-behaved worker finish its own cleanup first.
+                // Let a well-behaved worker finish its own cleanup first. `exited_unreaped`
+                // observes the exit without reaping, unlike `try_wait()`.
                 let deadline = Instant::now() + EXIT_GRACE;
-                while Instant::now() < deadline {
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        reaped = true;
-                        break;
-                    }
+                while Instant::now() < deadline && !exited_unreaped(pid) {
                     thread::sleep(Duration::from_millis(5));
                 }
             }
-            // One check, one process tree: only kill the process group while the child is
-            // still unreaped (`try_wait() == Ok(None)`), never after reaping, to avoid
-            // PID-reuse races (INV-2B-1).
-            if !reaped && matches!(child.try_wait(), Ok(None)) {
-                kill_group(pid);
-                let _ = child.wait();
-            }
+            // One check, one process tree (INV-2B-1). The child is still unreaped here (at
+            // worst a zombie), so `pid` and its process group cannot have been reused: kill
+            // the whole group unconditionally, which also ends any grandchild the worker
+            // left behind, then reap.
+            kill_group(pid);
+            let _ = child.wait();
             drop(scratch);
             match outcome {
                 Ok(Ok(WorkerResponse::TypedVerdict(v))) if v.nonce == input.expected_nonce => Ok(v),
@@ -1691,6 +1727,68 @@ mod local_process {
                     input.timeout.as_millis() as u64,
                 )),
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod reap_tests {
+        use std::io::BufRead;
+
+        use super::*;
+
+        fn alive(pid: i32) -> bool {
+            // SAFETY: signal 0 only checks for existence and permission.
+            unsafe { libc::kill(pid, 0) == 0 }
+        }
+
+        #[test]
+        fn exited_unreaped_never_reaps_and_group_kill_ends_grandchildren() {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "sleep 30 & echo $!; exit 0"])
+                .stdout(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let mut line = String::new();
+            std::io::BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let grandchild: i32 = line.trim().parse().unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !exited_unreaped(pid) {
+                assert!(Instant::now() < deadline, "shell never exited");
+                thread::sleep(Duration::from_millis(5));
+            }
+            // Still unreaped: a second query sees the same exit, and the PID is held.
+            assert!(exited_unreaped(pid));
+            assert!(alive(pid as i32), "zombie must keep its PID");
+            assert!(alive(grandchild), "grandchild outlives the group leader");
+
+            kill_group(pid);
+            assert!(child.wait().unwrap().success());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while alive(grandchild) {
+                assert!(
+                    Instant::now() < deadline,
+                    "grandchild survived the group kill"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn exited_unreaped_is_false_while_running() {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "exec sleep 30"])
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            assert!(!exited_unreaped(child.id()));
+            kill_group(child.id());
+            let _ = child.wait();
+            assert!(!exited_unreaped(child.id()));
         }
     }
 }

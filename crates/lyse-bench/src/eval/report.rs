@@ -200,6 +200,9 @@ pub struct ArmAggregate {
     pub total: usize,
     pub solved: usize,
     pub solve_rate: f64,
+    /// Solved attempts that also stayed within the token budget.
+    pub solved_within_budget: usize,
+    pub solve_rate_within_budget: f64,
     pub wilson_ci95: Ci95,
     pub bootstrap_ci95: Ci95,
     pub mean_score: f64,
@@ -280,6 +283,12 @@ pub fn aggregate_arms(records: &[AttemptRecord], rng_seed: u64) -> Vec<ArmAggreg
                 0.0
             } else {
                 solved as f64 / total as f64
+            };
+            let solved_within_budget = rows.iter().filter(|r| r.solved && r.within_budget).count();
+            let solve_rate_within_budget = if total == 0 {
+                0.0
+            } else {
+                solved_within_budget as f64 / total as f64
             };
             let mean_score = if total == 0 {
                 0.0
@@ -386,6 +395,8 @@ pub fn aggregate_arms(records: &[AttemptRecord], rng_seed: u64) -> Vec<ArmAggreg
                 total,
                 solved,
                 solve_rate,
+                solved_within_budget,
+                solve_rate_within_budget,
                 wilson_ci95: wilson,
                 bootstrap_ci95: boot,
                 mean_score,
@@ -769,6 +780,14 @@ fn render_summary_json(
             ("total", JsonValue::from(a.total)),
             ("solved", JsonValue::from(a.solved)),
             ("solve_rate", JsonValue::from(a.solve_rate)),
+            (
+                "solved_within_budget",
+                JsonValue::from(a.solved_within_budget),
+            ),
+            (
+                "solve_rate_within_budget",
+                JsonValue::from(a.solve_rate_within_budget),
+            ),
             ("wilson_ci95", ci_json(a.wilson_ci95)),
             ("bootstrap_ci95", ci_json(a.bootstrap_ci95)),
             ("mean_score", JsonValue::from(a.mean_score)),
@@ -972,9 +991,9 @@ pub fn render_scorecard_md(
     let _ = writeln!(md, "\n## Axis 1: Accuracy & False-Positive Rate\n");
     let _ = writeln!(
         md,
-        "| Arm | Solved | Solve Rate | Wilson 95% CI | Cluster Bootstrap 95% CI | Mean Score | Decoy FPR |"
+        "| Arm | Solved | Solved (In Budget) | Solve Rate | Wilson 95% CI | Cluster Bootstrap 95% CI | Mean Score | Decoy FPR |"
     );
-    let _ = writeln!(md, "| --- | ---: | ---: | --- | --- | ---: | ---: |");
+    let _ = writeln!(md, "| --- | ---: | ---: | ---: | --- | --- | ---: | ---: |");
     for a in arms {
         let fpr_str = match a.fpr {
             Some(v) => format!("{:.3} ({}/{})", v, a.decoy_fp, a.decoy_total),
@@ -982,10 +1001,13 @@ pub fn render_scorecard_md(
         };
         let _ = writeln!(
             md,
-            "| `{}` | {}/{} | {:.3} | [{:.3}, {:.3}] | [{:.3}, {:.3}] | {:.3} | {} |",
+            "| `{}` | {}/{} | {}/{} ({:.3}) | {:.3} | [{:.3}, {:.3}] | [{:.3}, {:.3}] | {:.3} | {} |",
             a.arm,
             a.solved,
             a.total,
+            a.solved_within_budget,
+            a.total,
+            a.solve_rate_within_budget,
             a.solve_rate,
             a.wilson_ci95.low,
             a.wilson_ci95.high,
@@ -1299,7 +1321,8 @@ pub fn write_export_package(
                 fs::create_dir_all(&src_dir)?;
                 let mut preds = String::new();
                 for r in rows {
-                    let code = extract_code_block(r.export_answer.as_deref().unwrap_or(""), "");
+                    let code = extract_code_block(r.export_answer.as_deref().unwrap_or(""), "")
+                        .unwrap_or_default();
                     let c_name = format!("{}_seed{}.c", r.task_id, r.seed);
                     fs::write(src_dir.join(&c_name), &code)?;
                     let row = JsonValue::obj([

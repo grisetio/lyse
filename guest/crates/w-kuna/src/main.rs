@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! `w-kuna` binary: serves `WorkerRequest::DecompileT2` over stdin/stdout.
+//! `w-kuna` binary: serves `WorkerRequest::DecompileT2` and `DecompileT2Batch`
+//! over stdin/stdout, on one persistent `kuna serve` process per sample.
 //!
 //! The process never writes target-derived text. Stdout carries only
 //! `WorkerResponse` frames. Its own stderr carries only usage text and closed
@@ -21,17 +22,19 @@ use w_kuna::worker::{Sample, Worker, hash_file, load_facts, serve};
 const USAGE: &str = "\
 usage: w-kuna [options]
 
-Serves lyse_proto::wire WorkerRequest::DecompileT2 frames on stdin and writes
-WorkerResponse frames to stdout.
+Serves lyse_proto::wire WorkerRequest::DecompileT2 and DecompileT2Batch frames
+on stdin and writes WorkerResponse frames to stdout. Each sample gets a
+persistent `kuna serve` process, started on its first request; a kuna without
+`serve` falls back to one `kuna decompile` process per function.
 
 options:
   --kuna-bin <path>      pinned kuna CLI (default: /usr/bin/kuna)
   --jail-bin <path>      run each kuna through `<path> --profile strict-rust ... --`
   --jail-arg <arg>       extra option for the jail, placed before `--` (repeatable)
-  --pool-size <n>        concurrent kuna processes, 1..=64
+  --pool-size <n>        concurrent kuna requests, 1..=64
                          (default: $LYSE_KUNA_POOL, else CPU count clamped to 2..=4)
   --timeout-ms <ms>      per-function wall-clock timeout (default: 5000)
-  --max-output <bytes>   per-process stdout cap (default: 4194304)
+  --max-output <bytes>   cap on one kuna answer (default: 4194304)
   --sample <path>        a slice this worker serves, keyed by its SHA-256 (repeatable)
   --facts <path>         T0T1Result frame for the preceding --sample
   --help, --version

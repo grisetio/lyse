@@ -5,15 +5,15 @@
 //! and validated claim names only. Rows are sorted, so output is deterministic
 //! for any input order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
 
 use lyse_proto::handle::Handle;
-use lyse_proto::id::{FnContentHash, Sha256};
+use lyse_proto::id::{FnContentHash, FnHashAlg, Sha256};
 use lyse_proto::manifest::IdxEntry;
 
-use crate::atomic::{PublishMode, write_atomic};
+use crate::atomic::{PublishMode, sync_dir_data, write_atomic_batch_file};
 use crate::overlay::ClaimsOverlay;
 use crate::{RenderError, safe_token};
 
@@ -53,6 +53,16 @@ pub struct FunctionRow {
     pub lib_match: Option<u16>,
     /// Symbol handle, if the binary names this function.
     pub sym: Option<Handle>,
+    /// Safe-token index of that symbol's name, if allowlisted (INV-RED-3).
+    pub sym_safe_token: Option<u16>,
+    /// Basic blocks in the function.
+    pub blocks: u32,
+    /// Call edges whose callee is this function.
+    pub in_deg: u32,
+    /// Call edges made from this function.
+    pub out_deg: u32,
+    /// Distinct strings referenced from this function.
+    pub strs: u32,
     pub content_hash: Option<FnContentHash>,
 }
 
@@ -61,9 +71,13 @@ pub struct FunctionRow {
 pub struct ImportRow {
     /// Address of the import slot (GOT entry, IAT entry, or stub).
     pub slot_va: u64,
+    /// Address of the PLT / stub trampoline that calls through the slot, if any.
+    pub stub_va: Option<u64>,
     pub sym: Handle,
     /// Safe-token index when the imported name is on the allowlist.
     pub safe_token: Option<u16>,
+    /// Distinct functions that call this import.
+    pub callers: u32,
 }
 
 /// Encoding of a scanned string.
@@ -93,6 +107,10 @@ pub struct StringRow {
     /// Length of the underlying bytes.
     pub len: u64,
     pub encoding: StrEncoding,
+    /// Cross-references that point at the string.
+    pub xref_cnt: u32,
+    /// Lowest entry VA of a function that references the string.
+    pub first_fn: Option<u64>,
 }
 
 /// Segment or section kind.
@@ -200,6 +218,8 @@ impl XrefKind {
 pub struct XrefRow {
     pub from_va: u64,
     pub to_va: u64,
+    /// Entry VA of the function containing `from_va`, if any.
+    pub fn_va: Option<u64>,
     pub kind: XrefKind,
 }
 
@@ -247,16 +267,47 @@ pub fn idx_manifest_entries(files: &[IdxFile], generation: u64) -> BTreeMap<Stri
         .collect()
 }
 
-/// Publish every file into `idx_dir` with [`write_atomic`] and mode `0444`.
+/// Publish every file into `idx_dir` with mode `0444`.
 /// Call this before publishing `facts.db` and `MANIFEST` (INV-GEN-1).
+///
+/// Same as [`publish_idx_files_cached`] with an empty cache, so every file is written.
 pub fn publish_idx_files(idx_dir: &Path, files: &[IdxFile]) -> io::Result<()> {
+    publish_idx_files_cached(idx_dir, files, &mut HashMap::new())
+}
+
+/// Publish the files of `files` that changed since the last call, with mode `0444`.
+///
+/// `prev_hashes` maps a file name to the SHA-256 of the contents last published by
+/// this caller. A file is skipped when its hash matches and it is still on disk.
+/// Changed files are replaced atomically with [`write_atomic_batch_file`], then
+/// `idx_dir` is synced once with [`sync_dir_data`]; only then is `prev_hashes`
+/// updated. `idx/` is a rebuildable cache (INV-GEN-1, INV-DB-1): `MANIFEST`,
+/// published after this, is the commit point and records every file's hash.
+pub fn publish_idx_files_cached(
+    idx_dir: &Path,
+    files: &[IdxFile],
+    prev_hashes: &mut HashMap<String, [u8; 32]>,
+) -> io::Result<()> {
+    let mut written: Vec<(&'static str, [u8; 32])> = Vec::new();
     for f in files {
-        write_atomic(
+        let hash = f.sha256().0;
+        if prev_hashes.get(f.name) == Some(&hash) && idx_dir.join(f.name).is_file() {
+            continue;
+        }
+        write_atomic_batch_file(
             idx_dir,
             f.name,
             f.contents.as_bytes(),
             PublishMode::ReadOnly,
         )?;
+        written.push((f.name, hash));
+    }
+    if written.is_empty() {
+        return Ok(());
+    }
+    sync_dir_data(idx_dir)?;
+    for (name, hash) in written {
+        prev_hashes.insert(name.to_string(), hash);
     }
     Ok(())
 }
@@ -298,15 +349,40 @@ impl Table {
     }
 }
 
-/// Function display name: claim name, else library safe token, else `sub_<va>`.
-fn fn_display(va: u64, lib: Option<u16>, overlay: &ClaimsOverlay) -> Result<String, RenderError> {
+/// Function display name: claim name, else library safe token, else symbol safe
+/// token, else `sub_<va>`.
+fn fn_display(
+    va: u64,
+    lib: Option<u16>,
+    sym: Option<u16>,
+    overlay: &ClaimsOverlay,
+) -> Result<String, RenderError> {
     if let Some(n) = overlay.fn_name(va) {
         return Ok(n.to_string());
     }
-    if let Some(i) = lib {
+    if let Some(i) = lib.or(sym) {
         return Ok(safe_token(i)?.to_string());
     }
     Ok(overlay.display_fn_name(va))
+}
+
+/// Hex digits of `fn_content_hash` kept in `idx/functions.tsv`. The full hash stays
+/// in `facts.db` `fn.fn_content_hash`.
+pub const IDX_FN_HASH_PREFIX_HEX: usize = 12;
+
+/// Compact `idx/` spelling of a function content hash: `fnhash1:<12 hex>` or
+/// `range1:<12 hex>`.
+fn compact_fn_hash(h: &FnContentHash) -> String {
+    let tag = match h.alg {
+        FnHashAlg::LyseFnHashV1 => "fnhash1",
+        FnHashAlg::RangeV1 => "range1",
+    };
+    let hex = h.hash.to_hex();
+    format!("{tag}:{}", &hex[..IDX_FN_HASH_PREFIX_HEX])
+}
+
+fn opt_hx(v: Option<u64>) -> String {
+    v.map_or_else(|| "-".to_string(), hx)
 }
 
 fn hx(v: u64) -> String {
@@ -322,24 +398,40 @@ fn render_functions(rows: &[FunctionRow], overlay: &ClaimsOverlay) -> Result<Idx
             r.origin,
             r.lib_match,
             r.sym,
+            r.sym_safe_token,
             r.content_hash,
         )
     });
     let mut t = Table::new(
         IDX_FILE_NAMES[0],
-        &["entry_va", "size", "origin", "name", "sym", "content_hash"],
+        &[
+            "entry_va",
+            "size",
+            "origin",
+            "name",
+            "sym",
+            "blocks",
+            "in_deg",
+            "out_deg",
+            "strs",
+            "content_hash",
+        ],
     );
     for r in rows {
-        let hash = r.content_hash.map_or_else(
-            || "-".to_string(),
-            |h| format!("{}:{}", h.alg.as_str(), h.hash.to_hex()),
-        );
+        let hash = r
+            .content_hash
+            .as_ref()
+            .map_or_else(|| "-".to_string(), compact_fn_hash);
         t.row(&[
             &hx(r.entry_va),
             &r.size.to_string(),
             r.origin.as_str(),
-            &fn_display(r.entry_va, r.lib_match, overlay)?,
+            &fn_display(r.entry_va, r.lib_match, r.sym_safe_token, overlay)?,
             &opt_handle(r.sym),
+            &r.blocks.to_string(),
+            &r.in_deg.to_string(),
+            &r.out_deg.to_string(),
+            &r.strs.to_string(),
             &hash,
         ]);
     }
@@ -349,12 +441,17 @@ fn render_functions(rows: &[FunctionRow], overlay: &ClaimsOverlay) -> Result<Idx
 fn render_imports(rows: &[ImportRow]) -> Result<IdxFile, RenderError> {
     let mut rows = rows.to_vec();
     rows.sort();
-    let mut t = Table::new(IDX_FILE_NAMES[1], &["slot_va", "sym", "name"]);
+    let mut t = Table::new(
+        IDX_FILE_NAMES[1],
+        &["slot_va", "stub_va", "sym", "name", "callers"],
+    );
     for r in rows {
         t.row(&[
             &hx(r.slot_va),
+            &opt_hx(r.stub_va),
             &r.sym.to_string(),
             safe_or_dash(r.safe_token)?,
+            &r.callers.to_string(),
         ]);
     }
     Ok(t.finish())
@@ -363,12 +460,17 @@ fn render_imports(rows: &[ImportRow]) -> Result<IdxFile, RenderError> {
 fn render_strings(rows: &[StringRow]) -> IdxFile {
     let mut rows = rows.to_vec();
     rows.sort();
-    let mut t = Table::new(IDX_FILE_NAMES[2], &["handle", "len", "encoding"]);
+    let mut t = Table::new(
+        IDX_FILE_NAMES[2],
+        &["handle", "len", "encoding", "xref_cnt", "first_fn"],
+    );
     for r in rows {
         t.row(&[
             &r.handle.to_string(),
             &r.len.to_string(),
             r.encoding.as_str(),
+            &r.xref_cnt.to_string(),
+            &opt_hx(r.first_fn),
         ]);
     }
     t.finish()
@@ -403,7 +505,31 @@ fn render_segments(rows: &[SegmentRow]) -> IdxFile {
     t.finish()
 }
 
-fn render_calls(rows: &[CallRow], overlay: &ClaimsOverlay) -> Result<IdxFile, RenderError> {
+/// Host safe-token names by function entry VA: `(lib_match, sym_safe_token)`.
+type FnTokens = HashMap<u64, (Option<u16>, Option<u16>)>;
+
+fn fn_tokens(functions: &[FunctionRow]) -> FnTokens {
+    functions
+        .iter()
+        .map(|f| (f.entry_va, (f.lib_match, f.sym_safe_token)))
+        .collect()
+}
+
+/// [`fn_display`] for a VA that may or may not be a known function.
+fn fn_display_at(
+    va: u64,
+    tokens: &FnTokens,
+    overlay: &ClaimsOverlay,
+) -> Result<String, RenderError> {
+    let (lib, sym) = tokens.get(&va).copied().unwrap_or((None, None));
+    fn_display(va, lib, sym, overlay)
+}
+
+fn render_calls(
+    rows: &[CallRow],
+    tokens: &FnTokens,
+    overlay: &ClaimsOverlay,
+) -> Result<IdxFile, RenderError> {
     let mut rows = rows.to_vec();
     rows.sort();
     let mut t = Table::new(
@@ -419,7 +545,7 @@ fn render_calls(rows: &[CallRow], overlay: &ClaimsOverlay) -> Result<IdxFile, Re
     );
     for r in rows {
         let (kind, callee_va, callee) = match r.target {
-            CallTarget::Direct(va) => ("direct", hx(va), overlay.display_fn_name(va)),
+            CallTarget::Direct(va) => ("direct", hx(va), fn_display_at(va, tokens, overlay)?),
             CallTarget::Import { sym, safe_token } => (
                 "import",
                 "-".to_string(),
@@ -432,7 +558,7 @@ fn render_calls(rows: &[CallRow], overlay: &ClaimsOverlay) -> Result<IdxFile, Re
         };
         t.row(&[
             &hx(r.caller_va),
-            &overlay.display_fn_name(r.caller_va),
+            &fn_display_at(r.caller_va, tokens, overlay)?,
             &hx(r.site_va),
             kind,
             &callee_va,
@@ -445,9 +571,14 @@ fn render_calls(rows: &[CallRow], overlay: &ClaimsOverlay) -> Result<IdxFile, Re
 fn render_xrefs(rows: &[XrefRow]) -> IdxFile {
     let mut rows = rows.to_vec();
     rows.sort();
-    let mut t = Table::new(IDX_FILE_NAMES[5], &["from_va", "to_va", "kind"]);
+    let mut t = Table::new(IDX_FILE_NAMES[5], &["from_va", "to_va", "fn_va", "kind"]);
     for r in rows {
-        t.row(&[&hx(r.from_va), &hx(r.to_va), r.kind.as_str()]);
+        t.row(&[
+            &hx(r.from_va),
+            &hx(r.to_va),
+            &opt_hx(r.fn_va),
+            r.kind.as_str(),
+        ]);
     }
     t.finish()
 }
@@ -463,7 +594,7 @@ pub fn render_idx_files(
         render_imports(&facts.imports)?,
         render_strings(&facts.strings),
         render_segments(&facts.segments),
-        render_calls(&facts.calls, overlay)?,
+        render_calls(&facts.calls, &fn_tokens(&facts.functions), overlay)?,
         render_xrefs(&facts.xrefs),
     ];
     debug_assert!(files.iter().map(|f| f.name).eq(IDX_FILE_NAMES));

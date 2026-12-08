@@ -37,6 +37,7 @@ use object::{Architecture, BinaryFormat, File, Object as _};
 
 use crate::binary::ParsedTarget;
 use crate::compile::{compile_candidate_object, extract_candidate_function_bytes};
+use crate::coordinator::{VerifyError, candidate_failure_reason};
 
 /// Synthetic symbol name used when wrapping raw target function bytes into an
 /// `objdiff-core` left-hand `Object`. Never exposed in `FailFeedback`.
@@ -788,11 +789,11 @@ pub fn check_impl_bytes_with_summary(
     claim: &ImplClaimValue,
     clang_path: Option<&Path>,
     scratch_dir: Option<&Path>,
-) -> (TypedVerdict, Option<BytesDiffSummary>) {
+) -> Result<(TypedVerdict, Option<BytesDiffSummary>), VerifyError> {
     // §8.1 / caps.rs: `pe-x86_64` `check-bytes` is `degraded(const_only)`.
     // Refuse `impl` byte checks on PE so they never mint `Verified` against the matrix.
     if target.format_isa == TargetFormatIsa::PeX86_64 {
-        return (
+        return Ok((
             TypedVerdict {
                 nonce,
                 slice_sha256: target.slice_sha256,
@@ -812,14 +813,14 @@ pub fn check_impl_bytes_with_summary(
                 fail_feedback: None,
             },
             None,
-        );
+        ));
     }
 
     let obj_bytes = match compile_candidate_object(&claim.source, arch_abi, clang_path, scratch_dir)
     {
         Ok(b) => b,
-        Err(_) => {
-            return (
+        Err(e) => {
+            return Ok((
                 TypedVerdict {
                     nonce,
                     slice_sha256: target.slice_sha256,
@@ -829,21 +830,17 @@ pub fn check_impl_bytes_with_summary(
                         hit_blocks: 0,
                         total_blocks: 0,
                     },
-                    cases_run: 1,
+                    cases_run: 0,
                     unsupported_insns: 0,
                     fp_simd_insns: 0,
                     unstubbed_calls: 0,
                     budget_exhausted: false,
                     assumptions: Vec::new(),
-                    verdict: Verdict::Fail,
-                    fail_feedback: Some(FailFeedback {
-                        diverging_input: Vec::new(),
-                        observable: ObservableKind::OutBuffer,
-                        target_pc: entry_va,
-                    }),
+                    verdict: Verdict::Inconclusive(candidate_failure_reason(e)?),
+                    fail_feedback: None,
                 },
                 None,
-            );
+            ));
         }
     };
 
@@ -851,7 +848,7 @@ pub fn check_impl_bytes_with_summary(
     let target_bytes = match target.read_va_bytes(entry_va, span_len) {
         Ok(b) => b,
         Err(_) => {
-            return (
+            return Ok((
                 TypedVerdict {
                     nonce,
                     slice_sha256: target.slice_sha256,
@@ -878,7 +875,7 @@ pub fn check_impl_bytes_with_summary(
                     }),
                 },
                 None,
-            );
+            ));
         }
     };
 
@@ -886,7 +883,7 @@ pub fn check_impl_bytes_with_summary(
         match diff_target_bytes_with_candidate_obj(isa, entry_va, &target_bytes, &obj_bytes) {
             Ok(pair) => pair,
             Err(_) => {
-                return (
+                return Ok((
                     TypedVerdict {
                         nonce,
                         slice_sha256: target.slice_sha256,
@@ -910,7 +907,7 @@ pub fn check_impl_bytes_with_summary(
                         }),
                     },
                     None,
-                );
+                ));
             }
         };
 
@@ -937,7 +934,7 @@ pub fn check_impl_bytes_with_summary(
     };
 
     if exact_bytes && summary.is_exact_match() {
-        (
+        Ok((
             TypedVerdict {
                 nonce,
                 slice_sha256: target.slice_sha256,
@@ -957,10 +954,10 @@ pub fn check_impl_bytes_with_summary(
                 fail_feedback: None,
             },
             Some(summary),
-        )
+        ))
     } else {
         let fb = encode_stingy_fail_feedback(&summary, diff_kind, entry_va);
-        (
+        Ok((
             TypedVerdict {
                 nonce,
                 slice_sha256: target.slice_sha256,
@@ -980,7 +977,7 @@ pub fn check_impl_bytes_with_summary(
                 fail_feedback: Some(fb),
             },
             Some(summary),
-        )
+        ))
     }
 }
 
@@ -997,7 +994,7 @@ pub fn check_impl_bytes(
     claim: &ImplClaimValue,
     clang_path: Option<&Path>,
     scratch_dir: Option<&Path>,
-) -> TypedVerdict {
+) -> Result<TypedVerdict, VerifyError> {
     check_impl_bytes_with_summary(
         nonce,
         target,
@@ -1010,7 +1007,7 @@ pub fn check_impl_bytes(
         clang_path,
         scratch_dir,
     )
-    .0
+    .map(|(verdict, _)| verdict)
 }
 
 #[cfg(test)]
@@ -1059,7 +1056,8 @@ mod s1_s2_tests {
             &claim,
             None,
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(verdict.verdict, Verdict::Unsupported);
         assert_eq!(verdict.assumptions, vec![AssumptionCode::ConstOnly]);
         assert!(summary.is_none());

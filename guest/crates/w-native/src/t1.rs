@@ -85,6 +85,9 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
             hash: Sha256::from_bytes(func.content_hash.hash),
         };
 
+        // Name the function by its symbol (or, for a PLT/`__stubs` entry, its import).
+        // Only re-verifiable handles are emitted so `lyse view sym@...` always resolves.
+        let sym_meta = t0.sym_by_va.get(&func.entry_va);
         fns.push(FnRecord {
             entry_va: func.entry_va,
             size: fn_size,
@@ -92,6 +95,8 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
             lib_safe_token,
             fn_content_hash,
             block_count: u32::try_from(func.blocks.len()).unwrap_or(u32::MAX),
+            sym: sym_meta.filter(|m| m.is_backed()).map(|m| m.handle),
+            sym_safe_token: sym_meta.and_then(|m| m.safe_token),
         });
 
         for edge in &func.calls {
@@ -160,6 +165,7 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
         xrefs,
         strs: t0.strs,
         imps: t0.imps,
+        syms: t0.syms,
         asm_streams,
     };
 

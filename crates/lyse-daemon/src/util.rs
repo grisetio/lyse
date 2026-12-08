@@ -3,7 +3,8 @@
 //! Shared OS, CSPRNG, ULID, socket-activation, and atomic SQLite snapshot helpers.
 //!
 //! `unsafe` in `lyse-daemon` is strictly isolated to OS CSPRNG (`getentropy` / `getrandom`),
-//! `LISTEN_FDS` socket-activation FD adoption, and signal installation in `main.rs`.
+//! `LISTEN_FDS` socket-activation FD adoption, plain `fsync(2)` on Apple targets
+//! ([`sync_file_data`], [`sync_dir_data`]), and signal installation in `main.rs`.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -89,6 +90,52 @@ pub fn ensure_dir_mode(dir: &Path, mode: u32) -> io::Result<()> {
     fs::set_permissions(dir, fs::Permissions::from_mode(mode))
 }
 
+/// Plain data sync of `f` for rebuildable or content-addressed files (`INV-DB-1`).
+///
+/// Apple: `fsync(2)` (about 0.04 ms on APFS). Rust's `File::sync_data()` is
+/// `F_FULLFSYNC` there (about 4.7 ms), the same as `sync_all()`.
+/// Elsewhere: `File::sync_data()` (`fdatasync(2)`).
+pub fn sync_file_data(f: &File) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        loop {
+            // SAFETY: `fsync` on a valid open descriptor owned by `f` for this call.
+            let rc = unsafe { libc::fsync(f.as_raw_fd()) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        f.sync_data()
+    }
+}
+
+/// Plain directory sync after renames into `dir`, for rebuildable or content-addressed
+/// files. Filesystems that reject a directory sync (`EINVAL`, `EBADF`, `ENOTSUP`) are
+/// accepted.
+pub fn sync_dir_data(dir: &Path) -> io::Result<()> {
+    let d = File::open(dir)?;
+    match sync_file_data(&d) {
+        Ok(()) => Ok(()),
+        Err(e) if dir_sync_unsupported(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn dir_sync_unsupported(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::InvalidInput
+        || e.kind() == io::ErrorKind::Unsupported
+        || e.raw_os_error() == Some(libc::EINVAL)
+        || e.raw_os_error() == Some(libc::EBADF)
+        || e.raw_os_error() == Some(libc::ENOTSUP)
+}
+
 /// Best-effort directory fsync so atomic renames are durable.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     match File::open(dir)?.sync_all() {
@@ -138,8 +185,10 @@ pub struct StagedSnapshot {
 }
 
 impl StagedSnapshot {
-    /// Verify rollback-journal header (`INV-DB-1`), `fsync`, `chmod 0444`, atomic `rename`,
-    /// and `sync_dir`. Cleans up the temporary file on any error.
+    /// Verify rollback-journal header (`INV-DB-1`), plain data sync ([`sync_file_data`]),
+    /// `chmod 0444`, atomic `rename`, and [`sync_dir_data`]. Cleans up the temporary file
+    /// on any error. Every published snapshot (`pub/jobs.db`, `ws/<slice>/facts.db`) is
+    /// rebuildable from the daemon's private database, so `F_FULLFSYNC` is not needed.
     pub fn finalize(self) -> Result<PathBuf, SnapshotError> {
         let res = (|| -> Result<(), SnapshotError> {
             let mut f = File::open(&self.tmp_path)?;
@@ -150,12 +199,12 @@ impl StagedSnapshot {
                     "published snapshot is not in rollback-journal format (INV-DB-1)",
                 )));
             }
-            f.sync_all()?;
+            sync_file_data(&f)?;
             f.set_permissions(fs::Permissions::from_mode(0o444))?;
             drop(f);
 
             fs::rename(&self.tmp_path, &self.final_path)?;
-            sync_dir(&self.dest_dir)?;
+            sync_dir_data(&self.dest_dir)?;
             Ok(())
         })();
 
@@ -202,8 +251,8 @@ pub fn stage_sqlite_snapshot(
 /// 1. `VACUUM INTO <dest_dir>/.<name>.tmp.<pid>.<n>` — creates a clean, self-contained
 ///    rollback-journal SQLite database with zero `-wal` or `-shm` files.
 /// 2. Verify header bytes 18..20 are `(1, 1)` (legacy rollback-journal format, NOT WAL).
-/// 3. `sync_all()` + `chmod 0444`.
-/// 4. Atomic `rename()` into `<dest_dir>/<final_name>`, followed by `sync_dir()`.
+/// 3. Plain data sync ([`sync_file_data`]) + `chmod 0444`.
+/// 4. Atomic `rename()` into `<dest_dir>/<final_name>`, followed by [`sync_dir_data`].
 pub fn publish_sqlite_snapshot(
     conn: &Connection,
     dest_dir: &Path,

@@ -702,4 +702,49 @@ mod tests {
             assert!(classify_text_cell(bad).is_none(), "{bad}");
         }
     }
+
+    /// `fn.sym` and the `sym` table pass INV-DB-5 with canonical handles and safe tokens,
+    /// and a raw symbol name in either is still a violation.
+    #[test]
+    fn db5_sym_table_and_fn_sym() {
+        use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
+        let tmp = crate::util::TempDir::new("db5-sym").unwrap();
+        let dest = tmp.path().join("facts.db");
+        let b = crate::state::SnapshotBuilder::create(&dest, crate::state::FACTS_DDL).unwrap();
+        let h = Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::FileOff(0x40), b"_secret_fn")
+            .to_string();
+        b.conn
+            .execute(
+                "INSERT INTO fn VALUES (4096, 16, 'main', 0, 1, 1, x'00', 1, 1, 'lyse-disasm', ?1)",
+                [&h],
+            )
+            .unwrap();
+        b.conn
+            .execute(
+                "INSERT INTO sym VALUES (?1, 4096, 64, 10, NULL), ('sym@0x2000#0123456789ab', NULL, 80, 4, 'main')",
+                [&h],
+            )
+            .unwrap();
+        let path = b.publish().unwrap();
+        let (cells, bad) = db5_violations(&path).unwrap();
+        assert!(cells > 0);
+        assert!(bad.is_empty(), "{bad:?}");
+
+        let dest = tmp.path().join("bad.db");
+        let b = crate::state::SnapshotBuilder::create(&dest, crate::state::FACTS_DDL).unwrap();
+        b.conn
+            .execute_batch(
+                "INSERT INTO fn VALUES (4096, 16, NULL, 0, 1, 1, x'00', 1, 1, 'lyse-disasm', '_secret_fn');
+                 INSERT INTO sym VALUES ('_secret_fn', 4096, 64, 10, NULL);",
+            )
+            .unwrap();
+        let path = b.publish().unwrap();
+        let (_, bad) = db5_violations(&path).unwrap();
+        let cols: Vec<_> = bad
+            .iter()
+            .map(|v| format!("{}.{}", v.table, v.column))
+            .collect();
+        assert!(cols.contains(&"fn.sym".to_string()), "{cols:?}");
+        assert!(cols.contains(&"sym.handle".to_string()), "{cols:?}");
+    }
 }

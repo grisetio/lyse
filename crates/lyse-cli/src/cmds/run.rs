@@ -41,6 +41,8 @@ pub struct RunArgs {
     pub backend: TraceBackendKind,
     pub script: TraceScript,
     pub wait: bool,
+    /// `--help` was given; nothing else is validated.
+    pub help: bool,
 }
 
 pub fn execute(
@@ -50,6 +52,9 @@ pub fn execute(
     // Parse everything first so `--ws` is honored, but report `unsupported` before a
     // usage error: an unprovisioned host never runs a trace (INV-OUT-3).
     let parsed = parse_args(parser, ws_flag);
+    if matches!(parsed, Ok(RunArgs { help: true, .. })) {
+        return crate::cmds::print_verb_help(USAGE.trim_start_matches("E_INVALID_REQUEST: "));
+    }
     let env = LyseEnv::from_process(ws_flag.clone());
     if !zone3_provisioned(&env) {
         return Err(CliError::unsupported(
@@ -124,6 +129,14 @@ pub fn parse_args(
         .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
     {
         match arg {
+            Short('h') | Long("help") => {
+                return Ok(RunArgs {
+                    backend,
+                    script,
+                    wait,
+                    help: true,
+                });
+            }
             Long("ws") => *ws_flag = Some(arg_string(parser)?),
             Long("bp") => script.breakpoints.push(TraceBreakpoint {
                 va: parse_hex_va(&arg_string(parser)?)?,
@@ -180,6 +193,7 @@ pub fn parse_args(
         backend,
         script,
         wait,
+        help: false,
     })
 }
 

@@ -323,3 +323,196 @@ fn inv_red_7_translator_alone_drops_marker() {
         assert_no_marker("document tokens", &resp.encode_frame().unwrap());
     }
 }
+
+// ---------------------------------------------------------------------------
+// The same hostile channels through `kuna serve` and `DecompileT2Batch`.
+// ---------------------------------------------------------------------------
+
+/// The one function record inside a hostile document.
+fn record_of(doc: &str, end_marker: &str) -> String {
+    let start = doc.find(r#""functions": ["#).expect("functions array") + r#""functions": ["#.len();
+    let end = doc.rfind(end_marker).expect("end of functions array");
+    doc[start..end].to_string()
+}
+
+/// A document as `kuna serve` writes it: one line.
+fn one_line(doc: &str) -> String {
+    doc.replace('\n', "")
+}
+
+fn serve_fixture() -> Fixture {
+    let dir = TempDir::new("leak-serve");
+    let c = hostile_c_doc(0x1000);
+    let ast = hostile_ast_doc(0x2000);
+    let c_rec = record_of(&c, "],\n  \"assertions\"");
+    let ast_rec = record_of(&ast, "]}");
+    let err_rec = format!(
+        r#"{{"name": "{MARKER}", "address": 16384, "code": null, "error": "{MARKER} failed"}}"#
+    );
+    let lines = [
+        ("0x1000", one_line(&c)),
+        ("0x2000", one_line(&ast)),
+        (
+            "0x4000",
+            format!(r#"{{"functions": [{err_rec}], "error": "{MARKER}"}}"#),
+        ),
+        (
+            "0x7000",
+            format!(r#"{{"binary": "{MARKER}", "count": 0, "functions": [], "error": "decompilation produced zero function bodies {MARKER}"}}"#),
+        ),
+        (
+            "0x1000_0x2000",
+            one_line(&format!(r#"{{"binary": "{MARKER}", "functions": [{c_rec},{ast_rec}], "error": null}}"#)),
+        ),
+        (
+            "0x1000_0x4000_0x2000",
+            one_line(&format!(
+                r#"{{"functions": [{c_rec},{err_rec},{ast_rec}], "error": "decompilation failed for {MARKER}"}}"#
+            )),
+        ),
+    ];
+    for (key, line) in &lines {
+        std::fs::write(dir.path().join(format!("line_{key}.json")), line).unwrap();
+    }
+    let d = dir.path().display();
+    let script = format!(
+        r#"#!/bin/sh
+echo '{MARKER} stderr diagnostic: per-function decompile budget' >&2
+[ "$1" = serve ] || exit 2
+while IFS= read -r line; do
+  echo '{MARKER} per-request stderr' >&2
+  key=$(printf '%s' "$line" | tr ' ' '_')
+  case "$key" in
+    0x3000) printf '{MARKER} this is not json {{\n' ;;
+    0x5000) exec yes '{MARKER}{MARKER}' | tr -d '\n' ;;
+    0x6000) printf '{{"functions": [{{"name": "{MARKER}"'; exec sleep 30 ;;
+    0x8000) printf '{{"name": "{MARKER}"'; kill -SEGV $$ ;;
+    0x9000) printf '\377\376{MARKER}\n' ;;
+    *)
+      if [ -f "{d}/line_$key.json" ]; then cat "{d}/line_$key.json"
+      else printf '{{"error": "{MARKER} no function", "functions": []}}'; fi
+      echo ;;
+  esac
+done
+"#
+    );
+    let kuna = write_script(&dir, "kuna", &script);
+    let sample = dir.path().join(format!("{MARKER}.bin"));
+    std::fs::write(&sample, format!("\x7fELF {MARKER}")).unwrap();
+    let slice = hash_file(&sample).unwrap();
+    let mut cfg = PoolConfig::new(kuna);
+    cfg.size = 4;
+    cfg.timeout = Duration::from_millis(1500);
+    cfg.max_output = 64 * 1024;
+    let mut worker = Worker::new(KunaPool::new(cfg));
+    worker.add_sample(
+        slice,
+        Sample {
+            path: sample,
+            index: HandleIndex::new(),
+        },
+    );
+    Fixture {
+        _dir: dir,
+        worker,
+        slice,
+    }
+}
+
+#[test]
+fn inv_red_7_no_marker_through_kuna_serve_and_batches() {
+    use lyse_proto::token::DiagCode;
+    let fx = serve_fixture();
+    let batches: [&[u64]; 3] = [
+        &[0x1000, 0x2000],
+        &[0x1000, 0x4000, 0x2000],
+        &[0x2000, 0x6000, 0x1000],
+    ];
+    let mut input = Vec::new();
+    for &va in CASES {
+        input.extend(
+            WorkerRequest::DecompileT2 {
+                slice_sha256: fx.slice,
+                entry_va: va,
+            }
+            .encode_frame()
+            .unwrap(),
+        );
+    }
+    for vas in batches {
+        input.extend(
+            WorkerRequest::DecompileT2Batch {
+                slice_sha256: fx.slice,
+                entry_vas: vas.to_vec(),
+            }
+            .encode_frame()
+            .unwrap(),
+        );
+    }
+    let mut out = Vec::new();
+    serve(&fx.worker, Cursor::new(input), &mut out, 16).unwrap();
+    assert_no_marker("serialized serve-mode response stream", &out);
+
+    let mut r = Cursor::new(out);
+    let mut responses = Vec::new();
+    for _ in 0..CASES.len() + batches.len() {
+        let resp: WorkerResponse = read_frame(&mut r, MAX_FRAME_LEN).unwrap();
+        assert_no_marker("debug form", format!("{resp:?}").as_bytes());
+        responses.push(resp);
+    }
+    assert_eq!(r.position() as usize, r.get_ref().len());
+    assert!(fx.worker.pool().servers_started() > 0, "the serve path ran");
+
+    // Singles: the same outcomes as the one-shot path.
+    for (i, va) in [(0usize, 0x1000u64), (1, 0x2000)] {
+        let WorkerResponse::DecompileResult { entry_va, tokens, .. } = &responses[i] else {
+            panic!("0x{va:x}: expected a result, got {:?}", responses[i]);
+        };
+        assert_eq!(*entry_va, va);
+        assert!(tokens.iter().any(|t| matches!(t, Token::StrRef(_))));
+        assert!(tokens.iter().any(|t| matches!(t, Token::SymRef(_))));
+        assert!(tokens.contains(&Token::FnRef(va)));
+    }
+    let code = |i: usize| match &responses[i] {
+        WorkerResponse::Error(TypedError { code, .. }) => *code,
+        other => panic!("case 0x{:x}: expected an error, got {other:?}", CASES[i]),
+    };
+    assert_eq!(code(2), ErrorCode::WorkerFailed);
+    assert_eq!(code(3), ErrorCode::WorkerFailed);
+    assert_eq!(code(4), ErrorCode::SizeLimitExceeded);
+    assert_eq!(code(5), ErrorCode::Timeout);
+    assert_eq!(code(6), ErrorCode::WorkerFailed);
+    assert_eq!(code(7), ErrorCode::WorkerFailed);
+    assert_eq!(code(8), ErrorCode::WorkerFailed);
+
+    // Batches: every requested function answered in order; failures stay local.
+    let batch = |i: usize| match &responses[CASES.len() + i] {
+        WorkerResponse::DecompileBatchResult { results, .. } => results.clone(),
+        other => panic!("batch {i}: unexpected {other:?}"),
+    };
+    // A batch entry is exactly the single-request translation, with its trailing
+    // diagnostics moved from the tokens to `diags`.
+    let single = |va: u64| match &responses[CASES.iter().position(|&c| c == va).unwrap()] {
+        WorkerResponse::DecompileResult { tokens, .. } => tokens.clone(),
+        other => panic!("0x{va:x}: unexpected {other:?}"),
+    };
+    let ok = |e: &lyse_proto::wire::DecompileBatchEntry| {
+        let mut joined = e.tokens.clone();
+        crate::translate::append_diags(&mut joined, &e.diags);
+        !e.tokens.is_empty() && joined == single(e.entry_va)
+    };
+    let b0 = batch(0);
+    assert_eq!(b0.iter().map(|e| e.entry_va).collect::<Vec<_>>(), [0x1000, 0x2000]);
+    assert!(b0.iter().all(ok));
+    assert_eq!(
+        b0[0].diags,
+        [DiagCode::UnresolvedJumpTable, DiagCode::ObfuscatedControlFlow]
+    );
+    let b1 = batch(1);
+    assert!(ok(&b1[0]) && ok(&b1[2]));
+    assert!(b1[1].tokens.is_empty());
+    assert_eq!(b1[1].diags, [DiagCode::DecompilerFallbackAsm]);
+    let b2 = batch(2);
+    assert!(ok(&b2[0]) && ok(&b2[2]));
+    assert_eq!(b2[1].diags, [DiagCode::DecompilerTimeout]);
+}

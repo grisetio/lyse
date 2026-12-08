@@ -18,7 +18,7 @@ USAGE:
 
 OPTIONS:
   --lyse-bin <path>         Path to the `lyse` binary (default: $LYSE_BIN, sibling `lyse`, or `lyse`)
-  --timeout-secs <n>        Per-invocation timeout in seconds (1..=600, default: 30)
+  --timeout-secs <n>        Per-invocation timeout in seconds (1..=600, default: 180)
   --max-output-bytes <n>    Per-stream output cap in bytes (256..=1048576, default: 32768)
   -h, --help                Show this help text
   -V, --version             Show version

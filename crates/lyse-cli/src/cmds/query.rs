@@ -13,7 +13,7 @@ use rusqlite::{Error as SqlError, ErrorCode as SqlErrorCode};
 use crate::attest::TrustVerifier;
 use crate::db::{
     WorkspaceSnapshot, attach_claims_ro, install_query_guards, load_check_by_att_id,
-    open_immutable_ro, query_timeout_from_env,
+    open_immutable_ro, query_timeout_from_env, table_columns,
 };
 use crate::env::LyseEnv;
 use crate::error::CliError;
@@ -25,6 +25,8 @@ pub fn execute(
 ) -> Result<ExitCode, CliError> {
     let mut sql: Option<String> = None;
     let mut verify = false;
+    let mut header = false;
+    let mut hex = false;
 
     while let Some(arg) = parser
         .next()
@@ -39,7 +41,14 @@ pub fn execute(
                     .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?;
                 *ws_flag = Some(v);
             }
+            Short('h') | Long("help") => {
+                return crate::cmds::print_verb_help(
+                    "usage: lyse q '<sql>' [--header] [--hex] [--verify]",
+                );
+            }
             Long("verify") => verify = true,
+            Long("header") => header = true,
+            Long("hex") => hex = true,
             Value(val) if sql.is_none() => {
                 let s = val
                     .into_string()
@@ -55,8 +64,9 @@ pub fn execute(
         }
     }
 
-    let sql =
-        sql.ok_or_else(|| CliError::usage("E_INVALID_REQUEST: usage: lyse q '<sql>' [--verify]"))?;
+    let sql = sql.ok_or_else(|| {
+        CliError::usage("E_INVALID_REQUEST: usage: lyse q '<sql>' [--header] [--hex] [--verify]")
+    })?;
     let trimmed = sql.trim();
     if trimmed.is_empty() {
         return Err(CliError::usage(
@@ -78,7 +88,16 @@ pub fn execute(
     let timeout = query_timeout_from_env();
     install_query_guards(&mut snap.facts, timeout)?;
 
-    let mut stmt = snap.facts.prepare(trimmed).map_err(map_sql_err)?;
+    let mut stmt = match snap.facts.prepare(trimmed) {
+        Ok(stmt) => stmt,
+        Err(e) => {
+            if is_schema_error(&e) {
+                let hint = schema_hint(&env, &snap.ws_dir);
+                let _ = writeln!(io::stderr(), "{hint}");
+            }
+            return Err(map_sql_err(e));
+        }
+    };
     let col_count = stmt.column_count();
     let col_names: Vec<String> = (0..col_count)
         .map(|i| stmt.column_name(i).unwrap_or("").to_ascii_lowercase())
@@ -95,10 +114,22 @@ pub fn execute(
     };
     let mut att_ids_to_verify: BTreeSet<String> = BTreeSet::new();
 
+    // `--hex`: integer columns named `va` or `*_va` print as `0x...`.
+    let hex_cols: Vec<bool> = col_names
+        .iter()
+        .map(|c| hex && (c == "va" || c.ends_with("_va")))
+        .collect();
+
     let mut spill = BoundedSpillWriter::new(snap.ws_dir.clone(), "q");
+    if header {
+        spill.push_line(format!("# {}", col_names.join("\t")))?;
+    }
     let mut rows = stmt.query([]).map_err(map_sql_err)?;
+    let mut row_count: usize = 0;
+    let mut saw_sym_handle = false;
 
     while let Some(row) = rows.next().map_err(map_sql_err)? {
+        row_count += 1;
         if let Some(ref v) = verifier {
             if let (Some(p_idx), Some(s_idx)) = (payload_col, sig_col) {
                 match (row.get_ref_unwrap(p_idx), row.get_ref_unwrap(s_idx)) {
@@ -130,11 +161,20 @@ pub fn execute(
         }
 
         let mut line = String::with_capacity(col_count * 16);
-        for i in 0..col_count {
+        for (i, &as_hex) in hex_cols.iter().enumerate() {
             if i > 0 {
                 line.push('\t');
             }
-            append_tsv_cell(&mut line, row.get_ref_unwrap(i));
+            match row.get_ref_unwrap(i) {
+                ValueRef::Integer(v) if as_hex => {
+                    use core::fmt::Write as _;
+                    let _ = write!(line, "0x{:x}", v as u64);
+                }
+                cell => append_tsv_cell(&mut line, cell),
+            }
+        }
+        if !saw_sym_handle && line.contains("sym@") {
+            saw_sym_handle = true;
         }
         spill.push_line(line)?;
     }
@@ -167,6 +207,20 @@ pub fn execute(
     let mut out = io::stdout().lock();
     spill.finish(&mut out)?;
     writeln!(out, "{}", snap.manifest.format_footer()).map_err(io_err)?;
+    if saw_sym_handle {
+        let _ = writeln!(
+            io::stderr(),
+            "# note: this binary is NOT stripped — sym@ handles hold redacted symbol names (fn.name is sub_<va>); do not guess by size/shape; run: lyse view idx/functions.tsv --match <name> (or --deref-syms)"
+        );
+    } else if row_count == 0 {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("name") || lower.contains("like") || lower.contains("str") {
+            let _ = writeln!(
+                io::stderr(),
+                "# 0 rows: binary symbols and strings are redacted as sym@/str@ handles (fn.name is sub_<va>); search framed text via: lyse view idx/functions.tsv --match <name> (or --deref-syms) | lyse view idx/strings.tsv --match <text>"
+            );
+        }
+    }
     Ok(ExitCode::Success)
 }
 
@@ -263,6 +317,46 @@ fn has_multiple_statements(sql: &str) -> bool {
         i += 1;
     }
     false
+}
+
+fn is_schema_error(err: &SqlError) -> bool {
+    let msg = err.to_string();
+    msg.contains("no such table") || msg.contains("no such column")
+}
+
+/// One-line live schema of `facts.db` and attached `claims` tables for SQL error hints.
+///
+/// Table and column names come from the host-written DDL, never from target data.
+fn schema_hint(env: &LyseEnv, ws_dir: &std::path::Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let describe = |path: &std::path::Path, prefix: &str, parts: &mut Vec<String>| {
+        let Ok(conn) = open_immutable_ro(path) else {
+            return;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        ) else {
+            return;
+        };
+        let Ok(names) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return;
+        };
+        for name in names.filter_map(Result::ok) {
+            if name == "claim_impl" || name == "event" {
+                continue;
+            }
+            let cols = table_columns(&conn, &name);
+            let shown = if name == "check" {
+                "\"check\"".to_string()
+            } else {
+                name.clone()
+            };
+            parts.push(format!("{prefix}{shown}({})", cols.join(",")));
+        }
+    };
+    describe(&ws_dir.join("facts.db"), "", &mut parts);
+    describe(&env.claims_db(), "claims.", &mut parts);
+    format!("# schema: {}", parts.join(" "))
 }
 
 fn map_sql_err(err: SqlError) -> CliError {

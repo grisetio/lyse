@@ -171,6 +171,7 @@ pub fn translate_facts(facts: &RawFacts, warp: &[WarpMatch]) -> (T0T1Facts, Fact
         xrefs: Vec::new(),
         strs: Vec::new(),
         imps: Vec::new(),
+        syms: Vec::new(),
         asm_streams: Vec::new(),
     };
 
@@ -209,6 +210,8 @@ pub fn translate_facts(facts: &RawFacts, warp: &[WarpMatch]) -> (T0T1Facts, Fact
             lib_safe_token,
             fn_content_hash: FnContentHash::compute_range_v1(&f.bytes),
             block_count: u32::try_from(f.blocks.len()).unwrap_or(u32::MAX),
+            sym: None,
+            sym_safe_token: None,
         };
         push_capped(&mut out.fns, MAX_FNS, &mut st.fns_dropped, rec);
     }
@@ -261,6 +264,9 @@ pub fn translate_facts(facts: &RawFacts, warp: &[WarpMatch]) -> (T0T1Facts, Fact
             handle: import_handle(i.va, &i.name),
             va: i.va,
             safe_token: lookup_safe_token(&i.name),
+            stub_va: None,
+            file_off: 0,
+            byte_len: 0,
         };
         push_capped(&mut out.imps, MAX_IMPS, &mut st.imps_dropped, rec);
     }

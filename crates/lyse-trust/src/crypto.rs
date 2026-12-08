@@ -1,7 +1,9 @@
 //! Cryptographic primitives, OS CSPRNG, key storage, checkpoint signing,
 //! attestation signing/verification, and opaque streaming file hashing for Zone 1A.
 //!
-//! `unsafe` is strictly restricted to OS CSPRNG syscalls (`getentropy` / `getrandom`).
+//! `unsafe` is strictly restricted to OS CSPRNG syscalls (`getentropy` / `getrandom`),
+//! group/user database lookups, and plain `fsync(2)` on Apple targets
+//! ([`sync_file_data`]) for rebuildable published snapshots.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -921,6 +923,43 @@ pub fn write_file_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> 
         let _ = fs::remove_file(&tmp_path);
     }
     res
+}
+
+/// Plain data sync of `f`, for rebuildable files such as the published
+/// `trust-pub/claims.db` snapshot (`INV-DB-1`). Durable Zone 1A state
+/// (`trust/claims.db`, `trust/CHECKPOINT`, `INV-DB-4`) keeps `sync_all()`.
+///
+/// Apple: `fsync(2)` (about 0.04 ms on APFS); Rust's `File::sync_data()` is
+/// `F_FULLFSYNC` there (about 4.7 ms). Elsewhere: `File::sync_data()` (`fdatasync(2)`).
+pub fn sync_file_data(f: &File) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::fd::AsRawFd;
+        loop {
+            // SAFETY: `fsync` on a valid open descriptor owned by `f` for this call.
+            let rc = unsafe { libc::fsync(f.as_raw_fd()) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        f.sync_data()
+    }
+}
+
+/// Best-effort plain directory sync ([`sync_file_data`]) after a rename of a
+/// rebuildable file.
+pub fn sync_dir_data(dir: &Path) -> io::Result<()> {
+    if let Ok(d) = File::open(dir) {
+        let _ = sync_file_data(&d);
+    }
+    Ok(())
 }
 
 /// Fsync a directory so renames inside it are durable.

@@ -5,9 +5,23 @@
 # `lyse-jail --profile strict-rust` refuses dynamically linked targets
 # (no PROT_EXEC mappings after start), so kuna is a static musl binary.
 #
+# Patches (nix/patches/), on top of the pinned source:
+#   kuna-dwarf-global-types     a DWARF-described global (other than an array of
+#                               1-byte elements) is installed with its declared
+#                               type, typelocked, instead of an `undefined<size>`
+#                               blob, so an array global keeps its element
+#                               stride (`table[i & 0xf]`, not a byte offset that
+#                               C scales a second time).
+#   kuna-serve-mode             `kuna serve <binary> [decompile --json flags]`:
+#                               load once, then answer one stdin line of
+#                               addresses with one compact `kuna decompile
+#                               --json` document on stdout. Pipes only: no
+#                               sockets, no exec, no file writes.
+#
 # Output:
-#   bin/kuna                    the CLI. `kuna decompile --json` decompiles in
-#                               process; it never starts `kuna decomp_dbg`.
+#   bin/kuna                    the CLI. `kuna decompile --json` and `kuna serve`
+#                               decompile in process; they never start
+#                               `kuna decomp_dbg`.
 #   specs/Ghidra/Processors/    compiled SLEIGH tree (.sla and the language
 #                               files), read-only. kuna finds it as `specs/`
 #                               next to the directory that holds the binary,
@@ -25,10 +39,12 @@
 let
   rev = "2331e627edfe3a80e27e4bb3233ca55231ed50c8";
 
-  # SLEIGH processors of the 8.1 capability matrix: x86-64 and AArch64 targets.
+  # SLEIGH processors of the 8.1 capability matrix: x86-64, AArch64, and
+  # 32-bit ARM (ARM and Thumb) targets.
   processors = [
     "x86"
     "AARCH64"
+    "ARM"
   ];
 in
 rustPlatform.buildRustPackage (finalAttrs: {
@@ -39,6 +55,12 @@ rustPlatform.buildRustPackage (finalAttrs: {
     url = "https://github.com/Noelo-Lab/kuna/archive/${rev}.tar.gz";
     hash = "sha256-jeR9GcYJiXOkNUzenGvBDtWK9E23Zy1Tw9EZqe/mJZA=";
   };
+
+  # Neither patch touches Cargo.toml or Cargo.lock, so cargoHash is unchanged.
+  patches = [
+    ./patches/kuna-dwarf-global-types.patch
+    ./patches/kuna-serve-mode.patch
+  ];
 
   cargoRoot = "decompiler";
   buildAndTestSubdir = "decompiler";
@@ -81,6 +103,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   installCheckPhase = ''
     runHook preInstallCheck
     "$out/bin/kuna" --version
+    "$out/bin/kuna" serve --help
     for proc in ${lib.escapeShellArgs processors}; do
       ls "$out/specs/Ghidra/Processors/$proc/data/languages/"*.sla > /dev/null
     done

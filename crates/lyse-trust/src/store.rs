@@ -21,7 +21,8 @@ use lyse_proto::wire::{ErrorCode, MechCheckResult, TypedError};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::crypto::{
-    CheckpointRecord, CryptoError, HostSecrets, ensure_dir_group_mode, ensure_dir_mode, sync_dir,
+    CheckpointRecord, CryptoError, HostSecrets, ensure_dir_group_mode, ensure_dir_mode,
+    sync_dir_data, sync_file_data,
 };
 use crate::event::{
     TrustEvent, claim_value_table_display, compute_event_hash, decode_claim_value,
@@ -1653,7 +1654,8 @@ impl TrustStore {
             self.conn.execute("VACUUM INTO ?1", params![tmp_str])?;
 
             // Verify rollback-journal header bytes (bytes 18..20 must be 0x01, 0x01)
-            // and fsync the fresh inode before chmod + rename (INV-DB-1).
+            // and sync the fresh inode before chmod + rename (INV-DB-1). The snapshot is
+            // rebuildable from `trust/claims.db`, so a plain data sync is enough.
             let mut f = File::open(&tmp_path)?;
             let mut hdr = [0u8; 20];
             f.read_exact(&mut hdr)?;
@@ -1662,12 +1664,12 @@ impl TrustStore {
                     "published snapshot is not in rollback-journal format",
                 )));
             }
-            f.sync_all()?;
+            sync_file_data(&f)?;
             f.set_permissions(fs::Permissions::from_mode(0o444))?;
             drop(f);
 
             fs::rename(&tmp_path, &final_path)?;
-            sync_dir(&self.pub_dir)?;
+            sync_dir_data(&self.pub_dir)?;
             Ok(())
         })();
 

@@ -203,6 +203,7 @@ fn t0t1() -> WorkerResponse {
         xrefs: vec![],
         strs: vec![],
         imps: vec![],
+        syms: vec![],
         asm_streams: vec![],
     }))
 }
@@ -522,10 +523,11 @@ printf '%s\n' LYSE_CANARY_b4c7e19a3f >&2
 exit 1
 "#,
     );
+    // Resident w-native: reads one frame only, since its stdin stays open.
     let garbage = Mock::new(
         tmp.path(),
         "garbage",
-        r#"cat >/dev/null
+        r#"read_req "$1/skip.bin"
 printf '%s\n' LYSE_CANARY_b4c7e19a3f >&2
 printf '\024\000\000\000LYSE_CANARY_b4c7e19a3f'
 "#,
@@ -539,12 +541,12 @@ exec sleep 30
     );
     let mut cfg = config(Zone::Analysis, tmp.path());
     cfg.set_worker(WorkerKind::Kuna, ok.cmd());
-    cfg.set_worker(WorkerKind::Native, crash.cmd());
-    cfg.set_worker(WorkerKind::Ghidra, garbage.cmd());
+    cfg.set_worker(WorkerKind::Ghidra, crash.cmd());
+    cfg.set_worker(WorkerKind::Native, garbage.cmd());
     let mut host = Host::start(cfg.clone());
     assert_eq!(host.call(&t2(1)), decompiled(1, RenderEngine::Kuna));
-    assert_eq!(host.call(&slice_scan()), wf(detail::EXIT, 1));
-    let WorkerResponse::Error(e) = host.call(&t3(1)) else {
+    assert_eq!(host.call(&t3(1)), wf(detail::EXIT, 1));
+    let WorkerResponse::Error(e) = host.call(&slice_scan()) else {
         panic!("expected an error")
     };
     assert_eq!(e.code, ErrorCode::WorkerFailed);
@@ -578,28 +580,37 @@ fn one_shot(body: &str, resp: Option<&WorkerResponse>, req: &WorkerRequest) -> W
 
 #[test]
 fn worker_failures_are_typed() {
-    let mt = Some(&slice_table());
+    // One-shot worker (w-ghidra): the whole output and the exit status count.
+    let t3_resp = decompiled(1, RenderEngine::Ghidra);
+    let mt = Some(&t3_resp);
     assert_eq!(
-        one_shot("cat >/dev/null; exit 3", mt, &slice_scan()),
+        one_shot("cat >/dev/null; exit 3", mt, &t3(1)),
         wf(detail::EXIT, 3)
     );
     assert_eq!(
-        one_shot("cat >/dev/null; kill -9 $$", mt, &slice_scan()),
+        one_shot("cat >/dev/null; kill -9 $$", mt, &t3(1)),
         wf(detail::SIGNAL, 9)
     );
     // Empty output, exit 0.
     assert_eq!(
-        one_shot("cat >/dev/null", mt, &slice_scan()),
+        one_shot("cat >/dev/null", mt, &t3(1)),
         wf(detail::MALFORMED, 1)
     );
     // One valid frame followed by a stray byte.
     assert_eq!(
-        one_shot(
-            r#"cat >/dev/null; cat "$1/resp.bin"; printf x"#,
-            mt,
-            &slice_scan()
-        ),
+        one_shot(r#"cat >/dev/null; cat "$1/resp.bin"; printf x"#, mt, &t3(1)),
         wf(detail::MALFORMED, 2)
+    );
+    // Resident worker (w-native): a fresh worker that ends before it answers
+    // is typed the same way. Its stdin stays open, so it must not read to EOF.
+    let mt = Some(&slice_table());
+    assert_eq!(
+        one_shot(r#"read_req "$1/skip.bin"; exit 3"#, mt, &slice_scan()),
+        wf(detail::EXIT, 3)
+    );
+    assert_eq!(
+        one_shot(r#"read_req "$1/skip.bin"; kill -9 $$"#, mt, &slice_scan()),
+        wf(detail::SIGNAL, 9)
     );
     // An unknown response tag.
     let tmp = TempDir::new("tag");
@@ -607,10 +618,10 @@ fn worker_failures_are_typed() {
     m.respond_raw(&[1, 0, 0, 0, 0xee]);
     let mut cfg = config(Zone::Analysis, tmp.path());
     cfg.set_worker(WorkerKind::Native, m.cmd());
-    assert_eq!(
-        Supervisor::new(cfg).handle(&slice_scan()),
-        wf(detail::MALFORMED, 0x3ee)
-    );
+    cfg.set_worker(WorkerKind::Ghidra, m.cmd());
+    let sup = Supervisor::new(cfg);
+    assert_eq!(sup.handle(&slice_scan()), wf(detail::MALFORMED, 0x3ee));
+    assert_eq!(sup.handle(&t3(1)), wf(detail::MALFORMED, 0x3ee));
     // A valid response that does not answer the request.
     assert_eq!(
         one_shot(ECHO, Some(&mech_result()), &t2(5)),
@@ -837,7 +848,20 @@ fn oversized_worker_output_is_cut_off() {
     let m = Mock::new(tmp.path(), "w", "cat >/dev/null; head -c 2000000 /dev/zero");
     let mut cfg = config(Zone::Analysis, tmp.path());
     cfg.max_response_bytes = 64;
-    cfg.set_worker(WorkerKind::Native, m.cmd());
+    cfg.set_worker(WorkerKind::Ghidra, m.cmd());
+    assert_eq!(
+        Supervisor::new(cfg).handle(&t3(1)),
+        wf(detail::OUTPUT_TOO_LARGE, 64)
+    );
+    // A resident worker is cut off at a length prefix above the cap.
+    let r = Mock::new(
+        tmp.path(),
+        "r",
+        r#"read_req "$1/skip.bin"; printf '\377\377\000\000'; head -c 2000000 /dev/zero"#,
+    );
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.max_response_bytes = 64;
+    cfg.set_worker(WorkerKind::Native, r.cmd());
     assert_eq!(
         Supervisor::new(cfg).handle(&slice_scan()),
         wf(detail::OUTPUT_TOO_LARGE, 64)
@@ -879,7 +903,7 @@ fn timeout_kills_the_whole_worker_tree() {
     let m = Mock::new(
         tmp.path(),
         "w",
-        r#"cat >/dev/null
+        r#"read_req "$1/skip.bin"
 sleep 30 &
 echo $! > "$1/bg.pid"
 sleep 30
@@ -913,7 +937,7 @@ fn worker_environment_is_cleared() {
     let m = Mock::new(
         tmp.path(),
         "w",
-        r#"cat >/dev/null; env > "$1/env"; cat "$1/resp.bin""#,
+        r#"read_req "$1/skip.bin"; env > "$1/env"; cat "$1/resp.bin""#,
     );
     m.respond(&slice_table());
     let mut cfg = config(Zone::Analysis, tmp.path());
@@ -1260,9 +1284,13 @@ fn wait_gone(pid: i32) {
 }
 
 #[test]
-fn only_w_kuna_is_resident() {
+fn only_w_native_and_w_kuna_are_resident() {
     for kind in WorkerKind::ALL {
-        assert_eq!(kind.is_resident(), kind == WorkerKind::Kuna, "{kind:?}");
+        assert_eq!(
+            kind.is_resident(),
+            matches!(kind, WorkerKind::Native | WorkerKind::Kuna),
+            "{kind:?}"
+        );
     }
 }
 
@@ -1270,15 +1298,15 @@ fn only_w_kuna_is_resident() {
 fn resident_w_kuna_serves_many_requests_from_one_process() {
     let tmp = TempDir::new("res-many");
     let kuna = Mock::new(tmp.path(), "kuna", RESIDENT);
-    let native = Mock::new(tmp.path(), "native", MARK_ECHO);
-    native.respond(&slice_table());
+    let ghidra = Mock::new(tmp.path(), "ghidra", MARK_ECHO);
+    ghidra.respond(&decompiled(0x500, RenderEngine::Ghidra));
     let vas = [0x401000u64, 0x401010, 0x401020, 0x401030, 0x401040];
     for (n, va) in vas.iter().enumerate() {
         kuna.respond_nth(n as u32, &decompiled(*va, RenderEngine::Kuna));
     }
     let mut cfg = config(Zone::Analysis, tmp.path());
     cfg.set_worker(WorkerKind::Kuna, kuna.cmd());
-    cfg.set_worker(WorkerKind::Native, native.cmd());
+    cfg.set_worker(WorkerKind::Ghidra, ghidra.cmd());
     let mut host = Host::start(cfg);
 
     // No request yet: nothing was started.
@@ -1286,10 +1314,13 @@ fn resident_w_kuna_serves_many_requests_from_one_process() {
     for (n, va) in vas.iter().enumerate() {
         assert_eq!(host.call(&t2(*va)), decompiled(*va, RenderEngine::Kuna));
         assert_eq!(kuna.nth_request(n as u32), Some(t2(*va)));
-        // Other kinds in between do not disturb the resident worker, and
-        // stay one process per request.
-        assert_eq!(host.call(&slice_scan()), slice_table());
-        assert_eq!(native.take_request(), Some(slice_scan()));
+        // Other kinds in between do not disturb the resident worker, and a
+        // one-shot kind stays one process per request.
+        assert_eq!(
+            host.call(&t3(0x500)),
+            decompiled(0x500, RenderEngine::Ghidra)
+        );
+        assert_eq!(ghidra.take_request(), Some(t3(0x500)));
     }
     let spawns = kuna.spawns();
     assert_eq!(spawns.len(), 1, "one w-kuna for every T2 request");
@@ -1334,7 +1365,7 @@ fn resident_w_kuna_restarts_after_it_dies() {
     kuna.mark("crash.5");
     assert_eq!(sup.handle(&t2(0x40)), wf(detail::SIGNAL, 9));
     assert_eq!(kuna.spawns().len(), 4);
-    assert_eq!(sup.resident_pid(), None, "a failed worker is not kept");
+    assert_eq!(sup.resident_pid(WorkerKind::Kuna), None, "a failed worker is not kept");
 
     // The next request starts a fresh worker, which then stays resident.
     kuna.respond_nth(6, &decompiled(0x50, RenderEngine::Kuna));
@@ -1343,7 +1374,7 @@ fn resident_w_kuna_restarts_after_it_dies() {
     assert_eq!(sup.handle(&t2(0x60)), decompiled(0x60, RenderEngine::Kuna));
     let spawns = kuna.spawns();
     assert_eq!(spawns.len(), 5);
-    assert_eq!(sup.resident_pid(), spawns.last().copied());
+    assert_eq!(sup.resident_pid(WorkerKind::Kuna), spawns.last().copied());
     for pid in &spawns[..4] {
         wait_gone(*pid);
     }
@@ -1417,7 +1448,7 @@ fn resident_w_kuna_is_killed_when_it_ignores_shutdown() {
     cfg.set_worker(WorkerKind::Kuna, kuna.cmd());
     let sup = Supervisor::new(cfg);
     assert_eq!(sup.handle(&t2(1)), decompiled(1, RenderEngine::Kuna));
-    let pid = sup.resident_pid().unwrap();
+    let pid = sup.resident_pid(WorkerKind::Kuna).unwrap();
     let t = Instant::now();
     drop(sup);
     assert!(t.elapsed() < Duration::from_secs(10));
@@ -1433,6 +1464,160 @@ fn a_missing_resident_worker_is_a_spawn_error_every_time() {
     let sup = Supervisor::new(cfg);
     for _ in 0..2 {
         assert_eq!(sup.handle(&t2(1)), wf(detail::SPAWN, libc::ENOENT as u64));
-        assert_eq!(sup.resident_pid(), None);
+        assert_eq!(sup.resident_pid(WorkerKind::Kuna), None);
     }
+}
+
+// ---------------------------------------------------------------- resident w-native
+
+#[test]
+fn resident_w_native_serves_scan_analyze_and_mech_from_one_process() {
+    let tmp = TempDir::new("res-native");
+    let native = Mock::new(tmp.path(), "native", RESIDENT);
+    let kuna = Mock::new(tmp.path(), "kuna", RESIDENT);
+    let reqs = [slice_scan(), analyze(), mech(), analyze(), mech()];
+    let resps = [slice_table(), t0t1(), mech_result(), t0t1(), mech_result()];
+    for (n, r) in resps.iter().enumerate() {
+        native.respond_nth(n as u32, r);
+    }
+    kuna.respond_nth(0, &decompiled(0x10, RenderEngine::Kuna));
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.set_worker(WorkerKind::Native, native.cmd());
+    cfg.set_worker(WorkerKind::Kuna, kuna.cmd());
+    let mut host = Host::start(cfg);
+
+    for (n, (req, resp)) in reqs.iter().zip(&resps).enumerate() {
+        assert_eq!(&host.call(req), resp);
+        assert_eq!(native.nth_request(n as u32).as_ref(), Some(req));
+        if n == 1 {
+            // A T2 request in between uses its own resident worker.
+            assert_eq!(host.call(&t2(0x10)), decompiled(0x10, RenderEngine::Kuna));
+        }
+    }
+    let spawns = native.spawns();
+    assert_eq!(spawns.len(), 1, "one w-native for the whole session");
+    assert_eq!(kuna.spawns().len(), 1);
+    assert_eq!(kuna.nth_request(0), Some(t2(0x10)));
+
+    let (end, seen) = host.finish();
+    assert_eq!(end, ServeEnd::HostClosed);
+    assert!(native.dir.join("clean-exit").exists(), "clean shutdown");
+    wait_gone(spawns[0]);
+    assert_no_canary(&seen);
+}
+
+#[test]
+fn resident_w_native_failure_does_not_touch_resident_w_kuna() {
+    let tmp = TempDir::new("res-native-crash");
+    let native = Mock::new(tmp.path(), "native", RESIDENT);
+    let kuna = Mock::new(tmp.path(), "kuna", RESIDENT);
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.set_worker(WorkerKind::Native, native.cmd());
+    cfg.set_worker(WorkerKind::Kuna, kuna.cmd());
+    let sup = Supervisor::new(cfg);
+
+    kuna.respond_nth(0, &decompiled(1, RenderEngine::Kuna));
+    assert_eq!(sup.handle(&t2(1)), decompiled(1, RenderEngine::Kuna));
+    let kuna_pid = sup.resident_pid(WorkerKind::Kuna).unwrap();
+
+    // The reused w-native crashes on the request, and the fresh one started
+    // for its single retry crashes too: a typed error, and w-kuna stays up.
+    native.respond_nth(0, &slice_table());
+    assert_eq!(sup.handle(&slice_scan()), slice_table());
+    native.mark("crash.1");
+    native.mark("crash.2");
+    assert_eq!(sup.handle(&analyze()), wf(detail::SIGNAL, 9));
+    assert_eq!(sup.resident_pid(WorkerKind::Native), None);
+    assert_eq!(sup.resident_pid(WorkerKind::Kuna), Some(kuna_pid));
+
+    // A mismatching response replaces w-native only.
+    native.respond_nth(3, &mech_result());
+    assert_eq!(sup.handle(&analyze()), wf(detail::MISMATCH, mismatch::KIND));
+    native.respond_nth(4, &t0t1());
+    assert_eq!(sup.handle(&analyze()), t0t1());
+    assert_eq!(native.spawns().len(), 4);
+    kuna.respond_nth(1, &decompiled(2, RenderEngine::Kuna));
+    assert_eq!(sup.handle(&t2(2)), decompiled(2, RenderEngine::Kuna));
+    assert_eq!(kuna.spawns(), vec![kuna_pid]);
+}
+
+// ---------------------------------------------------------------- T2 batches
+
+fn t2_batch(vas: &[u64]) -> WorkerRequest {
+    WorkerRequest::DecompileT2Batch {
+        slice_sha256: sha(),
+        entry_vas: vas.to_vec(),
+    }
+}
+
+fn batch_result(engine: RenderEngine, vas: &[u64]) -> WorkerResponse {
+    WorkerResponse::DecompileBatchResult {
+        engine,
+        results: vas
+            .iter()
+            .map(|&entry_va| lyse_proto::wire::DecompileBatchEntry {
+                entry_va,
+                tokens: vec![Token::Keyword(Keyword::Return)],
+                diags: Vec::new(),
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn t2_batches_go_to_the_resident_w_kuna() {
+    let tmp = TempDir::new("batch");
+    let kuna = Mock::new(tmp.path(), "kuna", RESIDENT);
+    kuna.respond_nth(0, &decompiled(0x10, RenderEngine::Kuna));
+    kuna.respond_nth(1, &batch_result(RenderEngine::Kuna, &[0x20, 0x30]));
+    kuna.respond_nth(2, &batch_result(RenderEngine::Kuna, &[0x40]));
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.set_worker(WorkerKind::Kuna, kuna.cmd());
+    let mut host = Host::start(cfg);
+    assert_eq!(host.call(&t2(0x10)), decompiled(0x10, RenderEngine::Kuna));
+    assert_eq!(
+        host.call(&t2_batch(&[0x20, 0x30])),
+        batch_result(RenderEngine::Kuna, &[0x20, 0x30])
+    );
+    assert_eq!(
+        host.call(&t2_batch(&[0x40])),
+        batch_result(RenderEngine::Kuna, &[0x40])
+    );
+    assert_eq!(kuna.nth_request(1), Some(t2_batch(&[0x20, 0x30])));
+    assert_eq!(kuna.spawns().len(), 1);
+    let (end, seen) = host.finish();
+    assert_eq!(end, ServeEnd::HostClosed);
+    assert_no_canary(&seen);
+}
+
+#[test]
+fn t2_batch_results_must_answer_every_requested_va_in_order() {
+    let req = t2_batch(&[1, 2, 3]);
+    let k = |vas: &[u64]| batch_result(RenderEngine::Kuna, vas);
+    assert_eq!(check_response(&req, &k(&[1, 2, 3])), Ok(()));
+    assert_eq!(check_response(&req, &k(&[1, 3, 2])), Err(mismatch::ENTRY_VA));
+    assert_eq!(check_response(&req, &k(&[1, 2])), Err(mismatch::ENTRY_VA));
+    assert_eq!(check_response(&req, &k(&[1, 2, 3, 4])), Err(mismatch::ENTRY_VA));
+    assert_eq!(check_response(&req, &k(&[1, 2, 9])), Err(mismatch::ENTRY_VA));
+    assert_eq!(
+        check_response(&req, &batch_result(RenderEngine::Ghidra, &[1, 2, 3])),
+        Err(mismatch::ENGINE)
+    );
+    assert_eq!(
+        check_response(&req, &decompiled(1, RenderEngine::Kuna)),
+        Err(mismatch::KIND)
+    );
+    assert_eq!(
+        check_response(&t2(1), &k(&[1])),
+        Err(mismatch::KIND)
+    );
+    let typed = err(ErrorCode::Timeout, 1);
+    assert_eq!(check_response(&req, &typed), Ok(()));
+    // Zone 2B refuses batches like every analysis request.
+    let tmp = TempDir::new("batch-2b");
+    let cfg = config(Zone::Verifier, tmp.path());
+    assert_eq!(
+        Supervisor::new(cfg).handle(&req),
+        err(ErrorCode::Unauthorized, 10)
+    );
 }

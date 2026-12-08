@@ -4,6 +4,7 @@
 
 pub mod check;
 pub mod claim;
+pub mod claim_spec;
 pub mod mem;
 pub mod open;
 pub mod query;
@@ -83,4 +84,25 @@ pub fn parse_max_bytes(s: &str) -> Result<usize, CliError> {
         )));
     }
     Ok(n)
+}
+
+/// Read the string value of the current lexopt flag.
+pub fn flag_value(parser: &mut lexopt::Parser) -> Result<String, CliError> {
+    use lexopt::ValueExt as _;
+    parser
+        .value()
+        .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
+        .string()
+        .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))
+}
+
+/// Print `usage` for `lyse <verb> --help` and exit 0.
+pub fn print_verb_help(usage: &str) -> Result<lyse_proto::exit_code::ExitCode, CliError> {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(usage.as_bytes());
+    if !usage.ends_with('\n') {
+        let _ = out.write_all(b"\n");
+    }
+    Ok(lyse_proto::exit_code::ExitCode::Success)
 }

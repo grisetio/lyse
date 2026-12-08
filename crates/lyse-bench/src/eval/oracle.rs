@@ -539,9 +539,12 @@ impl VerifyScorer {
 // Answer extraction helpers
 // ---------------------------------------------------------------------------
 
-/// Extract the first fenced code block mentioning `fn_name`, else the first fenced
-/// block, else the raw trimmed answer.
-pub fn extract_code_block(answer: &str, fn_name: &str) -> String {
+/// Extract the candidate C source of an answer: the last fenced code block that
+/// mentions `fn_name` (a later block is the model's own correction), else the first
+/// fenced block, else the raw trimmed answer when it looks like C (has both `{` and
+/// `;`). `None` means the answer holds no code (for example a refusal or a request
+/// for approval): it is malformed, never compiled.
+pub fn extract_code_block(answer: &str, fn_name: &str) -> Option<String> {
     let mut blocks: Vec<&str> = Vec::new();
     let mut rest = answer;
     while let Some(open) = rest.find("```") {
@@ -559,13 +562,14 @@ pub fn extract_code_block(answer: &str, fn_name: &str) -> String {
     }
     if !blocks.is_empty() {
         if !fn_name.is_empty()
-            && let Some(b) = blocks.iter().find(|b| b.contains(fn_name))
+            && let Some(b) = blocks.iter().rev().find(|b| b.contains(fn_name))
         {
-            return (*b).to_string();
+            return Some((*b).to_string());
         }
-        return blocks[0].to_string();
+        return Some(blocks[0].to_string());
     }
-    answer.trim().to_string()
+    let raw = answer.trim();
+    (raw.contains('{') && raw.contains(';')).then(|| raw.to_string())
 }
 
 /// Extract a JSON value from an agent answer (raw JSON, fenced ```json``` block,
@@ -676,7 +680,20 @@ fn resolve_expected_c_source(task: &EvalTask) -> Result<String> {
 fn score_reconstruct_equiv(cx: &OracleContext<'_>) -> Result<OracleResult> {
     let gt_src = resolve_expected_c_source(cx.task)?;
 
-    let cand = extract_code_block(&cx.parsed.final_text, &cx.task.function);
+    let Some(cand) = extract_code_block(&cx.parsed.final_text, &cx.task.function) else {
+        return Ok(OracleResult {
+            solved: false,
+            score: 0.0,
+            oracle_name: "reference".into(),
+            detail: "answer has no fenced code block and no C source".into(),
+            malformed: true,
+            is_negative_decoy: false,
+            false_positive: false,
+            security: None,
+            verify: None,
+            transfer: None,
+        });
+    };
     let (ref_ok, ref_detail) = reference_score_src(
         cx.clang,
         &cx.work_dir.join("ref"),
@@ -1065,6 +1082,7 @@ fn score_agentre(cx: &OracleContext<'_>) -> Result<OracleResult> {
                 .arg(&rep_file),
             None,
             Duration::from_secs(60),
+            None,
         )?;
         if cap.ok()
             && let Ok(rep_raw) = fs::read_to_string(&rep_file)
@@ -1359,12 +1377,15 @@ fn score_transfer_single(cx: &OracleContext<'_>) -> Result<OracleResult> {
     }
 }
 
-/// Count transferred claims in `<state>/trust-pub/claims.db` and check if any
-/// transferred `impl` claim fails equivalence against `v2_gt_source`.
+/// Count the live claims `lyse claim transfer` created (`claim.origin = 'transfer'`,
+/// not retracted) in `<state>/trust-pub/claims.db`, restricted to the destination
+/// slice when known, and count the transferred `impl` claims whose source fails
+/// equivalence against `v2_gt_source`. Returns `(transferred, wrong)`.
 pub fn audit_transferred_claims(
     clang: &Path,
     work_dir: &Path,
     lyse_state: Option<&Path>,
+    dst_slice_sha256: Option<&str>,
     func: &str,
     arity: u8,
     v2_gt_source: Option<&str>,
@@ -1379,31 +1400,23 @@ pub fn audit_transferred_claims(
     let Ok(conn) = open_ro(&db_path) else {
         return (0, 0);
     };
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT kind, value_json FROM claim WHERE tier IN ('evidenced', 'verified', 'human')",
-    ) else {
-        return (0, 0);
-    };
-    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-    else {
+    let Ok(rows) = transferred_claim_rows(&conn, dst_slice_sha256) else {
         return (0, 0);
     };
     let mut transferred = 0u32;
     let mut wrong = 0u32;
-    for (idx, row) in rows.flatten().enumerate() {
-        let (kind, val_json) = row;
+    for (idx, (kind, source)) in rows.into_iter().enumerate() {
         transferred = transferred.saturating_add(1);
         if kind == "impl"
             && let Some(gt) = v2_gt_source
-            && let Ok(doc) = parse_json(&val_json)
-            && let Some(src) = doc.get("source").and_then(JsonValue::as_str)
+            && let Some(src) = source
             && let Ok((ok, _)) = reference_score_src(
                 clang,
                 &work_dir.join(format!("xfer-{idx}")),
                 func,
                 arity,
                 gt,
-                src,
+                &src,
             )
             && !ok
         {
@@ -1411,6 +1424,22 @@ pub fn audit_transferred_claims(
         }
     }
     (transferred, wrong)
+}
+
+/// `(kind, impl source)` of every live transferred claim, in claim order.
+fn transferred_claim_rows(
+    conn: &rusqlite::Connection,
+    dst_slice_sha256: Option<&str>,
+) -> rusqlite::Result<Vec<(String, Option<String>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT c.kind, ci.source FROM claim c
+         LEFT JOIN claim_impl ci ON ci.claim_id = c.id
+         WHERE c.origin = 'transfer' AND c.retracted = 0
+           AND (?1 IS NULL OR c.slice_sha256 = ?1)
+         ORDER BY c.id",
+    )?;
+    stmt.query_map([dst_slice_sha256], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
 }
 
 /// External deterministic mechanical verifier (`oracle = "command"`).
@@ -1442,6 +1471,7 @@ fn score_command(cx: &OracleContext<'_>) -> Result<OracleResult> {
             .current_dir(cx.work_dir),
         None,
         Duration::from_secs(120),
+        None,
     )?;
     if cap.timed_out {
         return Ok(OracleResult {
@@ -1733,5 +1763,70 @@ mod tests {
             inspect_lyse_attestations(Some(dir.path()), Some(&bad_pub));
         assert!(present2);
         assert!(!sig_valid2, "wrong pubkey must reject Ed25519 signature");
+    }
+
+    #[test]
+    fn extract_code_block_prefers_the_last_matching_block() {
+        let ans = "First try:\n```c\nint f(int a) { return a; }\n```\n\
+                   Helper:\n```c\nstatic int g(void) { return 1; }\n```\n\
+                   Corrected:\n```c\nint f(int a) { return a + 1; }\n```\n";
+        assert_eq!(
+            extract_code_block(ans, "f(").as_deref(),
+            Some("int f(int a) { return a + 1; }")
+        );
+        // No block names the function: the first block.
+        assert_eq!(
+            extract_code_block(ans, "zzz").as_deref(),
+            Some("int f(int a) { return a; }")
+        );
+        // No fence but C source: the raw answer.
+        assert_eq!(
+            extract_code_block("  int f(int a) { return a; }  ", "f").as_deref(),
+            Some("int f(int a) { return a; }")
+        );
+        // Prose is malformed, never compiled.
+        assert_eq!(
+            extract_code_block("Lyse requires approval before I can continue.", "f"),
+            None
+        );
+        assert_eq!(extract_code_block("Done; see above.", "f"), None);
+        assert_eq!(extract_code_block("", ""), None);
+    }
+
+    #[test]
+    fn transferred_claim_rows_reads_origin_and_impl_source() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE claim(id INTEGER PRIMARY KEY, slice_sha256 TEXT, kind TEXT,
+                                origin TEXT, retracted INTEGER);
+             CREATE TABLE claim_impl(claim_id INTEGER PRIMARY KEY, source TEXT);
+             INSERT INTO claim VALUES (1, 'aa', 'name', 'agent', 0),
+                                      (2, 'bb', 'name', 'transfer', 0),
+                                      (3, 'bb', 'impl', 'transfer', 0),
+                                      (4, 'bb', 'impl', 'transfer', 1),
+                                      (5, 'cc', 'sig', 'transfer', 0);
+             INSERT INTO claim_impl VALUES (3, 'int f(void) { return 1; }'),
+                                           (4, 'int f(void) { return 2; }');",
+        )
+        .unwrap();
+        let all = transferred_claim_rows(&conn, None).unwrap();
+        assert_eq!(
+            all,
+            vec![
+                ("name".to_string(), None),
+                (
+                    "impl".to_string(),
+                    Some("int f(void) { return 1; }".to_string())
+                ),
+                ("sig".to_string(), None),
+            ]
+        );
+        let bb = transferred_claim_rows(&conn, Some("bb")).unwrap();
+        assert_eq!(bb.len(), 2);
+        assert!(
+            transferred_claim_rows(&conn, Some("zz"))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

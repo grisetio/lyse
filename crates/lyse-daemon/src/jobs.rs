@@ -12,7 +12,9 @@ use lyse_proto::attest::CheckMode;
 use lyse_proto::claim::ClaimValue;
 use lyse_proto::id::{BinarySha256, FnId, JobId, JobKind, JobState, Sha256, SliceSha256};
 use lyse_proto::manifest::FnRenderKind;
-use lyse_proto::wire::{DaemonRequest, ErrorCode, MAX_FRAME_LEN, TypedError, WireCodec};
+use lyse_proto::wire::{
+    DaemonRequest, ErrorCode, MAX_FRAME_LEN, MAX_T2_BATCH_VAS, TypedError, WireCodec,
+};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::util::{
@@ -25,6 +27,10 @@ pub const DEFAULT_JOBS_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Interactive priority (open, view miss, claim, check).
 pub const PRIORITY_INTERACTIVE: i64 = 0;
+
+/// Background T2 warm-up (`lysed --bg-t2`). A job at this priority is claimed only
+/// while no foreground job (priority below this) is `queued` or `running`.
+pub const PRIORITY_BACKGROUND_T2: i64 = 5;
 
 /// Background priority (T3 Ghidra decompilation scheduler).
 pub const PRIORITY_BACKGROUND: i64 = 10;
@@ -135,6 +141,11 @@ pub enum JobPayload {
     },
     /// Zone 2B verification check forwarded to `lyse-trustd` (`lyse check`).
     Check { claim_id: u64, mode: CheckMode },
+    /// Background T2 warm-up of `1..=MAX_T2_BATCH_VAS` functions in one worker round trip.
+    DecompT2Batch {
+        slice_sha256: SliceSha256,
+        entry_vas: Vec<u64>,
+    },
 }
 
 impl JobPayload {
@@ -206,6 +217,20 @@ impl JobPayload {
                 out.push(7);
                 out.extend_from_slice(&claim_id.to_le_bytes());
                 out.push(mode.as_u8());
+            }
+            Self::DecompT2Batch {
+                slice_sha256,
+                entry_vas,
+            } => {
+                if entry_vas.is_empty() || entry_vas.len() > MAX_T2_BATCH_VAS {
+                    return Err(JobStoreError::Codec("bad DecompT2Batch size".into()));
+                }
+                out.push(8);
+                out.extend_from_slice(slice_sha256.as_bytes());
+                out.extend_from_slice(&(entry_vas.len() as u16).to_le_bytes());
+                for va in entry_vas {
+                    out.extend_from_slice(&va.to_le_bytes());
+                }
             }
         }
         Ok(out)
@@ -308,6 +333,28 @@ impl JobPayload {
                 let mode = CheckMode::from_u8(rest[8])
                     .ok_or_else(|| JobStoreError::Codec("invalid CheckMode".into()))?;
                 Ok(Self::Check { claim_id, mode })
+            }
+            8 => {
+                if rest.len() < 34 {
+                    return Err(JobStoreError::Codec("bad DecompT2Batch length".into()));
+                }
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&rest[..32]);
+                let n = u16::from_le_bytes([rest[32], rest[33]]) as usize;
+                let body = &rest[34..];
+                if n == 0 || n > MAX_T2_BATCH_VAS || body.len() != n * 8 {
+                    return Err(JobStoreError::Codec("bad DecompT2Batch length".into()));
+                }
+                let entry_vas = body
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| u64::from_le_bytes(*c))
+                    .collect();
+                Ok(Self::DecompT2Batch {
+                    slice_sha256: SliceSha256::from_bytes(hash),
+                    entry_vas,
+                })
             }
             other => Err(JobStoreError::Codec(format!(
                 "unknown job payload tag: {other}"
@@ -473,6 +520,10 @@ impl JobStore {
     }
 
     /// Claim the highest-priority oldest `queued` job, transitioning it atomically to `running`.
+    ///
+    /// A [`PRIORITY_BACKGROUND_T2`] job is skipped while any foreground job (lower
+    /// priority value) is `queued` or `running`, so warm-up never competes with an
+    /// interactive request for the Zone 2A session.
     pub fn claim_next_queued(&mut self) -> Result<Option<QueuedJob>, JobStoreError> {
         let now = now_unix_ms() as i64;
         let tx = self
@@ -484,9 +535,12 @@ impl JobStore {
                 "SELECT job_id, kind, slice_sha256, payload
                  FROM job
                  WHERE state = 'queued'
+                   AND (priority != ?1 OR NOT EXISTS (
+                        SELECT 1 FROM job f
+                        WHERE f.state IN ('queued', 'running') AND f.priority < ?1))
                  ORDER BY priority ASC, created_ms ASC, job_id ASC
                  LIMIT 1",
-                [],
+                params![PRIORITY_BACKGROUND_T2],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
@@ -719,6 +773,15 @@ impl JobStore {
         Ok(Some(staged))
     }
 
+    /// Stage `<state>/pub/jobs.db` if it lags the private database, ignoring the rate limit.
+    /// Used before answering a terminal `WaitJob`, so the snapshot already shows the result.
+    pub fn stage_snapshot_if_dirty(&mut self) -> Result<Option<StagedSnapshot>, JobStoreError> {
+        if !self.dirty && self.published_db_path().exists() {
+            return Ok(None);
+        }
+        self.stage_snapshot_now().map(Some)
+    }
+
     /// Stage `<state>/pub/jobs.db` immediately via `VACUUM INTO` so callers can finalize outside locks.
     pub fn stage_snapshot_now(&mut self) -> Result<StagedSnapshot, JobStoreError> {
         let staged = stage_sqlite_snapshot(&self.conn, &self.pub_dir, "jobs.db")?;
@@ -744,5 +807,106 @@ impl JobStore {
         self.last_published_at = Some(Instant::now());
         self.dirty = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_state(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "lyse-jobs-unit-{tag}-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn decomp_t2_batch_payload_roundtrips_and_rejects_bad_sizes() {
+        let slice = SliceSha256::digest(b"slice");
+        let p = JobPayload::DecompT2Batch {
+            slice_sha256: slice,
+            entry_vas: vec![0x1000, 0x2000, u64::MAX],
+        };
+        let bytes = p.encode().unwrap();
+        assert_eq!(bytes.len(), 1 + 32 + 2 + 3 * 8);
+        assert_eq!(JobPayload::decode(&bytes).unwrap(), p);
+
+        for n in [0, MAX_T2_BATCH_VAS + 1] {
+            let bad = JobPayload::DecompT2Batch {
+                slice_sha256: slice,
+                entry_vas: vec![1; n],
+            };
+            assert!(bad.encode().is_err());
+        }
+        assert!(JobPayload::decode(&bytes[..bytes.len() - 1]).is_err());
+        let mut zero = bytes.clone();
+        zero[33] = 0;
+        zero[34] = 0;
+        assert!(JobPayload::decode(&zero).is_err());
+    }
+
+    #[test]
+    fn background_t2_is_claimed_only_without_active_foreground_jobs() {
+        let state = temp_state("gate");
+        let mut js = JobStore::open(&state, Duration::from_millis(50)).unwrap();
+        let slice = SliceSha256::digest(b"s");
+        let bg = JobPayload::DecompT2Batch {
+            slice_sha256: slice,
+            entry_vas: vec![1],
+        };
+        let fg = JobPayload::ViewMiss {
+            slice_sha256: slice,
+            entry_va: 2,
+            kind: FnRenderKind::C,
+        };
+        let (bg_id, _) = js
+            .enqueue_or_coalesce(
+                JobKind::DecompT2,
+                Some(slice),
+                Sha256::digest(b"bg"),
+                PRIORITY_BACKGROUND_T2,
+                &bg,
+            )
+            .unwrap();
+        let (fg_id, _) = js
+            .enqueue_or_coalesce(
+                JobKind::DecompT2,
+                Some(slice),
+                Sha256::digest(b"fg"),
+                PRIORITY_INTERACTIVE,
+                &fg,
+            )
+            .unwrap();
+        let (t3_id, _) = js
+            .enqueue_or_coalesce(
+                JobKind::DecompT3,
+                Some(slice),
+                Sha256::digest(b"t3"),
+                PRIORITY_BACKGROUND,
+                &JobPayload::DecompT3 {
+                    slice_sha256: slice,
+                    entry_va: 3,
+                },
+            )
+            .unwrap();
+
+        // Foreground first; while it runs, the T2 warm-up is held back (T3 is not).
+        assert_eq!(js.claim_next_queued().unwrap().unwrap().job_id, fg_id);
+        assert_eq!(js.claim_next_queued().unwrap().unwrap().job_id, t3_id);
+        assert!(js.claim_next_queued().unwrap().is_none());
+
+        // Once the foreground job is terminal, the warm-up runs.
+        js.mark_done(fg_id, None).unwrap();
+        let next = js.claim_next_queued().unwrap().unwrap();
+        assert_eq!(next.job_id, bg_id);
+        assert_eq!(next.payload, bg);
+
+        drop(js);
+        let _ = std::fs::remove_dir_all(&state);
     }
 }

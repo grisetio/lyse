@@ -144,8 +144,12 @@ printf '{{"functions":[{{"name":"f","address":"%s","code":"int f(void) {{ return
         // Still the same process after every request, including failed ones.
         assert!(child.try_wait().unwrap().is_none(), "w-kuna exited");
     }
+    // This mock has no `serve` mode: one probe (`kuna serve <sample> --json ...`
+    // exits without answering), then one one-shot run per request.
     let calls = std::fs::read_to_string(&log).unwrap();
-    assert_eq!(calls.lines().count(), vas.len(), "one kuna run per request");
+    let runs = calls.lines().filter(|l| l.starts_with("0x")).count();
+    assert_eq!(runs, vas.len(), "one kuna run per request");
+    assert_eq!(calls.lines().filter(|l| *l == "--json").count(), 1, "one serve probe");
 
     // Closing stdin ends the serve loop: exit status 0, no stray output.
     drop(stdin);
@@ -163,4 +167,133 @@ printf '{{"functions":[{{"name":"f","address":"%s","code":"int f(void) {{ return
         pending.extend(chunk);
     }
     assert!(pending.is_empty(), "no bytes after the last response");
+}
+
+/// A mock `kuna` that speaks `kuna serve`: one stdin line of `0x<va>` tokens in,
+/// one JSON document line out. `0x3` crashes the server; `0x9` is not a function.
+const SERVE_MOCK: &str = r#"#!/bin/sh
+[ "$1" = serve ] || exit 2
+echo "serve $$" >> '__LOG__'
+while IFS= read -r line; do
+  out=""; sep=""; bad=""
+  for va in $line; do
+    case "$va" in
+      0x3) kill -9 $$ ;;
+      0x9) bad=1 ;;
+    esac
+    out="$out$sep{\"name\":\"f\",\"address\":\"$va\",\"code\":\"int f(void) { return 1; }\"}"
+    sep=","
+  done
+  if [ -n "$bad" ]; then
+    printf '{"error":"no function","functions":[]}\n'
+  else
+    printf '{"functions":[%s]}\n' "$out"
+  fi
+done
+"#;
+
+#[test]
+fn serve_mode_answers_single_and_batch_requests_from_one_kuna_process() {
+    let dir = TempDir::new("serve-mode");
+    let log = dir.0.join("serves");
+    let kuna = dir.0.join("kuna");
+    // `kuna` gets a cleared environment, so the log path is part of the script.
+    write_exe(&kuna, &SERVE_MOCK.replace("__LOG__", log.to_str().unwrap()));
+    let sample = dir.0.join("sample.bin");
+    let bytes = b"\x7fELF serve-mode sample".to_vec();
+    std::fs::write(&sample, &bytes).unwrap();
+    let slice = SliceSha256::digest(&bytes);
+
+    let mut child = Command::new(BIN)
+        .arg("--kuna-bin")
+        .arg(&kuna)
+        .args(["--pool-size", "2", "--timeout-ms", "5000", "--sample"])
+        .arg(&sample)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    let mut pending = Vec::new();
+    let mut ask = |req: WorkerRequest| {
+        stdin.write_all(&req.encode_frame().unwrap()).unwrap();
+        stdin.flush().unwrap();
+        recv(&rx, &mut pending)
+    };
+    let single = |va| WorkerRequest::DecompileT2 {
+        slice_sha256: slice,
+        entry_va: va,
+    };
+    let batch = |vas: &[u64]| WorkerRequest::DecompileT2Batch {
+        slice_sha256: slice,
+        entry_vas: vas.to_vec(),
+    };
+    let serves = || std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+
+    for va in [1u64, 2, 4] {
+        assert!(matches!(
+            ask(single(va)),
+            WorkerResponse::DecompileResult { entry_va, engine: RenderEngine::Kuna, .. } if entry_va == va
+        ));
+    }
+    let WorkerResponse::DecompileBatchResult { engine, results } = ask(batch(&[5, 6, 7])) else {
+        panic!("expected a batch result");
+    };
+    assert_eq!(engine, RenderEngine::Kuna);
+    assert_eq!(results.iter().map(|r| r.entry_va).collect::<Vec<_>>(), [5, 6, 7]);
+    assert!(results.iter().all(|r| !r.tokens.is_empty() && r.diags.is_empty()));
+    assert_eq!(serves(), 1, "one kuna serve process for all requests so far");
+
+    // 0x9 is not a function: its batch line fails as a whole, every function is
+    // then asked alone, and only 0x9 falls back.
+    let WorkerResponse::DecompileBatchResult { results, .. } = ask(batch(&[8, 9, 10])) else {
+        panic!("expected a batch result");
+    };
+    assert_eq!(results.iter().map(|r| r.entry_va).collect::<Vec<_>>(), [8, 9, 10]);
+    assert!(!results[0].tokens.is_empty() && !results[2].tokens.is_empty());
+    assert!(results[1].tokens.is_empty());
+    assert_eq!(results[1].diags, [lyse_proto::token::DiagCode::DecompilerFallbackAsm]);
+    assert_eq!(serves(), 1);
+
+    // 0x3 crashes the server. A reused server that dies before answering is
+    // replaced and the request retried once; the fresh one crashes too, so the
+    // request gets a typed error, and the next request starts a third server.
+    let WorkerResponse::Error(e) = ask(single(3)) else {
+        panic!("expected an error");
+    };
+    assert_eq!(e.code, ErrorCode::WorkerFailed);
+    assert_eq!(serves(), 2);
+    assert!(matches!(ask(single(1)), WorkerResponse::DecompileResult { entry_va: 1, .. }));
+    assert_eq!(serves(), 3);
+    assert!(child.try_wait().unwrap().is_none(), "w-kuna exited");
+
+    drop(stdin);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "w-kuna ignored end of input");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status:?}");
+    reader.join().unwrap();
 }

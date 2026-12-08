@@ -139,66 +139,298 @@ impl BoundedSpillWriter {
     }
 }
 
-/// Write a `fn/` file to stdout honoring INV-OUT-1: if larger than 200 lines or 32 KiB,
-/// do NOT copy to `out/`; print the `fn/` path instead.
+/// 1-based inclusive line window requested with `--lines START[:END]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineRange {
+    pub start: usize,
+    pub end: Option<usize>,
+}
+
+impl LineRange {
+    /// Parse `START`, `START:END`, or `START:` (all 1-based, `START <= END`).
+    pub fn parse(s: &str) -> Result<Self, CliError> {
+        let bad = || {
+            CliError::usage(format!(
+                "E_INVALID_REQUEST: invalid --lines '{s}' (expected START[:END], 1-based)"
+            ))
+        };
+        let (a, b) = match s.split_once(':') {
+            Some((a, b)) => (a, Some(b)),
+            None => (s, None),
+        };
+        let start = a.trim().parse::<usize>().map_err(|_| bad())?;
+        let end = match b.map(str::trim) {
+            None | Some("") => None,
+            Some(b) => Some(b.parse::<usize>().map_err(|_| bad())?),
+        };
+        if start == 0 || end.is_some_and(|e| e < start) {
+            return Err(bad());
+        }
+        Ok(Self { start, end })
+    }
+}
+
+/// Remaining stdout allowance of one invocation (INV-OUT-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    pub lines: usize,
+    pub bytes: usize,
+}
+
+impl Budget {
+    pub const FULL: Self = Self {
+        lines: DEFAULT_MAX_LINES,
+        bytes: DEFAULT_MAX_BYTES,
+    };
+
+    /// Lines and bytes of `text` as printed (one `\n` per line).
+    pub fn of_lines<S: AsRef<str>>(lines: &[S]) -> Self {
+        Self {
+            lines: lines.len(),
+            bytes: lines.iter().map(|l| l.as_ref().len() + 1).sum(),
+        }
+    }
+
+    pub fn saturating_sub(self, used: Self) -> Self {
+        Self {
+            lines: self.lines.saturating_sub(used.lines),
+            bytes: self.bytes.saturating_sub(used.bytes),
+        }
+    }
+
+    /// Equal share of this budget for one of `parts` remaining outputs.
+    pub fn share(self, parts: usize) -> Self {
+        let parts = parts.max(1);
+        Self {
+            lines: self.lines / parts,
+            bytes: self.bytes / parts,
+        }
+    }
+
+    pub fn fits(self, line: &str, used: Self) -> bool {
+        used.lines < self.lines && used.bytes + line.len() < self.bytes
+    }
+}
+
+/// Bytes reserved for a trailing truncation notice line.
+const NOTICE_RESERVE_BYTES: usize = 320;
+
+/// Write a text file (a `fn/` rendering or an `idx/` table) to `out` within `budget`,
+/// honoring an optional `--lines` window (INV-OUT-1).
+///
+/// The file is never copied to `out/`. Line 1 (the `// lyse gen=` header of `fn/`
+/// files, the column header of `idx/` files) is always printed first. When lines are
+/// left out, the last line names the window, the total size, the file path, and the
+/// exact `--lines` window that continues it (`next: <next_cmd> --lines A:B`).
+/// Returns the stdout lines and bytes used.
+pub fn write_text_window<W: Write>(
+    path: &Path,
+    content: &str,
+    range: Option<LineRange>,
+    budget: Budget,
+    next_cmd: &str,
+    out: &mut W,
+) -> Result<Budget, CliError> {
+    let lines: Vec<&str> = content.lines().collect();
+    let total = lines.len();
+    let total_bytes = content.len();
+    let mut used = Budget { lines: 0, bytes: 0 };
+
+    let rendered_bytes = Budget::of_lines(&lines).bytes;
+    if range.is_none() && total <= budget.lines && rendered_bytes <= budget.bytes {
+        for line in &lines {
+            emit(out, line, &mut used)?;
+        }
+        return Ok(used);
+    }
+
+    let start = range.map_or(1, |r| r.start);
+    if start > total {
+        let full = format!(
+            "# lines {start}.. out of range ({total} lines, {total_bytes} bytes): {}",
+            path.display()
+        );
+        let short = format!("# lines {start}.. out of range ({total} lines)");
+        if budget.fits(&full, used) {
+            emit(out, &full, &mut used)?;
+        } else if budget.fits(&short, used) {
+            emit(out, &short, &mut used)?;
+        }
+        return Ok(used);
+    }
+    let want_end = range.and_then(|r| r.end).unwrap_or(total).min(total);
+    let inner = Budget {
+        lines: budget.lines.saturating_sub(1),
+        bytes: budget.bytes.saturating_sub(NOTICE_RESERVE_BYTES),
+    };
+
+    if start > 1 && inner.fits(lines[0], used) {
+        emit(out, lines[0], &mut used)?;
+    }
+    let mut last = start - 1;
+    for (i, line) in lines.iter().enumerate().take(want_end).skip(start - 1) {
+        if !inner.fits(line, used) {
+            break;
+        }
+        emit(out, line, &mut used)?;
+        last = i + 1;
+    }
+
+    if last < total {
+        let label = if last < want_end {
+            "truncated"
+        } else {
+            "lines"
+        };
+        let win = (last + 1 - start).max(1);
+        let shown = if last >= start {
+            format!("{start}..{last}")
+        } else {
+            "none".to_string()
+        };
+        let next_start = last + 1;
+        let next_end = (next_start + win - 1).min(total);
+        let full = format!(
+            "# {label} ({shown} of {total} lines, {total_bytes} bytes): {}  next: {next_cmd} --lines {next_start}:{next_end}",
+            path.display()
+        );
+        let short =
+            format!("# {label} ({shown}/{total}) next: {next_cmd} --lines {next_start}:{next_end}");
+        let tiny = format!("# {label} ({shown}/{total})");
+        if budget.fits(&full, used) {
+            emit(out, &full, &mut used)?;
+        } else if budget.fits(&short, used) {
+            emit(out, &short, &mut used)?;
+        } else if budget.fits(&tiny, used) {
+            emit(out, &tiny, &mut used)?;
+        }
+    }
+    Ok(used)
+}
+
+/// Write a `fn/` file honoring INV-OUT-1 (never copied to `out/`).
 pub fn write_fn_file_bounded<W: Write>(
     path: &Path,
     content: &str,
+    range: Option<LineRange>,
+    budget: Budget,
+    next_cmd: &str,
     out: &mut W,
-) -> Result<(), CliError> {
-    let line_count = content.lines().count();
-    let byte_count = content.len();
-    if line_count > DEFAULT_MAX_LINES || byte_count > DEFAULT_MAX_BYTES {
-        writeln!(
-            out,
-            "# lyse fn-file exceeds output cap ({line_count} lines, {byte_count} bytes): {}",
-            path.display()
-        )
-        .map_err(io_err)?;
-        return Ok(());
-    }
-    out.write_all(content.as_bytes()).map_err(io_err)?;
-    if !content.ends_with('\n') {
-        out.write_all(b"\n").map_err(io_err)?;
-    }
-    Ok(())
+) -> Result<Budget, CliError> {
+    write_text_window(path, content, range, budget, next_cmd, out)
 }
 
-/// Write an `idx/` file to stdout honoring INV-OUT-1: print at most 200 lines / 32 KiB
-/// and append a path notice if truncated.
+/// Write an `idx/` file honoring INV-OUT-1 and an optional `--lines` window.
 pub fn write_idx_file_bounded<W: Write>(
     path: &Path,
     content: &str,
+    range: Option<LineRange>,
     out: &mut W,
 ) -> Result<(), CliError> {
-    let total_lines = content.lines().count();
-    let total_bytes = content.len();
-    if total_lines <= DEFAULT_MAX_LINES && total_bytes <= DEFAULT_MAX_BYTES {
-        out.write_all(content.as_bytes()).map_err(io_err)?;
-        if !content.is_empty() && !content.ends_with('\n') {
-            out.write_all(b"\n").map_err(io_err)?;
-        }
-        return Ok(());
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    write_text_window(
+        path,
+        content,
+        range,
+        Budget::FULL,
+        &format!("lyse view idx/{name}"),
+        out,
+    )?;
+    Ok(())
+}
+
+/// Write generated output made of atomic groups (for example a header line plus a
+/// `lyse-frame` block) within `budget`, honoring an optional `--lines` window.
+///
+/// Lines are numbered as if the whole output were printed: `header` is line 1 and
+/// the groups follow. A group is printed whole or not at all, so a framed block is
+/// never split; a group that starts inside the window is printed whole. When groups are left out, a final line gives the shown window and
+/// the `--lines` window that continues it.
+pub fn write_groups_bounded<W: Write>(
+    header: Option<&str>,
+    groups: &[Vec<String>],
+    range: Option<LineRange>,
+    budget: Budget,
+    out: &mut W,
+) -> Result<Budget, CliError> {
+    let mut used = Budget { lines: 0, bytes: 0 };
+    let inner = Budget {
+        lines: budget.lines.saturating_sub(1),
+        bytes: budget.bytes.saturating_sub(NOTICE_RESERVE_BYTES),
+    };
+    let start = range.map_or(1, |r| r.start);
+    let end = range.and_then(|r| r.end);
+    if let Some(h) = header
+        && budget.fits(h, used)
+    {
+        emit(out, h, &mut used)?;
     }
 
-    let mut printed_lines = 0usize;
-    let mut printed_bytes = 0usize;
-    for line in content.lines() {
-        let need = line.len() + 1;
-        if printed_lines >= DEFAULT_MAX_LINES || printed_bytes + need > DEFAULT_MAX_BYTES {
-            break;
+    let mut line_no = usize::from(header.is_some());
+    let total_lines = line_no + groups.iter().map(Vec::len).sum::<usize>();
+    let mut shown_first: Option<usize> = None;
+    let mut shown_last = 0usize;
+    let mut shown_groups = 0usize;
+    let mut stopped_at: Option<usize> = None;
+    for group in groups {
+        let first = line_no + 1;
+        let last = line_no + group.len();
+        line_no = last;
+        if first < start {
+            continue;
         }
-        out.write_all(line.as_bytes()).map_err(io_err)?;
-        out.write_all(b"\n").map_err(io_err)?;
-        printed_lines += 1;
-        printed_bytes += need;
+        // A group that starts inside the window is shown whole, even past its end.
+        if end.is_some_and(|e| first > e) {
+            stopped_at.get_or_insert(first);
+            continue;
+        }
+        if stopped_at.is_some() {
+            continue;
+        }
+        let cost = Budget::of_lines(group);
+        if used.lines + cost.lines > inner.lines || used.bytes + cost.bytes > inner.bytes {
+            stopped_at = Some(first);
+            continue;
+        }
+        for line in group {
+            emit(out, line, &mut used)?;
+        }
+        shown_first.get_or_insert(first);
+        shown_last = last;
+        shown_groups += 1;
     }
-    writeln!(
-        out,
-        "# truncated idx file ({printed_lines}/{total_lines} lines, {total_bytes} bytes): {}",
-        path.display()
-    )
-    .map_err(io_err)?;
+
+    if let Some(next_start) = stopped_at {
+        let shown = match shown_first {
+            Some(a) => format!("{a}..{shown_last}"),
+            None => "none".to_string(),
+        };
+        let win = shown_first
+            .map_or(DEFAULT_MAX_LINES, |a| shown_last + 1 - a)
+            .max(1);
+        let line = format!(
+            "# truncated ({shown} of {total_lines} lines, {shown_groups} of {} entries)  next: --lines {next_start}:{}",
+            groups.len(),
+            next_start + win - 1
+        );
+        let short = format!("# truncated ({shown}/{total_lines})");
+        if budget.fits(&line, used) {
+            emit(out, &line, &mut used)?;
+        } else if budget.fits(&short, used) {
+            emit(out, &short, &mut used)?;
+        }
+    }
+    Ok(used)
+}
+
+fn emit<W: Write>(out: &mut W, line: &str, used: &mut Budget) -> Result<(), CliError> {
+    out.write_all(line.as_bytes()).map_err(io_err)?;
+    out.write_all(b"\n").map_err(io_err)?;
+    used.lines += 1;
+    used.bytes += line.len() + 1;
     Ok(())
 }
 
@@ -253,4 +485,43 @@ pub fn random_hex12() -> String {
 
 fn io_err(e: io::Error) -> CliError {
     CliError::internal(format!("E_INTERNAL: io error ({})", e.kind()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn write_text_window_never_exceeds_byte_budget_even_with_long_path() {
+        let long_path = PathBuf::from(format!("/{}/0x401000.c", "a".repeat(400)));
+        let mut content = String::new();
+        for i in 0..50 {
+            content.push_str(&format!("int line_{i} = {i};\n"));
+        }
+        for cap in [16usize, 48, 128, 255, 512] {
+            let budget = Budget {
+                lines: 10,
+                bytes: cap,
+            };
+            let mut out = Vec::new();
+            let used = write_text_window(
+                &long_path,
+                &content,
+                None,
+                budget,
+                "lyse view 0x401000 --c",
+                &mut out,
+            )
+            .unwrap();
+            assert_eq!(used.bytes, out.len(), "cap={cap}");
+            assert!(
+                out.len() <= cap,
+                "cap={cap}: wrote {} bytes: {}",
+                out.len(),
+                String::from_utf8_lossy(&out)
+            );
+            assert!(used.lines <= budget.lines, "cap={cap}");
+        }
+    }
 }

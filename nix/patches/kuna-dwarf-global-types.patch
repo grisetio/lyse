@@ -1,0 +1,182 @@
+diff --git a/decompiler/crates/kuna-analysis/src/analyzers/dwarf/mod.rs b/decompiler/crates/kuna-analysis/src/analyzers/dwarf/mod.rs
+index f105563..7f571ac 100644
+--- a/decompiler/crates/kuna-analysis/src/analyzers/dwarf/mod.rs
++++ b/decompiler/crates/kuna-analysis/src/analyzers/dwarf/mod.rs
+@@ -1306,13 +1306,14 @@ impl DwarfPass {
+                             continue;
+                         }
+                         if let Some(addr) = snap.addr_location {
+-                            // Resolve the variable's DW_AT_type to its byte size so
+-                            // the commit maps a covering SymbolEntry of the right
+-                            // extent (a size-1 code type would miss a 4-/8-byte
+-                            // memory access and leave the global `dat_<addr>`). A
+-                            // type that cannot be sized falls back to 1 (the prior
+-                            // behavior for the 1-byte globals).
+-                            let size = build_datatype(
++                            // Resolve the variable's DW_AT_type so the commit maps a
++                            // covering SymbolEntry of the right extent (a size-1 code
++                            // type would miss a 4-/8-byte memory access and leave the
++                            // global `dat_<addr>`) and installs the declared type
++                            // itself, so an array global keeps its element stride. A
++                            // type that cannot be sized falls back to an untyped
++                            // extent of 1 (the prior behavior for the 1-byte globals).
++                            let ty = build_datatype(
+                                 snap.type_ref,
+                                 &dies,
+                                 types,
+@@ -1320,13 +1321,13 @@ impl DwarfPass {
+                                 &mut TypeWalk::new(),
+                                 false,
+                             )
+-                                .map(|t| t.get_size())
+-                                .filter(|&s| s >= 1)
+-                                .unwrap_or(1) as u32;
++                                .filter(|t| t.get_size() >= 1);
++                            let size = ty.as_ref().map_or(1, |t| t.get_size() as u32);
+                             out.data_objects.push(crate::pass::DataObjectFact {
+                                 addr,
+                                 name: snap.name.clone(),
+                                 size,
++                                type_: ty,
+                             });
+                         }
+                     }
+diff --git a/decompiler/crates/kuna-analysis/src/analyzers/objc/kuna_objcrefs.rs b/decompiler/crates/kuna-analysis/src/analyzers/objc/kuna_objcrefs.rs
+index 5aa5efb..0ab1e5f 100644
+--- a/decompiler/crates/kuna-analysis/src/analyzers/objc/kuna_objcrefs.rs
++++ b/decompiler/crates/kuna-analysis/src/analyzers/objc/kuna_objcrefs.rs
+@@ -168,6 +168,7 @@ pub(super) fn emit(
+             addr: va,
+             name: format!("selRef_{}", sanitize_selector(&sel)),
+             size: ps as u32,
++            type_: None,
+         });
+         push_slot(&mut const_slots, va, ps);
+     }
+@@ -191,6 +192,7 @@ pub(super) fn emit(
+                 addr: va,
+                 name: format!("{prefix}{class}"),
+                 size: ps as u32,
++                type_: None,
+             });
+         }
+     }
+@@ -207,7 +209,7 @@ pub(super) fn emit(
+                 None => continue,
+             },
+         };
+-        out.data_objects.push(DataObjectFact { addr: va, name: format!("protoRef_{name}"), size: ps as u32 });
++        out.data_objects.push(DataObjectFact { addr: va, name: format!("protoRef_{name}"), size: ps as u32, type_: None });
+     }
+ 
+     for sec in super::sections::sections_named(file, SEC_STUBS) {
+diff --git a/decompiler/crates/kuna-analysis/src/analyzers/objc/mod.rs b/decompiler/crates/kuna-analysis/src/analyzers/objc/mod.rs
+index 29269df..57d8252 100644
+--- a/decompiler/crates/kuna-analysis/src/analyzers/objc/mod.rs
++++ b/decompiler/crates/kuna-analysis/src/analyzers/objc/mod.rs
+@@ -337,6 +337,7 @@ fn emit_ivars(ivars: &[classt::Ivar], class: &str, objcivars: bool, out: &mut An
+             addr: iv.offset_va,
+             name: format!("{class}::{}", iv.name),
+             size: 4,
++            type_: None,
+         });
+         let Some(last_open) = iv.offset_va.checked_add(4).filter(|_| objcivars) else { continue };
+         out.const_ranges.push(ConstRange { first: iv.offset_va, last_open, gate: ConstGate::ObjcIvars });
+diff --git a/decompiler/crates/kuna-analysis/src/pass.rs b/decompiler/crates/kuna-analysis/src/pass.rs
+index 3827857..d2f5b7e 100644
+--- a/decompiler/crates/kuna-analysis/src/pass.rs
++++ b/decompiler/crates/kuna-analysis/src/pass.rs
+@@ -64,8 +64,9 @@ pub struct SymFact {
+ /// globals from the symbol table (`ApplyDataArchiveAnalyzer` / the symtab import).
+ ///
+ /// Produced by the DWARF pass (top-level `DW_TAG_variable` with `DW_OP_addr`),
+-/// which resolves the variable's `DW_AT_type` to its byte size.
+-#[derive(Clone, Debug, PartialEq, Eq)]
++/// which resolves the variable's `DW_AT_type` to its byte size and keeps the
++/// resolved type in `type_`.
++#[derive(Clone, Debug)]
+ pub struct DataObjectFact {
+     /// Virtual address of the data object.
+     pub addr: u64,
+@@ -73,6 +74,12 @@ pub struct DataObjectFact {
+     pub name: String,
+     /// Byte size of the object's storage (from `DW_AT_type`), `>= 1`.
+     pub size: u32,
++    /// The object's declared type, when a pass recovered one (the DWARF pass
++    /// from `DW_AT_type`). The commit installs a known type `typelock`ed, so an
++    /// array global keeps its element stride (`table[i]` rather than an
++    /// `undefined<size>` blob indexed in bytes). `None` keeps the
++    /// `undefined<size>` placeholder that type propagation refines.
++    pub type_: Option<std::rc::Rc<kuna_decomp::dtype::Datatype>>,
+ }
+ 
+ /// A detected NUL-terminated string literal: a `char[len]` data object at `addr`.
+diff --git a/decompiler/crates/kuna-console/src/engine.rs b/decompiler/crates/kuna-console/src/engine.rs
+index 4de74a9..7bfcfa1 100644
+--- a/decompiler/crates/kuna-console/src/engine.rs
++++ b/decompiler/crates/kuna-console/src/engine.rs
+@@ -6043,8 +6043,12 @@ fn commit_analysis_output(
+     //     is installed with a size-1 code type, which only covers a 1-byte access, so
+     //     multi-byte globals (`int`/`char*`) were left unnamed. Matches IDA Pro /
+     //     Ghidra, which name data globals from the symbol table. `namelock` keeps the
+-    //     name; the `undefined<size>` type is NOT typelocked, so type propagation still
+-    //     infers the object's real type from its uses. A synthetic-`namelock` symbol
++    //     name. A fact that carries its declared type (`d.type_`, the DWARF
++    //     `DW_AT_type`) is mapped with that type and `typelock`ed, as Ghidra's DWARF
++    //     importer does, unless it is an array of 1-byte elements; otherwise the
++    //     `undefined<size>` type is NOT typelocked, so type propagation still
++    //     infers the object's real type from its uses. A
++    //     synthetic-`namelock` symbol
+     //     is skipped where the address already carries a function or a covering data
+     //     Symbol (a string `s_<addr>` or a hand-`map addr`ed global must not be
+     //     shadowed) — the same guard the string-literal placement uses.
+@@ -6072,20 +6076,41 @@ fn commit_analysis_output(
+         if occupied {
+             continue;
+         }
+-        let ct = prog
+-            .arch()
+-            .types()
+-            .get_base(
+-                d.size.clamp(1, int4::MAX as u32) as int4,
+-                kuna_decomp::dtype::type_metatype::TYPE_UNKNOWN,
+-            )?;
++        // A declared type the pass recovered (DWARF `DW_AT_type`) is installed
++        // as is and `typelock`ed, the way Ghidra's DWARF importer applies a
++        // global's data type: an array keeps its element type, so an indexed
++        // load renders `table[i]` at the element stride instead of byte offsets
++        // into an `undefined<size>` blob. An array of 1-byte elements is the
++        // exception: the blob's byte offsets already ARE its indices, and a
++        // typed byte table folds `table + 1` into a bare constant pointer
++        // (`luai_ctype_[c + 1]` would print `((uchar *)0x86a1)[c]`). Without a
++        // declared type, the `undefined<size>` placeholder stays unlocked for
++        // type propagation.
++        let declared = d.type_.as_ref().filter(|ty| {
++            ty.get_metatype() != kuna_decomp::dtype::type_metatype::TYPE_UNKNOWN
++                && !ty.get_array_base().is_some_and(|elem| elem.get_size() == 1)
++        });
++        let (ct, flags) = match declared {
++            Some(ty) => (
++                Rc::clone(ty),
++                kuna_decomp::varnode::varnode_flags::namelock
++                    | kuna_decomp::varnode::varnode_flags::typelock,
++            ),
++            _ => (
++                prog.arch().types().get_base(
++                    d.size.clamp(1, int4::MAX as u32) as int4,
++                    kuna_decomp::dtype::type_metatype::TYPE_UNKNOWN,
++                )?,
++                kuna_decomp::varnode::varnode_flags::namelock,
++            ),
++        };
+         let name = data_names.name(&d.name, d.addr);
+         let arch = prog.arch_mut();
+         let (scope, base) =
+             arch.symboltab.find_create_scope_from_symbol_name(&name, "::", None, num_spaces)?;
+         let (sid, _) =
+             arch.symboltab.add_symbol_mapped(scope, &base, ct, &addr, &Address::new_invalid())?;
+-        arch.symboltab.set_attribute(sid, kuna_decomp::varnode::varnode_flags::namelock);
++        arch.symboltab.set_attribute(sid, flags);
+     }
+ 
+     // 1b. Extra read-only address ranges a pass discovered (`out.readonly`) — e.g.

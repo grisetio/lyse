@@ -8,6 +8,7 @@
 //! files carry the current generation, and attestations verify against
 //! `trust.pub`.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -358,18 +359,17 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
     }
 
     let mut names = Names { bytes: Vec::new() };
+    // Function symbols: `fn.sym` names a `sym` row whose bytes are in the sample.
     let mut fn_names = Vec::with_capacity(scale.fns as usize);
+    let mut sym_rows: Vec<(Handle, u64, u64, u64)> = Vec::with_capacity(scale.fns as usize);
     for i in 0..scale.fns {
         let raw = format!("_perf_fn_{i:05}");
         let off = EXTRA_BASE + names.bytes.len() as u64;
         names.bytes.extend_from_slice(raw.as_bytes());
         names.bytes.push(0);
-        let _ = off;
-        fn_names.push(Handle::from_raw_bytes(
-            HandleKind::Sym,
-            HandleLoc::Va(fn_va(i)),
-            raw.as_bytes(),
-        ));
+        let h = Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::Va(fn_va(i)), raw.as_bytes());
+        fn_names.push(h);
+        sym_rows.push((h, fn_va(i), off, raw.len() as u64));
     }
     let (lib_handle, _) = names.add(b"/usr/lib/libSystem.B.dylib");
     let mut imp_rows = Vec::with_capacity(scale.imps as usize);
@@ -500,8 +500,9 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
                     seg_names[i].to_string()
                 ])?;
             }
+            // `fn.sym` carries the symbol handle, resolvable through the `sym` table.
             let mut st = tx.prepare(
-                "INSERT INTO fn VALUES (?1, ?2, ?3, ?4, 4, 1, ?5, ?6, ?7, 'lyse-disasm')",
+                "INSERT INTO fn VALUES (?1, ?2, ?3, ?4, 4, 1, ?5, ?6, ?7, 'lyse-disasm', ?8)",
             )?;
             for (i, &va) in fns.iter().enumerate() {
                 st.execute(params![
@@ -511,8 +512,13 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
                     i.is_multiple_of(5) as i64,
                     &fn_hashes[i].0[..],
                     NEED_GEN as i64,
-                    NEED_GEN as i64
+                    NEED_GEN as i64,
+                    fn_names[i].to_string()
                 ])?;
+            }
+            let mut st = tx.prepare("INSERT INTO sym VALUES (?1, ?2, ?3, ?4, NULL)")?;
+            for (h, va, off, len) in &sym_rows {
+                st.execute(params![h.to_string(), *va as i64, *off as i64, *len as i64])?;
             }
             let mut st = tx.prepare("INSERT INTO call VALUES (?1, ?2, ?3, 'call')")?;
             for c in &calls {
@@ -760,6 +766,32 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
     }
 
     // ---- idx/ files -----------------------------------------------------------
+    // Derived columns follow `lysed`: a call into an import stub is an import call,
+    // `in_deg` counts non-indirect calls by callee, `strs` distinct referenced strings.
+    let stub_imp: HashMap<u64, usize> =
+        imp_rows.iter().enumerate().map(|(k, r)| (r.1, k)).collect();
+    let mut in_deg: HashMap<u64, u32> = HashMap::new();
+    let mut out_deg: HashMap<u64, u32> = HashMap::new();
+    let mut imp_callers: Vec<HashSet<u64>> = vec![HashSet::new(); imp_rows.len()];
+    for c in &calls {
+        *out_deg.entry(c.0).or_default() += 1;
+        *in_deg.entry(c.2).or_default() += 1;
+        if let Some(&k) = stub_imp.get(&c.2) {
+            imp_callers[k].insert(c.0);
+        }
+    }
+    let mut str_xrefs: HashMap<u64, (u32, u64)> = HashMap::new();
+    let mut fn_strs: HashSet<(u64, u64)> = HashSet::new();
+    for x in &xrefs {
+        let e = str_xrefs.entry(x.1).or_insert((0, x.2));
+        e.0 += 1;
+        e.1 = e.1.min(x.2);
+        fn_strs.insert((x.2, x.1));
+    }
+    let mut strs_per_fn: HashMap<u64, u32> = HashMap::new();
+    for (f, _) in &fn_strs {
+        *strs_per_fn.entry(*f).or_default() += 1;
+    }
     let facts_rows = WorkspaceFacts {
         functions: fns
             .iter()
@@ -774,6 +806,11 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
                 },
                 lib_match: None,
                 sym: Some(fn_names[i]),
+                sym_safe_token: None,
+                blocks: 4,
+                in_deg: in_deg.get(&va).copied().unwrap_or(0),
+                out_deg: out_deg.get(&va).copied().unwrap_or(0),
+                strs: strs_per_fn.get(&va).copied().unwrap_or(0),
                 content_hash: Some(FnContentHash {
                     alg: FnHashAlg::LyseFnHashV1,
                     hash: fn_hashes[i],
@@ -782,18 +819,28 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
             .collect(),
         imports: imp_rows
             .iter()
-            .map(|r| ImportRow {
+            .enumerate()
+            .map(|(k, r)| ImportRow {
                 slot_va: r.0,
+                stub_va: Some(r.1),
                 sym: r.2,
                 safe_token: None,
+                callers: imp_callers[k].len() as u32,
             })
             .collect(),
         strings: str_rows
             .iter()
-            .map(|r| StringRow {
-                handle: r.2,
-                len: STR_LEN as u64,
-                encoding: StrEncoding::Ascii,
+            .map(|r| {
+                let (xref_cnt, first_fn) = str_xrefs
+                    .get(&r.0)
+                    .map_or((0, None), |&(n, f)| (n, Some(f)));
+                StringRow {
+                    handle: r.2,
+                    len: STR_LEN as u64,
+                    encoding: StrEncoding::Ascii,
+                    xref_cnt,
+                    first_fn,
+                }
             })
             .collect(),
         segments: segs
@@ -818,7 +865,13 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
             .map(|c| CallRow {
                 caller_va: c.0,
                 site_va: c.1,
-                target: CallTarget::Direct(c.2),
+                target: match stub_imp.get(&c.2) {
+                    Some(&k) => CallTarget::Import {
+                        sym: imp_rows[k].2,
+                        safe_token: None,
+                    },
+                    None => CallTarget::Direct(c.2),
+                },
             })
             .collect(),
         xrefs: xrefs
@@ -826,6 +879,7 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
             .map(|x| XrefRow {
                 from_va: x.0,
                 to_va: x.1,
+                fn_va: Some(x.2),
                 kind: XrefKind::Read,
             })
             .collect(),

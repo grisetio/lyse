@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use lyse_proto::attest::{
-    AssumptionCode, BlockCoverage, CheckMode, DataModel, FailFeedback, InconclusiveReason,
-    ObservableKind, TargetArchAbi, TargetTriple, Verdict,
+    AssumptionCode, BlockCoverage, CheckMode, DataModel, InconclusiveReason, TargetArchAbi,
+    TargetTriple, Verdict,
 };
 use lyse_proto::caps::TargetFormatIsa;
 use lyse_proto::claim::{ClaimValue, ImplClaimValue};
@@ -24,7 +24,7 @@ use lyse_proto::wire::TypedVerdict;
 use crate::abi::STUB_TRAMPOLINE_BASE;
 use crate::binary::{ParsedTarget, parse_target_slice};
 use crate::bytes_mode::{check_const_bytes, check_impl_bytes};
-use crate::compile::{compile_candidate_object, relocate_candidate_object};
+use crate::compile::{CompileError, compile_candidate_object, relocate_candidate_object};
 use crate::harness::{FD_CAND_RX, FD_CAND_TX, FD_TARGET_RX, FD_TARGET_TX};
 use crate::ipc::{
     EmuInit, EmuReady, EmuRole, HarnessInit, HarnessResult, LoadedStub, read_ipc_frame,
@@ -179,7 +179,7 @@ pub fn run_verify_check(
                     recomputed_hash,
                 ));
             }
-            Ok(check_impl_bytes(
+            check_impl_bytes(
                 req.nonce,
                 &target,
                 isa,
@@ -190,7 +190,7 @@ pub fn run_verify_check(
                 impl_val,
                 config.clang_path.as_deref(),
                 config.scratch_dir.as_deref(),
-            ))
+            )
         }
         (CheckMode::Equiv, ClaimValue::Impl(impl_val)) => {
             run_equiv_check(config, &target, arch_abi, req, impl_val)
@@ -248,6 +248,54 @@ fn fn_hash_mismatch_verdict(
         budget_exhausted: false,
         assumptions: Vec::new(),
         verdict: Verdict::Inconclusive(InconclusiveReason::FnHashMismatch),
+        fail_feedback: None,
+    }
+}
+
+/// How a candidate that did not build is reported (INV-ATT-5).
+///
+/// A missing `clang` is a broken verifier, not a property of the claim, so it is
+/// an error. Every other build failure is `Inconclusive`: the claim was never
+/// run, so it neither passed nor failed, and nothing from clang's diagnostics
+/// (which quote the source and may name target symbols) reaches the verdict.
+pub(crate) fn candidate_failure_reason(e: CompileError) -> Result<InconclusiveReason, VerifyError> {
+    match e {
+        CompileError::ClangNotFound(s) => Err(VerifyError::ProcessSpawn(s)),
+        CompileError::UnsupportedRelocation(_) => Ok(InconclusiveReason::RelocError),
+        CompileError::DisallowedSource(_)
+        | CompileError::CompileFailed(_)
+        | CompileError::ObjectParseFailed(_)
+        | CompileError::NoFunctionFound => Ok(InconclusiveReason::CompileError),
+    }
+}
+
+/// The verdict for a candidate that could not be compiled or relocated: no case
+/// ran, no feedback.
+fn candidate_rejected_verdict(
+    nonce: [u8; 32],
+    target: &ParsedTarget,
+    arch_abi: TargetArchAbi,
+    recomputed_hash: FnContentHash,
+    total_blocks: u32,
+    assumptions: Vec<AssumptionCode>,
+    reason: InconclusiveReason,
+) -> TypedVerdict {
+    TypedVerdict {
+        nonce,
+        slice_sha256: target.slice_sha256,
+        fn_content_hash: recomputed_hash,
+        target_arch_abi: arch_abi,
+        coverage: BlockCoverage {
+            hit_blocks: 0,
+            total_blocks,
+        },
+        cases_run: 0,
+        unsupported_insns: 0,
+        fp_simd_insns: 0,
+        unstubbed_calls: 0,
+        budget_exhausted: false,
+        assumptions,
+        verdict: Verdict::Inconclusive(reason),
         fail_feedback: None,
     }
 }
@@ -319,29 +367,16 @@ fn run_equiv_check(
         config.scratch_dir.as_deref(),
     ) {
         Ok(b) => b,
-        Err(_) => {
-            return Ok(TypedVerdict {
-                nonce: req.nonce,
-                slice_sha256: target.slice_sha256,
-                fn_content_hash: recomputed_hash,
-                target_arch_abi: arch_abi,
-                coverage: BlockCoverage {
-                    hit_blocks: 0,
-                    total_blocks,
-                },
-                cases_run: 0,
-                unsupported_insns: 0,
-                fp_simd_insns: 0,
-                unstubbed_calls: 0,
-                budget_exhausted: false,
+        Err(e) => {
+            return Ok(candidate_rejected_verdict(
+                req.nonce,
+                target,
+                arch_abi,
+                recomputed_hash,
+                total_blocks,
                 assumptions,
-                verdict: Verdict::Fail,
-                fail_feedback: Some(FailFeedback {
-                    diverging_input: Vec::new(),
-                    observable: ObservableKind::Fault,
-                    target_pc: req.fn_id.entry_va,
-                }),
-            });
+                candidate_failure_reason(e)?,
+            ));
         }
     };
 
@@ -353,28 +388,15 @@ fn run_equiv_check(
     ) {
         Ok(r) => r,
         Err(_) => {
-            return Ok(TypedVerdict {
-                nonce: req.nonce,
-                slice_sha256: target.slice_sha256,
-                fn_content_hash: recomputed_hash,
-                target_arch_abi: arch_abi,
-                coverage: BlockCoverage {
-                    hit_blocks: 0,
-                    total_blocks,
-                },
-                cases_run: 0,
-                unsupported_insns: 0,
-                fp_simd_insns: 0,
-                unstubbed_calls: 0,
-                budget_exhausted: false,
+            return Ok(candidate_rejected_verdict(
+                req.nonce,
+                target,
+                arch_abi,
+                recomputed_hash,
+                total_blocks,
                 assumptions,
-                verdict: Verdict::Fail,
-                fail_feedback: Some(FailFeedback {
-                    diverging_input: Vec::new(),
-                    observable: ObservableKind::Fault,
-                    target_pc: req.fn_id.entry_va,
-                }),
-            });
+                InconclusiveReason::RelocError,
+            ));
         }
     };
 
@@ -739,5 +761,31 @@ fn run_three_process_equiv(
             Err(e)
         }
         (Ok(_), Err(e)) => Err(VerifyError::Ipc(format!("wait harness failed: {e}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_build_failures_map_to_typed_reasons() {
+        let reason = |e| candidate_failure_reason(e).ok();
+        assert!(matches!(
+            candidate_failure_reason(CompileError::ClangNotFound("x".into())),
+            Err(VerifyError::ProcessSpawn(_))
+        ));
+        for e in [
+            CompileError::DisallowedSource("x".into()),
+            CompileError::CompileFailed("x".into()),
+            CompileError::ObjectParseFailed("x".into()),
+            CompileError::NoFunctionFound,
+        ] {
+            assert_eq!(reason(e), Some(InconclusiveReason::CompileError));
+        }
+        assert_eq!(
+            reason(CompileError::UnsupportedRelocation("x".into())),
+            Some(InconclusiveReason::RelocError)
+        );
     }
 }

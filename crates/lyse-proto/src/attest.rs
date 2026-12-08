@@ -211,9 +211,24 @@ pub enum InconclusiveReason {
     BudgetExhausted = 4,
     UnstubbedCall = 5,
     FnHashMismatch = 6,
+    /// The candidate implementation failed to compile in Zone 2B; no case ran.
+    CompileError = 7,
+    /// The compiled candidate could not be relocated or linked against its stubs; no case ran.
+    RelocError = 8,
 }
 
 impl InconclusiveReason {
+    pub const ALL: [Self; 8] = [
+        Self::LowCoverage,
+        Self::FpSimd,
+        Self::UnsupportedInsn,
+        Self::BudgetExhausted,
+        Self::UnstubbedCall,
+        Self::FnHashMismatch,
+        Self::CompileError,
+        Self::RelocError,
+    ];
+
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
@@ -226,6 +241,8 @@ impl InconclusiveReason {
             4 => Some(Self::BudgetExhausted),
             5 => Some(Self::UnstubbedCall),
             6 => Some(Self::FnHashMismatch),
+            7 => Some(Self::CompileError),
+            8 => Some(Self::RelocError),
             _ => None,
         }
     }
@@ -238,6 +255,8 @@ impl InconclusiveReason {
             Self::BudgetExhausted => "budget_exhausted",
             Self::UnstubbedCall => "unstubbed_call",
             Self::FnHashMismatch => "fn_hash_mismatch",
+            Self::CompileError => "compile_error",
+            Self::RelocError => "reloc_error",
         }
     }
 }
@@ -245,6 +264,24 @@ impl InconclusiveReason {
 impl fmt::Display for InconclusiveReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for InconclusiveReason {
+    type Err = AttestError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "low_coverage" => Ok(Self::LowCoverage),
+            "fp_simd" => Ok(Self::FpSimd),
+            "unsupported_insn" => Ok(Self::UnsupportedInsn),
+            "budget_exhausted" => Ok(Self::BudgetExhausted),
+            "unstubbed_call" => Ok(Self::UnstubbedCall),
+            "fn_hash_mismatch" => Ok(Self::FnHashMismatch),
+            "compile_error" => Ok(Self::CompileError),
+            "reloc_error" => Ok(Self::RelocError),
+            _ => Err(AttestError::InvalidEnum),
+        }
     }
 }
 
@@ -903,6 +940,11 @@ pub struct EquivMetrics {
 /// Even if a compromised or buggy worker claims `Verdict::Pass`, `lyse-trustd`
 /// downgrades it to `Inconclusive(...)` whenever coverage is below policy,
 /// unsupported/FP/SIMD instructions were executed, or any other condition fails.
+///
+/// `Inconclusive(CompileError | RelocError)` is kept as reported: those runs execute
+/// zero cases by construction, so the coverage check below would otherwise mask the
+/// real cause as `LowCoverage`. Both are already non-passing, so keeping them never
+/// elevates a verdict.
 pub fn validate_equiv_verdict(
     claimed: Verdict,
     metrics: &EquivMetrics,
@@ -916,6 +958,12 @@ pub fn validate_equiv_verdict(
     }
     if metrics.has_divergence || claimed == Verdict::Fail {
         return Verdict::Fail;
+    }
+    if let Verdict::Inconclusive(
+        reason @ (InconclusiveReason::CompileError | InconclusiveReason::RelocError),
+    ) = claimed
+    {
+        return Verdict::Inconclusive(reason);
     }
     if metrics.unsupported_insns > 0 {
         return Verdict::Inconclusive(InconclusiveReason::UnsupportedInsn);
@@ -1245,6 +1293,123 @@ mod tests {
         assert_eq!(
             validate_equiv_verdict(Verdict::Pass, &mismatch, &policy),
             Verdict::Inconclusive(InconclusiveReason::FnHashMismatch)
+        );
+    }
+
+    #[test]
+    fn inv_att_3_preserves_compile_and_reloc_errors_at_zero_coverage() {
+        let policy = EquivPolicy::default();
+        let nothing_ran = EquivMetrics {
+            cases_run: 0,
+            coverage: BlockCoverage {
+                hit_blocks: 0,
+                total_blocks: 12,
+            },
+            unsupported_insns: 0,
+            fp_simd_insns: 0,
+            unstubbed_calls: 0,
+            budget_exhausted: false,
+            fn_hash_matched: true,
+            has_divergence: false,
+        };
+        let mut nothing_ran_no_blocks = nothing_ran.clone();
+        nothing_ran_no_blocks.coverage = BlockCoverage {
+            hit_blocks: 0,
+            total_blocks: 0,
+        };
+
+        for metrics in [&nothing_ran, &nothing_ran_no_blocks] {
+            for reason in [
+                InconclusiveReason::CompileError,
+                InconclusiveReason::RelocError,
+            ] {
+                assert_eq!(
+                    validate_equiv_verdict(Verdict::Inconclusive(reason), metrics, &policy),
+                    Verdict::Inconclusive(reason),
+                    "{reason} must survive zero coverage"
+                );
+            }
+
+            // A zero-coverage Pass is still downgraded to LowCoverage.
+            assert_eq!(
+                validate_equiv_verdict(Verdict::Pass, metrics, &policy),
+                Verdict::Inconclusive(InconclusiveReason::LowCoverage)
+            );
+            // Other worker-reported reasons are still recomputed from metrics.
+            assert_eq!(
+                validate_equiv_verdict(
+                    Verdict::Inconclusive(InconclusiveReason::BudgetExhausted),
+                    metrics,
+                    &policy
+                ),
+                Verdict::Inconclusive(InconclusiveReason::LowCoverage)
+            );
+        }
+
+        // Stronger trusted findings still take precedence over the preserved reasons.
+        let mut mismatch = nothing_ran.clone();
+        mismatch.fn_hash_matched = false;
+        assert_eq!(
+            validate_equiv_verdict(
+                Verdict::Inconclusive(InconclusiveReason::CompileError),
+                &mismatch,
+                &policy
+            ),
+            Verdict::Inconclusive(InconclusiveReason::FnHashMismatch)
+        );
+        let mut diverged = nothing_ran.clone();
+        diverged.has_divergence = true;
+        assert_eq!(
+            validate_equiv_verdict(
+                Verdict::Inconclusive(InconclusiveReason::RelocError),
+                &diverged,
+                &policy
+            ),
+            Verdict::Fail
+        );
+        assert_eq!(
+            validate_equiv_verdict(Verdict::Unsupported, &nothing_ran, &policy),
+            Verdict::Unsupported
+        );
+    }
+
+    #[test]
+    fn inconclusive_reason_tags_and_names_are_closed_and_stable() {
+        let expected = [
+            (InconclusiveReason::LowCoverage, 1u8, "low_coverage"),
+            (InconclusiveReason::FpSimd, 2, "fp_simd"),
+            (InconclusiveReason::UnsupportedInsn, 3, "unsupported_insn"),
+            (InconclusiveReason::BudgetExhausted, 4, "budget_exhausted"),
+            (InconclusiveReason::UnstubbedCall, 5, "unstubbed_call"),
+            (InconclusiveReason::FnHashMismatch, 6, "fn_hash_mismatch"),
+            (InconclusiveReason::CompileError, 7, "compile_error"),
+            (InconclusiveReason::RelocError, 8, "reloc_error"),
+        ];
+        assert_eq!(expected.len(), InconclusiveReason::ALL.len());
+        for (i, (reason, tag, name)) in expected.into_iter().enumerate() {
+            assert_eq!(InconclusiveReason::ALL[i], reason);
+            assert_eq!(reason.as_u8(), tag);
+            assert_eq!(InconclusiveReason::from_u8(tag), Some(reason));
+            assert_eq!(reason.as_str(), name);
+            assert_eq!(reason.to_string(), name);
+            assert_eq!(name.parse::<InconclusiveReason>(), Ok(reason));
+        }
+        assert_eq!(InconclusiveReason::from_u8(0), None);
+        assert_eq!(InconclusiveReason::from_u8(9), None);
+
+        // Every reason survives the signed attestation encoding.
+        for reason in InconclusiveReason::ALL {
+            let mut payload = sample_payload();
+            payload.verdict = Verdict::Inconclusive(reason);
+            let encoded = payload.encode_signing_bytes().unwrap();
+            assert_eq!(
+                AttestationPayload::decode_signing_bytes(&encoded).unwrap(),
+                payload
+            );
+        }
+        assert_eq!(
+            "compile-error".parse::<InconclusiveReason>(),
+            Err(AttestError::InvalidEnum)
         );
     }
 

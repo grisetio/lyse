@@ -2,9 +2,25 @@
 
 //! Bounded pool of pinned `kuna` CLI subprocesses (§8.2 T2, INV-2A-5, INV-RED-5).
 //!
-//! `kuna` v1.1013 has no server mode, so each job is one `kuna decompile ... --json`
-//! process. The pool bounds how many run at once, enforces a per-function
-//! wall-clock timeout and a stdout byte cap, and kills runaway processes.
+//! The pinned `kuna` carries a `serve` mode (`nix/patches/kuna-serve-mode.patch`):
+//! `kuna serve <sample> [decompile --json flags]` loads the sample once, then answers
+//! each stdin line of `0x<va>` tokens with one compact `kuna decompile --json`
+//! document on one stdout line. [`KunaPool::serve_request`] keeps such a server per
+//! sample, started on the first T2 request and reused after it, so the load
+//! (parse, analysis, function discovery) is paid once instead of per function.
+//!
+//! A server is killed and dropped after a timeout, an over-long line, a line that
+//! is not JSON, or an unexpected exit; the next request starts a fresh one. A
+//! reused server that closes its stdout before answering (for example `SIGXCPU`
+//! from the jail's `RLIMIT_CPU` while idle) is replaced and the request retried
+//! once. A `kuna` without `serve` exits before it answers its first request: the
+//! pool then marks the sample and falls back to one `kuna decompile ... --json`
+//! process per function ([`KunaPool::decompile`]).
+//!
+//! The pool bounds how many requests run at once, enforces a wall-clock timeout
+//! per function and a stdout byte cap, and kills runaway processes. Servers stay
+//! in `w-kuna`'s process group, so the supervisor's group kill of `w-kuna` also
+//! reaches them.
 //!
 //! When a jail binary is configured, every process starts as
 //! `lyse-jail --profile strict-rust [jail args] -- kuna ...`. `lyse-jail` arms
@@ -14,16 +30,19 @@
 //! [`StderrClass`] for exit diagnostics and its bytes are dropped; they never
 //! reach the host (INV-RED-5).
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use lyse_proto::wire::{ErrorCode, TypedError};
+
+use crate::json::{self, Json};
 
 /// Default `kuna` path inside the Zone 2A analysis image.
 pub const DEFAULT_KUNA_BIN: &str = "/usr/bin/kuna";
@@ -31,6 +50,8 @@ pub const DEFAULT_KUNA_BIN: &str = "/usr/bin/kuna";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default cap on one process's stdout.
 pub const DEFAULT_MAX_OUTPUT: usize = 4 * 1024 * 1024;
+/// How long a server may take to exit after its stdin closes before it is killed.
+const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 /// Smallest and largest default pool size.
 pub const MIN_DEFAULT_POOL: usize = 2;
 pub const MAX_DEFAULT_POOL: usize = 4;
@@ -205,10 +226,55 @@ pub fn kuna_decompile_args(sample: &Path, entry_va: u64, timeout: Duration) -> V
     ]
 }
 
+/// Arguments for a `kuna serve` process: the `kuna decompile --json` flags of
+/// [`kuna_decompile_args`] without the function selection, which comes from stdin.
+pub fn kuna_serve_args(sample: &Path, timeout: Duration) -> Vec<OsString> {
+    let secs = timeout.as_secs() + u64::from(timeout.subsec_nanos() > 0);
+    vec![
+        "serve".into(),
+        sample.as_os_str().to_owned(),
+        "--json".into(),
+        "--omit".into(),
+        "aliases,ranges,line_mappings,types".into(),
+        "--max-fn-seconds".into(),
+        secs.max(1).to_string().into(),
+    ]
+}
+
+/// One `kuna serve` request line: the entry VAs as `0x` hex tokens.
+pub fn serve_request_line(entry_vas: &[u64]) -> Vec<u8> {
+    let mut line = entry_vas
+        .iter()
+        .map(|va| format!("0x{va:x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .into_bytes();
+    line.push(b'\n');
+    line
+}
+
+/// What [`KunaPool::serve_request`] produced.
+#[derive(Debug)]
+pub enum ServeAnswer {
+    /// The `kuna decompile --json` document for the requested functions.
+    Doc(Json),
+    /// This `kuna` has no `serve` mode: use [`KunaPool::decompile`] per function.
+    Unsupported,
+}
+
 #[derive(Default)]
 struct Slots {
     in_flight: usize,
     peak: usize,
+}
+
+/// Servers of one sample.
+#[derive(Default)]
+struct SampleServers {
+    /// Live servers waiting for a request.
+    idle: Vec<Server>,
+    /// A server for this sample exited before answering its first request.
+    unsupported: bool,
 }
 
 /// A bounded pool of `kuna` subprocesses. Safe to share across threads.
@@ -216,6 +282,137 @@ pub struct KunaPool {
     cfg: PoolConfig,
     slots: Mutex<Slots>,
     cv: Condvar,
+    servers: Mutex<HashMap<PathBuf, SampleServers>>,
+    /// `kuna serve` processes started so far.
+    servers_started: Mutex<u64>,
+}
+
+/// What the stdout reader of a server saw.
+enum LineEvent {
+    /// One line, without its newline.
+    Line(Vec<u8>),
+    /// A line longer than the output cap.
+    Overflow,
+    /// End of stream. `partial` is true when an unterminated line came before it.
+    Eof { partial: bool },
+    /// A read error.
+    Failed,
+}
+
+/// Why one server exchange failed.
+enum ServeFail {
+    /// End of stream before a complete answer.
+    Closed { partial: bool },
+    Timeout,
+    Overflow,
+    /// A line that is not a JSON document: the stream is no longer trusted.
+    Malformed,
+    Io,
+}
+
+/// One live `kuna serve` process.
+struct Server {
+    child: Child,
+    /// Lines for the stdin writer thread. Dropping it closes stdin.
+    requests: Option<mpsc::Sender<Vec<u8>>>,
+    /// Lines from the stdout reader thread.
+    lines: mpsc::Receiver<LineEvent>,
+    /// Requests this server answered.
+    answered: u64,
+}
+
+impl Server {
+    /// Send one request line and read one answer line before `deadline`.
+    fn exchange(&mut self, line: Vec<u8>, deadline: Instant) -> Result<Json, ServeFail> {
+        let sent = self
+            .requests
+            .as_ref()
+            .is_some_and(|tx| tx.send(line).is_ok());
+        if !sent {
+            return Err(ServeFail::Closed { partial: false });
+        }
+        let event = match self
+            .lines
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(e) => e,
+            Err(RecvTimeoutError::Timeout) => return Err(ServeFail::Timeout),
+            // The reader already reported the end of the stream.
+            Err(RecvTimeoutError::Disconnected) => LineEvent::Eof { partial: false },
+        };
+        match event {
+            LineEvent::Line(bytes) => {
+                let doc = json::parse(&bytes).map_err(|_| ServeFail::Malformed)?;
+                self.answered += 1;
+                Ok(doc)
+            }
+            LineEvent::Overflow => Err(ServeFail::Overflow),
+            LineEvent::Eof { partial } => Err(ServeFail::Closed { partial }),
+            LineEvent::Failed => Err(ServeFail::Io),
+        }
+    }
+
+    /// Kill the server if it is still running, and return how it exited.
+    fn finish(mut self, deadline: Instant) -> ExitInfo {
+        drop(self.requests.take());
+        let status = match wait_until(&mut self.child, deadline) {
+            Some(st) => st,
+            None => {
+                let _ = self.child.kill();
+                match self.child.wait() {
+                    Ok(st) => st,
+                    Err(_) => return ExitInfo::Unknown,
+                }
+            }
+        };
+        ExitInfo::from_status(status)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Closing stdin ends the serve loop at a line boundary; a server that
+        // does not exit within the grace period is killed.
+        drop(self.requests.take());
+        if wait_until(&mut self.child, Instant::now() + SERVER_SHUTDOWN_GRACE).is_none() {
+            kill(&mut self.child);
+        }
+    }
+}
+
+/// Read newline-terminated lines of at most `cap` bytes until end of stream.
+fn read_lines(stdout: impl Read, cap: usize, tx: &mpsc::Sender<LineEvent>) {
+    let mut r = BufReader::with_capacity(64 * 1024, stdout);
+    let mut line = Vec::new();
+    loop {
+        let buf = match r.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                let _ = tx.send(LineEvent::Failed);
+                return;
+            }
+        };
+        if buf.is_empty() {
+            let _ = tx.send(LineEvent::Eof {
+                partial: !line.is_empty(),
+            });
+            return;
+        }
+        let (take, done) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => (i, true),
+            None => (buf.len(), false),
+        };
+        if line.len() + take > cap {
+            let _ = tx.send(LineEvent::Overflow);
+            return;
+        }
+        line.extend_from_slice(&buf[..take]);
+        r.consume(take + usize::from(done));
+        if done && tx.send(LineEvent::Line(std::mem::take(&mut line))).is_err() {
+            return;
+        }
+    }
 }
 
 struct SlotGuard<'a>(&'a KunaPool);
@@ -242,7 +439,146 @@ impl KunaPool {
             cfg,
             slots: Mutex::new(Slots::default()),
             cv: Condvar::new(),
+            servers: Mutex::new(HashMap::new()),
+            servers_started: Mutex::new(0),
         }
+    }
+
+    /// `kuna serve` processes started since the pool was created.
+    pub fn servers_started(&self) -> u64 {
+        *self
+            .servers_started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Live `kuna serve` processes waiting for a request.
+    pub fn idle_servers(&self) -> usize {
+        self.lock_servers().values().map(|s| s.idle.len()).sum()
+    }
+
+    fn lock_servers(&self) -> MutexGuard<'_, HashMap<PathBuf, SampleServers>> {
+        self.servers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Decompile the functions at `entry_vas` of `sample` on its `kuna serve`
+    /// process: one request line, one answer document.
+    ///
+    /// The wall-clock budget is the pool timeout per function. On any failure the
+    /// server is killed; the next request starts a fresh one.
+    pub fn serve_request(&self, sample: &Path, entry_vas: &[u64]) -> Result<ServeAnswer, TypedError> {
+        let _slot = self.acquire();
+        if self
+            .lock_servers()
+            .get(sample)
+            .is_some_and(|s| s.unsupported)
+        {
+            return Ok(ServeAnswer::Unsupported);
+        }
+        let n = u32::try_from(entry_vas.len().max(1)).unwrap_or(u32::MAX);
+        let budget = self.cfg.timeout.saturating_mul(n);
+        let deadline = Instant::now() + budget;
+        let line = serve_request_line(entry_vas);
+        let mut retried = false;
+        loop {
+            let idle = self
+                .lock_servers()
+                .get_mut(sample)
+                .and_then(|s| s.idle.pop());
+            let reused = idle.is_some();
+            let mut server = match idle {
+                Some(s) => s,
+                None => self.spawn_server(sample)?,
+            };
+            let fail = match server.exchange(line.clone(), deadline) {
+                Ok(doc) => {
+                    self.lock_servers()
+                        .entry(sample.to_path_buf())
+                        .or_default()
+                        .idle
+                        .push(server);
+                    return Ok(ServeAnswer::Doc(doc));
+                }
+                Err(f) => f,
+            };
+            let answered = server.answered;
+            match fail {
+                ServeFail::Timeout => {
+                    server.finish(Instant::now());
+                    return Err(TypedError::new(ErrorCode::Timeout, millis(budget)));
+                }
+                ServeFail::Overflow => {
+                    server.finish(Instant::now());
+                    return Err(TypedError::new(
+                        ErrorCode::SizeLimitExceeded,
+                        self.cfg.max_output as u64,
+                    ));
+                }
+                ServeFail::Malformed | ServeFail::Io => {
+                    server.finish(Instant::now());
+                    return Err(TypedError::new(ErrorCode::WorkerFailed, 0));
+                }
+                ServeFail::Closed { partial } => {
+                    let exit = server.finish(deadline);
+                    // A reused server that died while idle: replace it once.
+                    if reused && !partial && !retried {
+                        retried = true;
+                        continue;
+                    }
+                    // A fresh process that exits on its own before its first
+                    // answer does not speak `serve`. A signal is a crash instead.
+                    if !reused && answered == 0 && matches!(exit, ExitInfo::Code(_)) {
+                        self.lock_servers()
+                            .entry(sample.to_path_buf())
+                            .or_default()
+                            .unsupported = true;
+                        return Ok(ServeAnswer::Unsupported);
+                    }
+                    return Err(TypedError::new(ErrorCode::WorkerFailed, exit.detail()));
+                }
+            }
+        }
+    }
+
+    fn spawn_server(&self, sample: &Path) -> Result<Server, TypedError> {
+        let args = kuna_serve_args(sample, self.cfg.timeout);
+        let mut cmd = self.command(&args);
+        cmd.stdin(Stdio::piped());
+        let mut child = self.spawn_cmd(cmd)?;
+        let (Some(mut stdin), Some(stdout), Some(mut stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            kill(&mut child);
+            return Err(TypedError::new(ErrorCode::Internal, 0));
+        };
+        *self
+            .servers_started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) += 1;
+        // INV-RED-5: stderr is drained into a sink for the life of the server.
+        thread::spawn(move || {
+            let _ = io::copy(&mut stderr, &mut io::sink());
+        });
+        // A dedicated writer keeps a server that stops reading from blocking a
+        // request past its deadline. It ends, closing stdin, when the sender is
+        // dropped or a write fails.
+        let (req_tx, req_rx) = mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            for line in req_rx {
+                if stdin.write_all(&line).and_then(|()| stdin.flush()).is_err() {
+                    break;
+                }
+            }
+        });
+        let cap = self.cfg.max_output;
+        let (line_tx, line_rx) = mpsc::channel();
+        thread::spawn(move || read_lines(stdout, cap, &line_tx));
+        Ok(Server {
+            child,
+            requests: Some(req_tx),
+            lines: line_rx,
+            answered: 0,
+        })
     }
 
     pub fn config(&self) -> &PoolConfig {
@@ -304,9 +640,13 @@ impl KunaPool {
     }
 
     fn spawn(&self, args: &[OsString]) -> Result<Child, TypedError> {
+        self.spawn_cmd(self.command(args))
+    }
+
+    fn spawn_cmd(&self, mut cmd: Command) -> Result<Child, TypedError> {
         let mut attempt = 0;
         loop {
-            match self.command(args).spawn() {
+            match cmd.spawn() {
                 Ok(c) => return Ok(c),
                 // A concurrent fork can briefly hold a freshly written binary open.
                 Err(e) if e.raw_os_error() == Some(ETXTBSY) && attempt < 20 => {
@@ -651,6 +991,200 @@ esac
         let out = p.decompile(Path::new("/x"), 0x1000).unwrap();
         assert!(out.exit.success());
         assert_eq!(out.stdout, br#"{"ok":true}"#);
+    }
+
+    /// A mock `kuna serve`: records its PID, then answers one line per request
+    /// keyed by the line. A line starting with `0x2` hangs, `0x3` floods one endless line, `0x4`
+    /// answers non-JSON, `0x5` answers then exits while idle, `0x6` writes half a
+    /// line and exits. With `linger` present it ignores the end of its input.
+    const SERVE_MOCK: &str = r#"#!/bin/sh
+[ "$1" = serve ] || exit 2
+echo $$ >> '__DIR__/pids'
+while IFS= read -r line; do
+  echo 'LYSE_CANARY_serve_stderr' >&2
+  case "$line" in
+    0x1) printf '{"functions":[{"address":"0x1","code":"int f(void) { return 1; }"}]}\n' ;;
+    0x2|"0x2 "*) exec sleep 30 ;;
+    0x3) exec yes AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA | tr -d '\n' ;;
+    0x4) printf 'not json\n' ;;
+    0x5) printf '{"functions":[]}\n'; exit 0 ;;
+    0x6) printf '{"partial":'; exit 0 ;;
+    *) printf '{"functions":[],"line":"%s"}\n' "$line" ;;
+  esac
+done
+[ -f '__DIR__/linger' ] && exec sleep 30
+exit 0
+"#;
+
+    fn serve_mock(timeout_ms: u64, cap: usize) -> (TempDir, KunaPool) {
+        let dir = TempDir::new("serve");
+        let body = SERVE_MOCK.replace("__DIR__", dir.path().to_str().unwrap());
+        let kuna = write_script(&dir, "kuna", &body);
+        (dir, pool(&kuna, 2, timeout_ms, cap))
+    }
+
+    fn pids(dir: &TempDir) -> Vec<u32> {
+        std::fs::read_to_string(dir.path().join("pids"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.parse().unwrap())
+            .collect()
+    }
+
+    fn alive(pid: u32) -> bool {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn doc(a: Result<ServeAnswer, TypedError>) -> Json {
+        match a {
+            Ok(ServeAnswer::Doc(d)) => d,
+            other => panic!("expected a document, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn serve_args_and_request_line_shape() {
+        assert_eq!(
+            kuna_serve_args(Path::new("/s/a.out"), Duration::from_millis(5200)),
+            os_args([
+                "serve",
+                "/s/a.out",
+                "--json",
+                "--omit",
+                "aliases,ranges,line_mappings,types",
+                "--max-fn-seconds",
+                "6",
+            ])
+        );
+        assert_eq!(serve_request_line(&[0x401000]), b"0x401000\n");
+        assert_eq!(serve_request_line(&[1, 0x20, 0xabc]), b"0x1 0x20 0xabc\n");
+    }
+
+    #[test]
+    fn one_serve_process_answers_many_requests() {
+        let (dir, p) = serve_mock(5000, 1 << 20);
+        for _ in 0..5 {
+            let d = doc(p.serve_request(Path::new("/x"), &[1]));
+            assert!(d.get("functions").is_some());
+            assert_eq!(p.in_flight(), 0);
+        }
+        let d = doc(p.serve_request(Path::new("/x"), &[7, 8, 9]));
+        assert_eq!(d.get("line").and_then(Json::as_str), Some("0x7 0x8 0x9"));
+        assert_eq!(p.servers_started(), 1);
+        assert_eq!(p.idle_servers(), 1);
+        // Another sample gets its own server.
+        doc(p.serve_request(Path::new("/y"), &[1]));
+        assert_eq!(p.servers_started(), 2);
+        assert_eq!(pids(&dir).len(), 2);
+    }
+
+    #[test]
+    fn serve_failures_kill_the_server_and_the_next_request_starts_fresh() {
+        let (dir, p) = serve_mock(400, 4096);
+        let x = Path::new("/x");
+        doc(p.serve_request(x, &[1]));
+
+        let t = Instant::now();
+        let e = p.serve_request(x, &[2]).unwrap_err();
+        assert_eq!((e.code, e.detail), (ErrorCode::Timeout, 400));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert_eq!(p.idle_servers(), 0);
+        // A batch gets the timeout once per function.
+        let e = p.serve_request(x, &[2, 0x20]).unwrap_err();
+        assert_eq!((e.code, e.detail), (ErrorCode::Timeout, 800));
+
+        let e = p.serve_request(x, &[3]).unwrap_err();
+        assert_eq!((e.code, e.detail), (ErrorCode::SizeLimitExceeded, 4096));
+        assert_eq!(p.idle_servers(), 0);
+
+        let e = p.serve_request(x, &[4]).unwrap_err();
+        assert_eq!((e.code, e.detail), (ErrorCode::WorkerFailed, 0));
+        assert_eq!(p.idle_servers(), 0);
+
+        doc(p.serve_request(x, &[1]));
+        assert_eq!(p.servers_started(), 5);
+        // Every server but the live one is gone.
+        let pids = pids(&dir);
+        let t = Instant::now();
+        while pids[..4].iter().any(|&pid| alive(pid)) {
+            assert!(t.elapsed() < Duration::from_secs(5), "a failed server survived");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(alive(pids[4]));
+        assert_eq!(p.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_server_that_dies_while_idle_is_replaced_without_an_error() {
+        let (_dir, p) = serve_mock(5000, 1 << 20);
+        let x = Path::new("/x");
+        // Answers, then exits (as on `SIGXCPU` between requests).
+        doc(p.serve_request(x, &[5]));
+        thread::sleep(Duration::from_millis(100));
+        doc(p.serve_request(x, &[1]));
+        assert_eq!(p.servers_started(), 2);
+        assert_eq!(p.idle_servers(), 1);
+        // A server that dies mid-line is a failure, not a retry.
+        doc(p.serve_request(x, &[1]));
+        let e = p.serve_request(x, &[6]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::WorkerFailed);
+        assert_eq!(p.servers_started(), 2);
+    }
+
+    #[test]
+    fn a_kuna_without_serve_falls_back_once_and_for_good() {
+        let (_d, kuna) = mock();
+        let p = pool(&kuna, 2, 5000, 1 << 20);
+        for _ in 0..3 {
+            assert!(matches!(
+                p.serve_request(Path::new("/x"), &[0x1000]),
+                Ok(ServeAnswer::Unsupported)
+            ));
+        }
+        assert_eq!(p.servers_started(), 1, "probed once per sample");
+        // The one-shot path still works.
+        assert_eq!(
+            p.decompile(Path::new("/x"), 0x1000).unwrap().stdout,
+            br#"{"ok":true}"#
+        );
+        // A crash of a fresh server is not mistaken for a missing `serve`.
+        let (_dir, p) = serve_mock(5000, 1 << 20);
+        let dir = TempDir::new("crash");
+        let crash = write_script(&dir, "kuna", "#!/bin/sh\nkill -9 $$\n");
+        let p2 = pool(&crash, 1, 5000, 1024);
+        let e = p2.serve_request(Path::new("/x"), &[1]).unwrap_err();
+        assert_eq!((e.code, e.detail), (ErrorCode::WorkerFailed, 137));
+        assert!(p2.serve_request(Path::new("/x"), &[1]).is_err());
+        assert_eq!(p2.servers_started(), 2);
+        doc(p.serve_request(Path::new("/x"), &[1]));
+        // A missing binary is reported as such.
+        let p3 = pool(Path::new("/nonexistent/lyse/kuna"), 1, 1000, 1024);
+        assert_eq!(
+            p3.serve_request(Path::new("/x"), &[1]).unwrap_err().code,
+            ErrorCode::TierUnavailable
+        );
+    }
+
+    #[test]
+    fn dropping_the_pool_stops_idle_servers() {
+        let (dir, p) = serve_mock(5000, 1 << 20);
+        doc(p.serve_request(Path::new("/x"), &[1]));
+        std::fs::write(dir.path().join("linger"), b"").unwrap();
+        doc(p.serve_request(Path::new("/y"), &[1]));
+        let pids = pids(&dir);
+        assert_eq!(pids.len(), 2);
+        let t = Instant::now();
+        drop(p);
+        assert!(t.elapsed() < Duration::from_secs(3), "took {:?}", t.elapsed());
+        let t = Instant::now();
+        while pids.iter().any(|&pid| alive(pid)) {
+            assert!(t.elapsed() < Duration::from_secs(5), "a server survived the pool");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

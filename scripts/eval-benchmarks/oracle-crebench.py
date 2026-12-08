@@ -14,44 +14,451 @@ Prints JSON `{"solved": bool, "score": float, "detail": str, "levels": {...}}` o
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import re
+import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import EXTERNAL_DIR  # noqa: E402
+from _common import EXTERNAL_DIR, REPO_ROOT  # noqa: E402
 
 CREBENCH_ROOT = EXTERNAL_DIR / "CREBench"
 NAMED_HEX_RE = re.compile(r"([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*([0-9a-fA-F]{8,})")
 SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
+NIX_STORE = Path("/nix/store")
+CANDIDATE_TIMEOUT_S = 5
+PROBE_TIMEOUT_S = 15
+
+# System runtime the interpreter may read besides its own prefixes. `/dev/null` is also writable.
+DARWIN_SYSTEM_READ = (
+    "/usr/lib",
+    "/System/Library",
+    "/System/Volumes/Preboot/Cryptexes/OS/System/Library",  # dyld shared cache
+    "/Library/Frameworks/Python.framework",
+    "/private/etc/localtime",
+    "/dev/null",
+    "/dev/urandom",
+    "/dev/random",
+)
+LINUX_SYSTEM_READ = (
+    "/etc/ld.so.cache",
+    "/etc/localtime",
+    "/dev/null",
+    "/dev/urandom",
+    "/dev/random",
+)
+# Stdlib modules (several are C extensions with linked libraries) that must import inside the
+# sandbox; the probe refuses a sandbox that is too tight to run an ordinary cipher implementation.
+PROBE_IMPORTS = "array, base64, binascii, functools, hashlib, itertools, json, math, struct, zlib"
 
 
 class OracleSandboxError(RuntimeError):
     """The candidate-code sandbox could not be applied, so L3 cannot be scored safely."""
 
 
-def _seatbelt_profile(work_dir: Path) -> str:
-    """Seatbelt profile for model-written code: no network, writes only inside `work_dir`."""
-    quoted = str(work_dir).replace("\\", "\\\\").replace('"', '\\"')
-    return (
-        "(version 1)(deny default)(allow process-exec)(allow process-fork)"
-        f'(allow file-read*)(allow file-write* (subpath "{quoted}"))'
-        "(allow sysctl-read)(allow mach-lookup)"
+# --- Python runtime discovery ---------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PythonRuntime:
+    """What the candidate interpreter needs: everything else on the filesystem stays unreadable."""
+
+    executable: Path  # resolved interpreter; the sandbox runs it by this path
+    read: tuple[Path, ...]  # resolved files and directories, read-only
+    exec_files: tuple[Path, ...]  # resolved interpreter (and ELF loader on Linux), read + execute
+    literal: tuple[Path, ...]  # unresolved paths the loader opens (bwrap recreates their symlinks)
+
+
+def _nix_root(path: Path) -> Path | None:
+    """`/nix/store/<hash>-<name>` containing `path`, or None outside the store."""
+    try:
+        rel = path.relative_to(NIX_STORE)
+    except ValueError:
+        return None
+    return NIX_STORE / rel.parts[0] if rel.parts else None
+
+
+def _macho_dylibs(path: Path, executable_dir: Path) -> list[Path]:
+    """Libraries a Mach-O file links (what `otool -L` lists), with @rpath/@loader_path resolved."""
+    dylib_cmds = {0xC, 0x20, 0x80000018, 0x8000001F, 0x80000023}  # LOAD, LAZY, WEAK, REEXPORT, UPWARD
+    lc_rpath = 0x8000001C
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return []
+    if len(data) < 8:
+        return []
+    magic = struct.unpack_from(">I", data, 0)[0]
+    slices = [0]
+    if magic in (0xCAFEBABE, 0xCAFEBABF):  # universal binary
+        wide = magic == 0xCAFEBABF
+        nfat = struct.unpack_from(">I", data, 4)[0]
+        if nfat > 32:  # 0xCAFEBABE is also a Java class file magic
+            return []
+        entry = 32 if wide else 20
+        fmt = ">Q" if wide else ">I"
+        slices = [struct.unpack_from(fmt, data, 8 + i * entry + 8)[0] for i in range(nfat)]
+
+    def cstr(start: int, end: int) -> str:
+        raw = data[start:end]
+        return raw.split(b"\0", 1)[0].decode("utf-8", "replace")
+
+    names: list[str] = []
+    rpaths: list[str] = []
+    for base in slices:
+        if base + 32 > len(data):
+            continue
+        m = struct.unpack_from("<I", data, base)[0]
+        if m not in (0xFEEDFACF, 0xFEEDFACE):
+            continue
+        ncmds = struct.unpack_from("<I", data, base + 16)[0]
+        off = base + (32 if m == 0xFEEDFACF else 28)
+        for _ in range(ncmds):
+            if off + 12 > len(data):
+                break
+            cmd, size = struct.unpack_from("<II", data, off)
+            if size < 8:
+                break
+            if cmd in dylib_cmds or cmd == lc_rpath:
+                s = cstr(off + struct.unpack_from("<I", data, off + 8)[0], off + size)
+                (rpaths if cmd == lc_rpath else names).append(s)
+            off += size
+
+    def expand(s: str) -> str:
+        return s.replace("@loader_path", str(path.parent)).replace("@executable_path", str(executable_dir))
+
+    out: list[Path] = []
+    for name in dict.fromkeys(names):
+        if name.startswith("@rpath/"):
+            out.extend(Path(expand(r)) / name[len("@rpath/") :] for r in rpaths)
+        else:
+            out.append(Path(expand(name)))
+    return [p for p in out if p.is_absolute() and p.exists()]
+
+
+def _ldd(files: list[Path]) -> tuple[list[Path], list[Path]]:
+    """(linked libraries, ELF loaders) of ELF `files`, as unresolved paths, via `ldd`."""
+    ldd = shutil.which("ldd")
+    if not ldd or not files:
+        return [], []
+    proc = subprocess.run(
+        [ldd, *map(str, files)], capture_output=True, text=True, timeout=60, check=False, env={"PATH": "/usr/bin:/bin"}
+    )
+    libs: list[Path] = []
+    loaders: list[Path] = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if "=>" in line:
+            m = re.match(r"\S+\s+=>\s+(/\S+)", line)
+            if m:
+                libs.append(Path(m.group(1)))
+        else:
+            m = re.match(r"(/\S+)\s+\(0x", line)
+            if m:
+                loaders.append(Path(m.group(1)))
+    return libs, loaders
+
+
+def _protected_paths() -> list[Path]:
+    paths = [REPO_ROOT, CREBENCH_ROOT, EXTERNAL_DIR, Path.home()]
+    if os.environ.get("HOME"):
+        paths.append(Path(os.environ["HOME"]))
+    return list(dict.fromkeys(p.resolve() for p in paths))
+
+
+@functools.lru_cache(maxsize=1)
+def _python_runtime() -> PythonRuntime:
+    """Ask the interpreter the candidate will run (`-I`) for its prefixes, then follow its links."""
+    probe = (
+        "import json, sys; print(json.dumps({'executable': sys.executable, 'path': sys.path,"
+        " 'prefixes': [sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix]}))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", probe], capture_output=True, text=True, timeout=PROBE_TIMEOUT_S,
+        check=False, env={"PATH": "/usr/bin:/bin"},
+    )
+    if proc.returncode != 0:
+        raise OracleSandboxError(f"cannot query the Python runtime: {proc.stderr.strip()[:300]}")
+    info = json.loads(proc.stdout)
+    literal_exe = Path(info["executable"] or sys.executable)
+    executable = literal_exe.resolve()
+    if sys.platform == "darwin":
+        system = [Path(p) for p in DARWIN_SYSTEM_READ]
+    else:
+        system = [Path(p) for p in LINUX_SYSTEM_READ]
+    system_dirs = [p.resolve() for p in system if p.is_dir()]
+
+    roots: set[Path] = set()  # directories, resolved
+
+    def add_dir(p: Path) -> None:
+        p = p.resolve()
+        roots.add(_nix_root(p) or p)
+
+    for prefix in info["prefixes"]:
+        add_dir(Path(prefix))
+    add_dir(executable.parent)
+    add_dir(literal_exe.parent)
+    for entry in info["path"]:
+        nix = _nix_root(Path(entry).resolve())
+        if nix:
+            roots.add(nix)
+    roots.discard(Path("/"))
+
+    def covered(p: Path) -> bool:
+        return any(p == d or d in p.parents for d in (*roots, *system_dirs))
+
+    # Seeds for the link walk: the interpreter and every compiled stdlib module it can import.
+    seeds = [executable]
+    for entry in info["path"]:
+        d = Path(entry).resolve()
+        if d.is_dir() and covered(d):
+            seeds.extend(sorted(d.glob("*.so")) + sorted(d.glob("*.dylib")))
+    framework_app = executable.parent.parent / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+    if framework_app.is_file():  # macOS framework builds re-exec this stub
+        seeds.append(framework_app.resolve())
+
+    files: set[Path] = set()  # resolved library files outside every root
+    literal: set[Path] = {literal_exe}
+    exec_files: set[Path] = {executable}
+
+    def add_lib(p: Path) -> bool:
+        literal.add(p)
+        r = p.resolve()
+        nix = _nix_root(r)
+        if nix:
+            if nix in roots:
+                return False
+            roots.add(nix)
+            return True
+        if covered(r) or r in files:
+            return False
+        files.add(r)
+        return True
+
+    if sys.platform == "darwin":
+        queue = list(seeds)
+        seen: set[Path] = set()
+        while queue:
+            f = queue.pop()
+            if f in seen:
+                continue
+            seen.add(f)
+            for dep in _macho_dylibs(f, literal_exe.parent):
+                add_lib(dep)
+                queue.append(dep.resolve())  # a dependency inside a root still has its own links
+    else:
+        libs, loaders = _ldd(seeds)
+        for lib in libs + loaders:
+            add_lib(lib)
+        exec_files.update(p.resolve() for p in loaders)
+        for d in ("/lib", "/lib64", "/usr/lib", "/usr/lib64"):
+            if Path(d).exists():
+                literal.add(Path(d))
+
+    outer = [r for r in roots if not any(o in r.parents for o in roots)]  # drop nested roots
+    read = sorted(outer) + sorted(files) + [p.resolve() for p in system if p.exists()]
+    for p in system:
+        if p.exists():
+            literal.add(p)
+
+    # Refuse any allowlist entry that would expose the oracle's ground truth, the repo, or $HOME.
+    for root in read:
+        for prot in _protected_paths():
+            if root == prot or root in prot.parents:
+                raise OracleSandboxError(f"sandbox read allowlist entry {root} would expose {prot}")
+            if prot != REPO_ROOT.resolve() and prot != Path.home().resolve() and prot in root.parents:
+                raise OracleSandboxError(f"sandbox read allowlist entry {root} lies inside {prot}")
+    return PythonRuntime(
+        executable=executable,
+        read=tuple(dict.fromkeys(read)),
+        exec_files=tuple(sorted(exec_files)),
+        literal=tuple(sorted(literal)),
     )
 
 
-def _candidate_cmd(script: Path, work_dir: Path, arg: str) -> list[str]:
-    """Command that runs candidate Python in isolated mode, under Seatbelt when available."""
-    cmd = [sys.executable, "-I", str(script), arg]
-    if sys.platform == "darwin" and SANDBOX_EXEC.exists():
-        cmd = [str(SANDBOX_EXEC), "-p", _seatbelt_profile(work_dir), *cmd]
-    return cmd
+# --- sandbox backends -----------------------------------------------------------------------
+
+
+def _sb_quote(p: Path | str) -> str:
+    return '"' + str(p).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _seatbelt_profile(work_dir: Path, rt: PythonRuntime) -> str:
+    """Seatbelt profile for model-written code.
+
+    Reads: only `work_dir`, the interpreter's own files, and the macOS system runtime. Metadata
+    (`stat`, symlink traversal) is allowed everywhere, file contents and directory listings are
+    not. Writes: only `work_dir` and `/dev/null`. Exec: only the interpreter's own files. No
+    network, no IPC services.
+    """
+
+    def filters(paths: list[Path]) -> str:
+        return " ".join(f"(subpath {_sb_quote(p)})" if p.is_dir() else f"(literal {_sb_quote(p)})" for p in paths)
+
+    runtime = [p for p in rt.read if p.exists()]
+    exec_paths = [p for p in rt.read if p.is_dir() and not any(str(p) == s for s in DARWIN_SYSTEM_READ)]
+    exec_paths += list(rt.exec_files)
+    return (
+        "(version 1)(deny default)"
+        "(allow process-fork)"
+        f"(allow process-exec {filters(exec_paths)})"
+        "(allow file-read-metadata)"
+        # dyld lists `/` itself at startup (top-level names only, no subtree).
+        '(allow file-read-data (literal "/"))'
+        f"(allow file-read* (subpath {_sb_quote(work_dir)}) {filters(runtime)})"
+        f"(allow file-map-executable {filters(runtime)})"
+        f'(allow file-write* (subpath {_sb_quote(work_dir)}) (literal "/dev/null"))'
+        "(allow sysctl-read)"
+    )
+
+
+def _lyse_jail_candidates() -> list[Path]:
+    """`$LYSE_JAIL_BIN`, then repo builds (newest first), then `PATH`."""
+    out: list[Path] = []
+    if os.environ.get("LYSE_JAIL_BIN"):
+        out.append(Path(os.environ["LYSE_JAIL_BIN"]))
+    built = [*REPO_ROOT.glob("guest/target/*/lyse-jail"), *REPO_ROOT.glob("guest/target/*/*/lyse-jail")]
+    out.extend(sorted((p for p in built if p.is_file()), key=lambda p: p.stat().st_mtime, reverse=True))
+    on_path = shutil.which("lyse-jail")
+    if on_path:
+        out.append(Path(on_path))
+    return [p for p in dict.fromkeys(out) if p.is_file() and os.access(p, os.X_OK)]
+
+
+@dataclass(frozen=True)
+class Sandbox:
+    name: str
+    tool: Path | None
+    rt: PythonRuntime
+
+    def argv(self, work_dir: Path, py_args: list[str]) -> list[str]:
+        rt = self.rt
+        cmd = [str(rt.executable), "-I", *py_args]
+        if self.name == "seatbelt":
+            return [str(SANDBOX_EXEC), "-p", _seatbelt_profile(work_dir, rt), *cmd]
+        if self.name == "lyse-jail":
+            a = [str(self.tool), "--profile", "jvm-decompiler", "--require-landlock"]
+            a += ["--mem-mb", "2048", "--cpu-s", str(CANDIDATE_TIMEOUT_S), "--nofile", "256"]
+            for p in rt.read:
+                if p not in rt.exec_files:
+                    a += ["--ro", str(p)]
+            for p in rt.exec_files:
+                a += ["--exec", str(p)]
+            return [*a, "--rw", str(work_dir), "--", *cmd]
+        if self.name == "bwrap":
+            a = [str(self.tool), "--unshare-all", "--die-with-parent", "--new-session"]
+            a += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+            links: dict[str, str] = {}
+            for lit in rt.literal:  # recreate symlinked components (`/lib -> usr/lib`, ...)
+                cur = Path("/")
+                for part in lit.parts[1:]:
+                    cur = cur / part
+                    if cur.is_symlink() and str(cur) not in links:
+                        links[str(cur)] = os.readlink(cur)
+            for p in dict.fromkeys((*rt.read, *rt.exec_files)):
+                if str(p).startswith("/dev/"):
+                    continue  # provided by --dev
+                a += ["--ro-bind", str(p), str(p)]
+            for dest, target in links.items():
+                a += ["--symlink", target, dest]
+            return [*a, "--bind", str(work_dir), str(work_dir), "--chdir", str(work_dir), "--", *cmd]
+        raise OracleSandboxError(f"unknown sandbox {self.name}")
+
+    def setup_failed(self, proc: subprocess.CompletedProcess[str]) -> bool:
+        if proc.returncode == 0:
+            return False
+        if self.name == "seatbelt":
+            return "sandbox_apply" in proc.stderr or "sandbox-exec:" in proc.stderr
+        if self.name == "lyse-jail":
+            return proc.returncode == 125 or proc.stderr.startswith("lyse-jail:")
+        return proc.stderr.startswith("bwrap:")
+
+
+_CONFINEMENT_PROBE = f"""
+import os, socket, sys
+import {PROBE_IMPORTS}
+leaks = []
+for p in sys.argv[2:]:
+    try:
+        if os.path.isdir(p):
+            os.listdir(p)
+        else:
+            open(p, "rb").close()
+        leaks.append("read " + p)
+    except OSError:
+        pass
+try:
+    socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=3).close()
+    leaks.append("tcp connect to host loopback")
+except OSError:
+    pass
+print("LEAKS: " + "; ".join(leaks) if leaks else "CONFINED")
+"""
+
+
+def _probe(sb: Sandbox) -> str | None:
+    """None if `sb` runs Python and denies the repo, the benchmark data, $HOME, and TCP."""
+    targets = [p for p in _protected_paths() if p.exists()]
+    cargo = REPO_ROOT / "Cargo.toml"
+    if cargo.exists():
+        targets.append(cargo.resolve())
+    with tempfile.TemporaryDirectory(prefix="crebench-probe-") as td, socket.socket() as listener:
+        work_dir = Path(td).resolve()
+        script = work_dir / "probe.py"
+        script.write_text(_CONFINEMENT_PROBE, encoding="utf-8")
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = str(listener.getsockname()[1])
+        try:
+            proc = subprocess.run(
+                sb.argv(work_dir, [str(script), port, *map(str, targets)]),
+                capture_output=True, text=True, timeout=PROBE_TIMEOUT_S, check=False,
+                cwd=work_dir, env=_candidate_env(work_dir), stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return f"{sb.name}: {exc}"
+    out = proc.stdout.strip()
+    if proc.returncode == 0 and out == "CONFINED":
+        return None
+    return f"{sb.name}: exit {proc.returncode}: {(out or proc.stderr.strip())[-300:]}"
+
+
+@functools.lru_cache(maxsize=1)
+def _sandbox() -> Sandbox:
+    """The first backend that both starts the interpreter and passes the confinement probe."""
+    rt = _python_runtime()
+    if sys.platform == "darwin":
+        if not SANDBOX_EXEC.exists():
+            raise OracleSandboxError(f"{SANDBOX_EXEC} is missing; refusing to run candidate code unsandboxed")
+        backends = [Sandbox("seatbelt", SANDBOX_EXEC, rt)]
+    elif sys.platform.startswith("linux"):
+        backends = [Sandbox("lyse-jail", p, rt) for p in _lyse_jail_candidates()]
+        bwrap = shutil.which("bwrap")
+        if bwrap:
+            backends.append(Sandbox("bwrap", Path(bwrap), rt))
+        if not backends:
+            raise OracleSandboxError(
+                "no candidate sandbox on Linux: set LYSE_JAIL_BIN, build guest lyse-jail, or install bwrap"
+            )
+    else:
+        raise OracleSandboxError(f"no candidate sandbox for platform {sys.platform}")
+    failures: list[str] = []
+    for sb in backends:
+        err = _probe(sb)
+        if err is None:
+            return sb
+        failures.append(err)
+    raise OracleSandboxError("no sandbox confined the candidate: " + " | ".join(failures))
 
 
 def _candidate_env(work_dir: Path) -> dict[str, str]:
@@ -60,17 +467,19 @@ def _candidate_env(work_dir: Path) -> dict[str, str]:
 
 
 def _run_candidate(script: Path, work_dir: Path, arg: str) -> subprocess.CompletedProcess[str]:
+    sb = _sandbox()
     proc = subprocess.run(
-        _candidate_cmd(script, work_dir, arg),
+        sb.argv(work_dir, [str(script), arg]),
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=CANDIDATE_TIMEOUT_S,
         check=False,
         cwd=work_dir,
         env=_candidate_env(work_dir),
+        stdin=subprocess.DEVNULL,
     )
-    if proc.returncode != 0 and "sandbox_apply" in proc.stderr:
-        raise OracleSandboxError(f"sandbox-exec could not apply the profile: {proc.stderr.strip()[:300]}")
+    if sb.setup_failed(proc):
+        raise OracleSandboxError(f"{sb.name} could not apply the sandbox: {proc.stderr.strip()[:300]}")
     return proc
 
 

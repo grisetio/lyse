@@ -5,16 +5,20 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use lexopt::prelude::*;
+use lyse_frame::Sha256Hasher;
 use lyse_proto::exit_code::ExitCode;
-use lyse_proto::id::JobState;
+use lyse_proto::id::{JobId, JobState, SliceSha256};
 use lyse_proto::wire::DaemonResponse;
 
 use crate::cmds::parse_timeout_secs;
 use crate::daemon::{DEFAULT_WAIT_TIMEOUT_SECS, send_open_with_fd, wait_for_job};
-use crate::db::WorkspaceSnapshot;
+use crate::db::{WorkspaceSnapshot, load_job_outcome};
 use crate::env::LyseEnv;
 use crate::error::CliError;
 
@@ -31,6 +35,11 @@ pub fn execute(
         .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
     {
         match arg {
+            Short('h') | Long("help") => {
+                return crate::cmds::print_verb_help(
+                    "usage: lyse open <path> [--wait] [--timeout <s>]",
+                );
+            }
             Long("ws") => {
                 let v = parser
                     .value()
@@ -103,14 +112,19 @@ pub fn execute(
                 let terminal = wait_for_job(&sock, job_id, t)?;
                 match terminal.state {
                     JobState::Done => {
-                        if let Ok(snap) = WorkspaceSnapshot::open(&env) {
-                            writeln!(out, "{}", snap.manifest.format_footer()).map_err(io_err)?;
-                        } else {
-                            writeln!(
-                                out,
-                                "# lyse gen=0 tier=microvm-strict coverage: pseudocode 0/0 app functions; 0 library filtered; asm 0/0"
-                            )
-                            .map_err(io_err)?;
+                        match resolve_opened_snapshot(&env, job_id, &file) {
+                            Some(snap) => {
+                                writeln!(out, "workspace={}", snap.slice_sha256).map_err(io_err)?;
+                                writeln!(out, "{}", snap.manifest.format_footer())
+                                    .map_err(io_err)?;
+                            }
+                            None => {
+                                writeln!(
+                                    out,
+                                    "# lyse gen=0 tier=microvm-strict coverage: pseudocode 0/0 app functions; 0 library filtered; asm 0/0"
+                                )
+                                .map_err(io_err)?;
+                            }
                         }
                         Ok(ExitCode::Success)
                     }
@@ -149,6 +163,62 @@ pub fn execute(
             "E_INTERNAL: unexpected JobStatus response to open",
         )),
     }
+}
+
+/// Workspace of a finished `open` job: `--ws`/`LYSE_WS` when set, else the slice the job
+/// recorded in `pub/jobs.db`, else the SHA-256 of a thin (single-slice) sample.
+fn resolve_opened_snapshot(env: &LyseEnv, job_id: JobId, file: &File) -> Option<WorkspaceSnapshot> {
+    if env.ws_override.is_some() {
+        return WorkspaceSnapshot::open(env).ok();
+    }
+    let from_jobs = || {
+        load_job_outcome(&env.jobs_db(), &job_id)
+            .and_then(|(_, _, slice)| slice)
+            .and_then(|s| s.parse::<SliceSha256>().ok())
+    };
+    let open_slice = |slice: SliceSha256| {
+        let dir = env.ws_root().join(slice.to_string());
+        dir.is_dir()
+            .then(|| WorkspaceSnapshot::open_dir(slice, dir).ok())
+            .flatten()
+    };
+    if let Some(snap) = from_jobs().and_then(open_slice) {
+        return Some(snap);
+    }
+    if let Some(snap) = sha256_file(file).and_then(open_slice) {
+        return Some(snap);
+    }
+    // `pub/jobs.db` is published on a short rate limit; give it a moment to catch up.
+    let deadline = Instant::now() + Duration::from_millis(JOBS_SNAPSHOT_GRACE_MS);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+        if let Some(snap) = from_jobs().and_then(open_slice) {
+            return Some(snap);
+        }
+    }
+    None
+}
+
+/// Upper bound on waiting for `pub/jobs.db` to record an opened job's slice.
+const JOBS_SNAPSHOT_GRACE_MS: u64 = 1000;
+
+/// SHA-256 of the whole sample read through the already-open descriptor.
+fn sha256_file(file: &File) -> Option<SliceSha256> {
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut off = 0u64;
+    loop {
+        match file.read_at(&mut buf, off) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                off += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(SliceSha256(lyse_proto::id::Sha256(hasher.finalize())))
 }
 
 fn io_err(e: io::Error) -> CliError {

@@ -18,8 +18,11 @@
 //! contains no tier word, and a claim value that spells a tier word is masked
 //! and falls back to the host-generated default name.
 //!
-//! Publication uses [`write_atomic`]: temporary file in the destination
-//! directory, `sync_all()`, final mode, then `rename()` (INV-GEN-1, INV-DB-1).
+//! Publication writes a temporary file in the destination directory, sets the
+//! final mode, then `rename()`s it (INV-GEN-1, INV-DB-1). [`write_atomic`] adds
+//! `sync_all()` for durable files; [`write_atomic_synced_data`] and
+//! [`write_atomic_batch_file`] + [`sync_dir_data`] are the cheaper levels for
+//! rebuildable workspace caches (`fn/`, `idx/`, `MANIFEST`).
 
 use core::fmt;
 
@@ -31,15 +34,20 @@ mod idx;
 mod overlay;
 mod render;
 
-pub use atomic::{PublishMode, write_atomic};
+#[cfg(target_vendor = "apple")]
+pub use atomic::APPLE_O_DSYNC;
+pub use atomic::{
+    PublishMode, sync_dir_data, write_atomic, write_atomic_batch_file, write_atomic_synced_data,
+};
 pub use idx::{
-    CallRow, CallTarget, FnOrigin, FunctionRow, IDX_FILE_NAMES, IdxFile, ImportRow, SegKind,
-    SegPerms, SegmentRow, StrEncoding, StringRow, WorkspaceFacts, XrefKind, XrefRow,
-    idx_manifest_entries, publish_idx_files, render_idx_files,
+    CallRow, CallTarget, FnOrigin, FunctionRow, IDX_FILE_NAMES, IDX_FN_HASH_PREFIX_HEX, IdxFile,
+    ImportRow, SegKind, SegPerms, SegmentRow, StrEncoding, StringRow, WorkspaceFacts, XrefKind,
+    XrefRow, idx_manifest_entries, publish_idx_files, publish_idx_files_cached, render_idx_files,
 };
 pub use overlay::{ApplyOutcome, ClaimSubject, ClaimsOverlay, DataModel, OverlayError};
 pub use render::{
-    fn_file_name, publish_fn_file, render_function_asm, render_function_c, render_tokens,
+    fn_file_name, publish_fn_file, publish_fn_file_batch, render_function_asm, render_function_c,
+    render_tokens,
 };
 
 /// Host-owned lookup table addressed by a token index (INV-RED-3).

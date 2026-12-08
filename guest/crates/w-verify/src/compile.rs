@@ -480,8 +480,19 @@ pub fn validate_candidate_source(source: &str) -> Result<(), CompileError> {
     Ok(())
 }
 
+/// Prepended to every candidate before it is compiled, so a claim may use the
+/// fixed-width and boolean types and the integer limits (`uint64_t`, `size_t`,
+/// `bool`, `INT_MAX`) without spelling the includes itself.
+pub const CANDIDATE_PREAMBLE: &str = "#include <stdint.h>\n\
+                                      #include <stddef.h>\n\
+                                      #include <stdbool.h>\n\
+                                      #include <limits.h>\n";
+
 /// Compile candidate C source into a freestanding object file `.o` for the exact
 /// target triple and data model (INV-2B-5, §7.4).
+///
+/// [`validate_candidate_source`] checks `source` as given; [`CANDIDATE_PREAMBLE`]
+/// is prepended only to the text handed to clang.
 pub fn compile_candidate_object(
     source: &str,
     arch_abi: TargetArchAbi,
@@ -500,7 +511,13 @@ pub fn compile_candidate_object(
     let src_path = base_dir.join(format!("lyse-cand-{pid}-{id}.c"));
     let obj_path = base_dir.join(format!("lyse-cand-{pid}-{id}.o"));
 
-    std::fs::write(&src_path, source.as_bytes())
+    // Validation above saw only the caller's text; the preamble is fixed and uses only
+    // allowlisted freestanding headers (all include-guarded, so a candidate that also
+    // includes them still compiles).
+    let mut text = String::with_capacity(CANDIDATE_PREAMBLE.len() + source.len());
+    text.push_str(CANDIDATE_PREAMBLE);
+    text.push_str(source);
+    std::fs::write(&src_path, text.as_bytes())
         .map_err(|e| CompileError::CompileFailed(format!("failed to write temp source: {e}")))?;
 
     let mut cmd = Command::new(&clang);

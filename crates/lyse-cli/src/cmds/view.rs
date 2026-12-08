@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! `lyse view <target> [--c | --asm] [--wait] [--timeout <s>] [--verify] [--max-bytes <n>]`
-//! (§3.1, §3.2, §3.5, §4.4, §6.5, §7.1).
+//! `lyse view <target>... [--c] [--asm] [--wait] [--timeout <s>] [--verify] [--max-bytes <n>]
+//! [--lines S[:E]] [--ctx|--no-ctx] [--deref-strings]` and the zero-leak `idx/` search
+//! modes (§3.1, §3.2, §3.5, §4.4, §6.5, §7.1, INV-OUT-1, INV-RED-1..7).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 
 use lexopt::prelude::*;
 use lyse_frame::{DEFAULT_MAX_BYTES, FrameKind, frame, sha256};
@@ -16,76 +18,169 @@ use lyse_proto::claim::{ClaimCandidate, ClaimKind, ClaimTier, select_winning_cla
 use lyse_proto::exit_code::ExitCode;
 use lyse_proto::handle::{Handle, HandleKind};
 use lyse_proto::hash::hex_encode;
-use lyse_proto::id::JobState;
+use lyse_proto::id::{JobId, JobState};
 use lyse_proto::manifest::{FnFileHeader, FnRenderKind};
-use lyse_proto::wire::{DaemonRequest, DaemonResponse};
+use lyse_proto::token::is_safe_token;
+use lyse_proto::wire::{DaemonRequest, DaemonResponse, TypedError};
 
 use crate::attest::TrustVerifier;
 use crate::cmds::{
-    parse_claim_tier, parse_hex_va, parse_isolation_tier, parse_max_bytes, parse_timeout_secs,
+    flag_value, parse_claim_tier, parse_hex_va, parse_isolation_tier, parse_max_bytes,
+    parse_timeout_secs, parse_u64_any, print_verb_help,
 };
 use crate::daemon::{DEFAULT_WAIT_TIMEOUT_SECS, send_request, wait_for_job};
 use crate::db::{
-    CheckRow, ClaimRow, FnRow, WorkspaceSnapshot, load_check_by_att_id, load_checks_for_claim,
-    load_claim_by_id, load_claim_impl_source, load_fn_claims, open_immutable_ro,
+    CheckRow, ClaimRow, FnContext, FnRow, FnSort, WorkspaceSnapshot, is_canonical_handle,
+    load_check_by_att_id, load_checks_for_claim, load_claim_by_id, load_claim_impl_source,
+    load_fn_claims, open_immutable_ro,
 };
 use crate::env::LyseEnv;
 use crate::error::CliError;
-use crate::output::{write_fn_file_bounded, write_idx_file_bounded};
+use crate::output::{
+    Budget, LineRange, write_fn_file_bounded, write_groups_bounded, write_idx_file_bounded,
+};
 
 /// Hard safety cap when reading raw handle bytes from a sample or blob before hashing/framing.
 const MAX_HANDLE_READ_BYTES: u64 = 1024 * 1024;
+
+/// Maximum distinct VA targets in one `lyse view` batch.
+const MAX_VIEW_TARGETS: usize = 64;
+
+/// Fewest code lines a function view keeps when trailers compete for the cap.
+const MIN_CODE_LINES: usize = 12;
+
+const USAGE: &str = "\
+usage: lyse view <target>... [flags]
+  targets: 0xVA|VA (batch: 0xA 0xB ...), idx/NAME, claim@ID, att@ID, str@..., sym@...
+  function: [--c] [--asm] [--wait] [--timeout <s>] [--lines S[:E]] [--no-ctx] [--deref-strings] [--verify]
+  idx/strings.tsv: [--match <substr>] [--referenced] [--deref] [--lines S[:E]]
+  idx/functions.tsv: [--match <substr>] [--deref-syms] [--app-only] [--sort centrality|size|va] [--lines S[:E]]
+  handles: [--max-bytes <n>]";
+
+/// Parsed `lyse view` flags.
+#[derive(Debug, Clone)]
+struct ViewOpts {
+    want_c: bool,
+    want_asm: bool,
+    wait: bool,
+    timeout_secs: Option<u32>,
+    verify: bool,
+    max_bytes: usize,
+    lines: Option<LineRange>,
+    ctx: bool,
+    deref_strings: bool,
+    deref_syms: bool,
+    deref: bool,
+    needle: Option<String>,
+    referenced: bool,
+    sort: Option<FnSort>,
+    app_only: bool,
+}
+
+enum Target {
+    Va(u64),
+    Idx(String),
+    Claim(String),
+    Att(String),
+    Handle,
+}
+
+fn classify_target(s: &str) -> Result<Target, CliError> {
+    if let Some(name) = s.strip_prefix("idx/") {
+        return Ok(Target::Idx(name.to_string()));
+    }
+    if let Some(id) = s.strip_prefix("claim@") {
+        if id.is_empty() {
+            return Err(CliError::usage("E_INVALID_REQUEST: empty claim id"));
+        }
+        return Ok(Target::Claim(id.to_string()));
+    }
+    if let Some(id) = s.strip_prefix("att@") {
+        if id.is_empty() {
+            return Err(CliError::usage("E_INVALID_REQUEST: empty attestation id"));
+        }
+        return Ok(Target::Att(id.to_string()));
+    }
+    if s.starts_with("str@") || s.starts_with("sym@") {
+        return Ok(Target::Handle);
+    }
+    if s.starts_with("0x") || s.starts_with("0X") {
+        return parse_hex_va(s).map(Target::Va);
+    }
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        return parse_u64_any(s).map(Target::Va);
+    }
+    Err(CliError::usage(format!(
+        "E_INVALID_REQUEST: unrecognized view target '{s}'"
+    )))
+}
 
 pub fn execute(
     parser: &mut lexopt::Parser,
     ws_flag: &mut Option<String>,
 ) -> Result<ExitCode, CliError> {
-    let mut target: Option<String> = None;
-    let mut want_c = false;
-    let mut want_asm = false;
-    let mut wait = false;
-    let mut timeout_secs: Option<u32> = None;
-    let mut verify = false;
-    let mut max_bytes: usize = DEFAULT_MAX_BYTES;
+    let mut raw_targets: Vec<String> = Vec::new();
+    let mut opts = ViewOpts {
+        want_c: false,
+        want_asm: false,
+        wait: false,
+        timeout_secs: None,
+        verify: false,
+        max_bytes: DEFAULT_MAX_BYTES,
+        lines: None,
+        ctx: true,
+        deref_strings: false,
+        deref_syms: false,
+        deref: false,
+        needle: None,
+        referenced: false,
+        sort: None,
+        app_only: false,
+    };
 
     while let Some(arg) = parser
         .next()
         .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
     {
         match arg {
-            Long("ws") => {
-                let v = parser
-                    .value()
-                    .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
-                    .string()
-                    .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?;
-                *ws_flag = Some(v);
+            Short('h') | Long("help") => return print_verb_help(USAGE),
+            Long("ws") => *ws_flag = Some(flag_value(parser)?),
+            Long("c") => opts.want_c = true,
+            Long("asm") => opts.want_asm = true,
+            Long("wait") => opts.wait = true,
+            Long("verify") => opts.verify = true,
+            Long("ctx") => opts.ctx = true,
+            Long("no-ctx") => opts.ctx = false,
+            Long("deref-strings") => opts.deref_strings = true,
+            Long("deref-syms") => opts.deref_syms = true,
+            Long("deref") => opts.deref = true,
+            Long("referenced") => opts.referenced = true,
+            Long("app-only") => opts.app_only = true,
+            Long("timeout") => opts.timeout_secs = Some(parse_timeout_secs(&flag_value(parser)?)?),
+            Long("max-bytes") => opts.max_bytes = parse_max_bytes(&flag_value(parser)?)?,
+            Long("lines") => opts.lines = Some(LineRange::parse(&flag_value(parser)?)?),
+            Long("match") => {
+                let v = flag_value(parser)?;
+                if v.is_empty() || v.len() > 256 {
+                    return Err(CliError::usage(
+                        "E_INVALID_REQUEST: --match needs 1..=256 bytes",
+                    ));
+                }
+                opts.needle = Some(v);
             }
-            Long("c") => want_c = true,
-            Long("asm") => want_asm = true,
-            Long("wait") => wait = true,
-            Long("verify") => verify = true,
-            Long("timeout") => {
-                let v = parser
-                    .value()
-                    .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
-                    .string()
-                    .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?;
-                timeout_secs = Some(parse_timeout_secs(&v)?);
+            Long("sort") => {
+                let v = flag_value(parser)?;
+                opts.sort = Some(FnSort::parse(&v).ok_or_else(|| {
+                    CliError::usage(format!(
+                        "E_INVALID_REQUEST: invalid --sort '{v}' (expected centrality|size|va)"
+                    ))
+                })?);
             }
-            Long("max-bytes") => {
-                let v = parser
-                    .value()
-                    .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
-                    .string()
-                    .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?;
-                max_bytes = parse_max_bytes(&v)?;
-            }
-            Value(val) if target.is_none() => {
+            Value(val) => {
                 let s = val
                     .into_string()
                     .map_err(|_| CliError::usage("E_INVALID_REQUEST: non-UTF-8 view target"))?;
-                target = Some(s);
+                raw_targets.push(s);
             }
             _ => {
                 return Err(CliError::usage(format!(
@@ -96,138 +191,454 @@ pub fn execute(
         }
     }
 
-    if want_c && want_asm {
-        return Err(CliError::usage(
-            "E_INVALID_REQUEST: --c and --asm are mutually exclusive",
-        ));
+    if raw_targets.is_empty() {
+        return Err(CliError::usage(format!("E_INVALID_REQUEST: {USAGE}")));
     }
-
-    let target = target.ok_or_else(|| {
-        CliError::usage(
-            "E_INVALID_REQUEST: usage: lyse view <0xVA|idx/NAME|claim@ID|att@ID|str@...|sym@...> [--c|--asm] [--wait] [--timeout <s>] [--verify] [--max-bytes <n>]",
-        )
-    })?;
+    let targets = raw_targets
+        .iter()
+        .map(|t| classify_target(t))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let env = LyseEnv::from_process(ws_flag.clone());
 
-    if target.starts_with("0x") || target.starts_with("0X") {
-        let va = parse_hex_va(&target)?;
-        let kind = if want_asm {
-            FnRenderKind::Asm
-        } else {
-            FnRenderKind::C
-        };
-        return view_function(&env, va, kind, wait, timeout_secs, verify);
-    }
-
-    if let Some(idx_name) = target.strip_prefix("idx/") {
-        return view_idx(&env, idx_name);
-    }
-
-    if let Some(claim_id) = target.strip_prefix("claim@") {
-        if claim_id.is_empty() {
-            return Err(CliError::usage("E_INVALID_REQUEST: empty claim id"));
+    if targets.iter().all(|t| matches!(t, Target::Va(_))) {
+        reject_flags(
+            &opts,
+            &[
+                ("--match", opts.needle.is_some()),
+                ("--deref", opts.deref),
+                ("--deref-syms", opts.deref_syms),
+                ("--referenced", opts.referenced),
+                ("--sort", opts.sort.is_some()),
+                ("--app-only", opts.app_only),
+            ],
+            "function views",
+        )?;
+        let mut vas: Vec<u64> = Vec::with_capacity(targets.len());
+        for t in &targets {
+            if let Target::Va(va) = t
+                && !vas.contains(va)
+            {
+                vas.push(*va);
+            }
         }
-        return view_claim(&env, claim_id, verify, max_bytes);
-    }
-
-    if let Some(att_id) = target.strip_prefix("att@") {
-        if att_id.is_empty() {
-            return Err(CliError::usage("E_INVALID_REQUEST: empty attestation id"));
+        if vas.len() > MAX_VIEW_TARGETS {
+            return Err(CliError::usage(format!(
+                "E_INVALID_REQUEST: at most {MAX_VIEW_TARGETS} VAs per `lyse view`"
+            )));
         }
-        return view_attestation(&env, att_id);
+        return view_functions(&env, &vas, &opts);
     }
 
-    if target.starts_with("str@") || target.starts_with("sym@") {
-        return view_handle(&env, &target, max_bytes);
+    if targets.iter().all(|t| matches!(t, Target::Handle)) {
+        reject_flags(&opts, &fn_only_flags(&opts), "handle views")?;
+        reject_flags(&opts, &idx_filter_flags(&opts), "handle views")?;
+        return view_handles(&env, &raw_targets, opts.lines, opts.max_bytes);
     }
 
-    Err(CliError::usage(format!(
-        "E_INVALID_REQUEST: unrecognized view target '{target}'"
-    )))
+    if targets.len() != 1 {
+        return Err(CliError::usage(
+            "E_INVALID_REQUEST: a batch `lyse view` takes only VAs or only str@/sym@ handles",
+        ));
+    }
+    match targets.into_iter().next() {
+        Some(Target::Idx(name)) => {
+            reject_flags(&opts, &fn_only_flags(&opts), "idx views")?;
+            view_idx(&env, &name, &opts)
+        }
+        Some(Target::Claim(id)) => {
+            reject_flags(&opts, &fn_only_flags(&opts), "claim views")?;
+            reject_flags(&opts, &idx_only_flags(&opts), "claim views")?;
+            view_claim(&env, &id, opts.verify, opts.max_bytes)
+        }
+        Some(Target::Att(id)) => {
+            reject_flags(&opts, &fn_only_flags(&opts), "attestation views")?;
+            reject_flags(&opts, &idx_only_flags(&opts), "attestation views")?;
+            view_attestation(&env, &id)
+        }
+        _ => Err(CliError::internal("E_INTERNAL: unreachable view target")),
+    }
 }
 
-fn view_function(
-    env: &LyseEnv,
+fn fn_only_flags(opts: &ViewOpts) -> [(&'static str, bool); 4] {
+    [
+        ("--c", opts.want_c),
+        ("--asm", opts.want_asm),
+        ("--wait", opts.wait),
+        ("--deref-strings", opts.deref_strings),
+    ]
+}
+
+fn idx_filter_flags(opts: &ViewOpts) -> [(&'static str, bool); 6] {
+    [
+        ("--match", opts.needle.is_some()),
+        ("--deref", opts.deref),
+        ("--deref-syms", opts.deref_syms),
+        ("--referenced", opts.referenced),
+        ("--sort", opts.sort.is_some()),
+        ("--app-only", opts.app_only),
+    ]
+}
+
+fn idx_only_flags(opts: &ViewOpts) -> [(&'static str, bool); 7] {
+    [
+        ("--match", opts.needle.is_some()),
+        ("--deref", opts.deref),
+        ("--deref-syms", opts.deref_syms),
+        ("--referenced", opts.referenced),
+        ("--sort", opts.sort.is_some()),
+        ("--app-only", opts.app_only),
+        ("--lines", opts.lines.is_some()),
+    ]
+}
+
+fn reject_flags(_opts: &ViewOpts, flags: &[(&str, bool)], what: &str) -> Result<(), CliError> {
+    if let Some((name, _)) = flags.iter().find(|(_, set)| *set) {
+        return Err(CliError::usage(format!(
+            "E_INVALID_REQUEST: {name} does not apply to {what}"
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Function views (single or batched), with miss dispatch and context trailers.
+// ---------------------------------------------------------------------------
+
+fn kind_flag(kind: FnRenderKind) -> &'static str {
+    match kind {
+        FnRenderKind::C => "--c",
+        FnRenderKind::Asm => "--asm",
+    }
+}
+
+fn need_gen(row: &FnRow, kind: FnRenderKind) -> u64 {
+    match kind {
+        FnRenderKind::C => row.c_need_gen,
+        FnRenderKind::Asm => row.asm_need_gen,
+    }
+}
+
+/// What happened to one `(va, kind)` unit that missed the published `fn/` files.
+enum MissState {
+    Queued(JobId),
+    Failed(JobId, Option<TypedError>),
+    NotRendered(JobId),
+}
+
+fn view_functions(env: &LyseEnv, vas: &[u64], opts: &ViewOpts) -> Result<ExitCode, CliError> {
+    let kinds: &[FnRenderKind] = match (opts.want_c, opts.want_asm) {
+        (true, true) => &[FnRenderKind::C, FnRenderKind::Asm],
+        (false, true) => &[FnRenderKind::Asm],
+        _ => &[FnRenderKind::C],
+    };
+    let mut snap = WorkspaceSnapshot::open(env)?;
+    let mut rows: Vec<FnRow> = Vec::with_capacity(vas.len());
+    for &va in vas {
+        rows.push(snap.lookup_fn(va)?.ok_or_else(|| {
+            CliError::not_found(format!(
+                "E_NOT_FOUND: function 0x{va:x} not found in facts.db"
+            ))
+        })?);
+    }
+
+    let mut files: HashMap<(u64, FnRenderKind), (PathBuf, String)> = HashMap::new();
+    let mut misses: Vec<(u64, FnRenderKind)> = Vec::new();
+    for row in &rows {
+        for &kind in kinds {
+            match read_fresh_fn_file(&snap.ws_dir, row.entry_va, kind, need_gen(row, kind)) {
+                Some(hit) => {
+                    files.insert((row.entry_va, kind), hit);
+                }
+                None => misses.push((row.entry_va, kind)),
+            }
+        }
+    }
+
+    let single_unit = vas.len() * kinds.len() == 1;
+    let mut miss_state: HashMap<(u64, FnRenderKind), MissState> = HashMap::new();
+    if !misses.is_empty() {
+        // Dispatch every miss before waiting on any: `lysed` coalesces and runs them concurrently.
+        let sock = env.daemon_sock();
+        let t_secs = opts.timeout_secs.unwrap_or(if opts.wait {
+            DEFAULT_WAIT_TIMEOUT_SECS
+        } else {
+            0
+        });
+        let mut jobs: Vec<JobId> = Vec::new();
+        for &(va, kind) in &misses {
+            let job_id = dispatch_view_miss(&sock, &snap, va, kind, opts.wait, t_secs)?;
+            if !jobs.contains(&job_id) {
+                jobs.push(job_id);
+            }
+            miss_state.insert((va, kind), MissState::Queued(job_id));
+        }
+
+        if !opts.wait {
+            let first = jobs[0];
+            let _ = writeln!(
+                io::stderr(),
+                "# miss: queued {first}; pass --wait to block and print (batch: lyse view 0xA 0xB --c --wait)"
+            );
+            if files.is_empty() {
+                let mut out = io::stdout().lock();
+                for j in &jobs {
+                    writeln!(out, "{j}").map_err(io_err)?;
+                }
+                return Ok(ExitCode::Miss);
+            }
+        } else {
+            let deadline = Instant::now() + std::time::Duration::from_secs(u64::from(t_secs));
+            let mut outcome: HashMap<JobId, (JobState, Option<TypedError>)> = HashMap::new();
+            for &job_id in &jobs {
+                let left_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis();
+                let left = u32::try_from(left_ms.div_ceil(1000)).unwrap_or(u32::MAX);
+                let terminal = wait_for_job(&sock, job_id, left.max(1))?;
+                outcome.insert(job_id, (terminal.state, terminal.error));
+            }
+            if single_unit
+                && let Some((state, err)) = outcome.get(&jobs[0])
+                && matches!(state, JobState::Failed | JobState::Canceled)
+            {
+                let j = jobs[0];
+                return Err(match err {
+                    Some(e) => CliError::job_failed(format!("job {j} failed: {e}")),
+                    None => CliError::job_failed(format!("job {j} failed")),
+                });
+            }
+
+            // Reopen the snapshot to read newly published files and fresh need_gen values.
+            snap = WorkspaceSnapshot::open(env)?;
+            for &(va, kind) in &misses {
+                let Some(MissState::Queued(job_id)) = miss_state.remove(&(va, kind)) else {
+                    continue;
+                };
+                let (state, err) = outcome
+                    .get(&job_id)
+                    .cloned()
+                    .unwrap_or((JobState::Done, None));
+                if matches!(state, JobState::Failed | JobState::Canceled) {
+                    miss_state.insert((va, kind), MissState::Failed(job_id, err));
+                    continue;
+                }
+                let fresh_need = snap.lookup_fn(va)?.map_or(0, |r| need_gen(&r, kind));
+                match read_fresh_fn_file(&snap.ws_dir, va, kind, fresh_need) {
+                    Some(hit) => {
+                        files.insert((va, kind), hit);
+                    }
+                    None => {
+                        miss_state.insert((va, kind), MissState::NotRendered(job_id));
+                    }
+                }
+            }
+            if files.is_empty()
+                && miss_state
+                    .values()
+                    .all(|m| matches!(m, MissState::NotRendered(_)))
+            {
+                let mut out = io::stdout().lock();
+                for j in &jobs {
+                    writeln!(out, "{j}").map_err(io_err)?;
+                }
+                return Ok(ExitCode::Miss);
+            }
+        }
+    }
+
+    // Render every VA under one shared INV-OUT-1 budget, split fairly between targets.
+    let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
+    let mut remaining = Budget::FULL;
+    let mut integrity_failed = false;
+    let mut saw_sym_handle = false;
+    for (gi, row) in rows.iter().enumerate() {
+        let left = rows.len() - gi;
+        // Reserve 1 line when more functions follow so a batch continuation note fits inside INV-OUT-1.
+        let reserve = usize::from(left > 1);
+        let usable = Budget {
+            lines: remaining.lines.saturating_sub(reserve),
+            bytes: remaining.bytes.saturating_sub(reserve * 128),
+        };
+        let share = usable.share(left);
+        if remaining.lines <= reserve || usable.bytes < 64 || share.lines == 0 || share.bytes < 64 {
+            let full = format!(
+                "# batch truncated: {left} more function(s) omitted (output cap); view individually with lyse view 0x{:x} {}",
+                row.entry_va,
+                kind_flag(kinds[0])
+            );
+            let short = format!("# batch truncated: {left} more omitted");
+            let empty = Budget { lines: 0, bytes: 0 };
+            let note = if remaining.fits(&full, empty) {
+                Some(full)
+            } else if remaining.fits(&short, empty) {
+                Some(short)
+            } else {
+                None
+            };
+            if let Some(note) = note {
+                buf.extend_from_slice(note.as_bytes());
+                buf.push(b'\n');
+            }
+            break;
+        }
+        // Keep every trailer unit atomic so framed untrusted blocks (`--deref-strings`)
+        // are never split mid-frame (INV-RED-6).
+        let mut trailer: Vec<Vec<String>> = Vec::new();
+        if (opts.ctx || opts.deref_strings)
+            && let Some(ctx) = snap.load_fn_context(row.entry_va)?
+        {
+            if ctx.sym.is_some() {
+                saw_sym_handle = true;
+            }
+            if opts.ctx {
+                trailer.extend(ctx_lines(&ctx).into_iter().map(|l| vec![l]));
+            }
+            if opts.deref_strings {
+                let (groups, bad) =
+                    deref_fn_strings(env, &snap, &ctx, opts.max_bytes, share.share(2));
+                integrity_failed |= bad;
+                trailer.extend(groups);
+            }
+        }
+        let mut claims_buf: Vec<u8> = Vec::new();
+        print_fn_claims_trailer(env, &snap, row, opts.verify, &mut claims_buf)?;
+        trailer.extend(
+            String::from_utf8_lossy(&claims_buf)
+                .lines()
+                .map(|l| vec![l.to_string()]),
+        );
+
+        // Enforce INV-OUT-1 strictly across code + atomic trailer groups together.
+        let min_code_lines = MIN_CODE_LINES.min(share.lines);
+        let max_trailer_lines = share.lines.saturating_sub(min_code_lines);
+        let max_trailer_bytes = share.bytes.saturating_sub(256.min(share.bytes));
+        let mut kept_trailer: Vec<Vec<String>> = Vec::new();
+        let mut trailer_cost = Budget { lines: 0, bytes: 0 };
+        for group in trailer {
+            let cost = Budget::of_lines(&group);
+            if trailer_cost.lines + cost.lines > max_trailer_lines
+                || trailer_cost.bytes + cost.bytes > max_trailer_bytes
+            {
+                break;
+            }
+            trailer_cost.lines += cost.lines;
+            trailer_cost.bytes += cost.bytes;
+            kept_trailer.push(group);
+        }
+
+        let code_budget = share.saturating_sub(trailer_cost);
+        let mut used = Budget { lines: 0, bytes: 0 };
+        for (ki, &kind) in kinds.iter().enumerate() {
+            let kshare = code_budget.saturating_sub(used).share(kinds.len() - ki);
+            if kshare.lines == 0 || kshare.bytes == 0 {
+                break;
+            }
+            let key = (row.entry_va, kind);
+            if let Some((path, content)) = files.get(&key) {
+                let next_cmd = format!("lyse view 0x{:x} {}", row.entry_va, kind_flag(kind));
+                let u =
+                    write_fn_file_bounded(path, content, opts.lines, kshare, &next_cmd, &mut buf)?;
+                used.lines += u.lines;
+                used.bytes += u.bytes;
+            } else {
+                let note = match miss_state.get(&key) {
+                    Some(MissState::Queued(j)) => format!(
+                        "# miss 0x{:x} {}: queued {j}",
+                        row.entry_va,
+                        kind_flag(kind)
+                    ),
+                    Some(MissState::Failed(j, Some(e))) => format!(
+                        "# miss 0x{:x} {}: job {j} failed: {e}",
+                        row.entry_va,
+                        kind_flag(kind)
+                    ),
+                    Some(MissState::Failed(j, None)) => format!(
+                        "# miss 0x{:x} {}: job {j} failed",
+                        row.entry_va,
+                        kind_flag(kind)
+                    ),
+                    Some(MissState::NotRendered(j)) => format!(
+                        "# miss 0x{:x} {}: job {j} finished without a fresh fn/ file",
+                        row.entry_va,
+                        kind_flag(kind)
+                    ),
+                    None => format!("# miss 0x{:x} {}", row.entry_va, kind_flag(kind)),
+                };
+                if note.len() < kshare.bytes {
+                    buf.extend_from_slice(note.as_bytes());
+                    buf.push(b'\n');
+                    used.lines += 1;
+                    used.bytes += note.len() + 1;
+                }
+            }
+        }
+        let avail_trailer = usable.saturating_sub(used);
+        let mut t_used = Budget { lines: 0, bytes: 0 };
+        for group in &kept_trailer {
+            let cost = Budget::of_lines(group);
+            if t_used.lines + cost.lines > avail_trailer.lines
+                || t_used.bytes + cost.bytes > avail_trailer.bytes
+            {
+                break;
+            }
+            for line in group {
+                buf.extend_from_slice(line.as_bytes());
+                buf.push(b'\n');
+            }
+            t_used.lines += cost.lines;
+            t_used.bytes += cost.bytes;
+        }
+        used.lines += t_used.lines;
+        used.bytes += t_used.bytes;
+        remaining = remaining.saturating_sub(used);
+    }
+
+    let mut out = io::stdout().lock();
+    out.write_all(&buf).map_err(io_err)?;
+    if saw_sym_handle {
+        let _ = writeln!(
+            io::stderr(),
+            "# note: this binary has redacted symbol names (sym@...); do not guess which sub_<va> matches a function name — resolve via: lyse view <sym@...> or lyse view idx/functions.tsv --match <name>"
+        );
+    }
+    out.flush().map_err(io_err)?;
+
+    if integrity_failed {
+        return Err(CliError::integrity(
+            "E_INTEGRITY_FAILURE: a referenced string handle does not match its backing bytes",
+        ));
+    }
+    if miss_state
+        .values()
+        .any(|m| matches!(m, MissState::Failed(..)))
+    {
+        return Ok(ExitCode::JobFailed);
+    }
+    if !miss_state.is_empty() {
+        return Ok(ExitCode::Miss);
+    }
+    Ok(ExitCode::Success)
+}
+
+/// Send one `ViewMiss` and return the accepted job.
+fn dispatch_view_miss(
+    sock: &Path,
+    snap: &WorkspaceSnapshot,
     va: u64,
     kind: FnRenderKind,
     wait: bool,
-    timeout_secs: Option<u32>,
-    verify: bool,
-) -> Result<ExitCode, CliError> {
-    let snap = WorkspaceSnapshot::open(env)?;
-    let fn_row = snap.lookup_fn(va)?.ok_or_else(|| {
-        CliError::not_found(format!(
-            "E_NOT_FOUND: function 0x{va:x} not found in facts.db"
-        ))
-    })?;
-
-    let need_gen = match kind {
-        FnRenderKind::C => fn_row.c_need_gen,
-        FnRenderKind::Asm => fn_row.asm_need_gen,
-    };
-
-    if let Some((path, content)) = read_fresh_fn_file(&snap.ws_dir, va, kind, need_gen) {
-        let mut out = io::stdout().lock();
-        write_fn_file_bounded(&path, &content, &mut out)?;
-        print_fn_claims_trailer(env, &snap, &fn_row, verify, &mut out)?;
-        return Ok(ExitCode::Success);
-    }
-
-    // Miss (file absent or header gen < need_gen, INV-GEN-2): dispatch to lysed.sock.
-    let sock = env.daemon_sock();
-    let t_secs = timeout_secs.unwrap_or(if wait { DEFAULT_WAIT_TIMEOUT_SECS } else { 0 });
+    timeout_secs: u32,
+) -> Result<JobId, CliError> {
     let req = DaemonRequest::ViewMiss {
         slice_sha256: snap.slice_sha256,
         entry_va: va,
         kind,
         wait,
-        timeout_secs: t_secs,
+        timeout_secs,
     };
-    let resp = send_request(&sock, &req)?;
-
-    let mut out = io::stdout().lock();
-    match resp {
-        DaemonResponse::JobAccepted { job_id, .. } => {
-            if !wait {
-                writeln!(out, "{job_id}").map_err(io_err)?;
-                return Ok(ExitCode::Miss);
-            }
-            let terminal = wait_for_job(&sock, job_id, t_secs)?;
-            match terminal.state {
-                JobState::Done => {
-                    // Reopen snapshot to check newly published file.
-                    let fresh_snap = WorkspaceSnapshot::open(env)?;
-                    let fresh_fn = fresh_snap.lookup_fn(va)?.ok_or_else(|| {
-                        CliError::not_found(format!("E_NOT_FOUND: function 0x{va:x} not found"))
-                    })?;
-                    let fresh_need = match kind {
-                        FnRenderKind::C => fresh_fn.c_need_gen,
-                        FnRenderKind::Asm => fresh_fn.asm_need_gen,
-                    };
-                    if let Some((path, content)) =
-                        read_fresh_fn_file(&fresh_snap.ws_dir, va, kind, fresh_need)
-                    {
-                        write_fn_file_bounded(&path, &content, &mut out)?;
-                        print_fn_claims_trailer(env, &fresh_snap, &fresh_fn, verify, &mut out)?;
-                        Ok(ExitCode::Success)
-                    } else {
-                        writeln!(out, "{job_id}").map_err(io_err)?;
-                        Ok(ExitCode::Miss)
-                    }
-                }
-                JobState::Failed | JobState::Canceled => {
-                    if let Some(err) = terminal.error {
-                        Err(CliError::job_failed(format!("job {job_id} failed: {err}")))
-                    } else {
-                        Err(CliError::job_failed(format!("job {job_id} failed")))
-                    }
-                }
-                _ => Err(CliError::internal(
-                    "E_INTERNAL: non-terminal job after wait",
-                )),
-            }
-        }
+    match send_request(sock, &req)? {
+        DaemonResponse::JobAccepted { job_id, .. } => Ok(job_id),
         DaemonResponse::Unsupported { reasons } => {
             let rs: Vec<&str> = reasons.iter().map(|r| r.as_str()).collect();
             Err(CliError::unsupported(format!(
@@ -240,6 +651,219 @@ fn view_function(
             "E_INTERNAL: unexpected JobStatus response to ViewMiss",
         )),
     }
+}
+
+fn is_hex_text(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `sub_<hex>` names are derived from the entry VA, never from target text.
+fn is_sub_name(s: &str) -> bool {
+    s.strip_prefix("sub_").is_some_and(is_hex_text)
+}
+
+/// Compact context trailer: VAs, numbers, safe tokens, and canonical handles only.
+fn ctx_lines(ctx: &FnContext) -> Vec<String> {
+    use core::fmt::Write as _;
+    let mut head = format!("// ctx: fn=0x{:x} sz={}", ctx.va, ctx.size);
+    if let Some(b) = ctx.n_blocks {
+        let _ = write!(head, " blk={b}");
+    }
+    if ctx.lib {
+        head.push_str(" lib=1");
+    }
+    if let Some(n) = ctx.name.as_deref().filter(|n| is_safe_token(n)) {
+        let _ = write!(head, " name={n}");
+    }
+    if let Some(s) = ctx.sym.as_deref().filter(|s| is_canonical_handle(s)) {
+        let _ = write!(head, " sym={s}");
+    }
+    if let Some(h) = ctx.fn_hash_short.as_deref().filter(|h| is_hex_text(h)) {
+        let _ = write!(head, " hash={h}");
+    }
+    let mut lines = vec![head];
+
+    let more = |shown: usize, total: u64| {
+        let extra = total.saturating_sub(shown as u64);
+        if extra > 0 {
+            format!(" +{extra}")
+        } else {
+            String::new()
+        }
+    };
+    if ctx.callers_total > 0 {
+        let vas: Vec<String> = ctx.callers.iter().map(|v| format!("0x{v:x}")).collect();
+        lines.push(format!(
+            "// callers({}): {}{}",
+            ctx.callers_total,
+            vas.join(" "),
+            more(vas.len(), ctx.callers_total)
+        ));
+    }
+    if ctx.callees_total > 0 {
+        let items: Vec<String> = ctx
+            .callees
+            .iter()
+            .map(|(va, name)| match name {
+                Some(n) => format!("0x{va:x}={n}"),
+                None => format!("0x{va:x}"),
+            })
+            .collect();
+        lines.push(format!(
+            "// callees({}): {}{}",
+            ctx.callees_total,
+            items.join(" "),
+            more(items.len(), ctx.callees_total)
+        ));
+    }
+    if ctx.strs_total > 0 && !ctx.strs.is_empty() {
+        lines.push(format!(
+            "// strs({}): {}{}",
+            ctx.strs_total,
+            ctx.strs.join(" "),
+            more(ctx.strs.len(), ctx.strs_total)
+        ));
+    }
+    lines
+}
+
+/// `--deref-strings`: atomic framed blocks for the strings `ctx` references (INV-RED-6).
+///
+/// Returns atomic line groups (never split mid-frame) and whether any handle failed its hash check.
+fn deref_fn_strings(
+    env: &LyseEnv,
+    snap: &WorkspaceSnapshot,
+    ctx: &FnContext,
+    max_bytes: usize,
+    budget: Budget,
+) -> (Vec<Vec<String>>, bool) {
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut used = Budget { lines: 0, bytes: 0 };
+    let mut bad = false;
+    for (i, h) in ctx.strs.iter().enumerate() {
+        let group = match read_verified_handle(env, snap, h) {
+            Ok((handle, raw)) => {
+                let framed = frame_handle_bytes(handle.kind, &raw, None, max_bytes);
+                let mut g = vec![format!("// deref {h} len={}", raw.len())];
+                g.extend(framed.lines().map(str::to_string));
+                g
+            }
+            Err(e) => {
+                bad |= e.code == ExitCode::IntegrityFailure;
+                vec![format!("// deref {h}: {}", error_tag(&e))]
+            }
+        };
+        let cost = Budget::of_lines(&group);
+        if used.lines + cost.lines > budget.lines || used.bytes + cost.bytes > budget.bytes {
+            let notice = format!(
+                "// deref: {} more not shown (output cap); use lyse view str@...",
+                ctx.strs.len() - i
+            );
+            if budget.fits(&notice, used) {
+                groups.push(vec![notice]);
+            }
+            break;
+        }
+        used.lines += cost.lines;
+        used.bytes += cost.bytes;
+        groups.push(group);
+    }
+    (groups, bad)
+}
+
+/// First token of a CLI error message (`E_...`), never any target text.
+fn error_tag(e: &CliError) -> &str {
+    e.message.split([':', ' ']).next().unwrap_or("E_INTERNAL")
+}
+
+/// Frame raw handle bytes; UTF-16 strings are decoded first so the frame is readable.
+fn frame_handle_bytes(kind: HandleKind, raw: &[u8], enc: Option<&str>, max_bytes: usize) -> String {
+    let frame_kind = match kind {
+        HandleKind::Str => FrameKind::Str,
+        HandleKind::Sym => FrameKind::Sym,
+    };
+    let decoded = enc
+        .and_then(|e| decode_utf16(raw, e))
+        .map(String::into_bytes);
+    let bytes = decoded.as_deref().unwrap_or(raw);
+    // `max_bytes` was validated against HARD_MAX_BYTES, so framing cannot fail.
+    frame(frame_kind, bytes, max_bytes)
+        .map(|f| f.rendered)
+        .unwrap_or_default()
+}
+
+fn decode_utf16(raw: &[u8], enc: &str) -> Option<String> {
+    let be = match enc {
+        "utf16le" | "utf-16le" => false,
+        "utf16be" | "utf-16be" => true,
+        _ => return None,
+    };
+    let units: Vec<u16> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| {
+            if be {
+                u16::from_be_bytes([c[0], c[1]])
+            } else {
+                u16::from_le_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// Lowercased text of raw string bytes for case-insensitive matching.
+fn match_text(raw: &[u8], enc: &str) -> String {
+    match decode_utf16(raw, enc) {
+        Some(s) => s.to_lowercase(),
+        None => String::from_utf8_lossy(raw).to_lowercase(),
+    }
+}
+
+/// Resolve a canonical handle, read its bytes with `pread`, and verify the SHA-256 prefix.
+fn read_verified_handle(
+    env: &LyseEnv,
+    snap: &WorkspaceSnapshot,
+    raw_handle: &str,
+) -> Result<(Handle, Vec<u8>), CliError> {
+    let handle: Handle = raw_handle
+        .parse()
+        .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: invalid handle: {e}")))?;
+    if handle.to_string() != raw_handle {
+        return Err(CliError::usage(
+            "E_INVALID_REQUEST: handle must be in canonical form",
+        ));
+    }
+    let row = snap.lookup_handle(&handle)?.ok_or_else(|| {
+        CliError::not_found(format!("E_NOT_FOUND: handle {raw_handle} not found"))
+    })?;
+    if row.byte_len > MAX_HANDLE_READ_BYTES {
+        return Err(CliError::integrity(
+            "E_INTEGRITY_FAILURE: handle byte_len exceeds safety cap",
+        ));
+    }
+    let backing_path = if let Some(ref rel) = row.blob_rel
+        && !rel.is_empty()
+    {
+        resolve_safe_blob_path(&snap.ws_dir, rel)?
+    } else {
+        env.sample_path(&snap.slice_sha256)
+    };
+    let file = File::open(&backing_path).map_err(|_| {
+        CliError::integrity(format!(
+            "E_INTEGRITY_FAILURE: missing backing file {} for handle {raw_handle}",
+            backing_path.display()
+        ))
+    })?;
+    let mut raw = vec![0u8; row.byte_len as usize];
+    read_exact_at(&file, &mut raw, row.file_off)?;
+    if sha256(&raw)[..6] != handle.hash6 {
+        return Err(CliError::integrity(format!(
+            "E_INTEGRITY_FAILURE: handle {raw_handle} hash mismatch against backing bytes"
+        )));
+    }
+    Ok((handle, raw))
 }
 
 /// Read `fn/<addr>.{c,asm}` and verify INV-GEN-2 freshness (`header.gen >= need_gen`).
@@ -493,7 +1117,11 @@ fn safe_trailer_value(cl: &ClaimRow) -> String {
     }
 }
 
-fn view_idx(env: &LyseEnv, idx_name: &str) -> Result<ExitCode, CliError> {
+// ---------------------------------------------------------------------------
+// idx/ views: plain files (handle-only) and explicit zero-leak search modes.
+// ---------------------------------------------------------------------------
+
+fn view_idx(env: &LyseEnv, idx_name: &str, opts: &ViewOpts) -> Result<ExitCode, CliError> {
     if idx_name.is_empty()
         || idx_name.len() > 64
         || idx_name.contains('/')
@@ -506,7 +1134,42 @@ fn view_idx(env: &LyseEnv, idx_name: &str) -> Result<ExitCode, CliError> {
         )));
     }
 
+    let is_strings = idx_name == "strings.tsv";
+    let is_functions = idx_name == "functions.tsv";
+    if !is_strings {
+        reject_flags(
+            opts,
+            &[("--deref", opts.deref), ("--referenced", opts.referenced)],
+            "this idx file (only idx/strings.tsv)",
+        )?;
+    }
+    if !is_functions {
+        reject_flags(
+            opts,
+            &[
+                ("--deref-syms", opts.deref_syms),
+                ("--sort", opts.sort.is_some()),
+                ("--app-only", opts.app_only),
+            ],
+            "this idx file (only idx/functions.tsv)",
+        )?;
+    }
+    if !is_strings && !is_functions && opts.needle.is_some() {
+        return Err(CliError::usage(
+            "E_INVALID_REQUEST: --match applies only to idx/strings.tsv and idx/functions.tsv",
+        ));
+    }
+
     let snap = WorkspaceSnapshot::open(env)?;
+    if is_strings && (opts.needle.is_some() || opts.deref || opts.referenced) {
+        return search_strings(env, &snap, opts);
+    }
+    if is_functions
+        && (opts.needle.is_some() || opts.deref_syms || opts.sort.is_some() || opts.app_only)
+    {
+        return list_functions(env, &snap, opts);
+    }
+
     let path = snap.ws_dir.join("idx").join(idx_name);
     let content = fs::read_to_string(&path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
@@ -520,8 +1183,380 @@ fn view_idx(env: &LyseEnv, idx_name: &str) -> Result<ExitCode, CliError> {
     })?;
 
     let mut out = io::stdout().lock();
-    write_idx_file_bounded(&path, &content, &mut out)?;
+    write_idx_file_bounded(&path, &content, opts.lines, &mut out)?;
+    if is_functions && content.contains("sym@") {
+        let _ = writeln!(
+            io::stderr(),
+            "# note: this binary is NOT stripped — sym@ handles hold redacted symbol names; do not guess which sub_<va> matches a name; run: lyse view idx/functions.tsv --match <name> (or --deref-syms) | multi-view: lyse view 0xA 0xB --c --wait"
+        );
+    } else if is_strings && content.contains("str@") {
+        let _ = writeln!(
+            io::stderr(),
+            "# tip: str@ handles hold redacted strings; search with: lyse view idx/strings.tsv --match <text> (or --deref)"
+        );
+    }
     Ok(ExitCode::Success)
+}
+
+fn fmt_fns(fns: &[u64]) -> String {
+    const SHOWN: usize = 8;
+    if fns.is_empty() {
+        return "-".to_string();
+    }
+    let mut s = fns
+        .iter()
+        .take(SHOWN)
+        .map(|v| format!("0x{v:x}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    if fns.len() > SHOWN {
+        s.push_str(&format!(",+{}", fns.len() - SHOWN));
+    }
+    s
+}
+
+/// Largest gap between two sample-backed strings still read with one `pread`.
+const COALESCE_GAP: u64 = 64 * 1024;
+/// Largest single coalesced `pread`.
+const COALESCE_SPAN: u64 = 1024 * 1024;
+
+/// Read the raw bytes of every row with as few `pread` calls as possible.
+///
+/// Sample-backed rows are sorted by file offset and read in coalesced spans; blob-backed
+/// rows are read one by one. `None` marks a row whose bytes could not be read.
+fn read_string_bytes(
+    env: &LyseEnv,
+    snap: &WorkspaceSnapshot,
+    rows: &[crate::db::StrXrefRow],
+) -> Result<Vec<Option<Vec<u8>>>, CliError> {
+    let mut out: Vec<Option<Vec<u8>>> = vec![None; rows.len()];
+    let mut sample_idx: Vec<usize> = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        if r.byte_len > MAX_HANDLE_READ_BYTES {
+            continue;
+        }
+        match r.blob_rel.as_deref().filter(|b| !b.is_empty()) {
+            Some(rel) => {
+                let Ok(path) = resolve_safe_blob_path(&snap.ws_dir, rel) else {
+                    continue;
+                };
+                let Ok(f) = File::open(&path) else { continue };
+                let mut buf = vec![0u8; r.byte_len as usize];
+                if read_exact_at(&f, &mut buf, r.file_off).is_ok() {
+                    out[i] = Some(buf);
+                }
+            }
+            None => sample_idx.push(i),
+        }
+    }
+    if sample_idx.is_empty() {
+        return Ok(out);
+    }
+    let sample_path = env.sample_path(&snap.slice_sha256);
+    let file = File::open(&sample_path).map_err(|_| {
+        CliError::integrity(format!(
+            "E_INTEGRITY_FAILURE: missing sample file {}",
+            sample_path.display()
+        ))
+    })?;
+    sample_idx.sort_by_key(|&i| rows[i].file_off);
+    let mut k = 0usize;
+    while k < sample_idx.len() {
+        let span_start = rows[sample_idx[k]].file_off;
+        let mut span_end = span_start + rows[sample_idx[k]].byte_len;
+        let mut j = k + 1;
+        while j < sample_idx.len() {
+            let r = &rows[sample_idx[j]];
+            let end = r.file_off + r.byte_len;
+            if r.file_off > span_end + COALESCE_GAP
+                || end.max(span_end) - span_start > COALESCE_SPAN
+            {
+                break;
+            }
+            span_end = span_end.max(end);
+            j += 1;
+        }
+        let mut span = vec![0u8; (span_end - span_start) as usize];
+        if read_exact_at(&file, &mut span, span_start).is_ok() {
+            for &i in &sample_idx[k..j] {
+                let a = (rows[i].file_off - span_start) as usize;
+                let b = a + rows[i].byte_len as usize;
+                out[i] = Some(span[a..b].to_vec());
+            }
+        } else {
+            // Span crosses EOF: fall back to per-row reads so valid rows still resolve.
+            for &i in &sample_idx[k..j] {
+                let mut buf = vec![0u8; rows[i].byte_len as usize];
+                if read_exact_at(&file, &mut buf, rows[i].file_off).is_ok() {
+                    out[i] = Some(buf);
+                }
+            }
+        }
+        k = j;
+    }
+    Ok(out)
+}
+
+/// `lyse view idx/strings.tsv [--match S] [--referenced] [--deref] [--lines A:B]`.
+///
+/// Without `--match`/`--deref` the output is handle-only. With them, every shown string
+/// is read via `pread`, verified against its handle's SHA-256 prefix, and printed only
+/// inside a `lyse-frame` block (INV-RED-6, INV-OPEN-3).
+fn search_strings(
+    env: &LyseEnv,
+    snap: &WorkspaceSnapshot,
+    opts: &ViewOpts,
+) -> Result<ExitCode, CliError> {
+    let rows = snap.load_strings_with_xrefs(opts.referenced)?;
+    let mut out = io::stdout().lock();
+
+    if opts.needle.is_none() && !opts.deref {
+        let groups: Vec<Vec<String>> = rows
+            .iter()
+            .filter(|r| is_canonical_handle(&r.handle))
+            .map(|r| {
+                vec![format!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    r.handle,
+                    r.va.map_or_else(|| "-".to_string(), |v| format!("0x{v:x}")),
+                    r.byte_len,
+                    safe_enc(&r.enc),
+                    fmt_fns(&r.fn_vas)
+                )]
+            })
+            .collect();
+        write_groups_bounded(
+            Some("# handle\tva\tbyte_len\tenc\tfns"),
+            &groups,
+            opts.lines,
+            Budget::FULL,
+            &mut out,
+        )?;
+        return Ok(ExitCode::Success);
+    }
+
+    let needle = opts.needle.as_deref().map(str::to_lowercase);
+    let bytes = read_string_bytes(env, snap, &rows)?;
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut mismatched = 0usize;
+    let mut unreadable = 0usize;
+    for (row, raw) in rows.iter().zip(bytes) {
+        let Ok(handle) = row.handle.parse::<Handle>() else {
+            unreadable += 1;
+            continue;
+        };
+        if handle.to_string() != row.handle {
+            unreadable += 1;
+            continue;
+        }
+        let Some(raw) = raw else {
+            unreadable += 1;
+            continue;
+        };
+        if sha256(&raw)[..6] != handle.hash6 {
+            mismatched += 1;
+            continue;
+        }
+        if let Some(ref n) = needle
+            && !match_text(&raw, &row.enc).contains(n.as_str())
+        {
+            continue;
+        }
+        let mut g = vec![format!(
+            "# {} va={} len={} enc={} fns={}",
+            row.handle,
+            row.va
+                .map_or_else(|| "-".to_string(), |v| format!("0x{v:x}")),
+            raw.len(),
+            safe_enc(&row.enc),
+            fmt_fns(&row.fn_vas)
+        )];
+        let framed = frame_handle_bytes(HandleKind::Str, &raw, Some(&row.enc), opts.max_bytes);
+        g.extend(framed.lines().map(str::to_string));
+        groups.push(g);
+    }
+    let header = format!("# {} of {} strings", groups.len(), rows.len());
+    write_groups_bounded(Some(&header), &groups, opts.lines, Budget::FULL, &mut out)?;
+    if unreadable > 0 {
+        let _ = writeln!(
+            io::stderr(),
+            "# skipped {unreadable} strings with unreadable backing bytes"
+        );
+    }
+    if mismatched > 0 {
+        return Err(CliError::integrity(format!(
+            "E_INTEGRITY_FAILURE: {mismatched} string handles do not match their backing bytes"
+        )));
+    }
+    Ok(ExitCode::Success)
+}
+
+/// Closed set of encoding labels; anything else prints as `-`.
+fn safe_enc(enc: &str) -> &str {
+    match enc {
+        "ascii" | "utf8" | "utf16le" | "utf16be" => enc,
+        _ => "-",
+    }
+}
+
+/// `lyse view idx/functions.tsv [--match S] [--deref-syms] [--app-only] [--sort K] [--lines A:B]`.
+///
+/// Rows hold only VAs, numbers, safe-token or `sub_<va>` names, and handles. Symbol
+/// bytes are read only for `--match`/`--deref-syms`, verified against the handle's
+/// SHA-256 prefix, and shown only inside `lyse-frame` `kind=sym` blocks (INV-RED-6).
+fn list_functions(
+    env: &LyseEnv,
+    snap: &WorkspaceSnapshot,
+    opts: &ViewOpts,
+) -> Result<ExitCode, CliError> {
+    let rows = snap.load_functions_for_view(opts.app_only, opts.sort.unwrap_or(FnSort::Va))?;
+    let disclose = opts.needle.is_some() || opts.deref_syms;
+    let needle = opts.needle.as_deref().map(str::to_lowercase);
+    let mut sample: Option<File> = None;
+    let mut mismatched = 0usize;
+    let mut groups: Vec<Vec<String>> = Vec::with_capacity(rows.len());
+
+    for r in &rows {
+        let name = r
+            .name
+            .as_deref()
+            .filter(|n| is_safe_token(n) || is_sub_name(n))
+            .unwrap_or("-");
+        let sym = r.sym.as_deref().filter(|s| is_canonical_handle(s));
+        let line = format!(
+            "0x{:x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            r.va,
+            r.size,
+            if r.lib { "lib" } else { "app" },
+            r.blocks.map_or_else(|| "-".to_string(), |b| b.to_string()),
+            r.in_deg,
+            r.out_deg,
+            r.strs,
+            name,
+            sym.unwrap_or("-"),
+            r.hash12
+                .as_deref()
+                .filter(|h| is_hex_text(h))
+                .unwrap_or("-"),
+        );
+        if !disclose {
+            groups.push(vec![line]);
+            continue;
+        }
+
+        let mut sym_raw: Option<Vec<u8>> = None;
+        if let (Some(s), Some(off), Some(len)) = (sym, r.sym_file_off, r.sym_byte_len)
+            && len > 0
+            && len <= MAX_HANDLE_READ_BYTES
+            && let Ok(handle) = s.parse::<Handle>()
+        {
+            if sample.is_none() {
+                let path = env.sample_path(&snap.slice_sha256);
+                sample = Some(File::open(&path).map_err(|_| {
+                    CliError::integrity(format!(
+                        "E_INTEGRITY_FAILURE: missing sample file {}",
+                        path.display()
+                    ))
+                })?);
+            }
+            let mut raw = vec![0u8; len as usize];
+            if let Some(f) = sample.as_ref()
+                && read_exact_at(f, &mut raw, off).is_ok()
+            {
+                if sha256(&raw)[..6] == handle.hash6 {
+                    sym_raw = Some(raw);
+                } else {
+                    mismatched += 1;
+                }
+            }
+        }
+
+        if let Some(ref n) = needle {
+            let hit_name = name != "-" && name.to_lowercase().contains(n.as_str());
+            let hit_sym = sym_raw
+                .as_deref()
+                .is_some_and(|raw| match_text(raw, "utf8").contains(n.as_str()));
+            if !hit_name && !hit_sym {
+                continue;
+            }
+        }
+        let mut g = vec![line];
+        if let Some(raw) = sym_raw {
+            let framed = frame_handle_bytes(HandleKind::Sym, &raw, None, opts.max_bytes);
+            g.extend(framed.lines().map(str::to_string));
+        }
+        groups.push(g);
+    }
+
+    let mut out = io::stdout().lock();
+    write_groups_bounded(
+        Some("# entry_va\tsize\torigin\tblocks\tin\tout\tstrs\tname\tsym\thash12"),
+        &groups,
+        opts.lines,
+        Budget::FULL,
+        &mut out,
+    )?;
+    if mismatched > 0 {
+        return Err(CliError::integrity(format!(
+            "E_INTEGRITY_FAILURE: {mismatched} symbol handles do not match their backing bytes"
+        )));
+    }
+    Ok(ExitCode::Success)
+}
+
+// ---------------------------------------------------------------------------
+// Handle views (`str@...`, `sym@...`), single or batched.
+// ---------------------------------------------------------------------------
+
+fn view_handles(
+    env: &LyseEnv,
+    raw: &[String],
+    lines: Option<LineRange>,
+    max_bytes: usize,
+) -> Result<ExitCode, CliError> {
+    let snap = WorkspaceSnapshot::open(env)?;
+    if raw.len() == 1 && lines.is_none() {
+        let (handle, bytes) = read_verified_handle(env, &snap, &raw[0])?;
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "{}",
+            frame_handle_bytes(handle.kind, &bytes, None, max_bytes)
+        )
+        .map_err(io_err)?;
+        return Ok(ExitCode::Success);
+    }
+
+    let mut groups: Vec<Vec<String>> = Vec::with_capacity(raw.len());
+    let mut worst = ExitCode::Success;
+    for h in raw {
+        match read_verified_handle(env, &snap, h) {
+            Ok((handle, bytes)) => {
+                let mut g = vec![format!("# {h} len={}", bytes.len())];
+                g.extend(
+                    frame_handle_bytes(handle.kind, &bytes, None, max_bytes)
+                        .lines()
+                        .map(str::to_string),
+                );
+                groups.push(g);
+            }
+            Err(e) => {
+                if worst == ExitCode::Success || e.code == ExitCode::IntegrityFailure {
+                    worst = e.code;
+                }
+                // Only the error code and the agent-supplied handle are echoed.
+                let tag = error_tag(&e).to_string();
+                if is_canonical_handle(h) {
+                    groups.push(vec![format!("# {h}: {tag}")]);
+                } else {
+                    groups.push(vec![format!("# invalid handle: {tag}")]);
+                }
+            }
+        }
+    }
+    let mut out = io::stdout().lock();
+    write_groups_bounded(None, &groups, lines, Budget::FULL, &mut out)?;
+    Ok(worst)
 }
 
 fn view_claim(
@@ -665,65 +1700,6 @@ fn view_attestation(env: &LyseEnv, att_id: &str) -> Result<ExitCode, CliError> {
         }
     }
 
-    Ok(ExitCode::Success)
-}
-
-fn view_handle(env: &LyseEnv, raw_handle: &str, max_bytes: usize) -> Result<ExitCode, CliError> {
-    let handle: Handle = raw_handle
-        .parse()
-        .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: invalid handle: {e}")))?;
-    if handle.to_string() != raw_handle {
-        return Err(CliError::usage(
-            "E_INVALID_REQUEST: handle must be in canonical form",
-        ));
-    }
-
-    let snap = WorkspaceSnapshot::open(env)?;
-    let row = snap.lookup_handle(&handle)?.ok_or_else(|| {
-        CliError::not_found(format!("E_NOT_FOUND: handle {raw_handle} not found"))
-    })?;
-
-    if row.byte_len > MAX_HANDLE_READ_BYTES {
-        return Err(CliError::integrity(
-            "E_INTEGRITY_FAILURE: handle byte_len exceeds safety cap",
-        ));
-    }
-
-    let backing_path = if let Some(ref rel) = row.blob_rel
-        && !rel.is_empty()
-    {
-        resolve_safe_blob_path(&snap.ws_dir, rel)?
-    } else {
-        env.sample_path(&snap.slice_sha256)
-    };
-
-    let file = File::open(&backing_path).map_err(|_| {
-        CliError::integrity(format!(
-            "E_INTEGRITY_FAILURE: missing backing file {} for handle {raw_handle}",
-            backing_path.display()
-        ))
-    })?;
-
-    let mut raw = vec![0u8; row.byte_len as usize];
-    read_exact_at(&file, &mut raw, row.file_off)?;
-
-    // Verify handle content hash prefix matches raw bytes.
-    let digest = sha256(&raw);
-    if digest[..6] != handle.hash6 {
-        return Err(CliError::integrity(format!(
-            "E_INTEGRITY_FAILURE: handle {raw_handle} hash mismatch against backing bytes"
-        )));
-    }
-
-    let frame_kind = match handle.kind {
-        HandleKind::Str => FrameKind::Str,
-        HandleKind::Sym => FrameKind::Sym,
-    };
-    let framed = frame(frame_kind, &raw, max_bytes)
-        .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?;
-
-    let mut out = io::stdout().lock();
-    writeln!(out, "{}", framed.rendered).map_err(io_err)?;
     Ok(ExitCode::Success)
 }
 

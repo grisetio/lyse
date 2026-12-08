@@ -375,6 +375,164 @@ uint64_t cand_mix(uint64_t a, uint64_t b) {
     assert!(verdict.assumptions.windows(2).all(|w| w[0] < w[1]));
 }
 
+/// A candidate may use `uint64_t` without including `<stdint.h>`: the verifier
+/// prepends the freestanding headers. The default `uint64_t` domain
+/// (`0..=i64::MAX`, as a claim spec writes it) also covers the top half.
+#[test]
+fn equiv_candidate_without_includes_compiles_and_passes_on_full_u64_range() {
+    let target_src = r#"
+#include <stdint.h>
+uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }
+"#;
+    let cand_src = "uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }";
+    let size_t_src = "size_t add_xor(size_t a, size_t b) { bool c = a > SIZE_MAX - b; (void)c; return (a + b) ^ 0x33ULL; }";
+    for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let elf = build_elf(triple, "add_xor", target_src);
+        let (va, hash) = fn_va_and_hash(&elf, "add_xor");
+        for src in [cand_src, size_t_src] {
+            let req = VerifyRequest {
+                nonce: [0x3c; 32],
+                seed: [0x77; 32],
+                fn_id: FnId {
+                    binary_sha256: BinarySha256::digest(&elf),
+                    slice_id: SliceId::Thin,
+                    entry_va: va,
+                },
+                expected_fn_hash: hash,
+                mode: CheckMode::Equiv,
+                claim_value: ClaimValue::Impl(ImplClaimValue {
+                    source: src.to_string(),
+                    stub_spec: Vec::new(),
+                    input_domain: vec![
+                        u64_domain(0, 0, i64::MAX, vec![]),
+                        u64_domain(1, 0, i64::MAX, vec![]),
+                    ],
+                }),
+                min_block_coverage_bps: 9000,
+                max_cases: 256,
+            };
+            let verdict = run_verify_check(&test_config(), &elf, &req).unwrap();
+            assert_eq!(verdict.verdict, Verdict::Pass, "{triple}: {verdict:?}");
+            assert_eq!(verdict.cases_run, 256);
+            assert!(verdict.fail_feedback.is_none());
+        }
+    }
+}
+
+/// Distinguishes a candidate that diverges only above `i64::MAX`: before
+/// `U64` domains reached the top half, this claim passed.
+#[test]
+fn equiv_default_u64_domain_catches_top_half_divergence() {
+    let target_src = r#"
+#include <stdint.h>
+uint64_t half(uint64_t a) { return a >> 1; }
+"#;
+    // Signed shift: equal to `a >> 1` only while bit 63 is clear.
+    let cand_src = "uint64_t half(uint64_t a) { return (uint64_t)((int64_t)a >> 1); }";
+    let elf = build_elf("x86_64-unknown-linux-gnu", "half", target_src);
+    let (va, hash) = fn_va_and_hash(&elf, "half");
+    let req = VerifyRequest {
+        nonce: [0x4d; 32],
+        seed: [0x19; 32],
+        fn_id: FnId {
+            binary_sha256: BinarySha256::digest(&elf),
+            slice_id: SliceId::Thin,
+            entry_va: va,
+        },
+        expected_fn_hash: hash,
+        mode: CheckMode::Equiv,
+        claim_value: ClaimValue::Impl(ImplClaimValue {
+            source: cand_src.to_string(),
+            stub_spec: Vec::new(),
+            input_domain: vec![u64_domain(0, 0, i64::MAX, vec![])],
+        }),
+        min_block_coverage_bps: 9000,
+        max_cases: 64,
+    };
+    let verdict = run_verify_check(&test_config(), &elf, &req).unwrap();
+    assert_eq!(verdict.verdict, Verdict::Fail, "{verdict:?}");
+    assert_eq!(
+        verdict.fail_feedback.expect("feedback").observable,
+        ObservableKind::ReturnValue
+    );
+}
+
+/// A candidate clang rejects never ran: `Inconclusive(CompileError)`, no case,
+/// no feedback, and nothing of clang's diagnostics in the verdict. A missing
+/// clang is a verifier error, not a verdict on the claim.
+#[test]
+fn candidate_that_does_not_compile_is_inconclusive_and_leaks_no_diagnostics() {
+    let target_src = r#"
+#include <stdint.h>
+uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }
+"#;
+    // clang quotes the offending line and the undeclared name in its stderr.
+    const MARKER: &str = "lyse_leak_marker_c0ffee";
+    let broken = format!(
+        "uint64_t add_xor(uint64_t a, uint64_t b) {{ return (a + b) ^ {MARKER} \"0x33\" }}"
+    );
+    let elf = build_elf("x86_64-unknown-linux-gnu", "add_xor", target_src);
+    let (va, hash) = fn_va_and_hash(&elf, "add_xor");
+    let parsed = parse_target_slice(&elf, SliceId::Thin).unwrap();
+    let arch_abi = parsed.arch_abi.expect("arch_abi");
+    let cfg = test_config();
+
+    // The compiler itself does fail, and its stderr does name the marker.
+    let err = compile_candidate_object(&broken, arch_abi, cfg.clang_path.as_deref(), cfg.scratch_dir.as_deref())
+        .expect_err("syntax error must not compile");
+    let CompileError::CompileFailed(stderr) = &err else {
+        panic!("expected CompileFailed, got {err:?}");
+    };
+    assert!(stderr.contains(MARKER), "fixture must make clang quote the marker: {stderr}");
+
+    for mode in [CheckMode::Equiv, CheckMode::Bytes] {
+        let req = VerifyRequest {
+            nonce: [0x5e; 32],
+            seed: [0x6f; 32],
+            fn_id: FnId {
+                binary_sha256: BinarySha256::digest(&elf),
+                slice_id: SliceId::Thin,
+                entry_va: va,
+            },
+            expected_fn_hash: hash,
+            mode,
+            claim_value: ClaimValue::Impl(ImplClaimValue {
+                source: broken.clone(),
+                stub_spec: Vec::new(),
+                input_domain: vec![u64_domain(0, 0, 100, vec![]), u64_domain(1, 0, 100, vec![])],
+            }),
+            min_block_coverage_bps: 9000,
+            max_cases: 32,
+        };
+        let verdict = run_verify_check(&cfg, &elf, &req).unwrap();
+        assert_eq!(
+            verdict.verdict,
+            Verdict::Inconclusive(InconclusiveReason::CompileError),
+            "{mode:?}"
+        );
+        assert_eq!(verdict.cases_run, 0, "{mode:?}");
+        assert!(verdict.fail_feedback.is_none(), "{mode:?}");
+        let shown = format!("{verdict:?}");
+        for leak in [MARKER, "error:", "expected", "undeclared"] {
+            assert!(!shown.contains(leak), "{mode:?}: verdict leaks `{leak}`: {shown}");
+        }
+
+        // Without a clang there is no verdict at all.
+        let mut no_clang = test_config();
+        no_clang.clang_path = Some(PathBuf::from("/nonexistent/lyse-test/clang"));
+        let mut good = req.clone();
+        good.claim_value = ClaimValue::Impl(ImplClaimValue {
+            source: "uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }".into(),
+            stub_spec: Vec::new(),
+            input_domain: Vec::new(),
+        });
+        match run_verify_check(&no_clang, &elf, &good) {
+            Err(VerifyError::ProcessSpawn(_)) => {}
+            other => panic!("{mode:?}: expected ProcessSpawn, got {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn equiv_aarch64_pass_1024_cases() {
     let target_src = r#"
@@ -1448,12 +1606,16 @@ uint64_t clean_add(uint64_t x) { return x + 7ULL; }
             max_cases: 32,
         };
         match run_verify_check(&cfg, &elf, &req) {
-            Ok(v) => assert_eq!(
-                v.verdict,
-                Verdict::Fail,
-                "hostile candidate {name} must fail, got {:?}",
-                v.verdict
-            ),
+            Ok(v) => {
+                assert_eq!(
+                    v.verdict,
+                    Verdict::Inconclusive(InconclusiveReason::CompileError),
+                    "hostile candidate {name} must never run, got {:?}",
+                    v.verdict
+                );
+                assert_eq!(v.cases_run, 0);
+                assert!(v.fail_feedback.is_none());
+            }
             Err(VerifyError::InvalidClaim(_)) => {}
             Err(other) => panic!("unexpected error for hostile candidate {name}: {other}"),
         }
@@ -1581,7 +1743,7 @@ uint64_t target_dispatch(uint64_t x, uint64_t y) {
             &claim_val,
             cfg.clang_path.as_deref(),
             cfg.scratch_dir.as_deref(),
-        );
+        ).unwrap();
         let s = opt_summary.expect("summary present");
         assert!(s.used_objdiff, "expected objdiff-core on linked ELF for {triple}");
         assert_eq!(s.match_percent, 100.0, "linked ELF summary for {triple}: {s:?}");
@@ -1705,7 +1867,7 @@ uint64_t cand_fn(uint64_t x, uint64_t y) {
             },
             cfg.clang_path.as_deref(),
             cfg.scratch_dir.as_deref(),
-        );
+        ).unwrap();
         let summary = opt_summary.expect("summary present");
         assert!(summary.used_objdiff, "expected objdiff-core for {triple}");
         assert!(
@@ -1838,7 +2000,7 @@ uint64_t coff_cand_work(uint64_t x, uint64_t y) {
         },
         cfg.clang_path.as_deref(),
         cfg.scratch_dir.as_deref(),
-    );
+    ).unwrap();
     assert!(sum_unsup.is_none());
     assert_eq!(v_unsup.verdict, Verdict::Unsupported);
     assert_eq!(v_unsup.assumptions, vec![AssumptionCode::ConstOnly]);
@@ -1898,7 +2060,7 @@ uint64_t macho_mix(uint64_t x, uint64_t y) {
         },
         cfg.clang_path.as_deref(),
         cfg.scratch_dir.as_deref(),
-    );
+    ).unwrap();
     let s_pass = s_pass.expect("Mach-O pass summary");
     assert!(!s_pass.used_objdiff);
     assert_eq!(s_pass.match_percent, 100.0);
@@ -1919,7 +2081,7 @@ uint64_t macho_mix(uint64_t x, uint64_t y) {
         },
         cfg.clang_path.as_deref(),
         cfg.scratch_dir.as_deref(),
-    );
+    ).unwrap();
     let s_fail = s_fail.expect("Mach-O fail summary");
     assert!(!s_fail.used_objdiff);
     assert!(s_fail.match_percent < 100.0);

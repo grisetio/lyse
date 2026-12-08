@@ -196,6 +196,45 @@ fn compare_traces(target: &CaseTrace, cand: &CaseTrace) -> CaseOutcome {
     CaseOutcome::Matched
 }
 
+/// The inclusive `u64` range of a `U64` parameter whose upper bound is beyond
+/// `i64::MAX`, or `None` for every other domain.
+///
+/// The domain fields are `i64`, so no bound above `i64::MAX` can be written. A
+/// `U64` domain whose `max_val` is `i64::MAX` (the default a claim spec writes
+/// for `uint64_t`, `size_t` and `uintptr_t`) or negative therefore means "no
+/// upper bound": it covers `u64::MAX`, `1 << 63` and the whole top half, where
+/// sign and carry bugs live.
+fn u64_wide_bounds(dom: &InputParamDomain) -> Option<(u64, u64)> {
+    if dom.param_type != DomainParamType::U64 || (dom.max_val != i64::MAX && dom.max_val >= 0) {
+        return None;
+    }
+    Some((dom.min_val.max(0) as u64, u64::MAX))
+}
+
+/// Boundary values of a [`u64_wide_bounds`] domain, as bit patterns.
+fn u64_wide_boundary_values(dom: &InputParamDomain, lo: u64, hi: u64) -> Vec<u64> {
+    const SIGN: u64 = 1 << 63;
+    let mut vals = vec![lo, lo.saturating_add(1), hi - 1, hi, SIGN - 1, SIGN, SIGN + 1];
+    // Negative classic boundaries are the top of the range (`-1` is `u64::MAX`).
+    vals.extend(CLASSIC_INT_BOUNDARIES.iter().map(|&c| c as u64));
+    // A declared `-1` on a `uint64_t` means `u64::MAX`, the same bit pattern.
+    vals.extend(dom.boundary_values.iter().map(|&bv| bv as u64));
+    vals.retain(|v| (lo..=hi).contains(v));
+    vals.sort_unstable();
+    vals.dedup();
+    vals
+}
+
+/// Bit-width log-uniform, uniform and boundary sampling over `lo..=hi`.
+fn u64_wide_strategy(dom: &InputParamDomain, lo: u64, hi: u64) -> BoxedStrategy<u64> {
+    let log_uniform = Union::new(log_uniform_u64_buckets(hi - lo, true))
+        .prop_map(move |d| lo + d)
+        .boxed();
+    let uniform = (lo..=hi).boxed();
+    let boundaries = proptest::sample::select(u64_wide_boundary_values(dom, lo, hi)).boxed();
+    Union::new_weighted(vec![(5, log_uniform), (4, uniform), (1, boundaries)]).boxed()
+}
+
 fn int_domain_bounds(dom: &InputParamDomain) -> (i64, i64) {
     let (type_min, type_max) = match dom.param_type {
         DomainParamType::U8 => (0, u8::MAX as i64),
@@ -306,6 +345,11 @@ fn strategy_for_param(dom: &InputParamDomain) -> BoxedStrategy<ConcreteParam> {
         | DomainParamType::I32
         | DomainParamType::U64
         | DomainParamType::I64 => {
+            if let Some((lo, hi)) = u64_wide_bounds(dom) {
+                return u64_wide_strategy(dom, lo, hi)
+                    .prop_map(ConcreteParam::Int)
+                    .boxed();
+            }
             let (lo, hi) = int_domain_bounds(dom);
             if lo == hi {
                 return Just(ConcreteParam::Int(lo as u64)).boxed();
@@ -343,6 +387,9 @@ fn default_param_value(dom: &InputParamDomain) -> ConcreteParam {
             ConcreteParam::Buf(Some(vec![0u8; len]))
         }
         _ => {
+            if let Some((lo, _)) = u64_wide_bounds(dom) {
+                return ConcreteParam::Int(lo);
+            }
             let (lo, hi) = int_domain_bounds(dom);
             let v = if lo <= 0 && hi >= 0 { 0 } else { lo };
             ConcreteParam::Int(v as u64)
@@ -372,8 +419,16 @@ fn boundary_values_for_param(dom: &InputParamDomain) -> Vec<ConcreteParam> {
             }
         }
         _ => {
-            for v in int_boundary_values(dom) {
-                out.push(ConcreteParam::Int(v as u64));
+            if let Some((lo, hi)) = u64_wide_bounds(dom) {
+                out.extend(
+                    u64_wide_boundary_values(dom, lo, hi)
+                        .into_iter()
+                        .map(ConcreteParam::Int),
+                );
+            } else {
+                for v in int_boundary_values(dom) {
+                    out.push(ConcreteParam::Int(v as u64));
+                }
             }
         }
     }
@@ -735,7 +790,10 @@ fn record_inconclusive(
         InconclusiveReason::FpSimd => *fp_simd_insns += 1,
         InconclusiveReason::UnstubbedCall => *unstubbed_calls += 1,
         InconclusiveReason::BudgetExhausted => *budget_exhausted = true,
-        InconclusiveReason::LowCoverage | InconclusiveReason::FnHashMismatch => {}
+        InconclusiveReason::LowCoverage
+        | InconclusiveReason::FnHashMismatch
+        | InconclusiveReason::CompileError
+        | InconclusiveReason::RelocError => {}
     }
 }
 
@@ -798,6 +856,48 @@ mod tests {
         for expected in [i64::MIN, i64::MIN + 1, -100, -2, -1, 0, 1, 2, i64::MAX - 1, i64::MAX] {
             assert!(ivals.contains(&expected), "missing signed boundary {expected}");
         }
+    }
+
+    #[test]
+    fn default_u64_domain_reaches_the_top_half() {
+        const SIGN: u64 = 1 << 63;
+        for (min, max) in [(0, i64::MAX), (0, -1), (5, i64::MAX)] {
+            let dom = u64_dom(0, min, max, vec![-1, 42]);
+            assert_eq!(u64_wide_bounds(&dom), Some((min as u64, u64::MAX)));
+            let vals: Vec<u64> = boundary_values_for_param(&dom)
+                .into_iter()
+                .map(|p| match p {
+                    ConcreteParam::Int(v) => v,
+                    ConcreteParam::Buf(_) => panic!("integer domain gave a buffer"),
+                })
+                .collect();
+            for expected in [min as u64, 42, 0xffff_ffff, SIGN - 1, SIGN, SIGN + 1, u64::MAX - 1, u64::MAX] {
+                assert!(vals.contains(&expected), "{min}..{max}: missing 0x{expected:x}");
+            }
+            assert!(vals.iter().all(|&v| v >= min as u64));
+            assert!(vals.windows(2).all(|w| w[0] < w[1]));
+
+            // Random sampling also reaches the top half, not only the boundaries.
+            let mut runner = proptest::test_runner::TestRunner::deterministic();
+            let strat = strategy_for_param(&dom);
+            let high = (0..512)
+                .filter(|_| {
+                    let ConcreteParam::Int(v) = strat.new_tree(&mut runner).unwrap().current() else {
+                        panic!("integer domain gave a buffer");
+                    };
+                    v > i64::MAX as u64
+                })
+                .count();
+            assert!(high > 64, "{min}..{max}: only {high}/512 samples above i64::MAX");
+        }
+
+        // A bounded `U64` domain and other integer types keep their own ranges.
+        assert_eq!(u64_wide_bounds(&u64_dom(0, 0, 1 << 40, vec![])), None);
+        let i64_dom = InputParamDomain {
+            param_type: DomainParamType::I64,
+            ..u64_dom(0, i64::MIN, i64::MAX, vec![])
+        };
+        assert_eq!(u64_wide_bounds(&i64_dom), None);
     }
 
     #[test]

@@ -484,7 +484,7 @@ pub fn calibrate_zero_tool_control(driver: Driver, budget: &Budget, run_dir: &Pa
         Driver::Claude => {
             let mut cmd =
                 build_claude_command(&empty_manifest, budget, run_dir, Some(probe), Some(1), true);
-            let cap = run_capture_pg(&mut cmd, None, Duration::from_secs(90))?;
+            let cap = run_capture_pg(&mut cmd, None, Duration::from_secs(90), None)?;
             let parsed = parse_claude_stream(&String::from_utf8_lossy(&cap.stdout));
             Ok(parsed
                 .first_turn_input_total
@@ -492,7 +492,12 @@ pub fn calibrate_zero_tool_control(driver: Driver, budget: &Budget, run_dir: &Pa
         }
         Driver::Codex => {
             let mut cmd = build_codex_command(&empty_manifest, budget, run_dir, true)?;
-            let cap = run_capture_pg(&mut cmd, Some(probe.as_bytes()), Duration::from_secs(90))?;
+            let cap = run_capture_pg(
+                &mut cmd,
+                Some(probe.as_bytes()),
+                Duration::from_secs(90),
+                None,
+            )?;
             let parsed = parse_codex_stream(&String::from_utf8_lossy(&cap.stdout));
             Ok(parsed
                 .first_turn_input_total
@@ -528,7 +533,7 @@ pub fn calibrate_arm(
         Driver::Claude => {
             let mut cmd =
                 build_claude_command(manifest, budget, run_dir, Some(probe), Some(1), false);
-            let cap = run_capture_pg(&mut cmd, None, Duration::from_secs(120))?;
+            let cap = run_capture_pg(&mut cmd, None, Duration::from_secs(120), None)?;
             let parsed = parse_claude_stream(&String::from_utf8_lossy(&cap.stdout));
             let arm_input = parsed
                 .first_turn_input_total
@@ -550,7 +555,12 @@ pub fn calibrate_arm(
         }
         Driver::Codex => {
             let mut cmd = build_codex_command(manifest, budget, run_dir, false)?;
-            let cap = run_capture_pg(&mut cmd, Some(probe.as_bytes()), Duration::from_secs(120))?;
+            let cap = run_capture_pg(
+                &mut cmd,
+                Some(probe.as_bytes()),
+                Duration::from_secs(120),
+                None,
+            )?;
             let parsed = parse_codex_stream(&String::from_utf8_lossy(&cap.stdout));
             let arm_input = parsed
                 .first_turn_input_total
@@ -587,6 +597,8 @@ pub fn calibrate_arm(
 }
 
 /// Execute one driver attempt with hard `budget.wall_ms` process-group kill.
+/// `on_spawn` receives the PID of a spawned `claude` / `codex` CLI.
+#[allow(clippy::too_many_arguments)]
 pub fn run_driver(
     driver: Driver,
     manifest: &ArmManifest,
@@ -595,13 +607,14 @@ pub fn run_driver(
     task_id: &str,
     seed: u32,
     replay_dir: Option<&Path>,
+    on_spawn: Option<&(dyn Fn(u32) + Sync)>,
 ) -> Result<DriverRun> {
     let wall = Duration::from_millis(budget.wall_ms.max(100));
     match driver {
         Driver::Claude => {
             let mut cmd = build_claude_command(manifest, budget, run_dir, None, None, false);
             let t0 = Instant::now();
-            let cap = run_capture_pg(&mut cmd, None, wall)?;
+            let cap = run_capture_pg(&mut cmd, None, wall, on_spawn)?;
             let task_ms = t0.elapsed().as_millis() as u64;
             let raw_stream = String::from_utf8_lossy(&cap.stdout).into_owned();
             let parsed = parse_claude_stream(&raw_stream);
@@ -621,7 +634,7 @@ pub fn run_driver(
         Driver::Codex => {
             let mut cmd = build_codex_command(manifest, budget, run_dir, false)?;
             let t0 = Instant::now();
-            let cap = run_capture_pg(&mut cmd, Some(manifest.prompt.as_bytes()), wall)?;
+            let cap = run_capture_pg(&mut cmd, Some(manifest.prompt.as_bytes()), wall, on_spawn)?;
             let task_ms = t0.elapsed().as_millis() as u64;
             let raw_stream = String::from_utf8_lossy(&cap.stdout).into_owned();
             let parsed = parse_codex_stream(&raw_stream);

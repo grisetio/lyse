@@ -4,14 +4,16 @@
 //! `lyse claim transfer --from <slice> [--to <slice>] [--dry-run]`
 //! (§3.4, §4.3, §4.4, INV-CLM-1, INV-ID-4).
 
+use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 
 use lexopt::prelude::*;
+use lyse_proto::attest::CheckMode;
 use lyse_proto::claim::{
-    ClaimKind, ClaimValue, ImplClaimValue, NoteClaimValue, NoteTag, claim_idempotency_key,
-    parse_and_validate_const,
+    ClaimKind, ClaimValue, ImplClaimValue, MAX_IMPL_SOURCE_BYTES, NoteClaimValue, NoteTag,
+    claim_idempotency_key, parse_and_validate_const,
 };
 use lyse_proto::exit_code::ExitCode;
 use lyse_proto::id::{BinarySha256, FnId, JobState, SliceId};
@@ -19,9 +21,13 @@ use lyse_proto::wire::{
     DaemonRequest, DaemonResponse, TransferClaimsDaemonResponse, TransferClaimsResponse,
 };
 
-use crate::cmds::{parse_claim_id_u64, parse_hex_va, parse_timeout_secs};
+use crate::cmds::check::run_check_for_claim;
+use crate::cmds::claim_spec;
+use crate::cmds::{
+    flag_value, parse_claim_id_u64, parse_timeout_secs, parse_u64_any, print_verb_help,
+};
 use crate::daemon::{DEFAULT_WAIT_TIMEOUT_SECS, send_request, send_transfer_claims, wait_for_job};
-use crate::db::WorkspaceSnapshot;
+use crate::db::{WorkspaceSnapshot, load_app_fn_hashes, open_immutable_ro};
 use crate::env::LyseEnv;
 use crate::error::CliError;
 
@@ -38,6 +44,9 @@ pub fn execute(
     let mut base_rev_set = false;
     let mut note_tag: Option<NoteTag> = None;
     let mut impl_file: Option<PathBuf> = None;
+    let mut domain_spec: Option<String> = None;
+    let mut stub_specs: Vec<String> = Vec::new();
+    let mut check_mode: Option<CheckMode> = None;
     let mut wait = false;
     let mut timeout_secs: Option<u32> = None;
     let mut positional: Vec<String> = Vec::new();
@@ -100,12 +109,28 @@ pub fn execute(
                     .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?;
                 note_tag = Some(parse_note_tag(&v)?);
             }
-            Long("file") => {
+            Long("file") | Long("src") => {
                 let v = parser
                     .value()
                     .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?;
+                if impl_file.is_some() {
+                    return Err(CliError::usage(
+                        "E_INVALID_REQUEST: give the impl source once (--file or --src)",
+                    ));
+                }
                 impl_file = Some(PathBuf::from(v));
             }
+            Long("domain") => domain_spec = Some(flag_value(parser)?),
+            Long("stub") => stub_specs.push(flag_value(parser)?),
+            Long("check") => {
+                let v = flag_value(parser)?;
+                check_mode = Some(v.parse::<CheckMode>().map_err(|_| {
+                    CliError::usage(format!(
+                        "E_INVALID_REQUEST: invalid --check '{v}' (expected 'bytes' or 'equiv')"
+                    ))
+                })?);
+            }
+            Short('h') | Long("help") => return print_verb_help(USAGE),
             Long("wait") => wait = true,
             Long("timeout") => {
                 let v = parser
@@ -144,6 +169,9 @@ pub fn execute(
             || base_rev_set
             || note_tag.is_some()
             || impl_file.is_some()
+            || domain_spec.is_some()
+            || !stub_specs.is_empty()
+            || check_mode.is_some()
             || wait
             || timeout_secs.is_some()
         {
@@ -160,8 +188,8 @@ pub fn execute(
             ws_override: Some(from_prefix),
             ..env.clone()
         };
-        let (src_slice, _) = src_env.resolve_workspace()?;
-        let (dst_slice, _) = if let Some(to_prefix) = to_slice {
+        let (src_slice, src_dir) = src_env.resolve_workspace()?;
+        let (dst_slice, dst_dir) = if let Some(to_prefix) = to_slice {
             let dst_env = LyseEnv {
                 ws_override: Some(to_prefix),
                 ..env.clone()
@@ -186,6 +214,9 @@ pub fn execute(
                 }
                 let mut out = io::stdout().lock();
                 render_transfer_summary(&summary, &mut out)?;
+                for line in transfer_diff_lines(&src_dir, &dst_dir) {
+                    writeln!(out, "{line}").map_err(io_err)?;
+                }
                 out.flush().map_err(io_err)?;
                 Ok(ExitCode::Success)
             }
@@ -206,8 +237,17 @@ pub fn execute(
         ));
     }
 
+    // `--check` submits, waits for the claim id, then runs the check (INV-AUTH-1..2:
+    // the check request carries only the claim id and mode).
+    let wait = wait || check_mode.is_some();
+
     // Retract path: `lyse claim --retract <claim_id>`
     if let Some(claim_id) = retract_id {
+        if check_mode.is_some() || domain_spec.is_some() || !stub_specs.is_empty() {
+            return Err(CliError::usage(
+                "E_INVALID_REQUEST: --check, --domain, and --stub do not apply to --retract",
+            ));
+        }
         if !positional.is_empty() {
             return Err(CliError::usage(
                 "E_INVALID_REQUEST: --retract does not accept positional claim arguments",
@@ -218,14 +258,27 @@ pub fn execute(
             slice_sha256,
             claim_id,
         };
-        return dispatch_claim_request(&env, &req, wait, timeout_secs);
+        return dispatch_claim_request(&env, &req, wait, timeout_secs, None);
     }
 
     if positional.len() < 2 {
+        return Err(CliError::usage(format!("E_INVALID_REQUEST: {USAGE}")));
+    }
+
+    if positional[0] != "impl"
+        && (domain_spec.is_some() || !stub_specs.is_empty() || impl_file.is_some())
+    {
         return Err(CliError::usage(
-            "E_INVALID_REQUEST: usage: lyse claim <name|sig|type|const|impl|note> <0xVA> <value> [--tag <tag>] [--file <path>] [--propose-human] [--base-rev <n>] [--wait] [--timeout <s>]",
+            "E_INVALID_REQUEST: --domain, --stub, --file, and --src apply only to `lyse claim impl`",
         ));
     }
+    let submit = Submit {
+        base_rev,
+        propose_human,
+        wait,
+        timeout_secs,
+        check_mode,
+    };
 
     let kind: ClaimKind = positional[0].parse().map_err(|_| {
         CliError::usage(format!(
@@ -242,7 +295,7 @@ pub fn execute(
                     "E_INVALID_REQUEST: usage: lyse claim name <0xVA> <ident>",
                 ));
             }
-            let va = parse_hex_va(&positional[1])?;
+            let va = parse_u64_any(&positional[1])?;
             (va, ClaimValue::Name(positional[2].clone()))
         }
         ClaimKind::Sig => {
@@ -251,7 +304,7 @@ pub fn execute(
                     "E_INVALID_REQUEST: usage: lyse claim sig <0xVA> '<C prototype>'",
                 ));
             }
-            let va = parse_hex_va(&positional[1])?;
+            let va = parse_u64_any(&positional[1])?;
             (va, ClaimValue::Sig(positional[2].clone()))
         }
         ClaimKind::Type => {
@@ -260,7 +313,7 @@ pub fn execute(
                     "E_INVALID_REQUEST: usage: lyse claim type <0xVA> '<struct|union|enum ...>'",
                 ));
             }
-            let va = parse_hex_va(&positional[1])?;
+            let va = parse_u64_any(&positional[1])?;
             (va, ClaimValue::Type(positional[2].clone()))
         }
         ClaimKind::Const => {
@@ -270,17 +323,9 @@ pub fn execute(
             let (va, const_str) = if positional.len() == 2 && positional[1].contains(':') {
                 let parsed = parse_and_validate_const(&positional[1])
                     .map_err(|e| CliError::usage(format!("E_VALIDATION_FAILED: {e}")))?;
-                return finish_claim_submit(
-                    &env,
-                    parsed.va,
-                    ClaimValue::Const(parsed),
-                    base_rev,
-                    propose_human,
-                    wait,
-                    timeout_secs,
-                );
+                return finish_claim_submit(&env, parsed.va, ClaimValue::Const(parsed), &submit);
             } else if positional.len() == 3 {
-                let va = parse_hex_va(&positional[1])?;
+                let va = parse_u64_any(&positional[1])?;
                 let spec = if positional[2].starts_with("0x") {
                     positional[2].clone()
                 } else {
@@ -297,35 +342,30 @@ pub fn execute(
             (va, ClaimValue::Const(parsed))
         }
         ClaimKind::Impl => {
-            let va = parse_hex_va(&positional[1])?;
-            let source = if let Some(ref path) = impl_file {
-                fs::read_to_string(path).map_err(|e| {
-                    if e.kind() == io::ErrorKind::NotFound {
-                        CliError::not_found(format!(
-                            "E_NOT_FOUND: impl source file {} not found",
-                            path.display()
-                        ))
-                    } else {
-                        CliError::usage(format!(
-                            "E_INVALID_REQUEST: cannot read impl source {}: {}",
-                            path.display(),
-                            e.kind()
-                        ))
-                    }
-                })?
-            } else if positional.len() == 3 {
-                positional[2].clone()
-            } else {
-                return Err(CliError::usage(
-                    "E_INVALID_REQUEST: usage: lyse claim impl <0xVA> (<source> | --file <path>)",
-                ));
+            let va = parse_u64_any(&positional[1])?;
+            let source = match (&impl_file, positional.len()) {
+                (Some(path), 2) => read_impl_source(path)?,
+                (None, 3) => positional[2].clone(),
+                _ => {
+                    return Err(CliError::usage(
+                        "E_INVALID_REQUEST: usage: lyse claim impl <0xVA> (<source> | --file <path|-> | --src <path|->) [--domain <spec>] [--stub <spec>]...",
+                    ));
+                }
             };
+            let input_domain = match domain_spec {
+                Some(ref spec) => claim_spec::parse_domain_spec(spec)?,
+                None => claim_spec::infer_domain_from_c(&source)?,
+            };
+            let stub_spec = stub_specs
+                .iter()
+                .map(|s| claim_spec::parse_stub_spec(s))
+                .collect::<Result<Vec<_>, _>>()?;
             (
                 va,
                 ClaimValue::Impl(ImplClaimValue {
                     source,
-                    stub_spec: Vec::new(),
-                    input_domain: Vec::new(),
+                    stub_spec,
+                    input_domain,
                 }),
             )
         }
@@ -335,7 +375,7 @@ pub fn execute(
                     "E_INVALID_REQUEST: usage: lyse claim note <0xVA> [--tag <tag>] '<text>'",
                 ));
             }
-            let va = parse_hex_va(&positional[1])?;
+            let va = parse_u64_any(&positional[1])?;
             let (tag, text) = if let Some(t) = note_tag {
                 (t, positional[2].clone())
             } else if let Some((prefix, rest)) = positional[2].split_once(':')
@@ -354,26 +394,53 @@ pub fn execute(
         .validate()
         .map_err(|e| CliError::usage(format!("E_VALIDATION_FAILED: {e}")))?;
 
-    finish_claim_submit(
-        &env,
-        entry_va,
-        claim_value,
-        base_rev,
-        propose_human,
-        wait,
-        timeout_secs,
-    )
+    finish_claim_submit(&env, entry_va, claim_value, &submit)
+}
+
+/// Submission options shared by every claim kind.
+struct Submit {
+    base_rev: u64,
+    propose_human: bool,
+    wait: bool,
+    timeout_secs: Option<u32>,
+    check_mode: Option<CheckMode>,
+}
+
+/// Read `impl` source from a file or, for `-`, from stdin (capped one byte past the
+/// limit so oversize input fails validation instead of being truncated silently).
+fn read_impl_source(path: &Path) -> Result<String, CliError> {
+    let cap = (MAX_IMPL_SOURCE_BYTES + 1) as u64;
+    let mut buf = Vec::new();
+    let res = if path == Path::new("-") {
+        io::stdin().lock().take(cap).read_to_end(&mut buf)
+    } else {
+        fs::File::open(path).and_then(|f| f.take(cap).read_to_end(&mut buf))
+    };
+    res.map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            CliError::not_found(format!(
+                "E_NOT_FOUND: impl source file {} not found",
+                path.display()
+            ))
+        } else {
+            CliError::usage(format!(
+                "E_INVALID_REQUEST: cannot read impl source {}: {}",
+                path.display(),
+                e.kind()
+            ))
+        }
+    })?;
+    String::from_utf8(buf)
+        .map_err(|_| CliError::usage("E_VALIDATION_FAILED: impl source is not UTF-8"))
 }
 
 fn finish_claim_submit(
     env: &LyseEnv,
     entry_va: u64,
     value: ClaimValue,
-    base_rev: u64,
-    propose_human: bool,
-    wait: bool,
-    timeout_secs: Option<u32>,
+    submit: &Submit,
 ) -> Result<ExitCode, CliError> {
+    let base_rev = submit.base_rev;
     let snap = WorkspaceSnapshot::open(env)?;
     let binary_sha256 = snap
         .lookup_meta("binary_sha256")?
@@ -397,42 +464,72 @@ fn finish_claim_submit(
         base_rev,
         idempotency_key,
         value,
-        propose_human,
+        propose_human: submit.propose_human,
     };
-    dispatch_claim_request(env, &req, wait, timeout_secs)
+    dispatch_claim_request(
+        env,
+        &req,
+        submit.wait,
+        submit.timeout_secs,
+        submit.check_mode,
+    )
 }
 
+/// Send a claim request. Without `wait`, print the job ID. With `wait`, print
+/// `claim@<id>` from the finished job and, for `--check`, run the check on it.
 fn dispatch_claim_request(
     env: &LyseEnv,
     req: &DaemonRequest,
     wait: bool,
     timeout_secs: Option<u32>,
+    check_mode: Option<CheckMode>,
 ) -> Result<ExitCode, CliError> {
     let sock = env.daemon_sock();
     let resp = send_request(&sock, req)?;
-    let mut out = io::stdout().lock();
 
     match resp {
         DaemonResponse::JobAccepted { job_id, .. } => {
-            writeln!(out, "{job_id}").map_err(io_err)?;
-            if wait {
-                let t = timeout_secs.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS);
-                let terminal = wait_for_job(&sock, job_id, t)?;
-                match terminal.state {
-                    JobState::Done => Ok(ExitCode::Success),
-                    JobState::Failed | JobState::Canceled => {
-                        if let Some(err) = terminal.error {
-                            Err(CliError::job_failed(format!("job {job_id} failed: {err}")))
-                        } else {
-                            Err(CliError::job_failed(format!("job {job_id} failed")))
-                        }
+            if !wait {
+                writeln!(io::stdout().lock(), "{job_id}").map_err(io_err)?;
+                let _ = writeln!(
+                    io::stderr(),
+                    "# queued {job_id}; pass --wait to print claim@<id>"
+                );
+                return Ok(ExitCode::Success);
+            }
+            let t = timeout_secs.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS);
+            let terminal = wait_for_job(&sock, job_id, t)?;
+            match terminal.state {
+                JobState::Done => {
+                    let Some(claim_id) = terminal.result_id else {
+                        writeln!(io::stdout().lock(), "{job_id}").map_err(io_err)?;
+                        return match check_mode {
+                            Some(_) => Err(CliError::internal(format!(
+                                "E_INTERNAL: job {job_id} finished without a claim id"
+                            ))),
+                            None => Ok(ExitCode::Success),
+                        };
+                    };
+                    {
+                        let mut out = io::stdout().lock();
+                        writeln!(out, "claim@{claim_id}").map_err(io_err)?;
+                        out.flush().map_err(io_err)?;
                     }
-                    _ => Err(CliError::internal(
-                        "E_INTERNAL: non-terminal state after wait",
-                    )),
+                    match check_mode {
+                        Some(mode) => run_check_for_claim(env, claim_id, mode, true, timeout_secs),
+                        None => Ok(ExitCode::Success),
+                    }
                 }
-            } else {
-                Ok(ExitCode::Success)
+                JobState::Failed | JobState::Canceled => {
+                    if let Some(err) = terminal.error {
+                        Err(CliError::job_failed(format!("job {job_id} failed: {err}")))
+                    } else {
+                        Err(CliError::job_failed(format!("job {job_id} failed")))
+                    }
+                }
+                _ => Err(CliError::internal(
+                    "E_INTERNAL: non-terminal state after wait",
+                )),
             }
         }
         DaemonResponse::Unsupported { reasons } => {
@@ -503,6 +600,80 @@ fn render_transfer_summary<W: Write>(
     Ok(())
 }
 
+/// Maximum per-function diff lines printed after `lyse claim transfer`.
+const MAX_DIFF_LINES: usize = 64;
+
+/// Compare application functions of two workspaces by `fn_content_hash`.
+///
+/// `matched` pairs a hash that is unique in both slices; `changed` lists destination
+/// functions whose hash does not occur in the source. Only VAs and counts are printed
+/// (INV-RED-5). Returns nothing when either `facts.db` is unavailable.
+fn transfer_diff_lines(src_dir: &Path, dst_dir: &Path) -> Vec<String> {
+    let (Ok(src), Ok(dst)) = (
+        open_immutable_ro(&src_dir.join("facts.db")),
+        open_immutable_ro(&dst_dir.join("facts.db")),
+    ) else {
+        return Vec::new();
+    };
+    diff_fn_hashes(&load_app_fn_hashes(&src), &load_app_fn_hashes(&dst))
+}
+
+fn diff_fn_hashes(src: &[(u64, String)], dst: &[(u64, String)]) -> Vec<String> {
+    let mut src_by_hash: HashMap<&str, Vec<u64>> = HashMap::new();
+    for (va, h) in src {
+        src_by_hash.entry(h.as_str()).or_default().push(*va);
+    }
+    let mut dst_by_hash: HashMap<&str, Vec<u64>> = HashMap::new();
+    for (va, h) in dst {
+        dst_by_hash.entry(h.as_str()).or_default().push(*va);
+    }
+
+    let mut matched: Vec<(u64, u64)> = Vec::new();
+    let mut changed: Vec<u64> = Vec::new();
+    for (va, h) in dst {
+        match (src_by_hash.get(h.as_str()), dst_by_hash.get(h.as_str())) {
+            (None, _) => changed.push(*va),
+            (Some(s), Some(d)) if s.len() == 1 && d.len() == 1 => matched.push((s[0], *va)),
+            _ => {}
+        }
+    }
+
+    let mut lines = vec![format!(
+        "diff: matched={} changed={} src_fns={} dst_fns={}",
+        matched.len(),
+        changed.len(),
+        src.len(),
+        dst.len()
+    )];
+    let total = changed.len() + matched.len();
+    lines.extend(
+        changed
+            .iter()
+            .map(|va| format!("changed dst=0x{va:x}"))
+            .chain(
+                matched
+                    .iter()
+                    .map(|(s, d)| format!("matched src=0x{s:x} -> dst=0x{d:x}")),
+            )
+            .take(MAX_DIFF_LINES),
+    );
+    if total > MAX_DIFF_LINES {
+        lines.push(format!(
+            "# diff: {} more lines not shown",
+            total - MAX_DIFF_LINES
+        ));
+    }
+    lines
+}
+
+const USAGE: &str = "\
+usage: lyse claim <name|sig|type|const|impl|note> <VA> <value> [--tag <tag>] [--propose-human] [--base-rev <n>] [--wait] [--timeout <s>] [--check bytes|equiv]
+       lyse claim impl <VA> (<source> | --file <path|-> | --src <path|->) [--domain <spec>] [--stub <spec>]... [--wait] [--check bytes|equiv]
+       lyse claim --retract <claim_id> [--wait]
+       lyse claim transfer --from <slice> [--to <slice>] [--dry-run]
+  --domain: u64,ptr_const:0..64,ptr_mut:0..256:null (default: inferred from the C signature)
+  --stub:   0x401000:2:const(0) | malloc:1:hash | <target>:<arity>:arg(N)|trap[:name]";
+
 #[cfg(test)]
 mod transfer_tests {
     use super::*;
@@ -535,6 +706,36 @@ mod transfer_tests {
         assert!(text.contains("dry_run=1 matched_fns=2 transferred=3"));
         assert!(text.contains("downgraded_verified=1 downgraded_human=1"));
         assert!(text.contains("# lyse claim transfer max_tier=evidenced attestations_copied=0\n"));
+    }
+
+    #[test]
+    fn diff_reports_changed_then_matched_hashes() {
+        let src = vec![
+            (0x1000, "aa".to_string()),
+            (0x2000, "bb".to_string()),
+            (0x3000, "dup".to_string()),
+            (0x3100, "dup".to_string()),
+        ];
+        let dst = vec![
+            (0x1010, "aa".to_string()),
+            (0x2000, "cc".to_string()),
+            (0x3000, "dup".to_string()),
+        ];
+        let lines = diff_fn_hashes(&src, &dst);
+        assert_eq!(
+            lines,
+            vec![
+                "diff: matched=1 changed=1 src_fns=4 dst_fns=3".to_string(),
+                "changed dst=0x2000".to_string(),
+                "matched src=0x1000 -> dst=0x1010".to_string(),
+            ]
+        );
+
+        let many_src: Vec<(u64, String)> = Vec::new();
+        let many_dst: Vec<(u64, String)> = (0..100).map(|i| (i, format!("h{i}"))).collect();
+        let lines = diff_fn_hashes(&many_src, &many_dst);
+        assert_eq!(lines.len(), 1 + MAX_DIFF_LINES + 1);
+        assert_eq!(lines.last().unwrap(), "# diff: 36 more lines not shown");
     }
 
     #[test]

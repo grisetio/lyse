@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use lyse_guest::config::{Config, Launch, WorkerCmd, WorkerKind, Zone};
 use lyse_guest::reap::{self, Exit};
 use lyse_guest::supervisor::Supervisor;
-use lyse_proto::caps::TargetFormatIsa;
-use lyse_proto::id::BinarySha256;
+use lyse_proto::id::SliceSha256;
+use lyse_proto::manifest::RenderEngine;
 use lyse_proto::wire::{ErrorCode, TypedError, WireCodec, WorkerRequest, WorkerResponse};
 
 fn gone(pid: i32) -> bool {
@@ -89,25 +89,26 @@ fn global_reaper_reaps_everything_and_reports_workers() {
         wait_gone(s.trim().parse().unwrap());
     }
 
-    // Workers through the supervisor: success, failure, and timeout.
+    // One-shot workers through the supervisor: success, failure, and timeout.
     let tmp = std::env::temp_dir().join(format!("lg-reap-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
-    let resp = WorkerResponse::SliceTable {
-        format: TargetFormatIsa::ElfAarch64,
-        slices: vec![],
+    let resp = WorkerResponse::DecompileResult {
+        entry_va: 0x1000,
+        engine: RenderEngine::Ghidra,
+        tokens: vec![],
     };
     let resp_path = tmp.join("resp.bin");
     std::fs::write(&resp_path, resp.encode_frame().unwrap()).unwrap();
-    let req = WorkerRequest::SliceScan {
-        binary_sha256: BinarySha256::digest(b"b"),
-        file_size: 1,
+    let req = WorkerRequest::DecompileT3 {
+        slice_sha256: SliceSha256::digest(b"s"),
+        entry_va: 0x1000,
     };
     let run = |script: &str, timeout: Duration| {
         let mut cfg = Config::new(Zone::Analysis, Launch::DirectForTest);
         cfg.scratch = tmp.clone();
         cfg.timeout = timeout;
         cfg.set_worker(
-            WorkerKind::Native,
+            WorkerKind::Ghidra,
             sh(script, &[resp_path.to_str().unwrap()]),
         );
         Supervisor::new(cfg).handle(&req)

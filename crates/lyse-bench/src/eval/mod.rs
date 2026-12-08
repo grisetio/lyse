@@ -96,6 +96,8 @@ USAGE:
     --sleigh-dir <DIR>      SLEIGH processor specs (else $LYSE_SLEIGH_DIR, /tmp/lyse-sleigh-specs,
                             $GHIDRA_INSTALL_DIR, /nix/store/*-ghidra-sleigh-specs-*)
     --clang <BIN>           C compiler (default /usr/bin/clang or clang on PATH)
+    --lld <BIN>             ELF linker for w-verify scoring (else $LYSE_LLD, ld.lld on PATH,
+                            beside clang, /nix/store/*-lld-*/bin/ld.lld)
 
   Output & Backwards Compatibility:
     --out <DIR|JSON>        output bundle directory (or legacy .json path in --mode dry-run/live)
@@ -286,6 +288,7 @@ struct Opts {
     w_native: Option<PathBuf>,
     sleigh: Option<PathBuf>,
     clang: PathBuf,
+    lld: Option<PathBuf>,
     keep: bool,
 }
 
@@ -323,6 +326,7 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
         w_native: None,
         sleigh: None,
         clang: default_clang,
+        lld: None,
         keep: false,
     };
 
@@ -411,6 +415,7 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
             Long("w-native") => o.w_native = Some(val(args)?.into()),
             Long("sleigh-dir") => o.sleigh = Some(val(args)?.into()),
             Long("clang") => o.clang = val(args)?.into(),
+            Long("lld") => o.lld = Some(val(args)?.into()),
             Long("keep") => o.keep = true,
             Long("help") | Short('h') => {
                 print!("{USAGE}");
@@ -443,7 +448,7 @@ fn build_verify_scorer(o: &Opts, notes: &mut Vec<String>) -> Option<VerifyScorer
     match (
         discover_bin(o.w_verify.as_deref(), "LYSE_W_VERIFY", "w-verify"),
         discover_bin(o.w_native.as_deref(), "LYSE_W_NATIVE", "w-native"),
-        which("ld.lld"),
+        stack::discover_lld(o.lld.as_deref(), &o.clang),
     ) {
         (Some(w_verify), Some(w_native), Some(lld)) => {
             let sleigh = stack::discover_sleigh_dir(o.sleigh.as_deref())
@@ -1084,12 +1089,16 @@ fn execute_attempt(
         backend_pids.extend(st.backend_pids());
     }
 
-    // Phase 2: Driver execution under RSS/CPU sampling.
-    let sampler = RssSampler::start(backend_pids, *effective_pinned_cpu);
+    // Phase 2: Driver execution under RSS/CPU sampling. Backend daemons count with
+    // their whole tree; a spawned `claude` / `codex` counts only its descendants
+    // (MCP servers and the tools they run), never the driver CLI itself.
+    let track_driver = matches!(driver, Driver::Claude | Driver::Codex);
+    let sampler = RssSampler::start(backend_pids, *effective_pinned_cpu, track_driver);
+    let register_driver = |pid: u32| sampler.add_descendant_root(pid);
+    let on_spawn: Option<&(dyn Fn(u32) + Sync)> = track_driver.then_some(&register_driver);
     let mut driver_run = run_driver(
-        driver, &manifest, budget, &run_dir, &task.id, seed, replay_dir,
+        driver, &manifest, budget, &run_dir, &task.id, seed, replay_dir, on_spawn,
     )?;
-    let rss_sample: RssSample = sampler.stop();
 
     let backend_healthy = stack_opt.as_mut().map(LyseStack::health).unwrap_or(true);
     let sample_sha_after = file_sha256(&binary_path);
@@ -1102,22 +1111,30 @@ fn execute_attempt(
     {
         let s1_tokens = driver_run.parsed.usage.charged(budget.max_tokens);
         let s1_ms = driver_run.task_ms;
-        let notes_file = run_dir.join("session1_notes.txt");
-        let _ = fs::write(&notes_file, &driver_run.parsed.final_text);
+        // Session 2 runs in `work-v2/`; a driver sandboxed to its working directory
+        // can read the notes only from there. `work/` keeps a copy for the record.
+        let s2_run_dir = attempt_dir.join("work-v2");
+        fs::create_dir_all(&s2_run_dir)?;
+        let _ = fs::write(
+            run_dir.join("session1_notes.txt"),
+            &driver_run.parsed.final_text,
+        );
+        let notes_file = s2_run_dir.join("session1_notes.txt");
+        fs::write(&notes_file, &driver_run.parsed.final_text)?;
 
         let mut s2_extra = extra_env.clone();
         s2_extra.push(("LYSE_EVAL_NOTES".into(), notes_file.display().to_string()));
+        let mut v2_slice: Option<String> = None;
         if let (Some(st), Some(prev_ws)) = (stack_opt.as_mut(), v1_ws.as_deref())
             && let Ok((v2_ws, _)) = st.open(v2_bin, Duration::from_millis(budget.setup_ms_max))
         {
             let _ = st.transfer_claims(prev_ws, &v2_ws, Duration::from_secs(30));
+            v2_slice = Some(v2_ws.clone());
             s2_extra.retain(|(k, _)| k != "LYSE_WS");
             s2_extra.push(("LYSE_WS".into(), v2_ws));
             s2_extra.push(("LYSE_EVAL_PREV_WS".into(), prev_ws.to_string()));
         }
 
-        let s2_run_dir = attempt_dir.join("work-v2");
-        fs::create_dir_all(&s2_run_dir)?;
         let s2_tj = task
             .to_task_json(arm_spec.arm.as_str(), v2_bin, None)
             .to_pretty_string();
@@ -1143,6 +1160,9 @@ fn execute_attempt(
             .map(|(m, _)| m)
             .unwrap_or_else(|_| manifest.clone())
         };
+        for &pid in &s2_manifest.backend_pgids {
+            sampler.add_inclusive_root(pid);
+        }
         let s2_run = run_driver(
             driver,
             &s2_manifest,
@@ -1151,6 +1171,7 @@ fn execute_attempt(
             &format!("{}-v2", task.id),
             seed,
             replay_dir,
+            on_spawn,
         )?;
         if !arm_spec.script.is_empty() {
             run_arm_teardown(&arm_spec.script, &s2_inv, &s2_manifest.backend_pgids);
@@ -1162,6 +1183,7 @@ fn execute_attempt(
             &o.clang,
             &oracle_dir,
             stack_opt.as_ref().map(|s| s.cfg.state_dir.as_path()),
+            v2_slice.as_deref(),
             &task.function,
             task.arity,
             (!task.expected.is_empty()).then_some(task.expected.as_str()),
@@ -1183,6 +1205,8 @@ fn execute_attempt(
         });
         driver_run = s2_run;
     }
+    // Peak RSS and CPU over the driver session(s), including Session 2 of a transfer task.
+    let rss_sample: RssSample = sampler.stop();
 
     // Scrub transcript and write gzipped copy (NEVER inside repo for Split::Private!).
     let scrubbed = scrub_transcript(&driver_run.raw_stream, &run_dir);
@@ -1646,6 +1670,7 @@ fn run_legacy_live(o: &Opts) -> Result<i32> {
                     .current_dir(&dir),
                 Some(input.as_bytes()),
                 Duration::from_millis(o.wall_ms),
+                None,
             )?;
             let latency_ms = if cap.timed_out {
                 o.wall_ms

@@ -169,6 +169,10 @@ pub struct ChainedBind {
     pub safe_token: Option<u16>,
     /// True if the bound symbol matches a known non-returning library function.
     pub is_noreturn: bool,
+    /// Slice-relative file offset of the import name bytes hashed into `sym_handle`.
+    pub name_file_off: u64,
+    /// Length of those name bytes; `0` when the import has no name in the file.
+    pub name_len: u32,
 }
 
 /// Parsed `LC_DYLD_CHAINED_FIXUPS` summary.
@@ -476,6 +480,8 @@ struct ParsedImportEntry {
     sym_handle: Handle,
     safe_token: Option<u16>,
     is_noreturn: bool,
+    name_file_off: u64,
+    name_len: u32,
 }
 
 fn read_cstr_bytes(buf: &[u8], start: usize) -> Option<&[u8]> {
@@ -578,6 +584,8 @@ fn parse_chained_imports(
             sym_handle,
             safe_token,
             is_noreturn,
+            name_file_off: if raw_name.is_empty() { 0 } else { name_file_off },
+            name_len: raw_name.len() as u32,
         });
     }
 
@@ -767,37 +775,30 @@ fn walk_chain(ctx: &ChainWalkCtx<'_>, start_file_off: u64, info: &mut ChainedFix
                     info.pac_fixup_count = info.pac_fixup_count.saturating_add(1);
                 }
                 let imp = imports.get(ordinal as usize).copied();
-                let (lib_ordinal, weak_import, imp_addend, sym_handle, safe_token, is_noreturn) =
-                    match imp {
-                        Some(entry) => (
-                            entry.lib_ordinal,
-                            entry.weak_import,
-                            entry.addend,
-                            entry.sym_handle,
-                            entry.safe_token,
-                            entry.is_noreturn,
-                        ),
-                        None => (
-                            0,
-                            false,
-                            0,
-                            canonical_sym_handle(HandleLoc::Va(va), &ordinal.to_le_bytes()),
-                            None,
-                            false,
-                        ),
-                    };
+                let entry = imp.unwrap_or(ParsedImportEntry {
+                    lib_ordinal: 0,
+                    weak_import: false,
+                    addend: 0,
+                    sym_handle: canonical_sym_handle(HandleLoc::Va(va), &ordinal.to_le_bytes()),
+                    safe_token: None,
+                    is_noreturn: false,
+                    name_file_off: 0,
+                    name_len: 0,
+                });
                 info.binds.push(ChainedBind {
                     va,
                     file_off: cur_file_off,
                     ordinal,
-                    addend: imp_addend.wrapping_add(inline_addend),
-                    lib_ordinal,
-                    weak_import,
+                    addend: entry.addend.wrapping_add(inline_addend),
+                    lib_ordinal: entry.lib_ordinal,
+                    weak_import: entry.weak_import,
                     format,
                     pac,
-                    sym_handle,
-                    safe_token,
-                    is_noreturn,
+                    sym_handle: entry.sym_handle,
+                    safe_token: entry.safe_token,
+                    is_noreturn: entry.is_noreturn,
+                    name_file_off: entry.name_file_off,
+                    name_len: entry.name_len,
                 });
                 next
             }

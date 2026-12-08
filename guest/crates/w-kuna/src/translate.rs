@@ -82,6 +82,8 @@ pub struct HandleIndex {
     strs_by_hash: HashMap<[u8; 6], Handle>,
     imps_by_va: HashMap<u64, ImpEntry>,
     imps_by_hash: HashMap<[u8; 6], ImpEntry>,
+    /// Defined symbols by name hash: the `sym` row handle `facts.db` holds.
+    syms_by_hash: HashMap<[u8; 6], Handle>,
     fns: HashSet<u64>,
 }
 
@@ -114,7 +116,14 @@ impl HandleIndex {
                 safe,
             };
             idx.imps_by_va.entry(i.va).or_insert(e);
+            // A call to the PLT / `__stubs` entry is a call to the import.
+            if let Some(stub) = i.stub_va {
+                idx.imps_by_va.entry(stub).or_insert(e);
+            }
             idx.imps_by_hash.entry(i.handle.hash6).or_insert(e);
+        }
+        for s in &facts.syms {
+            idx.syms_by_hash.entry(s.handle.hash6).or_insert(s.handle);
         }
         idx.fns.extend(facts.fns.iter().map(|f| f.entry_va));
         idx
@@ -144,8 +153,9 @@ impl HandleIndex {
     }
 
     /// A symbol name: the allowlist index for an exact allowlisted name, the
-    /// facts import with the same name hash, otherwise `sym@<loc>#<sha12>`. With
-    /// no address the location is `fo:0x0` (an entity with no known address).
+    /// facts import or defined symbol with the same name hash, otherwise
+    /// `sym@<loc>#<sha12>`. With no address the location is `fo:0x0` (an entity
+    /// with no known address).
     pub fn sym_token(&self, name: &str, va: Option<u64>) -> Token {
         if let Some(t) = lookup_safe_token(name) {
             return Token::SafeToken(t);
@@ -153,8 +163,12 @@ impl HandleIndex {
         if let Some(e) = va.and_then(|v| self.imps_by_va.get(&v)) {
             return Self::imp_token(*e);
         }
-        if let Some(e) = self.imps_by_hash.get(&hash6(name.as_bytes())) {
+        let h = hash6(name.as_bytes());
+        if let Some(e) = self.imps_by_hash.get(&h) {
             return Self::imp_token(*e);
+        }
+        if let Some(handle) = self.syms_by_hash.get(&h) {
+            return Token::SymRef(*handle);
         }
         let loc = match va {
             Some(v) => HandleLoc::Va(v),
@@ -281,8 +295,48 @@ pub fn translate_kuna_json(
     index: &HandleIndex,
 ) -> Result<Vec<Token>, TypedError> {
     let root = json::parse(doc).map_err(|_| err(ErrorCode::WorkerFailed))?;
-    let record = select_record(&root, entry_va)?;
-    translate_record(record, entry_va, index)
+    translate_kuna_doc(&root, entry_va, index)
+}
+
+/// [`translate_kuna_json`] on an already parsed document (a `kuna serve` line).
+pub fn translate_kuna_doc(
+    root: &Json,
+    entry_va: u64,
+    index: &HandleIndex,
+) -> Result<Vec<Token>, TypedError> {
+    translate_record(select_record(root, entry_va)?, entry_va, index)
+}
+
+/// [`translate_kuna_doc`] with the record's diagnostics returned apart from its
+/// tokens, as one [`lyse_proto::wire::DecompileBatchEntry`] carries them.
+pub fn translate_kuna_doc_parts(
+    root: &Json,
+    entry_va: u64,
+    index: &HandleIndex,
+) -> Result<(Vec<Token>, Vec<DiagCode>), TypedError> {
+    translate_record_parts(select_record(root, entry_va)?, entry_va, index)
+}
+
+/// [`translate_kuna_json`] with the diagnostics returned apart from the tokens.
+pub fn translate_kuna_json_parts(
+    doc: &[u8],
+    entry_va: u64,
+    index: &HandleIndex,
+) -> Result<(Vec<Token>, Vec<DiagCode>), TypedError> {
+    let root = json::parse(doc).map_err(|_| err(ErrorCode::WorkerFailed))?;
+    translate_kuna_doc_parts(&root, entry_va, index)
+}
+
+/// The record of a multi-function document whose address is exactly `entry_va`.
+///
+/// Unlike [`translate_kuna_doc`], a document without that record (for example the
+/// run-level error a `kuna serve` batch gets when one address is not a function)
+/// yields `None`, so the caller can ask for that function alone.
+pub fn find_record(root: &Json, entry_va: u64) -> Option<&Json> {
+    root.get("functions")?
+        .as_array()?
+        .iter()
+        .find(|r| record_addr(r) == Some(entry_va))
 }
 
 fn record_addr(rec: &Json) -> Option<u64> {
@@ -320,19 +374,48 @@ fn select_record(root: &Json, entry_va: u64) -> Result<&Json, TypedError> {
     }
 }
 
-/// Translate one function record (`functions[i]`).
+/// Translate one function record (`functions[i]`): its tokens followed by one
+/// `Diag` line per diagnostic.
 pub fn translate_record(
     rec: &Json,
     entry_va: u64,
     index: &HandleIndex,
 ) -> Result<Vec<Token>, TypedError> {
+    let (mut tokens, diags) = translate_record_parts(rec, entry_va, index)?;
+    append_diags(&mut tokens, &diags);
+    Ok(tokens)
+}
+
+/// Append diagnostics to a token stream, one `Diag` per line, as
+/// [`translate_record`] renders them.
+pub fn append_diags(tokens: &mut Vec<Token>, diags: &[DiagCode]) {
+    if diags.is_empty() {
+        return;
+    }
+    if !matches!(tokens.last(), None | Some(Token::Layout(Layout::Newline))) {
+        tokens.push(Token::Layout(Layout::Newline));
+    }
+    for &d in diags {
+        tokens.push(Token::Diag(d));
+        tokens.push(Token::Layout(Layout::Newline));
+    }
+}
+
+/// Translate one function record into its tokens and its diagnostics.
+///
+/// Both go through the same closed redacting lexer; no engine text survives.
+pub fn translate_record_parts(
+    rec: &Json,
+    entry_va: u64,
+    index: &HandleIndex,
+) -> Result<(Vec<Token>, Vec<DiagCode>), TypedError> {
     let mut scope = Scope::new(index, entry_va);
     if let Some(name) = rec.get("name").and_then(Json::as_str) {
         scope.set_own_name(name);
     }
     declare_variables(&mut scope, rec.get("variables"));
 
-    let mut tokens = if let Some(ast) = rec.get("ast").filter(|a| !a.is_null()) {
+    let tokens = if let Some(ast) = rec.get("ast").filter(|a| !a.is_null()) {
         AstEmitter::new(&mut scope).function(ast)
     } else {
         let code = rec
@@ -345,17 +428,7 @@ pub fn translate_record(
         }
     };
 
-    let diags = record_diags(rec);
-    if !diags.is_empty() {
-        if !matches!(tokens.last(), None | Some(Token::Layout(Layout::Newline))) {
-            tokens.push(Token::Layout(Layout::Newline));
-        }
-        for d in diags {
-            tokens.push(Token::Diag(d));
-            tokens.push(Token::Layout(Layout::Newline));
-        }
-    }
-    Ok(tokens)
+    Ok((tokens, record_diags(rec)))
 }
 
 /// Declare `variables` rows as locals: parameters first in ABI order, then
@@ -566,10 +639,19 @@ fn keyword_of(name: &str) -> Option<Keyword> {
 fn type_alias(name: &str) -> Option<&'static [Keyword]> {
     use Keyword::*;
     Some(match name {
-        "undefined" | "undefined1" | "byte" | "uchar8" => &[Uint8],
-        "undefined2" | "word" | "char16_t" => &[Uint16],
-        "undefined4" | "dword" | "char32_t" => &[Uint32],
-        "undefined8" | "qword" => &[Uint64],
+        "undefined" | "undefined1" | "byte" | "uchar8" | "uint1" => &[Uint8],
+        "undefined2" | "word" | "char16_t" | "uint2" => &[Uint16],
+        "undefined4" | "dword" | "char32_t" | "uint4" => &[Uint32],
+        "undefined8" | "qword" | "uint8" => &[Uint64],
+        "undefined16" | "oword" | "uint128_t" | "__uint128_t" | "int128_t" | "__int128" => {
+            &[Unsigned, Long, Long]
+        }
+        "int1" => &[Int8],
+        "int2" => &[Int16],
+        "int4" => &[Int32],
+        "int8" => &[Int64],
+        "float4" => &[Float],
+        "float8" | "float10" | "float16" => &[Double],
         "uchar" => &[Unsigned, Char],
         "schar" | "sbyte" => &[Signed, Char],
         "ushort" => &[Unsigned, Short],
@@ -1767,7 +1849,7 @@ mod tests {
     use lyse_proto::caps::TargetFormatIsa;
     use lyse_proto::id::{FnContentHash, FnHashAlg, Sha256};
     use lyse_proto::token::safe_token_name;
-    use lyse_proto::wire::{FnRecord, ImpRecord, StrRecord};
+    use lyse_proto::wire::{FnRecord, ImpRecord, StrRecord, SymRecord};
 
     fn k(x: Keyword) -> Token {
         Token::Keyword(x)
@@ -1812,6 +1894,8 @@ mod tests {
                 lib_safe_token: None,
                 fn_content_hash: fh,
                 block_count: 1,
+                sym: None,
+                sym_safe_token: None,
             }],
             calls: vec![],
             xrefs: vec![],
@@ -1834,6 +1918,9 @@ mod tests {
                     ),
                     va: 0x403000,
                     safe_token: None,
+                    stub_va: Some(0x401f00),
+                    file_off: 0x3000,
+                    byte_len: 13,
                 },
                 ImpRecord {
                     handle: Handle::from_raw_bytes(
@@ -1843,8 +1930,22 @@ mod tests {
                     ),
                     va: 0x403008,
                     safe_token: lookup_safe_token("puts"),
+                    stub_va: None,
+                    file_off: 0x3010,
+                    byte_len: 4,
                 },
             ],
+            syms: vec![SymRecord {
+                handle: Handle::from_raw_bytes(
+                    HandleKind::Sym,
+                    HandleLoc::Va(0x401200),
+                    b"local_helper",
+                ),
+                va: Some(0x401200),
+                file_off: 0x4000,
+                byte_len: 12,
+                safe_token: None,
+            }],
             asm_streams: vec![],
         }
     }
@@ -2069,6 +2170,60 @@ mod tests {
         assert!(toks.contains(&Token::SymRef(imp)));
         assert_eq!(toks.iter().filter(|t| **t == safe("puts")).count(), 2);
         assert_eq!(idx.data_token(0x401200), Token::FnRef(0x401200));
+    }
+
+    #[test]
+    fn facts_index_resolves_stubs_and_defined_symbols() {
+        let facts = sample_facts();
+        let idx = HandleIndex::from_facts(&facts);
+        // A call to the import's PLT / `__stubs` entry is the import.
+        assert_eq!(idx.fn_token(0x401f00), Token::SymRef(facts.imps[0].handle));
+        // A defined symbol the engine prints by name is the `sym` row handle.
+        assert_eq!(
+            idx.sym_token("local_helper", None),
+            Token::SymRef(facts.syms[0].handle)
+        );
+        // An allowlisted name still wins, and an unknown name stays `fo:0x0`.
+        assert_eq!(idx.sym_token("puts", None), safe("puts"));
+        assert_eq!(
+            idx.sym_token("other", None),
+            Token::SymRef(Handle::from_raw_bytes(
+                HandleKind::Sym,
+                HandleLoc::FileOff(0),
+                b"other"
+            ))
+        );
+    }
+
+    #[test]
+    fn record_parts_split_diags_and_find_record_is_exact() {
+        let doc = json::parse(
+            br#"{"error": "decompilation failed for g", "functions": [
+              {"address": "0x10", "code": "int f(void) { return 1; }",
+               "warnings": [{"kind": "jumptable"}, {"kind": "tail-call"}]},
+              {"address": "0x20", "code": null, "error": "per-function decompile budget exceeded"}
+            ]}"#,
+        )
+        .unwrap();
+        let idx = HandleIndex::new();
+        let (toks, diags) = translate_kuna_doc_parts(&doc, 0x10, &idx).unwrap();
+        assert_eq!(
+            diags,
+            vec![DiagCode::UnresolvedJumpTable, DiagCode::TailCallDetected]
+        );
+        assert!(!toks.iter().any(|t| matches!(t, Token::Diag(_))));
+        // The single-function form appends the same diagnostics as lines.
+        let mut joined = toks.clone();
+        append_diags(&mut joined, &diags);
+        assert_eq!(translate_kuna_doc(&doc, 0x10, &idx).unwrap(), joined);
+        assert_eq!(
+            translate_kuna_doc_parts(&doc, 0x20, &idx).unwrap_err().code,
+            ErrorCode::Timeout
+        );
+        assert!(find_record(&doc, 0x10).is_some());
+        assert!(find_record(&doc, 0x30).is_none());
+        let resolve_error = json::parse(br#"{"error": "no function at 0x30", "functions": []}"#).unwrap();
+        assert!(find_record(&resolve_error, 0x10).is_none());
     }
 
     #[test]

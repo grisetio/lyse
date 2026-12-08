@@ -1,18 +1,23 @@
 #![forbid(unsafe_code)]
 
-//! `lyse check <claim_id> --mode bytes|equiv [--wait] [--timeout <s>]` (§3.1, §3.8, §7.2).
+//! `lyse check <claim_id|j-JOB> --mode bytes|equiv [--wait] [--timeout <s>]` (§3.1, §3.8, §7.2).
 
 use std::io::{self, Write};
 
 use lexopt::prelude::*;
 use lyse_proto::attest::CheckMode;
 use lyse_proto::exit_code::ExitCode;
-use lyse_proto::id::JobState;
+use lyse_proto::id::{JobId, JobState};
 use lyse_proto::wire::{DaemonRequest, DaemonResponse, ErrorCode, TypedError};
 
 use crate::cmds::{parse_claim_id_u64, parse_timeout_secs};
-use crate::daemon::{DEFAULT_WAIT_TIMEOUT_SECS, TerminalJob, send_request, wait_for_job};
-use crate::db::{CheckRow, load_attested_checks_for_request, open_immutable_ro, read_claims_seq};
+use crate::daemon::{
+    DEFAULT_WAIT_TIMEOUT_SECS, TerminalJob, job_status_once, send_request, wait_for_job,
+};
+use crate::db::{
+    CheckRow, load_attested_checks_for_request, load_job_outcome, open_immutable_ro,
+    read_claims_seq,
+};
 use crate::env::LyseEnv;
 use crate::error::CliError;
 
@@ -30,6 +35,7 @@ pub fn execute(
         .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?
     {
         match arg {
+            Short('h') | Long("help") => return crate::cmds::print_verb_help(USAGE),
             Long("ws") => {
                 let v = parser
                     .value()
@@ -74,17 +80,79 @@ pub fn execute(
         }
     }
 
-    let claim_str = claim_arg.ok_or_else(|| {
-        CliError::usage(
-            "E_INVALID_REQUEST: usage: lyse check <claim_id> --mode bytes|equiv [--wait] [--timeout <s>]",
-        )
-    })?;
-    let claim_id = parse_claim_id_u64(&claim_str)?;
+    let claim_str =
+        claim_arg.ok_or_else(|| CliError::usage(format!("E_INVALID_REQUEST: {USAGE}")))?;
     let mode = mode.ok_or_else(|| {
         CliError::usage("E_INVALID_REQUEST: --mode bytes|equiv is required for `check`")
     })?;
 
     let env = LyseEnv::from_process(ws_flag.clone());
+    let claim_id = if claim_str.starts_with("j-") {
+        let job_id: JobId = claim_str
+            .parse()
+            .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?;
+        resolve_claim_job(&env, job_id, wait, timeout_secs)?
+    } else {
+        parse_claim_id_u64(&claim_str)?
+    };
+    run_check_for_claim(&env, claim_id, mode, wait, timeout_secs)
+}
+
+const USAGE: &str =
+    "usage: lyse check <claim_id|claim@ID|j-JOB> --mode bytes|equiv [--wait] [--timeout <s>]";
+
+/// Resolve the `claim_id` produced by a `lyse claim` job (`j-...`).
+///
+/// Reads the published `pub/jobs.db` first, then asks `lysed`; with `--wait` it blocks
+/// until the claim job finishes.
+fn resolve_claim_job(
+    env: &LyseEnv,
+    job_id: JobId,
+    wait: bool,
+    timeout_secs: Option<u32>,
+) -> Result<u64, CliError> {
+    if let Some((state, Some(rid), _)) = load_job_outcome(&env.jobs_db(), &job_id)
+        && state == "done"
+    {
+        return Ok(rid);
+    }
+    let sock = env.daemon_sock();
+    let terminal = if wait {
+        Some(wait_for_job(
+            &sock,
+            job_id,
+            timeout_secs.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS),
+        )?)
+    } else {
+        job_status_once(&sock, job_id)?
+    };
+    let Some(terminal) = terminal else {
+        return Err(CliError::new(
+            ExitCode::Miss,
+            format!("# claim job {job_id} still running; pass --wait to block on it"),
+        ));
+    };
+    match (terminal.state, terminal.result_id) {
+        (JobState::Done, Some(rid)) => Ok(rid),
+        (JobState::Done, None) => Err(CliError::not_found(format!(
+            "E_NOT_FOUND: job {job_id} produced no claim id"
+        ))),
+        (_, _) => Err(match terminal.error {
+            Some(err) => CliError::job_failed(format!("job {job_id} failed: {err}")),
+            None => CliError::job_failed(format!("job {job_id} failed")),
+        }),
+    }
+}
+
+/// Request a `bytes`/`equiv` check of `claim_id` and, with `wait`, map the attested
+/// verdict to the §3.8 exit code. Shared by `lyse check` and `lyse claim --check`.
+pub fn run_check_for_claim(
+    env: &LyseEnv,
+    claim_id: u64,
+    mode: CheckMode,
+    wait: bool,
+    timeout_secs: Option<u32>,
+) -> Result<ExitCode, CliError> {
     let sock = env.daemon_sock();
     let t_secs = timeout_secs.unwrap_or(if wait { DEFAULT_WAIT_TIMEOUT_SECS } else { 0 });
     let req = DaemonRequest::Check {
@@ -96,7 +164,7 @@ pub fn execute(
 
     // Snapshot the claims head BEFORE the request so `--wait` only accepts attestations
     // committed by this check, never older rows for the same claim.
-    let seq_before = if wait { claims_seq_now(&env) } else { 0 };
+    let seq_before = if wait { claims_seq_now(env) } else { 0 };
 
     let resp = send_request(&sock, &req)?;
     let mut out = io::stdout().lock();
@@ -117,7 +185,7 @@ pub fn execute(
             }
             match terminal.state {
                 JobState::Done => {
-                    resolve_verdict_exit(&env, claim_id, mode, seq_before, &terminal, &mut out)
+                    resolve_verdict_exit(env, claim_id, mode, seq_before, &terminal, &mut out)
                 }
                 JobState::Failed | JobState::Canceled => {
                     if let Some(err) = terminal.error {
@@ -185,7 +253,7 @@ fn resolve_verdict_exit<W: Write>(
         return Ok(ExitCode::Unsupported);
     };
 
-    writeln!(out, "att@{} verdict={}", row.att_id, row.verdict).map_err(io_err)?;
+    writeln!(out, "{}", verdict_line(&row)).map_err(io_err)?;
     let code = verdict_str_to_exit(&row.verdict);
     if code == ExitCode::CheckFail {
         // INV-ATT-5: stingy failure feedback only.
@@ -200,6 +268,34 @@ fn resolve_verdict_exit<W: Write>(
         }
     }
     Ok(code)
+}
+
+/// `att@ID verdict=V [coverage=H/T] [tier=T]`, with `inconclusive(reason)` when known.
+///
+/// Every field is a closed enum, an ID, or a number (INV-ATT-5, INV-RED-5).
+fn verdict_line(row: &CheckRow) -> String {
+    let mut line = format!("att@{} verdict=", row.att_id);
+    match row.reason.as_deref().filter(|r| is_closed_token(r)) {
+        Some(reason) if row.verdict.eq_ignore_ascii_case("inconclusive") => {
+            line.push_str(&format!("inconclusive({reason})"));
+        }
+        _ => line.push_str(&row.verdict),
+    }
+    if let (Some(hit), Some(total)) = (row.coverage_hit, row.coverage_total) {
+        line.push_str(&format!(" coverage={hit}/{total}"));
+    }
+    if let Some(tier) = row.isolation_tier.as_deref().filter(|t| is_closed_token(t)) {
+        line.push_str(&format!(" tier={tier}"));
+    }
+    line
+}
+
+/// Stored enum labels (`compile_error`, `microvm-strict`, ...): short and closed charset.
+fn is_closed_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 48
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Latest attested row for this request; when `lysed` reported a verdict, only a row

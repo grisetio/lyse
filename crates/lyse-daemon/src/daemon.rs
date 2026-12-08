@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lyse_proto::attest::{CheckMode, Verdict};
 use lyse_proto::caps::{
@@ -41,8 +41,8 @@ use lyse_vmm::zone3::Zone3Refusal;
 use crate::claims_reader::{load_claims_overlay, lookup_claim_target, wait_for_claims_seq};
 use crate::facts::{DEFAULT_FACTS_PUBLISH_INTERVAL, WorkspaceStore};
 use crate::jobs::{
-    DEFAULT_JOBS_PUBLISH_INTERVAL, JobPayload, JobStore, PRIORITY_BACKGROUND, PRIORITY_INTERACTIVE,
-    QueuedJob,
+    DEFAULT_JOBS_PUBLISH_INTERVAL, JobPayload, JobStore, PRIORITY_BACKGROUND,
+    PRIORITY_BACKGROUND_T2, PRIORITY_INTERACTIVE, QueuedJob,
 };
 use crate::samples::{DEFAULT_MAX_SAMPLE_BYTES, SampleStore};
 use crate::util::{ensure_dir_mode, fill_random, is_regular_file_fd, poll_listener_readable};
@@ -68,7 +68,21 @@ pub struct DaemonConfig {
     /// Zone 3 trace service (`lyse run`, §5.7). `None` loads `<state>/zone3/zone3.conf`
     /// at start; without that file every `RunTrace` is `unsupported`.
     pub zone3: Option<Arc<Zone3Service>>,
+    /// Background T2 warm-up (`lysed --bg-t2`): after `AnalyzeT0T1`, queue
+    /// [`BG_T2_BATCH`]-function `DecompileT2Batch` jobs for up to [`BG_T2_MAX_FNS`]
+    /// application functions, run only while no foreground job is queued or running.
+    /// Default `false`, so a cold `lyse view` miss stays a miss.
+    pub bg_t2: bool,
 }
+
+/// Functions per background T2 warm-up job.
+pub const BG_T2_BATCH: usize = 8;
+
+/// Application functions warmed by background T2 per opened slice.
+pub const BG_T2_MAX_FNS: usize = 48;
+
+/// Upper bound on one `WaitJob` block.
+pub const MAX_WAIT_JOB_SECS: u32 = 3600;
 
 impl DaemonConfig {
     pub fn new(state_dir: PathBuf) -> Self {
@@ -86,6 +100,7 @@ impl DaemonConfig {
             rerender_cached_fn_on_claim: true,
             claims_sync_timeout: Duration::from_secs(5),
             zone3: None,
+            bg_t2: false,
         }
     }
 
@@ -98,14 +113,23 @@ struct SharedState {
     config: DaemonConfig,
     caps: CapabilityMatrix,
     jobs: Mutex<JobStore>,
+    /// Serializes `pub/jobs.db` staging and `finalize()` (`fsync`+`rename`) outside `jobs`
+    /// so concurrent publishers never overwrite newer snapshots with older ones and
+    /// `wait_job` always observes the finalized snapshot. Lock order: `jobs_publish_lock` -> `jobs`.
+    jobs_publish_lock: Mutex<()>,
     samples: SampleStore,
     workspaces: Mutex<HashMap<SliceSha256, Arc<Mutex<WorkspaceStore>>>>,
     pending_open_fds: Mutex<HashMap<JobId, OwnedFd>>,
     transport: Arc<dyn Zone2ATransport>,
     zone3: Arc<Zone3Service>,
     work_notify: (Mutex<u64>, Condvar),
+    /// `WaitJob` waiters keyed by job; the flag is set and the `Condvar` notified when
+    /// the job reaches `done`, `failed`, or `canceled`.
+    job_waiters: Mutex<HashMap<JobId, JobWaiter>>,
     shutdown: AtomicBool,
 }
+
+type JobWaiter = Arc<(Mutex<bool>, Condvar)>;
 
 fn current_host_os_isa() -> Option<HostOsIsa> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -135,6 +159,23 @@ impl SharedState {
         let (lock, cvar) = &self.work_notify;
         if let Ok(mut seq) = lock.lock() {
             *seq = seq.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
+
+    /// Wake every `WaitJob` blocked on `job_id`. Call after the job's terminal state is
+    /// committed to `jobs.db`.
+    fn notify_job_terminal(&self, job_id: JobId) {
+        let waiter = self
+            .job_waiters
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&job_id));
+        if let Some(w) = waiter {
+            let (lock, cvar) = &*w;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+            }
             cvar.notify_all();
         }
     }
@@ -338,16 +379,21 @@ pub struct LyseDaemon {
 
 impl LyseDaemon {
     /// Start `lysed` by binding `config.sock_path` (`0660`).
+    ///
+    /// The socket is bound only after `pub/caps.tsv` is published and `jobs.db` is open
+    /// and recovered, so a client that can connect is always served.
     pub fn start(config: DaemonConfig, transport: Arc<dyn Zone2ATransport>) -> io::Result<Self> {
-        if let Some(parent) = config.sock_path.parent()
+        let shared = Self::prepare_shared(config, transport)?;
+        let sock_path = &shared.config.sock_path;
+        if let Some(parent) = sock_path.parent()
             && !parent.as_os_str().is_empty()
         {
             ensure_dir_mode(parent, 0o755)?;
         }
-        let _ = fs::remove_file(&config.sock_path);
-        let listener = UnixListener::bind(&config.sock_path)?;
-        fs::set_permissions(&config.sock_path, Permissions::from_mode(0o660))?;
-        Self::start_with_listener(config, transport, listener, true)
+        let _ = fs::remove_file(sock_path);
+        let listener = UnixListener::bind(sock_path)?;
+        fs::set_permissions(sock_path, Permissions::from_mode(0o660))?;
+        Self::launch(shared, listener, true)
     }
 
     /// Start `lysed` using a pre-bound or socket-activated [`UnixListener`].
@@ -357,6 +403,16 @@ impl LyseDaemon {
         listener: UnixListener,
         owns_sock_file: bool,
     ) -> io::Result<Self> {
+        let shared = Self::prepare_shared(config, transport)?;
+        Self::launch(shared, listener, owns_sock_file)
+    }
+
+    /// Prove capabilities, publish `pub/caps.tsv`, open the sample store and `jobs.db`,
+    /// and recover interrupted jobs. Binds nothing.
+    fn prepare_shared(
+        config: DaemonConfig,
+        transport: Arc<dyn Zone2ATransport>,
+    ) -> io::Result<Arc<SharedState>> {
         ensure_dir_mode(&config.state_dir.join("daemon"), 0o700)?;
         ensure_dir_mode(&config.state_dir.join("pub"), 0o755)?;
         ensure_dir_mode(&config.state_dir.join("ws"), 0o755)?;
@@ -388,23 +444,32 @@ impl LyseDaemon {
             let _ = jobs.publish_snapshot_now();
         }
 
-        listener.set_nonblocking(true)?;
-
-        let sock_path = config.sock_path.clone();
-        let worker_count = config.worker_threads.max(1);
-
-        let shared = Arc::new(SharedState {
+        Ok(Arc::new(SharedState {
             config,
             caps,
             jobs: Mutex::new(jobs),
+            jobs_publish_lock: Mutex::new(()),
             samples,
             workspaces: Mutex::new(HashMap::new()),
             pending_open_fds: Mutex::new(HashMap::new()),
             transport,
             zone3,
             work_notify: (Mutex::new(0), Condvar::new()),
+            job_waiters: Mutex::new(HashMap::new()),
             shutdown: AtomicBool::new(false),
-        });
+        }))
+    }
+
+    /// Spawn worker, housekeeper, and accept threads over a prepared [`SharedState`].
+    fn launch(
+        shared: Arc<SharedState>,
+        listener: UnixListener,
+        owns_sock_file: bool,
+    ) -> io::Result<Self> {
+        listener.set_nonblocking(true)?;
+
+        let sock_path = shared.config.sock_path.clone();
+        let worker_count = shared.config.worker_threads.max(1);
 
         let mut worker_threads = Vec::with_capacity(worker_count);
         for i in 0..worker_count {
@@ -934,25 +999,12 @@ fn dispatch_request(
             DaemonResponse::Error(TypedError::new(ErrorCode::Internal, 10))
         }
 
-        DaemonRequest::JobStatus { job_id } => {
-            let jobs = match shared.jobs.lock() {
-                Ok(g) => g,
-                Err(_) => {
-                    return DaemonResponse::Error(TypedError::new(ErrorCode::Internal, 1));
-                }
-            };
-            match jobs.get_job(job_id) {
-                Ok(Some(rec)) => DaemonResponse::JobStatus {
-                    job_id: rec.job_id,
-                    kind: rec.kind,
-                    state: rec.state,
-                    result_id: rec.result_id,
-                    error: rec.error,
-                },
-                Ok(None) => DaemonResponse::Error(TypedError::new(ErrorCode::NotFound, 0)),
-                Err(_) => DaemonResponse::Error(TypedError::new(ErrorCode::Internal, 2)),
-            }
-        }
+        DaemonRequest::JobStatus { job_id } => job_status_response(shared, job_id),
+
+        DaemonRequest::WaitJob {
+            job_id,
+            timeout_secs,
+        } => wait_job(shared, job_id, timeout_secs),
 
         // §3.6: Receive target FD via SCM_RIGHTS ONLY (never open an agent-supplied path, INV-OPEN-1).
         // Enforce CapabilityMatrix BEFORE creating any job row (`INV-TIER-1`, `INV-OUT-3`).
@@ -1132,6 +1184,107 @@ fn dispatch_request(
     }
 }
 
+fn job_status_response(shared: &SharedState, job_id: JobId) -> DaemonResponse {
+    let jobs = match shared.jobs.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return DaemonResponse::Error(TypedError::new(ErrorCode::Internal, 1));
+        }
+    };
+    match jobs.get_job(job_id) {
+        Ok(Some(rec)) => DaemonResponse::JobStatus {
+            job_id: rec.job_id,
+            kind: rec.kind,
+            state: rec.state,
+            result_id: rec.result_id,
+            error: rec.error,
+        },
+        Ok(None) => DaemonResponse::Error(TypedError::new(ErrorCode::NotFound, 0)),
+        Err(_) => DaemonResponse::Error(TypedError::new(ErrorCode::Internal, 2)),
+    }
+}
+
+/// `DaemonRequest::WaitJob`: block on the job's waiter until it is terminal, the timeout
+/// (capped at [`MAX_WAIT_JOB_SECS`]) elapses, or the daemon shuts down, then answer
+/// `JobStatus`. A terminal answer also flushes `pub/jobs.db` when it is behind, so a
+/// client that next reads the snapshot (e.g. `job.slice_sha256` of an `open`) sees it.
+fn wait_job(shared: &SharedState, job_id: JobId, timeout_secs: u32) -> DaemonResponse {
+    // Register before the first status check so a transition in between is not missed.
+    let waiter: JobWaiter = match shared.job_waiters.lock() {
+        Ok(mut m) => Arc::clone(
+            m.entry(job_id)
+                .or_insert_with(|| Arc::new((Mutex::new(false), Condvar::new()))),
+        ),
+        Err(_) => return DaemonResponse::Error(TypedError::new(ErrorCode::Internal, 11)),
+    };
+    let deadline =
+        Instant::now() + Duration::from_secs(u64::from(timeout_secs.min(MAX_WAIT_JOB_SECS)));
+
+    let resp = loop {
+        let resp = job_status_response(shared, job_id);
+        let terminal = match &resp {
+            DaemonResponse::JobStatus { state, .. } => state.is_terminal(),
+            _ => true,
+        };
+        if terminal {
+            flush_jobs_snapshot_if_dirty(shared);
+            break resp;
+        }
+        let now = Instant::now();
+        if now >= deadline || shared.shutdown.load(Ordering::Relaxed) {
+            break resp;
+        }
+        let (lock, cvar) = &*waiter;
+        let Ok(guard) = lock.lock() else {
+            break resp;
+        };
+        // Bounded slices keep shutdown responsive; a notification ends the wait at once.
+        let slice = (deadline - now).min(Duration::from_millis(250));
+        let _ = cvar.wait_timeout_while(guard, slice, |done| !*done);
+    };
+
+    // Drop the map entry unless another `WaitJob` on the same job still holds it.
+    if let Ok(mut m) = shared.job_waiters.lock()
+        && m.get(&job_id)
+            .is_some_and(|w| Arc::ptr_eq(w, &waiter) && Arc::strong_count(&waiter) <= 2)
+    {
+        m.remove(&job_id);
+    }
+    resp
+}
+
+/// Publish `pub/jobs.db` now if it lags the private database, ignoring the rate limit.
+/// Serialized by `jobs_publish_lock` so any in-flight `finalize()` finishes first.
+fn flush_jobs_snapshot_if_dirty(shared: &SharedState) {
+    let Ok(_pub_guard) = shared.jobs_publish_lock.lock() else {
+        return;
+    };
+    let staged = shared
+        .jobs
+        .lock()
+        .ok()
+        .and_then(|mut jobs| jobs.stage_snapshot_if_dirty().ok().flatten());
+    if let Some(s) = staged {
+        let _ = s.finalize();
+    }
+}
+
+/// Best-effort rate-limited `pub/jobs.db` publication, serialized by `jobs_publish_lock`
+/// while keeping `fsync`+`rename` outside `shared.jobs` (`G-ACK`).
+fn publish_jobs_snapshot_rate_limited(shared: &SharedState) {
+    let Ok(_pub_guard) = shared.jobs_publish_lock.try_lock() else {
+        return;
+    };
+    let staged = shared
+        .jobs
+        .lock()
+        .ok()
+        .and_then(|mut jobs| jobs.stage_snapshot_rate_limited().ok().flatten());
+    if let Some(s) = staged {
+        let _ = s.finalize();
+    }
+}
+
 fn enqueue_interactive(
     shared: &SharedState,
     kind: JobKind,
@@ -1194,14 +1347,7 @@ fn housekeeper_loop(shared: Arc<SharedState>) {
         }
 
         // Flush rate-limited `pub/jobs.db` snapshot with `fsync`+`rename` OUTSIDE `jobs` mutex (`G-ACK`).
-        let staged = shared
-            .jobs
-            .try_lock()
-            .ok()
-            .and_then(|mut jobs| jobs.stage_snapshot_rate_limited().ok().flatten());
-        if let Some(s) = staged {
-            let _ = s.finalize();
-        }
+        publish_jobs_snapshot_rate_limited(&shared);
 
         // Evict idle Zone 2A VMs/sessions (§5.5).
         let _evicted = shared.transport.evict_idle();
@@ -1245,9 +1391,13 @@ fn execute_job(shared: &SharedState, job: QueuedJob) {
             claim_id,
         } => run_retract_claim(shared, slice_sha256, claim_id),
         JobPayload::Check { claim_id, mode } => run_check(shared, claim_id, mode),
+        JobPayload::DecompT2Batch {
+            slice_sha256,
+            entry_vas,
+        } => run_decomp_t2_batch(shared, slice_sha256, &entry_vas),
     };
 
-    let staged = if let Ok(mut jobs) = shared.jobs.lock() {
+    if let Ok(mut jobs) = shared.jobs.lock() {
         match outcome {
             Ok(result_id) => {
                 let _ = jobs.mark_done(job.job_id, result_id);
@@ -1256,15 +1406,11 @@ fn execute_job(shared: &SharedState, job: QueuedJob) {
                 let _ = jobs.mark_failed(job.job_id, err);
             }
         }
-        // Rate-limited staging (`§4.2` 50 ms) with `fsync`+`rename` performed OUTSIDE the mutex
-        // so `lysed.sock` acknowledgements stay well under `G-ACK <= 15 ms`!
-        jobs.stage_snapshot_rate_limited().ok().flatten()
-    } else {
-        None
-    };
-    if let Some(s) = staged {
-        let _ = s.finalize();
     }
+    // Rate-limited staging (`§4.2` 50 ms) with `fsync`+`rename` performed OUTSIDE `shared.jobs`
+    // and serialized by `jobs_publish_lock` so `G-ACK <= 15 ms` and snapshots stay monotonic.
+    publish_jobs_snapshot_rate_limited(shared);
+    shared.notify_job_terminal(job.job_id);
 }
 
 // ===========================================================================
@@ -1424,7 +1570,7 @@ fn index_native_slices(
         };
 
         let ws_arc = shared.get_or_open_workspace(stored_slice.slice_sha256)?;
-        let t3_candidates = {
+        let (t3_candidates, t2_candidates) = {
             let mut ws = ws_arc
                 .lock()
                 .map_err(|_| TypedError::new(ErrorCode::Internal, 102))?;
@@ -1461,7 +1607,7 @@ fn index_native_slices(
                 .map_err(|_| TypedError::new(ErrorCode::Internal, 104))?;
             }
 
-            if shared.config.enable_background_t3
+            let t3 = if shared.config.enable_background_t3
                 && shared
                     .check_capability(Operation::DecompDeep, Some(facts.format))
                     .is_ok()
@@ -1469,8 +1615,46 @@ fn index_native_slices(
                 ws.rank_app_functions_by_centrality().unwrap_or_default()
             } else {
                 Vec::new()
-            }
+            };
+            let t2 = if shared.config.bg_t2
+                && shared
+                    .check_capability(Operation::DecompFast, Some(facts.format))
+                    .is_ok()
+            {
+                ws.select_top_app_fns_for_bg_t2(BG_T2_MAX_FNS)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (t3, t2)
         };
+
+        // Background T2 warm-up: batches of `BG_T2_BATCH` functions by centrality and
+        // size, claimed only while no foreground job is queued or running.
+        if !t2_candidates.is_empty()
+            && let Ok(mut jobs) = shared.jobs.lock()
+        {
+            for chunk in t2_candidates.chunks(BG_T2_BATCH) {
+                let mut args = Vec::with_capacity(1 + chunk.len() * 8);
+                args.push(b'B');
+                for va in chunk {
+                    args.extend_from_slice(&va.to_le_bytes());
+                }
+                let key = job_key(JobKind::DecompT2, Some(&stored_slice.slice_sha256), &args);
+                let payload = JobPayload::DecompT2Batch {
+                    slice_sha256: stored_slice.slice_sha256,
+                    entry_vas: chunk.to_vec(),
+                };
+                let _ = jobs.enqueue_or_coalesce(
+                    JobKind::DecompT2,
+                    Some(stored_slice.slice_sha256),
+                    key,
+                    PRIORITY_BACKGROUND_T2,
+                    &payload,
+                );
+            }
+            shared.wake_workers();
+        }
 
         // §8.2 Rule 3 & 4: queue non-blocking background T3 jobs for application functions
         // ordered by call-graph centrality; library functions are excluded.
@@ -1797,6 +1981,101 @@ fn run_view_miss(
             .map_err(|_| TypedError::new(ErrorCode::Internal, 117))?;
             Ok(None)
         }
+    }
+}
+
+/// Background T2 warm-up of several functions in one `DecompileT2Batch` round trip,
+/// published as one generation. Library functions and functions that already have
+/// C tokens (from a view miss or T3 in the meantime) are skipped.
+fn run_decomp_t2_batch(
+    shared: &SharedState,
+    slice_sha256: SliceSha256,
+    entry_vas: &[u64],
+) -> Result<Option<u64>, TypedError> {
+    if !shared.workspace_exists_on_disk(slice_sha256) {
+        return Err(TypedError::new(ErrorCode::NotFound, 4));
+    }
+    let ws_arc = shared.get_or_open_workspace(slice_sha256)?;
+    let needs_c = |ws: &WorkspaceStore, va: u64| -> Result<bool, TypedError> {
+        let is_app = ws
+            .is_library_function(va)
+            .map_err(|_| TypedError::new(ErrorCode::Internal, 130))?
+            == Some(false);
+        Ok(is_app
+            && ws
+                .load_cached_tokens(va, FnRenderKind::C)
+                .map_err(|_| TypedError::new(ErrorCode::Internal, 131))?
+                .is_none())
+    };
+
+    let (binary_sha256, data_model, todo) = {
+        let ws = ws_arc
+            .lock()
+            .map_err(|_| TypedError::new(ErrorCode::Internal, 132))?;
+        let mut todo = Vec::with_capacity(entry_vas.len());
+        for &va in entry_vas {
+            if !todo.contains(&va) && needs_c(&ws, va)? {
+                todo.push(va);
+            }
+        }
+        let bin = ws
+            .binary_sha256()
+            .map_err(|_| TypedError::new(ErrorCode::Internal, 133))?
+            .unwrap_or(BinarySha256(*slice_sha256.as_sha256()));
+        (bin, ws.data_model().unwrap_or_default(), todo)
+    };
+    if todo.is_empty() {
+        return Ok(None);
+    }
+
+    let sample_path = shared.samples.binary_path(&binary_sha256);
+    let resp = shared.transport.send_request(
+        binary_sha256,
+        &sample_path,
+        &WorkerRequest::DecompileT2Batch {
+            slice_sha256,
+            entry_vas: todo.clone(),
+        },
+    )?;
+    let (engine, results) = match resp {
+        WorkerResponse::DecompileBatchResult { engine, results } => (engine, results),
+        WorkerResponse::Error(err) => return Err(err),
+        _ => return Err(TypedError::new(ErrorCode::WorkerFailed, 134)),
+    };
+    if results.iter().any(|r| !todo.contains(&r.entry_va)) {
+        return Err(TypedError::new(ErrorCode::WorkerFailed, 135));
+    }
+
+    let tier = shared.transport.isolation_tier();
+    let claims_db = shared.config.claims_db_path();
+    let mut ws = ws_arc
+        .lock()
+        .map_err(|_| TypedError::new(ErrorCode::Internal, 136))?;
+    // INV-GEN-3 & S19: load ClaimsOverlay AFTER the Zone 2A RPC, WHILE holding the
+    // per-workspace lock, and enforce monotonic `claims_seq`.
+    let (claims_seq, overlay) =
+        load_claims_overlay_checked(&claims_db, &slice_sha256, data_model, 136)?;
+    let effective_claims_seq = claims_seq.max(ws.current_claims_seq());
+    let mut batch: Vec<(u64, &[lyse_proto::token::Token])> = Vec::with_capacity(results.len());
+    for r in &results {
+        if needs_c(&ws, r.entry_va)? {
+            batch.push((r.entry_va, &r.tokens));
+        }
+    }
+    if batch.is_empty() {
+        return Ok(None);
+    }
+    match ws.publish_decompiled_fns_batch(
+        engine,
+        &batch,
+        &overlay,
+        effective_claims_seq,
+        tier,
+        false,
+        true,
+    ) {
+        Ok(_) | Err(crate::facts::FactsError::NotFound) => Ok(None),
+        Err(_) => Err(TypedError::new(ErrorCode::Internal, 137)),
     }
 }
 
@@ -2231,6 +2510,7 @@ mod run_trace_tests {
             xrefs: Vec::new(),
             strs: Vec::new(),
             imps: Vec::new(),
+            syms: Vec::new(),
             asm_streams: Vec::new(),
         };
         let mut ws = WorkspaceStore::open(state, slice, Duration::ZERO).unwrap();
@@ -2410,6 +2690,7 @@ mod run_trace_tests {
                 xrefs: Vec::new(),
                 strs: Vec::new(),
                 imps: Vec::new(),
+                syms: Vec::new(),
                 asm_streams: Vec::new(),
             };
             let mut ws = WorkspaceStore::open(state, slice, Duration::ZERO).unwrap();
@@ -2435,6 +2716,8 @@ mod run_trace_tests {
                     lib_safe_token: None,
                     fn_content_hash: h_shared,
                     block_count: 2,
+                    sym: None,
+                    sym_safe_token: None,
                 },
                 FnRecord {
                     entry_va: 0x401100,
@@ -2443,6 +2726,8 @@ mod run_trace_tests {
                     lib_safe_token: None,
                     fn_content_hash: h_only_src,
                     block_count: 1,
+                    sym: None,
+                    sym_safe_token: None,
                 },
             ],
         );
@@ -2455,6 +2740,8 @@ mod run_trace_tests {
                 lib_safe_token: None,
                 fn_content_hash: h_shared,
                 block_count: 2,
+                sym: None,
+                sym_safe_token: None,
             }],
         );
 

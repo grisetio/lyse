@@ -18,7 +18,8 @@ use lyse_disasm::{CodeRegion, Isa, Seed, SeedKind};
 use lyse_proto::caps::TargetFormatIsa;
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::wire::{
-    ErrorCode, ImpRecord, MAX_IMPS, MAX_SEGS, MAX_STRS, SegKind, SegRecord, StrRecord, TypedError,
+    ErrorCode, ImpRecord, MAX_IMPS, MAX_SEGS, MAX_STRS, MAX_SYMS_PER_SLICE, SegKind, SegRecord,
+    StrRecord, SymRecord, TypedError,
 };
 use macho_unwind_info::UnwindInfo;
 use object::elf::{PF_R, PF_W, PF_X, PT_LOAD, SHF_EXECINSTR, SHF_WRITE};
@@ -59,6 +60,121 @@ pub struct RedactedSymMeta {
     pub safe_token: Option<u16>,
     pub is_import: bool,
     pub is_noreturn: bool,
+    /// Slice-relative offset of the exact name bytes hashed into `handle`.
+    pub name_file_off: u64,
+    /// Length of those bytes; `0` when the name has no contiguous bytes in the slice.
+    pub name_len: u32,
+}
+
+impl RedactedSymMeta {
+    /// `true` when `handle` can be re-verified against `slice[name_file_off..][..name_len]`.
+    pub fn is_backed(&self) -> bool {
+        self.name_len != 0
+    }
+}
+
+/// Slice-relative `(file_off, byte_len)` of `name` when it borrows directly from `slice_bytes`.
+///
+/// `object` parses names zero-copy, so ELF `.strtab`/`.dynstr`, Mach-O `LC_SYMTAB` string
+/// table, and PE export/import name bytes are subslices of the slice buffer. Their pointer
+/// offset is therefore their exact file offset, with no per-format string-table arithmetic.
+/// Returns `None` for empty or synthesized names (for example a Mach-O export-trie name).
+fn name_location(slice_bytes: &[u8], name: &[u8]) -> Option<(u64, u32)> {
+    if name.is_empty() {
+        return None;
+    }
+    let start = name.as_ptr().addr().checked_sub(slice_bytes.as_ptr().addr())?;
+    let end = start.checked_add(name.len())?;
+    let len = u32::try_from(name.len()).ok()?;
+    (slice_bytes.get(start..end)? == name).then_some((start as u64, len))
+}
+
+/// Keep `(file_off, byte_len)` only if the slice bytes there hash to `handle` (so
+/// `lyse view` re-verification of the handle always succeeds); otherwise `(0, 0)`.
+fn verified_location(slice_bytes: &[u8], handle: Handle, file_off: u64, byte_len: u32) -> (u64, u32) {
+    if byte_len == 0 {
+        return (0, 0);
+    }
+    let bytes = usize::try_from(file_off)
+        .ok()
+        .and_then(|start| slice_bytes.get(start..start.checked_add(byte_len as usize)?));
+    match bytes {
+        Some(raw) if Handle::from_raw_bytes(handle.kind, handle.loc, raw).hash6 == handle.hash6 => {
+            (file_off, byte_len)
+        }
+        _ => (0, 0),
+    }
+}
+
+/// Build symbol metadata for `raw_name`, hashing exactly the bytes at its slice location.
+fn sym_meta(
+    slice_bytes: &[u8],
+    loc: HandleLoc,
+    raw_name: &[u8],
+    is_import: bool,
+    demangler: &CompositeDemangler,
+) -> RedactedSymMeta {
+    let name_str = std::str::from_utf8(raw_name).unwrap_or("");
+    let (name_file_off, name_len) = name_location(slice_bytes, raw_name).unwrap_or((0, 0));
+    RedactedSymMeta {
+        handle: canonical_sym_handle(loc, raw_name),
+        safe_token: match_safe_token(name_str, demangler),
+        is_import,
+        is_noreturn: is_known_noreturn(name_str, demangler),
+        name_file_off,
+        name_len,
+    }
+}
+
+/// Insert `meta` at `va` unless a symbol is already there; a backed (re-verifiable) name
+/// replaces an unbacked one so `FnRecord.sym` points at a resolvable handle when possible.
+fn insert_sym_meta(sym_by_va: &mut HashMap<u64, RedactedSymMeta>, va: u64, meta: RedactedSymMeta) {
+    sym_by_va
+        .entry(va)
+        .and_modify(|cur| {
+            if !cur.is_backed() && meta.is_backed() {
+                *cur = meta;
+            }
+        })
+        .or_insert(meta);
+}
+
+/// `true` for a symbol-table entry that names a defined location: not undefined, not a
+/// section or file symbol, and not an ELF mapping symbol (`$x`, `$d`, `$a`, `$t`,
+/// optionally `.<suffix>`), which marks code/data runs rather than naming anything.
+///
+/// The same rule decides both `sym_by_va` naming and `SymRecord` emission, so every
+/// backed name used for a VA has a `sym` row.
+fn is_naming_symbol(sym: &object::Symbol<'_, '_>, raw_name: &[u8]) -> bool {
+    let is_mapping = matches!(raw_name, [b'$', b'x' | b'd' | b'a' | b't'])
+        || matches!(raw_name, [b'$', b'x' | b'd' | b'a' | b't', b'.', ..]);
+    !raw_name.is_empty()
+        && !sym.is_undefined()
+        && !matches!(sym.kind(), SymbolKind::Section | SymbolKind::File)
+        && !is_mapping
+}
+
+/// Defined-symbol table records, deduplicated by handle and capped at `MAX_SYMS_PER_SLICE`.
+#[derive(Default)]
+struct SymTable {
+    seen: std::collections::HashSet<Handle>,
+    out: Vec<SymRecord>,
+}
+
+impl SymTable {
+    fn push(&mut self, va: u64, meta: &RedactedSymMeta) {
+        if !meta.is_backed() || self.out.len() >= MAX_SYMS_PER_SLICE || !self.seen.insert(meta.handle)
+        {
+            return;
+        }
+        self.out.push(SymRecord {
+            handle: meta.handle,
+            va: Some(va),
+            file_off: meta.name_file_off,
+            byte_len: meta.name_len,
+            safe_token: meta.safe_token,
+        });
+    }
 }
 
 /// Contiguous executable code region slice indices within the sample slice.
@@ -92,6 +208,8 @@ pub struct T0Output {
     pub segs: Vec<SegRecord>,
     pub strs: Vec<StrRecord>,
     pub imps: Vec<ImpRecord>,
+    /// Defined symbols with re-verifiable name bytes (`sym` table).
+    pub syms: Vec<SymRecord>,
     pub code_regions: Vec<CodeRegionSpan>,
     pub seeds: Vec<Seed>,
     pub relocs: Vec<(u64, u8)>,
@@ -671,6 +789,8 @@ fn extract_pe_pdata_seeds(file: &File<'_>, seeds: &mut Vec<Seed>) {
 /// indirect jumps to GOT/import slots. This maps stub VAs to their target import
 /// metadata (so calls to `bl _exit` or `call printf@plt` get `CallKind::Import`,
 /// `SafeToken` resolution, and `noreturn` hints!).
+///
+/// Returns the resolved `(stub_va, slot_va)` pairs.
 fn resolve_stub_imports(
     isa: Isa,
     slice_bytes: &[u8],
@@ -678,9 +798,9 @@ fn resolve_stub_imports(
     sym_by_va: &mut HashMap<u64, RedactedSymMeta>,
     noreturn: &mut Vec<u64>,
     seeds: &mut Vec<Seed>,
-) {
+) -> Vec<(u64, u64)> {
     let dec = lyse_disasm::decoder_for(isa);
-    let mut resolved_stubs: Vec<(u64, RedactedSymMeta)> = Vec::new();
+    let mut resolved_stubs: Vec<(u64, u64, RedactedSymMeta)> = Vec::new();
 
     for span in code_regions.iter().filter(|s| s.is_stub_section) {
         let Some(bytes) = slice_bytes.get(span.file_start..span.file_end) else {
@@ -696,14 +816,29 @@ fn resolve_stub_imports(
                     let mut adrp_page: Option<(u8, u64)> = None;
                     let mut got_va: Option<u64> = None;
                     let mut stub_len = 4usize;
+                    // A stub starts with its ADRP, optionally after a `bti`. Without this
+                    // anchor a window starting in padding (the PLT header's trailing `nop`s)
+                    // would claim the next entry's GOT slot at the wrong VA.
+                    let word = u32::from_le_bytes([
+                        bytes[off],
+                        bytes[off + 1],
+                        bytes[off + 2],
+                        bytes[off + 3],
+                    ]);
+                    let first_step = usize::from((word & 0xFFFF_FF3F) == 0xD503_241F);
 
-                    for step in 0..5 {
+                    for step in first_step..5 {
                         let pos = off + step * 4;
                         if pos + 4 > bytes.len() {
                             break;
                         }
                         let va = span.va.wrapping_add(pos as u64);
                         let insn = dec.decode(va, &bytes[pos..pos + 4]);
+                        if step == first_step
+                            && !matches!(insn.page_op, lyse_disasm::PageOp::Def { .. })
+                        {
+                            break;
+                        }
                         match insn.page_op {
                             lyse_disasm::PageOp::Def { reg, page } => {
                                 adrp_page = Some((reg, page));
@@ -735,7 +870,7 @@ fn resolve_stub_imports(
                     if let Some(slot_va) = got_va
                         && let Some(&meta) = sym_by_va.get(&slot_va)
                     {
-                        resolved_stubs.push((stub_va, meta));
+                        resolved_stubs.push((stub_va, slot_va, meta));
                         seeds.push(Seed {
                             va: stub_va,
                             kind: SeedKind::Relocation,
@@ -775,7 +910,7 @@ fn resolve_stub_imports(
                             .find(|m| m.kind == lyse_disasm::MemRefKind::RipRelative)
                         && let Some(&meta) = sym_by_va.get(&mref.target)
                     {
-                        resolved_stubs.push((stub_va, meta));
+                        resolved_stubs.push((stub_va, mref.target, meta));
                         seeds.push(Seed {
                             va: stub_va,
                             kind: SeedKind::Relocation,
@@ -789,12 +924,70 @@ fn resolve_stub_imports(
         }
     }
 
-    for (stub_va, meta) in resolved_stubs {
-        sym_by_va.entry(stub_va).or_insert(meta);
+    let mut pairs = Vec::with_capacity(resolved_stubs.len());
+    for (stub_va, slot_va, meta) in resolved_stubs {
+        // A stub is named by the import it jumps through.
+        sym_by_va.insert(stub_va, meta);
         if meta.is_noreturn {
             noreturn.push(stub_va);
         }
+        pairs.push((stub_va, slot_va));
     }
+    pairs
+}
+
+/// One imported function of a PE64 image: its IAT slot VA and its name bytes (`None` when
+/// imported by ordinal, carrying the ordinal instead).
+struct PeIatImport<'data> {
+    slot_va: u64,
+    name: Result<&'data [u8], u16>,
+}
+
+/// Walk the PE64 `IMAGE_IMPORT_DESCRIPTOR` table. Each imported function's IAT slot is
+/// `image_base + FirstThunk + 8 * i`, the target of `call qword ptr [rip + slot]`.
+fn pe_iat_imports<'data>(file: &File<'data>) -> Vec<PeIatImport<'data>> {
+    use object::pe::ImageNtHeaders64;
+    use object::read::pe::Import;
+
+    let File::Pe64(pe) = file else {
+        return Vec::new();
+    };
+    let image_base = pe.relative_address_base();
+    let Ok(Some(table)) = pe.import_table() else {
+        return Vec::new();
+    };
+    let Ok(mut descriptors) = table.descriptors() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    while let Ok(Some(desc)) = descriptors.next() {
+        let first_thunk = desc.first_thunk.get(object::LittleEndian);
+        // Bound imports overwrite the IAT on disk; the lookup table keeps the names.
+        let lookup = match desc.original_first_thunk.get(object::LittleEndian) {
+            0 => first_thunk,
+            rva => rva,
+        };
+        let Ok(mut thunks) = table.thunks(lookup) else {
+            continue;
+        };
+        let mut slot_rva = u64::from(first_thunk);
+        while out.len() < MAX_IMPS {
+            let Ok(Some(thunk)) = thunks.next::<ImageNtHeaders64>() else {
+                break;
+            };
+            let name = match table.import::<ImageNtHeaders64>(thunk) {
+                Ok(Import::Name(_, name)) => Ok(name),
+                Ok(Import::Ordinal(ord)) => Err(ord),
+                Err(_) => break,
+            };
+            out.push(PeIatImport {
+                slot_va: image_base.wrapping_add(slot_rva),
+                name,
+            });
+            slot_rva += 8;
+        }
+    }
+    out
 }
 
 /// Run T0 Fast Indexing on a single thin binary slice.
@@ -949,11 +1142,19 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
             metadata.pac_fixup_count = cf.pac_fixup_count;
             relocs.extend_from_slice(&cf.fixup_ranges);
             for bind in &cf.binds {
+                let (name_file_off, name_len) = verified_location(
+                    slice_bytes,
+                    bind.sym_handle,
+                    bind.name_file_off,
+                    bind.name_len,
+                );
                 let meta = RedactedSymMeta {
                     handle: bind.sym_handle,
                     safe_token: bind.safe_token,
                     is_import: true,
                     is_noreturn: bind.is_noreturn,
+                    name_file_off,
+                    name_len,
                 };
                 sym_by_va.insert(bind.va, meta);
                 if bind.is_noreturn {
@@ -964,6 +1165,9 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
                         handle: bind.sym_handle,
                         va: bind.va,
                         safe_token: bind.safe_token,
+                        stub_va: None,
+                        file_off: name_file_off,
+                        byte_len: name_len,
                     });
                 }
             }
@@ -971,35 +1175,33 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
     }
 
     // Symbol table & dynamic symbol table.
+    let mut syms = SymTable::default();
     let mut dyn_sym_meta_by_index: HashMap<object::SymbolIndex, RedactedSymMeta> = HashMap::new();
     for sym in file.dynamic_symbols() {
         let raw_name = sym.name_bytes().unwrap_or(b"");
         if raw_name.is_empty() {
             continue;
         }
-        let name_str = std::str::from_utf8(raw_name).unwrap_or("");
         let va = sym.address();
+        // Undefined symbols have no VA: locate them by their name bytes when possible.
         let loc = if va != 0 {
             HandleLoc::Va(va)
         } else {
-            HandleLoc::FileOff(sym.index().0 as u64)
+            match name_location(slice_bytes, raw_name) {
+                Some((off, _)) => HandleLoc::FileOff(off),
+                None => HandleLoc::FileOff(sym.index().0 as u64),
+            }
         };
-        let handle = canonical_sym_handle(loc, raw_name);
-        let safe_token = match_safe_token(name_str, &demangler);
-        let is_nr = is_known_noreturn(name_str, &demangler);
-        let is_imp = sym.is_undefined();
-        let meta = RedactedSymMeta {
-            handle,
-            safe_token,
-            is_import: is_imp,
-            is_noreturn: is_nr,
-        };
+        let meta = sym_meta(slice_bytes, loc, raw_name, sym.is_undefined(), &demangler);
         dyn_sym_meta_by_index.insert(sym.index(), meta);
-        if va != 0 {
-            sym_by_va.entry(va).or_insert(meta);
-            if is_nr {
+        // Undefined symbols with a value (a non-PIE PLT canonical address) are named by
+        // their import when the stub resolves, below.
+        if va != 0 && is_naming_symbol(&sym, raw_name) {
+            insert_sym_meta(&mut sym_by_va, va, meta);
+            if meta.is_noreturn {
                 noreturn.push(va);
             }
+            syms.push(va, &meta);
             if sym.is_definition() && sym.kind() == SymbolKind::Text {
                 seeds.push(Seed {
                     va,
@@ -1015,21 +1217,13 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
         if va == 0 {
             continue;
         }
-        if !raw_name.is_empty() {
-            let name_str = std::str::from_utf8(raw_name).unwrap_or("");
-            let handle = canonical_sym_handle(HandleLoc::Va(va), raw_name);
-            let safe_token = match_safe_token(name_str, &demangler);
-            let is_nr = is_known_noreturn(name_str, &demangler);
-            let meta = RedactedSymMeta {
-                handle,
-                safe_token,
-                is_import: sym.is_undefined(),
-                is_noreturn: is_nr,
-            };
-            sym_by_va.entry(va).or_insert(meta);
-            if is_nr {
+        if is_naming_symbol(&sym, raw_name) {
+            let meta = sym_meta(slice_bytes, HandleLoc::Va(va), raw_name, false, &demangler);
+            insert_sym_meta(&mut sym_by_va, va, meta);
+            if meta.is_noreturn {
                 noreturn.push(va);
             }
+            syms.push(va, &meta);
         }
         if sym.is_definition()
             && (sym.kind() == SymbolKind::Text
@@ -1058,16 +1252,9 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
                 NameOrOrdinal::Ordinal(_) => b"",
             };
             if !raw_name.is_empty() {
-                let name_str = std::str::from_utf8(raw_name).unwrap_or("");
-                let handle = canonical_sym_handle(HandleLoc::Va(va), raw_name);
-                let safe_token = match_safe_token(name_str, &demangler);
-                let is_nr = is_known_noreturn(name_str, &demangler);
-                sym_by_va.entry(va).or_insert(RedactedSymMeta {
-                    handle,
-                    safe_token,
-                    is_import: false,
-                    is_noreturn: is_nr,
-                });
+                let meta = sym_meta(slice_bytes, HandleLoc::Va(va), raw_name, false, &demangler);
+                insert_sym_meta(&mut sym_by_va, va, meta);
+                syms.push(va, &meta);
             }
             if code_regions
                 .iter()
@@ -1087,30 +1274,76 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
             let size_bytes = (rel.size() / 8).clamp(1, 8);
             relocs.push((rel_va, size_bytes));
             if let RelocationTarget::Symbol(idx) = rel.target()
-                && let Some(&meta) = dyn_sym_meta_by_index.get(&idx)
+                && let Some(&sym_meta) = dyn_sym_meta_by_index.get(&idx)
             {
+                // Imports are named by their GOT slot so tokens, `FnRecord.sym` of the
+                // PLT stub, and the `imp` row all carry the same handle.
+                let meta = if sym_meta.is_import {
+                    RedactedSymMeta {
+                        handle: Handle {
+                            kind: HandleKind::Sym,
+                            loc: HandleLoc::Va(rel_va),
+                            hash6: sym_meta.handle.hash6,
+                        },
+                        ..sym_meta
+                    }
+                } else {
+                    sym_meta
+                };
                 sym_by_va.insert(rel_va, meta);
                 if meta.is_noreturn {
                     noreturn.push(rel_va);
                 }
                 if meta.is_import && imps_by_va.len() < MAX_IMPS {
-                    let handle = Handle {
-                        kind: HandleKind::Sym,
-                        loc: HandleLoc::Va(rel_va),
-                        hash6: meta.handle.hash6,
-                    };
                     imps_by_va.entry(rel_va).or_insert(ImpRecord {
-                        handle,
+                        handle: meta.handle,
                         va: rel_va,
                         safe_token: meta.safe_token,
+                        stub_va: None,
+                        file_off: meta.name_file_off,
+                        byte_len: meta.name_len,
                     });
                 }
             }
         }
     }
 
-    // High-level `object::Object::imports()` (PE IAT, classic Mach-O, ELF fallback).
+    // PE IAT slots: imports keyed by the slot their indirect calls read.
+    for imp in pe_iat_imports(&file) {
+        if imps_by_va.len() >= MAX_IMPS {
+            break;
+        }
+        let meta = match imp.name {
+            Ok(name) => sym_meta(slice_bytes, HandleLoc::Va(imp.slot_va), name, true, &demangler),
+            // An ordinal has no name bytes in the file: its handle stays unbacked.
+            Err(ord) => RedactedSymMeta {
+                handle: canonical_sym_handle(HandleLoc::Va(imp.slot_va), &ord.to_le_bytes()),
+                safe_token: None,
+                is_import: true,
+                is_noreturn: false,
+                name_file_off: 0,
+                name_len: 0,
+            },
+        };
+        sym_by_va.insert(imp.slot_va, meta);
+        if meta.is_noreturn {
+            noreturn.push(imp.slot_va);
+        }
+        imps_by_va.entry(imp.slot_va).or_insert(ImpRecord {
+            handle: meta.handle,
+            va: imp.slot_va,
+            safe_token: meta.safe_token,
+            stub_va: None,
+            file_off: meta.name_file_off,
+            byte_len: meta.name_len,
+        });
+    }
+
+    // High-level `object::Object::imports()` (classic Mach-O, ELF fallback; PE imports
+    // above are skipped here by name hash).
     if let Ok(imports) = file.imports() {
+        let mut seen_import_hashes: std::collections::HashSet<[u8; 6]> =
+            imps_by_va.values().map(|r| r.handle.hash6).collect();
         for (idx, imp) in imports.flatten().enumerate() {
             if imps_by_va.len() >= MAX_IMPS {
                 break;
@@ -1123,39 +1356,47 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
                     &ord_buf
                 }
             };
-            let name_str = std::str::from_utf8(raw_name).unwrap_or("");
-            let safe_token = match_safe_token(name_str, &demangler);
-            let is_nr = is_known_noreturn(name_str, &demangler);
-
             // Check if this import was already recorded via chained fixups or dynamic relocs.
             let probe_hash =
                 Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::Va(0), raw_name).hash6;
-            let already_seen = imps_by_va.values().any(|r| r.handle.hash6 == probe_hash);
-            if already_seen {
+            if !seen_import_hashes.insert(probe_hash) {
                 continue;
             }
 
-            let synth_va = 0u64;
-            let handle = canonical_sym_handle(HandleLoc::FileOff(idx as u64), raw_name);
+            // Ordinal imports have no name bytes in the file and stay unbacked.
+            let loc = match name_location(slice_bytes, raw_name) {
+                Some((off, _)) => HandleLoc::FileOff(off),
+                None => HandleLoc::FileOff(idx as u64),
+            };
+            let meta = sym_meta(slice_bytes, loc, raw_name, true, &demangler);
             let key = (idx as u64) << 1 | 1; // avoid colliding with VA 0
             imps_by_va.entry(key).or_insert(ImpRecord {
-                handle,
-                va: synth_va,
-                safe_token,
+                handle: meta.handle,
+                va: 0,
+                safe_token: meta.safe_token,
+                stub_va: None,
+                file_off: meta.name_file_off,
+                byte_len: meta.name_len,
             });
-            let _ = is_nr;
         }
     }
 
-    // Resolve `.plt` / `__stubs` entries to their GOT import slots.
-    resolve_stub_imports(
+    // Resolve `.plt` / `__stubs` entries to their GOT import slots, and record the lowest
+    // stub per slot on its import so `imp.stub_va` matches `CallRecord.to_va`.
+    for (stub_va, slot_va) in resolve_stub_imports(
         isa,
         slice_bytes,
         &code_regions,
         &mut sym_by_va,
         &mut noreturn,
         &mut seeds,
-    );
+    ) {
+        if let Some(imp) = imps_by_va.get_mut(&slot_va)
+            && imp.va == slot_va
+        {
+            imp.stub_va = Some(imp.stub_va.map_or(stub_va, |cur| cur.min(stub_va)));
+        }
+    }
 
     // 5. Unwind-table function start seeds.
     if file.endianness() == Endianness::Little {
@@ -1183,6 +1424,8 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
     noreturn.dedup();
     strs.sort_by_key(|s| (s.va.unwrap_or(u64::MAX), s.file_off));
     let imps: Vec<ImpRecord> = imps_by_va.into_values().take(MAX_IMPS).collect();
+    let mut syms = syms.out;
+    syms.sort_by_key(|s| (s.va, s.file_off, s.handle.hash6));
 
     Ok(T0Output {
         format,
@@ -1190,6 +1433,7 @@ pub fn index_t0(slice_bytes: &[u8], slice_offset: u64) -> Result<T0Output, Typed
         segs,
         strs,
         imps,
+        syms,
         code_regions,
         seeds,
         relocs,

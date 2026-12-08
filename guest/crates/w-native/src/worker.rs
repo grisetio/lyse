@@ -86,6 +86,7 @@ impl NativeWorker {
                 value,
             } => self.handle_mech_check(*slice_sha256, *entry_va, *claim_kind, value),
             WorkerRequest::DecompileT2 { .. }
+            | WorkerRequest::DecompileT2Batch { .. }
             | WorkerRequest::DecompileT3 { .. }
             | WorkerRequest::VerifyCheck { .. }
             | WorkerRequest::InspectApk { .. }

@@ -39,6 +39,13 @@ pub const MAX_CALLS: usize = 1_048_576;
 pub const MAX_XREFS: usize = 1_048_576;
 pub const MAX_STRS: usize = 262_144;
 pub const MAX_IMPS: usize = 65_536;
+/// Maximum symbol-table records in one [`T0T1Facts`].
+pub const MAX_SYMS_PER_SLICE: usize = 262_144;
+/// Maximum entry VAs in one [`WorkerRequest::DecompileT2Batch`] and results in one
+/// [`WorkerResponse::DecompileBatchResult`].
+pub const MAX_T2_BATCH_VAS: usize = 32;
+/// Maximum diagnostics attached to one [`DecompileBatchEntry`].
+pub const MAX_DIAGS_PER_BATCH_ENTRY: usize = 64;
 pub const MAX_FN_TOKEN_STREAMS: usize = 65_536;
 pub const MAX_TOKENS_PER_STREAM: usize = 65_536;
 pub const MAX_DEGRADED_REASONS: usize = 8;
@@ -258,6 +265,10 @@ pub struct FnRecord {
     pub lib_safe_token: Option<u16>,
     pub fn_content_hash: FnContentHash,
     pub block_count: u32,
+    /// Redacted handle of the symbol naming this function, if any (`HandleKind::Sym`).
+    pub sym: Option<Handle>,
+    /// Allowlisted index of that symbol's name, if it is in `SAFE_TOKENS` (INV-RED-3).
+    pub sym_safe_token: Option<u16>,
 }
 
 /// Call edge kind (`call` table).
@@ -343,6 +354,29 @@ pub struct ImpRecord {
     pub handle: Handle,
     pub va: u64,
     pub safe_token: Option<u16>,
+    /// VA of the PLT / stub trampoline that calls through this import, if one exists.
+    pub stub_va: Option<u64>,
+    /// Slice-relative file offset of the import's name bytes.
+    pub file_off: u64,
+    /// Length of the import's name bytes at `file_off`.
+    pub byte_len: u32,
+}
+
+/// Redacted symbol-table record (`sym` table, §4.2, INV-DB-5).
+///
+/// The name never crosses the wire: only its canonical handle, its location, and its
+/// `SAFE_TOKENS` index when allowlisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SymRecord {
+    /// Always `HandleKind::Sym`.
+    pub handle: Handle,
+    /// Symbol value as a VA; `None` for undefined or absolute-less symbols.
+    pub va: Option<u64>,
+    /// Slice-relative file offset of the symbol's name bytes.
+    pub file_off: u64,
+    /// Length of the symbol's name bytes at `file_off`.
+    pub byte_len: u32,
+    pub safe_token: Option<u16>,
 }
 
 /// Disassembly or decompilation token stream for one function (§6.2).
@@ -362,7 +396,19 @@ pub struct T0T1Facts {
     pub xrefs: Vec<XrefRecord>,
     pub strs: Vec<StrRecord>,
     pub imps: Vec<ImpRecord>,
+    /// At most [`MAX_SYMS_PER_SLICE`] entries.
+    pub syms: Vec<SymRecord>,
     pub asm_streams: Vec<FnTokenStream>,
+}
+
+/// One function's result inside [`WorkerResponse::DecompileBatchResult`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecompileBatchEntry {
+    pub entry_va: u64,
+    /// At most [`MAX_TOKENS_PER_STREAM`] tokens.
+    pub tokens: Vec<Token>,
+    /// At most [`MAX_DIAGS_PER_BATCH_ENTRY`] codes.
+    pub diags: Vec<DiagCode>,
 }
 
 /// Typed verdict returned by Zone 2B `w-verify` over its dedicated vsock channel (§5.6, §7.1).
@@ -565,6 +611,13 @@ pub enum DaemonRequest {
         dst_slice_sha256: SliceSha256,
         dry_run: bool,
     },
+    /// Block until `job_id` reaches a terminal state or `timeout_secs` elapses, then
+    /// answer like [`DaemonRequest::JobStatus`]. The daemon waits on a condition
+    /// variable, so clients never poll.
+    WaitJob {
+        job_id: JobId,
+        timeout_secs: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -748,6 +801,13 @@ pub enum WorkerRequest {
         offset: u64,
         max_len: u32,
     },
+    /// Decompile several functions of one slice in a single worker round trip.
+    /// `entry_vas` holds `1..=MAX_T2_BATCH_VAS` distinct VAs. Answered with
+    /// [`WorkerResponse::DecompileBatchResult`].
+    DecompileT2Batch {
+        slice_sha256: SliceSha256,
+        entry_vas: Vec<u64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -774,6 +834,29 @@ pub enum WorkerResponse {
         bytes: Vec<u8>,
         eof: bool,
     },
+    /// Results for a [`WorkerRequest::DecompileT2Batch`]: at most [`MAX_T2_BATCH_VAS`]
+    /// entries with distinct `entry_va`s.
+    DecompileBatchResult {
+        engine: RenderEngine,
+        results: Vec<DecompileBatchEntry>,
+    },
+}
+
+/// Check that `vas` is non-empty, within `MAX_T2_BATCH_VAS`, and free of duplicates.
+fn validate_batch_vas(vas: impl ExactSizeIterator<Item = u64> + Clone) -> Result<(), WireError> {
+    let n = vas.len();
+    if n > MAX_T2_BATCH_VAS {
+        return Err(WireError::SizeLimitExceeded);
+    }
+    if n == 0 {
+        return Err(WireError::InvalidField);
+    }
+    for (i, a) in vas.clone().enumerate() {
+        if vas.clone().skip(i + 1).any(|b| b == a) {
+            return Err(WireError::InvalidField);
+        }
+    }
+    Ok(())
 }
 
 // ===========================================================================
@@ -980,6 +1063,46 @@ impl Encoder {
             }
         }
         self.put_raw(&h.hash6);
+    }
+
+    fn put_opt_u64(&mut self, v: Option<u64>) {
+        match v {
+            Some(v) => {
+                self.put_u8(1);
+                self.put_u64(v);
+            }
+            None => self.put_u8(0),
+        }
+    }
+
+    /// Encode an optional `HandleKind::Sym` handle.
+    fn put_opt_sym_handle(&mut self, h: Option<Handle>) -> Result<(), WireError> {
+        match h {
+            Some(h) => {
+                if h.kind != HandleKind::Sym {
+                    return Err(WireError::InvalidField);
+                }
+                self.put_u8(1);
+                self.put_handle(h);
+            }
+            None => self.put_u8(0),
+        }
+        Ok(())
+    }
+
+    /// Encode an optional `SAFE_TOKENS` index, rejecting out-of-table values (INV-RED-3).
+    fn put_opt_safe_token(&mut self, idx: Option<u16>) -> Result<(), WireError> {
+        match idx {
+            Some(idx) => {
+                if safe_token_name(idx).is_none() {
+                    return Err(WireError::InvalidToken);
+                }
+                self.put_u8(1);
+                self.put_u16(idx);
+            }
+            None => self.put_u8(0),
+        }
+        Ok(())
     }
 
     fn put_token(&mut self, tok: Token) -> Result<(), WireError> {
@@ -1308,6 +1431,41 @@ impl<'a> Decoder<'a> {
         Ok(Handle { kind, loc, hash6 })
     }
 
+    fn opt_u64(&mut self) -> Result<Option<u64>, WireError> {
+        Ok(if self.bool()? {
+            Some(self.u64()?)
+        } else {
+            None
+        })
+    }
+
+    fn sym_handle(&mut self) -> Result<Handle, WireError> {
+        let h = self.handle()?;
+        if h.kind != HandleKind::Sym {
+            return Err(WireError::InvalidField);
+        }
+        Ok(h)
+    }
+
+    fn opt_sym_handle(&mut self) -> Result<Option<Handle>, WireError> {
+        Ok(if self.bool()? {
+            Some(self.sym_handle()?)
+        } else {
+            None
+        })
+    }
+
+    fn opt_safe_token(&mut self) -> Result<Option<u16>, WireError> {
+        if !self.bool()? {
+            return Ok(None);
+        }
+        let idx = self.u16()?;
+        if safe_token_name(idx).is_none() {
+            return Err(WireError::InvalidToken);
+        }
+        Ok(Some(idx))
+    }
+
     fn token(&mut self) -> Result<Token, WireError> {
         let tok = match self.u8()? {
             1 => Token::Keyword(Keyword::from_u16(self.u16()?).ok_or(WireError::InvalidEnum)?),
@@ -1568,6 +1726,14 @@ impl WireCodec for DaemonRequest {
                 enc.put_raw(dst_slice_sha256.as_bytes());
                 enc.put_bool(*dry_run);
             }
+            Self::WaitJob {
+                job_id,
+                timeout_secs,
+            } => {
+                enc.put_u8(10);
+                enc.put_raw(&job_id.to_bytes());
+                enc.put_u32(*timeout_secs);
+            }
         }
         Ok(())
     }
@@ -1614,6 +1780,10 @@ impl WireCodec for DaemonRequest {
                 src_slice_sha256: SliceSha256::from_bytes(dec.fixed::<32>()?),
                 dst_slice_sha256: SliceSha256::from_bytes(dec.fixed::<32>()?),
                 dry_run: dec.bool()?,
+            }),
+            10 => Ok(Self::WaitJob {
+                job_id: JobId::from_bytes(dec.fixed::<16>()?),
+                timeout_secs: dec.u32()?,
             }),
             t => Err(WireError::UnknownTag(t)),
         }
@@ -2137,6 +2307,18 @@ impl WireCodec for WorkerRequest {
                 enc.put_u64(*offset);
                 enc.put_u32(*max_len);
             }
+            Self::DecompileT2Batch {
+                slice_sha256,
+                entry_vas,
+            } => {
+                validate_batch_vas(entry_vas.iter().copied())?;
+                enc.put_u8(10);
+                enc.put_raw(slice_sha256.as_bytes());
+                enc.put_u32(entry_vas.len() as u32);
+                for &va in entry_vas {
+                    enc.put_u64(va);
+                }
+            }
         }
         Ok(())
     }
@@ -2209,6 +2391,22 @@ impl WireCodec for WorkerRequest {
                     max_len,
                 })
             }
+            10 => {
+                let slice_sha256 = SliceSha256::from_bytes(dec.fixed::<32>()?);
+                let count = dec.u32()? as usize;
+                if count > MAX_T2_BATCH_VAS {
+                    return Err(WireError::SizeLimitExceeded);
+                }
+                let mut entry_vas = Vec::with_capacity(count);
+                for _ in 0..count {
+                    entry_vas.push(dec.u64()?);
+                }
+                validate_batch_vas(entry_vas.iter().copied())?;
+                Ok(Self::DecompileT2Batch {
+                    slice_sha256,
+                    entry_vas,
+                })
+            }
             t => Err(WireError::UnknownTag(t)),
         }
     }
@@ -2240,6 +2438,7 @@ impl WireCodec for WorkerResponse {
                     || facts.xrefs.len() > MAX_XREFS
                     || facts.strs.len() > MAX_STRS
                     || facts.imps.len() > MAX_IMPS
+                    || facts.syms.len() > MAX_SYMS_PER_SLICE
                     || facts.asm_streams.len() > MAX_FN_TOKEN_STREAMS
                 {
                     return Err(WireError::SizeLimitExceeded);
@@ -2261,18 +2460,11 @@ impl WireCodec for WorkerResponse {
                     enc.put_u64(f.entry_va);
                     enc.put_u64(f.size);
                     enc.put_bool(f.is_lib);
-                    match f.lib_safe_token {
-                        Some(idx) => {
-                            if safe_token_name(idx).is_none() {
-                                return Err(WireError::InvalidToken);
-                            }
-                            enc.put_u8(1);
-                            enc.put_u16(idx);
-                        }
-                        None => enc.put_u8(0),
-                    }
+                    enc.put_opt_safe_token(f.lib_safe_token)?;
                     enc.put_fn_content_hash(&f.fn_content_hash);
                     enc.put_u32(f.block_count);
+                    enc.put_opt_sym_handle(f.sym)?;
+                    enc.put_opt_safe_token(f.sym_safe_token)?;
                 }
 
                 enc.put_u32(facts.calls.len() as u32);
@@ -2305,18 +2497,27 @@ impl WireCodec for WorkerResponse {
 
                 enc.put_u32(facts.imps.len() as u32);
                 for imp in &facts.imps {
+                    if imp.handle.kind != HandleKind::Sym {
+                        return Err(WireError::InvalidField);
+                    }
                     enc.put_handle(imp.handle);
                     enc.put_u64(imp.va);
-                    match imp.safe_token {
-                        Some(idx) => {
-                            if safe_token_name(idx).is_none() {
-                                return Err(WireError::InvalidToken);
-                            }
-                            enc.put_u8(1);
-                            enc.put_u16(idx);
-                        }
-                        None => enc.put_u8(0),
+                    enc.put_opt_safe_token(imp.safe_token)?;
+                    enc.put_opt_u64(imp.stub_va);
+                    enc.put_u64(imp.file_off);
+                    enc.put_u32(imp.byte_len);
+                }
+
+                enc.put_u32(facts.syms.len() as u32);
+                for sym in &facts.syms {
+                    if sym.handle.kind != HandleKind::Sym {
+                        return Err(WireError::InvalidField);
                     }
+                    enc.put_handle(sym.handle);
+                    enc.put_opt_u64(sym.va);
+                    enc.put_u64(sym.file_off);
+                    enc.put_u32(sym.byte_len);
+                    enc.put_opt_safe_token(sym.safe_token)?;
                 }
 
                 enc.put_u32(facts.asm_streams.len() as u32);
@@ -2434,6 +2635,23 @@ impl WireCodec for WorkerResponse {
                 enc.put_bytes(bytes, MAX_SLICE_CHUNK_BYTES)?;
                 enc.put_bool(*eof);
             }
+            Self::DecompileBatchResult { engine, results } => {
+                validate_batch_vas(results.iter().map(|r| r.entry_va))?;
+                enc.put_u8(10);
+                enc.put_u8(engine.as_u8());
+                enc.put_u32(results.len() as u32);
+                for r in results {
+                    if r.diags.len() > MAX_DIAGS_PER_BATCH_ENTRY {
+                        return Err(WireError::SizeLimitExceeded);
+                    }
+                    enc.put_u64(r.entry_va);
+                    enc.put_tokens(&r.tokens)?;
+                    enc.put_u32(r.diags.len() as u32);
+                    for &d in &r.diags {
+                        enc.put_u16(d.as_u16());
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2495,17 +2713,11 @@ impl WireCodec for WorkerResponse {
                     let entry_va = dec.u64()?;
                     let size = dec.u64()?;
                     let is_lib = dec.bool()?;
-                    let lib_safe_token = if dec.bool()? {
-                        let idx = dec.u16()?;
-                        if safe_token_name(idx).is_none() {
-                            return Err(WireError::InvalidToken);
-                        }
-                        Some(idx)
-                    } else {
-                        None
-                    };
+                    let lib_safe_token = dec.opt_safe_token()?;
                     let fn_content_hash = dec.fn_content_hash()?;
                     let block_count = dec.u32()?;
+                    let sym = dec.opt_sym_handle()?;
+                    let sym_safe_token = dec.opt_safe_token()?;
                     fns.push(FnRecord {
                         entry_va,
                         size,
@@ -2513,6 +2725,8 @@ impl WireCodec for WorkerResponse {
                         lib_safe_token,
                         fn_content_hash,
                         block_count,
+                        sym,
+                        sym_safe_token,
                     });
                 }
 
@@ -2569,23 +2783,38 @@ impl WireCodec for WorkerResponse {
                 }
                 let mut imps = Vec::with_capacity(imp_count.min(1024));
                 for _ in 0..imp_count {
-                    let handle = dec.handle()?;
-                    if handle.kind != HandleKind::Sym {
-                        return Err(WireError::InvalidField);
-                    }
+                    let handle = dec.sym_handle()?;
                     let va = dec.u64()?;
-                    let safe_token = if dec.bool()? {
-                        let idx = dec.u16()?;
-                        if safe_token_name(idx).is_none() {
-                            return Err(WireError::InvalidToken);
-                        }
-                        Some(idx)
-                    } else {
-                        None
-                    };
+                    let safe_token = dec.opt_safe_token()?;
+                    let stub_va = dec.opt_u64()?;
+                    let file_off = dec.u64()?;
+                    let byte_len = dec.u32()?;
                     imps.push(ImpRecord {
                         handle,
                         va,
+                        safe_token,
+                        stub_va,
+                        file_off,
+                        byte_len,
+                    });
+                }
+
+                let sym_count = dec.u32()? as usize;
+                if sym_count > MAX_SYMS_PER_SLICE {
+                    return Err(WireError::SizeLimitExceeded);
+                }
+                let mut syms = Vec::with_capacity(sym_count.min(1024));
+                for _ in 0..sym_count {
+                    let handle = dec.sym_handle()?;
+                    let va = dec.opt_u64()?;
+                    let file_off = dec.u64()?;
+                    let byte_len = dec.u32()?;
+                    let safe_token = dec.opt_safe_token()?;
+                    syms.push(SymRecord {
+                        handle,
+                        va,
+                        file_off,
+                        byte_len,
                         safe_token,
                     });
                 }
@@ -2609,6 +2838,7 @@ impl WireCodec for WorkerResponse {
                     xrefs,
                     strs,
                     imps,
+                    syms,
                     asm_streams,
                 })))
             }
@@ -2760,6 +2990,33 @@ impl WireCodec for WorkerResponse {
                     return Err(WireError::InvalidField);
                 }
                 Ok(Self::SliceChunk { bytes, eof })
+            }
+            10 => {
+                let engine = RenderEngine::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
+                let count = dec.u32()? as usize;
+                if count > MAX_T2_BATCH_VAS {
+                    return Err(WireError::SizeLimitExceeded);
+                }
+                let mut results = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let entry_va = dec.u64()?;
+                    let tokens = dec.tokens()?;
+                    let diag_count = dec.u32()? as usize;
+                    if diag_count > MAX_DIAGS_PER_BATCH_ENTRY {
+                        return Err(WireError::SizeLimitExceeded);
+                    }
+                    let mut diags = Vec::with_capacity(diag_count);
+                    for _ in 0..diag_count {
+                        diags.push(DiagCode::from_u16(dec.u16()?).ok_or(WireError::InvalidEnum)?);
+                    }
+                    results.push(DecompileBatchEntry {
+                        entry_va,
+                        tokens,
+                        diags,
+                    });
+                }
+                validate_batch_vas(results.iter().map(|r| r.entry_va))?;
+                Ok(Self::DecompileBatchResult { engine, results })
             }
             t => Err(WireError::UnknownTag(t)),
         }
@@ -4105,14 +4362,32 @@ mod tests {
                     kind: SegKind::Code,
                     slice_offset: 0,
                 }],
-                fns: vec![FnRecord {
-                    entry_va: 0x401000,
-                    size: 64,
-                    is_lib: false,
-                    lib_safe_token: None,
-                    fn_content_hash: fn_hash,
-                    block_count: 4,
-                }],
+                fns: vec![
+                    FnRecord {
+                        entry_va: 0x401000,
+                        size: 64,
+                        is_lib: false,
+                        lib_safe_token: None,
+                        fn_content_hash: fn_hash,
+                        block_count: 4,
+                        sym: None,
+                        sym_safe_token: None,
+                    },
+                    FnRecord {
+                        entry_va: 0x401040,
+                        size: 32,
+                        is_lib: true,
+                        lib_safe_token: lookup_safe_token("strlen"),
+                        fn_content_hash: fn_hash,
+                        block_count: 2,
+                        sym: Some(Handle::from_raw_bytes(
+                            HandleKind::Sym,
+                            HandleLoc::FileOff(0x3100),
+                            b"strlen",
+                        )),
+                        sym_safe_token: lookup_safe_token("strlen"),
+                    },
+                ],
                 calls: vec![CallRecord {
                     from_va: 0x401010,
                     to_va: 0x402000,
@@ -4133,15 +4408,56 @@ mod tests {
                     file_off: 0x2000,
                     len: 10,
                 }],
-                imps: vec![ImpRecord {
-                    handle: Handle::from_raw_bytes(
-                        HandleKind::Sym,
-                        HandleLoc::Va(0x404000),
-                        b"malloc",
-                    ),
-                    va: 0x404000,
-                    safe_token: lookup_safe_token("malloc"),
-                }],
+                imps: vec![
+                    ImpRecord {
+                        handle: Handle::from_raw_bytes(
+                            HandleKind::Sym,
+                            HandleLoc::Va(0x404000),
+                            b"malloc",
+                        ),
+                        va: 0x404000,
+                        safe_token: lookup_safe_token("malloc"),
+                        stub_va: Some(0x401200),
+                        file_off: 0x3000,
+                        byte_len: 6,
+                    },
+                    ImpRecord {
+                        handle: Handle::from_raw_bytes(
+                            HandleKind::Sym,
+                            HandleLoc::Va(0x404008),
+                            b"not_allowlisted",
+                        ),
+                        va: 0x404008,
+                        safe_token: None,
+                        stub_va: None,
+                        file_off: 0x3007,
+                        byte_len: 15,
+                    },
+                ],
+                syms: vec![
+                    SymRecord {
+                        handle: Handle::from_raw_bytes(
+                            HandleKind::Sym,
+                            HandleLoc::FileOff(0x3100),
+                            b"strlen",
+                        ),
+                        va: Some(0x401040),
+                        file_off: 0x3100,
+                        byte_len: 6,
+                        safe_token: lookup_safe_token("strlen"),
+                    },
+                    SymRecord {
+                        handle: Handle::from_raw_bytes(
+                            HandleKind::Sym,
+                            HandleLoc::FileOff(0x3107),
+                            b"internal_helper",
+                        ),
+                        va: None,
+                        file_off: 0x3107,
+                        byte_len: 15,
+                        safe_token: None,
+                    },
+                ],
                 asm_streams: vec![FnTokenStream {
                     entry_va: 0x401000,
                     tokens: tokens.clone(),
@@ -4929,8 +5245,8 @@ mod mobile_container_tests {
         );
 
         assert_eq!(
-            WorkerRequest::decode_frame(&frame(&[10]), MAX_FRAME_LEN).unwrap_err(),
-            WireError::UnknownTag(10)
+            WorkerRequest::decode_frame(&frame(&[11]), MAX_FRAME_LEN).unwrap_err(),
+            WireError::UnknownTag(11)
         );
     }
 
@@ -5205,8 +5521,554 @@ mod mobile_container_tests {
 
         // Unknown response tag.
         assert_eq!(
-            WorkerResponse::decode_frame(&frame(&[10]), MAX_FRAME_LEN).unwrap_err(),
-            WireError::UnknownTag(10)
+            WorkerResponse::decode_frame(&frame(&[11]), MAX_FRAME_LEN).unwrap_err(),
+            WireError::UnknownTag(11)
         );
+    }
+}
+
+#[cfg(test)]
+mod wave1_symbols_and_batch_tests {
+    //! Wave 1 W1-B: symbol records, import stub/name locations, blocking `WaitJob`,
+    //! and batched T2 decompilation.
+
+    use super::*;
+    use crate::token::{lookup_mnemonic, lookup_safe_token};
+
+    fn roundtrip<T: WireCodec + PartialEq + fmt::Debug>(msg: &T) -> Vec<u8> {
+        let bytes = msg.encode_frame().unwrap();
+        assert_eq!(&T::decode_frame(&bytes, MAX_FRAME_LEN).unwrap(), msg);
+        for cut in 0..bytes.len() {
+            assert!(
+                T::decode_frame(&bytes[..cut], MAX_FRAME_LEN).is_err(),
+                "truncation at {cut} should fail"
+            );
+        }
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert_eq!(
+            T::decode_frame(&extra, MAX_FRAME_LEN).unwrap_err(),
+            WireError::TrailingBytes
+        );
+        bytes
+    }
+
+    fn frame(body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn body_of<T: WireCodec>(msg: &T) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        msg.encode_body(&mut enc).unwrap();
+        enc.into_bytes()
+    }
+
+    /// Byte index of `h.kind` inside an encoded body that contains `h` exactly once.
+    fn handle_kind_pos(body: &[u8], h: Handle) -> usize {
+        let loc_len = match h.loc {
+            HandleLoc::Va(_) | HandleLoc::FileOff(_) | HandleLoc::RoData(_) => 8,
+            HandleLoc::ConstPool(_) | HandleLoc::UserStr(_) => 4,
+        };
+        let hits: Vec<usize> = body
+            .windows(6)
+            .enumerate()
+            .filter(|(_, w)| *w == h.hash6)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(hits.len(), 1, "handle hash must occur exactly once");
+        let pos = hits[0] - loc_len - 2;
+        assert_eq!(body[pos], h.kind.as_u8());
+        pos
+    }
+
+    fn sym(name: &[u8], off: u64) -> Handle {
+        Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::FileOff(off), name)
+    }
+
+    fn fn_hash() -> FnContentHash {
+        FnContentHash {
+            alg: FnHashAlg::LyseFnHashV1,
+            hash: Sha256::digest(b"fn"),
+        }
+    }
+
+    fn empty_facts() -> T0T1Facts {
+        T0T1Facts {
+            format: TargetFormatIsa::ElfX86_64,
+            segs: vec![],
+            fns: vec![],
+            calls: vec![],
+            xrefs: vec![],
+            strs: vec![],
+            imps: vec![],
+            syms: vec![],
+            asm_streams: vec![],
+        }
+    }
+
+    fn fn_rec(sym: Option<Handle>, sym_safe_token: Option<u16>) -> FnRecord {
+        FnRecord {
+            entry_va: 0x1000,
+            size: 16,
+            is_lib: false,
+            lib_safe_token: None,
+            fn_content_hash: fn_hash(),
+            block_count: 1,
+            sym,
+            sym_safe_token,
+        }
+    }
+
+    fn imp_rec(handle: Handle, stub_va: Option<u64>, safe_token: Option<u16>) -> ImpRecord {
+        ImpRecord {
+            handle,
+            va: 0x4000,
+            safe_token,
+            stub_va,
+            file_off: 0x200,
+            byte_len: 6,
+        }
+    }
+
+    fn sym_rec(handle: Handle, va: Option<u64>, safe_token: Option<u16>) -> SymRecord {
+        SymRecord {
+            handle,
+            va,
+            file_off: 0x300,
+            byte_len: 9,
+            safe_token,
+        }
+    }
+
+    fn facts_msg(f: T0T1Facts) -> WorkerResponse {
+        WorkerResponse::T0T1Result(Box::new(f))
+    }
+
+    // ---------------------------------------------------------------- FnRecord
+
+    #[test]
+    fn fn_record_symbol_fields_roundtrip_in_every_combination() {
+        let last = safe_tokens_len() - 1;
+        for sym_h in [None, Some(sym(b"main", 0x10))] {
+            for tok in [None, Some(0), lookup_safe_token("system"), Some(last)] {
+                let mut f = empty_facts();
+                f.fns = vec![fn_rec(sym_h, tok)];
+                roundtrip(&facts_msg(f));
+            }
+        }
+    }
+
+    #[test]
+    fn fn_record_rejects_non_sym_handle_and_unknown_safe_token() {
+        let str_h = Handle::from_raw_bytes(HandleKind::Str, HandleLoc::Va(0x10), b"x");
+        let mut f = empty_facts();
+        f.fns = vec![fn_rec(Some(str_h), None)];
+        assert_eq!(
+            facts_msg(f).encode_frame().unwrap_err(),
+            WireError::InvalidField
+        );
+
+        let mut f = empty_facts();
+        f.fns = vec![fn_rec(None, Some(safe_tokens_len()))];
+        assert_eq!(
+            facts_msg(f).encode_frame().unwrap_err(),
+            WireError::InvalidToken
+        );
+
+        // Decoder: forge the handle kind to `Str`.
+        let h = sym(b"forged", 0x20);
+        let mut f = empty_facts();
+        f.fns = vec![fn_rec(Some(h), None)];
+        let mut body = body_of(&facts_msg(f));
+        let pos = handle_kind_pos(&body, h);
+        body[pos] = HandleKind::Str.as_u8();
+        assert_eq!(
+            WorkerResponse::decode_frame(&frame(&body), MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidField
+        );
+
+        // Decoder: forge `sym_safe_token` past the table. With no other records after
+        // `fns`, the body ends with: flag(1) idx(2) | calls..syms,asm counts (6 x u32).
+        let mut f = empty_facts();
+        f.fns = vec![fn_rec(None, Some(0))];
+        let mut body = body_of(&facts_msg(f));
+        let idx_pos = body.len() - 6 * 4 - 2;
+        assert_eq!(body[idx_pos - 1], 1);
+        body[idx_pos..idx_pos + 2].copy_from_slice(&safe_tokens_len().to_le_bytes());
+        assert_eq!(
+            WorkerResponse::decode_frame(&frame(&body), MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidToken
+        );
+
+        // Decoder: an option flag other than 0/1 is rejected.
+        let mut f = empty_facts();
+        f.fns = vec![fn_rec(None, None)];
+        let mut body = body_of(&facts_msg(f));
+        let flag_pos = body.len() - 6 * 4 - 1;
+        assert_eq!(body[flag_pos], 0);
+        body[flag_pos] = 2;
+        assert_eq!(
+            WorkerResponse::decode_frame(&frame(&body), MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidEnum
+        );
+    }
+
+    // --------------------------------------------------------------- ImpRecord
+
+    #[test]
+    fn imp_record_stub_and_location_fields_roundtrip() {
+        for stub in [None, Some(0), Some(0x401200), Some(u64::MAX)] {
+            for tok in [None, lookup_safe_token("CreateFileW")] {
+                let mut f = empty_facts();
+                let mut imp = imp_rec(sym(b"CreateFileW", 0x200), stub, tok);
+                imp.file_off = u64::MAX;
+                imp.byte_len = u32::MAX;
+                f.imps = vec![imp];
+                roundtrip(&facts_msg(f));
+            }
+        }
+    }
+
+    #[test]
+    fn imp_record_rejects_non_sym_handle_on_both_sides() {
+        let str_h = Handle::from_raw_bytes(HandleKind::Str, HandleLoc::Va(0x10), b"x");
+        let mut f = empty_facts();
+        f.imps = vec![imp_rec(str_h, None, None)];
+        assert_eq!(
+            facts_msg(f).encode_frame().unwrap_err(),
+            WireError::InvalidField
+        );
+
+        let h = sym(b"imp", 0x40);
+        let mut f = empty_facts();
+        f.imps = vec![imp_rec(h, Some(0x10), None)];
+        let mut body = body_of(&facts_msg(f));
+        let pos = handle_kind_pos(&body, h);
+        body[pos] = HandleKind::Str.as_u8();
+        assert_eq!(
+            WorkerResponse::decode_frame(&frame(&body), MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidField
+        );
+    }
+
+    // --------------------------------------------------------------- SymRecord
+
+    #[test]
+    fn sym_records_roundtrip_in_every_combination() {
+        let mut f = empty_facts();
+        let mut off = 0u64;
+        for va in [None, Some(0), Some(0x401000)] {
+            for tok in [
+                None,
+                lookup_safe_token("objc_msgSend"),
+                lookup_safe_token("swift_once"),
+            ] {
+                off += 0x10;
+                f.syms.push(sym_rec(sym(&off.to_le_bytes(), off), va, tok));
+            }
+        }
+        assert_eq!(f.syms.len(), 9);
+        roundtrip(&facts_msg(f));
+    }
+
+    #[test]
+    fn sym_records_reject_bad_kind_bad_token_and_oversize() {
+        // Encoder: non-Sym handle, out-of-table token, too many records.
+        let str_h = Handle::from_raw_bytes(HandleKind::Str, HandleLoc::Va(0x10), b"x");
+        let mut f = empty_facts();
+        f.syms = vec![sym_rec(str_h, None, None)];
+        assert_eq!(
+            facts_msg(f).encode_frame().unwrap_err(),
+            WireError::InvalidField
+        );
+        let mut f = empty_facts();
+        f.syms = vec![sym_rec(sym(b"s", 1), None, Some(safe_tokens_len()))];
+        assert_eq!(
+            facts_msg(f).encode_frame().unwrap_err(),
+            WireError::InvalidToken
+        );
+        let mut f = empty_facts();
+        f.syms = vec![sym_rec(sym(b"s", 1), None, None); MAX_SYMS_PER_SLICE + 1];
+        assert_eq!(
+            facts_msg(f).encode_frame().unwrap_err(),
+            WireError::SizeLimitExceeded
+        );
+
+        // Decoder: forged handle kind.
+        let h = sym(b"sym", 0x80);
+        let mut f = empty_facts();
+        f.syms = vec![sym_rec(h, Some(0x401000), None)];
+        let mut body = body_of(&facts_msg(f));
+        let pos = handle_kind_pos(&body, h);
+        body[pos] = HandleKind::Str.as_u8();
+        assert_eq!(
+            WorkerResponse::decode_frame(&frame(&body), MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidField
+        );
+
+        // Decoder: forged token index. Body ends with: flag(1) idx(2) | asm count(4).
+        let mut f = empty_facts();
+        f.syms = vec![sym_rec(sym(b"sym", 0x80), None, Some(0))];
+        let mut body = body_of(&facts_msg(f));
+        let idx_pos = body.len() - 4 - 2;
+        assert_eq!(body[idx_pos - 1], 1);
+        body[idx_pos..idx_pos + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(
+            WorkerResponse::decode_frame(&frame(&body), MAX_FRAME_LEN).unwrap_err(),
+            WireError::InvalidToken
+        );
+
+        // Decoder: forged record count is rejected before any allocation.
+        let mut body = body_of(&facts_msg(empty_facts()));
+        let count_pos = body.len() - 8;
+        body[count_pos..count_pos + 4]
+            .copy_from_slice(&(MAX_SYMS_PER_SLICE as u32 + 1).to_le_bytes());
+        assert_eq!(
+            WorkerResponse::decode_frame(&frame(&body), MAX_FRAME_LEN).unwrap_err(),
+            WireError::SizeLimitExceeded
+        );
+    }
+
+    // ------------------------------------------------------------ DaemonRequest
+
+    #[test]
+    fn wait_job_roundtrips_and_has_a_fixed_layout() {
+        let jid = JobId::from_parts(1_765_000_000_000, [3; 10]).unwrap();
+        for timeout_secs in [0, 1, 30, u32::MAX] {
+            let bytes = roundtrip(&DaemonRequest::WaitJob {
+                job_id: jid,
+                timeout_secs,
+            });
+            assert_eq!(bytes.len(), 4 + 1 + 16 + 4);
+            assert_eq!(bytes[4], 10);
+            assert_eq!(&bytes[5..21], &jid.to_bytes());
+            assert_eq!(&bytes[21..], &timeout_secs.to_le_bytes());
+        }
+        assert_eq!(
+            DaemonRequest::decode_frame(&frame(&[11]), MAX_FRAME_LEN).unwrap_err(),
+            WireError::UnknownTag(11)
+        );
+    }
+
+    // ------------------------------------------------------- DecompileT2Batch
+
+    #[test]
+    fn decompile_t2_batch_roundtrips_from_one_to_cap() {
+        let ws = SliceSha256::digest(b"slice");
+        for n in [1usize, 2, MAX_T2_BATCH_VAS] {
+            roundtrip(&WorkerRequest::DecompileT2Batch {
+                slice_sha256: ws,
+                entry_vas: (0..n as u64).map(|i| 0x401000 + i * 0x40).rev().collect(),
+            });
+        }
+    }
+
+    #[test]
+    fn decompile_t2_batch_rejects_empty_oversize_and_duplicates() {
+        let ws = SliceSha256::digest(b"slice");
+        let req = |entry_vas: Vec<u64>| WorkerRequest::DecompileT2Batch {
+            slice_sha256: ws,
+            entry_vas,
+        };
+        assert_eq!(
+            req(vec![]).encode_frame().unwrap_err(),
+            WireError::InvalidField
+        );
+        assert_eq!(
+            req((0..=MAX_T2_BATCH_VAS as u64).collect())
+                .encode_frame()
+                .unwrap_err(),
+            WireError::SizeLimitExceeded
+        );
+        assert_eq!(
+            req(vec![0x10, 0x20, 0x10]).encode_frame().unwrap_err(),
+            WireError::InvalidField
+        );
+
+        let forged = |vas: &[u64], count: u32| {
+            let mut body = vec![10u8];
+            body.extend_from_slice(ws.as_bytes());
+            body.extend_from_slice(&count.to_le_bytes());
+            for va in vas {
+                body.extend_from_slice(&va.to_le_bytes());
+            }
+            WorkerRequest::decode_frame(&frame(&body), MAX_FRAME_LEN).unwrap_err()
+        };
+        assert_eq!(forged(&[], 0), WireError::InvalidField);
+        assert_eq!(forged(&[0x10, 0x10], 2), WireError::InvalidField);
+        assert_eq!(
+            forged(&[0; MAX_T2_BATCH_VAS + 1], MAX_T2_BATCH_VAS as u32 + 1),
+            WireError::SizeLimitExceeded
+        );
+        assert_eq!(forged(&[], u32::MAX), WireError::SizeLimitExceeded);
+    }
+
+    // ---------------------------------------------------- DecompileBatchResult
+
+    fn all_diags() -> Vec<DiagCode> {
+        (0..=u16::MAX).filter_map(DiagCode::from_u16).collect()
+    }
+
+    fn entry(entry_va: u64, tokens: Vec<Token>, diags: Vec<DiagCode>) -> DecompileBatchEntry {
+        DecompileBatchEntry {
+            entry_va,
+            tokens,
+            diags,
+        }
+    }
+
+    #[test]
+    fn decompile_batch_result_roundtrips_every_engine_and_diag() {
+        let tokens = vec![
+            Token::Keyword(Keyword::Return),
+            Token::Layout(Layout::Space),
+            Token::SafeToken(lookup_safe_token("WinExec").unwrap()),
+            Token::Mnemonic(lookup_mnemonic("mov").unwrap()),
+            Token::Punct(Punct::Semi),
+        ];
+        let diags = all_diags();
+        assert!(!diags.is_empty() && diags.len() <= MAX_DIAGS_PER_BATCH_ENTRY);
+        for engine in [
+            RenderEngine::LyseDisasm,
+            RenderEngine::Kuna,
+            RenderEngine::Ghidra,
+        ] {
+            roundtrip(&WorkerResponse::DecompileBatchResult {
+                engine,
+                results: vec![
+                    entry(0x401000, tokens.clone(), diags.clone()),
+                    entry(0x401040, vec![], vec![]),
+                    entry(0x401080, vec![], vec![DiagCode::DecompilerTimeout]),
+                ],
+            });
+        }
+        let full: Vec<_> = (0..MAX_T2_BATCH_VAS as u64)
+            .map(|i| {
+                entry(
+                    i,
+                    vec![Token::FnRef(i)],
+                    vec![DiagCode::TailCallDetected; MAX_DIAGS_PER_BATCH_ENTRY],
+                )
+            })
+            .collect();
+        roundtrip(&WorkerResponse::DecompileBatchResult {
+            engine: RenderEngine::Ghidra,
+            results: full,
+        });
+    }
+
+    #[test]
+    fn decompile_batch_result_rejects_bad_shapes_on_encode() {
+        let msg = |results: Vec<DecompileBatchEntry>| WorkerResponse::DecompileBatchResult {
+            engine: RenderEngine::Kuna,
+            results,
+        };
+        assert_eq!(
+            msg(vec![]).encode_frame().unwrap_err(),
+            WireError::InvalidField
+        );
+        assert_eq!(
+            msg((0..=MAX_T2_BATCH_VAS as u64)
+                .map(|i| entry(i, vec![], vec![]))
+                .collect())
+            .encode_frame()
+            .unwrap_err(),
+            WireError::SizeLimitExceeded
+        );
+        assert_eq!(
+            msg(vec![entry(1, vec![], vec![]), entry(1, vec![], vec![])])
+                .encode_frame()
+                .unwrap_err(),
+            WireError::InvalidField
+        );
+        assert_eq!(
+            msg(vec![entry(
+                1,
+                vec![],
+                vec![DiagCode::SimdOmitted; MAX_DIAGS_PER_BATCH_ENTRY + 1]
+            )])
+            .encode_frame()
+            .unwrap_err(),
+            WireError::SizeLimitExceeded
+        );
+        assert_eq!(
+            msg(vec![entry(
+                1,
+                vec![Token::SafeToken(safe_tokens_len())],
+                vec![]
+            )])
+            .encode_frame()
+            .unwrap_err(),
+            WireError::InvalidToken
+        );
+        assert_eq!(
+            msg(vec![entry(
+                1,
+                vec![Token::Local(0); MAX_TOKENS_PER_STREAM + 1],
+                vec![]
+            )])
+            .encode_frame()
+            .unwrap_err(),
+            WireError::SizeLimitExceeded
+        );
+    }
+
+    #[test]
+    fn decompile_batch_result_rejects_forged_bytes_on_decode() {
+        // Layout: tag(1) engine(1) count(4) { va(8) ntok(4) tokens.. ndiag(4) diags(2 each) }
+        let forged = |engine: u8, count: u32, entries: &[(u64, u32, &[u16])]| {
+            let mut body = vec![10u8, engine];
+            body.extend_from_slice(&count.to_le_bytes());
+            for &(va, ndiag, diags) in entries {
+                body.extend_from_slice(&va.to_le_bytes());
+                body.extend_from_slice(&0u32.to_le_bytes());
+                body.extend_from_slice(&ndiag.to_le_bytes());
+                for d in diags {
+                    body.extend_from_slice(&d.to_le_bytes());
+                }
+            }
+            WorkerResponse::decode_frame(&frame(&body), MAX_FRAME_LEN)
+        };
+        let kuna = RenderEngine::Kuna.as_u8();
+
+        assert_eq!(
+            forged(kuna, 1, &[(7, 1, &[9])]).unwrap(),
+            WorkerResponse::DecompileBatchResult {
+                engine: RenderEngine::Kuna,
+                results: vec![entry(7, vec![], vec![DiagCode::TailCallDetected])],
+            }
+        );
+        assert_eq!(
+            forged(0, 1, &[(7, 0, &[])]).unwrap_err(),
+            WireError::InvalidEnum
+        );
+        assert_eq!(forged(kuna, 0, &[]).unwrap_err(), WireError::InvalidField);
+        assert_eq!(
+            forged(kuna, MAX_T2_BATCH_VAS as u32 + 1, &[]).unwrap_err(),
+            WireError::SizeLimitExceeded
+        );
+        assert_eq!(
+            forged(kuna, 2, &[(7, 0, &[]), (7, 0, &[])]).unwrap_err(),
+            WireError::InvalidField
+        );
+        assert_eq!(
+            forged(kuna, 1, &[(7, MAX_DIAGS_PER_BATCH_ENTRY as u32 + 1, &[])]).unwrap_err(),
+            WireError::SizeLimitExceeded
+        );
+        assert_eq!(
+            forged(kuna, 1, &[(7, 1, &[0])]).unwrap_err(),
+            WireError::InvalidEnum
+        );
+        assert_eq!(
+            forged(kuna, 1, &[(7, 1, &[u16::MAX])]).unwrap_err(),
+            WireError::InvalidEnum
+        );
+    }
+
+    /// First index past the end of `SAFE_TOKENS` (always invalid).
+    fn safe_tokens_len() -> u16 {
+        u16::try_from(crate::token::SAFE_TOKENS.len()).unwrap()
     }
 }

@@ -1,0 +1,420 @@
+diff --git a/decompiler/crates/kuna-cli/src/decompile_all.rs b/decompiler/crates/kuna-cli/src/decompile_all.rs
+index 442c290..fd4afdd 100644
+--- a/decompiler/crates/kuna-cli/src/decompile_all.rs
++++ b/decompiler/crates/kuna-cli/src/decompile_all.rs
+@@ -2383,6 +2383,32 @@ pub(crate) fn write_selected_json(
+     out.write_all(b"\n")
+ }
+ 
++/// The [`render_result_json`] document as one value rather than text: the
++/// same fields, in the same order, with the same records. `kuna serve` renders
++/// it on one line ([`crate::jsonfmt::dumps_compact`]) so each answer is one
++/// line of its stream.
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn result_document(
++    binary: &str,
++    funcs: &[FuncResult],
++    options: &[(String, String)],
++    error: Option<&str>,
++    assertions: &[kuna_console::assertions::Outcome],
++    interior: &crate::interior::Interiors,
++    declared: &crate::funcdecl::Declared,
++    omit: Omit,
++) -> Json {
++    let language = crate::loadtime::explicit_output_language(options)
++        .and_then(kuna_decomp::kuna_lang::OutLang::from_print_name)
++        .map(|lang| lang.print_name()).unwrap_or("c-language");
++    let (mut fields, tail) =
++        document_fields(binary, funcs.len(), language, error, None, assertions, declared, omit);
++    let functions = funcs.iter().map(|f| function_json(f, interior, declared, omit)).collect();
++    fields.push(("functions".to_string(), Json::Array(functions)));
++    fields.extend(tail);
++    Json::Object(fields)
++}
++
+ /// The `functions --json` document.
+ ///
+ /// `count` is what the `functions` array holds and `total` what discovery found,
+@@ -3453,7 +3479,7 @@ fn parse_hex(s: &str) -> Result<u64, String> {
+     u64::from_str_radix(body, 16).map_err(|_| format!("invalid address {s:?}"))
+ }
+ 
+-fn parse_entry_selector(s: &str) -> Result<EntrySelector, String> {
++pub(crate) fn parse_entry_selector(s: &str) -> Result<EntrySelector, String> {
+     match EntrySelector::parse(s) {
+         selector @ (EntrySelector::Numeric(_)
+         | EntrySelector::SectionOffset { .. }
+diff --git a/decompiler/crates/kuna-cli/src/main.rs b/decompiler/crates/kuna-cli/src/main.rs
+index 49053ac..861687b 100644
+--- a/decompiler/crates/kuna-cli/src/main.rs
++++ b/decompiler/crates/kuna-cli/src/main.rs
+@@ -35,6 +35,7 @@ mod project_stream;
+ mod ppc32_pic_note;
+ mod runtime_hints;
+ mod rust_signatures;
++mod serve;
+ mod skill;
+ mod specs;
+ mod strings;
+@@ -72,6 +73,7 @@ const COMMANDS: &[(&str, CommandHandler)] = &[
+     ("fid", fid::run),
+     ("flirt", flirt::run),
+     ("rust-signatures", rust_signatures::run),
++    ("serve", serve::run),
+ ];
+ 
+ fn main() -> ExitCode {
+@@ -152,6 +154,7 @@ fn usage() {
+          kuna decompile-all <binary> [--isa auto|arm|thumb] [--json] [--functions a,b,..|@FILE].. [--addr 0xVMA|@FILE]... [--no-vars] [--omit aliases,ranges,line_mappings,variables,types] [--coverage] [--language auto|c|rust|go] [--max-fn-seconds N] [--max-fn-memory MiB] [--mode auto|reliable|aggressive|fast] [--option N V]... [--deobfuscate auto|off|TECHNIQUE,..] [--define-function S[-E][=N]|@FILE]... [--assert DIRECTIVE|@FILE]... [--types FILE.h|DIR]... [--types-cpp CC] [--raw-image --target T --base VMA (--entry|--addr VMA)...]\n\
+          kuna decompile-project <binary> [--isa auto|arm|thumb] [-o DIR] [--functions a,b,..|@FILE].. [--addr 0xVMA|@FILE]... [--max-fn-seconds N] [--max-fn-memory MiB] [--mode auto|reliable|aggressive|fast] [--option N V]... [--deobfuscate auto|off|TECHNIQUE,..] [--define-function S[-E][=N]|@FILE]... [--assert DIRECTIVE|@FILE]... [--types FILE.h|DIR]... [--types-cpp CC] [--raw-image --target T --base VMA (--entry|--addr VMA)...]\n\
+          kuna decompile-graph <binary> [--isa auto|arm|thumb] [-o FILE] [--label TEXT] [--max-fn-seconds N] [--max-fn-memory MiB] [--mode auto|reliable|aggressive|fast] [--option N V]... [--deobfuscate auto|off|TECHNIQUE,..] [--define-function S[-E][=N]|@FILE]...\n\
++         kuna serve <binary> [decompile --json flags]   (stdin: one line of 0xVMA tokens per request; stdout: one compact JSON document per line)\n\
+          kuna functions <binary> [--isa auto|arm|thumb] [--json] [--jobs N|auto] [--mode auto|reliable|aggressive|fast] [--define-function S[-E][=N]|@FILE]... [--raw-image --target T --base VMA (--entry|--addr VMA)...]\n\
+          kuna xrefs <binary> [--isa auto|arm|thumb] (--to <name|0xaddr> | --from <name|0xaddr>) [--json] [--kind call,jump,data,read,write] [--mode auto|reliable|aggressive|fast]\n\
+          kuna crypto <binary> [--isa auto|arm|thumb] [--json] [--algorithm SUBSTR] [--section NAME] [--no-xrefs]\n\
+diff --git a/decompiler/crates/kuna-cli/src/runtime_hints.rs b/decompiler/crates/kuna-cli/src/runtime_hints.rs
+index c6b1e19..9fb388d 100644
+--- a/decompiler/crates/kuna-cli/src/runtime_hints.rs
++++ b/decompiler/crates/kuna-cli/src/runtime_hints.rs
+@@ -369,6 +369,7 @@ pub(crate) const NOTED_SUBCOMMANDS: &[&str] = &[
+     "decompile-all",
+     "decompile-project",
+     "decompile-graph",
++    "serve",
+     "functions",
+     "disassemble",
+     "read",
+diff --git a/decompiler/crates/kuna-cli/src/serve.rs b/decompiler/crates/kuna-cli/src/serve.rs
+new file mode 100644
+index 0000000..47e27a7
+--- /dev/null
++++ b/decompiler/crates/kuna-cli/src/serve.rs
+@@ -0,0 +1,328 @@
++//! `kuna serve` — load one binary once, then answer decompile requests over
++//! stdin/stdout for as long as the caller keeps the pipe open.
++//!
++//! `kuna decompile --json` pays the whole load (parse, analysis, function
++//! discovery) for every function it is asked about. A caller that wants many
++//! functions of one binary — an analysis worker walking a call graph — pays it
++//! once here:
++//!
++//! ```text
++//! kuna serve <binary> [the `kuna decompile --json` flags]
++//! stdin : one request per line, one or more whitespace-separated function
++//!         addresses (`0x13c20`, `0x13c20 0x13c40`, `.text+0x40`); blank lines
++//!         are skipped; EOF ends the server with status 0
++//! stdout: one answer per request, the `kuna decompile --json` document on ONE
++//!         line (ASCII-safe compact JSON), flushed as soon as it is written
++//! ```
++//!
++//! Every request is answered by the code `kuna decompile --json --addr` runs:
++//! the arguments go through `decompile_all::parse_args` as an address
++//! selection, the addresses through `decompile_all::resolve_targets` (the
++//! `--addr` grammar: `0x` hex, a bare token is hex too, `.section+0xOFF`,
++//! `INDEX:0xOFF`), the functions through `decompile_all::decompile_entries`,
++//! and the document through `decompile_all::result_document` — the fields
++//! `render_result_json` writes, in the same order. Only the framing differs.
++//!
++//! A request that cannot be answered — an address no function starts at, a
++//! token that is not an address, a failed decompile — gets a document whose
++//! run-level `error` says why, and the server reads the next line. If the
++//! binary itself cannot be loaded, every request is answered with that load
++//! error and the server exits 1 at EOF, so a caller always gets exactly one
++//! line per request.
++//!
++//! The server touches nothing but its own stdin, stdout and stderr after the
++//! load: no sockets, no child processes, no files written. It therefore runs
++//! under the same seccomp/Landlock policy as `kuna decompile --json`.
++
++use std::io::{BufRead, Write};
++use std::panic::{catch_unwind, AssertUnwindSafe};
++
++use crate::decompile_all::{self, Args, DriverDefaults};
++use crate::jsonfmt::{dumps_compact, Json};
++
++/// The selection `parse_args` sees for the startup parse. Requests carry the
++/// addresses, but the load must be the one an address selection gets
++/// (`fast_funcdisc off`, the selected-run `--max-fn-seconds` default), so the
++/// parse is given one address and the selection is cleared before serving.
++const SELECTION_SHAPE: [&str; 2] = ["--addr", "0x0"];
++
++/// Flags that choose the functions or the document shape on the one-shot
++/// surfaces; on `serve` the functions come from stdin and the shape is fixed.
++const REFUSED: &[&str] = &[
++    "--addr",
++    "--functions",
++    "--entry",
++    "--raw-image",
++    "--coverage",
++    "--summary",
++    "--jobs",
++    "--jobs-chunk",
++    "--jobs-full-load",
++    "--filter",
++    "--min-size",
++    "--max-size",
++    "--reachable-from",
++    "--sort",
++    "--limit",
++];
++
++pub fn run(argv: &[String]) -> i32 {
++    if argv.iter().any(|a| a == "-h" || a == "--help") {
++        usage();
++        return 0;
++    }
++    let args = match parse(argv) {
++        Ok(args) => args,
++        Err(e) => {
++            eprintln!("error: {e}");
++            usage();
++            return 2;
++        }
++    };
++    serve(args, &mut std::io::stdin().lock(), &mut std::io::stdout().lock())
++}
++
++fn usage() {
++    eprintln!(
++        "usage: kuna serve <binary> [--json] [--no-vars] [--omit aliases,ranges,line_mappings,variables,types] \\\n\
++         \x20                [--max-fn-seconds N] [--max-fn-memory MiB] [--mode auto|reliable|aggressive|fast] \\\n\
++         \x20                [--option N V].. [--language auto|c|rust|go] [--isa auto|arm|thumb] [--slice ARCH] \\\n\
++         \x20                [--target T] [--sleighpath D] [--define-function S[-E][=N]|@FILE].. [--assert D|@FILE]..\n\
++         \n\
++         Loads <binary> once, then reads one request per stdin line: whitespace-separated function\n\
++         addresses (0xVMA, .section+0xOFF, INDEX:0xOFF). Each request is answered on stdout with the\n\
++         `kuna decompile --json` document for those functions, on one line. EOF exits 0."
++    );
++}
++
++/// Parse the startup arguments as `kuna decompile --json --addr` would.
++fn parse(argv: &[String]) -> Result<Args, String> {
++    if let Some(flag) = argv.iter().find(|a| REFUSED.contains(&a.as_str())) {
++        return Err(format!(
++            "{flag} does not apply to kuna serve: the functions come from stdin, one request per line"
++        ));
++    }
++    // Every answer is a JSON document, so `--json` is implied (and `--omit` /
++    // `--no-vars`, which select its record keys, are accepted without it).
++    let mut full: Vec<String> = argv.to_vec();
++    full.push("--json".to_string());
++    full.extend(SELECTION_SHAPE.iter().map(|s| s.to_string()));
++    let command = if argv.iter().any(|a| a == "--apply-rust-signatures") {
++        "decompile"
++    } else {
++        "decompile-all"
++    };
++    let (mut args, _filters) = decompile_all::parse_args_with_filters(&full, command)?;
++    args.addrs.clear();
++    Ok(args)
++}
++
++/// Load the binary, then answer requests from `input` on `output` until EOF.
++/// Returns the exit status.
++fn serve(mut args: Args, input: &mut dyn BufRead, output: &mut dyn Write) -> i32 {
++    let mut loaded = decompile_all::load_program(&args, DriverDefaults::Decompile)
++        .map(|mut prog| {
++            decompile_all::arm_fn_budgets(&mut prog, &args);
++            let declared = crate::funcdecl::Declared::of(&prog);
++            (prog, declared)
++        });
++    if let Err(message) = &loaded {
++        eprintln!("error: {message}");
++    }
++
++    let mut line = String::new();
++    loop {
++        line.clear();
++        match input.read_line(&mut line) {
++            Ok(0) => break,
++            Ok(_) => {}
++            Err(e) => {
++                eprintln!("error: could not read stdin: {e}");
++                return 1;
++            }
++        }
++        let tokens: Vec<&str> = line.split_whitespace().collect();
++        if tokens.is_empty() {
++            continue;
++        }
++        let doc = match &mut loaded {
++            Ok((prog, declared)) => answer(prog, &mut args, declared, &tokens),
++            Err(message) => error_document(&args, message, &Default::default()),
++        };
++        let mut text = dumps_compact(&doc);
++        text.push('\n');
++        if let Err(e) = output.write_all(text.as_bytes()).and_then(|()| output.flush()) {
++            // The caller closed its end: nobody is left to answer.
++            if e.kind() == std::io::ErrorKind::BrokenPipe {
++                return 0;
++            }
++            eprintln!("error: could not write stdout: {e}");
++            return 1;
++        }
++    }
++    i32::from(loaded.is_err())
++}
++
++/// One request: the `kuna decompile --json --addr` answer for `tokens`.
++fn answer(
++    prog: &mut kuna_console::engine::ConsoleProgram,
++    args: &mut Args,
++    declared: &crate::funcdecl::Declared,
++    tokens: &[&str],
++) -> Json {
++    let selectors = match tokens
++        .iter()
++        .map(|t| decompile_all::parse_entry_selector(t))
++        .collect::<Result<Vec<_>, _>>()
++    {
++        Ok(selectors) => selectors,
++        Err(message) => return error_document(args, &message, declared),
++    };
++    args.addrs = selectors;
++    let answered = catch_unwind(AssertUnwindSafe(|| decompile(prog, args, declared)));
++    args.addrs.clear();
++    match answered {
++        Ok(doc) => doc,
++        Err(payload) => {
++            // The drive already turns a panic inside one function into that
++            // record's `error`; this is the backstop for one outside it. Undo
++            // the per-batch flag the unwind skipped, so the next request runs
++            // as a fresh selection.
++            prog.arch_mut().kuna_tail_callee_batch = false;
++            let reason = payload
++                .downcast_ref::<String>()
++                .map(String::as_str)
++                .or_else(|| payload.downcast_ref::<&str>().copied())
++                .unwrap_or("panic");
++            error_document(args, &format!("internal error: {reason}"), declared)
++        }
++    }
++}
++
++/// `decompile::decompile_one` after the load: resolve, decompile, and decide
++/// the run-level `error` the same way.
++fn decompile(
++    prog: &mut kuna_console::engine::ConsoleProgram,
++    args: &Args,
++    declared: &crate::funcdecl::Declared,
++) -> Json {
++    let targets = match decompile_all::resolve_targets(prog, args) {
++        Ok(targets) => targets,
++        Err(message) => return error_document(args, &message, declared),
++    };
++    let interior = crate::interior::selections(prog, args, &targets);
++    let funcs = decompile_all::decompile_entries(prog, args, targets, false, true);
++    let assertions = prog.assertion_outcomes();
++    let mut failure = funcs.iter().find_map(|f| {
++        f.error.as_ref().map(|reason| {
++            format!("decompilation failed for {} in {}: {reason}", f.name, args.binary)
++        })
++    });
++    decompile_all::report_unstructured_gotos(&funcs);
++    let rejected = decompile_all::report_rejected_assertions(&assertions);
++    if failure.is_none() && decompile_all::any_refused_assertion(&assertions) {
++        failure = Some(format!("--assert directive refused by the pipeline in {}", args.binary));
++    }
++    if failure.is_none() && args.assert_strict && rejected {
++        failure = Some(format!("--assert directive rejected in {}", args.binary));
++    }
++    decompile_all::result_document(
++        &args.binary,
++        &funcs,
++        &args.options,
++        failure.as_deref(),
++        &assertions,
++        &interior,
++        declared,
++        args.omit,
++    )
++}
++
++/// The document `kuna decompile --json` writes when it has no function to
++/// report: an empty `functions` array and the reason in `error`.
++fn error_document(args: &Args, message: &str, declared: &crate::funcdecl::Declared) -> Json {
++    decompile_all::result_document(
++        &args.binary,
++        &[],
++        &args.options,
++        Some(message),
++        &[],
++        &Default::default(),
++        declared,
++        args.omit,
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn argv(v: &[&str]) -> Vec<String> {
++        v.iter().map(|s| s.to_string()).collect()
++    }
++
++    /// A file that exists (the argument parse reads its size to resolve
++    /// `--mode auto`) but is no loadable image.
++    const NOT_AN_IMAGE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
++
++    #[test]
++    fn the_error_document_is_the_decompile_json_document() {
++        let args = parse(&argv(&[NOT_AN_IMAGE, "--json", "--omit", "aliases,types"])).unwrap();
++        let declared = crate::funcdecl::Declared::default();
++        let pretty = decompile_all::render_result_json(
++            &args.binary,
++            &[],
++            &args.options,
++            Some("no function"),
++            &[],
++            &Default::default(),
++            &declared,
++            args.omit,
++        );
++        let doc = error_document(&args, "no function", &declared);
++        assert_eq!(crate::jsonfmt::parse(&pretty), Some(doc.clone()));
++        let line = dumps_compact(&doc);
++        assert!(!line.contains('\n') && line.is_ascii());
++    }
++
++    #[test]
++    fn json_is_implied() {
++        let args = parse(&argv(&[NOT_AN_IMAGE, "--omit", "aliases,types"])).unwrap();
++        assert!(args.json);
++    }
++
++    #[test]
++    fn selection_flags_are_refused() {
++        for flag in ["--addr", "--functions", "--jobs", "--raw-image", "--summary"] {
++            assert!(parse(&argv(&[NOT_AN_IMAGE, flag, "1"])).is_err(), "{flag}");
++        }
++    }
++
++    #[test]
++    fn the_startup_parse_is_an_address_selection() {
++        let served = parse(&argv(&[NOT_AN_IMAGE])).unwrap();
++        assert!(served.addrs.is_empty() && served.json);
++        let one_shot =
++            decompile_all::parse_args(&argv(&[NOT_AN_IMAGE, "--json", "--addr", "0x1000"]), "decompile-all")
++                .unwrap();
++        assert_eq!(served.options, one_shot.options);
++        assert_eq!(served.max_fn_seconds, one_shot.max_fn_seconds);
++    }
++
++    #[test]
++    fn an_unloadable_binary_answers_every_request_and_exits_1() {
++        let args = parse(&argv(&[NOT_AN_IMAGE])).unwrap();
++        let mut input: &[u8] = b"0x1000\n\n   \n0x2000 0x3000\n";
++        let mut out = Vec::new();
++        assert_eq!(serve(args, &mut input, &mut out), 1);
++        let text = String::from_utf8(out).unwrap();
++        let lines: Vec<&str> = text.lines().collect();
++        assert_eq!(lines.len(), 2);
++        for line in lines {
++            let doc = crate::jsonfmt::parse(line).unwrap();
++            let Json::Object(fields) = doc else { panic!("{line}") };
++            assert!(fields.iter().any(|(k, v)| k == "error" && matches!(v, Json::Str(_))));
++            assert!(fields.iter().any(|(k, v)| k == "functions" && *v == Json::Array(vec![])));
++        }
++    }
++}

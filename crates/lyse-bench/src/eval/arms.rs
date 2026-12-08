@@ -288,7 +288,7 @@ pub fn run_arm_setup(
     let mut cmd = build_arm_phase_cmd(script, "setup");
     apply_arm_env(&mut cmd, env);
     let t0 = Instant::now();
-    let cap = run_capture_pg(&mut cmd, Some(env.task_json_bytes), timeout)?;
+    let cap = run_capture_pg(&mut cmd, Some(env.task_json_bytes), timeout, None)?;
     let setup_ms = t0.elapsed().as_millis() as u64;
     if cap.timed_out {
         return Err(err(format!(
@@ -315,7 +315,7 @@ pub fn run_arm_setup(
 pub fn run_arm_teardown(script: &str, env: &ArmInvocationEnv<'_>, backend_pgids: &[u32]) {
     let mut cmd = build_arm_phase_cmd(script, "teardown");
     apply_arm_env(&mut cmd, env);
-    let _ = run_capture_pg(&mut cmd, None, Duration::from_secs(15));
+    let _ = run_capture_pg(&mut cmd, None, Duration::from_secs(15), None);
     for &pgid in backend_pgids {
         kill_process_group(pgid);
     }

@@ -23,11 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(any(test, debug_assertions, feature = "local-guest-test"))]
-use std::fs::OpenOptions;
-#[cfg(any(test, debug_assertions, feature = "local-guest-test"))]
-use std::io::Write;
-#[cfg(any(test, debug_assertions, feature = "local-guest-test"))]
-use std::os::unix::fs::OpenOptionsExt;
+use std::ffi::{OsStr, OsString};
 #[cfg(any(test, debug_assertions, feature = "local-guest-test"))]
 use std::process::{Child, Command, Stdio};
 
@@ -446,6 +442,12 @@ pub struct LocalGuestConfig {
     pub w_ghidra_bin: Option<PathBuf>,
     pub w_dex_bin: Option<PathBuf>,
     pub w_apple_bin: Option<PathBuf>,
+    /// Extra `w-native` arguments, passed before `--sample <sample>` (`--w-native-arg`).
+    pub w_native_args: Vec<OsString>,
+    /// Extra `w-kuna` arguments, e.g. `--kuna-bin <path>` (`--w-kuna-arg`).
+    pub w_kuna_args: Vec<OsString>,
+    /// Extra `w-ghidra` arguments (`--w-ghidra-arg`).
+    pub w_ghidra_args: Vec<OsString>,
     isolation_tier: IsolationTier,
     pub max_live_vms: usize,
     pub idle_timeout: Duration,
@@ -468,6 +470,9 @@ impl LocalGuestConfig {
             w_ghidra_bin: None,
             w_dex_bin: None,
             w_apple_bin: None,
+            w_native_args: Vec::new(),
+            w_kuna_args: Vec::new(),
+            w_ghidra_args: Vec::new(),
             isolation_tier: IsolationTier::ProcessJailedDegraded,
             max_live_vms: DEFAULT_MAX_LIVE_VMS,
             idle_timeout: DEFAULT_VM_IDLE_TIMEOUT,
@@ -509,7 +514,8 @@ impl Drop for LiveLocalGuestSession {
 
 /// Dev & integration Zone 2A transport that spawns one isolated `lyse-guest --zone 2a`
 /// supervisor per `binary_sha256` over a unique per-session Unix socket (`INV-2A-1`, `INV-2A-3`),
-/// binding each supervisor's worker wrappers strictly to that binary's immutable `0444` sample.
+/// binding each supervisor's workers (via `--w-<name>-arg --sample <path>`, no wrapper scripts)
+/// strictly to that binary's immutable `0444` sample.
 ///
 /// Compiled out of release builds unless the `local-guest-test` feature is explicitly enabled.
 #[cfg(any(test, debug_assertions, feature = "local-guest-test"))]
@@ -528,24 +534,25 @@ impl LocalGuestZone2A {
         })
     }
 
-    fn write_worker_wrapper(
-        session_dir: &Path,
-        name: &str,
-        worker_bin: &Path,
+    /// Append `--<worker> <bin>` and, for each of `extra` then `--sample <sample>`, a
+    /// `--<worker>-arg <arg>` pair, so `lyse-guest` execs the worker directly with its
+    /// arguments (no wrapper script).
+    fn push_worker(
+        cmd: &mut Command,
+        flag: &str,
+        bin: &Path,
+        extra: &[OsString],
         sample_path: &Path,
-    ) -> io::Result<PathBuf> {
-        let script_path = session_dir.join(name);
-        let worker_q = shell_single_quote(&worker_bin.to_string_lossy());
-        let sample_q = shell_single_quote(&sample_path.to_string_lossy());
-        let body = format!("#!/bin/sh\nexec {worker_q} --sample {sample_q}\n");
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(&script_path)?;
-        f.write_all(body.as_bytes())?;
-        f.sync_all()?;
-        Ok(script_path)
+    ) {
+        let arg_flag = format!("{flag}-arg");
+        cmd.arg(flag).arg(bin);
+        for a in extra
+            .iter()
+            .map(OsString::as_os_str)
+            .chain([OsStr::new("--sample"), sample_path.as_os_str()])
+        {
+            cmd.arg(&arg_flag).arg(a);
+        }
     }
 
     fn launch_session(
@@ -572,18 +579,6 @@ impl LocalGuestZone2A {
         let scratch_dir = session_dir.join("scratch");
         let _ = ensure_dir_mode(&scratch_dir, 0o700);
 
-        let w_native_wrap = Self::write_worker_wrapper(
-            &session_dir,
-            "run-w-native.sh",
-            &self.config.w_native_bin,
-            sample_path,
-        )
-        .map_err(|_| {
-            let _ = fs::remove_file(&sock_path);
-            let _ = fs::remove_dir_all(&session_dir);
-            TypedError::new(ErrorCode::Internal, 32)
-        })?;
-
         let mut cmd = Command::new(&self.config.lyse_guest_bin);
         cmd.arg("--zone")
             .arg("2a")
@@ -591,21 +586,31 @@ impl LocalGuestZone2A {
             .arg(&sock_path)
             .arg("--no-jail-for-test")
             .arg("--scratch")
-            .arg(&scratch_dir)
-            .arg("--w-native")
-            .arg(&w_native_wrap);
-
+            .arg(&scratch_dir);
+        Self::push_worker(
+            &mut cmd,
+            "--w-native",
+            &self.config.w_native_bin,
+            &self.config.w_native_args,
+            sample_path,
+        );
         if let Some(ref w_kuna) = self.config.w_kuna_bin {
-            let wrap =
-                Self::write_worker_wrapper(&session_dir, "run-w-kuna.sh", w_kuna, sample_path)
-                    .map_err(|_| TypedError::new(ErrorCode::Internal, 33))?;
-            cmd.arg("--w-kuna").arg(wrap);
+            Self::push_worker(
+                &mut cmd,
+                "--w-kuna",
+                w_kuna,
+                &self.config.w_kuna_args,
+                sample_path,
+            );
         }
         if let Some(ref w_ghidra) = self.config.w_ghidra_bin {
-            let wrap =
-                Self::write_worker_wrapper(&session_dir, "run-w-ghidra.sh", w_ghidra, sample_path)
-                    .map_err(|_| TypedError::new(ErrorCode::Internal, 34))?;
-            cmd.arg("--w-ghidra").arg(wrap);
+            Self::push_worker(
+                &mut cmd,
+                "--w-ghidra",
+                w_ghidra,
+                &self.config.w_ghidra_args,
+                sample_path,
+            );
         }
         if let Some(ref w_dex) = self.config.w_dex_bin {
             cmd.arg("--w-dex")
@@ -781,17 +786,45 @@ impl Drop for LocalGuestZone2A {
     }
 }
 
-#[cfg(any(test, debug_assertions, feature = "local-guest-test"))]
-fn shell_single_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
+#[cfg(test)]
+mod local_guest_tests {
+    use super::*;
+
+    #[test]
+    fn workers_are_passed_directly_with_their_arguments() {
+        let mut cmd = Command::new("/bin/lyse-guest");
+        LocalGuestZone2A::push_worker(
+            &mut cmd,
+            "--w-kuna",
+            Path::new("/bin/w-kuna"),
+            &["--kuna-bin".into(), "/opt/kuna it's".into()],
+            Path::new("/state/samples/ab cd"),
+        );
+        LocalGuestZone2A::push_worker(
+            &mut cmd,
+            "--w-native",
+            Path::new("/bin/w-native"),
+            &[],
+            Path::new("/s"),
+        );
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        let want: [&str; 14] = [
+            "--w-kuna",
+            "/bin/w-kuna",
+            "--w-kuna-arg",
+            "--kuna-bin",
+            "--w-kuna-arg",
+            "/opt/kuna it's",
+            "--w-kuna-arg",
+            "--sample",
+            "--w-kuna-arg",
+            "/state/samples/ab cd",
+            "--w-native",
+            "/bin/w-native",
+            "--w-native-arg",
+            "--sample",
+        ];
+        assert_eq!(args[..14], want.map(OsStr::new));
+        assert_eq!(args[14..], [OsStr::new("--w-native-arg"), OsStr::new("/s")]);
     }
-    out.push('\'');
-    out
 }

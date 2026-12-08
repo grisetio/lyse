@@ -20,7 +20,7 @@ setup() {
   [[ -n "${LYSE_SOCK:-}" ]] && server_env+=("LYSE_SOCK=$LYSE_SOCK")
   local env_args=() kv
   for kv in "${server_env[@]}"; do env_args+=(--env "$kv"); done
-  local cmd=(${PIN[@]+"${PIN[@]}"} "$LYSE_SHIM_BIN" --lyse-bin "$LYSE_BIN")
+  local cmd=(${PIN[@]+"${PIN[@]}"} "$LYSE_SHIM_BIN" --lyse-bin "$LYSE_BIN" --timeout-secs 180)
 
   python3 -I "$ARMLIB" mcp-config --name lyse "${env_args[@]}" -- "${cmd[@]}" >"$RUN/mcp.json"
   local catalog

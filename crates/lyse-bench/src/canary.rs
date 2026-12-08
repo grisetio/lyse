@@ -8,7 +8,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::scan::Marker;
-use crate::util::{Result, run_capture, which};
+use crate::util::{Result, run_capture};
 
 /// Input channels a canary can carry, as listed in `tests/leak/channels.tsv`.
 pub const INPUT_CHANNELS: &[(&str, &str)] = &[
@@ -139,7 +139,14 @@ fn first_line(s: &str) -> String {
 
 /// Build every canary for `marker` under `work`. Source files live in a
 /// directory whose name carries the marker, so debug paths carry it too.
-pub fn build_canaries(clang_bin: &Path, marker: &Marker, work: &Path) -> Result<CanarySet> {
+/// Build the canary set. ELF shared objects are linked with `lld` (see
+/// [`crate::eval::stack::discover_lld`]) and skipped when it is `None`.
+pub fn build_canaries(
+    clang_bin: &Path,
+    lld: Option<&Path>,
+    marker: &Marker,
+    work: &Path,
+) -> Result<CanarySet> {
     let m = &marker.text;
     let frag = marker.section_fragment();
     let src_dir = work.join(format!("{m}_src"));
@@ -238,21 +245,21 @@ pub fn build_canaries(clang_bin: &Path, marker: &Marker, work: &Path) -> Result<
         );
     }
 
-    let lld = which("ld.lld").is_some();
     for (id, triple) in [
         ("elf-x86_64.so", "x86_64-unknown-linux-gnu"),
         ("elf-aarch64.so", "aarch64-unknown-linux-gnu"),
     ] {
-        if !lld {
+        let Some(lld) = lld else {
             set.skipped.push((
                 id.into(),
-                "ld.lld not on PATH (run inside `nix develop`)".into(),
+                "ld.lld not found (pass --lld, set LYSE_LLD, or run inside `nix develop`)".into(),
             ));
             continue;
-        }
+        };
         let mut a = vec![
             format!("--target={triple}"),
             "-fuse-ld=lld".into(),
+            format!("--ld-path={}", lld.display()),
             "-nostdlib".into(),
             "-shared".into(),
             "-fPIC".into(),
@@ -378,7 +385,8 @@ mod tests {
         }
         let m = Marker::from_random("testtesttesttesttesttest");
         let dir = crate::util::TempDir::new("canary-test").unwrap();
-        let set = build_canaries(clang, &m, dir.path()).unwrap();
+        let lld = crate::eval::stack::discover_lld(None, clang);
+        let set = build_canaries(clang, lld.as_deref(), &m, dir.path()).unwrap();
         assert!(
             set.targets.iter().any(|t| !t.malformed),
             "skipped: {:?}",
