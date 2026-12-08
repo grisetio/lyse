@@ -689,6 +689,50 @@ pub fn load_claim_input_domain(
     None
 }
 
+/// The candidate C source of an `impl` claim: `claim_impl.source`, else decoded from
+/// the canonical value blob. `None` for other claim kinds or an unknown claim.
+pub fn load_impl_candidate_source(claims_conn: &Connection, claim_id: &str) -> Option<String> {
+    if let Ok(Some(src)) = load_claim_impl_source(claims_conn, claim_id)
+        && !src.is_empty()
+    {
+        return Some(src);
+    }
+    let queries = [
+        "SELECT value_blob FROM claim_impl WHERE claim_id = ?1",
+        "SELECT value_blob FROM claim WHERE id = ?1",
+        "SELECT value_blob FROM claim WHERE claim_id = ?1",
+    ];
+    for sql in queries {
+        let Ok(mut stmt) = claims_conn.prepare(sql) else {
+            continue;
+        };
+        let blob = stmt
+            .query_row([claim_id], |r| r.get::<_, Option<Vec<u8>>>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        if let Some(src) = blob.as_deref().and_then(decode_impl_source) {
+            return Some(src);
+        }
+    }
+    None
+}
+
+/// The source field of a canonical `impl` claim value blob (tag 5, u32 LE length, bytes).
+pub fn decode_impl_source(blob: &[u8]) -> Option<String> {
+    let (&tag, rest) = blob.split_first()?;
+    if tag != 5 || rest.len() < 4 {
+        return None;
+    }
+    let (len, rest) = rest.split_at(4);
+    let len = u32::from_le_bytes(len.try_into().ok()?) as usize;
+    let src = rest.get(..len)?;
+    String::from_utf8(src.to_vec())
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
 /// Decode the input domain from a canonical `impl` claim value blob
 /// (`lyse-trust` `encode_claim_value`: tag 5, source, stub spec, input domain).
 pub fn decode_impl_input_domain(blob: &[u8]) -> Option<Vec<InputParamDomain>> {

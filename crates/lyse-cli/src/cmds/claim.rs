@@ -523,7 +523,16 @@ fn dispatch_claim_request(
                         out.flush().map_err(io_err)?;
                     }
                     match check_mode {
-                        Some(mode) => run_check_for_claim(env, claim_id, mode, wait, timeout_secs),
+                        Some(mode) => {
+                            let source = match req {
+                                DaemonRequest::Claim {
+                                    value: ClaimValue::Impl(v),
+                                    ..
+                                } => Some(v.source.as_str()),
+                                _ => None,
+                            };
+                            run_check_for_claim(env, claim_id, mode, wait, timeout_secs, source)
+                        }
                         None => Ok(ExitCode::Success),
                     }
                 }

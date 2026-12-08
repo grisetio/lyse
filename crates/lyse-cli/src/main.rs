@@ -26,15 +26,15 @@ USAGE:
 
 VERBS:
   open   <path> [--wait] [--timeout <s>] [--preanalyze]
-  view   <0xVA|VA>... [--c] [--asm] [--lines S[:E]] [--depth 0..2] [--no-ctx] [--deref-strings] [--deref-syms] [--rodata] [--outline] [--t3] [--verify]
-  view   (--match <s> | --all) [--c] [--asm] [--lines S[:E]] [--depth 0..2] [--deref-syms] [--rodata] [--outline]
+  view   <0xVA|VA>... [--c] [--asm] [--lines S[:E]] [--depth 0..3] [--no-ctx] [--deref-strings] [--deref-syms] [--rodata] [--outline] [--t3] [--verify]
+  view   (--match <s> | --all) [--c] [--asm] [--lines S[:E]] [--depth 0..3] [--deref-syms] [--rodata] [--outline]
   view   idx/strings.tsv [--match <s>] [--referenced] [--deref] [--lines S[:E]]
   view   idx/functions.tsv [--match <s>] [--deref-syms] [--app-only] [--sort centrality|size|va] [--lines S[:E]]
   view   <idx/NAME|claim@ID|att@ID|str@...|sym@...>... [--max-bytes <n>] [--verify]
   q      '<sql>' [--header] [--hex] [--verify]
   query  paths --to <import|0xVA> [--max-depth N] | consts <hex|0xIMM|str:text> | suspicious [--limit N]
   diff   <ws_old> [ws_new] [--fn 0xVA] [--c|--asm]
-  mem    <va> [len] [--ascii] [--max-bytes <n>]
+  mem    <va> [len] [--hex | --ascii | --u8|--u16|--u32|--u64 [--be]] [--max-bytes <n>]
   claim  <name|sig|type|const|impl|note> <VA> <value> [--check bytes|equiv]
   claim  impl <VA> (<source> | --file <path|-> | --src <path|->) [--domain <spec>] [--stub <spec>]...
   claim  --retract <id> | transfer --from <slice> [--to <slice>] [--dry-run]

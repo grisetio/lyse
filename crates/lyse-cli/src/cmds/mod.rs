@@ -6,6 +6,7 @@ pub mod audit;
 pub mod check;
 pub mod claim;
 pub mod claim_spec;
+pub mod compile_diag;
 pub mod diff;
 pub mod mem;
 pub mod open;

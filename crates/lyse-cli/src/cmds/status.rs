@@ -343,7 +343,7 @@ const SCHEMA_LINE: &str = "schema: fn(entry_va,size,name,lib,n_blocks,sym,flags)
 const HINT_LINES: [&str; 3] = [
     "tips: view 0xVA --c --depth 2 --rodata --deref-syms | view --match <pat> --c | view --all --c | view 0xVA --c --outline (big fn: --lines S:E map) | view 0xVA --c --t3 (deep decompile)",
     "tips: diff <ws_old> [ws_new] | query paths --to <import|0xVA> | query consts <hex|0xIMM|text> | query suspicious | q '<sql>' --header --hex | view idx/strings.tsv --match <s>",
-    "tips: claim impl 0xVA --src - --check equiv (blocks; verdict = exit code) | open <bin> --preanalyze | add --no-wait to any view/claim/check to queue and return a job ID",
+    "tips: claim impl 0xVA --src - --check equiv (blocks; verdict = exit code) | mem 0xVA <len> --u8|--u32|--u64 (C array) | open <bin> --preanalyze | add --no-wait to any view/claim/check to queue and return a job ID",
 ];
 
 fn current_host_os_isa() -> Option<HostOsIsa> {

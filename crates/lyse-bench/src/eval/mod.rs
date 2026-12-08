@@ -102,7 +102,9 @@ USAGE:
                             broken oracle
     Driver environment:     LYSE_CLAUDE_BIN (default claude) and LYSE_CLAUDE_SETTING_SOURCES
                             (default project) select the Claude CLI, for example a local
-                            model wrapper; both are recorded in receipt.json
+                            model wrapper; LYSE_CLAUDE_EFFORT (low, medium, high, max;
+                            default unset) passes --effort; all are recorded in
+                            receipt.json
 
   Arms & Stack:
     --arm <NAME>=<SCRIPT>   arm script (repeatable: lyse, lyse-shim, zword-cli, zword-mcp,
@@ -1019,6 +1021,11 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
             eager: o.eager,
             oracle_self_test,
             driver_overrides: driver_overrides(driver),
+            claude_effort: if driver == Driver::Claude {
+                driver::claude_effort()
+            } else {
+                None
+            },
         };
         let (receipt_sha, prompt_bundle_sha) = write_report_bundle(
             out_dir,

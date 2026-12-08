@@ -663,31 +663,40 @@ fn keyword_of(name: &str) -> Option<Keyword> {
         .find(|k| k.as_str() == name)
 }
 
-/// Engine type names that are not C keywords, spelled with closed keywords.
-fn type_alias(name: &str) -> Option<&'static [Keyword]> {
+/// One word of an engine type name's C spelling: a closed keyword, or a host-table safe token
+/// for a type the keyword set cannot spell (`__int128`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TyPart {
+    Kw(Keyword),
+    Safe(&'static str),
+}
+
+/// Engine type names that are not C keywords, spelled with closed keywords and, for the 128-bit
+/// integers, the GNU C `__int128` safe token (`unsigned __int128` for the unsigned forms).
+fn type_alias(name: &str) -> Option<&'static [TyPart]> {
     use Keyword::*;
+    use TyPart::{Kw, Safe};
     Some(match name {
-        "undefined" | "undefined1" | "byte" | "uchar8" | "uint1" => &[Uint8],
-        "undefined2" | "word" | "char16_t" | "uint2" => &[Uint16],
-        "undefined4" | "dword" | "char32_t" | "uint4" => &[Uint32],
-        "undefined8" | "qword" | "uint8" => &[Uint64],
-        "undefined16" | "oword" | "uint128_t" | "__uint128_t" | "int128_t" | "__int128" => {
-            &[Unsigned, Long, Long]
-        }
-        "int1" => &[Int8],
-        "int2" => &[Int16],
-        "int4" => &[Int32],
-        "int8" => &[Int64],
-        "float4" => &[Float],
-        "float8" | "float10" | "float16" => &[Double],
-        "uchar" => &[Unsigned, Char],
-        "schar" | "sbyte" => &[Signed, Char],
-        "ushort" => &[Unsigned, Short],
-        "uint" => &[Unsigned, Int],
-        "ulong" => &[Unsigned, Long],
-        "longlong" => &[Long, Long],
-        "ulonglong" => &[Unsigned, Long, Long],
-        "code" => &[Void],
+        "undefined" | "undefined1" | "byte" | "uchar8" | "uint1" => &[Kw(Uint8)],
+        "undefined2" | "word" | "char16_t" | "uint2" => &[Kw(Uint16)],
+        "undefined4" | "dword" | "char32_t" | "uint4" => &[Kw(Uint32)],
+        "undefined8" | "qword" | "uint8" => &[Kw(Uint64)],
+        "undefined16" | "oword" | "uint128_t" | "__uint128_t" => &[Kw(Unsigned), Safe("__int128")],
+        "int128_t" | "__int128_t" | "__int128" => &[Safe("__int128")],
+        "int1" => &[Kw(Int8)],
+        "int2" => &[Kw(Int16)],
+        "int4" => &[Kw(Int32)],
+        "int8" => &[Kw(Int64)],
+        "float4" => &[Kw(Float)],
+        "float8" | "float10" | "float16" => &[Kw(Double)],
+        "uchar" => &[Kw(Unsigned), Kw(Char)],
+        "schar" | "sbyte" => &[Kw(Signed), Kw(Char)],
+        "ushort" => &[Kw(Unsigned), Kw(Short)],
+        "uint" => &[Kw(Unsigned), Kw(Int)],
+        "ulong" => &[Kw(Unsigned), Kw(Long)],
+        "longlong" => &[Kw(Long), Kw(Long)],
+        "ulonglong" => &[Kw(Unsigned), Kw(Long), Kw(Long)],
+        "code" => &[Kw(Void)],
         _ => return None,
     })
 }
@@ -1022,13 +1031,33 @@ impl<'s, 'c, 'a> Lexer<'s, 'c, 'a> {
             return self.put(Token::Local(slot), Prev::Operand);
         }
 
-        if let Some(kws) = type_alias(name) {
-            for (n, k) in kws.iter().enumerate() {
+        if let Some(parts) = type_alias(name) {
+            // A source sign keyword already qualifies the alias (`unsigned uint128_t`): keep it
+            // and drop the alias's own, so the output never reads `unsigned unsigned`.
+            let signed_already = matches!(
+                self.out
+                    .iter()
+                    .rev()
+                    .find(|t| !matches!(t, Token::Layout(_))),
+                Some(Token::Keyword(Keyword::Signed | Keyword::Unsigned))
+            );
+            let parts = match parts {
+                [TyPart::Kw(Keyword::Signed | Keyword::Unsigned), rest @ ..] if signed_already => {
+                    rest
+                }
+                all => all,
+            };
+            for (n, part) in parts.iter().enumerate() {
+                let t = match *part {
+                    TyPart::Kw(k) => Token::Keyword(k),
+                    TyPart::Safe(s) => lookup_safe_token(s)
+                        .map_or(Token::Diag(DiagCode::UnknownIntrinsic), Token::SafeToken),
+                };
                 if n == 0 {
-                    self.put(Token::Keyword(*k), Prev::Other);
+                    self.put(t, Prev::Other);
                 } else {
                     self.out.push(Token::Layout(Layout::Space));
-                    self.out.push(Token::Keyword(*k));
+                    self.out.push(t);
                 }
             }
             return;
@@ -2425,5 +2454,107 @@ mod tests {
             };
             assert_eq!(safe_token_name(i), Some(name));
         }
+    }
+
+    /// The type and intrinsic words of a token stream, spelled: keywords and safe tokens.
+    fn words(toks: &[Token]) -> Vec<&'static str> {
+        toks.iter()
+            .filter_map(|t| match *t {
+                Token::Keyword(k) => Some(k.as_str()),
+                Token::SafeToken(i) => safe_token_name(i),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assert_no_double_sign(toks: &[Token]) {
+        let content: Vec<&Token> = toks
+            .iter()
+            .filter(|t| !matches!(t, Token::Layout(_)))
+            .collect();
+        for pair in content.windows(2) {
+            let sign = |t: &Token| matches!(t, Token::Keyword(Keyword::Signed | Keyword::Unsigned));
+            assert!(!(sign(pair[0]) && sign(pair[1])), "doubled sign: {toks:?}");
+        }
+    }
+
+    #[test]
+    fn int128_and_sign_qualified_types_never_double_the_sign() {
+        let cases: &[(&str, &[&str])] = &[
+            ("unsigned __int128", &["unsigned", "__int128"]),
+            ("signed __int128", &["signed", "__int128"]),
+            ("__int128", &["__int128"]),
+            ("int128_t", &["__int128"]),
+            ("uint128_t", &["unsigned", "__int128"]),
+            ("__uint128_t", &["unsigned", "__int128"]),
+            ("undefined16", &["unsigned", "__int128"]),
+            ("unsigned uint128_t", &["unsigned", "__int128"]),
+            ("signed uchar", &["signed", "char"]),
+            ("unsigned int", &["unsigned", "int"]),
+            ("unsigned long", &["unsigned", "long"]),
+            ("unsigned long long", &["unsigned", "long", "long"]),
+            ("ulonglong", &["unsigned", "long", "long"]),
+            ("uint", &["unsigned", "int"]),
+        ];
+        for (ty, expect) in cases {
+            let code = lex(&format!("{ty} *v1;"));
+            assert_eq!(words(&code), *expect, "code: {ty}");
+            assert_no_double_sign(&code);
+            // A pointer declarator after a type word is a `*`, never a multiplication.
+            assert!(code.contains(&o(Operator::Deref)), "code: {ty}: {code:?}");
+
+            let idx = HandleIndex::new();
+            let mut scope = Scope::new(&idx, 0x401000);
+            let ty_toks = lex_inline(&format!("{ty} *"), &mut scope, Mode::Type);
+            assert_eq!(words(&ty_toks), *expect, "type: {ty}");
+            assert_no_double_sign(&ty_toks);
+            assert!(!ty_toks.iter().any(|t| matches!(t, Token::SymRef(_))));
+        }
+    }
+
+    #[test]
+    fn int128_casts_and_ghidra_intrinsics_lex_as_safe_tokens() {
+        // The shapes `mirror-simd-mix` decompiles to: 128-bit loads split with SUB16x.
+        let toks = lex(concat!(
+            "v2 = *(unsigned __int128 *)v1;\n",
+            "v3 = SUB164(*(unsigned __int128 *)v1, 4);\n",
+            "v4 = SUB168(*(unsigned __int128 *)v1, 8);\n",
+            "v5 = CONCAT44(v3, v4);\n",
+            "v6 = ZEXT48(v3) + SEXT48(v4);\n",
+            "v7 = CARRY4(v3, v4) + SCARRY4(v3, v4) + SBORROW4(v3, v4);\n",
+        ));
+        assert!(
+            !toks
+                .iter()
+                .any(|t| matches!(t, Token::SymRef(_) | Token::Diag(_))),
+            "{toks:?}"
+        );
+        assert_no_double_sign(&toks);
+        let w = words(&toks);
+        for name in [
+            "SUB164", "SUB168", "CONCAT44", "ZEXT48", "SEXT48", "CARRY4", "SCARRY4", "SBORROW4",
+        ] {
+            assert!(toks.contains(&safe(name)), "{name} is not a safe token");
+        }
+        assert_eq!(w.iter().filter(|&&x| x == "__int128").count(), 3, "{w:?}");
+        // `v2 = *(unsigned __int128 *)v1`: a dereference of a pointer cast, both `*` unary.
+        let first_local = toks
+            .iter()
+            .position(|t| matches!(t, Token::Local(_)))
+            .unwrap();
+        let start = &toks[first_local + 4..];
+        assert_eq!(
+            &start[..8],
+            &[
+                o(Operator::Deref),
+                p(Punct::LParen),
+                k(Keyword::Unsigned),
+                SP,
+                safe("__int128"),
+                SP,
+                o(Operator::Deref),
+                p(Punct::RParen),
+            ]
+        );
     }
 }

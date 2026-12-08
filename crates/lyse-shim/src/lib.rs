@@ -49,6 +49,7 @@ view/claim/check block until done; --no-wait returns a job ID. \
 big fn `view 0xA --c --outline`, deep decompile `view 0xA --c --t3`; \
 search `view idx/functions.tsv --match s`, `view idx/strings.tsv --match s`; \
 audit `query paths --to <import|0xA>`, `query consts <hex|0xIMM|text>`, `query suspicious`, `q '<sql>'`; \
+tables as C arrays `mem 0xVA <len> --u8|--u32|--u64` (--be); \
 `diff <ws_old>` (status lists sibling_ws); `open <bin> --preanalyze`; \
 verify `claim impl 0xA '<C>' --check equiv`.";
 
@@ -259,7 +260,10 @@ fn verb_flag_is_bool(verb: &str, flag: &str) -> bool {
         ),
         "q" | "query" => matches!(flag, "--verify" | "--header" | "--hex"),
         "diff" => matches!(flag, "--c" | "--asm"),
-        "mem" => matches!(flag, "--ascii"),
+        "mem" => matches!(
+            flag,
+            "--ascii" | "--hex" | "--u8" | "--u16" | "--u32" | "--u64" | "--be"
+        ),
         "claim" => matches!(
             flag,
             "--propose-human" | "--wait" | "--no-wait" | "--dry-run"
@@ -1476,6 +1480,30 @@ mod tests {
                 vec!["mem", "0x402000", "64", "--ascii", "--max-bytes", "128"],
             ),
             (
+                "mem 0x402000 64 --hex",
+                vec!["mem", "0x402000", "64", "--hex"],
+            ),
+            (
+                "mem 0x402100 1024 --u32",
+                vec!["mem", "0x402100", "1024", "--u32"],
+            ),
+            (
+                "mem 0x402100 0x400 --u32 --be",
+                vec!["mem", "0x402100", "0x400", "--u32", "--be"],
+            ),
+            (
+                "mem 0x404000 256 --u8",
+                vec!["mem", "0x404000", "256", "--u8"],
+            ),
+            (
+                "mem 0x404000 64 --u16",
+                vec!["mem", "0x404000", "64", "--u16"],
+            ),
+            (
+                "mem 0x404000 64 --u64 --be",
+                vec!["mem", "0x404000", "64", "--u64", "--be"],
+            ),
+            (
                 "claim sig 0x401000 'int foo(const char *s, size_t n)' --wait",
                 vec![
                     "claim",
@@ -1902,6 +1930,22 @@ mod tests {
             Err(ParseCommandError::DisallowedFlag("--depth".to_string()))
         );
         assert_eq!(
+            parse_lyse_command("view 0x401000 --depth 3 --c --rodata").unwrap(),
+            vec!["view", "0x401000", "--depth", "3", "--c", "--rodata"]
+        );
+        // `mem` width flags take no value and belong to `mem` only.
+        assert_eq!(
+            parse_lyse_command("mem 0x402100 1024 --u32=1"),
+            Err(ParseCommandError::DisallowedFlag("--u32=1".to_string()))
+        );
+        for flag in ["--u8", "--u32", "--be", "--hex"] {
+            assert_eq!(
+                parse_lyse_command(&format!("view 0x401000 {flag}")),
+                Err(ParseCommandError::DisallowedFlag(flag.to_string())),
+                "{flag}"
+            );
+        }
+        assert_eq!(
             parse_lyse_command("status --all"),
             Err(ParseCommandError::DisallowedFlag("--all".to_string()))
         );
@@ -1941,6 +1985,7 @@ mod tests {
             "sibling_ws",
             "--preanalyze",
             "--check equiv",
+            "mem 0xVA <len> --u8|--u32|--u64",
         ] {
             assert!(
                 TOOL_DESCRIPTION.contains(needle),

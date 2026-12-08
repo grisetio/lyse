@@ -735,6 +735,8 @@ pub struct RunReceiptMeta {
     /// Driver executable overrides in effect (`LYSE_CLAUDE_BIN`,
     /// `LYSE_CLAUDE_SETTING_SOURCES`), by variable.
     pub driver_overrides: BTreeMap<String, String>,
+    /// Claude `--effort` level from `LYSE_CLAUDE_EFFORT`, or `None` for the CLI default.
+    pub claude_effort: Option<String>,
 }
 
 /// Deterministic SHA-256 over the sorted `arm=prompt_template_sha256` pairs.
@@ -1476,6 +1478,10 @@ fn render_receipt_json(
             ),
         ),
         (
+            "claude_effort",
+            JsonValue::opt_str(meta.claude_effort.as_deref()),
+        ),
+        (
             "budget",
             JsonValue::obj([
                 ("max_turns", JsonValue::from(meta.budget.max_turns)),
@@ -1911,6 +1917,7 @@ mod tests {
             eager: false,
             oracle_self_test: None,
             driver_overrides: BTreeMap::new(),
+            claude_effort: None,
         }
     }
 
@@ -2062,6 +2069,19 @@ mod tests {
             r.get("oracle_self_test")
                 .and_then(JsonValue::as_str)
                 .is_some_and(|s| s.contains("0 broken"))
+        );
+    }
+
+    #[test]
+    fn receipt_records_claude_effort_or_null() {
+        let mut m = meta(Split::Dev, 0);
+        let r = render_receipt_json(&m, "a", "p");
+        assert_eq!(r.get("claude_effort"), Some(&JsonValue::Null));
+        m.claude_effort = Some("low".into());
+        let r = render_receipt_json(&m, "a", "p");
+        assert_eq!(
+            r.get("claude_effort").and_then(JsonValue::as_str),
+            Some("low")
         );
     }
 

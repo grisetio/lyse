@@ -13,11 +13,14 @@ use lyse_proto::hash::hex_encode;
 use lyse_proto::id::{JobId, JobState, SliceSha256};
 use lyse_proto::wire::{DaemonRequest, DaemonResponse, ErrorCode, TypedError};
 
-use crate::cmds::{CHECK_DEFAULT_WAIT_SECS, WaitMode, parse_claim_id_u64, parse_timeout_secs};
+use crate::cmds::{
+    CHECK_DEFAULT_WAIT_SECS, WaitMode, compile_diag, parse_claim_id_u64, parse_timeout_secs,
+};
 use crate::daemon::{TerminalJob, job_status_once, send_request, wait_for_job};
 use crate::db::{
     CheckRow, WorkspaceSnapshot, load_attested_checks_for_request, load_claim_by_id,
-    load_claim_input_domain, load_job_outcome, open_immutable_ro, read_claims_seq,
+    load_claim_input_domain, load_impl_candidate_source, load_job_outcome, open_immutable_ro,
+    read_claims_seq,
 };
 use crate::env::LyseEnv;
 use crate::error::CliError;
@@ -95,7 +98,7 @@ pub fn execute(
     } else {
         parse_claim_id_u64(&claim_str)?
     };
-    run_check_for_claim(&env, claim_id, mode, wait, timeout_secs)
+    run_check_for_claim(&env, claim_id, mode, wait, timeout_secs, None)
 }
 
 const USAGE: &str = "usage: lyse check <claim_id|claim@ID|j-JOB> --mode bytes|equiv [--no-wait | --wait] [--timeout <s>]
@@ -155,12 +158,16 @@ fn resolve_claim_job(
 
 /// Request a `bytes`/`equiv` check of `claim_id` and, unless `--no-wait`, map the
 /// attested verdict to the §3.8 exit code. Shared by `lyse check` and `lyse claim --check`.
+///
+/// `candidate_src` is the `impl` source just submitted by `lyse claim impl`, if any; a
+/// `compile_error` verdict is explained from it (else from the claim's stored source).
 pub fn run_check_for_claim(
     env: &LyseEnv,
     claim_id: u64,
     mode: CheckMode,
     wait_mode: WaitMode,
     timeout_secs: Option<u32>,
+    candidate_src: Option<&str>,
 ) -> Result<ExitCode, CliError> {
     let sock = env.daemon_sock();
     let wait = wait_mode.blocks();
@@ -195,9 +202,15 @@ pub fn run_check_for_claim(
                 return Err(CliError::from_typed_error(err));
             }
             match terminal.state {
-                JobState::Done => {
-                    resolve_verdict_exit(env, claim_id, mode, seq_before, &terminal, &mut out)
-                }
+                JobState::Done => resolve_verdict_exit(
+                    env,
+                    claim_id,
+                    mode,
+                    seq_before,
+                    &terminal,
+                    candidate_src,
+                    &mut out,
+                ),
                 JobState::Failed | JobState::Canceled => {
                     if let Some(err) = terminal.error {
                         Err(CliError::job_failed(format!("job {job_id} failed: {err}")))
@@ -256,6 +269,7 @@ fn resolve_verdict_exit<W: Write>(
     mode: CheckMode,
     seq_before: u64,
     terminal: &TerminalJob,
+    candidate_src: Option<&str>,
     out: &mut W,
 ) -> Result<ExitCode, CliError> {
     let daemon_code = terminal.result_id.and_then(exit_code_from_result_id);
@@ -294,6 +308,33 @@ fn resolve_verdict_exit<W: Write>(
             }
             Some("compile_error") => {
                 writeln!(out, "{COMPILE_ERROR_HINT}").map_err(io_err)?;
+                out.flush().map_err(io_err)?;
+                // F12 / INV-ATT-5: only the candidate's own C source is compiled locally.
+                let stored;
+                let source = match candidate_src {
+                    Some(s) => Some(s),
+                    None => {
+                        stored = impl_source_for_claim(env, &row.claim_id);
+                        stored.as_deref()
+                    }
+                };
+                if let Some(source) = source {
+                    let lines = compile_diag::candidate_diagnostics(source);
+                    if !lines.is_empty() {
+                        // INV-CLM-1 / INV-RED-6: compiler diagnostics can echo untrusted
+                        // `claim_impl.source` bytes (identifiers, `_Static_assert` messages),
+                        // so emit them inside an authenticated `claim-impl` frame.
+                        let body = lines.join("\n");
+                        if let Ok(framed) = lyse_frame::frame(
+                            lyse_frame::FrameKind::ClaimImpl,
+                            body.as_bytes(),
+                            lyse_frame::HARD_MAX_BYTES,
+                        ) {
+                            let mut err = io::stderr().lock();
+                            let _ = writeln!(err, "{}", framed.rendered);
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -316,6 +357,16 @@ pub fn fail_args_for_claim(env: &LyseEnv, claim_id: &str, input_hex: &str) -> Op
     let conn = open_immutable_ro(&claims_path).ok()?;
     let domain = load_claim_input_domain(&conn, claim_id)?;
     decode_fail_args(&domain, input_hex)
+}
+
+/// The candidate C source stored with an `impl` claim (the agent's own text).
+fn impl_source_for_claim(env: &LyseEnv, claim_id: &str) -> Option<String> {
+    let claims_path = env.claims_db();
+    if !claims_path.is_file() {
+        return None;
+    }
+    let conn = open_immutable_ro(&claims_path).ok()?;
+    load_impl_candidate_source(&conn, claim_id)
 }
 
 /// Stub targets (`safe_token` or `0x<va>`) for the callees of the claimed function.

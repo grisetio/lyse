@@ -64,7 +64,8 @@ fn syntax_text_is_retokenized_with_unary_hint() {
     let t = tr(r#"[
         {"k":"syn","t":" != "},{"k":"syn","t":"*","u":true},{"k":"syn","t":"*"},
         {"k":"syn","t":"&","u":true},{"k":"syn","t":"&"},{"k":"syn","t":"[32]"},
-        {"k":"syn","t":"0x1fU"},{"k":"syn","t":"CONCAT44"},{"k":"syn","t":"1.5"}
+        {"k":"syn","t":"0x1fU"},{"k":"syn","t":"CONCAT44"},
+        {"k":"syn","t":"UNKNOWN_INTRIN_99"},{"k":"syn","t":"1.5"}
     ]"#);
     assert_eq!(
         t,
@@ -88,6 +89,7 @@ fn syntax_text_is_retokenized_with_unary_hint() {
                 width: 64,
                 radix: Radix::Hex
             },
+            safe("CONCAT44"),
             Token::Diag(DiagCode::UnknownIntrinsic),
             Token::Diag(DiagCode::FloatingPointOmitted),
         ]

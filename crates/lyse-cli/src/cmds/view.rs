@@ -6,7 +6,7 @@
 //! the target-less `lyse view --match <s>|--all` function selections, and the zero-leak
 //! `idx/` search modes (§3.1, §3.2, §3.5, §4.4, §6.5, §7.1, INV-OUT-1, INV-RED-1..7).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
@@ -61,7 +61,15 @@ const BATCH_NEXT_VAS: usize = 16;
 const BATCH_NOTE_BYTES: usize = 384;
 
 /// Deepest `--depth` call-graph slice.
-const MAX_SLICE_DEPTH: u8 = 2;
+const MAX_SLICE_DEPTH: u8 = 3;
+
+/// Output reserved for `--rodata` tables when one view shows several functions, taken
+/// before the function bodies split the rest: a 1 KiB `u32` table (34 lines) plus a
+/// 256-byte S-box preview line still print instead of being crowded out by callees.
+const RODATA_RESERVE: Budget = Budget {
+    lines: 50,
+    bytes: 8 * 1024,
+};
 
 /// Most functions one `--t3` view may escalate (T3 is expensive).
 const MAX_T3_TARGETS: usize = 8;
@@ -71,7 +79,7 @@ usage: lyse view <target>... [flags]
        lyse view --match <substr> | --all  [function flags]
   targets: 0xVA|VA (batch: 0xA 0xB ...), idx/NAME, claim@ID, att@ID, str@..., sym@...
   function: [--c] [--asm] [--lines S[:E]] [--no-ctx] [--deref-strings] [--deref-syms]
-            [--rodata] [--depth 0..2] [--outline] [--t3] [--verify]
+            [--rodata] [--depth 0..3] [--outline] [--t3] [--verify]
             [--no-wait | --wait] [--timeout <s>]  (blocks up to 15 s by default; --t3 120 s)
   --outline: skeleton of a big function with exact --lines S:E per switch/loop/if block
   --rodata: referenced tables up to 1 KiB as hex / C arrays, tagged (aes-sbox, crc32-table, ...)
@@ -145,7 +153,7 @@ fn classify_target(s: &str) -> Result<Target, CliError> {
 }
 
 /// Flag summary printed after a parse error (one line).
-const FLAGS_HINT: &str = "<0xVA>... [--c] [--asm] [--depth 0..2] [--rodata] [--deref-syms] [--deref-strings] [--outline] [--t3] [--lines S:E] [--no-ctx] [--no-wait] [--timeout <s>] | --match <s> | --all | idx/NAME | str@/sym@/claim@/att@";
+const FLAGS_HINT: &str = "<0xVA>... [--c] [--asm] [--depth 0..3] [--rodata] [--deref-syms] [--deref-strings] [--outline] [--t3] [--lines S:E] [--no-ctx] [--no-wait] [--timeout <s>] | --match <s> | --all | idx/NAME | str@/sym@/claim@/att@";
 
 pub fn execute(
     parser: &mut lexopt::Parser,
@@ -749,6 +757,15 @@ fn view_functions(
             remaining = remaining.saturating_sub(Budget::of_lines(std::slice::from_ref(note)));
         }
     }
+    // Several functions with `--rodata`: render the tables first, within their own
+    // reserve, so `--depth` callee bodies cannot starve them. Each table prints once,
+    // after the first function that references it.
+    let mut reserved_rodata: RodataGroups = HashMap::new();
+    if opts.rodata && rows.len() > 1 {
+        let (groups, cost) = reserve_rodata(env, &snap, &rows, RODATA_RESERVE)?;
+        reserved_rodata = groups;
+        remaining = remaining.saturating_sub(cost);
+    }
     for (gi, row) in rows.iter().enumerate() {
         let left = rows.len() - gi;
         // Reserve 1 line when more functions follow so a batch continuation note fits inside INV-OUT-1.
@@ -794,6 +811,18 @@ fn view_functions(
                 flags.join(" ")
             );
             let short = format!("# batch truncated: {left} more omitted");
+            // Tables of omitted functions were already budgeted: print them anyway.
+            for r in &rows[gi..] {
+                for line in reserved_rodata
+                    .remove(&r.entry_va)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    buf.extend_from_slice(line.as_bytes());
+                    buf.push(b'\n');
+                }
+            }
             let empty = Budget { lines: 0, bytes: 0 };
             let note = if remaining.fits(&full, empty) {
                 Some(full)
@@ -853,7 +882,7 @@ fn view_functions(
                 }
                 trailer.extend(groups);
             }
-            if opts.rodata {
+            if opts.rodata && rows.len() == 1 {
                 trailer.extend(rodata::previews(env, &snap, &ctx, disclose));
             }
         }
@@ -983,6 +1012,16 @@ fn view_functions(
         used.lines += t_used.lines;
         used.bytes += t_used.bytes;
         remaining = remaining.saturating_sub(used);
+        // Reserved `--rodata` tables follow their function; their cost was taken up front.
+        for line in reserved_rodata
+            .remove(&row.entry_va)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            buf.extend_from_slice(line.as_bytes());
+            buf.push(b'\n');
+        }
     }
 
     let mut out = io::stdout().lock();
@@ -1019,6 +1058,44 @@ fn view_functions(
         return Ok(ExitCode::Miss);
     }
     Ok(ExitCode::Success)
+}
+
+/// `--rodata` groups keyed by the VA of the function they follow.
+type RodataGroups = HashMap<u64, Vec<Vec<String>>>;
+
+/// `--rodata` groups of every function in `rows` (in order) within `budget`, each table
+/// once. Returns the groups keyed by function VA and the output they use.
+fn reserve_rodata(
+    env: &LyseEnv,
+    snap: &WorkspaceSnapshot,
+    rows: &[FnRow],
+    budget: Budget,
+) -> Result<(RodataGroups, Budget), CliError> {
+    let mut out: RodataGroups = HashMap::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut used = Budget { lines: 0, bytes: 0 };
+    for row in rows {
+        let left = budget.saturating_sub(used);
+        if left.lines == 0 {
+            break;
+        }
+        let Some(mut ctx) = snap.load_fn_context(row.entry_va)? else {
+            continue;
+        };
+        filter_nul_terminated_data_refs(env, snap, &mut ctx.data_refs);
+        ctx.data_refs.retain(|d| seen.insert(d.va));
+        let groups = rodata::previews(env, snap, &ctx, left);
+        if groups.is_empty() {
+            continue;
+        }
+        for g in &groups {
+            let cost = Budget::of_lines(g);
+            used.lines += cost.lines;
+            used.bytes += cost.bytes;
+        }
+        out.insert(row.entry_va, groups);
+    }
+    Ok((out, used))
 }
 
 /// Stderr note for a job still running after the implicit wait bound expired.

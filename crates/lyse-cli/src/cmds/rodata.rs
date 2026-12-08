@@ -196,6 +196,17 @@ fn layout(len: usize, tags: &[Tag]) -> (usize, Endian) {
     }
 }
 
+/// `lyse mem` flags that print a table of `len` bytes as a C array in its natural layout.
+fn mem_flags(len: usize, tags: &[Tag]) -> &'static str {
+    match layout(len, tags) {
+        (8, Endian::Le) => "--u64",
+        (8, Endian::Be) => "--u64 --be",
+        (4, Endian::Le) => "--u32",
+        (4, Endian::Be) => "--u32 --be",
+        _ => "--u8",
+    }
+}
+
 /// Render `bytes` at `va` as one atomic group: a single hex line for small previews,
 /// else a C array initializer (`u8[]`, `u32le[]`, ...) of hex numbers.
 pub fn render_table(va: u64, bytes: &[u8], extent: u64) -> Vec<String> {
@@ -363,11 +374,12 @@ pub fn previews(
                         format!(" [{}]", tag_list(&tags))
                     };
                     let line = format!(
-                        "// rodata 0x{:x} ({k}B{more}): {}{tag_suffix} (rest: lyse mem 0x{:x} {})",
+                        "// rodata 0x{:x} ({k}B{more}): {}{tag_suffix} (rest: lyse mem 0x{:x} {} {})",
                         d.va,
                         hex_encode(&raw[..k]),
                         d.va,
-                        raw.len()
+                        raw.len(),
+                        mem_flags(raw.len(), &tags)
                     );
                     vec![line]
                 }

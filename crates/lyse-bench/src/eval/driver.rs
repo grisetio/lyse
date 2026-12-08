@@ -115,12 +115,23 @@ pub fn claude_setting_sources() -> String {
     env_override(env::var("LYSE_CLAUDE_SETTING_SOURCES").ok(), "project")
 }
 
+/// The `--effort` value of every Claude invocation: `$LYSE_CLAUDE_EFFORT` (for example
+/// `low`, `medium`, `high`, `max`), else `None` and no `--effort` flag, so the CLI
+/// default applies.
+pub fn claude_effort() -> Option<String> {
+    env_value(env::var("LYSE_CLAUDE_EFFORT").ok())
+}
+
 /// An environment override: `value` when set and not blank, else `default`.
 fn env_override(value: Option<String>, default: &str) -> String {
+    env_value(value).unwrap_or_else(|| default.to_string())
+}
+
+/// `value` trimmed, or `None` when unset or blank.
+fn env_value(value: Option<String>) -> Option<String> {
     value
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| default.to_string())
 }
 
 /// Identical budget enforced across every arm in a run.
@@ -345,7 +356,8 @@ fn build_path_env(prepend: &[String]) -> String {
 
 /// Build the exact Claude CLI command (verified on Claude 2.1.336 by Track 1D).
 ///
-/// The executable is [`claude_bin`] and `--setting-sources` is [`claude_setting_sources`].
+/// The executable is [`claude_bin`], `--setting-sources` is [`claude_setting_sources`],
+/// and `--effort` is [`claude_effort`] when set.
 /// Notice the mandatory `--` separator before `<prompt>` because `--mcp-config` is variadic!
 pub fn build_claude_command(
     manifest: &ArmManifest,
@@ -354,6 +366,28 @@ pub fn build_claude_command(
     prompt_override: Option<&str>,
     max_turns_override: Option<u32>,
     zero_tool_control: bool,
+) -> Command {
+    claude_command_with_effort(
+        manifest,
+        budget,
+        run_dir,
+        prompt_override,
+        max_turns_override,
+        zero_tool_control,
+        claude_effort().as_deref(),
+    )
+}
+
+/// [`build_claude_command`] with the `--effort` value passed in rather than read from
+/// the environment.
+fn claude_command_with_effort(
+    manifest: &ArmManifest,
+    budget: &Budget,
+    run_dir: &Path,
+    prompt_override: Option<&str>,
+    max_turns_override: Option<u32>,
+    zero_tool_control: bool,
+    effort: Option<&str>,
 ) -> Command {
     let mut cmd = Command::new(claude_bin());
     cmd.args([
@@ -395,6 +429,9 @@ pub fn build_claude_command(
     cmd.arg("--max-turns").arg(turns.to_string());
     if let Some(model) = &budget.model {
         cmd.arg("--model").arg(model);
+    }
+    if let Some(effort) = effort {
+        cmd.arg("--effort").arg(effort);
     }
     let prompt = prompt_override.unwrap_or(&manifest.prompt);
     cmd.arg("--").arg(prompt);
@@ -1538,6 +1575,39 @@ mod tests {
         let dd_idx = args.iter().position(|a| a == "--").unwrap();
         assert!(mcp_idx < dd_idx, "args={args:?}");
         assert_eq!(args[dd_idx + 1], "Analyze binary");
+    }
+
+    #[test]
+    fn claude_command_forwards_effort_only_when_set() {
+        let m = ArmManifest::synthetic(&Arm::ZwordMcp, "Analyze binary".into());
+        let args_with = |effort: Option<&str>| -> Vec<String> {
+            claude_command_with_effort(
+                &m,
+                &Budget::default(),
+                Path::new("/tmp"),
+                None,
+                None,
+                false,
+                effort,
+            )
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+        };
+        let args = args_with(Some("low"));
+        let effort_idx = args.iter().position(|a| a == "--effort").unwrap();
+        let dd_idx = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(args[effort_idx + 1], "low");
+        assert!(effort_idx < dd_idx, "args={args:?}");
+        assert_eq!(args[dd_idx + 1], "Analyze binary");
+
+        let args = args_with(None);
+        assert!(!args.iter().any(|a| a == "--effort"), "args={args:?}");
+
+        // A blank LYSE_CLAUDE_EFFORT counts as unset; a padded one is trimmed.
+        assert_eq!(env_value(Some("  ".into())), None);
+        assert_eq!(env_value(None), None);
+        assert_eq!(env_value(Some(" high\n".into())).as_deref(), Some("high"));
     }
 
     #[test]

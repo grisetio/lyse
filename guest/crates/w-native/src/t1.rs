@@ -29,7 +29,8 @@ use lyse_proto::wire::{
 use yaxpeax_arch::{Decoder as _, U8Reader};
 use yaxpeax_arm::armv7::{
     ConditionCode as A32Cond, InstDecoder as A32Decoder, Opcode as A32Opcode,
-    Operand as A32Operand, Reg as A32Reg,
+    Operand as A32Operand, Reg as A32Reg, RegShift as A32RegShift,
+    RegShiftStyle as A32RegShiftStyle, ShiftStyle as A32ShiftStyle,
 };
 use yaxpeax_arm::armv8::a64::{
     InstDecoder as ArmDecoder, Opcode as ArmOpcode, Operand as ArmOperand, SIMDSizeCode,
@@ -1114,250 +1115,62 @@ fn emit_function_tokens(
 // x86-64 Token Emitter
 // ---------------------------------------------------------------------------
 
-fn iced_mnemonic_to_table(m: IcedMnemonic) -> Option<u16> {
-    let canonical = match m {
-        IcedMnemonic::Mov => "mov",
-        IcedMnemonic::Movzx => "movzx",
-        IcedMnemonic::Movsx => "movsx",
-        IcedMnemonic::Movsxd => "movsxd",
-        IcedMnemonic::Lea => "lea",
-        IcedMnemonic::Push => "push",
-        IcedMnemonic::Pop => "pop",
-        IcedMnemonic::Add => "add",
-        IcedMnemonic::Sub => "sub",
-        IcedMnemonic::Adc => "adc",
-        IcedMnemonic::Sbb => "sbb",
-        IcedMnemonic::Inc => "inc",
-        IcedMnemonic::Dec => "dec",
-        IcedMnemonic::Neg => "neg",
-        IcedMnemonic::Mul => "mul",
-        IcedMnemonic::Imul => "imul",
-        IcedMnemonic::Div => "div",
-        IcedMnemonic::Idiv => "idiv",
-        IcedMnemonic::And => "and",
-        IcedMnemonic::Or => "or",
-        IcedMnemonic::Xor => "xor",
-        IcedMnemonic::Not => "not",
-        IcedMnemonic::Test => "test",
-        IcedMnemonic::Cmp => "cmp",
-        IcedMnemonic::Shl => "shl",
-        IcedMnemonic::Shr => "shr",
-        IcedMnemonic::Sal => "sal",
-        IcedMnemonic::Sar => "sar",
-        IcedMnemonic::Rol => "rol",
-        IcedMnemonic::Ror => "ror",
-        IcedMnemonic::Bt => "bt",
-        IcedMnemonic::Bts => "bts",
-        IcedMnemonic::Btr => "btr",
-        IcedMnemonic::Btc => "btc",
-        IcedMnemonic::Bsf => "bsf",
-        IcedMnemonic::Bsr => "bsr",
-        IcedMnemonic::Bswap => "bswap",
-        IcedMnemonic::Cmove => "cmove",
-        IcedMnemonic::Cmovne => "cmovne",
-        IcedMnemonic::Cmovl => "cmovl",
-        IcedMnemonic::Cmovle => "cmovle",
-        IcedMnemonic::Cmovg => "cmovg",
-        IcedMnemonic::Cmovge => "cmovge",
-        IcedMnemonic::Cmova => "cmova",
-        IcedMnemonic::Cmovae => "cmovae",
-        IcedMnemonic::Cmovb => "cmovb",
-        IcedMnemonic::Cmovbe => "cmovbe",
-        IcedMnemonic::Cmovs => "cmovs",
-        IcedMnemonic::Cmovns => "cmovns",
-        IcedMnemonic::Sete => "sete",
-        IcedMnemonic::Setne => "setne",
-        IcedMnemonic::Setl => "setl",
-        IcedMnemonic::Setle => "setle",
-        IcedMnemonic::Setg => "setg",
-        IcedMnemonic::Setge => "setge",
-        IcedMnemonic::Seta => "seta",
-        IcedMnemonic::Setae => "setae",
-        IcedMnemonic::Setb => "setb",
-        IcedMnemonic::Setbe => "setbe",
-        IcedMnemonic::Jmp => "jmp",
-        IcedMnemonic::Je => "je",
-        IcedMnemonic::Jne => "jne",
-        IcedMnemonic::Jl => "jl",
-        IcedMnemonic::Jle => "jle",
-        IcedMnemonic::Jg => "jg",
-        IcedMnemonic::Jge => "jge",
-        IcedMnemonic::Ja => "ja",
-        IcedMnemonic::Jae => "jae",
-        IcedMnemonic::Jb => "jb",
-        IcedMnemonic::Jbe => "jbe",
-        IcedMnemonic::Js => "js",
-        IcedMnemonic::Jns => "jns",
-        IcedMnemonic::Jo => "jo",
-        IcedMnemonic::Jno => "jno",
-        IcedMnemonic::Jp => "jp",
-        IcedMnemonic::Jnp => "jnp",
-        IcedMnemonic::Call => "call",
-        IcedMnemonic::Ret => "ret",
-        IcedMnemonic::Leave => "leave",
-        IcedMnemonic::Enter => "enter",
-        IcedMnemonic::Nop => "nop",
-        IcedMnemonic::Int3 => "int3",
-        IcedMnemonic::Ud2 => "ud2",
-        IcedMnemonic::Syscall => "syscall",
-        IcedMnemonic::Cpuid => "cpuid",
-        IcedMnemonic::Rdtsc => "rdtsc",
-        IcedMnemonic::Cdq => "cdq",
-        IcedMnemonic::Cqo => "cqo",
-        IcedMnemonic::Cdqe => "cdqe",
-        IcedMnemonic::Cwde => "cwde",
-        IcedMnemonic::Cbw => "cbw",
-        IcedMnemonic::Movsb => "movsb",
-        IcedMnemonic::Movsq => "movsq",
-        IcedMnemonic::Stosb => "stosb",
-        IcedMnemonic::Stosq => "stosq",
-        IcedMnemonic::Scasb => "scasb",
-        IcedMnemonic::Cmpsb => "cmpsb",
-        IcedMnemonic::Xchg => "xchg",
-        IcedMnemonic::Cmpxchg => "cmpxchg",
-        IcedMnemonic::Xadd => "xadd",
-        IcedMnemonic::Endbr64 => "endbr64",
-        IcedMnemonic::Movaps => "movaps",
-        IcedMnemonic::Movups => "movups",
-        IcedMnemonic::Movdqa => "movdqa",
-        IcedMnemonic::Movdqu => "movdqu",
-        IcedMnemonic::Movss => "movss",
-        IcedMnemonic::Movsd => "movsd",
-        IcedMnemonic::Pxor => "pxor",
-        IcedMnemonic::Xorps => "xorps",
-        IcedMnemonic::Xorpd => "xorpd",
-        IcedMnemonic::Addss => "addss",
-        IcedMnemonic::Addsd => "addsd",
-        IcedMnemonic::Subss => "subss",
-        IcedMnemonic::Subsd => "subsd",
-        IcedMnemonic::Mulss => "mulss",
-        IcedMnemonic::Mulsd => "mulsd",
-        IcedMnemonic::Divss => "divss",
-        IcedMnemonic::Divsd => "divsd",
-        IcedMnemonic::Ucomiss => "ucomiss",
-        IcedMnemonic::Ucomisd => "ucomisd",
-        IcedMnemonic::Cvtsi2sd => "cvtsi2sd",
-        IcedMnemonic::Cvtsi2ss => "cvtsi2ss",
-        IcedMnemonic::Cvttsd2si => "cvttsd2si",
-        IcedMnemonic::Cvttss2si => "cvttss2si",
-        _ => return None,
+/// Lowercase `Debug` spelling of an iced enum value (`Pshufd` -> `pshufd`, `XMM0` -> `xmm0`),
+/// written into `buf` without allocating. iced names every `Mnemonic` and `Register` variant
+/// after its Intel-syntax spelling, so this is the host-table key for nearly all of them.
+fn iced_lower_name<T: std::fmt::Debug>(value: T, buf: &mut [u8; 32]) -> Option<&str> {
+    struct Lower<'b> {
+        buf: &'b mut [u8; 32],
+        len: usize,
+    }
+    impl std::fmt::Write for Lower<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let end = self
+                .len
+                .checked_add(s.len())
+                .filter(|&end| end <= self.buf.len())
+                .ok_or(std::fmt::Error)?;
+            for (dst, src) in self.buf[self.len..end].iter_mut().zip(s.bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            self.len = end;
+            Ok(())
+        }
+    }
+    let mut w = Lower {
+        buf: &mut *buf,
+        len: 0,
     };
-    lookup_mnemonic(canonical)
+    std::fmt::write(&mut w, format_args!("{value:?}")).ok()?;
+    let len = w.len;
+    std::str::from_utf8(&buf[..len]).ok()
 }
 
+/// Host-table index of an iced mnemonic: its lowercased variant name (`Movd` -> `movd`).
+fn iced_mnemonic_to_table(m: IcedMnemonic) -> Option<u16> {
+    let mut buf = [0u8; 32];
+    lookup_mnemonic(iced_lower_name(m, &mut buf)?)
+}
+
+/// Host-table index of an iced register: its lowercased variant name (`XMM0` -> `xmm0`), except
+/// the REX byte registers, which iced names `R8L`..`R15L` and the table spells `r8b`..`r15b`.
 pub(crate) fn iced_reg_to_table(r: IcedReg) -> Option<u16> {
-    let name = match r {
-        IcedReg::RAX => "rax",
-        IcedReg::RBX => "rbx",
-        IcedReg::RCX => "rcx",
-        IcedReg::RDX => "rdx",
-        IcedReg::RSI => "rsi",
-        IcedReg::RDI => "rdi",
-        IcedReg::RBP => "rbp",
-        IcedReg::RSP => "rsp",
-        IcedReg::R8 => "r8",
-        IcedReg::R9 => "r9",
-        IcedReg::R10 => "r10",
-        IcedReg::R11 => "r11",
-        IcedReg::R12 => "r12",
-        IcedReg::R13 => "r13",
-        IcedReg::R14 => "r14",
-        IcedReg::R15 => "r15",
-        IcedReg::EAX => "eax",
-        IcedReg::EBX => "ebx",
-        IcedReg::ECX => "ecx",
-        IcedReg::EDX => "edx",
-        IcedReg::ESI => "esi",
-        IcedReg::EDI => "edi",
-        IcedReg::EBP => "ebp",
-        IcedReg::ESP => "esp",
-        IcedReg::R8D => "r8d",
-        IcedReg::R9D => "r9d",
-        IcedReg::R10D => "r10d",
-        IcedReg::R11D => "r11d",
-        IcedReg::R12D => "r12d",
-        IcedReg::R13D => "r13d",
-        IcedReg::R14D => "r14d",
-        IcedReg::R15D => "r15d",
-        IcedReg::AX => "ax",
-        IcedReg::BX => "bx",
-        IcedReg::CX => "cx",
-        IcedReg::DX => "dx",
-        IcedReg::SI => "si",
-        IcedReg::DI => "di",
-        IcedReg::BP => "bp",
-        IcedReg::SP => "sp",
-        IcedReg::R8W => "r8w",
-        IcedReg::R9W => "r9w",
-        IcedReg::R10W => "r10w",
-        IcedReg::R11W => "r11w",
-        IcedReg::R12W => "r12w",
-        IcedReg::R13W => "r13w",
-        IcedReg::R14W => "r14w",
-        IcedReg::R15W => "r15w",
-        IcedReg::AL => "al",
-        IcedReg::BL => "bl",
-        IcedReg::CL => "cl",
-        IcedReg::DL => "dl",
-        IcedReg::SIL => "sil",
-        IcedReg::DIL => "dil",
-        IcedReg::BPL => "bpl",
-        IcedReg::SPL => "spl",
-        IcedReg::R8L => "r8b",
-        IcedReg::R9L => "r9b",
-        IcedReg::R10L => "r10b",
-        IcedReg::R11L => "r11b",
-        IcedReg::R12L => "r12b",
-        IcedReg::R13L => "r13b",
-        IcedReg::R14L => "r14b",
-        IcedReg::R15L => "r15b",
-        IcedReg::AH => "ah",
-        IcedReg::BH => "bh",
-        IcedReg::CH => "ch",
-        IcedReg::DH => "dh",
-        IcedReg::RIP => "rip",
-        IcedReg::EIP => "eip",
-        IcedReg::CS => "cs",
-        IcedReg::DS => "ds",
-        IcedReg::ES => "es",
-        IcedReg::FS => "fs",
-        IcedReg::GS => "gs",
-        IcedReg::SS => "ss",
-        IcedReg::XMM0 => "xmm0",
-        IcedReg::XMM1 => "xmm1",
-        IcedReg::XMM2 => "xmm2",
-        IcedReg::XMM3 => "xmm3",
-        IcedReg::XMM4 => "xmm4",
-        IcedReg::XMM5 => "xmm5",
-        IcedReg::XMM6 => "xmm6",
-        IcedReg::XMM7 => "xmm7",
-        IcedReg::XMM8 => "xmm8",
-        IcedReg::XMM9 => "xmm9",
-        IcedReg::XMM10 => "xmm10",
-        IcedReg::XMM11 => "xmm11",
-        IcedReg::XMM12 => "xmm12",
-        IcedReg::XMM13 => "xmm13",
-        IcedReg::XMM14 => "xmm14",
-        IcedReg::XMM15 => "xmm15",
-        IcedReg::YMM0 => "ymm0",
-        IcedReg::YMM1 => "ymm1",
-        IcedReg::YMM2 => "ymm2",
-        IcedReg::YMM3 => "ymm3",
-        IcedReg::YMM4 => "ymm4",
-        IcedReg::YMM5 => "ymm5",
-        IcedReg::YMM6 => "ymm6",
-        IcedReg::YMM7 => "ymm7",
-        IcedReg::YMM8 => "ymm8",
-        IcedReg::YMM9 => "ymm9",
-        IcedReg::YMM10 => "ymm10",
-        IcedReg::YMM11 => "ymm11",
-        IcedReg::YMM12 => "ymm12",
-        IcedReg::YMM13 => "ymm13",
-        IcedReg::YMM14 => "ymm14",
-        IcedReg::YMM15 => "ymm15",
-        _ => return None,
+    let alias = match r {
+        IcedReg::R8L => Some("r8b"),
+        IcedReg::R9L => Some("r9b"),
+        IcedReg::R10L => Some("r10b"),
+        IcedReg::R11L => Some("r11b"),
+        IcedReg::R12L => Some("r12b"),
+        IcedReg::R13L => Some("r13b"),
+        IcedReg::R14L => Some("r14b"),
+        IcedReg::R15L => Some("r15b"),
+        _ => None,
     };
-    lookup_register(name)
+    if let Some(name) = alias {
+        return lookup_register(name);
+    }
+    let mut buf = [0u8; 32];
+    lookup_register(iced_lower_name(r, &mut buf)?)
 }
 
 fn emit_x86_insn_tokens(
@@ -1613,17 +1426,69 @@ fn emit_x86_insn_tokens(
 // AArch32 (A32 / T32) Token Emitter
 // ---------------------------------------------------------------------------
 
-/// Host-table token of an AArch32 core register: `fp` (r11), `sp`, `lr`, `pc`, and `r0`..`r12`
-/// when the host register table names them. Anything else is a closed diagnostic.
+/// Host-table spellings of the AArch32 core registers, indexed by register number.
+const A32_REG_NAMES: [&str; 16] = [
+    "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "fp", "r12", "sp", "lr",
+    "pc",
+];
+
+/// Host-table token of an AArch32 core register: `r0`..`r10`, `fp` (r11), `r12`, `sp`, `lr`,
+/// and `pc`. A name missing from the host register table is a closed diagnostic.
 fn arm32_reg_token(reg: A32Reg) -> Token {
-    let name = match reg.number() {
-        11 => "fp".to_string(),
-        13 => "sp".to_string(),
-        14 => "lr".to_string(),
-        15 => "pc".to_string(),
-        n => format!("r{n}"),
+    let name = A32_REG_NAMES[usize::from(reg.number() & 0xf)];
+    lookup_register(name).map_or(Token::Diag(DiagCode::UnknownIntrinsic), Token::Register)
+}
+
+/// Host-table token of a named register outside the core set (`cpsr`, `apsr`, `spsr`).
+fn named_reg_token(name: &str) -> Token {
+    lookup_register(name).map_or(Token::Diag(DiagCode::UnknownIntrinsic), Token::Register)
+}
+
+/// Host-table token of a shift mnemonic (`lsl`, `lsr`, `asr`, `ror`, `rrx`).
+fn arm32_shift_token(stype: A32ShiftStyle) -> Token {
+    let name = match stype {
+        A32ShiftStyle::LSL => "lsl",
+        A32ShiftStyle::LSR => "lsr",
+        A32ShiftStyle::ASR => "asr",
+        A32ShiftStyle::ROR => "ror",
+        A32ShiftStyle::RRX => "rrx",
     };
-    lookup_register(&name).map_or(Token::Diag(DiagCode::UnknownIntrinsic), Token::Register)
+    lookup_mnemonic(name).map_or(Token::Diag(DiagCode::UnknownIntrinsic), Token::Mnemonic)
+}
+
+/// Emit an AArch32 shifted-register operand: the register, then `, <shift> #<imm>`,
+/// `, <shift> <reg>`, or `, rrx`. A no-op `lsl #0` (a plain register operand) emits the register
+/// alone.
+fn push_arm32_reg_shift(shift: A32RegShift, out: &mut Vec<Token>) {
+    match shift.into_shift() {
+        A32RegShiftStyle::RegImm(s) => {
+            out.push(arm32_reg_token(s.shiftee()));
+            let stype = s.stype();
+            if stype == A32ShiftStyle::LSL && s.imm() == 0 {
+                return;
+            }
+            out.push(Token::Punct(Punct::Comma));
+            out.push(Token::Layout(Layout::Space));
+            out.push(arm32_shift_token(stype));
+            if stype != A32ShiftStyle::RRX {
+                out.push(Token::Layout(Layout::Space));
+                out.push(Token::Punct(Punct::Hash));
+                out.push(Token::Number {
+                    value: u64::from(s.imm()),
+                    width: 8,
+                    radix: Radix::Dec,
+                });
+            }
+        }
+        A32RegShiftStyle::RegReg(s) => {
+            out.push(arm32_reg_token(s.shiftee()));
+            out.push(Token::Punct(Punct::Comma));
+            out.push(Token::Layout(Layout::Space));
+            out.push(arm32_shift_token(s.stype()));
+            out.push(Token::Layout(Layout::Space));
+            out.push(arm32_reg_token(s.shifter()));
+        }
+    }
 }
 
 /// Host-table mnemonic of an AArch32 instruction: the base mnemonic, or `b.<cond>` for a
@@ -1852,6 +1717,48 @@ fn emit_arm32_insn_tokens(
                 Some(t) => out.push(resolve(t & !1)),
                 None => out.push(Token::Diag(DiagCode::UnknownIntrinsic)),
             },
+            // Register-form data-processing operands: `mov r0, r1` is `r1, lsl #0`.
+            A32Operand::RegShift(shift) => push_arm32_reg_shift(shift, out),
+            A32Operand::RegDerefPreindexRegShift(r, shift, add, wback) => {
+                out.push(Token::Punct(Punct::LBracket));
+                out.push(arm32_reg_token(r));
+                out.push(Token::Operator(if add {
+                    Operator::Add
+                } else {
+                    Operator::Sub
+                }));
+                push_arm32_reg_shift(shift, out);
+                out.push(Token::Punct(Punct::RBracket));
+                if wback {
+                    out.push(Token::Punct(Punct::Bang));
+                }
+            }
+            A32Operand::RegDerefPostindexRegShift(r, shift, add, _) => {
+                out.push(Token::Punct(Punct::LBracket));
+                out.push(arm32_reg_token(r));
+                out.push(Token::Punct(Punct::RBracket));
+                out.push(Token::Punct(Punct::Comma));
+                out.push(Token::Layout(Layout::Space));
+                if !add {
+                    out.push(Token::Operator(Operator::Sub));
+                }
+                push_arm32_reg_shift(shift, out);
+            }
+            // The standalone rotate of `sxtab`/`uxtah`-style extends.
+            A32Operand::Ror(amount) => {
+                out.push(arm32_shift_token(A32ShiftStyle::ROR));
+                out.push(Token::Layout(Layout::Space));
+                out.push(Token::Punct(Punct::Hash));
+                out.push(Token::Number {
+                    value: u64::from(amount),
+                    width: 8,
+                    radix: Radix::Dec,
+                });
+            }
+            A32Operand::APSR => out.push(named_reg_token("apsr")),
+            A32Operand::SPSR => out.push(named_reg_token("spsr")),
+            A32Operand::CPSR => out.push(named_reg_token("cpsr")),
+            // Coprocessor, banked-register, and status-mask operands have no host-table spelling.
             _ => out.push(Token::Diag(DiagCode::UnknownIntrinsic)),
         }
     }
@@ -2581,6 +2488,213 @@ mod tests {
                 .any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic)))
         );
         assert_eq!(mnemonic_and_regs(&ubfx), (Some("ubfx"), vec!["x10", "x0"]));
+    }
+
+    // -----------------------------------------------------------------------
+    // Host-table coverage of x86 SIMD and AArch32 instructions
+    // -----------------------------------------------------------------------
+
+    /// Disassemble one function at 0x1000 and emit each instruction's tokens.
+    fn emit_fn_insns(isa: Isa, code: &[u8]) -> Vec<Vec<Token>> {
+        let analysis = analyze(&AnalysisInput {
+            isa,
+            regions: vec![CodeRegion {
+                va: 0x1000,
+                bytes: code,
+            }],
+            data_regions: Vec::new(),
+            seeds: vec![Seed {
+                va: 0x1000,
+                kind: SeedKind::Symbol,
+            }],
+            relocs: Vec::new(),
+            noreturn: Vec::new(),
+            options: AnalysisOptions::default(),
+        });
+        let func = &analysis.functions[0];
+        let (labels, fns, syms, strs) = (
+            HashMap::new(),
+            HashSet::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        let mut insns: Vec<&DecodedInsn> = func.blocks.iter().flat_map(|b| &b.insns).collect();
+        insns.sort_by_key(|i| i.va);
+        insns
+            .into_iter()
+            .map(|insn| {
+                let mut out = Vec::new();
+                match isa {
+                    Isa::X86_64 | Isa::X86 => emit_x86_insn_tokens(
+                        isa.address_bits(),
+                        insn,
+                        &labels,
+                        &fns,
+                        &syms,
+                        &strs,
+                        &mut out,
+                    ),
+                    _ => emit_arm32_insn_tokens(isa, insn, &labels, &fns, &syms, &strs, &mut out),
+                }
+                out
+            })
+            .collect()
+    }
+
+    fn has_unknown_intrinsic(tokens: &[Token]) -> bool {
+        tokens
+            .iter()
+            .any(|t| matches!(t, Token::Diag(DiagCode::UnknownIntrinsic)))
+    }
+
+    #[test]
+    fn x86_sse2_vector_loop_insns_render_without_unknown_intrinsic() {
+        // The SSE2 shapes the `mirror-simd-mix` vectorized loops compile to.
+        let code: &[u8] = &[
+            0x66, 0x0F, 0x6E, 0xC6, // movd xmm0, esi
+            0x66, 0x0F, 0x70, 0xC0, 0x00, // pshufd xmm0, xmm0, 0
+            0x66, 0x0F, 0xF4, 0xE1, // pmuludq xmm4, xmm1
+            0x66, 0x0F, 0xFE, 0xE0, // paddd xmm4, xmm0
+            0x66, 0x0F, 0xEF, 0xE5, // pxor xmm4, xmm5
+            0x66, 0x0F, 0x72, 0xF4, 0x0B, // pslld xmm4, 0xb
+            0x66, 0x0F, 0x72, 0xD4, 0x15, // psrld xmm4, 0x15
+            0x66, 0x0F, 0xF2, 0xE1, // pslld xmm4, xmm1
+            0x66, 0x0F, 0xD2, 0xE1, // psrld xmm4, xmm1
+            0x66, 0x0F, 0x7E, 0xC0, // movd eax, xmm0
+            0x66, 0x0F, 0x62, 0xC1, // punpckldq xmm0, xmm1
+            0x66, 0x45, 0x0F, 0xFE, 0xC1, // paddd xmm8, xmm9
+            0xC5, 0xF5, 0xFE, 0xC2, // vpaddd ymm0, ymm1, ymm2
+            0x62, 0xF1, 0x75, 0x48, 0xFE, 0xC2, // vpaddd zmm0, zmm1, zmm2
+            0x45, 0x88, 0xC1, // mov r9b, r8b
+            0xC3, // ret
+        ];
+        let insns = emit_fn_insns(Isa::X86_64, code);
+        let rendered: Vec<(Option<&str>, Vec<&str>)> =
+            insns.iter().map(|t| mnemonic_and_regs(t)).collect();
+        for (tokens, r) in insns.iter().zip(&rendered) {
+            assert!(
+                !has_unknown_intrinsic(tokens),
+                "UnknownIntrinsic in {r:?}: {tokens:?}"
+            );
+        }
+        let expect: &[(&str, &[&str])] = &[
+            ("movd", &["xmm0", "esi"]),
+            ("pshufd", &["xmm0", "xmm0"]),
+            ("pmuludq", &["xmm4", "xmm1"]),
+            ("paddd", &["xmm4", "xmm0"]),
+            ("pxor", &["xmm4", "xmm5"]),
+            ("pslld", &["xmm4"]),
+            ("psrld", &["xmm4"]),
+            ("pslld", &["xmm4", "xmm1"]),
+            ("psrld", &["xmm4", "xmm1"]),
+            ("movd", &["eax", "xmm0"]),
+            ("punpckldq", &["xmm0", "xmm1"]),
+            ("paddd", &["xmm8", "xmm9"]),
+            ("vpaddd", &["ymm0", "ymm1", "ymm2"]),
+            ("vpaddd", &["zmm0", "zmm1", "zmm2"]),
+            ("mov", &["r9b", "r8b"]),
+            ("ret", &[]),
+        ];
+        let expect: Vec<(Option<&str>, Vec<&str>)> =
+            expect.iter().map(|(m, r)| (Some(*m), r.to_vec())).collect();
+        assert_eq!(rendered, expect);
+    }
+
+    #[test]
+    fn iced_lookups_resolve_every_host_table_spelling() {
+        let mut mnemonics = 0;
+        for m in IcedMnemonic::values() {
+            let name = format!("{m:?}").to_ascii_lowercase();
+            assert_eq!(iced_mnemonic_to_table(m), lookup_mnemonic(&name), "{m:?}");
+            mnemonics += usize::from(lookup_mnemonic(&name).is_some());
+        }
+        let mut registers = 0;
+        for r in IcedReg::values() {
+            let name = match format!("{r:?}").to_ascii_lowercase() {
+                n if n.len() >= 3 && n.starts_with('r') && n.ends_with('l') => {
+                    format!("{}b", &n[..n.len() - 1])
+                }
+                n => n,
+            };
+            assert_eq!(iced_reg_to_table(r), lookup_register(&name), "{r:?}");
+            registers += usize::from(lookup_register(&name).is_some());
+        }
+        // The SSE-through-AVX-512 table entries all resolve from iced's spellings.
+        assert!(mnemonics > 700, "only {mnemonics} iced mnemonics resolve");
+        // 16 each of 64/32/16-bit GPRs, 20 byte registers, ip, 6 segment, 96 vector registers,
+        // 8 mask, 8 MMX, 8 x87, 6 control, and 8 debug registers.
+        assert_eq!(registers, 16 * 3 + 20 + 2 + 6 + 96 + 8 + 8 + 8 + 6 + 8);
+    }
+
+    #[test]
+    fn arm64_neon_and_crypto_insns_render_without_unknown_intrinsic() {
+        let cases: [(u32, &str, &[&str]); 10] = [
+            (0x4EBD_87DF, "add", &["q31", "q30", "q29"]), // add v31.4s, v30.4s, v29.4s
+            (0x4E28_4820, "aese", &["q0", "q1"]),         // aese v0.16b, v1.16b
+            (0x4E28_6800, "aesmc", &["q0", "q0"]),        // aesmc v0.16b, v0.16b
+            (0x5E02_4020, "sha256h", &["q0", "q1", "q2"]), // sha256h q0, q1, v2.4s
+            (0x0EE2_E020, "pmull", &["q0", "q1", "q2"]),  // pmull v0.1q, v1.1d, v2.1d
+            (0xCE02_0020, "eor3", &["q0", "q1", "q2", "q0"]), // eor3 v0.16b, v1.16b, v2.16b, v0.16b
+            (0x6F39_0420, "ushr", &["q0", "q1"]),         // ushr v0.4s, v1.4s, #7
+            (0x4E04_0C20, "dup", &["q0", "w1"]),          // dup v0.4s, w1
+            (0x3DC0_0000, "ldr", &["q0", "x0"]),          // ldr q0, [x0]
+            (0x1E21_1820, "fdiv", &["s0", "s1", "s1"]),   // fdiv s0, s1, s1
+        ];
+        for (word, mnem, regs) in cases {
+            let tokens = emit_single_arm64(word);
+            assert!(!has_unknown_intrinsic(&tokens), "{word:#010x}: {tokens:?}");
+            assert_eq!(
+                mnemonic_and_regs(&tokens),
+                (Some(mnem), regs.to_vec()),
+                "{word:#010x}"
+            );
+        }
+    }
+
+    #[test]
+    fn arm32_core_registers_and_shifted_operands_render_without_unknown_intrinsic() {
+        let words: [u32; 10] = [
+            0xE92D_5FFF, // push {r0-r12, lr}
+            0xE1A0_0001, // mov r0, r1
+            0xE08B_C00A, // add r12, r11, r10
+            0xE083_2104, // add r2, r3, r4, lsl #2
+            0xE1A0_5356, // mov r5, r6, asr r3
+            0xE793_2104, // ldr r2, [r3, r4, lsl #2]
+            0xE597_8008, // ldr r8, [r7, #8]
+            0xE009_0B9A, // mul r9, r10, r11
+            0xE10F_0000, // mrs r0, apsr (decoded as `cpsr`, the same A32 encoding)
+            0xE8BD_9FFF, // pop {r0-r12, pc}
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let insns = emit_fn_insns(Isa::Arm32, &code);
+        assert_eq!(insns.len(), words.len());
+        let mut seen = HashSet::new();
+        for tokens in &insns {
+            assert!(
+                !has_unknown_intrinsic(tokens),
+                "UnknownIntrinsic: {tokens:?}"
+            );
+            seen.extend(mnemonic_and_regs(tokens).1);
+        }
+        for n in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12] {
+            assert!(
+                seen.contains(format!("r{n}").as_str()),
+                "r{n} missing: {seen:?}"
+            );
+        }
+        for name in ["fp", "sp", "lr", "pc", "cpsr"] {
+            assert!(seen.contains(name), "{name} missing: {seen:?}");
+        }
+        let shifts: Vec<&str> = insns
+            .iter()
+            .flatten()
+            .filter_map(|t| match *t {
+                Token::Mnemonic(idx) => mnemonic_name(idx),
+                _ => None,
+            })
+            .filter(|m| matches!(*m, "lsl" | "asr"))
+            .collect();
+        assert_eq!(shifts, ["lsl", "asr", "lsl"]);
     }
 
     // -----------------------------------------------------------------------

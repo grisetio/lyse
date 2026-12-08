@@ -11,8 +11,10 @@
 //!   are passed only when `lyse-trustd --help` advertises them
 //! - `lysed --state <S> --sock <S>/run/lysed.sock --trust-sock <S>/run/trust.sock
 //!     --backend local-guest --allow-local-guest-for-test --lyse-guest <lyse-guest>
-//!     --w-native <w-native> [--w-kuna <w-kuna> --kuna-bin <kuna>]
-//!     --workers 1 --max-live-vms 1 --disable-bg-t3` (T2 stays lazy: no `--bg-t2`)
+//!     --w-native <w-native> [--w-kuna <w-kuna> --kuna-bin <kuna>] [--w-dex <w-dex>]
+//!     [--w-apple <w-apple>] [--w-ghidra <w-ghidra> [--w-ghidra-arg <arg>]...]
+//!     --workers 1 --max-live-vms 1 --disable-bg-t3` (T2 stays lazy: no `--bg-t2`;
+//!   T3 runs only on an explicit `--t3` or the automatic T2 -> T3 fallback)
 //!
 //! `lyse` always connects to `<LYSE_STATE>/run/lysed.sock`, so the sockets must
 //! live under the state directory. In hermetic mode the state directory itself
@@ -81,6 +83,13 @@ pub struct StackConfig {
     pub kuna_bin: Option<PathBuf>,
     pub w_dex_bin: Option<PathBuf>,
     pub w_apple_bin: Option<PathBuf>,
+    /// Optional Ghidra T3 worker. `lysed` gets `--w-ghidra`, but background T3 stays
+    /// off (`--disable-bg-t3`): Ghidra runs only on an explicit `--t3` request or the
+    /// automatic T2 -> T3 fallback.
+    pub w_ghidra_bin: Option<PathBuf>,
+    /// Extra `w-ghidra` arguments from `LYSE_W_GHIDRA_ARGS`, forwarded one per
+    /// `--w-ghidra-arg`.
+    pub w_ghidra_args: Vec<String>,
     pub lyse_jail_bin: Option<PathBuf>,
     pub sleigh_dir: PathBuf,
     /// Freestanding x86-64 `clang` and `ld.lld` for `w-verify` `impl` claims, handed to
@@ -142,6 +151,8 @@ impl StackConfig {
         let kuna_bin = discover_kuna();
         let w_dex_bin = discover_eval_bin(None, "LYSE_W_DEX", "w-dex");
         let w_apple_bin = discover_eval_bin(None, "LYSE_W_APPLE", "w-apple");
+        let w_ghidra_bin = discover_eval_bin(None, "LYSE_W_GHIDRA", "w-ghidra");
+        let w_ghidra_args = split_w_ghidra_args(env::var("LYSE_W_GHIDRA_ARGS").ok().as_deref());
         let lyse_jail_bin = if cfg!(target_os = "linux") {
             discover_eval_bin(None, "LYSE_JAIL_BIN", "lyse-jail")
         } else {
@@ -175,6 +186,8 @@ impl StackConfig {
             kuna_bin,
             w_dex_bin,
             w_apple_bin,
+            w_ghidra_bin,
+            w_ghidra_args,
             lyse_jail_bin,
             sleigh_dir,
             verify_clang,
@@ -207,6 +220,9 @@ impl StackConfig {
         }
         if let Some(p) = &self.w_apple_bin {
             out.push(("w-apple", p.clone()));
+        }
+        if let Some(p) = &self.w_ghidra_bin {
+            out.push(("w-ghidra", p.clone()));
         }
         if let Some(p) = &self.kuna_bin {
             out.push(("kuna", p.clone()));
@@ -1139,11 +1155,24 @@ fn lysed_args(
     if let Some(wa) = &cfg.w_apple_bin {
         a.extend(["--w-apple".into(), wa.into()]);
     }
+    if let Some(wg) = &cfg.w_ghidra_bin {
+        a.extend(["--w-ghidra".into(), wg.into()]);
+        for arg in &cfg.w_ghidra_args {
+            a.extend(["--w-ghidra-arg".into(), arg.into()]);
+        }
+    }
     a.extend(["--workers", "1", "--max-live-vms", "1", "--disable-bg-t3"].map(OsString::from));
     if cfg.eager {
         a.push("--bg-t2".into());
     }
     a
+}
+
+/// Split `LYSE_W_GHIDRA_ARGS` on ASCII whitespace, dropping empty tokens. No shell
+/// quoting: an argument that contains whitespace cannot be expressed.
+fn split_w_ghidra_args(raw: Option<&str>) -> Vec<String> {
+    raw.map(|s| s.split_ascii_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default()
 }
 
 /// True when `lyse open --help` names a `--preanalyze` flag.
@@ -1291,6 +1320,8 @@ mod tests {
             kuna_bin: kuna.map(PathBuf::from),
             w_dex_bin: None,
             w_apple_bin: None,
+            w_ghidra_bin: None,
+            w_ghidra_args: Vec::new(),
             lyse_jail_bin: None,
             sleigh_dir: PathBuf::from("/s"),
             verify_clang: Some(PathBuf::from("/t/clang")),
@@ -1340,6 +1371,57 @@ mod tests {
         let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
         assert_eq!(a[pos("--w-dex") + 1], "/b/w-dex");
         assert_eq!(a[pos("--w-apple") + 1], "/b/w-apple");
+    }
+
+    #[test]
+    fn lysed_args_omit_optional_workers_when_absent() {
+        let a = args_of(&test_cfg(None, None));
+        for flag in ["--w-dex", "--w-apple", "--w-ghidra", "--w-ghidra-arg"] {
+            assert!(!a.iter().any(|x| x == flag), "{flag} in {a:?}");
+        }
+        // Extra args without a w-ghidra binary are not forwarded either.
+        let mut cfg = test_cfg(None, None);
+        cfg.w_ghidra_args = vec!["--heap=2g".into()];
+        let a = args_of(&cfg);
+        assert!(!a.iter().any(|x| x == "--w-ghidra-arg"), "{a:?}");
+    }
+
+    #[test]
+    fn lysed_args_forward_w_ghidra_but_keep_background_t3_off() {
+        let mut cfg = test_cfg(None, None);
+        cfg.w_ghidra_bin = Some(PathBuf::from("/b/w-ghidra"));
+        cfg.w_ghidra_args = vec!["--heap=2g".into(), "--timeout=60".into()];
+        let a = args_of(&cfg);
+        let pos = |x: &str| a.iter().position(|y| y == x).unwrap();
+        assert_eq!(a[pos("--w-ghidra") + 1], "/b/w-ghidra");
+        let extra: Vec<&str> = a
+            .windows(2)
+            .filter(|w| w[0] == "--w-ghidra-arg")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(extra, ["--heap=2g", "--timeout=60"]);
+        assert!(a.iter().any(|x| x == "--disable-bg-t3"), "{a:?}");
+        assert!(
+            cfg.binary_inventory()
+                .iter()
+                .any(|(n, p)| *n == "w-ghidra" && p == Path::new("/b/w-ghidra"))
+        );
+        assert!(
+            !test_cfg(None, None)
+                .binary_inventory()
+                .iter()
+                .any(|(n, _)| *n == "w-ghidra")
+        );
+    }
+
+    #[test]
+    fn w_ghidra_args_split_on_whitespace_and_drop_empty_tokens() {
+        assert!(split_w_ghidra_args(None).is_empty());
+        assert!(split_w_ghidra_args(Some("  \t\n ")).is_empty());
+        assert_eq!(
+            split_w_ghidra_args(Some(" --heap=2g\t --timeout=60\n")),
+            ["--heap=2g", "--timeout=60"]
+        );
     }
 
     #[test]
