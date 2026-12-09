@@ -34,7 +34,7 @@ use crate::env::LyseEnv;
 use crate::error::CliError;
 
 /// Flag summary printed after a parse error (one line).
-const FLAGS_HINT: &str = "<name|sig|type|const|impl|note> <0xVA> <value> [--src <path|->] [--domain <spec>] [--stub <spec>] [--data [name=]0xVA:LEN[:u32|...]] [--check bytes|equiv] [--tag <t>] [--wait|--no-wait] [--timeout <s>] | --retract <id> | transfer --from <ws>";
+const FLAGS_HINT: &str = "<name|sig|type|const|impl|note> <0xVA> <value> [--src <path|->] [--domain <spec>] [--stub <spec>] [--data [name=]0xVA:BYTES[:u32|...]] [--check bytes|equiv] [--tag <t>] [--wait|--no-wait] [--timeout <s>] | --retract <id> | transfer --from <ws>";
 
 pub fn execute(
     parser: &mut lexopt::Parser,
@@ -429,6 +429,11 @@ fn prepend_data_bindings(
             decls.len()
         )));
     }
+    let _ = writeln!(
+        io::stderr().lock(),
+        "{}",
+        data_bind::format_binding_summary(&bindings)
+    );
     Ok(decls + &source)
 }
 
@@ -725,9 +730,10 @@ usage: lyse claim <name|sig|type|const|impl|note> <VA> <value> [--tag <tag>] [--
   blocks by default (up to 30 s) and prints claim@<id>; --no-wait prints the job ID instead
   --domain: u64,ptr_const:0..64,ptr_mut:0..256:null (default: inferred from the C signature)
   --stub:   0x401000:2:const(0) | malloc:1:hash | <target>:<arity>:arg(N)|trap[:name]
-  --data:   [name=]0xVA:LEN[:u8|u16|u32|u64|u16be|u32be|u64be] prepends the target bytes as
-            static const uintN_t <name>[N]; static const size_t <name>_len = N; (default
-            name dat_<va>; rodata, initialized data, or non-function code only)";
+  --data:   [name=]0xVA:BYTES[:u8|u16|u32|u64|u16be|u32be|u64be] prepends target bytes
+            (BYTES is a decimal byte count) as static const uintN_t <name>[BYTES/width];
+            static const size_t <name>_len = BYTES/width; (default name dat_<va>; rodata,
+            initialized data, or non-function code only)";
 
 #[cfg(test)]
 mod transfer_tests {

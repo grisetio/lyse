@@ -35,7 +35,7 @@ pub const MAX_TOTAL_BYTES: u64 = 65_536;
 const MAX_NAME_LEN: usize = 32;
 
 /// The `--data` grammar, for usage text and errors.
-pub const SPEC_HINT: &str = "[name=]0xVA:LEN[:u8|u16|u32|u64|u16be|u32be|u64be]";
+pub const SPEC_HINT: &str = "[name=]0xVA:BYTES[:u8|u16|u32|u64|u16be|u32be|u64be]";
 
 /// C17 / C23 keywords and common compiler extension keywords.
 const C_KEYWORDS: &[&str] = &[
@@ -244,7 +244,7 @@ pub fn parse_data_spec(raw: &str) -> Result<DataSpec, CliError> {
     let va_s = parts.next().unwrap_or_default();
     let len_s = parts.next().ok_or_else(|| {
         usage(format!(
-            "spec '{raw}' is missing :LEN (expected {SPEC_HINT})"
+            "spec '{raw}' is missing :BYTES (expected {SPEC_HINT})"
         ))
     })?;
     let ty_s = parts.next();
@@ -260,7 +260,7 @@ pub fn parse_data_spec(raw: &str) -> Result<DataSpec, CliError> {
     })?;
     if len_s.is_empty() || !len_s.bytes().all(|b| b.is_ascii_digit()) {
         return Err(usage(format!(
-            "spec '{raw}': LEN must be a decimal byte count 1..={MAX_BINDING_BYTES}"
+            "spec '{raw}': BYTES must be a decimal byte count 1..={MAX_BINDING_BYTES}"
         )));
     }
     let len = len_s
@@ -269,7 +269,7 @@ pub fn parse_data_spec(raw: &str) -> Result<DataSpec, CliError> {
         .filter(|&n| (1..=MAX_BINDING_BYTES).contains(&n))
         .ok_or_else(|| {
             usage(format!(
-                "spec '{raw}': LEN must be a decimal byte count 1..={MAX_BINDING_BYTES}"
+                "spec '{raw}': BYTES must be a decimal byte count 1..={MAX_BINDING_BYTES}"
             ))
         })?;
     let elem = match ty_s {
@@ -645,6 +645,26 @@ pub fn render_calc_extern_decls(bindings: &[ResolvedBinding]) -> String {
     out
 }
 
+/// One-line `# data: ...` receipt of resolved bindings (element count and byte
+/// length, zero target bytes) so agents catch byte-vs-element mistakes immediately.
+pub fn format_binding_summary(bindings: &[ResolvedBinding]) -> String {
+    let items: Vec<String> = bindings
+        .iter()
+        .map(|b| {
+            let s = &b.spec;
+            format!(
+                "{}={}[{}] ({}B @ 0x{:x})",
+                s.name,
+                s.elem.c_type(),
+                s.count(),
+                s.len,
+                s.va
+            )
+        })
+        .collect();
+    format!("# data: {}", items.join(", "))
+}
+
 /// The separate trusted translation unit (`lyse_data.c`) defining every binding.
 pub fn render_calc_data_unit(bindings: &[ResolvedBinding]) -> String {
     let mut out = String::from("#include <stdint.h>\n#include <stddef.h>\n");
@@ -743,13 +763,13 @@ mod tests {
     #[test]
     fn rejects_malformed_specs() {
         for (bad, needle) in [
-            ("0x1000", "missing :LEN"),
+            ("0x1000", "missing :BYTES"),
             ("1000:4", "VA must be 0x<hex>"),
             ("0x:4", "VA must be 0x<hex>"),
-            ("0x1000:0", "LEN must be"),
-            ("0x1000:0x10", "LEN must be"),
-            ("0x1000:-1", "LEN must be"),
-            ("0x1000:16385", "LEN must be"),
+            ("0x1000:0", "BYTES must be"),
+            ("0x1000:0x10", "BYTES must be"),
+            ("0x1000:-1", "BYTES must be"),
+            ("0x1000:16385", "BYTES must be"),
             ("0x1000:4:i32", "unknown type"),
             ("0x1000:4:u32:x", "too many fields"),
             ("0x1000:6:u32", "not a multiple of the 4-byte"),
@@ -974,5 +994,18 @@ mod tests {
         .unwrap();
         let err = overlapping_fn(&c4, 0x1000, 0x1004).unwrap_err();
         assert_eq!(err.code, lyse_proto::exit_code::ExitCode::IntegrityFailure);
+    }
+
+    #[test]
+    fn formats_binding_summary_with_element_counts_and_byte_sizes() {
+        let bindings = vec![
+            bind("S=0x402000:256:u8", &[0; 256]),
+            bind("T=0x402100:256:u32", &[0; 256]),
+            bind("0x402200:16:u64be", &[0; 16]),
+        ];
+        assert_eq!(
+            format_binding_summary(&bindings),
+            "# data: S=uint8_t[256] (256B @ 0x402000), T=uint32_t[64] (256B @ 0x402100), dat_402200=uint64_t[2] (16B @ 0x402200)"
+        );
     }
 }

@@ -353,6 +353,18 @@ pub fn render_c_array(
         let labels: Vec<&str> = tags.iter().map(|t| t.label).collect();
         head.push_str(&format!(" [{}]", labels.join(",")));
     }
+    if bss == 0 && used > 0 && used <= 16 * 1024 {
+        let bind_ty = match (width, big_endian) {
+            (Width::U8, _) => "u8",
+            (Width::U16, false) => "u16",
+            (Width::U16, true) => "u16be",
+            (Width::U32, false) => "u32",
+            (Width::U32, true) => "u32be",
+            (Width::U64, false) => "u64",
+            (Width::U64, true) => "u64be",
+        };
+        head.push_str(&format!(" (bind: --data 0x{va:x}:{used}:{bind_ty})"));
+    }
     let mut lines = vec![head];
     if bytes.len() < req_len {
         lines.push(format!(
@@ -428,7 +440,10 @@ mod tests {
             "note", "only", "of", "bytes", "are", "mapped", "zero", "filled", "bss", "trailing",
             "ignored", "length", "not",
         ];
-        const MORE: [&str; 6] = ["a", "multiple", "crc32", "table", "poly", "aes"];
+        const MORE: [&str; 15] = [
+            "a", "multiple", "crc32", "table", "poly", "aes", "bind", "data", "u8", "u16", "u32",
+            "u64", "u16be", "u32be", "u64be",
+        ];
         for line in lines {
             for tok in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
                 let ok = tok.is_empty()
@@ -452,7 +467,7 @@ mod tests {
         let lines = render_c_array(0x402100, &crc, 1024, 0, Width::U32, false);
         assert_eq!(
             lines[0],
-            "// mem 0x402100 1024B uint32_t le [crc32-table,crc32-poly]"
+            "// mem 0x402100 1024B uint32_t le [crc32-table,crc32-poly] (bind: --data 0x402100:1024:u32)"
         );
         assert_eq!(lines[1], "static const uint32_t dat_402100[256] = {");
         assert_eq!(
@@ -491,7 +506,7 @@ mod tests {
     fn widths_and_byte_order() {
         let bytes: Vec<u8> = (0u8..20).collect();
         let u8s = render_c_array(0x10, &bytes, 20, 0, Width::U8, false);
-        assert_eq!(u8s[0], "// mem 0x10 20B uint8_t");
+        assert_eq!(u8s[0], "// mem 0x10 20B uint8_t (bind: --data 0x10:20:u8)");
         assert_eq!(u8s[1], "static const uint8_t dat_10[20] = {");
         assert_eq!(
             u8s[2],
@@ -502,7 +517,10 @@ mod tests {
         let u16le = render_c_array(0x10, &bytes[..4], 4, 0, Width::U16, false);
         assert_eq!(u16le[2], "    0x0100, 0x0302, /* 0x10 */");
         let u16be = render_c_array(0x10, &bytes[..4], 4, 0, Width::U16, true);
-        assert_eq!(u16be[0], "// mem 0x10 4B uint16_t be");
+        assert_eq!(
+            u16be[0],
+            "// mem 0x10 4B uint16_t be (bind: --data 0x10:4:u16be)"
+        );
         assert_eq!(u16be[2], "    0x0001, 0x0203, /* 0x10 */");
 
         let u64le = render_c_array(0x10, &bytes[..16], 16, 0, Width::U64, false);
@@ -525,7 +543,10 @@ mod tests {
     fn partial_elements_short_reads_and_bss_are_noted() {
         let bytes = [1u8, 0, 0, 0, 2, 0, 0, 0, 9, 9];
         let lines = render_c_array(0x400, &bytes, 16, 0, Width::U32, false);
-        assert_eq!(lines[0], "// mem 0x400 8B uint32_t le");
+        assert_eq!(
+            lines[0],
+            "// mem 0x400 8B uint32_t le (bind: --data 0x400:8:u32)"
+        );
         assert_eq!(lines[1], "// note: only 10 of 16 bytes are mapped");
         assert_eq!(lines[2], "static const uint32_t dat_400[2] = {");
         assert_eq!(lines[3], "    0x00000001, 0x00000002, /* 0x400 */");
@@ -557,7 +578,10 @@ mod tests {
         let mut sbox = vec![0x63u8, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5];
         sbox.resize(256, 0);
         let lines = render_c_array(0x1000, &sbox, 256, 0, Width::U8, false);
-        assert_eq!(lines[0], "// mem 0x1000 256B uint8_t [aes-sbox]");
+        assert_eq!(
+            lines[0],
+            "// mem 0x1000 256B uint8_t [aes-sbox] (bind: --data 0x1000:256:u8)"
+        );
         assert_eq!(lines.len(), 2 + 16 + 1);
     }
 

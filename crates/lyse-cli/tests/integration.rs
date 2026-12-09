@@ -4459,9 +4459,10 @@ fn assert_typed_mem_numeric(label: &str, text: &str) {
         assert!(!text.contains(needle), "{label}: {needle} in {text}");
     }
     for line in text.lines() {
-        let mut body = line
-            .strip_prefix("// ")
-            .map_or(line, |rest| rest.split(" [").next().unwrap_or(rest));
+        let mut body = line.strip_prefix("// ").map_or(line, |rest| {
+            let no_bind = rest.split(" (bind: --data ").next().unwrap_or(rest);
+            no_bind.split(" [").next().unwrap_or(no_bind)
+        });
         if let Some((before, comment)) = body.split_once(" /* ") {
             let va = comment
                 .strip_prefix("0x")
@@ -4500,7 +4501,7 @@ fn test_mem_typed_c_arrays_and_hex_alias() {
     let lines: Vec<&str> = crc.lines().collect();
     assert_eq!(
         lines[0],
-        "// mem 0x405000 1024B uint32_t le [crc32-table,crc32-poly]"
+        "// mem 0x405000 1024B uint32_t le [crc32-table,crc32-poly] (bind: --data 0x405000:1024:u32)"
     );
     assert_eq!(lines[1], "static const uint32_t dat_405000[256] = {");
     assert_eq!(
@@ -4523,7 +4524,7 @@ fn test_mem_typed_c_arrays_and_hex_alias() {
     );
     assert_eq!(
         be,
-        "// mem 0x405000 16B uint32_t be [crc32-table]\nstatic const uint32_t dat_405000[4] = {\n    0x00000000, 0x96300777, 0x2c610eee, 0xba510999, /* 0x405000 */\n};\n"
+        "// mem 0x405000 16B uint32_t be [crc32-table] (bind: --data 0x405000:16:u32be)\nstatic const uint32_t dat_405000[4] = {\n    0x00000000, 0x96300777, 0x2c610eee, 0xba510999, /* 0x405000 */\n};\n"
     );
 
     // u8 / u16 / u64 over the planted prompt-injection string: numbers only.
@@ -5558,8 +5559,8 @@ fn test_status_tips_advertise_calc_and_omit_empty_audit_hints() {
     // `--data` is advertised on both `claim impl` and `calc`, still in three lines.
     assert!(
         tips.iter().any(
-            |l| l.contains("claim impl 0xVA --src - [--data 0xVA:N[:u32]]")
-                && l.contains("out_u64(v);}>' [--data 0xVA:N[:u32]]")
+            |l| l.contains("claim impl 0xVA --src - [--data 0xVA:BYTES[:u32]]")
+                && l.contains("out_u64(v);}>' [--data 0xVA:BYTES[:u32]]")
         ),
         "{st}"
     );
@@ -5647,6 +5648,26 @@ fn test_calc_data_binds_rodata_and_fails_closed() {
             );
             assert_eq!(stdout_of(&out), want);
             assert!(!stdout_of(&out).contains("hello"));
+            assert!(
+                stderr_of(&out).contains(
+                    "# data: dat_405000=uint32_t[256] (1024B @ 0x405000), custom=uint8_t[16] (16B @ 0x404000), be=uint32_t[2] (8B @ 0x405004), code=uint8_t[8] (8B @ 0x401100)"
+                ),
+                "{}",
+                stderr_of(&out)
+            );
+            // The `# data:` summary also prints when the candidate later fails to compile.
+            let bad = fx.run_ws(&[
+                "calc",
+                "--data",
+                "t=0x405000:256:u32",
+                "uint64_t calc(void) { return missing_ident; }",
+            ]);
+            assert_ne!(exit_code(&bad), 0);
+            assert!(
+                stderr_of(&bad).contains("# data: t=uint32_t[64] (256B @ 0x405000)"),
+                "{}",
+                stderr_of(&bad)
+            );
         }
     }
 
@@ -5807,6 +5828,13 @@ fn test_claim_impl_data_prepends_static_tables() {
     ]);
     assert_eq!(exit_code(&out), 0, "{}", stderr_of(&out));
     assert_eq!(stdout_of(&out).trim(), jid.to_string());
+    assert!(
+        stderr_of(&out).contains(
+            "# data: crc=uint32_t[256] (1024B @ 0x405000), dat_410000=uint64_t[512] (4096B @ 0x410000)"
+        ),
+        "{}",
+        stderr_of(&out)
+    );
 
     let seen = server.join().unwrap();
     assert_eq!(seen.len(), 1);

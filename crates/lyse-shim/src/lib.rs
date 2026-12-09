@@ -43,9 +43,9 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 /// Description of the single `lyse` tool (kept short: it is sent on every `tools/list`).
 /// Mirrors the `tips:` lines of `lyse status`; at most 820 bytes (hard limit 850).
 pub const TOOL_DESCRIPTION: &str = "One lyse verb (open status view q query diff mem claim check run dossier calc) \
-as `command`; up to 8 read-only as `commands: [...]`. \
+as command; up to 8 read-only as `commands: [...]`. \
 Redacted: sym@/str@, fn.name=sub_<va>. \
-view/claim/check block (--no-wait: job ID). \
+view/claim/check block (--no-wait: job). \
 `dossier 0xVA|--audit|--diff <ws>` (closure/consts/algo/vuln tags). \
 `view --match <name> --c`, `view --all --c`, \
 `view 0xA --depth 2 --c --rodata --deref-syms`, --lines S:E, big fn --outline, deep --t3; \
@@ -54,7 +54,7 @@ view/claim/check block (--no-wait: job ID). \
 `mem 0xVA <len> --u8|--u32|--u64` (--be); \
 `diff <ws_old>` (status: sibling_ws); open <bin> --preanalyze; \
 `claim impl 0xA '<C>' --check equiv`; \
-`calc '<C17 void calc(){out_hex(p,n);out_u64(v);}>'`; both take `--data 0xVA:N[:u32]` as dat_<va>.";
+`calc '<C17 void calc(){out_hex(p,n);out_u64(v);}>'`; both take `--data 0xVA:BYTES[:u32]` as dat_<va>.";
 
 /// Exact 12 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1, plus `query`, `diff`, `dossier`
 /// and `calc`).
@@ -323,8 +323,8 @@ fn validate_flag_value(verb: &str, flag: &str, val: &str) -> Result<(), ParseCom
                 Ok(())
             } else {
                 invalid(
-                    "[NAME=]0xVA:LEN[:TYPE]: NAME a C identifier of 1..=32 chars, VA 1..=16 hex \
-                     digits, LEN 1..=16384, TYPE u8|u16|u32|u64|u16le|u32le|u64le|u16be|u32be|u64be",
+                    "[NAME=]0xVA:BYTES[:TYPE]: NAME a C identifier of 1..=32 chars, VA 1..=16 hex \
+                     digits, BYTES 1..=16384, TYPE u8|u16|u32|u64|u16le|u32le|u64le|u16be|u32be|u64be",
                 )
             }
         }
@@ -2396,7 +2396,7 @@ mod tests {
             "commands: [...]",
             "algo/vuln tags",
             "calc '<C17 void calc(){out_hex(p,n);out_u64(v);}>'",
-            "--data 0xVA:N[:u32]",
+            "--data 0xVA:BYTES[:u32]",
             "dat_<va>",
         ] {
             assert!(
@@ -2701,7 +2701,7 @@ mod tests {
             .to_string();
         assert!(
             msg.starts_with("E_INVALID_REQUEST: invalid value for '--data'")
-                && msg.contains("[NAME=]0xVA:LEN[:TYPE]")
+                && msg.contains("[NAME=]0xVA:BYTES[:TYPE]")
                 && msg.contains("1..=16384")
                 && msg.contains("u64be"),
             "{msg}"

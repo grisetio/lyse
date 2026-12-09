@@ -59,24 +59,25 @@ use crate::error::CliError;
 
 const USAGE: &str = "\
 usage: lyse calc '<c17 source>' | lyse calc --src -   (stdin, max 32 KiB)
-                 [--data [name=]0xVA:LEN[:u8|u16|u32|u64|u16be|u32be|u64be]]... [--ws <id>]
+                 [--data [name=]0xVA:BYTES[:u8|u16|u32|u64|u16be|u32be|u64be]]... [--ws <id>]
   Compiles and runs pure freestanding C17 in a sandbox; stdout is hex only.
   Define void calc(void) and print with out_hex(const void *buf, size_t len)
   (lowercase hex + newline) or out_u64(uint64_t v) (0x<16 hex> + newline), or
   define an integer-returning calc(void) whose value is printed with out_u64.
   Provided: stdint.h stddef.h stdbool.h limits.h, memcpy memset memmove memcmp strlen,
   and Ghidra intrinsics CONCATxy ZEXTxy SEXTxy SUBxy CARRYn SCARRYn SBORROWn.
-  --data binds target bytes (rodata, initialized data, or non-function code; LEN is a
+  --data binds target bytes (rodata, initialized data, or non-function code; BYTES is a
   decimal byte count, default type u8, little-endian unless *be) as
-  const uintN_t <name>[N] plus const size_t <name>_len = N (default name dat_<va>);
-  at most 16 bindings, 16384 B each, 65536 B total. Only --data opens the workspace.
+  const uintN_t <name>[BYTES/width] plus const size_t <name>_len = BYTES/width
+  (default name dat_<va>); at most 16 bindings, 16384 B each, 65536 B total.
+  Only --data opens the workspace.
   No libc, I/O, extern, asm, attributes, or main; 2 s limit; output max 4096 B / 200 lines.
   example: lyse calc 'uint64_t calc(void){ uint64_t h=0xcbf29ce484222325; h^=0x61; return h*0x100000001b3; }'
   example: lyse calc --data 0x405000:1024:u32 'void calc(void){ out_u64(dat_405000[1]); }'";
 
 /// Flag summary printed after a parse error (one line).
 const FLAGS_HINT: &str =
-    "'<c17 source>' | --src -  [--data [name=]0xVA:LEN[:u8|u16|u32|u64|u16be|u32be|u64be]]...";
+    "'<c17 source>' | --src -  [--data [name=]0xVA:BYTES[:u8|u16|u32|u64|u16be|u32be|u64be]]...";
 
 /// Largest accepted candidate source (inline or stdin).
 pub const MAX_SOURCE_BYTES: usize = 32 * 1024;
@@ -675,7 +676,14 @@ pub fn execute(
     let bindings = if data_specs.is_empty() {
         Vec::new()
     } else {
-        data_bind::resolve_data_bindings(&LyseEnv::from_process(ws_flag.clone()), &data_specs)?
+        let resolved =
+            data_bind::resolve_data_bindings(&LyseEnv::from_process(ws_flag.clone()), &data_specs)?;
+        let _ = writeln!(
+            io::stderr(),
+            "{}",
+            data_bind::format_binding_summary(&resolved)
+        );
+        resolved
     };
     let result = run_calc_with(&std::env::temp_dir(), &source, &bindings)?;
     let mut out = io::stdout().lock();
