@@ -3,6 +3,7 @@
 //! Subcommand implementations for every `lyse` verb (§3.1).
 
 pub mod audit;
+pub mod calc;
 pub mod check;
 pub mod claim;
 pub mod claim_spec;

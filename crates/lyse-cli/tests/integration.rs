@@ -5337,3 +5337,243 @@ fn test_v5_dossier_function_audit_and_diff() {
         assert_eq!(exit_code(&out), 2, "{args:?}: {}", stderr_of(&out));
     }
 }
+
+// ---------------------------------------------------------------------------
+// V6-6A: `lyse calc` and the explicit clean-audit line.
+// ---------------------------------------------------------------------------
+
+/// `lyse calc` with a state dir that does not exist: calc must never create or read it.
+fn calc_cmd(root: &Path) -> Command {
+    let mut c = Command::new(lyse_bin());
+    c.env("LYSE_STATE", root.join("never-created"));
+    c.env("LYSE_TRUST_PUB", root.join("never-created.pub"));
+    c.env_remove("LYSE_WS");
+    c.current_dir(root);
+    c
+}
+
+/// `None` (test skipped) when this host has no clang for `lyse calc`.
+fn calc_output(out: Output) -> Option<Output> {
+    if exit_code(&out) == 4 && stderr_of(&out).contains("needs a host clang") {
+        eprintln!("skipped: no host clang");
+        return None;
+    }
+    Some(out)
+}
+
+fn assert_hex_only(label: &str, stdout: &[u8]) {
+    assert!(
+        stdout
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'x' | b'\n')),
+        "{label}: non-hex stdout {:?}",
+        String::from_utf8_lossy(stdout)
+    );
+}
+
+/// `false` inside a nested macOS Seatbelt sandbox (e.g. `nix build`) where
+/// `sandbox_apply` is forbidden by the kernel (`EX_OSERR = 71`).
+fn have_calc_sandbox() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        const PROFILE: &str = "(version 1)(deny default)(allow process-exec (literal \"/usr/bin/true\"))(allow file-read* (literal \"/\") (subpath \"/usr/lib\") (subpath \"/System\") (literal \"/usr/bin/true\"))";
+        let ok = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", PROFILE, "/usr/bin/true"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("skipped: nested sandbox-exec unavailable");
+        }
+        ok
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+#[test]
+fn test_calc_inline_and_stdin_end_to_end() {
+    let root = PathBuf::from(format!(
+        "/tmp/lyse-calc-it-{}-{}",
+        std::process::id(),
+        TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    if have_calc_sandbox() {
+        // Inline, integer entry: FNV-1a 64 of "abc".
+        let Some(out) = calc_output(
+            calc_cmd(&root)
+                .args([
+                    "calc",
+                    "uint64_t calc(void) { const uint8_t m[] = \"abc\"; uint64_t h = 0xcbf29ce484222325ULL; for (int i = 0; i < 3; i++) { h ^= m[i]; h *= 0x100000001b3ULL; } return h; }",
+                ])
+                .output()
+                .unwrap(),
+        ) else {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        };
+        assert_eq!(exit_code(&out), 0, "{}", stderr_of(&out));
+        assert_eq!(stdout_of(&out), "0xe71fa2190541574b\n");
+        assert_hex_only("calc inline", &out.stdout);
+
+        // `--src -` from stdin, void entry: a 2-round XTEA-style mix printed both ways.
+        let src = "\
+static uint32_t mix(uint32_t v, uint32_t k) { return ((v << 4) ^ (v >> 5)) + v + k; }
+void calc(void) {
+    uint32_t v0 = 0x01234567, v1 = 0x89abcdef, sum = 0;
+    for (int r = 0; r < 2; r++) { sum += 0x9e3779b9; v0 += mix(v1, sum); v1 += mix(v0, sum); }
+    uint8_t b[8];
+    for (int i = 0; i < 4; i++) { b[i] = (uint8_t)(v0 >> (8 * i)); b[4 + i] = (uint8_t)(v1 >> (8 * i)); }
+    out_hex(b, sizeof b);
+    out_u64(((uint64_t)v1 << 32) | v0);
+}
+";
+        let mix = |v: u32, k: u32| ((v << 4) ^ (v >> 5)).wrapping_add(v).wrapping_add(k);
+        let (mut v0, mut v1, mut sum) = (0x0123_4567u32, 0x89ab_cdefu32, 0u32);
+        for _ in 0..2 {
+            sum = sum.wrapping_add(0x9e37_79b9);
+            v0 = v0.wrapping_add(mix(v1, sum));
+            v1 = v1.wrapping_add(mix(v0, sum));
+        }
+        let le: String = v0
+            .to_le_bytes()
+            .iter()
+            .chain(v1.to_le_bytes().iter())
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let want = format!("{le}\n0x{:016x}\n", (u64::from(v1) << 32) | u64::from(v0));
+
+        let mut child = calc_cmd(&root)
+            .args(["calc", "--src", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(src.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(exit_code(&out), 0, "{}", stderr_of(&out));
+        assert_eq!(stdout_of(&out), want);
+        assert_hex_only("calc stdin", &out.stdout);
+        // Trailing `--ws` is accepted and ignored without touching any workspace.
+        let ws_out = calc_cmd(&root)
+            .args([
+                "calc",
+                "uint64_t calc(void) { return 7; }",
+                "--ws",
+                "deadbeef",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(exit_code(&ws_out), 0, "{}", stderr_of(&ws_out));
+        assert_eq!(stdout_of(&ws_out), "0x0000000000000007\n");
+    }
+
+    // Rejections that need no host clang: forbidden identifier, forbidden header,
+    // a file path for --src, and missing source.
+    for (args, code, needle) in [
+        (
+            vec!["calc", "int fopen; void calc(void) {}"],
+            2,
+            "E_VALIDATION_FAILED: calc source uses forbidden identifier `fopen`",
+        ),
+        (
+            vec!["calc", "#include <stdio.h>\nvoid calc(void) {}"],
+            2,
+            "E_VALIDATION_FAILED",
+        ),
+        (vec!["calc", "--src", "/etc/passwd"], 2, "only stdin"),
+        (vec!["calc"], 2, "missing source"),
+    ] {
+        let out = calc_cmd(&root).args(&args).output().unwrap();
+        assert_eq!(exit_code(&out), code, "{args:?}: {}", stderr_of(&out));
+        assert!(out.stdout.is_empty(), "{args:?}: {}", stdout_of(&out));
+        let err = stderr_of(&out);
+        assert!(err.contains(needle), "{args:?}: {err}");
+        assert_eq!(
+            err.matches("<<lyse:untrusted ").count(),
+            err.matches("<<lyse:end ").count(),
+            "{args:?}: {err}"
+        );
+    }
+    if let Some(out) = calc_output(
+        calc_cmd(&root)
+            .args(["calc", "void calc(void) { undeclared_thing(); }"])
+            .output()
+            .unwrap(),
+    ) {
+        assert_eq!(exit_code(&out), 2, "{}", stderr_of(&out));
+        assert!(out.stdout.is_empty(), "{}", stdout_of(&out));
+        let framed = stderr_of(&out);
+        assert!(
+            framed.contains("E_COMPILE_ERROR")
+                && framed.contains("<<lyse:untrusted kind=claim-impl ")
+                && framed.contains("1:19: error: call to undeclared function 'undeclared_thing'"),
+            "{framed}"
+        );
+        assert_eq!(
+            framed.matches("<<lyse:untrusted ").count(),
+            framed.matches("<<lyse:end ").count(),
+            "{framed}"
+        );
+    }
+
+    let help = calc_cmd(&root).args(["calc", "--help"]).output().unwrap();
+    assert_eq!(exit_code(&help), 0);
+    assert!(stdout_of(&help).contains("out_hex"));
+
+    // INV-CLM-1: no state dir, workspace, or stray file was created.
+    let left: Vec<_> = fs::read_dir(&root).unwrap().flatten().collect();
+    assert!(left.is_empty(), "{left:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_status_and_dossier_state_a_clean_audit() {
+    let fx = TestFixture::new("clean-audit");
+    let st = ok_stdout("status", &fx.run_ws(&["status"]));
+    let lines: Vec<&str> = st.lines().collect();
+    let audit: Vec<&&str> = lines
+        .iter()
+        .filter(|l| l.starts_with("audit_hints: "))
+        .collect();
+    assert_eq!(audit.len(), 1, "{st}");
+    assert!(
+        audit[0].starts_with("audit_hints: none (scanned ")
+            && audit[0].ends_with(" app fns, 0 unsafe sinks)"),
+        "{st}"
+    );
+    let tips: Vec<&&str> = lines.iter().filter(|l| l.starts_with("tips: ")).collect();
+    assert_eq!(tips.len(), 3, "{st}");
+    assert!(
+        tips.iter()
+            .any(|l| l.contains("calc '<C17 void calc(){out_hex(...);}>'")),
+        "{st}"
+    );
+    assert_no_leak("clean status", &st);
+    assert_out_cap("clean status", &st);
+
+    let d = ok_stdout("dossier --audit", &fx.run_ws(&["dossier", "--audit"]));
+    let after_audit: Vec<&str> = d
+        .lines()
+        .skip_while(|l| !l.starts_with("## audit ("))
+        .take(2)
+        .collect();
+    assert_eq!(after_audit[0], "## audit (0)", "{d}");
+    assert!(
+        after_audit[1].starts_with("  none detected (scanned ")
+            && after_audit[1].ends_with(" app fns, 0 unsafe sinks)"),
+        "{d}"
+    );
+}

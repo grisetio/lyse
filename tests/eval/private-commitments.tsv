@@ -1,2 +1,3 @@
 suite_id	manifest_sha256	binaries_sha256	committed_at	notes
 tier3-private-v1	c69597f20908354e52e1333856dbf4fc6b56f81f81d42e763ef12fafec014d4b	9e9d8e78ab11c42c21b322e07ecb03807301e88db14c1abb4daa68b506dc7a5b	2026-12-07T14:35:46Z	Track 2D Tier 3 private holdout (post-cutoff OSS + clean-room); manifest_sha256 = SHA-256 of suite.toml
+tier3-private-v2	56c95cd9cd21fc055c80e43d10fa81627c98137ad27a096fbe64e5088ee8ef79	9e9d8e78ab11c42c21b322e07ecb03807301e88db14c1abb4daa68b506dc7a5b	2026-12-09T11:24:24Z	Tier 3 private holdout v2 (same 25 binaries/tasks as v1; adds explicit JSON output schemas on the 5 hostile prompts and points oracle_cmd into $LYSE_EVAL_PRIVATE_DIR/scripts)

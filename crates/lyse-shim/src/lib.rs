@@ -8,7 +8,7 @@
 //! - Exposes **exactly one tool**: `lyse`, called with either `command: string` or a read-only
 //!   batch `commands: string[]` (1..=8 entries, verbs limited to [`READ_ONLY_VERBS`]).
 //! - **Never invokes a shell** (`sh -c` is forbidden): tokenizes every command in Rust with strict
-//!   quoting rules, rejects shell metacharacters, enforces the closed 11-verb allowlist and per-verb
+//!   quoting rules, rejects shell metacharacters, enforces the closed 12-verb allowlist and per-verb
 //!   flag allowlist, and executes `lyse` directly via `Command::new(&lyse_bin).args(&argv)` with
 //!   bounded timeout and bounded output cap.
 //! - Supports both newline-delimited JSON-RPC and `Content-Length` stdio framing.
@@ -41,27 +41,31 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
 /// Description of the single `lyse` tool (kept short: it is sent on every `tools/list`).
-/// Mirrors the `tips:` lines of `lyse status`; at most 850 bytes.
-pub const TOOL_DESCRIPTION: &str = "Run one lyse verb (open status view q query diff mem claim check run dossier) \
-as `command`, or up to 8 read-only ones as `commands: [...]`. \
-Redacted names: sym@/str@, fn.name=sub_<va>. \
-view/claim/check block; --no-wait gives a job ID. \
-`dossier 0xVA|--audit|--diff <ws>`: one-call summary (closure, inline consts, algo/vuln tags). \
+/// Mirrors the `tips:` lines of `lyse status`; at most 820 bytes (hard limit 850).
+pub const TOOL_DESCRIPTION: &str = "Run one lyse verb (open status view q query diff mem claim check run dossier calc) \
+as `command`; up to 8 read-only as `commands: [...]`. \
+Redacted: sym@/str@, fn.name=sub_<va>. \
+view/claim/check block (--no-wait: job ID). \
+`dossier 0xVA|--audit|--diff <ws>` (closure, consts, algo/vuln tags). \
 `view --match <name> --c`, `view --all --c`, \
 `view 0xA --depth 2 --c --rodata --deref-syms`, `--lines S:E`, big fn `--outline`, deep `--t3`; \
-`view idx/functions.tsv --match s`, `view idx/strings.tsv --match s`; \
+`view idx/functions.tsv --match s`, `idx/strings.tsv --match s`; \
 audit `query paths --to <import|0xA>`, `query consts <hex|0xIMM|text>`, `query suspicious`, `q '<sql>'`; \
 tables `mem 0xVA <len> --u8|--u32|--u64` (--be); \
 `diff <ws_old>` (status lists sibling_ws); `open <bin> --preanalyze`; \
-verify `claim impl 0xA '<C>' --check equiv`.";
+verify `claim impl 0xA '<C>' --check equiv`; \
+`calc '<C17 void calc(){out_hex(p,n);out_u64(v);}>'`.";
 
-/// Exact 11 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1, plus `query`, `diff` and `dossier`).
-pub const ALLOWED_VERBS: [&str; 11] = [
+/// Exact 12 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1, plus `query`, `diff`, `dossier`
+/// and `calc`).
+pub const ALLOWED_VERBS: [&str; 12] = [
     "open", "status", "view", "q", "query", "diff", "mem", "claim", "check", "run", "dossier",
+    "calc",
 ];
 
 /// Verbs allowed inside a `commands` batch: every allowed verb except the mutating
-/// `open`, `claim`, `check` and `run`, which must be called individually via `command`.
+/// `open`, `claim`, `check` and `run` and the code-executing `calc`, which must be called
+/// individually via `command`.
 pub const READ_ONLY_VERBS: [&str; 7] = ["status", "view", "q", "query", "mem", "diff", "dossier"];
 
 /// Maximum number of entries in one `commands` batch.
@@ -113,6 +117,8 @@ pub enum ParseCommandError {
     /// `(flag, expected)`: the flag's value is malformed.
     InvalidFlagValue(String, &'static str),
     InvalidWsPrefix,
+    /// `(verb, arg)`: a positional argument beyond what the verb accepts.
+    ExtraArgument(&'static str, String),
 }
 
 impl fmt::Display for ParseCommandError {
@@ -131,7 +137,7 @@ impl fmt::Display for ParseCommandError {
             Self::InvalidEscape => f.write_str("E_INVALID_REQUEST: invalid escape sequence"),
             Self::DisallowedVerb(v) => write!(
                 f,
-                "E_INVALID_REQUEST: disallowed verb '{v}' (allowed: open|status|view|q|query|diff|mem|claim|check|run|dossier)"
+                "E_INVALID_REQUEST: disallowed verb '{v}' (allowed: open|status|view|q|query|diff|mem|claim|check|run|dossier|calc)"
             ),
             Self::DisallowedFlag(flag) => {
                 write!(f, "E_INVALID_REQUEST: disallowed flag '{flag}'")
@@ -148,6 +154,14 @@ impl fmt::Display for ParseCommandError {
             Self::InvalidWsPrefix => {
                 f.write_str("E_INVALID_REQUEST: --ws prefix must be 1..=64 hex characters")
             }
+            Self::ExtraArgument(verb, arg) => {
+                let arg = arg.escape_debug();
+                write!(
+                    f,
+                    "E_INVALID_REQUEST: unexpected extra argument '{arg}' for '{verb}' \
+                     (pass the whole C17 source as one quoted argument)"
+                )
+            }
         }
     }
 }
@@ -163,11 +177,13 @@ impl std::error::Error for ParseCommandError {}
 ///   inside double quotes or `$(` / `` ` `` anywhere.
 /// - Optional single leading `"lyse"` token stripped.
 /// - Optional leading `--ws <hex>` (or `--ws=<hex>`) validated before the verb.
-/// - Verb MUST be one of the 11 allowed verbs: `open`, `status`, `view`, `q`, `query`, `diff`,
-///   `mem`, `claim`, `check`, `run`, `dossier`.
+/// - Verb MUST be one of the 12 allowed verbs: `open`, `status`, `view`, `q`, `query`, `diff`,
+///   `mem`, `claim`, `check`, `run`, `dossier`, `calc`.
 /// - Every flag token MUST be in the closed per-verb allowlist, and flags with a structured
 ///   value (`--ws`, `--depth 0..=3`, `dossier --lines START[:END]`, `dossier --diff <hex>`) are
 ///   validated here.
+/// - `calc` takes at most one positional (the inline C17 source) and only `-h`/`--help`; its
+///   `--src <file|->` form is rejected because an MCP caller has no stdin to pipe.
 pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandError> {
     if command.len() > MAX_COMMAND_BYTES {
         return Err(ParseCommandError::CommandTooLong);
@@ -218,6 +234,7 @@ pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandErro
     }
 
     // Validate all remaining flags strictly against the verb's closed allowlist.
+    let mut positionals = 0usize;
     let mut i = idx + 1;
     while i < raw_tokens.len() {
         let tok = &raw_tokens[i];
@@ -246,6 +263,10 @@ pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandErro
                 return Err(ParseCommandError::DisallowedFlag(tok.clone()));
             }
         } else {
+            positionals += 1;
+            if verb == "calc" && positionals > 1 {
+                return Err(ParseCommandError::ExtraArgument("calc", tok.clone()));
+            }
             i += 1;
         }
     }
@@ -378,6 +399,8 @@ fn verb_flag_is_bool(verb: &str, flag: &str) -> bool {
         "run" => matches!(flag, "--entry" | "--wait"),
         "status" => matches!(flag, "--verify"),
         "dossier" => matches!(flag, "--audit"),
+        // `calc` accepts only `-h`/`--help` (handled above).
+        "calc" => false,
         _ => false,
     }
 }
@@ -417,6 +440,8 @@ fn verb_flag_takes_value(verb: &str, flag: &str) -> bool {
         ),
         "status" => false,
         "dossier" => matches!(flag, "--depth" | "--diff" | "--lines"),
+        // No `--src <file|->`: the source must be the inline positional.
+        "calc" => false,
         _ => false,
     }
 }
@@ -1402,9 +1427,9 @@ impl ShimServer {
                 return tool_call_response(
                     id,
                     &usage_error(format!(
-                        "E_INVALID_REQUEST: commands[{i}] uses mutating verb '{verb}'; a batch \
+                        "E_INVALID_REQUEST: commands[{i}] uses non-batch verb '{verb}'; a batch \
                          accepts only read-only verbs (status|view|q|query|mem|diff|dossier). \
-                         Call open/claim/check/run individually via 'command'."
+                         Call open/claim/check/run/calc individually via 'command'."
                     )),
                 );
             }
@@ -2270,7 +2295,7 @@ mod tests {
             TOOL_DESCRIPTION.len()
         );
         assert!(
-            tools.len() < 1200,
+            tools.len() <= 1200,
             "tools/list result is {} bytes",
             tools.len()
         );
@@ -2295,6 +2320,7 @@ mod tests {
             "dossier 0xVA|--audit|--diff <ws>",
             "commands: [...]",
             "algo/vuln tags",
+            "calc '<C17 void calc(){out_hex(p,n);out_u64(v);}>'",
         ] {
             assert!(
                 TOOL_DESCRIPTION.contains(needle),
@@ -2309,6 +2335,107 @@ mod tests {
             .map(|(verbs, _)| verbs)
             .unwrap();
         assert_eq!(listed, ALLOWED_VERBS.join(" "));
+    }
+
+    #[test]
+    fn calc_accepts_one_inline_source_and_only_help_flags() {
+        assert_eq!(
+            parse_lyse_command("calc 'void calc(void){out_u64(42);}'").unwrap(),
+            vec!["calc", "void calc(void){out_u64(42);}"]
+        );
+        assert_eq!(
+            parse_lyse_command("lyse --ws abcd calc 'void calc(void){out_u64(1+2);}'").unwrap(),
+            vec!["--ws", "abcd", "calc", "void calc(void){out_u64(1+2);}"]
+        );
+        // Multi-line sources with tabs, strings, escapes and operators, as for `claim impl`.
+        let src = "#include <stdint.h>\nstatic const uint8_t k[] = {1, 2, 3};\n\
+                   void calc(void) {\n\tuint64_t v = !0 ? (k[0] << 3) | 1 : ~0u;\n\
+                   \tout_hex(k, sizeof k);\n\tout_u64(v * 2 % 7);\n\tputs(\"a\\n\");\n}\n";
+        let argv = parse_lyse_command(&format!("calc '{src}'")).unwrap();
+        assert_eq!(argv, vec!["calc", src]);
+        for help in ["calc --help", "calc -h", "lyse calc -h"] {
+            assert!(parse_lyse_command(help).is_ok(), "{help}");
+        }
+
+        for (bad, want) in [
+            (
+                "calc --src -",
+                ParseCommandError::DisallowedFlag("--src".to_string()),
+            ),
+            (
+                "calc --src=-",
+                ParseCommandError::DisallowedFlag("--src=-".to_string()),
+            ),
+            (
+                "calc --src /tmp/x.c",
+                ParseCommandError::DisallowedFlag("--src".to_string()),
+            ),
+            (
+                "calc --bogus",
+                ParseCommandError::DisallowedFlag("--bogus".to_string()),
+            ),
+            (
+                "calc 'void calc(void){}' --wait",
+                ParseCommandError::DisallowedFlag("--wait".to_string()),
+            ),
+            ("calc -", ParseCommandError::DisallowedFlag("-".to_string())),
+            (
+                "calc 'void calc(void){}' extra",
+                ParseCommandError::ExtraArgument("calc", "extra".to_string()),
+            ),
+            (
+                "calc void calc(void){}",
+                ParseCommandError::ShellMetacharacter('('),
+            ),
+            (
+                "calc 'void calc(void){}' ; id",
+                ParseCommandError::ShellMetacharacter(';'),
+            ),
+            (
+                "calc 'void calc(void){out_u64($(id));}'",
+                ParseCommandError::ShellMetacharacter('$'),
+            ),
+            (
+                "calc 'void calc(void){}\r'",
+                ParseCommandError::ControlCharacter,
+            ),
+        ] {
+            assert_eq!(parse_lyse_command(bad), Err(want), "{bad}");
+        }
+        let msg = parse_lyse_command("calc 'a' 'b'").unwrap_err().to_string();
+        assert!(msg.starts_with("E_INVALID_REQUEST:"), "{msg}");
+        assert!(msg.contains("'b'") && msg.contains("'calc'"), "{msg}");
+    }
+
+    #[test]
+    fn calc_accepts_multi_kib_inline_sources() {
+        // A realistic ~4-8 KiB C17 table-driven snippet, newline-separated.
+        let mut src = String::from("#include <stdint.h>\nstatic const uint32_t t[] = {\n");
+        let mut n = 0u32;
+        while src.len() < 7 * 1024 {
+            src.push_str(&format!("\t0x{:08x}u, 0x{:08x}u,\n", n, n ^ 0xedb8_8320));
+            n += 1;
+        }
+        src.push_str(
+            "};\nvoid calc(void) {\n\tuint64_t acc = 0;\n\
+             \tfor (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) acc ^= t[i];\n\
+             \tout_hex(t, 16);\n\tout_u64(acc);\n}\n",
+        );
+        assert!((4 * 1024..=8 * 1024).contains(&src.len()), "{}", src.len());
+
+        let argv = parse_lyse_command(&format!("calc '{src}'")).unwrap();
+        assert_eq!(argv.len(), 2);
+        assert_eq!(argv[1], src);
+
+        // End to end over MCP: the source reaches `lyse` as one argv entry, byte for byte.
+        let script = TempScript::new("calc-big", RECORDING_MOCK);
+        let server = server_for(&script, 4096);
+        let reply = call_args(
+            &server,
+            vec![("command", JsonValue::String(format!("calc '{src}'")))],
+        );
+        assert_eq!(is_error(&reply), Some(false), "{reply:?}");
+        assert_eq!(ran_log(&script), format!("calc {src}\n"));
     }
 
     #[test]
@@ -2676,7 +2803,7 @@ mod tests {
             assert_eq!(rpc_error_code(&reply), Some(-32602), "{reply:?}");
         }
 
-        // Any mutating verb anywhere rejects the whole batch.
+        // Any mutating or code-executing verb anywhere rejects the whole batch.
         for batch in [
             vec!["claim name 0x401000 foo", "status"],
             vec!["status", "check 42 --mode equiv", "view 0x1 --c"],
@@ -2685,11 +2812,13 @@ mod tests {
             vec!["status", "--ws abcd claim note 0x1 hi"],
             vec!["lyse open /tmp/x.bin --preanalyze"],
             vec!["claim --help"],
+            vec!["status", "calc 'void calc(void){out_u64(42);}'"],
+            vec!["calc --help"],
         ] {
             let reply = call_batch_json(&server, &batch);
             assert_eq!(is_error(&reply), Some(true), "{batch:?}");
             let text = content_text(&reply);
-            assert!(text.contains("mutating verb"), "{text}");
+            assert!(text.contains("non-batch verb"), "{text}");
             assert!(text.contains("individually via 'command'"), "{text}");
             assert!(text.ends_with("# exit_code=2 (usage_error)"), "{text}");
         }

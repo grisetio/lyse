@@ -461,7 +461,12 @@ fn run_audit_dossier(env: &LyseEnv, range: Option<LineRange>) -> Result<ExitCode
     // 2. Top defensive audit-hint functions with their API calls & guards.
     let audit_hits = sem.top_audit_fns(MAX_AUDIT_SECTION);
     doc.push(format!("## audit ({})", audit_hits.len()));
-    if audit_hits.is_empty() {
+    if audit_hits.is_empty() && snap.manifest.app_fns <= semantics::MAX_FULL_SCAN_FNS {
+        doc.push(format!(
+            "  none detected (scanned {} app fns, 0 unsafe sinks)",
+            snap.manifest.app_fns
+        ));
+    } else if audit_hits.is_empty() {
         doc.push("  none detected".to_string());
     } else {
         for s in &audit_hits {

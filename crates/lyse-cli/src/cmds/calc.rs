@@ -1,0 +1,1839 @@
+#![forbid(unsafe_code)]
+
+//! `lyse calc '<c17>' | --src -`: sandboxed, pure-compute freestanding C17 evaluator.
+//!
+//! An agent recomputing a hash, cipher tag, or bit-twiddling result writes
+//! `void calc(void)` (printing with `out_hex` / `out_u64`) or an integer-returning
+//! `calc(void)` (its value is printed with `out_u64`). The source never meets the
+//! workspace, the state dir, or the target binary (INV-CLM-1), and stdout carries only
+//! `[0-9a-fx\n]` (INV-RED-7). Four layers keep a hostile or prompt-injected candidate
+//! contained:
+//!
+//! 1. **Lexical gate.** `validate_impl` (the four freestanding headers only, no asm,
+//!    `#pragma`, `__has_include`, ...) plus a ban on I/O, process, and linkage
+//!    identifiers ([`FORBIDDEN_IDENTS`]).
+//! 2. **Closed-world build.** The candidate compiles freestanding (`-nostdlibinc
+//!    -fno-builtin`) in a fresh private temp dir, then links statically with *only*
+//!    the libc-free helpers (`out_hex`, `out_u64`, `mem*`). Any reference to a symbol
+//!    outside them (a libc call declared without `extern`, a `weakref`, a data symbol
+//!    such as `environ`) fails that link, so the candidate's code can reach nothing
+//!    but its own and the helpers'.
+//! 3. **Sandboxed run.** The binary runs with an empty environment, `/dev/null` stdin,
+//!    and a 2 s bound. On macOS it runs under `sandbox-exec` with a deny-default
+//!    profile (no writes, no network, no fork, reads limited to the OS libraries and
+//!    the binary). On Linux the trusted runner enters strict seccomp (only `read`,
+//!    `write`, `exit`, `sigreturn`) before calling `calc`.
+//! 4. **Output check.** Every stdout byte must be `[0-9a-fx\n]`, at most 4096 bytes
+//!    and 200 lines (INV-OUT-1).
+//!
+//! Compiler and linker errors can echo candidate text, so they are only ever shown
+//! inside a `claim-impl` frame on stderr (INV-RED-6).
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use lexopt::prelude::*;
+use lyse_proto::claim::{ImplClaimValue, validate_impl};
+use lyse_proto::exit_code::ExitCode;
+
+use crate::error::CliError;
+
+const USAGE: &str = "\
+usage: lyse calc '<c17 source>' | lyse calc --src -   (stdin, max 32 KiB)
+  Compiles and runs pure freestanding C17 in a sandbox; stdout is hex only.
+  Define void calc(void) and print with out_hex(const uint8_t *buf, size_t len)
+  (lowercase hex + newline) or out_u64(uint64_t v) (0x<16 hex> + newline), or
+  define an integer-returning calc(void) whose value is printed with out_u64.
+  Provided: stdint.h stddef.h stdbool.h limits.h, memcpy memset memmove memcmp.
+  No libc, I/O, extern, asm, attributes, or main; 2 s limit; output max 4096 B / 200 lines.
+  example: lyse calc 'uint64_t calc(void){ uint64_t h=0xcbf29ce484222325; h^=0x61; return h*0x100000001b3; }'";
+
+/// Flag summary printed after a parse error (one line).
+const FLAGS_HINT: &str = "'<c17 source>' | --src -";
+
+/// Largest accepted candidate source (inline or stdin).
+pub const MAX_SOURCE_BYTES: usize = 32 * 1024;
+/// Hard bound on one run of the compiled candidate.
+pub const RUN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Hard bound on each compile or link step.
+const BUILD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most stdout bytes accepted from the candidate (the runner's buffer size).
+pub const MAX_OUTPUT_BYTES: usize = 4096;
+/// Most stdout lines accepted from the candidate (INV-OUT-1; the runner's line cap).
+pub const MAX_OUTPUT_LINES: usize = 200;
+/// Most stderr bytes kept from one compiler or linker run.
+const MAX_DIAG_STDERR_BYTES: usize = 64 * 1024;
+/// Most diagnostic lines shown, and their total bytes.
+const MAX_ERROR_LINES: usize = 6;
+const MAX_ERROR_BYTES: usize = 900;
+
+/// Runner exit codes (see [`RUNNER_MAIN_C`]).
+const RUNNER_EXIT_TRUNCATED: i32 = 3;
+const RUNNER_EXIT_NO_SANDBOX: i32 = 4;
+
+/// Identifier tokens rejected anywhere in the candidate (outside comments and
+/// literals), on top of `validate_impl`'s asm / pragma / include checks. Any name
+/// starting with `lyse_runner_` is rejected too: those belong to the runner.
+const FORBIDDEN_IDENTS: &[&str] = &[
+    "extern",
+    "syscall",
+    "system",
+    "popen",
+    "fopen",
+    "freopen",
+    "fdopen",
+    "open",
+    "openat",
+    "creat",
+    "read",
+    "write",
+    "pread",
+    "pwrite",
+    "unlink",
+    "remove",
+    "rename",
+    "chmod",
+    "chown",
+    "mkdir",
+    "rmdir",
+    "chdir",
+    "fork",
+    "vfork",
+    "exec",
+    "execl",
+    "execle",
+    "execlp",
+    "execv",
+    "execvp",
+    "execvpe",
+    "posix_spawn",
+    "posix_spawnp",
+    "socket",
+    "connect",
+    "bind",
+    "listen",
+    "accept",
+    "send",
+    "recv",
+    "sendto",
+    "recvfrom",
+    "getenv",
+    "setenv",
+    "putenv",
+    "dlopen",
+    "dlsym",
+    "mmap",
+    "mprotect",
+    "ptrace",
+    "prctl",
+    "kill",
+    "signal",
+    "sigaction",
+    "main",
+    "_exit",
+    "exit",
+    "abort",
+    "__attribute__",
+    "__attribute",
+    "__declspec",
+];
+const RUNNER_PREFIX: &str = "lyse_runner_";
+
+/// Prepended to the candidate. `#line 1` keeps diagnostics relative to its own text.
+const PRELUDE: &str = "\
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <limits.h>
+void out_hex(const uint8_t *buf, size_t len);
+void out_u64(uint64_t v);
+void *memcpy(void *restrict dst, const void *restrict src, size_t n);
+void *memset(void *dst, int c, size_t n);
+void *memmove(void *dst, const void *src, size_t n);
+int memcmp(const void *a, const void *b, size_t n);
+#line 1
+";
+
+/// Appended to the candidate: `lyse_runner_entry` calls `calc` by its declared type,
+/// so `void calc(void)` and any integer-returning `calc(void)` both work without a
+/// textual guess. Another signature fails with clang's `_Generic` type message.
+const ENTRY_TRAILER: &str = "
+#line 1 \"lyse-calc-entry\"
+typedef void (*lyse_runner_fn)(void);
+static void lyse_runner_v(lyse_runner_fn f) { f(); }
+static void lyse_runner_b(lyse_runner_fn f) { out_u64((uint64_t)((_Bool (*)(void))f)()); }
+static void lyse_runner_c(lyse_runner_fn f) { out_u64((uint64_t)((char (*)(void))f)()); }
+static void lyse_runner_sc(lyse_runner_fn f) { out_u64((uint64_t)((signed char (*)(void))f)()); }
+static void lyse_runner_uc(lyse_runner_fn f) { out_u64((uint64_t)((unsigned char (*)(void))f)()); }
+static void lyse_runner_s(lyse_runner_fn f) { out_u64((uint64_t)((short (*)(void))f)()); }
+static void lyse_runner_us(lyse_runner_fn f) { out_u64((uint64_t)((unsigned short (*)(void))f)()); }
+static void lyse_runner_i(lyse_runner_fn f) { out_u64((uint64_t)((int (*)(void))f)()); }
+static void lyse_runner_ui(lyse_runner_fn f) { out_u64((uint64_t)((unsigned int (*)(void))f)()); }
+static void lyse_runner_l(lyse_runner_fn f) { out_u64((uint64_t)((long (*)(void))f)()); }
+static void lyse_runner_ul(lyse_runner_fn f) { out_u64((uint64_t)((unsigned long (*)(void))f)()); }
+static void lyse_runner_ll(lyse_runner_fn f) { out_u64((uint64_t)((long long (*)(void))f)()); }
+static void lyse_runner_ull(lyse_runner_fn f) { out_u64((uint64_t)((unsigned long long (*)(void))f)()); }
+void lyse_runner_entry(void) {
+    _Generic(&calc,
+        void (*)(void): lyse_runner_v,
+        _Bool (*)(void): lyse_runner_b,
+        char (*)(void): lyse_runner_c,
+        signed char (*)(void): lyse_runner_sc,
+        unsigned char (*)(void): lyse_runner_uc,
+        short (*)(void): lyse_runner_s,
+        unsigned short (*)(void): lyse_runner_us,
+        int (*)(void): lyse_runner_i,
+        unsigned int (*)(void): lyse_runner_ui,
+        long (*)(void): lyse_runner_l,
+        unsigned long (*)(void): lyse_runner_ul,
+        long long (*)(void): lyse_runner_ll,
+        unsigned long long (*)(void): lyse_runner_ull)((lyse_runner_fn)&calc);
+}
+";
+
+/// Libc-free helpers linked with the candidate, both in the closed-world probe and in
+/// the final binary. `out_*` append whole lines only, so a full buffer never splits
+/// one; the `mem*` are weak so a candidate may still define its own.
+const RUNNER_HELPERS_C: &str = r#"#include <stdint.h>
+#include <stddef.h>
+unsigned char lyse_runner_buf[4096] = {0};
+size_t lyse_runner_len = 0;
+int lyse_runner_overflow = 0;
+static size_t lyse_runner_lines = 0;
+static const char lyse_runner_digits[16] = "0123456789abcdef";
+static int lyse_runner_room(size_t need) {
+    if (lyse_runner_lines >= 200 || need > sizeof lyse_runner_buf - lyse_runner_len) {
+        lyse_runner_overflow = 1;
+        return 0;
+    }
+    return 1;
+}
+void out_hex(const uint8_t *buf, size_t len) {
+    if (len >= sizeof lyse_runner_buf / 2 || !lyse_runner_room(2 * len + 1)) {
+        lyse_runner_overflow = 1;
+        return;
+    }
+    for (size_t i = 0; i < len; i++) {
+        lyse_runner_buf[lyse_runner_len++] = (unsigned char)lyse_runner_digits[buf[i] >> 4];
+        lyse_runner_buf[lyse_runner_len++] = (unsigned char)lyse_runner_digits[buf[i] & 15];
+    }
+    lyse_runner_buf[lyse_runner_len++] = '\n';
+    lyse_runner_lines++;
+}
+void out_u64(uint64_t v) {
+    if (!lyse_runner_room(19)) return;
+    lyse_runner_buf[lyse_runner_len++] = '0';
+    lyse_runner_buf[lyse_runner_len++] = 'x';
+    for (int s = 60; s >= 0; s -= 4)
+        lyse_runner_buf[lyse_runner_len++] = (unsigned char)lyse_runner_digits[(v >> s) & 15];
+    lyse_runner_buf[lyse_runner_len++] = '\n';
+    lyse_runner_lines++;
+}
+__attribute__((weak)) void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
+    unsigned char *d = dst;
+    const unsigned char *s = src;
+    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    return dst;
+}
+__attribute__((weak)) void *memmove(void *dst, const void *src, size_t n) {
+    unsigned char *d = dst;
+    const unsigned char *s = src;
+    if (d < s) {
+        for (size_t i = 0; i < n; i++) d[i] = s[i];
+    } else {
+        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    }
+    return dst;
+}
+__attribute__((weak)) void *memset(void *dst, int c, size_t n) {
+    unsigned char *d = dst;
+    for (size_t i = 0; i < n; i++) d[i] = (unsigned char)c;
+    return dst;
+}
+__attribute__((weak)) int memcmp(const void *a, const void *b, size_t n) {
+    const unsigned char *x = a, *y = b;
+    for (size_t i = 0; i < n; i++)
+        if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    return 0;
+}
+"#;
+
+/// The trusted entry object. On Linux it has no CRT and no libc at all: the final
+/// binary links `-nostdlib -static -no-pie -Wl,-e,lyse_runner_start` and invokes
+/// `prctl`, `write`, and `exit` via raw syscalls, so a candidate defining CRT hooks
+/// such as `__libc_start_main` or `__gmon_start__` cannot execute before strict
+/// seccomp is active (and no dynamic loader or lazy PLT exists). On macOS,
+/// `sandbox-exec` already confines the process before `execve`, so `main` calls
+/// `write` and `_exit`.
+const RUNNER_MAIN_C: &str = r#"#include <stdint.h>
+#include <stddef.h>
+extern unsigned char lyse_runner_buf[4096];
+extern size_t lyse_runner_len;
+extern int lyse_runner_overflow;
+void lyse_runner_entry(void);
+#if defined(__linux__)
+#if defined(__x86_64__)
+#define LYSE_RUNNER_SYS_WRITE 1L
+#define LYSE_RUNNER_SYS_EXIT 60L
+#define LYSE_RUNNER_SYS_PRCTL 157L
+static inline long lyse_runner_sys5(long nr, long a1, long a2, long a3, long a4, long a5) {
+    long ret;
+    register long r10 __asm__("r10") = a4;
+    register long r8 __asm__("r8") = a5;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+static inline long lyse_runner_sys3(long nr, long a1, long a2, long a3) {
+    long ret;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(nr), "D"(a1), "S"(a2), "d"(a3)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+static inline long lyse_runner_sys1(long nr, long a1) {
+    long ret;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(nr), "D"(a1)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+#elif defined(__aarch64__)
+#define LYSE_RUNNER_SYS_WRITE 64L
+#define LYSE_RUNNER_SYS_EXIT 93L
+#define LYSE_RUNNER_SYS_PRCTL 167L
+static inline long lyse_runner_sys5(long nr, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a1;
+    register long x1 __asm__("x1") = a2;
+    register long x2 __asm__("x2") = a3;
+    register long x3 __asm__("x3") = a4;
+    register long x4 __asm__("x4") = a5;
+    __asm__ volatile(
+        "svc #0"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
+        : "memory"
+    );
+    return x0;
+}
+static inline long lyse_runner_sys3(long nr, long a1, long a2, long a3) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a1;
+    register long x1 __asm__("x1") = a2;
+    register long x2 __asm__("x2") = a3;
+    __asm__ volatile(
+        "svc #0"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2)
+        : "memory"
+    );
+    return x0;
+}
+static inline long lyse_runner_sys1(long nr, long a1) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a1;
+    __asm__ volatile(
+        "svc #0"
+        : "+r"(x0)
+        : "r"(x8)
+        : "memory"
+    );
+    return x0;
+}
+#else
+#error "lyse calc: unsupported Linux architecture"
+#endif
+static _Noreturn void lyse_runner_quit(int code) {
+    for (;;) lyse_runner_sys1(LYSE_RUNNER_SYS_EXIT, (long)code);
+}
+__attribute__((used, noreturn)) void lyse_runner_main(void) {
+    if (lyse_runner_sys5(LYSE_RUNNER_SYS_PRCTL, 38L /* PR_SET_NO_NEW_PRIVS */, 1L, 0L, 0L, 0L) != 0)
+        lyse_runner_quit(4);
+    if (lyse_runner_sys5(LYSE_RUNNER_SYS_PRCTL, 22L /* PR_SET_SECCOMP */, 1L /* SECCOMP_MODE_STRICT */, 0L, 0L, 0L) != 0)
+        lyse_runner_quit(4);
+    lyse_runner_entry();
+    size_t off = 0;
+    while (off < lyse_runner_len) {
+        long n = lyse_runner_sys3(
+            LYSE_RUNNER_SYS_WRITE,
+            1L,
+            (long)(uintptr_t)(lyse_runner_buf + off),
+            (long)(lyse_runner_len - off)
+        );
+        if (n == -4L) continue;
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+    lyse_runner_quit(lyse_runner_overflow ? 3 : 0);
+}
+__attribute__((naked, noreturn)) void lyse_runner_start(void) {
+#if defined(__x86_64__)
+    __asm__ volatile(
+        "andq $-16, %rsp\n\t"
+        "call lyse_runner_main\n\t"
+        "ud2\n\t"
+    );
+#elif defined(__aarch64__)
+    __asm__ volatile(
+        "mov x29, #0\n\t"
+        "mov x30, #0\n\t"
+        "bl lyse_runner_main\n\t"
+        "brk #0\n\t"
+    );
+#endif
+}
+#else
+extern long write(int fd, const void *buf, size_t n);
+extern _Noreturn void _exit(int code);
+int main(void) {
+    lyse_runner_entry();
+    size_t off = 0;
+    while (off < lyse_runner_len) {
+        long n = write(1, lyse_runner_buf + off, lyse_runner_len - off);
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+    _exit(lyse_runner_overflow ? 3 : 0);
+}
+#endif
+"#;
+
+/// Compile flags for untrusted candidate code and helpers (inline asm disabled).
+const COMPILE_ARGS: [&str; 18] = [
+    "-ffreestanding",
+    "-nostdlibinc",
+    "-std=c17",
+    "-O2",
+    "-fno-color-diagnostics",
+    "-fno-caret-diagnostics",
+    "-fno-gnu-inline-asm",
+    "-fno-ms-extensions",
+    "-fno-builtin",
+    "-fno-stack-protector",
+    "-fvisibility=hidden",
+    "-Werror=implicit-function-declaration",
+    "-Werror=implicit-int",
+    "-Werror=return-type",
+    "-c",
+    "-x",
+    "c",
+    "-",
+];
+
+/// Compile flags for trusted `RUNNER_MAIN_C` (permits GNU inline asm for Linux raw
+/// syscalls while keeping the exact same freestanding environment).
+const RUNNER_MAIN_COMPILE_ARGS: [&str; 17] = [
+    "-ffreestanding",
+    "-nostdlibinc",
+    "-std=c17",
+    "-O2",
+    "-fno-color-diagnostics",
+    "-fno-caret-diagnostics",
+    "-fno-ms-extensions",
+    "-fno-builtin",
+    "-fno-stack-protector",
+    "-fvisibility=hidden",
+    "-Werror=implicit-function-declaration",
+    "-Werror=implicit-int",
+    "-Werror=return-type",
+    "-c",
+    "-x",
+    "c",
+    "-",
+];
+
+/// Environment variables that could add include paths, flags, or libraries to clang.
+const AMBIENT_COMPILER_ENV: [&str; 12] = [
+    "NIX_CFLAGS_COMPILE",
+    "NIX_CFLAGS_COMPILE_BEFORE",
+    "NIX_CFLAGS_LINK",
+    "NIX_LDFLAGS",
+    "NIX_LDFLAGS_BEFORE",
+    "NIX_LDFLAGS_AFTER",
+    "NIX_HARDENING_ENABLE",
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH",
+    "CCC_OVERRIDE_OPTIONS",
+];
+
+/// Entry symbol of the closed-world probe link (Mach-O prefixes C symbols with `_`).
+#[cfg(target_os = "macos")]
+const PROBE_ENTRY: &str = "-Wl,-e,_lyse_runner_entry";
+#[cfg(not(target_os = "macos"))]
+const PROBE_ENTRY: &str = "-Wl,-e,lyse_runner_entry";
+
+pub fn execute(
+    parser: &mut lexopt::Parser,
+    _ws_flag: &mut Option<String>,
+) -> Result<ExitCode, CliError> {
+    let mut inline: Option<String> = None;
+    let mut from_stdin = false;
+    while let Some(arg) = parser
+        .next()
+        .map_err(|e| crate::cmds::parse_err("calc", e, FLAGS_HINT))?
+    {
+        match arg {
+            Short('h') | Long("help") => return crate::cmds::print_verb_help(USAGE),
+            Long("ws") => {
+                // Accepted for consistency with every other verb and `lyse-shim`, but
+                // ignored: `calc` never opens or touches any workspace (INV-CLM-1).
+                let _ = crate::cmds::flag_value(parser)?;
+            }
+            Long("src") => {
+                let v = crate::cmds::flag_value(parser)?;
+                if v != "-" {
+                    return Err(CliError::usage(
+                        "E_INVALID_REQUEST: calc reads only stdin (--src -); it never opens files\n# hint: lyse calc --src - < calc.c",
+                    ));
+                }
+                from_stdin = true;
+            }
+            Value(val) if inline.is_none() => {
+                inline = Some(
+                    val.into_string()
+                        .map_err(|_| CliError::usage("E_INVALID_REQUEST: non-UTF-8 source"))?,
+                );
+            }
+            _ => return Err(crate::cmds::unexpected_arg("calc", arg, FLAGS_HINT)),
+        }
+    }
+    let source = match (inline, from_stdin) {
+        (Some(s), false) => s,
+        (None, true) => read_stdin_source()?,
+        (Some(_), true) => {
+            return Err(CliError::usage(
+                "E_INVALID_REQUEST: give the source inline or with --src -, not both",
+            ));
+        }
+        (None, false) => {
+            return Err(CliError::usage(format!(
+                "E_INVALID_REQUEST: missing source\n# hint: lyse calc {FLAGS_HINT}"
+            )));
+        }
+    };
+
+    let result = run_calc(&source)?;
+    let mut out = io::stdout().lock();
+    out.write_all(&result.stdout).map_err(io_err)?;
+    out.flush().map_err(io_err)?;
+    let mut err = io::stderr().lock();
+    if result.truncated {
+        let _ = writeln!(
+            err,
+            "# note: output full ({MAX_OUTPUT_BYTES} bytes or {MAX_OUTPUT_LINES} lines); later out_hex/out_u64 lines were dropped"
+        );
+    } else if result.stdout.is_empty() {
+        let _ = writeln!(
+            err,
+            "# note: no output; call out_hex()/out_u64() or return an integer from calc"
+        );
+    }
+    Ok(ExitCode::Success)
+}
+
+/// Read the candidate from stdin, at most [`MAX_SOURCE_BYTES`].
+fn read_stdin_source() -> Result<String, CliError> {
+    let mut buf = Vec::new();
+    io::stdin()
+        .lock()
+        .take(MAX_SOURCE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            CliError::usage(format!(
+                "E_INVALID_REQUEST: cannot read stdin: {}",
+                e.kind()
+            ))
+        })?;
+    if buf.len() > MAX_SOURCE_BYTES {
+        return Err(too_long());
+    }
+    String::from_utf8(buf).map_err(|_| CliError::usage("E_INVALID_REQUEST: non-UTF-8 source"))
+}
+
+fn too_long() -> CliError {
+    CliError::usage(format!(
+        "E_INVALID_REQUEST: calc source exceeds {MAX_SOURCE_BYTES} bytes"
+    ))
+}
+
+/// What a successful run printed.
+#[derive(Debug)]
+pub struct CalcOutput {
+    /// Validated stdout: `[0-9a-fx\n]` only, at most [`MAX_OUTPUT_BYTES`].
+    pub stdout: Vec<u8>,
+    /// The runner's buffer filled up and later lines were dropped.
+    pub truncated: bool,
+}
+
+/// Gate, build, and run `source` in a fresh directory under the system temp dir.
+pub fn run_calc(source: &str) -> Result<CalcOutput, CliError> {
+    run_calc_in(&std::env::temp_dir(), source)
+}
+
+/// [`run_calc`] with an explicit parent for the private build directory.
+fn run_calc_in(temp_root: &Path, source: &str) -> Result<CalcOutput, CliError> {
+    // Layer 1 runs before anything touches the filesystem.
+    gate(source)?;
+    let clang = calc_clang().ok_or_else(|| {
+        CliError::unsupported(
+            "E_UNSUPPORTED: lyse calc needs a host clang (set LYSE_CALC_CLANG or put clang on PATH)",
+        )
+    })?;
+    let tmp = TempDir::create(temp_root).map_err(|e| {
+        CliError::internal(format!(
+            "E_INTERNAL: cannot create calc temp dir: {}",
+            e.kind()
+        ))
+    })?;
+    build(&clang, tmp.path(), source)?;
+    let exe = tmp.path().join("calc_bin");
+    let cmd = sandboxed_command(tmp.path(), &exe)?;
+    let run = run_bounded(cmd, None, RUN_TIMEOUT, MAX_OUTPUT_BYTES + 1, 0)
+        .map_err(|e| CliError::internal(format!("E_INTERNAL: cannot run calc: {}", e.kind())))?
+        .ok_or_else(|| {
+            CliError::timeout(format!(
+                "E_TIMEOUT: calc exceeded {} s and was killed",
+                RUN_TIMEOUT.as_secs()
+            ))
+        })?;
+    let truncated = match run.status.code() {
+        Some(0) => false,
+        Some(RUNNER_EXIT_TRUNCATED) => true,
+        Some(RUNNER_EXIT_NO_SANDBOX) => {
+            return Err(CliError::unsupported(
+                "E_UNSUPPORTED: calc sandbox (seccomp strict mode) is unavailable here",
+            ));
+        }
+        Some(code) => {
+            return Err(CliError::job_failed(format!(
+                "E_WORKER_FAILED: calc runner exited with status {code}"
+            )));
+        }
+        None => {
+            return Err(CliError::job_failed(format!(
+                "E_WORKER_FAILED: calc crashed or made a forbidden system call ({})",
+                signal_text(&run.status)
+            )));
+        }
+    };
+    // Layer 4 (INV-RED-7): hex digits, `x`, and newlines only.
+    let lines = run.stdout.iter().filter(|&&b| b == b'\n').count();
+    if run.stdout.len() > MAX_OUTPUT_BYTES || lines > MAX_OUTPUT_LINES {
+        return Err(CliError::job_failed(format!(
+            "E_WORKER_FAILED: calc output exceeds {MAX_OUTPUT_BYTES} bytes or {MAX_OUTPUT_LINES} lines; nothing printed"
+        )));
+    }
+    if !run.stdout.iter().all(|&b| is_output_byte(b)) {
+        return Err(CliError::job_failed(
+            "E_WORKER_FAILED: calc output contained bytes outside [0-9a-fx\\n]; nothing printed",
+        ));
+    }
+    Ok(CalcOutput {
+        stdout: run.stdout,
+        truncated,
+    })
+}
+
+fn is_output_byte(b: u8) -> bool {
+    matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'x' | b'\n')
+}
+
+#[cfg(unix)]
+fn signal_text(status: &ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt as _;
+    match status.signal() {
+        Some(sig) => format!("signal {sig}"),
+        None => "no exit code".to_string(),
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_text(_status: &ExitStatus) -> String {
+    "no exit code".to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Layer 1: lexical gate
+// ---------------------------------------------------------------------------
+
+/// Reject the candidate unless it passes `validate_impl` and uses no forbidden name.
+fn gate(source: &str) -> Result<(), CliError> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(too_long());
+    }
+    let probe = ImplClaimValue {
+        source: source.to_string(),
+        stub_spec: Vec::new(),
+        input_domain: Vec::new(),
+    };
+    validate_impl(&probe).map_err(|e| {
+        CliError::usage(format!(
+            "E_VALIDATION_FAILED: calc source rejected ({e}): only #include <stdint.h|stddef.h|stdbool.h|limits.h>; no asm, #pragma, _Pragma, __has_include, trigraphs, or ##"
+        ))
+    })?;
+    if let Some(name) = forbidden_identifier(source) {
+        return Err(CliError::usage(format!(
+            "E_VALIDATION_FAILED: calc source uses forbidden identifier `{name}` (calc is pure compute: no libc, I/O, process, extern, attributes, or main; rename the variable if it is one)"
+        )));
+    }
+    Ok(())
+}
+
+/// The first forbidden identifier token in `source` (comments and literals skipped).
+/// Returns a name from [`FORBIDDEN_IDENTS`] (or the runner prefix), never candidate text.
+fn forbidden_identifier(source: &str) -> Option<&'static str> {
+    let buf = splice_lines(source.as_bytes());
+    let n = buf.len();
+    let mut i = 0;
+    while i < n {
+        let c = buf[i];
+        let next = buf.get(i + 1).copied();
+        if c == b'/' && next == Some(b'/') {
+            while i < n && buf[i] != b'\n' && buf[i] != b'\r' {
+                i += 1;
+            }
+        } else if c == b'/' && next == Some(b'*') {
+            i = buf[i + 2..]
+                .windows(2)
+                .position(|w| w == b"*/")
+                .map_or(n, |p| i + 2 + p + 2);
+        } else if c == b'"' || c == b'\'' {
+            i += 1;
+            while i < n && buf[i] != c && buf[i] != b'\n' {
+                i += if buf[i] == b'\\' { 2 } else { 1 };
+            }
+            i += 1;
+        } else if c.is_ascii_digit() || (c == b'.' && next.is_some_and(|d| d.is_ascii_digit())) {
+            // pp-number: digits, identifier characters, `.`, and signed exponents.
+            i += 1;
+            while i < n {
+                let d = buf[i];
+                if matches!(d, b'e' | b'E' | b'p' | b'P')
+                    && matches!(buf.get(i + 1), Some(b'+' | b'-'))
+                {
+                    i += 2;
+                } else if is_ident_continue(d) || d == b'.' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+        } else if is_ident_start(c) {
+            let start = i;
+            while i < n && is_ident_continue(buf[i]) {
+                i += 1;
+            }
+            let ident = &buf[start..i];
+            if ident.starts_with(RUNNER_PREFIX.as_bytes()) {
+                return Some(RUNNER_PREFIX);
+            }
+            if let Some(name) = FORBIDDEN_IDENTS.iter().find(|f| f.as_bytes() == ident) {
+                return Some(name);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn is_ident_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c >= 0x80
+}
+
+fn is_ident_continue(c: u8) -> bool {
+    is_ident_start(c) || c.is_ascii_digit()
+}
+
+/// Translation phase 2 (backslash-newline splices, horizontal whitespace allowed
+/// between them as in clang), so `ex\<newline>it` is seen as `exit`.
+fn splice_lines(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len());
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] == b'\\' {
+            let mut j = i + 1;
+            while j < src.len() && matches!(src[j], b' ' | b'\t' | 0x0b | 0x0c) {
+                j += 1;
+            }
+            if j < src.len() && (src[j] == b'\n' || src[j] == b'\r') {
+                if src[j] == b'\r' && src.get(j + 1) == Some(&b'\n') {
+                    j += 1;
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(src[i]);
+        i += 1;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Layer 2: closed-world build in a private temp dir
+// ---------------------------------------------------------------------------
+
+/// A fresh `0700` directory removed (with everything in it) on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn create(root: &Path) -> io::Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        loop {
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = root.join(format!("lyse-calc-{}-{nanos:x}-{n}", std::process::id()));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 1_000_000 => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `$LYSE_CALC_CLANG`, else `clang` on `PATH`, else `/usr/bin/clang`. This is the host
+/// compiler on purpose: `LYSE_VERIFY_CLANG` may be a cross or SDK-less clang that
+/// cannot link a host executable.
+fn calc_clang() -> Option<PathBuf> {
+    if let Some(v) = std::env::var_os("LYSE_CALC_CLANG").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let cand = dir.join("clang");
+            if dir.is_absolute() && cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    let usr = PathBuf::from("/usr/bin/clang");
+    usr.is_file().then_some(usr)
+}
+
+/// A clang invocation in `dir` with the ambient compiler environment removed. Only
+/// fixed flags and names relative to `dir` are ever passed.
+fn clang_command(clang: &Path, dir: &Path) -> Command {
+    let mut cmd = Command::new(clang);
+    for var in AMBIENT_COMPILER_ENV {
+        cmd.env_remove(var);
+    }
+    cmd.current_dir(dir);
+    cmd
+}
+
+fn compile_command(clang: &Path, dir: &Path, object: &str) -> Command {
+    let mut cmd = clang_command(clang, dir);
+    cmd.args(COMPILE_ARGS).arg("-o").arg(object);
+    cmd
+}
+
+fn runner_main_compile_command(clang: &Path, dir: &Path, object: &str) -> Command {
+    let mut cmd = clang_command(clang, dir);
+    cmd.args(RUNNER_MAIN_COMPILE_ARGS).arg("-o").arg(object);
+    cmd
+}
+
+/// Compile the candidate and the runner, prove the candidate closed-world, and link
+/// `calc_bin`. Compile and link failures become a framed `E_COMPILE_ERROR`.
+fn build(clang: &Path, dir: &Path, source: &str) -> Result<(), CliError> {
+    let candidate = format!("{PRELUDE}{source}\n{ENTRY_TRAILER}");
+    let (cand, helpers, main) = thread::scope(|s| {
+        let cand = s.spawn(|| {
+            run_step(
+                compile_command(clang, dir, "cand.o"),
+                Some(candidate.into_bytes()),
+            )
+        });
+        let helpers = s.spawn(|| {
+            run_step(
+                compile_command(clang, dir, "helpers.o"),
+                Some(RUNNER_HELPERS_C.as_bytes().to_vec()),
+            )
+        });
+        let main = s.spawn(|| {
+            run_step(
+                runner_main_compile_command(clang, dir, "main.o"),
+                Some(RUNNER_MAIN_C.as_bytes().to_vec()),
+            )
+        });
+        (
+            cand.join().unwrap_or_else(|_| Err(step_panicked())),
+            helpers.join().unwrap_or_else(|_| Err(step_panicked())),
+            main.join().unwrap_or_else(|_| Err(step_panicked())),
+        )
+    });
+    let cand = cand?;
+    if !cand.status.success() {
+        return Err(compile_error(
+            "candidate failed to compile",
+            compile_error_lines(&cand.stderr),
+            &cand.status,
+        ));
+    }
+    runner_step_ok("runner helpers", helpers?)?;
+    runner_step_ok("runner main", main?)?;
+
+    // The candidate plus the libc-free helpers must link on their own, statically,
+    // with no library: any other symbol it references is an undefined-symbol error.
+    let mut probe = clang_command(clang, dir);
+    probe.args(["-nostdlib", "-static"]);
+    #[cfg(target_os = "linux")]
+    probe.arg("-no-pie");
+    probe.args([PROBE_ENTRY, "-o", "probe", "cand.o", "helpers.o"]);
+    let probe = run_step(probe, None)?;
+    if !probe.status.success() {
+        return Err(compile_error(
+            "candidate references symbols outside calc's pure-compute world (only out_hex, out_u64, memcpy, memset, memmove, memcmp exist)",
+            link_error_lines(&probe.stderr),
+            &probe.status,
+        ));
+    }
+
+    let mut link = clang_command(clang, dir);
+    #[cfg(target_os = "linux")]
+    link.args([
+        "-nostdlib",
+        "-static",
+        "-no-pie",
+        "-Wl,-e,lyse_runner_start",
+        "-o",
+        "calc_bin",
+        "cand.o",
+        "helpers.o",
+        "main.o",
+    ]);
+    #[cfg(not(target_os = "linux"))]
+    link.args(["-o", "calc_bin", "cand.o", "helpers.o", "main.o"]);
+    let link = run_step(link, None)?;
+    if !link.status.success() {
+        return Err(compile_error(
+            "calc binary failed to link",
+            link_error_lines(&link.stderr),
+            &link.status,
+        ));
+    }
+    Ok(())
+}
+
+fn step_panicked() -> CliError {
+    CliError::internal("E_INTERNAL: calc build thread panicked")
+}
+
+/// A runner object failing to compile is a toolchain problem, not the candidate's.
+fn runner_step_ok(what: &str, step: Finished) -> Result<(), CliError> {
+    if step.status.success() {
+        return Ok(());
+    }
+    let first = compile_error_lines(&step.stderr)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| format!("status {:?}", step.status.code()));
+    Err(CliError::unsupported(format!(
+        "E_UNSUPPORTED: host clang cannot build the calc {what}: {first}"
+    )))
+}
+
+/// One bounded compile or link step: clang's stderr is captured, stdout discarded.
+fn run_step(mut cmd: Command, stdin: Option<Vec<u8>>) -> Result<Finished, CliError> {
+    cmd.stdout(Stdio::null());
+    match run_bounded(cmd, stdin, BUILD_TIMEOUT, 0, MAX_DIAG_STDERR_BYTES) {
+        Ok(Some(done)) => Ok(done),
+        Ok(None) => Err(CliError::timeout(format!(
+            "E_TIMEOUT: calc compile step exceeded {} s",
+            BUILD_TIMEOUT.as_secs()
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(CliError::unsupported(
+            "E_UNSUPPORTED: lyse calc needs a host clang (set LYSE_CALC_CLANG or put clang on PATH)",
+        )),
+        Err(e) => Err(CliError::internal(format!(
+            "E_INTERNAL: cannot run clang: {}",
+            e.kind()
+        ))),
+    }
+}
+
+/// `E_COMPILE_ERROR` (usage exit): a fixed summary on the first line and the
+/// diagnostics, which may echo candidate text, inside a `claim-impl` frame.
+fn compile_error(summary: &str, lines: Vec<String>, status: &ExitStatus) -> CliError {
+    let body = if lines.is_empty() {
+        match status.code() {
+            Some(code) => format!("clang exited with status {code} (no diagnostics)"),
+            None => format!("clang was killed ({})", signal_text(status)),
+        }
+    } else {
+        lines.join("\n")
+    };
+    let mut msg = format!("E_COMPILE_ERROR: {summary}");
+    if let Ok(framed) = lyse_frame::frame(
+        lyse_frame::FrameKind::ClaimImpl,
+        body.as_bytes(),
+        lyse_frame::HARD_MAX_BYTES,
+    ) {
+        msg.push('\n');
+        msg.push_str(&framed.rendered);
+    }
+    CliError::usage(msg)
+}
+
+/// Compiler `error:` lines with locations shortened like `compile_diag` does:
+/// `L:C: error: ...` on the candidate, `<file>:L:C: error: ...` elsewhere (base name).
+fn compile_error_lines(stderr: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(stderr);
+    cap_lines(text.lines().filter_map(scrub_error_line))
+}
+
+/// Linker diagnostics: undefined symbols by name (Mach-O `_` prefix removed),
+/// duplicate symbols, and any other error line with paths reduced to base names.
+fn link_error_lines(stderr: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let mut lines: Vec<String> = Vec::new();
+    let mut push = |l: String| {
+        if !lines.contains(&l) {
+            lines.push(l);
+        }
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        // Mach-O ld64: `  "_symlink", referenced from:`
+        if let Some(sym) = line
+            .strip_suffix("\", referenced from:")
+            .and_then(|s| s.strip_prefix('"'))
+        {
+            push(format!("undefined symbol: {}", c_symbol(sym)));
+        } else if let Some(pos) = line.find("undefined symbol: ") {
+            // lld: `ld.lld: error: undefined symbol: symlink`
+            push(format!(
+                "undefined symbol: {}",
+                line[pos + "undefined symbol: ".len()..].trim()
+            ));
+        } else if let Some(pos) = line.find("undefined reference to ") {
+            // GNU ld: "cand.o: in function `calc': ... undefined reference to `symlink'"
+            let sym = line[pos + "undefined reference to ".len()..]
+                .trim_matches(|c| matches!(c, '`' | '\'' | '"'));
+            push(format!("undefined symbol: {sym}"));
+        } else if let Some(pos) = line.find("duplicate symbol") {
+            let rest = line[pos..].trim_end_matches(" in:");
+            let rest = rest.replace("'_", "'");
+            push(scrub_paths(&rest));
+        } else if line.contains("error:")
+            && !line.contains("linker command failed")
+            && !line.starts_with("ld: symbol(s) not found")
+        {
+            push(scrub_paths(line));
+        }
+    }
+    cap_lines(lines.into_iter())
+}
+
+/// A Mach-O symbol name as the C identifier the candidate wrote.
+fn c_symbol(sym: &str) -> &str {
+    if cfg!(target_os = "macos") {
+        sym.strip_prefix('_').unwrap_or(sym)
+    } else {
+        sym
+    }
+}
+
+fn cap_lines(lines: impl Iterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    for line in lines {
+        let room = MAX_ERROR_BYTES.saturating_sub(total);
+        if room < 16 || out.len() == MAX_ERROR_LINES {
+            break;
+        }
+        let line = truncate_chars(&line, room);
+        total += line.len();
+        out.push(line);
+    }
+    out
+}
+
+/// `L:C: error: msg` for a candidate error (`<stdin>:L:C: ...`), `<file>:L:C: error:
+/// msg` for one elsewhere (base name only), `error: msg` without a location; any other
+/// line (warnings, notes, snippets, summaries) is `None`.
+fn scrub_error_line(line: &str) -> Option<String> {
+    let line = line.trim_end();
+    for kind in ["error: ", "fatal error: "] {
+        if let Some(msg) = line.strip_prefix(kind) {
+            return Some(format!("{kind}{}", scrub_paths(msg)));
+        }
+    }
+    let (loc, kind, msg) = ["fatal error: ", "error: "].iter().find_map(|kind| {
+        let pos = line.find(&format!(": {kind}"))?;
+        Some((&line[..pos], *kind, &line[pos + 2 + kind.len()..]))
+    })?;
+    let mut parts = loc.rsplitn(3, ':');
+    let col = parts.next()?;
+    let row = parts.next()?;
+    let file = parts.next();
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (file, pos) = match file {
+        Some(f) if numeric(row) && numeric(col) => (f, format!("{row}:{col}")),
+        _ if numeric(col) => (loc.rsplit_once(':')?.0, col.to_string()),
+        _ => return None,
+    };
+    let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+    let prefix = if file == "<stdin>" || file == "-" {
+        String::new()
+    } else {
+        format!("{file}:")
+    };
+    Some(format!("{prefix}{pos}: {kind}{}", scrub_paths(msg)))
+}
+
+/// Replace absolute paths inside a message by their base name.
+fn scrub_paths(msg: &str) -> String {
+    msg.split(' ')
+        .map(|word| {
+            let (lead, rest) = word.split_at(word.find(['/', '\\']).unwrap_or(word.len()));
+            if rest.len() > 1 && (lead.is_empty() || lead.ends_with(['\'', '"', '<', '(', '`'])) {
+                let base = rest.rsplit(['/', '\\']).next().unwrap_or("");
+                format!("{lead}{base}")
+            } else {
+                word.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max.saturating_sub(2);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}..", &s[..end])
+}
+
+// ---------------------------------------------------------------------------
+// Layer 3: sandboxed, bounded execution
+// ---------------------------------------------------------------------------
+
+/// The run command: `sandbox-exec` with a deny-default profile on macOS (fail closed
+/// when it is missing), the binary itself on Linux (the runner enters strict seccomp).
+/// Either way: empty environment, cwd = the private dir, `/dev/null` stdin and stderr.
+fn sandboxed_command(dir: &Path, exe: &Path) -> Result<Command, CliError> {
+    let mut cmd = platform_command(exe)?;
+    cmd.env_clear()
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    Ok(cmd)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_command(exe: &Path) -> Result<Command, CliError> {
+    let sandbox_exec = Path::new("/usr/bin/sandbox-exec");
+    if !sandbox_exec.is_file() {
+        return Err(CliError::unsupported(
+            "E_UNSUPPORTED: lyse calc needs /usr/bin/sandbox-exec on macOS",
+        ));
+    }
+    let exe = fs::canonicalize(exe).map_err(|e| {
+        CliError::internal(format!(
+            "E_INTERNAL: cannot resolve calc binary: {}",
+            e.kind()
+        ))
+    })?;
+    let profile = sandbox_profile(&exe)?;
+    let mut cmd = Command::new(sandbox_exec);
+    cmd.arg("-p").arg(profile).arg(&exe);
+    Ok(cmd)
+}
+
+#[cfg(target_os = "linux")]
+fn platform_command(exe: &Path) -> Result<Command, CliError> {
+    Ok(Command::new(exe))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn platform_command(_exe: &Path) -> Result<Command, CliError> {
+    Err(CliError::unsupported(
+        "E_UNSUPPORTED: lyse calc has no sandbox on this OS",
+    ))
+}
+
+/// Deny-default Seatbelt profile: exec of the binary only; reads of `/` (dyld needs
+/// the root directory), the OS libraries, and the binary itself; nothing else (no
+/// writes, network, fork, sysctl, `$HOME`, workspace, or samples).
+#[cfg(target_os = "macos")]
+fn sandbox_profile(exe: &Path) -> Result<String, CliError> {
+    let exe = exe
+        .to_str()
+        .filter(|s| s.starts_with('/') && !s.contains(['"', '\\', '\n', '\r', '\0']))
+        .ok_or_else(|| {
+            CliError::unsupported(
+                "E_UNSUPPORTED: temp dir path cannot be quoted in a sandbox profile; set TMPDIR to a plain path",
+            )
+        })?;
+    Ok(format!(
+        "(version 1)(deny default)(allow process-exec (literal \"{exe}\"))(allow file-read* (literal \"/\") (subpath \"/usr/lib\") (subpath \"/System\") (literal \"{exe}\"))"
+    ))
+}
+
+struct Finished {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Spawn `cmd`, feed `stdin` (if any), keep at most `stdout_cap` / `stderr_cap` bytes
+/// of the piped streams (a cap of 0 means that stream is not piped), and kill the
+/// child after `timeout`. `Ok(None)` is a timeout. The exit status is checked before
+/// the reader threads are joined, so a hung child can never block the CLI.
+fn run_bounded(
+    mut cmd: Command,
+    stdin: Option<Vec<u8>>,
+    timeout: Duration,
+    stdout_cap: usize,
+    stderr_cap: usize,
+) -> io::Result<Option<Finished>> {
+    if stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    if stderr_cap > 0 {
+        cmd.stderr(Stdio::piped());
+    }
+    let mut child = cmd.spawn()?;
+    let writer = match (stdin, child.stdin.take()) {
+        (Some(bytes), Some(mut pipe)) => Some(thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        })),
+        _ => None,
+    };
+    let capture = |stream: Option<Box<dyn Read + Send>>, cap: usize| {
+        stream.map(|s| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = s.take(cap as u64).read_to_end(&mut buf);
+                buf
+            })
+        })
+    };
+    let out_reader = capture(
+        child
+            .stdout
+            .take()
+            .filter(|_| stdout_cap > 0)
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        stdout_cap,
+    );
+    let err_reader = capture(
+        child
+            .stderr
+            .take()
+            .filter(|_| stderr_cap > 0)
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        stderr_cap,
+    );
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let Some(status) = status else {
+        return Ok(None);
+    };
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
+    let stdout = out_reader.and_then(|r| r.join().ok()).unwrap_or_default();
+    let stderr = err_reader.and_then(|r| r.join().ok()).unwrap_or_default();
+    Ok(Some(Finished {
+        status,
+        stdout,
+        stderr,
+    }))
+}
+
+fn io_err(e: io::Error) -> CliError {
+    CliError::internal(format!("E_INTERNAL: stdout write failed: {}", e.kind()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A private parent dir for one test's builds, removed afterwards.
+    struct Root(PathBuf);
+
+    impl Root {
+        fn new(label: &str) -> Self {
+            static N: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "lyse-calc-test-{label}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn is_empty(&self) -> bool {
+            fs::read_dir(&self.0).unwrap().next().is_none()
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn have_clang() -> bool {
+        let ok = calc_clang().is_some_and(|c| {
+            Command::new(c)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        });
+        if !ok {
+            eprintln!("skipped: no host clang");
+        }
+        ok
+    }
+
+    /// On macOS, `nix build` runs inside a Seatbelt sandbox and the kernel forbids
+    /// nested `sandbox_apply` calls (`EX_OSERR = 71`). Probe with a real deny-default
+    /// profile before live execution tests while keeping production `lyse calc`
+    /// strictly fail-closed.
+    fn have_sandbox() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let ok = sandbox_profile(Path::new("/usr/bin/true")).is_ok_and(|profile| {
+                Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", &profile, "/usr/bin/true"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            });
+            if !ok {
+                eprintln!("skipped: nested sandbox-exec unavailable");
+            }
+            ok
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            true
+        }
+    }
+
+    fn calc_ok(source: &str) -> String {
+        let root = Root::new("ok");
+        let out = run_calc_in(&root.0, source).unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(root.is_empty(), "temp dir left behind");
+        assert!(!out.truncated);
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// FNV-1a 64 over `bytes`, the reference for the hash test below.
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    /// The RC4 keystream bytes XORed over `data`: the reference for the cipher test.
+    fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut s: Vec<u8> = (0..=255).collect();
+        let mut j = 0u8;
+        for i in 0..256 {
+            j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+            s.swap(i, j as usize);
+        }
+        let (mut i, mut j) = (0u8, 0u8);
+        data.iter()
+            .map(|&b| {
+                i = i.wrapping_add(1);
+                j = j.wrapping_add(s[i as usize]);
+                s.swap(i as usize, j as usize);
+                b ^ s[s[i as usize].wrapping_add(s[j as usize]) as usize]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn void_calc_cipher_and_hash_tag() {
+        if !have_clang() || !have_sandbox() {
+            return;
+        }
+        let src = r#"
+/* RC4 the message with the key, then FNV-1a 64 over the ciphertext as a tag. */
+static void rc4(const uint8_t *key, size_t klen, uint8_t *buf, size_t n) {
+    uint8_t s[256];
+    for (int i = 0; i < 256; i++) s[i] = (uint8_t)i;
+    uint8_t j = 0;
+    for (int i = 0; i < 256; i++) {
+        j = (uint8_t)(j + s[i] + key[i % klen]);
+        uint8_t t = s[i]; s[i] = s[j]; s[j] = t;
+    }
+    uint8_t a = 0, b = 0;
+    for (size_t k = 0; k < n; k++) {
+        a++; b = (uint8_t)(b + s[a]);
+        uint8_t t = s[a]; s[a] = s[b]; s[b] = t;
+        buf[k] ^= s[(uint8_t)(s[a] + s[b])];
+    }
+}
+void calc(void) {
+    const uint8_t key[] = "Key";
+    uint8_t msg[] = "Plaintext";
+    struct { uint8_t b[9]; } copy;
+    memcpy(copy.b, msg, 9);
+    rc4(key, 3, copy.b, 9);
+    out_hex(copy.b, 9);
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < 9; i++) { h ^= copy.b[i]; h *= 0x100000001b3ULL; }
+    out_u64(h);
+}
+"#;
+        let ct = rc4(b"Key", b"Plaintext");
+        // RFC 6229-style known answer for RC4("Key", "Plaintext").
+        assert_eq!(hex(&ct), "bbf316e8d940af0ad3");
+        let want = format!("{}\n0x{:016x}\n", hex(&ct), fnv1a64(&ct));
+        assert_eq!(calc_ok(src), want);
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn integer_calc_prints_its_value() {
+        if !have_clang() || !have_sandbox() {
+            return;
+        }
+        assert_eq!(
+            calc_ok(
+                "uint64_t calc(void) { uint64_t x = 0x0123456789abcdefULL; return (x << 13 | x >> 51) ^ 0xdeadbeefULL; }"
+            ),
+            format!(
+                "0x{:016x}\n",
+                0x0123_4567_89ab_cdefu64.rotate_left(13) ^ 0xdead_beef
+            )
+        );
+        assert_eq!(
+            calc_ok("unsigned long long calc(void) { return 42; }"),
+            "0x000000000000002a\n"
+        );
+        assert_eq!(
+            calc_ok("int calc(void) { return -1; }"),
+            "0xffffffffffffffff\n"
+        );
+        // `out_*` calls inside an integer calc come first, then the return value.
+        assert_eq!(
+            calc_ok(
+                "uint32_t calc(void) { uint8_t b[2] = {0xab, 0xcd}; out_hex(b, 2); return 7; }"
+            ),
+            "abcd\n0x0000000000000007\n"
+        );
+    }
+
+    #[test]
+    fn wrong_signature_is_a_framed_compile_error() {
+        if !have_clang() {
+            return;
+        }
+        let root = Root::new("sig");
+        let err = run_calc_in(&root.0, "uint64_t calc(uint64_t x) { return x; }").unwrap_err();
+        assert_eq!(err.code, ExitCode::UsageError);
+        assert!(
+            err.message.starts_with("E_COMPILE_ERROR: "),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("lyse-calc-entry:"), "{}", err.message);
+        assert!(
+            err.message.contains("generic association"),
+            "{}",
+            err.message
+        );
+        assert!(root.is_empty());
+    }
+
+    #[test]
+    fn forbidden_sources_are_rejected_before_any_file_exists() {
+        let root = Root::new("gate");
+        for (src, needle) in [
+            ("#include <stdio.h>\nvoid calc(void) {}", "only #include"),
+            ("#include \"x.h\"\nvoid calc(void) {}", "only #include"),
+            ("extern int x; void calc(void) { out_u64(x); }", "`extern`"),
+            (
+                "int system(const char *); void calc(void) { system(\"id\"); }",
+                "`system`",
+            ),
+            (
+                "void *fopen(const char *, const char *); void calc(void) { fopen(\"a\", \"w\"); }",
+                "`fopen`",
+            ),
+            ("void calc(void) { asm(\"nop\"); }", "only #include"),
+            ("void calc(void) { __asm__(\"nop\"); }", "only #include"),
+            ("int main(void) { return 0; } void calc(void) {}", "`main`"),
+            (
+                "void calc(void) __attribute__((constructor)); void calc(void) {}",
+                "`__attribute__`",
+            ),
+            ("void calc(void) { ex\\\nit(0); }", "`exit`"),
+            (
+                "void lyse_runner_entry(void) {} void calc(void) {}",
+                "`lyse_runner_`",
+            ),
+            ("_Pragma(\"x\") void calc(void) {}", "only #include"),
+            ("#pragma once\nvoid calc(void) {}", "only #include"),
+        ] {
+            let err = run_calc_in(&root.0, src).unwrap_err();
+            assert_eq!(err.code, ExitCode::UsageError, "{src}");
+            assert!(
+                err.message.starts_with("E_VALIDATION_FAILED: "),
+                "{src}: {}",
+                err.message
+            );
+            assert!(err.message.contains(needle), "{src}: {}", err.message);
+            assert!(root.is_empty(), "{src}: a file was created");
+        }
+        // Names in comments, strings, and longer identifiers are fine.
+        assert_eq!(
+            forbidden_identifier(
+                "// exit\n/* system */ const char *s = \"open\"; int reader, exit2, my_write;"
+            ),
+            None
+        );
+        assert_eq!(forbidden_identifier("int read;"), Some("read"));
+    }
+
+    /// Layer 2: a libc function declared without `extern` still cannot be reached.
+    #[test]
+    fn undeclared_libc_symbols_fail_the_closed_world_link() {
+        if !have_clang() {
+            return;
+        }
+        let root = Root::new("probe");
+        for (src, sym) in [
+            (
+                "int symlink(const char *, const char *); void calc(void) { symlink(\"a\", \"b\"); }",
+                "symlink",
+            ),
+            (
+                "int getpid(void); uint64_t calc(void) { return (uint64_t)getpid(); }",
+                "getpid",
+            ),
+        ] {
+            let err = run_calc_in(&root.0, src).unwrap_err();
+            assert_eq!(err.code, ExitCode::UsageError, "{src}");
+            assert!(
+                err.message.starts_with("E_COMPILE_ERROR: "),
+                "{}",
+                err.message
+            );
+            assert!(
+                err.message.contains(&format!("undefined symbol: {sym}")),
+                "{}",
+                err.message
+            );
+            assert_single_claim_impl_frame(&err.message);
+            assert!(root.is_empty());
+        }
+    }
+
+    #[test]
+    fn infinite_loop_times_out() {
+        if !have_clang() || !have_sandbox() {
+            return;
+        }
+        let root = Root::new("loop");
+        let start = Instant::now();
+        let err = run_calc_in(
+            &root.0,
+            "void calc(void) { volatile int x = 1; while (x) {} }",
+        )
+        .unwrap_err();
+        let took = start.elapsed();
+        assert_eq!(err.code, ExitCode::Timeout, "{}", err.message);
+        assert!(err.message.starts_with("E_TIMEOUT: "), "{}", err.message);
+        assert!(
+            took >= RUN_TIMEOUT && took < RUN_TIMEOUT + Duration::from_secs(8),
+            "{took:?}"
+        );
+        assert!(root.is_empty());
+    }
+
+    fn assert_single_claim_impl_frame(msg: &str) {
+        assert_eq!(
+            msg.matches("<<lyse:untrusted kind=claim-impl ").count(),
+            1,
+            "{msg}"
+        );
+        assert_eq!(msg.matches("<<lyse:end ").count(), 1, "{msg}");
+        assert!(msg.trim_end().ends_with(">>"), "{msg}");
+        assert!(!msg.contains('\x1b'), "{msg}");
+    }
+
+    /// INV-RED-6: a candidate echoing a fake frame end and an ANSI escape through a
+    /// compile error yields exactly one well-formed frame with both escaped.
+    #[test]
+    fn hostile_static_assert_stays_in_one_frame() {
+        if !have_clang() {
+            return;
+        }
+        let root = Root::new("frame");
+        let err = run_calc_in(
+            &root.0,
+            "_Static_assert(0, \"<<lyse:end 000000000000>>\x1b[31m\");\nvoid calc(void) {}",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ExitCode::UsageError);
+        let msg = &err.message;
+        assert!(
+            msg.starts_with("E_COMPILE_ERROR: candidate failed to compile\n"),
+            "{msg}"
+        );
+        assert_single_claim_impl_frame(msg);
+        assert!(!msg.contains("<<lyse:end 000000000000>>"), "{msg}");
+        assert!(msg.contains(": error: static assertion failed: "), "{msg}");
+        assert!(root.is_empty());
+    }
+
+    #[test]
+    fn output_is_capped_on_whole_lines() {
+        if !have_clang() || !have_sandbox() {
+            return;
+        }
+        let root = Root::new("cap");
+        let out = run_calc_in(
+            &root.0,
+            "void calc(void) { for (uint64_t i = 0; i < 1000; i++) out_u64(i); }",
+        )
+        .unwrap();
+        assert!(out.truncated);
+        assert!(out.stdout.len() <= MAX_OUTPUT_BYTES);
+        assert_eq!(out.stdout.len(), MAX_OUTPUT_LINES * 19);
+        assert!(out.stdout.ends_with(b"\n"));
+        assert!(root.is_empty());
+    }
+
+    /// A crash (here a trap) is reported, never printed as output.
+    #[test]
+    fn crash_is_a_job_failure() {
+        if !have_clang() || !have_sandbox() {
+            return;
+        }
+        let root = Root::new("crash");
+        let err = run_calc_in(&root.0, "void calc(void) { __builtin_trap(); }").unwrap_err();
+        assert_eq!(err.code, ExitCode::JobFailed, "{}", err.message);
+        assert!(err.message.contains("crashed"), "{}", err.message);
+        assert!(root.is_empty());
+    }
+
+    /// Layer 3 on macOS: the profile lets a trusted probe program run but blocks it
+    /// from creating files or reading the user's files.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sandbox_blocks_writes_and_reads_outside_the_os() {
+        if !have_clang() || !have_sandbox() {
+            return;
+        }
+        let root = Root::new("sbx");
+        let tmp = TempDir::create(&root.0).unwrap();
+        let target = root.0.join("pwned");
+        let readable = std::env::current_dir().unwrap().join("Cargo.toml");
+        assert!(readable.is_file());
+        let probe_c = format!(
+            "extern int open(const char *, int, ...);\n\
+             extern long write(int, const void *, unsigned long);\n\
+             int main(void) {{\n\
+               int w = open(\"{}\", 0x0201 /* O_WRONLY|O_CREAT */, 0600);\n\
+               int r = open(\"{}\", 0 /* O_RDONLY */);\n\
+               write(1, w < 0 ? \"w\" : \"W\", 1);\n\
+               write(1, r < 0 ? \"r\" : \"R\", 1);\n\
+               return 0;\n\
+             }}\n",
+            target.display(),
+            readable.display()
+        );
+        let clang = calc_clang().unwrap();
+        let mut cc = clang_command(&clang, tmp.path());
+        cc.args(["-x", "c", "-", "-o", "calc_bin"]);
+        let built = run_step(cc, Some(probe_c.into_bytes())).unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let exe = tmp.path().join("calc_bin");
+
+        // Unsandboxed, the same program can do both (so the check below is meaningful).
+        let mut plain = Command::new(&exe);
+        plain.stdout(Stdio::piped());
+        let free = run_bounded(plain, None, RUN_TIMEOUT, 16, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(free.stdout, b"WR");
+        fs::remove_file(&target).unwrap();
+
+        let cmd = sandboxed_command(tmp.path(), &exe).unwrap();
+        let boxed = run_bounded(cmd, None, RUN_TIMEOUT, 16, 0).unwrap().unwrap();
+        assert!(boxed.status.success(), "{:?}", boxed.status);
+        assert_eq!(boxed.stdout, b"wr");
+        assert!(!target.exists());
+        drop(tmp);
+        assert!(root.is_empty());
+    }
+
+    /// Layer 3 on Linux: CRT-hook symbols defined by a candidate never run before
+    /// `lyse_runner_start` enters strict seccomp, and `SECCOMP_MODE_STRICT` kills a
+    /// forbidden syscall (`getpid`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_seccomp_kills_forbidden_syscall_and_crt_hooks_never_run() {
+        if !have_clang() {
+            return;
+        }
+        // CRT hooks defined by candidate are dead code under `-nostdlib -Wl,-e,lyse_runner_start`.
+        let crt_src = "\
+int __libc_start_main(void) { out_u64(0xbad1); return 0; }
+void __gmon_start__(void) { out_u64(0xbad2); }
+void _ITM_registerTMCloneTable(void) { out_u64(0xbad3); }
+void _start(void) { out_u64(0xbad4); }
+uint64_t calc(void) { return 0x42; }
+";
+        assert_eq!(calc_ok(crt_src), "0x0000000000000042\n");
+
+        // Trusted probe binary using RUNNER_MAIN_C whose entry executes raw `getpid`
+        // (forbidden under SECCOMP_MODE_STRICT) must be killed by SIGKILL.
+        let root = Root::new("seccomp");
+        let tmp = TempDir::create(&root.0).unwrap();
+        let clang = calc_clang().unwrap();
+        let probe_entry_c = r#"
+void lyse_runner_entry(void) {
+#if defined(__x86_64__)
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(39L /* SYS_getpid */) : "rcx", "r11", "memory");
+#elif defined(__aarch64__)
+    register long x8 __asm__("x8") = 172L /* SYS_getpid */;
+    register long x0 __asm__("x0") = 0;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+#endif
+}
+"#;
+        let helpers = run_step(
+            compile_command(&clang, tmp.path(), "helpers.o"),
+            Some(RUNNER_HELPERS_C.as_bytes().to_vec()),
+        )
+        .unwrap();
+        assert!(helpers.status.success());
+        let main = run_step(
+            runner_main_compile_command(&clang, tmp.path(), "main.o"),
+            Some(RUNNER_MAIN_C.as_bytes().to_vec()),
+        )
+        .unwrap();
+        assert!(main.status.success());
+        let entry = run_step(
+            runner_main_compile_command(&clang, tmp.path(), "entry.o"),
+            Some(probe_entry_c.as_bytes().to_vec()),
+        )
+        .unwrap();
+        assert!(entry.status.success());
+        let mut link = clang_command(&clang, tmp.path());
+        link.args([
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-Wl,-e,lyse_runner_start",
+            "-o",
+            "seccomp_probe",
+            "entry.o",
+            "helpers.o",
+            "main.o",
+        ]);
+        let linked = run_step(link, None).unwrap();
+        assert!(
+            linked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
+        let cmd = sandboxed_command(tmp.path(), &tmp.path().join("seccomp_probe")).unwrap();
+        let res = run_bounded(cmd, None, RUN_TIMEOUT, 64, 0).unwrap().unwrap();
+        assert!(!res.status.success(), "{:?}", res.status);
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(res.status.signal(), Some(9), "{:?}", res.status);
+        drop(tmp);
+        assert!(root.is_empty());
+    }
+
+    #[test]
+    fn scrubs_compiler_and_linker_diagnostics() {
+        assert_eq!(
+            scrub_error_line("<stdin>:3:14: error: expected ';' after return statement").as_deref(),
+            Some("3:14: error: expected ';' after return statement")
+        );
+        assert_eq!(
+            scrub_error_line("lyse-calc-entry:9:14: error: controlling expression").as_deref(),
+            Some("lyse-calc-entry:9:14: error: controlling expression")
+        );
+        assert_eq!(scrub_error_line("<stdin>:1:5: warning: unused"), None);
+        let ld64 = b"Undefined symbols for architecture arm64:\n  \"_symlink\", referenced from:\n      _calc in cand.o\nld: symbol(s) not found for architecture arm64\nclang: error: linker command failed with exit code 1 (use -v to see invocation)\n";
+        let lines = link_error_lines(ld64);
+        let want = if cfg!(target_os = "macos") {
+            "symlink"
+        } else {
+            "_symlink"
+        };
+        assert_eq!(lines, [format!("undefined symbol: {want}")]);
+        let lld = b"ld.lld: error: undefined symbol: getuid\n>>> referenced by cand.o:(calc)\n";
+        assert_eq!(link_error_lines(lld), ["undefined symbol: getuid"]);
+        let bfd = b"/usr/bin/ld: cand.o: in function `calc':\n<stdin>:(.text+0x5): undefined reference to `getpid'\n";
+        assert_eq!(link_error_lines(bfd), ["undefined symbol: getpid"]);
+    }
+}

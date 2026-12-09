@@ -42,6 +42,7 @@ VERBS:
   check  <claim_id|j-JOB> --mode bytes|equiv
   run    [--bp 0xVA]... [--entry] [--mem 0xVA:LEN]... [--regs N] [--max-stops N] [--timeout-ms N] [--backend auto|firecracker|lume|cold-linux] [--wait]
   status [job_id] [--verify]
+  calc   '<c17: void calc(void){out_hex(buf,n);} | uint64_t calc(void){...}>' | --src -   (sandboxed, hex-only stdout)
 
   view, claim, and check block by default (view 15 s, --t3 120 s, claim/check 30 s);
   --no-wait queues and prints the job ID; --wait [--timeout <s>] blocks up to 300 s.
@@ -99,8 +100,9 @@ fn run() -> Result<ExitCode, CliError> {
                     "check" => cmds::check::execute(&mut parser, &mut ws_flag),
                     "run" => cmds::run::execute(&mut parser, &mut ws_flag),
                     "status" => cmds::status::execute(&mut parser, &mut ws_flag),
+                    "calc" => cmds::calc::execute(&mut parser, &mut ws_flag),
                     _ => Err(CliError::usage(format!(
-                        "E_INVALID_REQUEST: unknown verb '{verb}' (expected open|status|view|q|query|diff|dossier|mem|claim|check|run)"
+                        "E_INVALID_REQUEST: unknown verb '{verb}' (expected open|status|view|q|query|diff|dossier|mem|claim|check|run|calc)"
                     ))),
                 };
             }
