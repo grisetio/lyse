@@ -43,9 +43,9 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 /// Description of the single `lyse` tool (kept short: it is sent on every `tools/list`).
 /// Mirrors the `tips:` lines of `lyse status`; at most 820 bytes (hard limit 850).
 pub const TOOL_DESCRIPTION: &str = "One lyse verb (open status view q query diff mem claim check run dossier calc) \
-as command; up to 8 read-only as `commands: [...]`. \
+as `command`; up to 8 read-only as `commands: [...]`. \
 Redacted: sym@/str@, fn.name=sub_<va>. \
-view/claim/check block (--no-wait: job). \
+view/claim/check block (--no-wait: job ID). \
 `dossier 0xVA|--audit|--diff <ws>` (closure/consts/algo/vuln tags). \
 `view --match <name> --c`, `view --all --c`, \
 `view 0xA --depth 2 --c --rodata --deref-syms`, --lines S:E, big fn --outline, deep --t3; \
@@ -54,7 +54,7 @@ view/claim/check block (--no-wait: job). \
 `mem 0xVA <len> --u8|--u32|--u64` (--be); \
 `diff <ws_old>` (status: sibling_ws); open <bin> --preanalyze; \
 `claim impl 0xA '<C>' --check equiv`; \
-`calc '<C17 void calc(){out_hex(p,n);out_u64(v);}>'`; both take `--data 0xVA:BYTES[:u32]` as dat_<va>.";
+`calc 'void calc(){out_hex(p,n);out_u64(v);}'`; both take `--data 0xVA:BYTES[:u32]` as dat_<va>.";
 
 /// Exact 12 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1, plus `query`, `diff`, `dossier`
 /// and `calc`).
@@ -2395,7 +2395,7 @@ mod tests {
             "dossier 0xVA|--audit|--diff <ws>",
             "commands: [...]",
             "algo/vuln tags",
-            "calc '<C17 void calc(){out_hex(p,n);out_u64(v);}>'",
+            "calc 'void calc(){out_hex(p,n);out_u64(v);}'",
             "--data 0xVA:BYTES[:u32]",
             "dat_<va>",
         ] {

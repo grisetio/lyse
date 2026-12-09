@@ -5553,7 +5553,7 @@ fn test_status_tips_advertise_calc_and_omit_empty_audit_hints() {
     assert_eq!(tips.len(), 3, "{st}");
     assert!(
         tips.iter()
-            .any(|l| l.contains("calc '<C17 void calc(){out_hex(p,n);out_u64(v);}>'")),
+            .any(|l| l.contains("calc 'void calc(){out_hex(p,n);out_u64(v);}'")),
         "{st}"
     );
     // `--data` is advertised on both `claim impl` and `calc`, still in three lines.
