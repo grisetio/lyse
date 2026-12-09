@@ -579,12 +579,28 @@ pub struct ExecOutput {
 /// Execute `config.lyse_bin` directly with `argv` (NEVER via a shell), enforcing wall-clock
 /// timeout and bounded stdout/stderr capture.
 pub fn execute_lyse(config: &ShimConfig, argv: &[String]) -> io::Result<ExecOutput> {
-    let mut child = Command::new(&config.lyse_bin)
-        .args(argv)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    // On Linux, a concurrent fork() in another thread can momentarily inherit a
+    // freshly written executable's write fd until execve() closes O_CLOEXEC fds,
+    // yielding transient ETXTBSY (ExecutableFileBusy). Retry briefly before failing.
+    let mut child = {
+        let mut attempt = 0u8;
+        loop {
+            match Command::new(&config.lyse_bin)
+                .args(argv)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => break c,
+                Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && attempt < 10 => {
+                    attempt += 1;
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
 
     let cap = config.max_output_bytes.max(1);
     let stdout_pipe = child.stdout.take();
