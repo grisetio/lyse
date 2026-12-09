@@ -140,8 +140,7 @@ fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
     // Keep `status` within the G-READ 5 ms p50 gate on huge (20k-fn) snapshots;
     // `dossier --audit`, `query consts`, and `query suspicious` still scan on demand.
     let total_fns = snap.manifest.app_fns.saturating_add(snap.manifest.lib_fns);
-    let scanned = total_fns <= SEMANTIC_SCAN_MAX_FNS;
-    let sem = if scanned {
+    let sem = if total_fns <= SEMANTIC_SCAN_MAX_FNS {
         crate::cmds::semantics::scan_workspace(env, &snap)
     } else {
         WorkspaceSemantics::default()
@@ -198,8 +197,7 @@ fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
         }
     }
 
-    let scanned_app_fns = scanned.then_some(snap.manifest.app_fns);
-    write_triage(&triage, &sem, scanned_app_fns, &mut out)?;
+    write_triage(&triage, &sem, &mut out)?;
 
     // §3.2: `--verify` checks Ed25519 signatures of workspace attestations against `trust.pub`.
     if verify {
@@ -292,12 +290,9 @@ const SEMANTIC_SCAN_MAX_FNS: u64 = 2_000;
 const TRIAGE_SEMANTIC_HITS: usize = 6;
 
 /// Compact triage block: only enums, numbers, VAs, and allowlisted safe tokens.
-/// `scanned_app_fns` is `Some` when `sem` came from a full semantic scan, so an empty
-/// audit result is stated explicitly instead of being left out.
 fn write_triage<W: Write>(
     t: &TriageSummary,
     sem: &WorkspaceSemantics,
-    scanned_app_fns: Option<u64>,
     out: &mut W,
 ) -> Result<(), CliError> {
     if let Some(f) = t.format.as_deref().filter(|f| is_closed_label(f)) {
@@ -353,12 +348,6 @@ fn write_triage<W: Write>(
     }
     if let Some(line) = sem.format_status_audit(TRIAGE_SEMANTIC_HITS) {
         writeln!(out, "{line}").map_err(io_err)?;
-    } else if let Some(n) = scanned_app_fns {
-        writeln!(
-            out,
-            "audit_hints: none (scanned {n} app fns, 0 unsafe sinks)"
-        )
-        .map_err(io_err)?;
     }
     writeln!(out, "{SCHEMA_LINE}").map_err(io_err)?;
     Ok(())

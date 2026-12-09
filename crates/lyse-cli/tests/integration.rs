@@ -5339,7 +5339,7 @@ fn test_v5_dossier_function_audit_and_diff() {
 }
 
 // ---------------------------------------------------------------------------
-// V6-6A: `lyse calc` and the explicit clean-audit line.
+// V6-6A: `lyse calc` and its status tip.
 // ---------------------------------------------------------------------------
 
 /// `lyse calc` with a state dir that does not exist: calc must never create or read it.
@@ -5540,19 +5540,13 @@ void calc(void) {
 }
 
 #[test]
-fn test_status_and_dossier_state_a_clean_audit() {
+fn test_status_tips_advertise_calc_and_omit_empty_audit_hints() {
     let fx = TestFixture::new("clean-audit");
     let st = ok_stdout("status", &fx.run_ws(&["status"]));
     let lines: Vec<&str> = st.lines().collect();
-    let audit: Vec<&&str> = lines
-        .iter()
-        .filter(|l| l.starts_with("audit_hints: "))
-        .collect();
-    assert_eq!(audit.len(), 1, "{st}");
     assert!(
-        audit[0].starts_with("audit_hints: none (scanned ")
-            && audit[0].ends_with(" app fns, 0 unsafe sinks)"),
-        "{st}"
+        !lines.iter().any(|l| l.starts_with("audit_hints: ")),
+        "empty syntactic audit heuristic must not assert 0 unsafe sinks:\n{st}"
     );
     let tips: Vec<&&str> = lines.iter().filter(|l| l.starts_with("tips: ")).collect();
     assert_eq!(tips.len(), 3, "{st}");
@@ -5570,10 +5564,5 @@ fn test_status_and_dossier_state_a_clean_audit() {
         .skip_while(|l| !l.starts_with("## audit ("))
         .take(2)
         .collect();
-    assert_eq!(after_audit[0], "## audit (0)", "{d}");
-    assert!(
-        after_audit[1].starts_with("  none detected (scanned ")
-            && after_audit[1].ends_with(" app fns, 0 unsafe sinks)"),
-        "{d}"
-    );
+    assert_eq!(after_audit, vec!["## audit (0)", "  none detected"], "{d}");
 }

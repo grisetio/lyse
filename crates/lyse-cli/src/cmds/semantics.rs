@@ -802,7 +802,7 @@ pub fn analyze_function(va: u64, ev: &FnEvidence<'_>) -> FnSemantics {
 // ---------------------------------------------------------------------------
 
 /// Cap full-workspace scan on huge snapshots so `lyse status` stays within G-READ latency.
-pub(crate) const MAX_FULL_SCAN_FNS: u64 = 2_000;
+const MAX_FULL_SCAN_FNS: u64 = 2_000;
 /// Cap raw code-byte scanning to small/medium binaries without cached renders.
 const MAX_CODE_SCAN_FNS: usize = 512;
 const MAX_CODE_SCAN_FN_BYTES: u64 = 65_536;
