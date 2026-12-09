@@ -6,13 +6,15 @@
 //! text, so no target text reaches the output (INV-RED-7). Tags are closed labels picked
 //! from a fixed list of well-known constants.
 
+use std::collections::HashSet;
 use std::fs::File;
 
 use lyse_proto::hash::hex_encode;
 
 use crate::cmds::view::read_exact_at;
-use crate::db::{DataRef, FactsSchema, FnContext, WorkspaceSnapshot};
+use crate::db::{DataRef, FactsSchema, FnContext, WorkspaceSnapshot, has, pick};
 use crate::env::LyseEnv;
+use crate::graph::SegInfo;
 use crate::output::Budget;
 
 /// Read-only data references previewed by `--rodata`.
@@ -156,6 +158,26 @@ const PATTERNS: &[Pattern] = &[
         "siphash-iv",
         &[0x73, 0x6f, 0x6d, 0x65, 0x70, 0x73, 0x65, 0x75],
         8,
+        Endian::Be,
+    ),
+    pat(
+        "blake2-sigma",
+        &[
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 14, 10, 4, 8,
+        ],
+        1,
+        Endian::Le,
+    ),
+    pat(
+        "crc32c-table",
+        &[0x00, 0x00, 0x00, 0x00, 0x0c, 0x83, 0x6b, 0xf2],
+        4,
+        Endian::Le,
+    ),
+    pat(
+        "crc32c-table",
+        &[0x00, 0x00, 0x00, 0x00, 0xf2, 0x6b, 0x83, 0x0c],
+        4,
         Endian::Be,
     ),
 ];
@@ -420,6 +442,312 @@ pub fn table_summary(env: &LyseEnv, snap: &WorkspaceSnapshot, ctx: &FnContext) -
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Inline immutable `.rodata` numeric constant annotations for `view` & `dossier`.
+// ---------------------------------------------------------------------------
+
+/// Maximum line length for repeated vector-load inline annotations.
+const INLINE_VEC_REPEAT_MAX_LEN: usize = 160;
+/// Hard line length cap for any inline annotation so output stays compact (INV-OUT-1).
+const INLINE_ANNOT_MAX_LEN: usize = 220;
+
+/// Read-only `.rodata` resolver that annotates `dat_<hex>` / `DAT_<hex>` references in
+/// rendered `asm` and `c` lines with hex-only numeric values, strictly excluding any
+/// range overlapping `str`, `sym`, or `imp` backing bytes (INV-RED-7).
+pub struct InlineRodataResolver {
+    ro_segs: Vec<SegInfo>,
+    fn_ranges: Vec<(u64, u64)>,
+    str_va_ranges: Vec<(u64, u64)>,
+    protected_off_ranges: Vec<(u64, u64)>,
+    sample: Option<File>,
+}
+
+impl InlineRodataResolver {
+    /// Load read-only segment metadata, function ranges (to exclude code inside `r-x`),
+    /// and protected `str`/`sym`/`imp` ranges from `facts.db`.
+    pub fn load(env: &LyseEnv, snap: &WorkspaceSnapshot) -> Self {
+        let schema = FactsSchema::load(&snap.facts);
+        let all_segs = snap.segments(&schema).unwrap_or_default();
+        let ro_segs: Vec<SegInfo> = all_segs
+            .into_iter()
+            .filter(|s| {
+                s.file_size > 0
+                    && !s.perm.contains('w')
+                    && s.kind != "bss"
+                    && (s.is_rodata() || s.perm == "r-x")
+            })
+            .collect();
+
+        // Only needed to prevent annotating code bytes inside `r-x` segments (e.g. Mach-O __TEXT,__const).
+        let mut fn_ranges: Vec<(u64, u64)> = Vec::new();
+        if ro_segs.iter().any(|s| s.perm == "r-x")
+            && has(&schema.fn_cols, "entry_va")
+            && has(&schema.fn_cols, "size")
+            && let Ok(mut stmt) = snap
+                .facts
+                .prepare("SELECT entry_va, size FROM fn ORDER BY entry_va")
+            && let Ok(rows) = stmt.query_map([], |r| {
+                let va = r.get::<_, i64>(0)? as u64;
+                let sz = r.get::<_, Option<i64>>(1)?.unwrap_or(0).max(0) as u64;
+                Ok((va, va.saturating_add(sz.max(1))))
+            })
+        {
+            fn_ranges.extend(rows.filter_map(Result::ok));
+        }
+
+        let mut str_va_ranges: Vec<(u64, u64)> = Vec::new();
+        let mut protected_off_ranges: Vec<(u64, u64)> = Vec::new();
+
+        // Collect all `str` VA and sample file-offset ranges across both schemas.
+        if !schema.str_cols.is_empty() {
+            let va_expr = if has(&schema.str_cols, "va") {
+                "s.va".to_string()
+            } else if has(&schema.str_cols, "loc_kind") && has(&schema.str_cols, "loc_val") {
+                "CASE WHEN s.loc_kind = 'va' THEN s.loc_val END".to_string()
+            } else {
+                "NULL".to_string()
+            };
+            let off_expr = pick(&schema.str_cols, "s", &["file_off"], "NULL");
+            let len_expr = pick(&schema.str_cols, "s", &["byte_len", "len"], "0");
+            let blob_expr = pick(&schema.str_cols, "s", &["blob_rel"], "NULL");
+            let sql = format!("SELECT {va_expr}, {off_expr}, {len_expr}, {blob_expr} FROM str s");
+            if let Ok(mut stmt) = snap.facts.prepare(&sql)
+                && let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, Option<i64>>(0)?.map(|v| v as u64),
+                        r.get::<_, Option<i64>>(1)?.map(|v| v.max(0) as u64),
+                        r.get::<_, Option<i64>>(2)?.unwrap_or(0).max(0) as u64,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                })
+            {
+                for (va, off, len, blob_rel) in rows.filter_map(Result::ok) {
+                    let span = len.max(1);
+                    if let Some(v) = va {
+                        str_va_ranges.push((v, v.saturating_add(span)));
+                    }
+                    let is_sample_backed = blob_rel.as_deref().is_none_or(str::is_empty);
+                    if is_sample_backed && let Some(o) = off {
+                        protected_off_ranges.push((o, o.saturating_add(span)));
+                    }
+                }
+            }
+        }
+
+        // Also protect sample-backed `sym` and `imp` string bytes (INV-RED-7).
+        for (table, cols) in [("sym", &schema.sym_cols), ("imp", &schema.imp_cols)] {
+            if has(cols, "file_off") && (has(cols, "byte_len") || has(cols, "len")) {
+                let len_col = if has(cols, "byte_len") {
+                    "byte_len"
+                } else {
+                    "len"
+                };
+                let sql = format!("SELECT file_off, {len_col} FROM {table} WHERE {len_col} > 0");
+                if let Ok(mut stmt) = snap.facts.prepare(&sql)
+                    && let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?.max(0) as u64,
+                            r.get::<_, i64>(1)?.max(0) as u64,
+                        ))
+                    })
+                {
+                    for (o, len) in rows.filter_map(Result::ok) {
+                        protected_off_ranges.push((o, o.saturating_add(len)));
+                    }
+                }
+            }
+        }
+
+        let sample = File::open(env.sample_path(&snap.slice_sha256)).ok();
+        Self {
+            ro_segs,
+            fn_ranges,
+            str_va_ranges,
+            protected_off_ranges,
+            sample,
+        }
+    }
+
+    fn overlaps_protected(&self, va: u64, file_off: u64, len: u64) -> bool {
+        let va_end = va.saturating_add(len);
+        if self
+            .str_va_ranges
+            .iter()
+            .any(|&(lo, hi)| va < hi && lo < va_end)
+        {
+            return true;
+        }
+        let off_end = file_off.saturating_add(len);
+        self.protected_off_ranges
+            .iter()
+            .any(|&(lo, hi)| file_off < hi && lo < off_end)
+    }
+
+    fn in_fn_body(&self, va: u64) -> bool {
+        self.fn_ranges.iter().any(|&(lo, hi)| va >= lo && va < hi)
+    }
+
+    /// Resolve one `dat_<hex>` VA into a closed hex-only comment annotation.
+    ///
+    /// Returns `None` if `va` is not in an immutable non-`.bss` segment, overlaps any
+    /// `str`/`sym`/`imp` bytes, or cannot be read from the sample file.
+    pub fn lookup_annotation(&self, va: u64, is_vector: bool) -> Option<String> {
+        let sample = self.sample.as_ref()?;
+        let seg = self
+            .ro_segs
+            .iter()
+            .find(|s| va >= s.va && va < s.va.saturating_add(s.file_size))?;
+        if !seg.is_rodata() && self.in_fn_body(va) {
+            return None;
+        }
+        let delta = va - seg.va;
+        let file_off = seg.file_off.saturating_add(delta);
+        let avail = seg.file_size - delta;
+
+        if is_vector {
+            if avail < 16 || self.overlaps_protected(va, file_off, 16) {
+                return None;
+            }
+            let mut raw = [0u8; 16];
+            read_exact_at(sample, &mut raw, file_off).ok()?;
+            let w0 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let w1 = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            let w2 = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+            let w3 = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+            if w0 == w1 && w1 == w2 && w2 == w3 {
+                return Some(format!(" /* [0x{va:x}] = {{0x{w0:08x} x4}} */"));
+            }
+            return Some(format!(
+                " /* [0x{va:x}] = {{0x{w0:08x}, 0x{w1:08x}, 0x{w2:08x}, 0x{w3:08x}}} */"
+            ));
+        }
+
+        if avail >= 8 && !self.overlaps_protected(va, file_off, 8) {
+            let mut raw = [0u8; 8];
+            read_exact_at(sample, &mut raw, file_off).ok()?;
+            let u32v = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let u64v = u64::from_le_bytes(raw);
+            return Some(format!(
+                " /* [0x{va:x}] = u32:0x{u32v:08x} u64:0x{u64v:016x} */"
+            ));
+        }
+        if avail >= 4 && !self.overlaps_protected(va, file_off, 4) {
+            let mut raw = [0u8; 4];
+            read_exact_at(sample, &mut raw, file_off).ok()?;
+            let u32v = u32::from_le_bytes(raw);
+            return Some(format!(" /* [0x{va:x}] = u32:0x{u32v:08x} */"));
+        }
+        None
+    }
+
+    /// Annotate `dat_<hex>` / `DAT_<hex>` references in rendered `asm` or `c` content.
+    ///
+    /// Line count and line numbers are preserved verbatim; each unique `dat_<hex>` is
+    /// annotated on its first occurrence (and on repeated vector loads while the line
+    /// stays `<= 160` chars).
+    pub fn annotate_content(&self, content: &str) -> String {
+        if !has_dat_ref(content) {
+            return content.to_string();
+        }
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut out = String::with_capacity(content.len() + 256);
+        let ends_nl = content.ends_with('\n');
+        let mut lines = content.lines().enumerate().peekable();
+        while let Some((idx, line)) = lines.next() {
+            let mut rendered = line.to_string();
+            let trimmed = line.trim_start();
+            let skip =
+                (idx == 0 && trimmed.starts_with("// lyse gen=")) || trimmed.starts_with("//");
+            if !skip && has_dat_ref(line) {
+                let is_vec = is_vector_load_line(line);
+                let mut line_seen: HashSet<u64> = HashSet::new();
+                for va in extract_dat_vas(line) {
+                    if !line_seen.insert(va) {
+                        continue;
+                    }
+                    let first = !seen.contains(&va);
+                    if !first && !is_vec {
+                        continue;
+                    }
+                    if let Some(ann) = self.lookup_annotation(va, is_vec) {
+                        let cap = if first {
+                            INLINE_ANNOT_MAX_LEN
+                        } else {
+                            INLINE_VEC_REPEAT_MAX_LEN
+                        };
+                        if rendered.len() + ann.len() <= cap {
+                            rendered.push_str(&ann);
+                            seen.insert(va);
+                        }
+                    }
+                }
+            }
+            out.push_str(&rendered);
+            if lines.peek().is_some() || ends_nl {
+                out.push('\n');
+            }
+        }
+        out
+    }
+}
+
+/// Fast check before invoking full `dat_<hex>` extraction.
+pub fn has_dat_ref(s: &str) -> bool {
+    s.contains("dat_") || s.contains("DAT_")
+}
+
+/// Extract all `dat_<hex>` / `DAT_<hex>` virtual addresses from one line, in order.
+pub fn extract_dat_vas(line: &str) -> Vec<u64> {
+    let b = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 5 <= b.len() {
+        let is_prefix = (b[i] == b'd' || b[i] == b'D')
+            && (b[i + 1] == b'a' || b[i + 1] == b'A')
+            && (b[i + 2] == b't' || b[i + 2] == b'T')
+            && b[i + 3] == b'_';
+        let boundary_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+        if is_prefix && boundary_ok {
+            let start = i + 4;
+            let mut j = start;
+            while j < b.len() && b[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            let end_ok = j == b.len() || !(b[j].is_ascii_alphanumeric() || b[j] == b'_');
+            let len = j - start;
+            if end_ok
+                && (1..=16).contains(&len)
+                && let Ok(va) = u64::from_str_radix(&line[start..j], 16)
+            {
+                out.push(va);
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `true` when `line` is a 128-bit vector load or vector operation referencing memory.
+pub fn is_vector_load_line(line: &str) -> bool {
+    if line.contains("SUB164") || line.contains("__int128") {
+        return true;
+    }
+    let lower = line.to_ascii_lowercase();
+    for kw in [
+        "movdqa", "movdqu", "movaps", "movups", "vmovdqa", "vmovdqu", "vmovaps", "vmovups",
+        "paddd", "pmuludq", "ldr q",
+    ] {
+        if lower.contains(kw) {
+            return true;
+        }
+    }
+    lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| matches!(tok, "ld1" | "pxor" | "por" | "pand"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,5 +843,102 @@ mod tests {
         for line in &g {
             assert!(line.len() < 100, "{line}");
         }
+    }
+
+    #[test]
+    fn extract_dat_vas_and_vector_line_detection() {
+        assert_eq!(
+            extract_dat_vas("0x401000: movdqa xmm1, [dat_402100]"),
+            vec![0x402100]
+        );
+        assert_eq!(
+            extract_dat_vas("v = DAT_00402110 + dat_402120;"),
+            vec![0x402110, 0x402120]
+        );
+        assert!(extract_dat_vas("foo_dat_402100 + dat_xyz").is_empty());
+
+        assert!(is_vector_load_line("0x401000: movdqa xmm1, [dat_402100]"));
+        assert!(is_vector_load_line("0x401004: vmovdqu ymm0, [dat_402100]"));
+        assert!(is_vector_load_line("0x401008: ldr q0, [dat_402100]"));
+        assert!(is_vector_load_line("0x40100c: ld1 {v0.4s}, [x0]"));
+        assert!(is_vector_load_line("x = SUB164(dat_402100, 0);"));
+        assert!(is_vector_load_line("unsigned __int128 v = dat_402100;"));
+        assert!(!is_vector_load_line("0x401010: mov eax, [dat_402100]"));
+        assert!(!is_vector_load_line("support(dat_402100);"));
+        assert!(!is_vector_load_line("expand_key(dat_402100);"));
+    }
+
+    #[test]
+    fn inline_rodata_annotates_vectors_and_scalars_and_skips_strings_and_bss() {
+        let dir = std::env::temp_dir().join(format!("lyse-rodata-ut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample_path = dir.join("sample.bin");
+
+        let mut raw = vec![0u8; 0x100];
+        // 0x404000 (off 0x00): string region (must be skipped!)
+        raw[0x00..0x10].copy_from_slice(b"SECRET_CANARY!!\0");
+        // 0x404020 (off 0x20): 4x identical u32le 0x2545f491
+        for lane in 0..4 {
+            raw[0x20 + lane * 4..0x24 + lane * 4].copy_from_slice(&0x2545_f491u32.to_le_bytes());
+        }
+        // 0x404030 (off 0x30): 4 distinct u32le lanes
+        for (lane, val) in [0x1111_1111u32, 0x2222_2222, 0x3333_3333, 0x4444_4444]
+            .into_iter()
+            .enumerate()
+        {
+            raw[0x30 + lane * 4..0x34 + lane * 4].copy_from_slice(&val.to_le_bytes());
+        }
+        // 0x404040 (off 0x40): scalar u32 + u64
+        raw[0x40..0x48].copy_from_slice(&0x0102_0304_dead_beefu64.to_le_bytes());
+        std::fs::write(&sample_path, &raw).unwrap();
+
+        let resolver = InlineRodataResolver {
+            ro_segs: vec![SegInfo {
+                va: 0x404000,
+                file_off: 0,
+                file_size: 0x100,
+                perm: "r--".to_string(),
+                kind: "rodata".to_string(),
+            }],
+            fn_ranges: Vec::new(),
+            str_va_ranges: vec![(0x404000, 0x404010)],
+            protected_off_ranges: vec![(0x00, 0x10)],
+            sample: Some(File::open(&sample_path).unwrap()),
+        };
+
+        let asm = "\
+// lyse gen=1 va=0x401000 kind=asm engine=lyse-disasm
+0x401000: movdqa xmm0, [dat_404020]
+0x401008: movdqa xmm1, [dat_404030]
+0x401010: mov eax, [dat_404040]
+0x401016: mov ecx, [dat_404040]
+0x40101c: movdqa xmm2, [dat_404000]
+0x401024: mov eax, [dat_404004]
+0x40102a: mov eax, [dat_602000]
+";
+        let out = resolver.annotate_content(asm);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 8);
+        assert_eq!(
+            lines[1],
+            "0x401000: movdqa xmm0, [dat_404020] /* [0x404020] = {0x2545f491 x4} */"
+        );
+        assert_eq!(
+            lines[2],
+            "0x401008: movdqa xmm1, [dat_404030] /* [0x404030] = {0x11111111, 0x22222222, 0x33333333, 0x44444444} */"
+        );
+        assert_eq!(
+            lines[3],
+            "0x401010: mov eax, [dat_404040] /* [0x404040] = u32:0xdeadbeef u64:0x01020304deadbeef */"
+        );
+        // Second scalar use is not repeated.
+        assert_eq!(lines[4], "0x401016: mov ecx, [dat_404040]");
+        // String start, string interior, and unmapped/bss addresses are NEVER annotated.
+        assert_eq!(lines[5], "0x40101c: movdqa xmm2, [dat_404000]");
+        assert_eq!(lines[6], "0x401024: mov eax, [dat_404004]");
+        assert_eq!(lines[7], "0x40102a: mov eax, [dat_602000]");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

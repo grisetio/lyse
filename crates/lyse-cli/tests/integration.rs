@@ -4831,3 +4831,509 @@ fn test_check_compile_error_shows_candidate_clang_errors_only() {
         h_lines[1]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Track V5-5A integration tests: semantics indexer, inline .rodata, semantic
+// guard-diff + fingerprint matching, and single-call `lyse dossier`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_v5_semantics_status_and_query_enrichment() {
+    let fx = TestFixture::new("v5-sem");
+    install_daemon_facts(&fx);
+
+    // 0x401000: xxhash64 in cached asm
+    let hdr_asm_1 = FnFileHeader {
+        generation: 42,
+        entry_va: 0x401000,
+        kind: FnRenderKind::Asm,
+        engine: RenderEngine::LyseDisasm,
+    }
+    .format_line();
+    fs::write(
+        fx.ws_dir.join("fn").join("0x401000.asm"),
+        format!(
+            "{hdr_asm_1}\n\
+             0x401000: movabs rax, 0x9e3779b185ebca87\n\
+             0x40100a: movabs rcx, 0xc2b2ae3d27d4eb4f\n\
+             0x401014: imul rax, rcx\n\
+             0x401018: ret\n"
+        ),
+    )
+    .unwrap();
+
+    // 0x402000: SIMD vector (>=8 SSE insns) + LCG constant
+    let hdr_asm_2 = FnFileHeader {
+        generation: 42,
+        entry_va: 0x402000,
+        kind: FnRenderKind::Asm,
+        engine: RenderEngine::LyseDisasm,
+    }
+    .format_line();
+    fs::write(
+        fx.ws_dir.join("fn").join("0x402000.asm"),
+        format!(
+            "{hdr_asm_2}\n\
+             0x402000: movdqa xmm0, xmm1\n\
+             0x402004: movdqa xmm2, xmm3\n\
+             0x402008: paddd xmm0, xmm2\n\
+             0x40200c: pxor xmm0, xmm1\n\
+             0x402010: pmuludq xmm0, xmm2\n\
+             0x402014: psrld xmm0, 0x10\n\
+             0x402018: por xmm0, xmm3\n\
+             0x40201c: pand xmm0, xmm4\n\
+             0x402020: imul eax, eax, 0x19660d\n\
+             0x402026: add eax, 0x3c6ef35f\n\
+             0x40202c: ret\n"
+        ),
+    )
+    .unwrap();
+
+    // 0x403000: alloc-mul + signed-cmp-guard + unbounded-copy + process-api
+    let hdr_asm_3 = FnFileHeader {
+        generation: 42,
+        entry_va: 0x403000,
+        kind: FnRenderKind::Asm,
+        engine: RenderEngine::LyseDisasm,
+    }
+    .format_line();
+    fs::write(
+        fx.ws_dir.join("fn").join("0x403000.asm"),
+        format!(
+            "{hdr_asm_3}\n\
+             0x403000: imul rdi, rsi\n\
+             0x403004: call malloc\n\
+             0x403009: cmp eax, 0x100\n\
+             0x40300e: jle 0x403020\n\
+             0x403010: call strcpy\n\
+             0x403015: call system\n\
+             0x403020: ret\n"
+        ),
+    )
+    .unwrap();
+
+    // `lyse status`: algo: & audit_hints: lines + 3 tips lines advertising `dossier`.
+    let st = ok_stdout("v5 status", &fx.run_ws(&["status"]));
+    let lines: Vec<&str> = st.lines().collect();
+    assert!(
+        lines.iter().any(|l| l.starts_with("algo: ")
+            && l.contains("0x401000[xxhash64]")
+            && l.contains("0x402000[lcg,simd-vector]")),
+        "{st}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("audit_hints: ")
+            && l.contains("0x403000[")
+            && l.contains("unbounded-copy")
+            && l.contains("alloc-mul")
+            && l.contains("signed-cmp-guard")
+            && l.contains("process-api")),
+        "{st}"
+    );
+    assert_eq!(lines.iter().filter(|l| l.starts_with("tips: ")).count(), 3);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("tips: ") && l.contains("dossier 0xVA|--audit|--diff <ws>")),
+        "{st}"
+    );
+    assert_no_leak("v5 status", &st);
+    assert_out_cap("v5 status", &st);
+
+    // `lyse query consts` with immediate and with closed algo tag.
+    let qc_imm = ok_stdout(
+        "v5 query consts imm",
+        &fx.run_ws(&["query", "consts", "0x9e3779b185ebca87"]),
+    );
+    assert!(qc_imm.contains("tag=xxhash64"), "{qc_imm}");
+    assert!(qc_imm.contains("0x401000"), "{qc_imm}");
+    assert!(qc_imm.contains("algo=xxhash64"), "{qc_imm}");
+    assert_no_leak("v5 query consts imm", &qc_imm);
+
+    let qc_tag = ok_stdout(
+        "v5 query consts tag",
+        &fx.run_ws(&["query", "consts", "xxhash64"]),
+    );
+    assert!(qc_tag.contains("0x401000"), "{qc_tag}");
+    assert!(qc_tag.contains("algo=xxhash64"), "{qc_tag}");
+    assert_no_leak("v5 query consts tag", &qc_tag);
+
+    // `lyse query suspicious` enriched with algo= and audit= tags.
+    let qs = ok_stdout("v5 query suspicious", &fx.run_ws(&["query", "suspicious"]));
+    assert!(qs.contains("0x403000 ") && qs.contains("audit="), "{qs}");
+    assert!(
+        qs.contains("0x401000 ") && qs.contains("algo=xxhash64"),
+        "{qs}"
+    );
+    assert_no_leak("v5 query suspicious", &qs);
+    assert_out_cap("v5 query suspicious", &qs);
+}
+
+#[test]
+fn test_v5_view_inline_rodata_annotations_and_string_exclusion() {
+    let fx = TestFixture::new("v5-inline-ro");
+    install_daemon_facts(&fx);
+
+    // Plant numeric constants in `.rodata` (VA 0x404000 == file_off 0x200):
+    //   0x404000..0x40403d: planted prompt-injection string in `str` table (MUST be skipped!)
+    //   0x404060 (off 0x260): 16B repeated u32le {0x2545f491 x4}
+    //   0x404070 (off 0x270): 16B distinct u32le lanes
+    //   0x404080 (off 0x280): 8B scalar 0x01020304deadbeef
+    let sample_path = fx
+        .state_dir
+        .join("samples")
+        .join(fx.slice_sha256.to_string());
+    let mut sample = fs::read(&sample_path).unwrap();
+    for lane in 0..4 {
+        sample[0x260 + lane * 4..0x264 + lane * 4].copy_from_slice(&0x2545_f491u32.to_le_bytes());
+    }
+    for (lane, val) in [0x1122_3344u32, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00]
+        .into_iter()
+        .enumerate()
+    {
+        sample[0x270 + lane * 4..0x274 + lane * 4].copy_from_slice(&val.to_le_bytes());
+    }
+    sample[0x280..0x288].copy_from_slice(&0x0102_0304_dead_beefu64.to_le_bytes());
+    fs::write(&sample_path, &sample).unwrap();
+
+    let hdr_asm = FnFileHeader {
+        generation: 42,
+        entry_va: 0x401000,
+        kind: FnRenderKind::Asm,
+        engine: RenderEngine::LyseDisasm,
+    }
+    .format_line();
+    fs::write(
+        fx.ws_dir.join("fn").join("0x401000.asm"),
+        format!(
+            "{hdr_asm}\n\
+             0x401000: movdqa xmm1, [dat_404060]\n\
+             0x401008: movdqu xmm2, [dat_404070]\n\
+             0x401010: mov rax, [dat_404080]\n\
+             0x401018: movdqa xmm3, [dat_404000]\n\
+             0x401020: mov eax, [dat_602000]\n\
+             0x401026: ret\n"
+        ),
+    )
+    .unwrap();
+
+    let hdr_c = FnFileHeader {
+        generation: 42,
+        entry_va: 0x401000,
+        kind: FnRenderKind::C,
+        engine: RenderEngine::Kuna,
+    }
+    .format_line();
+    fs::write(
+        fx.ws_dir.join("fn").join("0x401000.c"),
+        format!(
+            "{hdr_c}\n\
+             uint32_t sub_401000(void) {{\n\
+                 uint32_t v = SUB164(dat_404060, 0);\n\
+                 uint64_t k = dat_404080;\n\
+                 const char *s = dat_404000;\n\
+                 return v ^ (uint32_t)k;\n\
+             }}\n"
+        ),
+    )
+    .unwrap();
+
+    let asm_out = ok_stdout(
+        "view --asm inline rodata",
+        &fx.run_ws(&["view", "0x401000", "--asm", "--no-ctx"]),
+    );
+    assert!(
+        asm_out.contains("movdqa xmm1, [dat_404060] /* [0x404060] = {0x2545f491 x4} */"),
+        "{asm_out}"
+    );
+    assert!(
+        asm_out.contains(
+            "movdqu xmm2, [dat_404070] /* [0x404070] = {0x11223344, 0x55667788, 0x99aabbcc, 0xddeeff00} */"
+        ),
+        "{asm_out}"
+    );
+    assert!(
+        asm_out.contains(
+            "mov rax, [dat_404080] /* [0x404080] = u32:0xdeadbeef u64:0x01020304deadbeef */"
+        ),
+        "{asm_out}"
+    );
+    assert!(
+        !asm_out.contains("[0x404000]"),
+        "str table region must NEVER be annotated inline: {asm_out}"
+    );
+    assert!(
+        !asm_out.contains("[0x602000]"),
+        ".bss must NEVER be annotated inline: {asm_out}"
+    );
+    assert_no_leak("view --asm inline rodata", &asm_out);
+    assert_out_cap("view --asm inline rodata", &asm_out);
+
+    let c_out = ok_stdout(
+        "view --c inline rodata",
+        &fx.run_ws(&["view", "0x401000", "--c", "--no-ctx"]),
+    );
+    assert!(
+        c_out.contains("SUB164(dat_404060, 0); /* [0x404060] = {0x2545f491 x4} */"),
+        "{c_out}"
+    );
+    assert!(
+        c_out.contains("dat_404080; /* [0x404080] = u32:0xdeadbeef u64:0x01020304deadbeef */"),
+        "{c_out}"
+    );
+    assert!(
+        !c_out.contains("[0x404000]"),
+        "str table region must NEVER be annotated inline in C: {c_out}"
+    );
+    assert_no_leak("view --c inline rodata", &c_out);
+    assert_out_cap("view --c inline rodata", &c_out);
+}
+
+#[test]
+fn test_v5_diff_semantic_guard_and_relocated_fingerprint() {
+    let fx = TestFixture::new("v5-diff");
+    install_daemon_facts(&fx);
+    let (old_slice, old_dir) = make_sibling_ws(&fx);
+    let old_prefix = old_slice.to_string()[..12].to_string();
+
+    // Modify 0x401000 between old and new: added bounds guard, const 0x40->0x80, strcpy->memcpy,
+    // plus a raw non-allowlisted target symbol that must NOT leak into `# semantic:`.
+    let c_old = Connection::open(old_dir.join("facts.db")).unwrap();
+    c_old
+        .execute(
+            "UPDATE fn SET fn_hash = ?1, fn_content_hash = ?1 WHERE entry_va = 4198400",
+            [Sha256::digest(b"fn-401000-old-v5").to_string()],
+        )
+        .unwrap();
+    // Plant a stripped function at 0x408000 in old (4227072+4096 = 4231168? use 0x408000 = 4227072 -> wait 0x408000 is 4227072, use 0x409000 = 4231168 and 0x409400 = 4232192).
+    c_old
+        .execute(
+            "INSERT INTO fn VALUES (4231168, 96, 'sub_409000', 0, 4, 0, ?1, 'lyse-fnhash-v1', ?1, 40, 40, 'lyse-disasm', NULL)",
+            [Sha256::digest(b"fn-reloc-old").to_string()],
+        )
+        .unwrap();
+    drop(c_old);
+
+    let c_new = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    c_new
+        .execute(
+            "INSERT INTO fn VALUES (4232192, 104, 'sub_409400', 0, 5, 0, ?1, 'lyse-fnhash-v1', ?1, 40, 40, 'lyse-disasm', NULL)",
+            [Sha256::digest(b"fn-reloc-new").to_string()],
+        )
+        .unwrap();
+    drop(c_new);
+
+    let hdr_c = |va: u64| {
+        FnFileHeader {
+            generation: 42,
+            entry_va: va,
+            kind: FnRenderKind::C,
+            engine: RenderEngine::Kuna,
+        }
+        .format_line()
+    };
+    let hdr_asm = |va: u64| {
+        FnFileHeader {
+            generation: 42,
+            entry_va: va,
+            kind: FnRenderKind::Asm,
+            engine: RenderEngine::LyseDisasm,
+        }
+        .format_line()
+    };
+
+    fs::write(
+        old_dir.join("fn").join("0x401000.c"),
+        format!(
+            "{}\nint sub_401000(char *d, char *s, int n) {{\n    if (n > 0x40) return -1;\n    strcpy(d, s);\n    return 0;\n}}\n",
+            hdr_c(0x401000)
+        ),
+    )
+    .unwrap();
+    fs::write(
+        fx.ws_dir.join("fn").join("0x401000.c"),
+        format!(
+            "{}\nint sub_401000(char *d, char *s, int n) {{\n    if (n < 0) return -1;\n    if (n > 0x80) return -1;\n    memcpy(d, s, n);\n    raw_evil_secret_fn(d);\n    return 0;\n}}\n",
+            hdr_c(0x401000)
+        ),
+    )
+    .unwrap();
+
+    // Relocated function: old 0x409000 -> new 0x409400 with added `jbe` guard.
+    fs::write(
+        old_dir.join("fn").join("0x409000.asm"),
+        format!(
+            "{}\n\
+             0x409000: push rbp\n\
+             0x409001: mov eax, 0x9e3779b1\n\
+             0x409006: imul eax, edi\n\
+             0x409009: xor eax, esi\n\
+             0x40900b: shr eax, 0x10\n\
+             0x40900e: pop rbp\n\
+             0x40900f: ret\n",
+            hdr_asm(0x409000)
+        ),
+    )
+    .unwrap();
+    fs::write(
+        fx.ws_dir.join("fn").join("0x409400.asm"),
+        format!(
+            "{}\n\
+             0x409400: push rbp\n\
+             0x409401: cmp edi, 0x200\n\
+             0x409407: jbe 0x409420\n\
+             0x409409: mov eax, 0x9e3779b1\n\
+             0x40940e: imul eax, edi\n\
+             0x409411: xor eax, esi\n\
+             0x409413: shr eax, 0x10\n\
+             0x409420: pop rbp\n\
+             0x409421: ret\n",
+            hdr_asm(0x409400)
+        ),
+    )
+    .unwrap();
+
+    let text = ok_stdout("v5 diff", &fx.run_ws(&["diff", &old_prefix]));
+    assert!(text.contains("# semantic: "), "{text}");
+    assert!(text.contains("+guard"), "{text}");
+    assert!(text.contains("+call: memcpy"), "{text}");
+    assert!(text.contains("-call: strcpy"), "{text}");
+    assert!(text.contains("const: 0x40 -> 0x80"), "{text}");
+    // Relocated function matched via fingerprint fallback `[fp]`.
+    assert!(text.contains("~ 0x409400<-0x409000"), "{text}");
+    assert!(text.contains("[fp]"), "{text}");
+    // Raw symbol must NOT appear in any `# semantic:` line.
+    for line in text.lines().filter(|l| l.starts_with("# semantic:")) {
+        assert!(!line.contains("raw_evil_secret_fn"), "{line}");
+    }
+    assert_no_leak("v5 diff", &text);
+    assert_out_cap("v5 diff", &text);
+}
+
+#[test]
+fn test_v5_dossier_function_audit_and_diff() {
+    let fx = TestFixture::new("v5-dossier");
+    install_daemon_facts(&fx);
+    install_wave2_facts(&fx);
+    install_crc_table(&fx);
+
+    // Plant vector constant at 0x404080 (non-overlapping with strings or AES S-box at 0x404040)
+    // and reference it in 0x401000.c; also make 0x402000 reference CRC table 0x405000.
+    let sample_path = fx
+        .state_dir
+        .join("samples")
+        .join(fx.slice_sha256.to_string());
+    let mut sample = fs::read(&sample_path).unwrap();
+    for lane in 0..4 {
+        sample[0x280 + lane * 4..0x284 + lane * 4].copy_from_slice(&0x2545_f491u32.to_le_bytes());
+    }
+    fs::write(&sample_path, &sample).unwrap();
+
+    let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    c.execute_batch("INSERT INTO xref VALUES (4202500, 4214784, 4202496, 'data_read');")
+        .unwrap();
+    drop(c);
+
+    let hdr_c1 = FnFileHeader {
+        generation: 42,
+        entry_va: 0x401000,
+        kind: FnRenderKind::C,
+        engine: RenderEngine::Kuna,
+    }
+    .format_line();
+    fs::write(
+        fx.ws_dir.join("fn").join("0x401000.c"),
+        format!(
+            "{hdr_c1}\n\
+             uint32_t sub_401000(uint32_t x) {{\n\
+                 uint32_t k = SUB164(dat_404080, 0);\n\
+                 return (x * 0x9e3779b1u) ^ k;\n\
+             }}\n"
+        ),
+    )
+    .unwrap();
+
+    // 1. `lyse dossier 0x402000` (default depth=2): header + closure (0x401000) + inline .rodata + .rodata tables.
+    let d_fn = ok_stdout("dossier fn", &fx.run_ws(&["dossier", "0x402000"]));
+    assert!(d_fn.starts_with("# dossier 0x402000 "), "{d_fn}");
+    assert!(d_fn.contains("## closure (depth=2"), "{d_fn}");
+    assert!(d_fn.contains("// callee 0x401000"), "{d_fn}");
+    assert!(
+        d_fn.contains("/* [0x404080] = {0x2545f491 x4} */"),
+        "{d_fn}"
+    );
+    assert!(d_fn.contains("## rodata"), "{d_fn}");
+    assert!(d_fn.contains("crc32-table"), "{d_fn}");
+    assert!(
+        d_fn.lines().last().unwrap().starts_with("# lyse gen=42"),
+        "{d_fn}"
+    );
+    assert_no_leak("dossier fn", &d_fn);
+    assert_out_cap("dossier fn", &d_fn);
+
+    // `lyse dossier 0x401000 --depth 0 --lines 1:12`: short C also gets asm summary; --lines windows cleanly.
+    let d_win = ok_stdout(
+        "dossier fn --lines",
+        &fx.run_ws(&["dossier", "0x401000", "--depth", "0", "--lines", "1:12"]),
+    );
+    assert!(d_win.starts_with("# dossier 0x401000 "), "{d_win}");
+    assert!(d_win.contains("algo="), "{d_win}");
+    assert!(d_win.lines().count() <= 14, "{d_win}");
+    assert_no_leak("dossier fn --lines", &d_win);
+
+    // 2. `lyse dossier --audit`: algo + audit + entry_points sections.
+    let d_aud = ok_stdout("dossier --audit", &fx.run_ws(&["dossier", "--audit"]));
+    assert!(d_aud.starts_with("# dossier --audit "), "{d_aud}");
+    assert!(d_aud.contains("## algo ("), "{d_aud}");
+    assert!(d_aud.contains("## audit ("), "{d_aud}");
+    assert!(d_aud.contains("## entry_points ("), "{d_aud}");
+    assert!(d_aud.contains("0x401000"), "{d_aud}");
+    assert!(
+        d_aud.lines().last().unwrap().starts_with("# lyse gen=42"),
+        "{d_aud}"
+    );
+    assert_no_leak("dossier --audit", &d_aud);
+    assert_out_cap("dossier --audit", &d_aud);
+
+    // 3. `lyse dossier --diff <old>`: sibling diff packet with `# semantic:` deltas.
+    let (old_slice, old_dir) = make_sibling_ws(&fx);
+    let old_prefix = old_slice.to_string()[..12].to_string();
+    let c_old = Connection::open(old_dir.join("facts.db")).unwrap();
+    c_old
+        .execute(
+            "UPDATE fn SET fn_hash = ?1, fn_content_hash = ?1 WHERE entry_va = 4198400",
+            [Sha256::digest(b"fn-401000-dossier-old").to_string()],
+        )
+        .unwrap();
+    drop(c_old);
+    fs::write(
+        old_dir.join("fn").join("0x401000.c"),
+        format!("{hdr_c1}\nuint32_t sub_401000(uint32_t x) {{\n    return x;\n}}\n"),
+    )
+    .unwrap();
+
+    let d_diff = ok_stdout(
+        "dossier --diff",
+        &fx.run_ws(&["dossier", "--diff", &old_prefix]),
+    );
+    assert!(d_diff.starts_with("# dossier --diff "), "{d_diff}");
+    assert!(d_diff.contains("## modified ("), "{d_diff}");
+    assert!(d_diff.contains("# semantic:"), "{d_diff}");
+    assert!(
+        d_diff.lines().last().unwrap().starts_with("# lyse gen=42"),
+        "{d_diff}"
+    );
+    assert_no_leak("dossier --diff", &d_diff);
+    assert_out_cap("dossier --diff", &d_diff);
+
+    // 4. Invalid invocations exit 2.
+    for args in [
+        &["dossier"][..],
+        &["dossier", "--audit", "--diff", &old_prefix],
+        &["dossier", "--audit", "--depth", "1"],
+        &["dossier", "0x401000", "--depth", "9"],
+    ] {
+        let out = fx.run_ws(args);
+        assert_eq!(exit_code(&out), 2, "{args:?}: {}", stderr_of(&out));
+    }
+}

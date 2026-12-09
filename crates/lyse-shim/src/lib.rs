@@ -5,9 +5,10 @@
 //! Security and supply-chain properties:
 //! - `#![forbid(unsafe_code)]`
 //! - Zero external crates beyond `std` and `lyse-proto` (zero `serde`).
-//! - Exposes **exactly one tool**: `lyse(command: string)`.
-//! - **Never invokes a shell** (`sh -c` is forbidden): tokenizes `command` in Rust with strict
-//!   quoting rules, rejects shell metacharacters, enforces the closed 10-verb allowlist and per-verb
+//! - Exposes **exactly one tool**: `lyse`, called with either `command: string` or a read-only
+//!   batch `commands: string[]` (1..=8 entries, verbs limited to [`READ_ONLY_VERBS`]).
+//! - **Never invokes a shell** (`sh -c` is forbidden): tokenizes every command in Rust with strict
+//!   quoting rules, rejects shell metacharacters, enforces the closed 11-verb allowlist and per-verb
 //!   flag allowlist, and executes `lyse` directly via `Command::new(&lyse_bin).args(&argv)` with
 //!   bounded timeout and bounded output cap.
 //! - Supports both newline-delimited JSON-RPC and `Content-Length` stdio framing.
@@ -41,22 +42,42 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
 /// Description of the single `lyse` tool (kept short: it is sent on every `tools/list`).
 /// Mirrors the `tips:` lines of `lyse status`; at most 850 bytes.
-pub const TOOL_DESCRIPTION: &str = "Run one lyse verb (open status view q query diff mem claim check run). \
-Symbols/strings are redacted (sym@/str@, fn.name=sub_<va>). \
-view/claim/check block until done; --no-wait returns a job ID. \
-`view --match <name> --c` (code + framed symbol), `view --all --c`, \
-`view 0xA --depth 2 --c --rodata --deref-syms`, batch `view 0xA 0xB --c`, `--lines S:E`, \
-big fn `view 0xA --c --outline`, deep decompile `view 0xA --c --t3`; \
-search `view idx/functions.tsv --match s`, `view idx/strings.tsv --match s`; \
+pub const TOOL_DESCRIPTION: &str = "Run one lyse verb (open status view q query diff mem claim check run dossier) \
+as `command`, or up to 8 read-only ones as `commands: [...]`. \
+Redacted names: sym@/str@, fn.name=sub_<va>. \
+view/claim/check block; --no-wait gives a job ID. \
+`dossier 0xVA|--audit|--diff <ws>`: one-call summary (closure, inline consts, algo/vuln tags). \
+`view --match <name> --c`, `view --all --c`, \
+`view 0xA --depth 2 --c --rodata --deref-syms`, `--lines S:E`, big fn `--outline`, deep `--t3`; \
+`view idx/functions.tsv --match s`, `view idx/strings.tsv --match s`; \
 audit `query paths --to <import|0xA>`, `query consts <hex|0xIMM|text>`, `query suspicious`, `q '<sql>'`; \
-tables as C arrays `mem 0xVA <len> --u8|--u32|--u64` (--be); \
+tables `mem 0xVA <len> --u8|--u32|--u64` (--be); \
 `diff <ws_old>` (status lists sibling_ws); `open <bin> --preanalyze`; \
 verify `claim impl 0xA '<C>' --check equiv`.";
 
-/// Exact 10 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1, plus `query` and `diff`).
-pub const ALLOWED_VERBS: [&str; 10] = [
-    "open", "status", "view", "q", "query", "diff", "mem", "claim", "check", "run",
+/// Exact 11 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1, plus `query`, `diff` and `dossier`).
+pub const ALLOWED_VERBS: [&str; 11] = [
+    "open", "status", "view", "q", "query", "diff", "mem", "claim", "check", "run", "dossier",
 ];
+
+/// Verbs allowed inside a `commands` batch: every allowed verb except the mutating
+/// `open`, `claim`, `check` and `run`, which must be called individually via `command`.
+pub const READ_ONLY_VERBS: [&str; 7] = ["status", "view", "q", "query", "mem", "diff", "dossier"];
+
+/// Maximum number of entries in one `commands` batch.
+pub const MAX_BATCH_COMMANDS: usize = 8;
+
+/// Deepest call-graph slice accepted by `view --depth` and `dossier --depth`.
+const MAX_SLICE_DEPTH: u8 = 3;
+
+/// Longest rendering of one batch entry's argv inside its `=== [i/N] ... ===` header.
+const MAX_BATCH_HEADER_ARGS_BYTES: usize = 120;
+
+/// Bytes of the combined batch output kept free for the closing `# batch:` summary line.
+const BATCH_SUMMARY_RESERVE: usize = 64;
+
+const TRUNCATION_NOTE: &str = "# lyse-shim: output truncated at byte cap\n";
+const TIMEOUT_NOTE: &str = "E_TIMEOUT: lyse invocation exceeded wall-clock timeout\n";
 
 /// Configuration for [`ShimServer`].
 #[derive(Debug, Clone)]
@@ -89,6 +110,8 @@ pub enum ParseCommandError {
     DisallowedVerb(String),
     DisallowedFlag(String),
     MissingFlagValue(String),
+    /// `(flag, expected)`: the flag's value is malformed.
+    InvalidFlagValue(String, &'static str),
     InvalidWsPrefix,
 }
 
@@ -108,13 +131,19 @@ impl fmt::Display for ParseCommandError {
             Self::InvalidEscape => f.write_str("E_INVALID_REQUEST: invalid escape sequence"),
             Self::DisallowedVerb(v) => write!(
                 f,
-                "E_INVALID_REQUEST: disallowed verb '{v}' (allowed: open|status|view|q|query|diff|mem|claim|check|run)"
+                "E_INVALID_REQUEST: disallowed verb '{v}' (allowed: open|status|view|q|query|diff|mem|claim|check|run|dossier)"
             ),
             Self::DisallowedFlag(flag) => {
                 write!(f, "E_INVALID_REQUEST: disallowed flag '{flag}'")
             }
             Self::MissingFlagValue(flag) => {
                 write!(f, "E_INVALID_REQUEST: flag '{flag}' requires a value")
+            }
+            Self::InvalidFlagValue(flag, expected) => {
+                write!(
+                    f,
+                    "E_INVALID_REQUEST: invalid value for '{flag}' (expected {expected})"
+                )
             }
             Self::InvalidWsPrefix => {
                 f.write_str("E_INVALID_REQUEST: --ws prefix must be 1..=64 hex characters")
@@ -134,9 +163,11 @@ impl std::error::Error for ParseCommandError {}
 ///   inside double quotes or `$(` / `` ` `` anywhere.
 /// - Optional single leading `"lyse"` token stripped.
 /// - Optional leading `--ws <hex>` (or `--ws=<hex>`) validated before the verb.
-/// - Verb MUST be one of the 10 allowed verbs: `open`, `status`, `view`, `q`, `query`, `diff`,
-///   `mem`, `claim`, `check`, `run`.
-/// - Every flag token MUST be in the closed per-verb allowlist.
+/// - Verb MUST be one of the 11 allowed verbs: `open`, `status`, `view`, `q`, `query`, `diff`,
+///   `mem`, `claim`, `check`, `run`, `dossier`.
+/// - Every flag token MUST be in the closed per-verb allowlist, and flags with a structured
+///   value (`--ws`, `--depth 0..=3`, `dossier --lines START[:END]`, `dossier --diff <hex>`) are
+///   validated here.
 pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandError> {
     if command.len() > MAX_COMMAND_BYTES {
         return Err(ParseCommandError::CommandTooLong);
@@ -201,9 +232,7 @@ pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandErro
                 if val.is_empty() {
                     return Err(ParseCommandError::MissingFlagValue(flag.to_string()));
                 }
-                if flag == "--ws" {
-                    validate_hex_prefix(val)?;
-                }
+                validate_flag_value(verb, flag, val)?;
                 i += 1;
             } else if verb_flag_is_bool(verb, tok) {
                 i += 1;
@@ -211,9 +240,7 @@ pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandErro
                 let Some(val) = raw_tokens.get(i + 1) else {
                     return Err(ParseCommandError::MissingFlagValue(tok.clone()));
                 };
-                if tok == "--ws" {
-                    validate_hex_prefix(val)?;
-                }
+                validate_flag_value(verb, tok, val)?;
                 i += 2;
             } else {
                 return Err(ParseCommandError::DisallowedFlag(tok.clone()));
@@ -227,10 +254,89 @@ pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandErro
 }
 
 fn validate_hex_prefix(val: &str) -> Result<(), ParseCommandError> {
-    if val.is_empty() || val.len() > 64 || !val.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_hex_prefix(val) {
         return Err(ParseCommandError::InvalidWsPrefix);
     }
     Ok(())
+}
+
+fn is_hex_prefix(val: &str) -> bool {
+    !val.is_empty() && val.len() <= 64 && val.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validate the value of a value-taking `flag` of `verb`, mirroring the `lyse` CLI parsers
+/// for the structured ones. Free-form values (`--match`, `--to`, ...) pass through unchanged.
+fn validate_flag_value(verb: &str, flag: &str, val: &str) -> Result<(), ParseCommandError> {
+    let invalid = |expected| {
+        Err(ParseCommandError::InvalidFlagValue(
+            flag.to_string(),
+            expected,
+        ))
+    };
+    match (verb, flag) {
+        (_, "--ws") => validate_hex_prefix(val),
+        ("view" | "dossier", "--depth") => {
+            if parse_decimal(val).is_some_and(|d| d <= usize::from(MAX_SLICE_DEPTH)) {
+                Ok(())
+            } else {
+                invalid("0..=3")
+            }
+        }
+        ("dossier", "--lines") => {
+            if is_line_range(val) {
+                Ok(())
+            } else {
+                invalid("START[:END], 1-based, START <= END")
+            }
+        }
+        ("dossier", "--diff") => {
+            if is_hex_prefix(val) {
+                Ok(())
+            } else {
+                invalid("a workspace id of 1..=64 hex characters")
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Plain ASCII decimal (no sign, no whitespace), as `usize`.
+fn parse_decimal(val: &str) -> Option<usize> {
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    val.parse().ok()
+}
+
+/// `START`, `START:` or `START:END` with `1 <= START <= END` (the CLI's `LineRange`).
+fn is_line_range(val: &str) -> bool {
+    let (start, end) = match val.split_once(':') {
+        Some((a, "")) => (a, None),
+        Some((a, b)) => (a, Some(b)),
+        None => (val, None),
+    };
+    let Some(start) = parse_decimal(start).filter(|s| *s >= 1) else {
+        return false;
+    };
+    match end {
+        None => true,
+        Some(end) => parse_decimal(end).is_some_and(|e| e >= start),
+    }
+}
+
+/// The verb of an argv already accepted by [`parse_lyse_command`] (skipping a leading
+/// `--ws <prefix>` / `--ws=<prefix>`). `None` for a lone `--help`/`-h`.
+fn command_verb(argv: &[String]) -> Option<&str> {
+    let mut idx = 0usize;
+    while let Some(tok) = argv.get(idx) {
+        match tok.as_str() {
+            "--ws" => idx += 2,
+            t if t.starts_with("--ws=") => idx += 1,
+            "--help" | "-h" => return None,
+            verb => return Some(verb),
+        }
+    }
+    None
 }
 
 fn verb_flag_is_bool(verb: &str, flag: &str) -> bool {
@@ -271,6 +377,7 @@ fn verb_flag_is_bool(verb: &str, flag: &str) -> bool {
         "check" => matches!(flag, "--wait" | "--no-wait"),
         "run" => matches!(flag, "--entry" | "--wait"),
         "status" => matches!(flag, "--verify"),
+        "dossier" => matches!(flag, "--audit"),
         _ => false,
     }
 }
@@ -309,6 +416,7 @@ fn verb_flag_takes_value(verb: &str, flag: &str) -> bool {
             "--bp" | "--mem" | "--regs" | "--max-stops" | "--timeout-ms" | "--backend"
         ),
         "status" => false,
+        "dossier" => matches!(flag, "--depth" | "--diff" | "--lines"),
         _ => false,
     }
 }
@@ -1027,7 +1135,7 @@ pub fn write_rpc_frame<W: Write>(
     writer.flush()
 }
 
-/// Single-tool MCP / JSON-RPC 2.0 server exposing `lyse(command)`.
+/// Single-tool MCP / JSON-RPC 2.0 server exposing `lyse(command | commands)`.
 pub struct ShimServer {
     config: ShimConfig,
 }
@@ -1161,23 +1269,43 @@ impl ShimServer {
                     ("type".to_string(), JsonValue::String("object".to_string())),
                     (
                         "properties".to_string(),
-                        JsonValue::Object(vec![(
-                            "command".to_string(),
-                            JsonValue::Object(vec![
-                                ("type".to_string(), JsonValue::String("string".to_string())),
-                                (
-                                    "description".to_string(),
-                                    JsonValue::String(
-                                        "lyse CLI arguments starting with optional `--ws <prefix>` and one of the 10 verbs (open|status|view|q|query|diff|mem|claim|check|run)."
-                                            .to_string(),
+                        JsonValue::Object(vec![
+                            (
+                                "command".to_string(),
+                                JsonValue::Object(vec![
+                                    ("type".to_string(), JsonValue::String("string".to_string())),
+                                    (
+                                        "description".to_string(),
+                                        JsonValue::String("One lyse command.".to_string()),
                                     ),
-                                ),
-                            ]),
-                        )]),
-                    ),
-                    (
-                        "required".to_string(),
-                        JsonValue::Array(vec![JsonValue::String("command".to_string())]),
+                                ]),
+                            ),
+                            (
+                                "commands".to_string(),
+                                JsonValue::Object(vec![
+                                    ("type".to_string(), JsonValue::String("array".to_string())),
+                                    (
+                                        "items".to_string(),
+                                        JsonValue::Object(vec![(
+                                            "type".to_string(),
+                                            JsonValue::String("string".to_string()),
+                                        )]),
+                                    ),
+                                    ("minItems".to_string(), JsonValue::int(1)),
+                                    (
+                                        "maxItems".to_string(),
+                                        JsonValue::int(MAX_BATCH_COMMANDS as i64),
+                                    ),
+                                    (
+                                        "description".to_string(),
+                                        JsonValue::String(
+                                            "Read-only commands run in order (not with command)."
+                                                .to_string(),
+                                        ),
+                                    ),
+                                ]),
+                            ),
+                        ]),
                     ),
                     ("additionalProperties".to_string(), JsonValue::Bool(false)),
                 ]),
@@ -1207,79 +1335,244 @@ impl ShimServer {
         let Some(args) = params.get("arguments").and_then(JsonValue::as_object) else {
             return jsonrpc_error(id, -32602, "Invalid params: arguments must be an object");
         };
-        for (k, _) in args {
-            if k != "command" {
-                return jsonrpc_error(
-                    id,
-                    -32602,
-                    "Invalid params: only 'command' argument is allowed",
-                );
-            }
+        if let Some((k, _)) = args.iter().find(|(k, _)| k != "command" && k != "commands") {
+            let msg = format!(
+                "Invalid params: unknown argument '{}' (allowed: 'command' or 'commands')",
+                k.escape_debug()
+            );
+            return jsonrpc_error(id, -32602, &msg);
         }
-        let Some(cmd_str) = params
-            .get("arguments")
-            .and_then(|a| a.get("command"))
-            .and_then(JsonValue::as_str)
-        else {
-            return jsonrpc_error(id, -32602, "Invalid params: 'command' must be a string");
-        };
+        let arguments = params.get("arguments");
+        let command = arguments.and_then(|a| a.get("command"));
+        let commands = arguments.and_then(|a| a.get("commands"));
+        match (command, commands) {
+            (Some(cmd), None) => {
+                let Some(cmd_str) = cmd.as_str() else {
+                    return jsonrpc_error(id, -32602, "Invalid params: 'command' must be a string");
+                };
+                self.call_single(id, cmd_str)
+            }
+            (None, Some(batch)) => {
+                let items = batch.as_array().unwrap_or_default();
+                let strs: Option<Vec<&str>> = items.iter().map(JsonValue::as_str).collect();
+                match strs {
+                    Some(strs) if (1..=MAX_BATCH_COMMANDS).contains(&strs.len()) => {
+                        self.call_batch(id, &strs)
+                    }
+                    _ => jsonrpc_error(
+                        id,
+                        -32602,
+                        "Invalid params: 'commands' must be an array of 1..=8 strings",
+                    ),
+                }
+            }
+            (Some(_), Some(_)) => jsonrpc_error(
+                id,
+                -32602,
+                "Invalid params: pass either 'command' or 'commands', not both",
+            ),
+            (None, None) => jsonrpc_error(
+                id,
+                -32602,
+                "Invalid params: missing 'command' (string) or 'commands' (array of strings)",
+            ),
+        }
+    }
 
+    fn call_single(&self, id: JsonValue, cmd_str: &str) -> JsonValue {
         let argv = match parse_lyse_command(cmd_str) {
             Ok(v) => v,
-            Err(err) => {
+            Err(err) => return tool_call_response(id, &usage_error(err.to_string())),
+        };
+        let output = execute_or_internal_error(&self.config, &argv);
+        tool_call_response(id, &output)
+    }
+
+    /// Validate every batch entry before running any of them, then run them in order.
+    fn call_batch(&self, id: JsonValue, commands: &[&str]) -> JsonValue {
+        let mut argvs = Vec::with_capacity(commands.len());
+        for (i, cmd) in commands.iter().enumerate() {
+            let argv = match parse_lyse_command(cmd) {
+                Ok(v) => v,
+                Err(err) => {
+                    return tool_call_response(id, &usage_error(format!("{err} (commands[{i}])")));
+                }
+            };
+            if let Some(verb) = command_verb(&argv).filter(|v| !READ_ONLY_VERBS.contains(v)) {
                 return tool_call_response(
                     id,
-                    &ExecOutput {
-                        exit_code: ExitCode::UsageError.as_i32(),
-                        stdout: String::new(),
-                        stderr: err.to_string(),
-                        truncated: false,
-                        timed_out: false,
-                    },
+                    &usage_error(format!(
+                        "E_INVALID_REQUEST: commands[{i}] uses mutating verb '{verb}'; a batch \
+                         accepts only read-only verbs (status|view|q|query|mem|diff|dossier). \
+                         Call open/claim/check/run individually via 'command'."
+                    )),
                 );
             }
-        };
-
-        let output = match execute_lyse(&self.config, &argv) {
-            Ok(out) => out,
-            Err(err) => ExecOutput {
-                exit_code: ExitCode::InternalError.as_i32(),
-                stdout: String::new(),
-                stderr: format!("E_INTERNAL: failed to spawn lyse binary: {}", err.kind()),
-                truncated: false,
-                timed_out: false,
-            },
-        };
-
-        tool_call_response(id, &output)
+            argvs.push(argv);
+        }
+        let (text, all_failed) = run_batch(&self.config, &argvs);
+        text_response(id, text, all_failed)
     }
 }
 
-fn tool_call_response(id: JsonValue, output: &ExecOutput) -> JsonValue {
+fn usage_error(stderr: String) -> ExecOutput {
+    ExecOutput {
+        exit_code: ExitCode::UsageError.as_i32(),
+        stdout: String::new(),
+        stderr,
+        truncated: false,
+        timed_out: false,
+    }
+}
+
+fn execute_or_internal_error(config: &ShimConfig, argv: &[String]) -> ExecOutput {
+    execute_lyse(config, argv).unwrap_or_else(|err| ExecOutput {
+        exit_code: ExitCode::InternalError.as_i32(),
+        stdout: String::new(),
+        stderr: format!("E_INTERNAL: failed to spawn lyse binary: {}", err.kind()),
+        truncated: false,
+        timed_out: false,
+    })
+}
+
+/// Run validated batch `argvs` sequentially and render them as `=== [i/N] <args> ===`
+/// sections. Returns the text and whether every entry failed.
+///
+/// Bounds: the combined text never exceeds `config.max_output_bytes` (each entry gets the
+/// unused remainder split evenly over the entries still to run, so short outputs donate
+/// their slack to later ones), and the whole batch shares one `config.timeout` wall clock.
+fn run_batch(config: &ShimConfig, argvs: &[Vec<String>]) -> (String, bool) {
+    let cap = config.max_output_bytes.max(1);
+    let deadline = Instant::now() + config.timeout;
+    let total = argvs.len();
+    let mut remaining = cap.saturating_sub(BATCH_SUMMARY_RESERVE);
     let mut text = String::new();
-    if !output.stdout.is_empty() {
-        text.push_str(&output.stdout);
-        if !text.ends_with('\n') {
-            text.push('\n');
+    let mut failed = 0usize;
+
+    for (i, argv) in argvs.iter().enumerate() {
+        let share = remaining / (total - i);
+        let header = batch_header(i + 1, total, argv);
+        let time_left = deadline.saturating_duration_since(Instant::now());
+        let output = if time_left.is_zero() {
+            ExecOutput {
+                exit_code: ExitCode::Timeout.as_i32(),
+                stdout: String::new(),
+                stderr: "E_TIMEOUT: batch wall-clock budget exhausted; not run".to_string(),
+                truncated: false,
+                timed_out: false,
+            }
+        } else {
+            let sub = ShimConfig {
+                lyse_bin: config.lyse_bin.clone(),
+                timeout: time_left,
+                max_output_bytes: share.max(1),
+            };
+            execute_or_internal_error(&sub, argv)
+        };
+        if is_error_exit(output.exit_code) {
+            failed += 1;
         }
+        let overhead = header.len()
+            + TRUNCATION_NOTE.len()
+            + if output.timed_out {
+                TIMEOUT_NOTE.len()
+            } else {
+                0
+            }
+            + exit_line(output.exit_code).len()
+            + 1;
+        let section = format!(
+            "{header}{}\n",
+            render_output(&output, share.saturating_sub(overhead))
+        );
+        remaining = remaining.saturating_sub(section.len());
+        text.push_str(&section);
     }
-    if !output.stderr.is_empty() {
-        text.push_str(&output.stderr);
-        if !text.ends_with('\n') {
-            text.push('\n');
+
+    text.push_str(&format!(
+        "# batch: {total} command(s), {} ok, {failed} failed",
+        total - failed
+    ));
+    // Last-resort guard for caps too small to hold even the fixed per-entry overhead.
+    if text.len() > cap {
+        text.truncate(floor_char_boundary(&text, cap));
+    }
+    (text, failed == total)
+}
+
+/// `=== [i/N] <argv> ===\n` with control characters escaped and the argv bounded.
+fn batch_header(n: usize, total: usize, argv: &[String]) -> String {
+    let mut args = String::new();
+    for (k, arg) in argv.iter().enumerate() {
+        if k > 0 {
+            args.push(' ');
         }
+        args.extend(arg.chars().flat_map(char::escape_debug));
     }
-    if output.timed_out {
-        text.push_str("E_TIMEOUT: lyse invocation exceeded wall-clock timeout\n");
+    if args.len() > MAX_BATCH_HEADER_ARGS_BYTES {
+        args.truncate(floor_char_boundary(&args, MAX_BATCH_HEADER_ARGS_BYTES - 3));
+        args.push_str("...");
     }
-    if output.truncated {
-        text.push_str("# lyse-shim: output truncated at byte cap\n");
+    format!("=== [{n}/{total}] {args} ===\n")
+}
+
+fn floor_char_boundary(s: &str, max: usize) -> usize {
+    if max >= s.len() {
+        return s.len();
     }
-    let exit_label = ExitCode::from_i32(output.exit_code)
+    (0..=max)
+        .rev()
+        .find(|&i| s.is_char_boundary(i))
+        .unwrap_or(0)
+}
+
+fn exit_line(code: i32) -> String {
+    let exit_label = ExitCode::from_i32(code)
         .map(ExitCode::name)
         .unwrap_or("unknown");
-    text.push_str(&format!("# exit_code={} ({exit_label})", output.exit_code));
+    format!("# exit_code={code} ({exit_label})")
+}
 
+/// Render one invocation as stdout, stderr, notes and the `# exit_code=` line, cutting the
+/// stdout+stderr body to at most `body_budget` bytes (with a truncation note when cut).
+fn render_output(output: &ExecOutput, body_budget: usize) -> String {
+    let mut body = String::new();
+    for stream in [&output.stdout, &output.stderr] {
+        if !stream.is_empty() {
+            body.push_str(stream);
+            if !body.ends_with('\n') {
+                body.push('\n');
+            }
+        }
+    }
+    let mut truncated = output.truncated;
+    if body.len() > body_budget {
+        truncated = true;
+        body.truncate(floor_char_boundary(&body, body_budget.saturating_sub(1)));
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+    }
+    let mut text = body;
+    if output.timed_out {
+        text.push_str(TIMEOUT_NOTE);
+    }
+    if truncated {
+        text.push_str(TRUNCATION_NOTE);
+    }
+    text.push_str(&exit_line(output.exit_code));
+    text
+}
+
+fn tool_call_response(id: JsonValue, output: &ExecOutput) -> JsonValue {
+    text_response(
+        id,
+        render_output(output, usize::MAX),
+        is_error_exit(output.exit_code),
+    )
+}
+
+fn text_response(id: JsonValue, text: String, is_error: bool) -> JsonValue {
     // Emit the output once in `content[0].text` and omit `structuredContent`:
     // MCP clients that prefer `structuredContent` on non-error calls would otherwise
     // hide `content[0].text` whenever status-only fields are placed there.
@@ -1291,10 +1584,7 @@ fn tool_call_response(id: JsonValue, output: &ExecOutput) -> JsonValue {
                 ("text".to_string(), JsonValue::String(text)),
             ])]),
         ),
-        (
-            "isError".to_string(),
-            JsonValue::Bool(is_error_exit(output.exit_code)),
-        ),
+        ("isError".to_string(), JsonValue::Bool(is_error)),
     ]);
     jsonrpc_result(id, result)
 }
@@ -1421,12 +1711,22 @@ mod tests {
             tools[0].get("name").and_then(JsonValue::as_str),
             Some("lyse")
         );
-        let req_fields = tools[0]
-            .get("inputSchema")
-            .and_then(|s| s.get("required"))
-            .and_then(JsonValue::as_array)
-            .unwrap();
-        assert_eq!(req_fields, &[JsonValue::String("command".to_string())]);
+        // Exactly one of `command` / `commands` is required; the shim enforces that itself
+        // because top-level `oneOf` is not portable across MCP clients.
+        let schema = tools[0].get("inputSchema").unwrap();
+        assert_eq!(schema.get("required"), None);
+        let props = schema.get("properties").unwrap();
+        assert_eq!(
+            props
+                .get("command")
+                .and_then(|c| c.get("type"))
+                .and_then(JsonValue::as_str),
+            Some("string")
+        );
+        let batch = props.get("commands").unwrap();
+        assert_eq!(batch.get("type").and_then(JsonValue::as_str), Some("array"));
+        assert_eq!(batch.get("minItems").and_then(JsonValue::as_i64), Some(1));
+        assert_eq!(batch.get("maxItems").and_then(JsonValue::as_i64), Some(8));
     }
 
     #[test]
@@ -1963,6 +2263,12 @@ mod tests {
             "TOOL_DESCRIPTION is {} bytes",
             TOOL_DESCRIPTION.len()
         );
+        // Keep headroom under the hard limit for future verbs.
+        assert!(
+            TOOL_DESCRIPTION.len() <= 820,
+            "TOOL_DESCRIPTION is {} bytes",
+            TOOL_DESCRIPTION.len()
+        );
         assert!(
             tools.len() < 1200,
             "tools/list result is {} bytes",
@@ -1986,6 +2292,9 @@ mod tests {
             "--preanalyze",
             "--check equiv",
             "mem 0xVA <len> --u8|--u32|--u64",
+            "dossier 0xVA|--audit|--diff <ws>",
+            "commands: [...]",
+            "algo/vuln tags",
         ] {
             assert!(
                 TOOL_DESCRIPTION.contains(needle),
@@ -2009,5 +2318,413 @@ mod tests {
         for verb in ALLOWED_VERBS {
             assert!(msg.contains(verb), "{msg} lacks {verb}");
         }
+    }
+
+    #[test]
+    fn dossier_verb_and_flags_are_allowlisted() {
+        let ok = [
+            (
+                "dossier 0x401000 --depth 2",
+                vec!["dossier", "0x401000", "--depth", "2"],
+            ),
+            ("dossier --audit", vec!["dossier", "--audit"]),
+            (
+                "dossier --diff abcd1234",
+                vec!["dossier", "--diff", "abcd1234"],
+            ),
+            (
+                "--ws abcd dossier 0x401000 --depth=0 --lines 1:40",
+                vec![
+                    "--ws",
+                    "abcd",
+                    "dossier",
+                    "0x401000",
+                    "--depth=0",
+                    "--lines",
+                    "1:40",
+                ],
+            ),
+            (
+                "lyse dossier 0x401000 --depth 3 --lines=5: --ws=ef01",
+                vec![
+                    "dossier",
+                    "0x401000",
+                    "--depth",
+                    "3",
+                    "--lines=5:",
+                    "--ws=ef01",
+                ],
+            ),
+            (
+                "dossier 0x401000 --lines 7",
+                vec!["dossier", "0x401000", "--lines", "7"],
+            ),
+            ("dossier --help", vec!["dossier", "--help"]),
+            ("dossier -h", vec!["dossier", "-h"]),
+        ];
+        for (cmd, want) in ok {
+            assert_eq!(
+                parse_lyse_command(cmd).unwrap_or_else(|e| panic!("{cmd}: {e}")),
+                want,
+                "{cmd}"
+            );
+        }
+
+        let bad_value = |err: &ParseCommandError, flag: &str| matches!(err, ParseCommandError::InvalidFlagValue(f, _) if f == flag);
+        for cmd in [
+            "dossier --depth 4",
+            "dossier 0x401000 --depth=4",
+            "dossier --depth x",
+            "dossier --depth -1",
+            "dossier --depth +2",
+            "dossier --depth ' 2'",
+            "dossier --depth 99999999999999999999999",
+            "view 0x401000 --depth 4 --c",
+            "view 0x401000 --depth=x",
+        ] {
+            let err = parse_lyse_command(cmd).unwrap_err();
+            assert!(bad_value(&err, "--depth"), "{cmd}: {err}");
+        }
+        for cmd in [
+            "dossier 0x1 --lines 0:5",
+            "dossier 0x1 --lines 9:3",
+            "dossier 0x1 --lines a:b",
+            "dossier 0x1 --lines :5",
+            "dossier 0x1 --lines 1:2:3",
+        ] {
+            let err = parse_lyse_command(cmd).unwrap_err();
+            assert!(bad_value(&err, "--lines"), "{cmd}: {err}");
+        }
+        for cmd in ["dossier --diff not-hex", "dossier --diff=zz"] {
+            let err = parse_lyse_command(cmd).unwrap_err();
+            assert!(bad_value(&err, "--diff"), "{cmd}: {err}");
+        }
+        for (cmd, flag) in [
+            ("dossier --bogus", "--bogus"),
+            ("dossier 0x1 --c", "--c"),
+            ("dossier --audit=1", "--audit=1"),
+            ("dossier 0x1 --wait", "--wait"),
+            ("dossier 0x1 --match foo", "--match"),
+            ("status --audit", "--audit"),
+            ("view 0x1 --diff abcd", "--diff"),
+        ] {
+            assert_eq!(
+                parse_lyse_command(cmd),
+                Err(ParseCommandError::DisallowedFlag(flag.to_string())),
+                "{cmd}"
+            );
+        }
+        for (cmd, flag) in [("dossier --depth", "--depth"), ("dossier --diff", "--diff")] {
+            assert_eq!(
+                parse_lyse_command(cmd),
+                Err(ParseCommandError::MissingFlagValue(flag.to_string())),
+                "{cmd}"
+            );
+        }
+        assert!(parse_lyse_command("dossier 0x1; id").is_err());
+    }
+
+    fn call_batch_json(server: &ShimServer, commands: &[&str]) -> JsonValue {
+        let items = commands
+            .iter()
+            .map(|c| JsonValue::String((*c).to_string()))
+            .collect();
+        call_args(server, vec![("commands", JsonValue::Array(items))])
+    }
+
+    fn call_args(server: &ShimServer, args: Vec<(&str, JsonValue)>) -> JsonValue {
+        let req = JsonValue::Object(vec![
+            ("jsonrpc".to_string(), JsonValue::String("2.0".to_string())),
+            ("id".to_string(), JsonValue::int(1)),
+            (
+                "method".to_string(),
+                JsonValue::String("tools/call".to_string()),
+            ),
+            (
+                "params".to_string(),
+                JsonValue::Object(vec![
+                    ("name".to_string(), JsonValue::String("lyse".to_string())),
+                    (
+                        "arguments".to_string(),
+                        JsonValue::Object(
+                            args.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+                        ),
+                    ),
+                ]),
+            ),
+        ]);
+        server.handle_message(&req).unwrap()
+    }
+
+    fn is_error(reply: &JsonValue) -> Option<bool> {
+        reply
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(JsonValue::as_bool)
+    }
+
+    fn rpc_error_code(reply: &JsonValue) -> Option<i64> {
+        reply
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_i64)
+    }
+
+    fn server_for(script: &TempScript, max_output_bytes: usize) -> ShimServer {
+        ShimServer::new(ShimConfig {
+            lyse_bin: script.bin.clone(),
+            timeout: Duration::from_secs(5),
+            max_output_bytes,
+        })
+    }
+
+    /// Mock that logs every invocation next to itself, so tests can prove nothing ran.
+    const RECORDING_MOCK: &str =
+        "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/ran\"\necho \"out:$*\"\n";
+
+    fn ran_log(script: &TempScript) -> String {
+        fs::read_to_string(script.dir.join("ran")).unwrap_or_default()
+    }
+
+    #[test]
+    fn batch_runs_up_to_8_read_only_commands_in_order() {
+        let script = TempScript::new("batch-ok", RECORDING_MOCK);
+        let server = server_for(&script, DEFAULT_MAX_OUTPUT_BYTES);
+        let cmds = [
+            "status",
+            "view 0x401000 --c --depth 2",
+            "q 'SELECT count(*) FROM fn'",
+            "query consts 0x6a09e667",
+            "mem 0x402000 64 --u32",
+            "--ws abcd diff 1a2b3c4d --fn 0x401000",
+            "dossier 0x401000 --depth 1",
+            "lyse dossier --audit",
+        ];
+        let reply = call_batch_json(&server, &cmds);
+        assert_eq!(is_error(&reply), Some(false));
+        let text = content_text(&reply);
+        assert!(text.len() <= DEFAULT_MAX_OUTPUT_BYTES);
+        let want = [
+            ("status", "status"),
+            ("view 0x401000 --c --depth 2", "view 0x401000 --c --depth 2"),
+            ("q SELECT count(*) FROM fn", "q SELECT count(*) FROM fn"),
+            ("query consts 0x6a09e667", "query consts 0x6a09e667"),
+            ("mem 0x402000 64 --u32", "mem 0x402000 64 --u32"),
+            (
+                "--ws abcd diff 1a2b3c4d --fn 0x401000",
+                "--ws abcd diff 1a2b3c4d --fn 0x401000",
+            ),
+            ("dossier 0x401000 --depth 1", "dossier 0x401000 --depth 1"),
+            ("dossier --audit", "dossier --audit"),
+        ];
+        let mut expected = String::new();
+        for (i, (header, args)) in want.iter().enumerate() {
+            expected.push_str(&format!(
+                "=== [{}/8] {header} ===\nout:{args}\n# exit_code=0 (success)\n",
+                i + 1
+            ));
+        }
+        expected.push_str("# batch: 8 command(s), 8 ok, 0 failed");
+        assert_eq!(text, expected);
+        // Sequential, in order, one process per entry.
+        let ran: Vec<String> = ran_log(&script).lines().map(str::to_string).collect();
+        assert_eq!(ran, want.map(|(_, args)| args.to_string()));
+
+        // A single-entry batch works too.
+        let one = call_batch_json(&server, &["status"]);
+        assert_eq!(is_error(&one), Some(false));
+        assert!(content_text(&one).starts_with("=== [1/1] status ===\nout:status\n"));
+    }
+
+    #[test]
+    fn batch_output_stays_inside_byte_cap() {
+        let noisy = TempScript::new(
+            "batch-noisy",
+            "#!/bin/sh\nawk 'BEGIN { for (i=0; i<500; i++) printf \"AAAAAAAAAA\" }'\necho tail >&2\n",
+        );
+        let small = TempScript::new("batch-small", "#!/bin/sh\necho short\n");
+        for cap in [1024usize, 2048, 4096] {
+            let server = server_for(&noisy, cap);
+            let reply = call_batch_json(&server, &["status", "view 0x1 --c", "dossier --audit"]);
+            assert_eq!(is_error(&reply), Some(false));
+            let text = content_text(&reply);
+            assert!(text.len() <= cap, "cap {cap}: {} bytes", text.len());
+            for n in 1..=3 {
+                assert!(text.contains(&format!("=== [{n}/3] ")), "cap {cap}: {text}");
+            }
+            assert_eq!(text.matches(TRUNCATION_NOTE).count(), 3, "{text}");
+            assert_eq!(text.matches("# exit_code=0 (success)\n").count(), 3);
+            assert!(text.ends_with("# batch: 3 command(s), 3 ok, 0 failed"));
+            // Most of the cap goes to command output, not overhead.
+            assert!(text.matches('A').count() > cap / 2, "cap {cap}: {text}");
+        }
+
+        // Unused budget of a short entry carries over to the next one.
+        let server = server_for(&small, 1024);
+        let reply = call_batch_json(&server, &["status", "status"]);
+        let text = content_text(&reply);
+        assert!(!text.contains(TRUNCATION_NOTE), "{text}");
+        assert!(text.len() <= 1024);
+
+        // A huge argument is shortened in the header and control characters are escaped.
+        let long_sql = format!("q 'SELECT\n{}'", "x".repeat(4000));
+        let reply = call_batch_json(&server, &[&long_sql]);
+        let text = content_text(&reply);
+        let header = text.lines().next().unwrap();
+        assert!(header.starts_with("=== [1/1] q SELECT\\nxxx"), "{header}");
+        assert!(header.ends_with("... ==="), "{header}");
+        assert!(header.len() <= MAX_BATCH_HEADER_ARGS_BYTES + 20);
+    }
+
+    #[test]
+    fn batch_reports_failures_per_entry_and_errors_only_when_all_fail() {
+        let script = TempScript::new(
+            "batch-mixed",
+            "#!/bin/sh\ncase \"$1\" in\n  status) echo fine; exit 0 ;;\n  view) echo queued; exit 3 ;;\n  *) echo \"E_UNSUPPORTED: $2\" >&2; exit 4 ;;\nesac\n",
+        );
+        let server = server_for(&script, 4096);
+        let mixed = call_batch_json(&server, &["status", "view 0x1 --c", "dossier 0xdead"]);
+        // Some entries succeeded: the batch is not an error, failures are shown inline.
+        assert_eq!(is_error(&mixed), Some(false));
+        let text = content_text(&mixed);
+        assert_eq!(
+            text,
+            "=== [1/3] status ===\nfine\n# exit_code=0 (success)\n\
+             === [2/3] view 0x1 --c ===\nqueued\n# exit_code=3 (miss)\n\
+             === [3/3] dossier 0xdead ===\nE_UNSUPPORTED: 0xdead\n# exit_code=4 (unsupported)\n\
+             # batch: 3 command(s), 2 ok, 1 failed"
+        );
+
+        let all_bad = call_batch_json(&server, &["dossier 0x1", "mem 0x2 4 --u8"]);
+        assert_eq!(is_error(&all_bad), Some(true));
+        let text = content_text(&all_bad);
+        assert!(text.contains("E_UNSUPPORTED: 0x1\n"));
+        assert!(text.ends_with("# batch: 2 command(s), 0 ok, 2 failed"));
+
+        // A binary that cannot be spawned fails every entry.
+        let missing = ShimServer::new(ShimConfig {
+            lyse_bin: script.dir.join("does-not-exist"),
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 4096,
+        });
+        let reply = call_batch_json(&missing, &["status", "view 0x1"]);
+        assert_eq!(is_error(&reply), Some(true));
+        assert_eq!(
+            content_text(&reply)
+                .matches("E_INTERNAL: failed to spawn")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn batch_shares_one_wall_clock_budget() {
+        let slow = TempScript::new("batch-slow", "#!/bin/sh\nexec sleep 5\n");
+        let server = ShimServer::new(ShimConfig {
+            lyse_bin: slow.bin.clone(),
+            timeout: Duration::from_millis(150),
+            max_output_bytes: 4096,
+        });
+        let started = Instant::now();
+        let reply = call_batch_json(&server, &["status", "status", "status"]);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(is_error(&reply), Some(true));
+        let text = content_text(&reply);
+        assert!(text.contains(TIMEOUT_NOTE), "{text}");
+        assert_eq!(
+            text.matches("budget exhausted; not run").count(),
+            2,
+            "{text}"
+        );
+        assert!(text.ends_with("# batch: 3 command(s), 0 ok, 3 failed"));
+    }
+
+    #[test]
+    fn batch_rejects_bad_shapes_mutating_verbs_and_injection_before_running_anything() {
+        let script = TempScript::new("batch-reject", RECORDING_MOCK);
+        let server = server_for(&script, 4096);
+        let s = |v: &str| JsonValue::String(v.to_string());
+
+        // Shape errors are JSON-RPC invalid params.
+        let nine: Vec<&str> = vec!["status"; MAX_BATCH_COMMANDS + 1];
+        for reply in [
+            call_batch_json(&server, &[]),
+            call_batch_json(&server, &nine),
+            call_args(
+                &server,
+                vec![
+                    ("command", s("status")),
+                    ("commands", JsonValue::Array(vec![s("status")])),
+                ],
+            ),
+            call_args(&server, vec![]),
+            call_args(&server, vec![("commands", s("status"))]),
+            call_args(
+                &server,
+                vec![(
+                    "commands",
+                    JsonValue::Array(vec![s("status"), JsonValue::int(1)]),
+                )],
+            ),
+            call_args(&server, vec![("commands", JsonValue::Null)]),
+            call_args(
+                &server,
+                vec![("command", JsonValue::Array(vec![s("status")]))],
+            ),
+            call_args(&server, vec![("cmd", s("status"))]),
+        ] {
+            assert_eq!(rpc_error_code(&reply), Some(-32602), "{reply:?}");
+        }
+
+        // Any mutating verb anywhere rejects the whole batch.
+        for batch in [
+            vec!["claim name 0x401000 foo", "status"],
+            vec!["status", "check 42 --mode equiv", "view 0x1 --c"],
+            vec!["status", "view 0x1", "open /tmp/x.bin"],
+            vec!["status", "run --bp 0x401000"],
+            vec!["status", "--ws abcd claim note 0x1 hi"],
+            vec!["lyse open /tmp/x.bin --preanalyze"],
+            vec!["claim --help"],
+        ] {
+            let reply = call_batch_json(&server, &batch);
+            assert_eq!(is_error(&reply), Some(true), "{batch:?}");
+            let text = content_text(&reply);
+            assert!(text.contains("mutating verb"), "{text}");
+            assert!(text.contains("individually via 'command'"), "{text}");
+            assert!(text.ends_with("# exit_code=2 (usage_error)"), "{text}");
+        }
+
+        // Shell injection or an invalid entry anywhere rejects the whole batch.
+        for batch in [
+            vec!["status", "status; id"],
+            vec!["view $(id)", "status"],
+            vec!["status", "view `id`"],
+            vec!["status", "status | cat /etc/passwd"],
+            vec!["status", "status > /tmp/out"],
+            vec!["status", "status\nid"],
+            vec!["status", "sh -c id"],
+            vec!["status", "dossier --depth 4"],
+            vec!["status", ""],
+        ] {
+            let reply = call_batch_json(&server, &batch);
+            assert_eq!(is_error(&reply), Some(true), "{batch:?}");
+            let text = content_text(&reply);
+            assert!(text.starts_with("E_"), "{text}");
+            assert!(
+                text.contains("(commands[1])") || text.contains("(commands[0])"),
+                "{text}"
+            );
+        }
+
+        assert_eq!(
+            ran_log(&script),
+            "",
+            "no batch entry may run after a rejection"
+        );
+
+        // Mutating verbs still work one at a time via `command`.
+        let single = call_args(&server, vec![("command", s("claim name 0x401000 foo"))]);
+        assert_eq!(is_error(&single), Some(false));
+        assert_eq!(ran_log(&script), "claim name 0x401000 foo\n");
     }
 }

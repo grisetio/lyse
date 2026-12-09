@@ -22,7 +22,8 @@
 //! code, error, unstructured_gotos, warnings: [{kind, message, line, address}],
 //! variables: [{name, type, kind, arg_index, ...}], ...}]}`.
 //! The C text in `code` (or `pseudocode`) goes through
-//! [`translate_c_pseudocode_redacted`].
+//! [`translate_c_pseudocode_redacted`]. Either form's tokens then go through
+//! [`crate::simplify::simplify_tokens`], which only removes tokens.
 //!
 //! A record can instead carry a structured `ast` object. Its schema is below; it
 //! is translated node by node, and any free-form text inside it (type spellings,
@@ -62,6 +63,7 @@ use lyse_proto::wire::{
 
 use crate::json::{self, Json};
 use crate::pool::StderrClass;
+use crate::simplify;
 
 // ===========================================================================
 // Handle index from T0/T1 facts
@@ -443,7 +445,7 @@ pub fn translate_record_parts(
     }
     declare_variables(&mut scope, rec.get("variables"));
 
-    let tokens = if let Some(ast) = rec.get("ast").filter(|a| !a.is_null()) {
+    let mut tokens = if let Some(ast) = rec.get("ast").filter(|a| !a.is_null()) {
         AstEmitter::new(&mut scope).function(ast)
     } else {
         let code = rec
@@ -455,6 +457,8 @@ pub fn translate_record_parts(
             None => return Err(engine_error(rec.get("error"))),
         }
     };
+    // Both forms are C: drop unused declarations, identities, and stacked casts.
+    simplify::simplify_tokens(&mut tokens);
 
     Ok((tokens, record_diags(rec)))
 }

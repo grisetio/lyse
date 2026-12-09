@@ -12,6 +12,7 @@ use lyse_proto::id::JobId;
 use lyse_proto::wire::{DaemonRequest, DaemonResponse};
 
 use crate::attest::TrustVerifier;
+use crate::cmds::semantics::WorkspaceSemantics;
 use crate::daemon::send_request;
 use crate::db::{
     TriageSummary, WorkspaceSnapshot, load_all_signed_checks, load_job_from_snapshot,
@@ -136,6 +137,14 @@ fn status_job(env: &LyseEnv, job_id: JobId) -> Result<ExitCode, CliError> {
 fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
     let snap = WorkspaceSnapshot::open(env)?;
     let triage = snap.load_triage_summary()?;
+    // Keep `status` within the G-READ 5 ms p50 gate on huge (20k-fn) snapshots;
+    // `dossier --audit`, `query consts`, and `query suspicious` still scan on demand.
+    let total_fns = snap.manifest.app_fns.saturating_add(snap.manifest.lib_fns);
+    let sem = if total_fns <= 2_000 {
+        crate::cmds::semantics::scan_workspace(env, &snap)
+    } else {
+        WorkspaceSemantics::default()
+    };
     let mut out = io::stdout().lock();
 
     writeln!(out, "workspace={}", snap.slice_sha256).map_err(io_err)?;
@@ -188,7 +197,7 @@ fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
         }
     }
 
-    write_triage(&triage, &mut out)?;
+    write_triage(&triage, &sem, &mut out)?;
 
     // §3.2: `--verify` checks Ed25519 signatures of workspace attestations against `trust.pub`.
     if verify {
@@ -274,8 +283,15 @@ fn sibling_workspaces(ws_root: &std::path::Path, current: &str) -> (Vec<String>,
     (list, total)
 }
 
+/// Most semantic `algo:` / `audit_hints:` functions surfaced in `lyse status`.
+const TRIAGE_SEMANTIC_HITS: usize = 6;
+
 /// Compact triage block: only enums, numbers, VAs, and allowlisted safe tokens.
-fn write_triage<W: Write>(t: &TriageSummary, out: &mut W) -> Result<(), CliError> {
+fn write_triage<W: Write>(
+    t: &TriageSummary,
+    sem: &WorkspaceSemantics,
+    out: &mut W,
+) -> Result<(), CliError> {
     if let Some(f) = t.format.as_deref().filter(|f| is_closed_label(f)) {
         writeln!(out, "format={f}").map_err(io_err)?;
     }
@@ -324,6 +340,12 @@ fn write_triage<W: Write>(t: &TriageSummary, out: &mut W) -> Result<(), CliError
         )
         .map_err(io_err)?;
     }
+    if let Some(line) = sem.format_status_algo(TRIAGE_SEMANTIC_HITS) {
+        writeln!(out, "{line}").map_err(io_err)?;
+    }
+    if let Some(line) = sem.format_status_audit(TRIAGE_SEMANTIC_HITS) {
+        writeln!(out, "{line}").map_err(io_err)?;
+    }
     writeln!(out, "{SCHEMA_LINE}").map_err(io_err)?;
     Ok(())
 }
@@ -341,9 +363,9 @@ const SCHEMA_LINE: &str = "schema: fn(entry_va,size,name,lib,n_blocks,sym,flags)
 /// Runtime reference: the highest-leverage commands, three compact lines (INV-OUT-1).
 /// view, claim, and check block by default (bounded); `--no-wait` returns a job ID.
 const HINT_LINES: [&str; 3] = [
-    "tips: view 0xVA --c --depth 2 --rodata --deref-syms | view --match <pat> --c | view --all --c | view 0xVA --c --outline (big fn: --lines S:E map) | view 0xVA --c --t3 (deep decompile)",
+    "tips: dossier 0xVA|--audit|--diff <ws> | view 0xVA --c --depth 2 --rodata --deref-syms | view --match <pat> --c | view --all --c | view 0xVA --c --outline | --t3",
     "tips: diff <ws_old> [ws_new] | query paths --to <import|0xVA> | query consts <hex|0xIMM|text> | query suspicious | q '<sql>' --header --hex | view idx/strings.tsv --match <s>",
-    "tips: claim impl 0xVA --src - --check equiv (blocks; verdict = exit code) | mem 0xVA <len> --u8|--u32|--u64 (C array) | open <bin> --preanalyze | add --no-wait to any view/claim/check to queue and return a job ID",
+    "tips: claim impl 0xVA --src - --check equiv (blocks; verdict = exit code) | mem 0xVA <len> --u8|--u32|--u64 (C array) | open <bin> --preanalyze | add --no-wait to queue",
 ];
 
 fn current_host_os_isa() -> Option<HostOsIsa> {

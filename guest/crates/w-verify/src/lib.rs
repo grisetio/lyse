@@ -10,6 +10,8 @@
 //!   coverage-guided greybox mutation toward the root function's own constants
 //! - Closure-mode target execution: in-binary callees run natively; only imports, `--stub`
 //!   addresses, and system calls are external
+//! - Simplest-first boundary corpus and a bounded deterministic counterexample minimizer
+//!   ([`shrink`]), so a failure reports a root-cause input such as `0x80000000`
 //! - Stingy failure feedback (`INV-ATT-5`)
 
 pub mod abi;
@@ -21,6 +23,7 @@ pub mod dictionary;
 pub mod emu;
 pub mod harness;
 pub mod ipc;
+pub mod shrink;
 
 pub use coordinator::{
     DEFAULT_INSN_BUDGET, VerifierConfig, VerifyError, VerifyRequest, default_sleigh_processors_dir,

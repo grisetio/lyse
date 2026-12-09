@@ -458,10 +458,10 @@ kind = "image"
 status = "pinned"
 # /bin: lyse-guest, lyse-jail, w-native, w-kuna, w-dex, w-apple (static musl);
 # kuna at /usr/bin/kuna with its closure under /nix/store.
-# rootfs.squashfs sha256 fcdb8d6d0bc720870faa7769e081191421db3d20490f4c71bdff0685426fc9f1
+# rootfs.squashfs sha256 4087b0007abe891a986a327177032073e4d66d74285f90646764f61cd80f33c0
 version = "0.1.0"
 source_url = "https://github.com/grisetio/lyse/tree/main/nix"
-source_hash = "sha256-/NuNbQvHIIcPqndp4IEZFCHbPSBJD0xxvf8GhUJvyfE="
+source_hash = "sha256-QIewAHq+iRqYajJxdwMgc+TWbXQoX5BkZ2T2HNgPM8A="
 spdx = "LicenseRef-lyse-aggregate"
 use = "Root filesystem of Zone 2A analysis microVMs (T0, T1, T2)"
 redistributed = true
@@ -476,13 +476,13 @@ kind = "image"
 status = "pinned"
 # /bin: lyse-guest, lyse-jail, w-verify (static musl); the closures of the
 # unwrapped clang, ld.lld, and ghidra-sleigh-specs under /nix/store.
-# rootfs.squashfs sha256 c2bc8a4ad00ab27f0b07e7c40d97e929331e200ce48568be1ad3b8cca3ef73b7
+# rootfs.squashfs sha256 581e715cee76416a5bd1da7077fd09ceabb9d00c3b836633348be8178b8c9fb3
 version = "0.1.0"
 source_url = "https://github.com/grisetio/lyse/tree/main/nix"
-source_hash = "sha256-wryKStAKsn8LB+fEDZfpKTMeIAzkhWi+GtO4zKPvc7c="
+source_hash = "sha256-WB5xXO52QWpb0dpwd/0Jzqu50Aw7g2YzNIvoF4uMn7M="
 # SHA-256 of rootfs.squashfs that lyse-trust records as verifier_image_hash
 # in attestations (aarch64-linux guest).
-verifier_image_hash = "c2bc8a4ad00ab27f0b07e7c40d97e929331e200ce48568be1ad3b8cca3ef73b7"
+verifier_image_hash = "581e715cee76416a5bd1da7077fd09ceabb9d00c3b836633348be8178b8c9fb3"
 spdx = "LicenseRef-lyse-aggregate"
 use = "Root filesystem of the ephemeral Zone 2B verifier microVM (w-verify)"
 redistributed = true

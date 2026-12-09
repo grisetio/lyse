@@ -7,14 +7,15 @@
 //! computes `FnContentHash` v1; and emits validated closed `Token` streams for every
 //! function (`INV-RED-2`, `INV-RED-3`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use iced_x86::{
-    Decoder as IcedDecoder, DecoderOptions, Mnemonic as IcedMnemonic, OpKind, Register as IcedReg,
+    Decoder as IcedDecoder, DecoderOptions, InstructionInfoFactory, Mnemonic as IcedMnemonic,
+    OpAccess, OpKind, Register as IcedReg,
 };
 use lyse_disasm::{
-    Analysis, AnalysisInput, AnalysisOptions, CallKind as DisasmCallKind, DecodedInsn, FlowKind,
-    Function, Isa, MemRefKind, analyze,
+    Analysis, AnalysisInput, AnalysisOptions, BasicBlock, CallKind as DisasmCallKind, DecodedInsn,
+    FlowKind, Function, Isa, MemRefKind, PageOp, analyze,
 };
 use lyse_proto::id::{FnContentHash, FnHashAlg, Sha256};
 use lyse_proto::token::{
@@ -94,6 +95,10 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
         object_starts,
     );
 
+    // Mapped data outside every executable section: where a register-carried load or an x86
+    // absolute operand reads data worth naming.
+    let is_data = |va: u64| flag_ctx.seg_of(va).is_some() && !flag_ctx.in_code(va);
+
     let mut fns: Vec<FnRecord> = Vec::with_capacity(analysis.functions.len().min(MAX_FNS));
     let mut calls: Vec<CallRecord> = Vec::new();
     let mut xrefs: Vec<XrefRecord> = Vec::new();
@@ -165,26 +170,47 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
             });
         }
 
-        for xr in &func.xrefs {
-            if xrefs.len() >= MAX_XREFS {
-                break;
-            }
-            // A recovered jump table is read by its dispatch (`MemRefKind::JumpTable`, from the
-            // indirect jump to entry 0); case targets are intra-function block edges.
-            let kind = if xr.addr_taken && xr.kind != MemRefKind::JumpTable {
-                XrefKind::Addr
-            } else {
-                XrefKind::Read
-            };
-            xrefs.push(XrefRecord {
-                from_va: xr.from_va,
-                to_va: xr.to_va,
-                kind,
-            });
-        }
+        // Loads through a register that carries a data address (`adrp`+`add`, then
+        // `ld1 {v0.16b}, [x1]`) read that data too.
+        let carried = carried_reads(func, &is_data);
+        let mut fn_xrefs: Vec<XrefRecord> = func
+            .xrefs
+            .iter()
+            .map(|xr| {
+                // A recovered jump table is read by its dispatch (`MemRefKind::JumpTable`, from
+                // the indirect jump to entry 0); case targets are intra-function block edges.
+                let kind = if xr.addr_taken && xr.kind != MemRefKind::JumpTable {
+                    XrefKind::Addr
+                } else {
+                    XrefKind::Read
+                };
+                XrefRecord {
+                    from_va: xr.from_va,
+                    to_va: xr.to_va,
+                    kind,
+                }
+            })
+            .collect();
+        fn_xrefs.extend(carried.iter().map(|(&from_va, r)| XrefRecord {
+            from_va,
+            to_va: r.target,
+            kind: XrefKind::Read,
+        }));
+        // Stable: records with equal addresses keep the `lyse-disasm` order.
+        fn_xrefs.sort_by_key(|x| (x.from_va, x.to_va));
+        fn_xrefs.dedup();
+        let room = MAX_XREFS.saturating_sub(xrefs.len());
+        xrefs.extend(fn_xrefs.into_iter().take(room));
 
         if asm_streams.len() < MAX_FN_TOKEN_STREAMS {
-            let tokens = emit_function_tokens(func, &known_fns, &t0.sym_by_va, &t0.str_by_va);
+            let operand_data = operand_data_refs(func, &carried, &is_data);
+            let tokens = emit_function_tokens(
+                func,
+                &known_fns,
+                &t0.sym_by_va,
+                &t0.str_by_va,
+                &operand_data,
+            );
             asm_streams.push(FnTokenStream {
                 entry_va: func.entry_va,
                 tokens,
@@ -996,44 +1022,548 @@ fn window_has_crypto_const(window: &[u8]) -> bool {
 }
 
 // ===========================================================================
+// Loads Through Registers That Carry a Data Address (`XrefKind::Read`)
+// ===========================================================================
+
+/// A load whose address a general register carries from an address computation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CarriedRead {
+    /// The first data address the instruction reads.
+    target: u64,
+    /// The memory operand is the register plus a constant without writeback, so the token
+    /// emitter can show the data address in its place.
+    nameable: bool,
+}
+
+/// Data address known to be in each tracked general register: x86 full registers by iced
+/// number, AArch64 `x0..=x30`, AArch32 `r0..=r14`.
+type RegAddrs = BTreeMap<u16, u64>;
+
+/// Registers whose address agrees on both incoming paths.
+fn meet_reg_addrs(a: &RegAddrs, b: &RegAddrs) -> RegAddrs {
+    a.iter()
+        .filter(|&(r, v)| b.get(r) == Some(v))
+        .map(|(&r, &v)| (r, v))
+        .collect()
+}
+
+/// Block visits allowed per block in [`carried_reads`]. After its first visit a block's entry
+/// state only loses registers, so real CFGs settle in a few visits; the bound caps adversarial
+/// input, which then reports no carried reads at all.
+const CARRY_VISITS_PER_BLOCK: usize = 64;
+
+/// Loads in `func` that read mapped data through a register holding a computed address.
+///
+/// `lyse-disasm` records the address an instruction computes (`lea rax, [rip + X]`,
+/// `adrp` + `add`, `adr`, `mov eax, imm32`) and the loads that encode their address
+/// (`movdqa xmm0, [rip + X]`, `adrp` + `ldr q0, [x0, #:lo12:X]`, `ldr q0, <literal>`). A constant
+/// loaded through the computed register (`adrp x1, X; add x1, x1, #:lo12:X; ld1 {v0.16b}, [x1]`,
+/// or `adr r0, X; vldr d0, [r0]`) has no read of its own there.
+///
+/// A forward must-analysis over the CFG tracks which general registers hold a known address
+/// (from those computations, `add`/`sub` of a constant, and register moves; any other write and
+/// every call clears a register). A load whose base register holds an address, with no index
+/// register, reads that address plus its constant offset. Only targets for which `is_data`
+/// holds are kept.
+fn carried_reads(func: &Function, is_data: &dyn Fn(u64) -> bool) -> HashMap<u64, CarriedRead> {
+    let n = func.blocks.len();
+    let mut reads = HashMap::new();
+    if n == 0 {
+        return reads;
+    }
+    let index: HashMap<u64, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.start_va, i))
+        .collect();
+    let mut tracker = CarryTracker::new(func.isa);
+    let mut entry: Vec<Option<RegAddrs>> = vec![None; n];
+    let start = index.get(&func.entry_va).copied().unwrap_or(0);
+    entry[start] = Some(RegAddrs::new());
+    let mut queue = VecDeque::from([start]);
+    let mut queued = vec![false; n];
+    queued[start] = true;
+    let mut budget = n.saturating_mul(CARRY_VISITS_PER_BLOCK);
+    while let Some(b) = queue.pop_front() {
+        queued[b] = false;
+        if budget == 0 {
+            return reads;
+        }
+        budget -= 1;
+        let Some(state) = entry[b].clone() else {
+            continue;
+        };
+        let out = tracker.run_block(&func.blocks[b], state, None);
+        for succ in &func.blocks[b].succs {
+            let Some(&j) = index.get(succ) else { continue };
+            let merged = match &entry[j] {
+                None => out.clone(),
+                Some(cur) => meet_reg_addrs(cur, &out),
+            };
+            if entry[j].as_ref() != Some(&merged) {
+                entry[j] = Some(merged);
+                if !queued[j] {
+                    queued[j] = true;
+                    queue.push_back(j);
+                }
+            }
+        }
+    }
+    let mut sink = ReadSink {
+        reads: &mut reads,
+        is_data,
+    };
+    for (block, state) in func.blocks.iter().zip(entry) {
+        tracker.run_block(block, state.unwrap_or_default(), Some(&mut sink));
+    }
+    reads
+}
+
+/// Where [`CarryTracker`] records the reads it resolves.
+struct ReadSink<'a> {
+    reads: &'a mut HashMap<u64, CarriedRead>,
+    is_data: &'a dyn Fn(u64) -> bool,
+}
+
+impl ReadSink<'_> {
+    fn record(&mut self, insn: &DecodedInsn, target: u64, nameable: bool) {
+        if (self.is_data)(target) {
+            self.reads
+                .entry(insn.va)
+                .or_insert(CarriedRead { target, nameable });
+        }
+    }
+}
+
+/// True for an access that reads memory.
+fn x86_access_reads(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
+}
+
+/// True for an access that may change a register.
+fn x86_access_writes(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
+}
+
+/// The per-instruction transfer function of [`carried_reads`].
+struct CarryTracker {
+    isa: Isa,
+    x86_info: InstructionInfoFactory,
+}
+
+impl CarryTracker {
+    fn new(isa: Isa) -> Self {
+        Self {
+            isa,
+            x86_info: InstructionInfoFactory::new(),
+        }
+    }
+
+    fn run_block(
+        &mut self,
+        block: &BasicBlock,
+        mut state: RegAddrs,
+        mut sink: Option<&mut ReadSink<'_>>,
+    ) -> RegAddrs {
+        for insn in &block.insns {
+            match self.isa {
+                Isa::X86_64 | Isa::X86 => self.step_x86(insn, &mut state, sink.as_deref_mut()),
+                Isa::Aarch64 => step_arm64(insn, &mut state, sink.as_deref_mut()),
+                Isa::Arm32 | Isa::Thumb => {
+                    step_arm32(self.isa, insn, &mut state, sink.as_deref_mut())
+                }
+            }
+        }
+        state
+    }
+
+    fn step_x86(
+        &mut self,
+        insn: &DecodedInsn,
+        state: &mut RegAddrs,
+        sink: Option<&mut ReadSink<'_>>,
+    ) {
+        let mut decoder = IcedDecoder::with_ip(
+            self.isa.address_bits(),
+            insn.raw(),
+            insn.va,
+            DecoderOptions::NONE,
+        );
+        let ins = decoder.decode();
+        if ins.is_invalid() {
+            state.clear();
+            return;
+        }
+        let mask = self.isa.address_mask();
+        let key = |r: IcedReg| r.full_register() as u16;
+        let held = |state: &RegAddrs, r: IcedReg| {
+            if r == IcedReg::None {
+                return None;
+            }
+            let v = state.get(&key(r)).copied()?;
+            Some(if r.size() == 4 { v & 0xFFFF_FFFF } else { v })
+        };
+        let info = self.x86_info.info(&ins);
+
+        // The explicit memory operand reads `[base + disp]` through a register that holds an
+        // address.
+        if let Some(sink) = sink
+            && ins.mnemonic() != IcedMnemonic::Lea
+            && let Some(op) = (0..ins.op_count()).find(|&i| ins.op_kind(i) == OpKind::Memory)
+            && x86_access_reads(info.op_access(op))
+            && !ins.is_ip_rel_memory_operand()
+            && ins.memory_index() == IcedReg::None
+            && !matches!(ins.memory_segment(), IcedReg::FS | IcedReg::GS)
+            && let Some(base) = held(state, ins.memory_base())
+        {
+            let target = base.wrapping_add(ins.memory_displacement64()) & mask;
+            sink.record(insn, target, true);
+        }
+
+        // The address this instruction puts in its destination, from the state before it.
+        let def = (|| {
+            if ins.op_count() != 2 || ins.op0_kind() != OpKind::Register {
+                return None;
+            }
+            let dest = ins.op0_register();
+            if !dest.is_gpr() || dest.size() < 4 {
+                return None;
+            }
+            let value = match (ins.mnemonic(), ins.op1_kind()) {
+                (IcedMnemonic::Lea, OpKind::Memory) => {
+                    if ins.is_ip_rel_memory_operand() {
+                        ins.ip_rel_memory_address()
+                    } else if ins.memory_index() != IcedReg::None {
+                        return None;
+                    } else if ins.memory_base() == IcedReg::None {
+                        ins.memory_displacement64()
+                    } else {
+                        held(state, ins.memory_base())?.wrapping_add(ins.memory_displacement64())
+                    }
+                }
+                (
+                    IcedMnemonic::Mov,
+                    OpKind::Immediate32 | OpKind::Immediate64 | OpKind::Immediate32to64,
+                ) => {
+                    // Only an immediate `lyse-disasm` already reads as a possible pointer.
+                    let v = ins.immediate(1);
+                    insn.mem_refs
+                        .iter()
+                        .any(|m| m.kind == MemRefKind::Immediate && m.target == v)
+                        .then_some(v)?
+                }
+                (IcedMnemonic::Mov, OpKind::Register) if ins.op1_register().is_gpr() => {
+                    held(state, ins.op1_register())?
+                }
+                _ => return None,
+            };
+            let value = if dest.size() == 4 {
+                value & 0xFFFF_FFFF
+            } else {
+                value
+            };
+            Some((key(dest), value & mask))
+        })();
+
+        if matches!(insn.flow, FlowKind::Call(_) | FlowKind::IndirectCall) {
+            state.clear();
+        } else {
+            for r in info.used_registers() {
+                if x86_access_writes(r.access()) {
+                    state.remove(&key(r.register()));
+                }
+            }
+        }
+        if let Some((r, v)) = def {
+            state.insert(r, v);
+        }
+    }
+}
+
+/// Clear the registers in `writes` (bit `n` = register `n`), or every register after a call.
+fn clear_gpr_writes(insn: &DecodedInsn, state: &mut RegAddrs) {
+    if matches!(insn.flow, FlowKind::Call(_) | FlowKind::IndirectCall) {
+        state.clear();
+    } else {
+        state.retain(|&r, _| insn.gpr_writes & (1u32 << (r & 31)) == 0);
+    }
+}
+
+fn step_arm64(insn: &DecodedInsn, state: &mut RegAddrs, sink: Option<&mut ReadSink<'_>>) {
+    let raw = insn.raw();
+    if raw.len() < 4 {
+        state.clear();
+        return;
+    }
+    let w = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let reg = |field: u32| (field & 0x1F) as u16;
+
+    // A load whose base register holds an address and that `lyse-disasm` did not already pair
+    // with its ADRP.
+    let paired = insn
+        .mem_refs
+        .iter()
+        .any(|m| m.kind == MemRefKind::PagePair && !m.addr_taken);
+    if let Some(sink) = sink
+        && !paired
+        && let Ok(decoded) = ArmDecoder::default().decode(&mut U8Reader::new(raw))
+        && format!("{}", decoded.opcode)
+            .to_ascii_lowercase()
+            .starts_with("ld")
+    {
+        let access = decoded.operands.iter().find_map(|op| match *op {
+            ArmOperand::RegPreIndex(base, offset, wb) => Some((base, i64::from(offset), !wb)),
+            ArmOperand::RegPostIndex(base, _) | ArmOperand::RegPostIndexReg(base, _) => {
+                Some((base, 0, false))
+            }
+            _ => None,
+        });
+        if let Some((base, offset, nameable)) = access
+            && base != 31
+            && let Some(&addr) = state.get(&base)
+        {
+            sink.record(insn, addr.wrapping_add(offset as u64), nameable);
+        }
+    }
+
+    // The address this instruction puts in its destination, from the state before it.
+    let page_pair_addr = insn
+        .mem_refs
+        .iter()
+        .find(|m| m.kind == MemRefKind::PagePair && m.addr_taken)
+        .map(|m| m.target);
+    let adr = insn
+        .mem_refs
+        .iter()
+        .find(|m| m.kind == MemRefKind::PcRelative && m.addr_taken)
+        .map(|m| m.target);
+    let def = if let PageOp::Def { reg, page } = insn.page_op {
+        Some((u16::from(reg), page))
+    } else if let Some(target) = adr {
+        Some((reg(w), target))
+    } else if w & 0xFF80_0000 == 0x9100_0000 {
+        // ADD Xd, Xn, #imm12{, LSL #12}
+        let imm = u64::from((w >> 10) & 0xFFF) << (12 * ((w >> 22) & 1));
+        page_pair_addr
+            .or_else(|| {
+                (reg(w >> 5) != 31)
+                    .then(|| state.get(&reg(w >> 5)).map(|a| a.wrapping_add(imm)))
+                    .flatten()
+            })
+            .map(|a| (reg(w), a))
+    } else if w & 0xFF80_0000 == 0xD100_0000 {
+        // SUB Xd, Xn, #imm12{, LSL #12}
+        let imm = u64::from((w >> 10) & 0xFFF) << (12 * ((w >> 22) & 1));
+        (reg(w >> 5) != 31)
+            .then(|| {
+                state
+                    .get(&reg(w >> 5))
+                    .map(|a| (reg(w), a.wrapping_sub(imm)))
+            })
+            .flatten()
+    } else if w & 0xFFE0_FFE0 == 0xAA00_03E0 {
+        // MOV Xd, Xm (ORR Xd, XZR, Xm)
+        state.get(&reg(w >> 16)).map(|&a| (reg(w), a))
+    } else {
+        None
+    };
+
+    clear_gpr_writes(insn, state);
+    if let Some((r, a)) = def
+        && r != 31
+    {
+        state.insert(r, a);
+    }
+}
+
+/// A VFP or Advanced SIMD load that `yaxpeax-arm` does not decode: `vldr <Dd|Sd>, [Rn, #±imm]`
+/// or `vld1`..`vld4` (multiple structures, one lane, all lanes). Returns the base register, the
+/// byte offset of the first read, and whether the base register is written back.
+fn arm32_simd_load(isa: Isa, raw: &[u8]) -> Option<(u8, i64, bool)> {
+    let &[a, b, c, d, ..] = raw else {
+        return None;
+    };
+    // T32 keeps the first halfword in the high half, so both encodings share their bit layout.
+    let (word, vldr_space, vldn_prefix) = if isa == Isa::Thumb {
+        let hw1 = u32::from(u16::from_le_bytes([a, b]));
+        let hw2 = u32::from(u16::from_le_bytes([c, d]));
+        let word = (hw1 << 16) | hw2;
+        (word, word >> 24 == 0xED, 0xF9)
+    } else {
+        let word = u32::from_le_bytes([a, b, c, d]);
+        (word, word >> 28 != 0xF, 0xF4)
+    };
+    let rn = ((word >> 16) & 0xF) as u8;
+    // VLDR: cond 1101 U D 01 Rn Vd 101 sz imm8
+    if vldr_space && word & 0x0F30_0E00 == 0x0D10_0A00 {
+        let imm = i64::from(word & 0xFF) << 2;
+        let offset = if word & (1 << 23) != 0 { imm } else { -imm };
+        return Some((rn, offset, false));
+    }
+    // VLDn: 1111 0100 A D 1 0 Rn Vd ... Rm (A32), 1111 1001 A D 1 0 Rn | Vd ... Rm (T32).
+    // `Rm` = 15 leaves `Rn`; any other `Rm` writes it back.
+    if word >> 24 == vldn_prefix && word & 0x0030_0000 == 0x0020_0000 {
+        return Some((rn, 0, word & 0xF != 0xF));
+    }
+    None
+}
+
+fn step_arm32(isa: Isa, insn: &DecodedInsn, state: &mut RegAddrs, sink: Option<&mut ReadSink<'_>>) {
+    if let Some((rn, offset, writeback)) = arm32_simd_load(isa, insn.raw()) {
+        if let Some(sink) = sink
+            && let Some(&addr) = state.get(&u16::from(rn))
+        {
+            let target = addr.wrapping_add(offset as u64) & isa.address_mask();
+            sink.record(insn, target, !writeback);
+        }
+        // The encoding is exact: only a written-back base changes a general register.
+        if writeback {
+            state.remove(&u16::from(rn));
+        }
+        return;
+    }
+    let adr = insn
+        .mem_refs
+        .iter()
+        .find(|m| m.kind == MemRefKind::PcRelative && m.addr_taken)
+        .map(|m| m.target);
+    let decoded = if sink.is_some() || adr.is_some() {
+        a32_decoder(isa).decode(&mut U8Reader::new(insn.raw())).ok()
+    } else {
+        None
+    };
+
+    // A load whose base register (not `pc`) holds an address.
+    if let Some(sink) = sink
+        && let Some(decoded) = &decoded
+    {
+        let name = format!("{}", decoded.opcode).to_ascii_lowercase();
+        if name.starts_with("ldr") || name.starts_with("vld") {
+            let access = decoded.operands.iter().find_map(|op| match *op {
+                A32Operand::RegDeref(r) => Some((r, 0i64, true)),
+                A32Operand::RegDerefPreindexOffset(r, imm, add, wb) => {
+                    let imm = i64::from(imm);
+                    Some((r, if add { imm } else { -imm }, !wb))
+                }
+                A32Operand::RegDerefPostindexOffset(r, ..) => Some((r, 0, false)),
+                _ => None,
+            });
+            if let Some((r, offset, nameable)) = access
+                && r.number() != 15
+                && let Some(&addr) = state.get(&u16::from(r.number()))
+            {
+                let target = addr.wrapping_add(offset as u64) & isa.address_mask();
+                sink.record(insn, target, nameable);
+            }
+        }
+    }
+
+    // `adr rd, <label>` puts the label's address in `rd`.
+    let def = adr.and_then(|target| match decoded.as_ref()?.operands[0] {
+        A32Operand::Reg(rd) if rd.number() != 15 => Some((u16::from(rd.number()), target)),
+        _ => None,
+    });
+    clear_gpr_writes(insn, state);
+    if let Some((r, a)) = def {
+        state.insert(r, a);
+    }
+}
+
+/// Data addresses the memory operands of `func` read without encoding them PC-relatively, keyed
+/// by instruction address: nameable [`carried_reads`], and x86 absolute operands (`[abs32]`)
+/// that point into mapped data.
+fn operand_data_refs(
+    func: &Function,
+    carried: &HashMap<u64, CarriedRead>,
+    is_data: &dyn Fn(u64) -> bool,
+) -> HashMap<u64, u64> {
+    let mut refs: HashMap<u64, u64> = carried
+        .iter()
+        .filter(|(_, r)| r.nameable)
+        .map(|(&va, r)| (va, r.target))
+        .collect();
+    if matches!(func.isa, Isa::X86_64 | Isa::X86) {
+        for insn in func.blocks.iter().flat_map(|b| &b.insns) {
+            if let Some(m) = insn
+                .mem_refs
+                .iter()
+                .find(|m| m.kind == MemRefKind::Absolute && is_data(m.target))
+            {
+                refs.entry(insn.va).or_insert(m.target);
+            }
+        }
+    }
+    refs
+}
+
+// ===========================================================================
 // Closed Token IR Emission (INV-RED-2, INV-RED-3)
 // ===========================================================================
 
-fn resolve_target_token(
-    va: u64,
-    block_labels: &HashMap<u64, u32>,
-    known_fns: &HashSet<u64>,
-    sym_by_va: &HashMap<u64, RedactedSymMeta>,
-    str_by_va: &HashMap<u64, lyse_proto::handle::Handle>,
-) -> Token {
-    if let Some(&label) = block_labels.get(&va) {
-        return Token::Label(label);
-    }
-    if let Some(&handle) = str_by_va.get(&va) {
-        return Token::StrRef(handle);
-    }
-    if let Some(meta) = sym_by_va.get(&va) {
-        if let Some(idx) = meta.safe_token {
-            return Token::SafeToken(idx);
-        }
-        return Token::SymRef(meta.handle);
-    }
-    if known_fns.contains(&va) {
-        return Token::FnRef(va);
-    }
-    Token::DataRef(va)
+/// Lookups that name an address in the closed Token IR: the function's block labels, then T0
+/// strings, symbols and imports, known function entries, and otherwise a `dat_<va>` handle.
+struct Names<'a> {
+    block_labels: HashMap<u64, u32>,
+    known_fns: &'a HashSet<u64>,
+    sym_by_va: &'a HashMap<u64, RedactedSymMeta>,
+    str_by_va: &'a HashMap<u64, lyse_proto::handle::Handle>,
 }
 
+impl Names<'_> {
+    fn resolve(&self, va: u64) -> Token {
+        if let Some(&label) = self.block_labels.get(&va) {
+            return Token::Label(label);
+        }
+        if let Some(&handle) = self.str_by_va.get(&va) {
+            return Token::StrRef(handle);
+        }
+        if let Some(meta) = self.sym_by_va.get(&va) {
+            if let Some(idx) = meta.safe_token {
+                return Token::SafeToken(idx);
+            }
+            return Token::SymRef(meta.handle);
+        }
+        if self.known_fns.contains(&va) {
+            return Token::FnRef(va);
+        }
+        Token::DataRef(va)
+    }
+
+    /// True when `va` has a name of its own: a string, a symbol or import, or a function.
+    fn knows(&self, va: u64) -> bool {
+        self.str_by_va.contains_key(&va)
+            || self.sym_by_va.contains_key(&va)
+            || self.known_fns.contains(&va)
+    }
+}
+
+/// Emit the closed token stream of `func`. `operand_data` maps an instruction address to the
+/// data address its memory operand reads when the operand does not encode it PC-relatively
+/// ([`operand_data_refs`]); that operand renders as the address's name.
 fn emit_function_tokens(
     func: &Function,
     known_fns: &HashSet<u64>,
     sym_by_va: &HashMap<u64, RedactedSymMeta>,
     str_by_va: &HashMap<u64, lyse_proto::handle::Handle>,
+    operand_data: &HashMap<u64, u64>,
 ) -> Vec<Token> {
     let mut block_labels: HashMap<u64, u32> = HashMap::with_capacity(func.blocks.len());
     for (idx, blk) in func.blocks.iter().enumerate() {
         block_labels.insert(blk.start_va, idx as u32);
     }
+    let names = Names {
+        block_labels,
+        known_fns,
+        sym_by_va,
+        str_by_va,
+    };
 
     // Reserve headroom so we never exceed `MAX_TOKENS_PER_STREAM`.
     let cap_limit = MAX_TOKENS_PER_STREAM.saturating_sub(48);
@@ -1068,33 +1598,15 @@ fn emit_function_tokens(
             out.push(Token::Punct(Punct::Colon));
             out.push(Token::Layout(Layout::Space));
 
+            let data = operand_data.get(&insn.va).copied();
             match func.isa {
-                Isa::X86_64 | Isa::X86 => emit_x86_insn_tokens(
-                    func.isa.address_bits(),
-                    insn,
-                    &block_labels,
-                    known_fns,
-                    sym_by_va,
-                    str_by_va,
-                    &mut out,
-                ),
-                Isa::Aarch64 => emit_arm64_insn_tokens(
-                    insn,
-                    &block_labels,
-                    known_fns,
-                    sym_by_va,
-                    str_by_va,
-                    &mut out,
-                ),
-                Isa::Arm32 | Isa::Thumb => emit_arm32_insn_tokens(
-                    func.isa,
-                    insn,
-                    &block_labels,
-                    known_fns,
-                    sym_by_va,
-                    str_by_va,
-                    &mut out,
-                ),
+                Isa::X86_64 | Isa::X86 => {
+                    emit_x86_insn_tokens(func.isa.address_bits(), insn, data, &names, &mut out)
+                }
+                Isa::Aarch64 => emit_arm64_insn_tokens(insn, data, &names, &mut out),
+                Isa::Arm32 | Isa::Thumb => {
+                    emit_arm32_insn_tokens(func.isa, insn, data, &names, &mut out)
+                }
             }
 
             out.push(Token::Layout(Layout::Newline));
@@ -1173,13 +1685,13 @@ pub(crate) fn iced_reg_to_table(r: IcedReg) -> Option<u16> {
     lookup_register(iced_lower_name(r, &mut buf)?)
 }
 
+/// Emit one x86 instruction. `data` names the data address the explicit memory operand reads
+/// when its encoding does not (a register-carried address, or an absolute address in mapped data).
 fn emit_x86_insn_tokens(
     bitness: u32,
     insn: &DecodedInsn,
-    block_labels: &HashMap<u64, u32>,
-    known_fns: &HashSet<u64>,
-    sym_by_va: &HashMap<u64, RedactedSymMeta>,
-    str_by_va: &HashMap<u64, lyse_proto::handle::Handle>,
+    data: Option<u64>,
+    names: &Names<'_>,
     out: &mut Vec<Token>,
 ) {
     let mut decoder = IcedDecoder::with_ip(bitness, insn.raw(), insn.va, DecoderOptions::NONE);
@@ -1227,13 +1739,7 @@ fn emit_x86_insn_tokens(
             }
             OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
                 let target = ins.near_branch_target();
-                out.push(resolve_target_token(
-                    target,
-                    block_labels,
-                    known_fns,
-                    sym_by_va,
-                    str_by_va,
-                ));
+                out.push(names.resolve(target));
             }
             OpKind::Immediate8 => {
                 out.push(Token::Number {
@@ -1258,17 +1764,8 @@ fn emit_x86_insn_tokens(
             }
             OpKind::Immediate32 => {
                 let v = u64::from(ins.immediate32());
-                if str_by_va.contains_key(&v)
-                    || sym_by_va.contains_key(&v)
-                    || known_fns.contains(&v)
-                {
-                    out.push(resolve_target_token(
-                        v,
-                        block_labels,
-                        known_fns,
-                        sym_by_va,
-                        str_by_va,
-                    ));
+                if names.knows(v) {
+                    out.push(names.resolve(v));
                 } else {
                     out.push(Token::Number {
                         value: v,
@@ -1279,17 +1776,8 @@ fn emit_x86_insn_tokens(
             }
             OpKind::Immediate64 => {
                 let v = ins.immediate64();
-                if str_by_va.contains_key(&v)
-                    || sym_by_va.contains_key(&v)
-                    || known_fns.contains(&v)
-                {
-                    out.push(resolve_target_token(
-                        v,
-                        block_labels,
-                        known_fns,
-                        sym_by_va,
-                        str_by_va,
-                    ));
+                if names.knows(v) {
+                    out.push(names.resolve(v));
                 } else {
                     out.push(Token::Number {
                         value: v,
@@ -1330,13 +1818,10 @@ fn emit_x86_insn_tokens(
                 out.push(Token::Punct(Punct::LBracket));
                 if ins.is_ip_rel_memory_operand() {
                     let target = ins.ip_rel_memory_address();
-                    out.push(resolve_target_token(
-                        target,
-                        block_labels,
-                        known_fns,
-                        sym_by_va,
-                        str_by_va,
-                    ));
+                    out.push(names.resolve(target));
+                } else if let Some(target) = data {
+                    // A register-carried or absolute address of mapped data.
+                    out.push(names.resolve(target));
                 } else {
                     let mut has_term = false;
                     let base = ins.memory_base();
@@ -1390,19 +1875,10 @@ fn emit_x86_insn_tokens(
                         } else {
                             // Absolute address (`[abs32]` on i386, `[disp32]` on x86-64): name it
                             // like a RIP-relative operand when it is a known string, symbol, or
-                            // function.
+                            // function. Mapped data arrives as `data` above.
                             let abs = ins.memory_displacement64();
-                            if str_by_va.contains_key(&abs)
-                                || sym_by_va.contains_key(&abs)
-                                || known_fns.contains(&abs)
-                            {
-                                out.push(resolve_target_token(
-                                    abs,
-                                    block_labels,
-                                    known_fns,
-                                    sym_by_va,
-                                    str_by_va,
-                                ));
+                            if names.knows(abs) {
+                                out.push(names.resolve(abs));
                             } else {
                                 out.push(Token::Number {
                                     value: abs,
@@ -1520,27 +1996,10 @@ fn arm32_mnemonic_token(opcode: A32Opcode, cond: A32Cond) -> Token {
     lookup_mnemonic(&name).map_or(Token::Diag(DiagCode::UnknownIntrinsic), Token::Mnemonic)
 }
 
-fn push_arm32_imm(
-    value: u64,
-    block_labels: &HashMap<u64, u32>,
-    known_fns: &HashSet<u64>,
-    sym_by_va: &HashMap<u64, RedactedSymMeta>,
-    str_by_va: &HashMap<u64, lyse_proto::handle::Handle>,
-    out: &mut Vec<Token>,
-) {
+fn push_arm32_imm(value: u64, names: &Names<'_>, out: &mut Vec<Token>) {
     out.push(Token::Punct(Punct::Hash));
-    if value >= 0x1_0000
-        && (str_by_va.contains_key(&value)
-            || sym_by_va.contains_key(&value)
-            || known_fns.contains(&value))
-    {
-        out.push(resolve_target_token(
-            value,
-            block_labels,
-            known_fns,
-            sym_by_va,
-            str_by_va,
-        ));
+    if value >= 0x1_0000 && (names.knows(value)) {
+        out.push(names.resolve(value));
     } else {
         out.push(Token::Number {
             value,
@@ -1556,10 +2015,8 @@ fn push_arm32_imm(
 fn emit_arm32_insn_tokens(
     isa: Isa,
     insn: &DecodedInsn,
-    block_labels: &HashMap<u64, u32>,
-    known_fns: &HashSet<u64>,
-    sym_by_va: &HashMap<u64, RedactedSymMeta>,
-    str_by_va: &HashMap<u64, lyse_proto::handle::Handle>,
+    data: Option<u64>,
+    names: &Names<'_>,
     out: &mut Vec<Token>,
 ) {
     let mut reader = U8Reader::new(insn.raw());
@@ -1578,7 +2035,7 @@ fn emit_arm32_insn_tokens(
         .iter()
         .find(|m| m.kind == MemRefKind::PcRelative)
         .map(|m| m.target);
-    let resolve = |va: u64| resolve_target_token(va, block_labels, known_fns, sym_by_va, str_by_va);
+    let resolve = |va: u64| names.resolve(va);
 
     let mut first = true;
     for op in decoded.operands {
@@ -1620,14 +2077,20 @@ fn emit_arm32_insn_tokens(
             }
             A32Operand::RegDeref(r) => {
                 out.push(Token::Punct(Punct::LBracket));
-                out.push(arm32_reg_token(r));
+                // A register that carries a data address (`adr r0, lit; vldr d0, [r0]`).
+                match data {
+                    Some(target) => out.push(resolve(target)),
+                    None => out.push(arm32_reg_token(r)),
+                }
                 out.push(Token::Punct(Punct::RBracket));
             }
             A32Operand::RegDerefPreindexOffset(r, imm, add, wback) => {
                 out.push(Token::Punct(Punct::LBracket));
-                match pc_ref {
+                match (pc_ref, data) {
                     // A literal-pool load or PC-relative `vldr`: name the literal.
-                    Some(target) if r.number() == 15 => out.push(resolve(target)),
+                    (Some(target), _) if r.number() == 15 => out.push(resolve(target)),
+                    // A register that carries a data address.
+                    (_, Some(target)) if !wback => out.push(resolve(target)),
                     _ => {
                         out.push(arm32_reg_token(r));
                         if imm != 0 {
@@ -1689,28 +2152,14 @@ fn emit_arm32_insn_tokens(
                 }
                 out.push(arm32_reg_token(m));
             }
-            A32Operand::Imm12(v) => push_arm32_imm(
-                u64::from(v),
-                block_labels,
-                known_fns,
-                sym_by_va,
-                str_by_va,
-                out,
-            ),
+            A32Operand::Imm12(v) => push_arm32_imm(u64::from(v), names, out),
             A32Operand::Imm32(v) => {
                 // `adr` is decoded as `add`/`sub` from pc with an immediate: name the address.
                 match pc_ref {
                     Some(target) if insn.mem_refs.iter().any(|m| m.addr_taken) => {
                         out.push(resolve(target));
                     }
-                    _ => push_arm32_imm(
-                        u64::from(v),
-                        block_labels,
-                        known_fns,
-                        sym_by_va,
-                        str_by_va,
-                        out,
-                    ),
+                    _ => push_arm32_imm(u64::from(v), names, out),
                 }
             }
             A32Operand::BranchOffset(_) | A32Operand::BranchThumbOffset(_) => match flow_target {
@@ -1999,10 +2448,8 @@ fn arm64_resolve_alias(
 
 fn emit_arm64_insn_tokens(
     insn: &DecodedInsn,
-    block_labels: &HashMap<u64, u32>,
-    known_fns: &HashSet<u64>,
-    sym_by_va: &HashMap<u64, RedactedSymMeta>,
-    str_by_va: &HashMap<u64, lyse_proto::handle::Handle>,
+    data: Option<u64>,
+    names: &Names<'_>,
     out: &mut Vec<Token>,
 ) {
     let raw = insn.raw();
@@ -2092,23 +2539,11 @@ fn emit_arm64_insn_tokens(
                 } else {
                     insn.va.wrapping_add(rel as u64)
                 };
-                out.push(resolve_target_token(
-                    target,
-                    block_labels,
-                    known_fns,
-                    sym_by_va,
-                    str_by_va,
-                ));
+                out.push(names.resolve(target));
             }
             ArmOperand::Immediate(v) => {
                 if let Some(target) = page_pair_ref {
-                    out.push(resolve_target_token(
-                        target,
-                        block_labels,
-                        known_fns,
-                        sym_by_va,
-                        str_by_va,
-                    ));
+                    out.push(names.resolve(target));
                 } else {
                     out.push(Token::Punct(Punct::Hash));
                     out.push(Token::Number {
@@ -2136,13 +2571,7 @@ fn emit_arm64_insn_tokens(
             }
             ArmOperand::ImmShift(v, shift) | ArmOperand::ImmShiftMSL(v, shift) => {
                 if let Some(target) = page_pair_ref {
-                    out.push(resolve_target_token(
-                        target,
-                        block_labels,
-                        known_fns,
-                        sym_by_va,
-                        str_by_va,
-                    ));
+                    out.push(names.resolve(target));
                 } else {
                     let shifted = u64::from(v).wrapping_shl(u32::from(shift));
                     out.push(Token::Punct(Punct::Hash));
@@ -2198,14 +2627,9 @@ fn emit_arm64_insn_tokens(
             }
             ArmOperand::RegPreIndex(base, offset, writeback) => {
                 out.push(Token::Punct(Punct::LBracket));
-                if let Some(target) = page_pair_ref {
-                    out.push(resolve_target_token(
-                        target,
-                        block_labels,
-                        known_fns,
-                        sym_by_va,
-                        str_by_va,
-                    ));
+                // An ADRP-paired offset, or a register that carries a data address.
+                if let Some(target) = page_pair_ref.or(data.filter(|_| !writeback)) {
+                    out.push(names.resolve(target));
                 } else {
                     out.push(arm64_gpr_token(SizeCode::X, base, true));
                     if offset != 0 {
@@ -2341,15 +2765,15 @@ mod tests {
         });
         assert_eq!(analysis.functions.len(), 1);
         let insn = &analysis.functions[0].blocks[0].insns[0];
+        let (fns, syms, strs) = (HashSet::new(), HashMap::new(), HashMap::new());
+        let names = Names {
+            block_labels: HashMap::new(),
+            known_fns: &fns,
+            sym_by_va: &syms,
+            str_by_va: &strs,
+        };
         let mut out = Vec::new();
-        emit_arm64_insn_tokens(
-            insn,
-            &HashMap::new(),
-            &HashSet::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            &mut out,
-        );
+        emit_arm64_insn_tokens(insn, None, &names, &mut out);
         out
     }
 
@@ -2512,12 +2936,13 @@ mod tests {
             options: AnalysisOptions::default(),
         });
         let func = &analysis.functions[0];
-        let (labels, fns, syms, strs) = (
-            HashMap::new(),
-            HashSet::new(),
-            HashMap::new(),
-            HashMap::new(),
-        );
+        let (fns, syms, strs) = (HashSet::new(), HashMap::new(), HashMap::new());
+        let names = Names {
+            block_labels: HashMap::new(),
+            known_fns: &fns,
+            sym_by_va: &syms,
+            str_by_va: &strs,
+        };
         let mut insns: Vec<&DecodedInsn> = func.blocks.iter().flat_map(|b| &b.insns).collect();
         insns.sort_by_key(|i| i.va);
         insns
@@ -2525,16 +2950,10 @@ mod tests {
             .map(|insn| {
                 let mut out = Vec::new();
                 match isa {
-                    Isa::X86_64 | Isa::X86 => emit_x86_insn_tokens(
-                        isa.address_bits(),
-                        insn,
-                        &labels,
-                        &fns,
-                        &syms,
-                        &strs,
-                        &mut out,
-                    ),
-                    _ => emit_arm32_insn_tokens(isa, insn, &labels, &fns, &syms, &strs, &mut out),
+                    Isa::X86_64 | Isa::X86 => {
+                        emit_x86_insn_tokens(isa.address_bits(), insn, None, &names, &mut out)
+                    }
+                    _ => emit_arm32_insn_tokens(isa, insn, None, &names, &mut out),
                 }
                 out
             })
@@ -3119,5 +3538,389 @@ mod tests {
         assert!(window_has_crypto_const(&0x6a09_e667u32.to_be_bytes()));
         assert!(window_has_crypto_const(&0x6a09_e667u32.to_le_bytes()));
         assert!(!window_has_crypto_const(b"expand the path"));
+    }
+
+    // -----------------------------------------------------------------------
+    // `data_read` xrefs and `[dat_<va>]` operands for PC-relative data loads
+    // -----------------------------------------------------------------------
+
+    /// Run the whole T1 pass on a [`FlagFixture`]: one function at `CODE_VA`, the `r--` page at
+    /// `RODATA_VA`, and the `rw-` page at `DATA_VA`.
+    fn t1_of(fx: &FlagFixture) -> T1Output {
+        let t1 = analyze_t1(t1_input(fx), &fx.slice, &FlirtBank::empty());
+        for stream in &t1.facts.asm_streams {
+            for t in &stream.tokens {
+                t.validate().expect("closed token");
+            }
+        }
+        t1
+    }
+
+    /// The T0 output [`t1_of`] analyzes.
+    fn t1_input(fx: &FlagFixture) -> T0Output {
+        use lyse_proto::caps::TargetFormatIsa;
+        let format = match fx.isa {
+            Isa::X86_64 => TargetFormatIsa::ElfX86_64,
+            Isa::X86 => TargetFormatIsa::ElfX86,
+            Isa::Aarch64 => TargetFormatIsa::ElfAarch64,
+            Isa::Arm32 | Isa::Thumb => TargetFormatIsa::ElfArm32,
+        };
+        T0Output {
+            format,
+            isa: Some(fx.isa),
+            segs: fx.segs.clone(),
+            strs: fx.strs.clone(),
+            imps: Vec::new(),
+            syms: Vec::new(),
+            code_regions: vec![CodeRegionSpan {
+                va: CODE_VA,
+                file_start: 0,
+                file_end: fx.code_len,
+                is_stub_section: false,
+            }],
+            data_regions: vec![CodeRegionSpan {
+                va: RODATA_VA,
+                file_start: 0x1000,
+                file_end: 0x2000,
+                is_stub_section: false,
+            }],
+            seeds: vec![Seed {
+                va: CODE_VA,
+                kind: SeedKind::Symbol,
+            }],
+            relocs: Vec::new(),
+            noreturn: Vec::new(),
+            sym_by_va: HashMap::new(),
+            str_by_va: HashMap::new(),
+            macho_cleanroom: None,
+            metadata: Default::default(),
+        }
+    }
+
+    /// The xrefs that the instruction at `from` makes.
+    fn xrefs_from(t1: &T1Output, from: u64) -> Vec<(u64, XrefKind)> {
+        t1.facts
+            .xrefs
+            .iter()
+            .filter(|x| x.from_va == from)
+            .map(|x| (x.to_va, x.kind))
+            .collect()
+    }
+
+    /// The operand tokens of the instruction at `va` in the entry function's stream.
+    fn insn_tokens(t1: &T1Output, va: u64) -> Vec<Token> {
+        let toks = &t1
+            .facts
+            .asm_streams
+            .iter()
+            .find(|s| s.entry_va == CODE_VA)
+            .expect("entry stream")
+            .tokens;
+        let addr = Token::Number {
+            value: va,
+            width: 64,
+            radix: Radix::Hex,
+        };
+        let start = toks
+            .windows(2)
+            .position(|w| w == [addr, Token::Punct(Punct::Colon)])
+            .unwrap_or_else(|| panic!("no instruction at {va:#x}"));
+        toks[start + 2..]
+            .iter()
+            .take_while(|t| **t != Token::Layout(Layout::Newline))
+            .copied()
+            .collect()
+    }
+
+    /// The operand names `[dat_<target>]`.
+    fn names_data(tokens: &[Token], target: u64) -> bool {
+        tokens.windows(3).any(|w| {
+            w == [
+                Token::Punct(Punct::LBracket),
+                Token::DataRef(target),
+                Token::Punct(Punct::RBracket),
+            ]
+        })
+    }
+
+    /// `prefix` followed by the `disp32` that makes `[rip + disp32]` point at `target`.
+    fn x86_rip(code: &mut Vec<u8>, prefix: &[u8], target: u64) -> u64 {
+        let va = CODE_VA + code.len() as u64;
+        let end = va + prefix.len() as u64 + 4;
+        code.extend_from_slice(prefix);
+        code.extend_from_slice(&((target as i64 - end as i64) as i32).to_le_bytes());
+        va
+    }
+
+    #[test]
+    fn x86_64_sse_and_avx_rip_relative_loads_read_rodata() {
+        let mut code = Vec::new();
+        let loads: [(&str, &[u8]); 9] = [
+            ("movdqa xmm1", &[0x66, 0x0f, 0x6f, 0x0d]),
+            ("paddd xmm2", &[0x66, 0x0f, 0xfe, 0x15]),
+            ("movdqu xmm0", &[0xf3, 0x0f, 0x6f, 0x05]),
+            ("pxor xmm0", &[0x66, 0x0f, 0xef, 0x05]),
+            ("pmuludq xmm0", &[0x66, 0x0f, 0xf4, 0x05]),
+            ("por xmm0", &[0x66, 0x0f, 0xeb, 0x05]),
+            ("pand xmm0", &[0x66, 0x0f, 0xdb, 0x05]),
+            ("vmovdqa ymm0", &[0xc5, 0xfd, 0x6f, 0x05]),
+            ("mov eax", &[0x8b, 0x05]),
+        ];
+        let mut sites = Vec::new();
+        for (n, (what, prefix)) in loads.iter().enumerate() {
+            let target = RODATA_VA + 0x10 * (n as u64 + 1);
+            sites.push((*what, x86_rip(&mut code, prefix, target), target));
+        }
+        let lea_target = RODATA_VA + 0x400;
+        let lea_va = x86_rip(&mut code, &[0x48, 0x8d, 0x05], lea_target);
+        code.push(0xc3);
+        let t1 = t1_of(&FlagFixture::new(Isa::X86_64, &code));
+
+        for (what, va, target) in sites {
+            assert_eq!(
+                xrefs_from(&t1, va),
+                [(target, XrefKind::Read)],
+                "{what} at {va:#x}"
+            );
+            assert!(names_data(&insn_tokens(&t1, va), target), "{what}");
+        }
+        assert_eq!(xrefs_from(&t1, lea_va), [(lea_target, XrefKind::Addr)]);
+        assert!(names_data(&insn_tokens(&t1, lea_va), lea_target));
+    }
+
+    #[test]
+    fn x86_64_loads_through_a_lea_register_read_rodata() {
+        let mut code = Vec::new();
+        // lea rax, [rip + TABLE]
+        x86_rip(&mut code, &[0x48, 0x8d, 0x05], RODATA_VA + 0x100);
+        let load_va = CODE_VA + code.len() as u64;
+        code.extend_from_slice(&[0x66, 0x0f, 0x6f, 0x40, 0x10]); // movdqa xmm0, [rax + 0x10]
+        let copy_va = CODE_VA + code.len() as u64;
+        code.extend_from_slice(&[0x48, 0x89, 0xc1]); // mov rcx, rax
+        let via_copy_va = CODE_VA + code.len() as u64;
+        code.extend_from_slice(&[0x66, 0x0f, 0xfe, 0x49, 0x20]); // paddd xmm1, [rcx + 0x20]
+        let store_va = CODE_VA + code.len() as u64;
+        code.extend_from_slice(&[0x66, 0x0f, 0x7f, 0x00]); // movdqa [rax], xmm0 (a store)
+        let indexed_va = CODE_VA + code.len() as u64;
+        code.extend_from_slice(&[0x66, 0x0f, 0x6f, 0x04, 0x10]); // movdqa xmm0, [rax + rdx]
+        code.extend_from_slice(&[0x31, 0xc0]); // xor eax, eax
+        let clobbered_va = CODE_VA + code.len() as u64;
+        code.extend_from_slice(&[0x66, 0x0f, 0x6f, 0x00]); // movdqa xmm0, [rax]
+        code.push(0xc3);
+        let t1 = t1_of(&FlagFixture::new(Isa::X86_64, &code));
+
+        assert_eq!(
+            xrefs_from(&t1, load_va),
+            [(RODATA_VA + 0x110, XrefKind::Read)]
+        );
+        assert!(names_data(&insn_tokens(&t1, load_va), RODATA_VA + 0x110));
+        assert!(xrefs_from(&t1, copy_va).is_empty());
+        assert_eq!(
+            xrefs_from(&t1, via_copy_va),
+            [(RODATA_VA + 0x120, XrefKind::Read)]
+        );
+        for va in [store_va, indexed_va, clobbered_va] {
+            assert!(xrefs_from(&t1, va).is_empty(), "{va:#x}");
+            assert!(
+                !insn_tokens(&t1, va)
+                    .iter()
+                    .any(|t| matches!(t, Token::DataRef(_))),
+                "{va:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn x86_absolute_operands_in_mapped_data_render_as_data() {
+        // movdqa xmm0, [RODATA_VA + 0x10]; mov eax, [0x7ffe0000]; ret   (i386)
+        let mut code = vec![0x66, 0x0f, 0x6f, 0x05];
+        code.extend_from_slice(&((RODATA_VA + 0x10) as u32).to_le_bytes());
+        code.extend_from_slice(&[0xa1, 0x00, 0x00, 0xfe, 0x7f]);
+        code.push(0xc3);
+        let t1 = t1_of(&FlagFixture::new(Isa::X86, &code));
+        assert_eq!(
+            xrefs_from(&t1, CODE_VA),
+            [(RODATA_VA + 0x10, XrefKind::Read)]
+        );
+        assert!(names_data(&insn_tokens(&t1, CODE_VA), RODATA_VA + 0x10));
+        // An unmapped absolute address stays a number.
+        let unmapped = insn_tokens(&t1, CODE_VA + 8);
+        assert!(!unmapped.iter().any(|t| matches!(t, Token::DataRef(_))));
+        assert!(unmapped.contains(&Token::Number {
+            value: 0x7ffe_0000,
+            width: 64,
+            radix: Radix::Hex,
+        }));
+    }
+
+    /// `B.cond` from `from` to `to` (`cond` 1 = NE).
+    fn arm64_bcond(from: u64, to: u64, cond: u32) -> u32 {
+        let imm19 = (((to as i64 - from as i64) >> 2) as u32) & 0x7_FFFF;
+        0x5400_0000 | (imm19 << 5) | cond
+    }
+
+    #[test]
+    fn arm64_adrp_ldr_q_and_literal_q_loads_read_rodata() {
+        let words = [
+            0xB000_0000, // adrp x0, RODATA_VA
+            0x3DC0_0400, // ldr q0, [x0, #0x10]
+            0x9C00_7FC1, // ldr q1, <CODE_VA + 8 + 0xff8 = RODATA_VA>
+            0xFD40_0801, // ldr d1, [x0, #0x10]
+            ARM_RET,
+        ];
+        let t1 = t1_of(&FlagFixture::new(Isa::Aarch64, &arm64_code(&words)));
+        assert_eq!(
+            xrefs_from(&t1, CODE_VA + 4),
+            [(RODATA_VA + 0x10, XrefKind::Read)]
+        );
+        assert!(names_data(&insn_tokens(&t1, CODE_VA + 4), RODATA_VA + 0x10));
+        assert_eq!(xrefs_from(&t1, CODE_VA + 8), [(RODATA_VA, XrefKind::Read)]);
+        assert!(
+            insn_tokens(&t1, CODE_VA + 8).contains(&Token::DataRef(RODATA_VA)),
+            "literal load names its target"
+        );
+        assert_eq!(
+            xrefs_from(&t1, CODE_VA + 12),
+            [(RODATA_VA + 0x10, XrefKind::Read)]
+        );
+    }
+
+    #[test]
+    fn arm64_vector_loads_through_adrp_add_read_rodata() {
+        let words = [
+            0xB000_0001, // 0x1000 adrp x1, RODATA_VA
+            0x9100_8021, // 0x1004 add x1, x1, #0x20
+            0x4C40_7020, // 0x1008 ld1 {v0.16b}, [x1]
+            0x3DC0_0422, // 0x100c ldr q2, [x1, #0x10]
+            0xAD41_1023, // 0x1010 ldp q3, q4, [x1, #0x20]
+            0x4CDF_7020, // 0x1014 ld1 {v0.16b}, [x1], #16   (post-index: reads x1, then moves it)
+            0x3DC0_0025, // 0x1018 ldr q5, [x1]              (x1 moved: unknown)
+            0xD280_0001, // 0x101c mov x1, #0
+            0x3DC0_0026, // 0x1020 ldr q6, [x1]
+            ARM_RET,
+        ];
+        let t1 = t1_of(&FlagFixture::new(Isa::Aarch64, &arm64_code(&words)));
+        assert_eq!(
+            xrefs_from(&t1, CODE_VA + 4),
+            [(RODATA_VA + 0x20, XrefKind::Addr)]
+        );
+        for (va, target) in [
+            (CODE_VA + 0x8, RODATA_VA + 0x20),
+            (CODE_VA + 0xc, RODATA_VA + 0x30),
+            (CODE_VA + 0x10, RODATA_VA + 0x40),
+        ] {
+            assert_eq!(xrefs_from(&t1, va), [(target, XrefKind::Read)], "{va:#x}");
+            assert!(names_data(&insn_tokens(&t1, va), target), "{va:#x}");
+        }
+        // The post-index load reads x1 but keeps the register in its operand.
+        assert_eq!(
+            xrefs_from(&t1, CODE_VA + 0x14),
+            [(RODATA_VA + 0x20, XrefKind::Read)]
+        );
+        assert!(!names_data(
+            &insn_tokens(&t1, CODE_VA + 0x14),
+            RODATA_VA + 0x20
+        ));
+        for va in [CODE_VA + 0x18, CODE_VA + 0x20] {
+            assert!(xrefs_from(&t1, va).is_empty(), "{va:#x}");
+        }
+    }
+
+    #[test]
+    fn arm64_shifted_add_and_register_move_carry_the_address() {
+        let words = [
+            0xB000_0001, // adrp x1, RODATA_VA
+            0x9140_0421, // add x1, x1, #1, lsl #12   (DATA_VA)
+            0xAA01_03E2, // mov x2, x1
+            0xD100_4042, // sub x2, x2, #0x10
+            0x3DC0_0440, // ldr q0, [x2, #0x10]
+            ARM_RET,
+        ];
+        let t1 = t1_of(&FlagFixture::new(Isa::Aarch64, &arm64_code(&words)));
+        assert_eq!(xrefs_from(&t1, CODE_VA + 0x10), [(DATA_VA, XrefKind::Read)]);
+        assert!(names_data(&insn_tokens(&t1, CODE_VA + 0x10), DATA_VA));
+    }
+
+    #[test]
+    fn arm64_carried_address_survives_a_loop_only_while_unchanged() {
+        let words = [
+            0xB000_0001,                                    // 0x1000 adrp x1, RODATA_VA
+            0x9100_8021,                                    // 0x1004 add x1, x1, #0x20
+            0xB000_0003,                                    // 0x1008 adrp x3, RODATA_VA
+            0x9101_0063,                                    // 0x100c add x3, x3, #0x40
+            0x3DC0_0020,                                    // 0x1010 loop: ldr q0, [x1]
+            0x3DC0_0061,                                    // 0x1014 ldr q1, [x3]
+            0x9100_4063,                                    // 0x1018 add x3, x3, #16
+            0x7100_0442,                                    // 0x101c subs w2, w2, #1
+            arm64_bcond(CODE_VA + 0x20, CODE_VA + 0x10, 1), // 0x1020 b.ne loop
+            ARM_RET,
+        ];
+        let t1 = t1_of(&FlagFixture::new(Isa::Aarch64, &arm64_code(&words)));
+        // x1 is the same on every path into the loop.
+        assert_eq!(
+            xrefs_from(&t1, CODE_VA + 0x10),
+            [(RODATA_VA + 0x20, XrefKind::Read)]
+        );
+        // x3 advances each iteration, so the loop head cannot know it.
+        assert!(xrefs_from(&t1, CODE_VA + 0x14).is_empty());
+    }
+
+    #[test]
+    fn arm32_loads_through_an_adr_register_read_rodata() {
+        let words: [u32; 9] = [
+            0xE28F_0A01, // 0x1000 adr r0, <0x1008 + 0x1000 = RODATA_VA + 8>
+            0xED90_0B02, // 0x1004 vldr d0, [r0, #8]
+            0xE590_1004, // 0x1008 ldr r1, [r0, #4]
+            0xF460_0A0F, // 0x100c vld1.8 {d16, d17}, [r0]
+            0xED10_1B02, // 0x1010 vldr d1, [r0, #-8]
+            0xF460_0A0D, // 0x1014 vld1.8 {d16, d17}, [r0]!   (moves r0)
+            0xE590_2000, // 0x1018 ldr r2, [r0]
+            0xE3A0_0000, // 0x101c mov r0, #0
+            0xE12F_FF1E, // 0x1020 bx lr
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let t1 = t1_of(&FlagFixture::new(Isa::Arm32, &code));
+        assert_eq!(xrefs_from(&t1, CODE_VA), [(RODATA_VA + 8, XrefKind::Addr)]);
+        for (va, target) in [
+            (CODE_VA + 0x4, RODATA_VA + 0x10),
+            (CODE_VA + 0x8, RODATA_VA + 0xc),
+            (CODE_VA + 0xc, RODATA_VA + 0x8),
+            (CODE_VA + 0x10, RODATA_VA),
+            (CODE_VA + 0x14, RODATA_VA + 0x8),
+        ] {
+            assert_eq!(xrefs_from(&t1, va), [(target, XrefKind::Read)], "{va:#x}");
+        }
+        // `yaxpeax-arm` spells the integer load, so its operand names the data.
+        assert!(names_data(&insn_tokens(&t1, CODE_VA + 8), RODATA_VA + 0xc));
+        assert!(xrefs_from(&t1, CODE_VA + 0x18).is_empty());
+    }
+
+    #[test]
+    fn thumb_vector_loads_through_an_adr_register_read_rodata() {
+        let mut code = Vec::new();
+        for hw in [
+            0xF60F_u16, 0x70FC, // 0x1000 adr.w r0, <align(0x1004, 4) + 0xffc = RODATA_VA>
+            0xED90, 0x0B02, // 0x1004 vldr d0, [r0, #8]
+            0xF960, 0x0A0F, // 0x1008 vld1.8 {d16, d17}, [r0]
+            0xF8D0, 0x1004, // 0x100c ldr.w r1, [r0, #4]
+            0x4770, // 0x1010 bx lr
+        ] {
+            code.extend_from_slice(&hw.to_le_bytes());
+        }
+        let fx = FlagFixture::new(Isa::Arm32, &code);
+        let mut t0 = t1_input(&fx);
+        t0.seeds = vec![Seed {
+            va: CODE_VA | 1,
+            kind: SeedKind::Symbol,
+        }];
+        let t1 = analyze_t1(t0, &fx.slice, &FlirtBank::empty());
+        assert_eq!(xrefs_from(&t1, CODE_VA), [(RODATA_VA, XrefKind::Addr)]);
+        for (va, target) in [
+            (CODE_VA + 0x4, RODATA_VA + 0x8),
+            (CODE_VA + 0x8, RODATA_VA),
+            (CODE_VA + 0xc, RODATA_VA + 0x4),
+        ] {
+            assert_eq!(xrefs_from(&t1, va), [(target, XrefKind::Read)], "{va:#x}");
+        }
     }
 }

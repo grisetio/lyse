@@ -3,24 +3,29 @@
 //! `lyse q '<sql>' [--verify]` (§3.3, INV-OUT-1, INV-OUT-2), plus the built-in audit
 //! queries `lyse query paths|consts|suspicious` (see [`crate::cmds::audit`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
 use std::io::{self, Write};
 
 use lexopt::prelude::*;
 use lyse_proto::exit_code::ExitCode;
+use lyse_proto::hash::hex_encode;
 use rusqlite::types::ValueRef;
 use rusqlite::{Error as SqlError, ErrorCode as SqlErrorCode};
 
 use crate::attest::TrustVerifier;
 use crate::cmds::audit::{AuditKind, AuditOpts};
-use crate::cmds::flag_value;
+use crate::cmds::semantics::{AlgoTag, WorkspaceSemantics, algo_for_imm, scan_workspace};
+use crate::cmds::view::read_exact_at;
+use crate::cmds::{flag_value, parse_hex_va};
 use crate::db::{
-    WorkspaceSnapshot, attach_claims_ro, install_query_guards, load_check_by_att_id,
-    open_immutable_ro, query_timeout_from_env, table_columns,
+    FactsSchema, FnSort, WorkspaceSnapshot, attach_claims_ro, install_query_guards,
+    load_check_by_att_id, open_immutable_ro, query_timeout_from_env, table_columns,
 };
 use crate::env::LyseEnv;
 use crate::error::CliError;
-use crate::output::BoundedSpillWriter;
+use crate::graph::{SegInfo, is_printable_name};
+use crate::output::{BoundedSpillWriter, Budget};
 
 /// Flag summary printed after a parse error (one line).
 const FLAGS_HINT: &str = "'<sql>' [--header] [--hex] [--verify] | paths --to <import|0xVA> [--max-depth N] | consts <hex|0xIMM|text> | suspicious [--limit N]";
@@ -100,7 +105,11 @@ pub fn execute(
             )));
         }
         let env = LyseEnv::from_process(ws_flag.clone());
-        return crate::cmds::audit::run(&env, kind, &positional[1..], &audit);
+        return match kind {
+            AuditKind::Paths => crate::cmds::audit::run(&env, kind, &positional[1..], &audit),
+            AuditKind::Consts => run_enriched_consts(&env, &positional[1..], &audit),
+            AuditKind::Suspicious => run_enriched_suspicious(&env, &positional[1..], &audit),
+        };
     }
     if audit.to.is_some() || audit.max_depth.is_some() || audit.limit.is_some() {
         return Err(CliError::usage(
@@ -467,6 +476,704 @@ fn map_sql_err(err: SqlError) -> CliError {
 
 fn io_err(e: io::Error) -> CliError {
     CliError::internal(format!("E_INTERNAL: stdout write failed: {}", e.kind()))
+}
+
+// ---------------------------------------------------------------------------
+// Semantically enriched `lyse query consts` & `lyse query suspicious`
+// ---------------------------------------------------------------------------
+
+const DEFAULT_CONST_HITS: usize = 40;
+const DEFAULT_SUSPICIOUS: usize = 20;
+const MAX_CONST_HITS: usize = 512;
+const MAX_SCAN_SEG_BYTES: u64 = 256 * 1024 * 1024;
+const OBJECT_WINDOW: u64 = 4096;
+
+struct EnrichedReport {
+    head: Vec<String>,
+    rows: Vec<String>,
+    tail: Vec<String>,
+    exit: ExitCode,
+}
+
+impl EnrichedReport {
+    fn write<W: Write>(&self, out: &mut W) -> Result<(), CliError> {
+        let budget = Budget {
+            lines: Budget::FULL.lines - 1,
+            bytes: Budget::FULL.bytes - 256,
+        };
+        let room = budget
+            .saturating_sub(Budget::of_lines(&self.head))
+            .saturating_sub(Budget::of_lines(&self.tail))
+            .saturating_sub(Budget {
+                lines: 1,
+                bytes: 96,
+            });
+        let mut lines: Vec<&str> = self.head.iter().map(String::as_str).collect();
+        let mut used = Budget { lines: 0, bytes: 0 };
+        let mut shown = 0usize;
+        for row in &self.rows {
+            let cost = Budget::of_lines(std::slice::from_ref(row));
+            if used.lines + cost.lines > room.lines || used.bytes + cost.bytes > room.bytes {
+                break;
+            }
+            used.lines += cost.lines;
+            used.bytes += cost.bytes;
+            lines.push(row.as_str());
+            shown += 1;
+        }
+        let note;
+        if shown < self.rows.len() {
+            note = format!(
+                "# truncated: {} more entries (output cap; narrow with --limit)",
+                self.rows.len() - shown
+            );
+            lines.push(&note);
+        }
+        lines.extend(self.tail.iter().map(String::as_str));
+        for l in lines {
+            writeln!(out, "{l}").map_err(io_err)?;
+        }
+        Ok(())
+    }
+}
+
+fn va_label(snap: &WorkspaceSnapshot, va: u64) -> String {
+    match snap.fn_label(va) {
+        Some(n) if n != format!("sub_{va:x}") => format!("0x{va:x}={n}"),
+        _ => format!("0x{va:x}"),
+    }
+}
+
+fn sem_suffix(sem: &WorkspaceSemantics, va: u64) -> String {
+    let Some(s) = sem.get(va) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if !s.algos.is_empty() {
+        out.push_str(&format!(" algo={}", s.algo_csv()));
+    }
+    if !s.audits.is_empty() {
+        out.push_str(&format!(" audit={}", s.audit_csv()));
+    }
+    out
+}
+
+struct ConstNeedle {
+    bytes: Vec<u8>,
+    desc: String,
+}
+
+fn parse_const_needles(arg: &str) -> Result<(Vec<ConstNeedle>, Option<u64>), CliError> {
+    let bad = |m: &str| CliError::usage(format!("E_INVALID_REQUEST: query consts: {m}"));
+    let is_hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let hex_bytes = |s: &str| -> Vec<u8> {
+        s.as_bytes()
+            .chunks(2)
+            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap_or("00"), 16).unwrap_or(0))
+            .collect()
+    };
+    if arg.starts_with("0x") || arg.starts_with("0X") {
+        let v = parse_hex_va(arg)?;
+        let mut out = Vec::new();
+        if let Ok(w) = u32::try_from(v) {
+            out.push(ConstNeedle {
+                bytes: w.to_le_bytes().to_vec(),
+                desc: format!("u32le {}", hex_encode(&w.to_le_bytes())),
+            });
+            if w.swap_bytes() != w {
+                out.push(ConstNeedle {
+                    bytes: w.to_be_bytes().to_vec(),
+                    desc: format!("u32be {}", hex_encode(&w.to_be_bytes())),
+                });
+            }
+        } else {
+            out.push(ConstNeedle {
+                bytes: v.to_le_bytes().to_vec(),
+                desc: format!("u64le {}", hex_encode(&v.to_le_bytes())),
+            });
+            out.push(ConstNeedle {
+                bytes: v.to_be_bytes().to_vec(),
+                desc: format!("u64be {}", hex_encode(&v.to_be_bytes())),
+            });
+        }
+        return Ok((out, Some(v)));
+    }
+    let explicit_hex = arg.strip_prefix("hex:");
+    if let Some(h) = explicit_hex
+        .or_else(|| (is_hex(arg) && arg.len().is_multiple_of(2) && arg.len() >= 4).then_some(arg))
+    {
+        let h: String = h.chars().filter(|c| !c.is_whitespace()).collect();
+        if !is_hex(&h) || !h.len().is_multiple_of(2) || h.len() < 4 || h.len() > 128 {
+            return Err(bad("hex patterns need 2..=64 bytes of even-length hex"));
+        }
+        let bytes = hex_bytes(&h);
+        return Ok((
+            vec![ConstNeedle {
+                desc: format!("bytes {}", hex_encode(&bytes)),
+                bytes,
+            }],
+            None,
+        ));
+    }
+    let text = arg.strip_prefix("str:").unwrap_or(arg);
+    if text.len() < 3 || text.len() > 256 {
+        return Err(bad("text patterns need 3..=256 bytes"));
+    }
+    let utf8 = text.as_bytes().to_vec();
+    let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    Ok((
+        vec![
+            ConstNeedle {
+                desc: format!("text utf8 {}B", utf8.len()),
+                bytes: utf8,
+            },
+            ConstNeedle {
+                desc: format!("text utf16le {}B", utf16.len()),
+                bytes: utf16,
+            },
+        ],
+        None,
+    ))
+}
+
+fn find_all_bytes(hay: &[u8], needle: &[u8], cap: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    if needle.is_empty() || hay.len() < needle.len() {
+        return out;
+    }
+    let first = needle[0];
+    let last = hay.len() - needle.len();
+    let mut i = 0usize;
+    while i <= last {
+        match hay[i..=last].iter().position(|&b| b == first) {
+            None => break,
+            Some(p) => {
+                let at = i + p;
+                if &hay[at..at + needle.len()] == needle {
+                    out.push(at);
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
+                i = at + 1;
+            }
+        }
+    }
+    out
+}
+
+fn run_enriched_consts(
+    env: &LyseEnv,
+    args: &[String],
+    opts: &AuditOpts,
+) -> Result<ExitCode, CliError> {
+    if opts.to.is_some() || opts.max_depth.is_some() {
+        return Err(CliError::usage(
+            "E_INVALID_REQUEST: --to/--max-depth does not apply to `query consts`",
+        ));
+    }
+    if args.len() > 1 {
+        return Err(CliError::usage(
+            "E_INVALID_REQUEST: usage: lyse query consts [hex bytes|0xIMM|str:text|<algo_tag>] [--limit N]",
+        ));
+    }
+    let limit = opts.limit.unwrap_or(DEFAULT_CONST_HITS);
+    let snap = WorkspaceSnapshot::open(env)?;
+    let sem = scan_workspace(env, &snap);
+
+    // No argument: list detected algorithm / constant signatures across the workspace.
+    if args.is_empty() {
+        let top = sem.top_algo_fns(limit);
+        let head = vec![format!(
+            "# consts: detected algorithm/constant tags in {} function(s)",
+            top.len()
+        )];
+        let rows: Vec<String> = top
+            .iter()
+            .map(|s| format!("{}{}", va_label(&snap, s.va), sem_suffix(&sem, s.va)))
+            .collect();
+        let mut tail = Vec::new();
+        if let Some(first) = top.first() {
+            tail.push(format!("next: lyse dossier 0x{:x}", first.va));
+        }
+        let report = EnrichedReport {
+            head,
+            rows,
+            tail,
+            exit: if top.is_empty() {
+                ExitCode::NotFound
+            } else {
+                ExitCode::Success
+            },
+        };
+        let mut out = io::stdout().lock();
+        report.write(&mut out)?;
+        writeln!(out, "{}", snap.manifest.format_footer()).map_err(io_err)?;
+        return Ok(report.exit);
+    }
+
+    let arg = &args[0];
+
+    // Closed algorithm tag filter (e.g. `lyse query consts xxhash64`).
+    if !arg.starts_with("str:")
+        && !arg.starts_with("hex:")
+        && !arg.starts_with("0x")
+        && !arg.starts_with("0X")
+        && let Some(tag) = AlgoTag::parse(arg)
+    {
+        let matched: Vec<_> = sem
+            .by_fn
+            .values()
+            .filter(|s| s.algos.contains(&tag))
+            .take(limit)
+            .collect();
+        let head = vec![format!(
+            "# consts tag={}: {} matching function(s)",
+            tag.as_str(),
+            matched.len()
+        )];
+        let rows: Vec<String> = matched
+            .iter()
+            .map(|s| format!("{}{}", va_label(&snap, s.va), sem_suffix(&sem, s.va)))
+            .collect();
+        let mut tail = Vec::new();
+        if let Some(first) = matched.first() {
+            tail.push(format!("next: lyse dossier 0x{:x}", first.va));
+        }
+        let report = EnrichedReport {
+            head,
+            rows,
+            tail,
+            exit: if matched.is_empty() {
+                ExitCode::NotFound
+            } else {
+                ExitCode::Success
+            },
+        };
+        let mut out = io::stdout().lock();
+        report.write(&mut out)?;
+        writeln!(out, "{}", snap.manifest.format_footer()).map_err(io_err)?;
+        return Ok(report.exit);
+    }
+
+    let (needles, imm) = parse_const_needles(arg)?;
+    let schema = FactsSchema::load(&snap.facts);
+    let segs: Vec<SegInfo> = snap
+        .segments(&schema)?
+        .into_iter()
+        .filter(|s| s.file_size > 0 && s.file_size <= MAX_SCAN_SEG_BYTES)
+        .collect();
+    let sample_path = env.sample_path(&snap.slice_sha256);
+    let sample = File::open(&sample_path).map_err(|_| {
+        CliError::integrity(format!(
+            "E_INTEGRITY_FAILURE: missing sample file {}",
+            sample_path.display()
+        ))
+    })?;
+
+    let mut hits: Vec<(u64, usize, usize)> = Vec::new();
+    let mut truncated = false;
+    for (si, seg) in segs.iter().enumerate() {
+        let mut buf = vec![0u8; seg.file_size as usize];
+        if read_exact_at(&sample, &mut buf, seg.file_off).is_err() {
+            continue;
+        }
+        for (ni, n) in needles.iter().enumerate() {
+            let left = MAX_CONST_HITS.saturating_sub(hits.len());
+            if left == 0 {
+                truncated = true;
+                break;
+            }
+            for off in find_all_bytes(&buf, &n.bytes, left) {
+                hits.push((seg.va + off as u64, ni, si));
+            }
+        }
+    }
+    hits.sort_unstable();
+    hits.dedup_by_key(|h| h.0);
+    if hits.len() >= MAX_CONST_HITS {
+        truncated = true;
+    }
+
+    let mut per_fn: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+    let mut rows: Vec<String> = Vec::new();
+    let (mut n_code, mut n_data) = (0usize, 0usize);
+    for &(va, ni, si) in &hits {
+        let seg = &segs[si];
+        let in_fn = snap.fn_containing(va)?;
+        let label = needles[ni].desc.split(' ').next().unwrap_or("");
+        let line = match (seg.is_code(), in_fn) {
+            (true, Some((fn_va, _))) => {
+                n_code += 1;
+                per_fn.entry(fn_va).or_default().0 += 1;
+                format!(
+                    "0x{va:x} {label} code fn={} (+0x{:x}){}",
+                    va_label(&snap, fn_va),
+                    va - fn_va,
+                    sem_suffix(&sem, fn_va)
+                )
+            }
+            _ => {
+                n_data += 1;
+                let obj = snap.object_start(va, OBJECT_WINDOW)?;
+                let fns = match obj {
+                    Some(o) => snap.fns_referencing(o, 16)?,
+                    None => Vec::new(),
+                };
+                for f in &fns {
+                    per_fn.entry(*f).or_default().1 += 1;
+                }
+                let mut l = format!("0x{va:x} {label} {}", seg.kind);
+                if let Some(o) = obj {
+                    l.push_str(&format!(" obj=0x{o:x}+0x{:x}", va - o));
+                }
+                if !fns.is_empty() {
+                    let f: Vec<String> = fns
+                        .iter()
+                        .map(|v| match sem.get(*v).filter(|s| !s.algos.is_empty()) {
+                            Some(s) => format!("0x{v:x}[{}]", s.algo_csv()),
+                            None => format!("0x{v:x}"),
+                        })
+                        .collect();
+                    l.push_str(&format!(" fns={}", f.join(",")));
+                }
+                if let Some(h) = snap.str_containing(va) {
+                    l.push_str(&format!(" str={h}"));
+                }
+                l
+            }
+        };
+        if rows.len() < limit {
+            rows.push(line);
+        }
+    }
+
+    let mut addr_fns: Vec<u64> = Vec::new();
+    if let Some(v) = imm {
+        addr_fns = snap.fns_referencing(v, 16)?;
+        for f in &addr_fns {
+            per_fn.entry(*f).or_default().1 += 1;
+        }
+    }
+
+    // For recognized algorithm immediates, also surface functions tagged with that algo in
+    // cached renders (e.g. ARM64 movz/movk-synthesized constants absent as contiguous bytes).
+    let imm_tag = imm.and_then(algo_for_imm);
+    if let Some(tag) = imm_tag {
+        for s in sem.by_fn.values() {
+            if s.algos.contains(&tag) && !per_fn.contains_key(&s.va) {
+                n_code += 1;
+                per_fn.entry(s.va).or_default().0 += 1;
+                if rows.len() < limit {
+                    rows.push(format!(
+                        "0x{:x} imm code fn={}{}",
+                        s.va,
+                        va_label(&snap, s.va),
+                        sem_suffix(&sem, s.va)
+                    ));
+                }
+            }
+        }
+    }
+
+    let tag_hdr = imm_tag
+        .map(|t| format!(" tag={}", t.as_str()))
+        .unwrap_or_default();
+    let mut head = vec![format!(
+        "# consts {}{tag_hdr}: hits={} (code={n_code} data={n_data}{}) fns={}",
+        needles
+            .iter()
+            .map(|n| n.desc.as_str())
+            .collect::<Vec<_>>()
+            .join(" | "),
+        n_code + n_data,
+        if truncated { ", capped" } else { "" },
+        per_fn.len()
+    )];
+    if !addr_fns.is_empty() {
+        let f: Vec<String> = addr_fns.iter().map(|v| va_label(&snap, *v)).collect();
+        head.push(format!("# referenced as an address by: {}", f.join(" ")));
+    }
+    let mut ranked: Vec<(&u64, &(usize, usize))> = per_fn.iter().collect();
+    ranked.sort_by_key(|(va, (c, d))| (std::cmp::Reverse(c + d), **va));
+    if !ranked.is_empty() {
+        let items: Vec<String> = ranked
+            .iter()
+            .take(16)
+            .map(|(va, (c, d))| {
+                let tag_part = match sem.get(**va).filter(|s| !s.algos.is_empty()) {
+                    Some(s) => format!("[{}]", s.algo_csv()),
+                    None => String::new(),
+                };
+                format!("{}{tag_part}(code={c},data={d})", va_label(&snap, **va))
+            })
+            .collect();
+        head.push(format!("# fns: {}", items.join(" ")));
+    }
+    let mut tail = Vec::new();
+    let total_hits = n_code + n_data;
+    if total_hits > rows.len() {
+        tail.push(format!(
+            "# {} more hit(s) not listed (--limit up to 100)",
+            total_hits - rows.len()
+        ));
+    }
+    if !ranked.is_empty() {
+        let vas: Vec<String> = ranked
+            .iter()
+            .take(4)
+            .map(|(va, _)| format!("0x{va:x}"))
+            .collect();
+        tail.push(format!("next: lyse view {} --c --rodata", vas.join(" ")));
+    }
+    let exit = if total_hits == 0 && addr_fns.is_empty() {
+        ExitCode::NotFound
+    } else {
+        ExitCode::Success
+    };
+    let report = EnrichedReport {
+        head,
+        rows,
+        tail,
+        exit,
+    };
+    let mut out = io::stdout().lock();
+    report.write(&mut out)?;
+    writeln!(out, "{}", snap.manifest.format_footer()).map_err(io_err)?;
+    Ok(report.exit)
+}
+
+const DANGER_IMPORTS: &[(&str, u32, &[&str])] = &[
+    (
+        "exec",
+        8,
+        &[
+            "system",
+            "popen",
+            "execve",
+            "execv",
+            "execvp",
+            "execvpe",
+            "execl",
+            "execlp",
+            "execle",
+            "posix_spawn",
+            "posix_spawnp",
+            "fork",
+            "vfork",
+            "winexec",
+            "shellexecutea",
+            "shellexecutew",
+            "createprocessa",
+            "createprocessw",
+        ],
+    ),
+    (
+        "memprot",
+        5,
+        &[
+            "mprotect",
+            "mmap",
+            "ptrace",
+            "virtualalloc",
+            "virtualprotect",
+            "writeprocessmemory",
+            "createremotethread",
+        ],
+    ),
+    (
+        "dynload",
+        5,
+        &[
+            "dlopen",
+            "dlsym",
+            "loadlibrarya",
+            "loadlibraryw",
+            "loadlibraryexa",
+            "loadlibraryexw",
+            "getprocaddress",
+        ],
+    ),
+    (
+        "net",
+        4,
+        &[
+            "socket",
+            "connect",
+            "bind",
+            "listen",
+            "accept",
+            "send",
+            "recv",
+            "sendto",
+            "recvfrom",
+            "getaddrinfo",
+            "gethostbyname",
+            "wsastartup",
+            "internetopena",
+            "internetopenw",
+            "urldownloadtofilea",
+            "urldownloadtofilew",
+        ],
+    ),
+    (
+        "unsafe-copy",
+        3,
+        &[
+            "strcpy", "strcat", "sprintf", "vsprintf", "gets", "scanf", "sscanf", "fscanf",
+            "alloca", "lstrcpya", "lstrcpyw",
+        ],
+    ),
+    (
+        "cmp",
+        2,
+        &["strcmp", "strncmp", "memcmp", "strcasecmp", "strncasecmp"],
+    ),
+];
+
+fn danger_of_token(token: &str) -> Option<(&'static str, u32, String)> {
+    let mut n = token.trim_start_matches('_').to_ascii_lowercase();
+    if let Some(rest) = n.strip_prefix("isoc99_") {
+        n = rest.to_string();
+    }
+    if let Some(rest) = n.strip_suffix("_chk") {
+        n = rest.to_string();
+    }
+    DANGER_IMPORTS
+        .iter()
+        .find(|(_, _, names)| names.contains(&n.as_str()))
+        .map(|(class, w, _)| (*class, *w, n))
+}
+
+const FLAG_WEIGHTS: [(u32, u32); 6] = [
+    (lyse_proto::FN_FLAG_CRYPTO_ISA, 8),
+    (lyse_proto::FN_FLAG_CRYPTO_CONST, 8),
+    (lyse_proto::FN_FLAG_BITMIX, 4),
+    (lyse_proto::FN_FLAG_SWITCH, 3),
+    (lyse_proto::FN_FLAG_RODATA_REF, 2),
+    (lyse_proto::FN_FLAG_LOOP, 1),
+];
+
+fn run_enriched_suspicious(
+    env: &LyseEnv,
+    args: &[String],
+    opts: &AuditOpts,
+) -> Result<ExitCode, CliError> {
+    if !args.is_empty() || opts.to.is_some() || opts.max_depth.is_some() {
+        return Err(CliError::usage(
+            "E_INVALID_REQUEST: usage: lyse query suspicious [--limit 1..100]",
+        ));
+    }
+    let limit = opts.limit.unwrap_or(DEFAULT_SUSPICIOUS);
+    let snap = WorkspaceSnapshot::open(env)?;
+    let schema = FactsSchema::load(&snap.facts);
+    let fn_rows = snap.load_functions_for_view(true, FnSort::Va)?;
+    let app: HashSet<u64> = fn_rows.iter().map(|r| r.va).collect();
+    let sem = scan_workspace(env, &snap);
+
+    let mut danger: HashMap<u64, BTreeMap<String, u32>> = HashMap::new();
+    if schema.has_call_graph() {
+        for imp in snap.imports(&schema)? {
+            let Some((_, weight, name)) = imp.token.as_deref().and_then(danger_of_token) else {
+                continue;
+            };
+            let mut seen: HashSet<u64> = HashSet::new();
+            let mut work: Vec<(u64, u8)> = [Some(imp.slot_va), imp.stub_va]
+                .into_iter()
+                .flatten()
+                .map(|v| (v, 0))
+                .collect();
+            while let Some((callee, hop)) = work.pop() {
+                for c in snap.callers_of(callee)? {
+                    if !seen.insert(c) {
+                        continue;
+                    }
+                    if app.contains(&c) {
+                        danger.entry(c).or_default().insert(name.clone(), weight);
+                    } else if hop == 0 {
+                        work.push((c, 1));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut scored: Vec<(u32, &crate::db::FnViewRow)> = fn_rows
+        .iter()
+        .map(|r| {
+            let flags: u32 = FLAG_WEIGHTS
+                .iter()
+                .filter(|(bit, _)| r.flags & bit != 0)
+                .map(|(_, w)| w)
+                .sum();
+            let blocks = r.blocks.unwrap_or(r.size / 16);
+            let complexity = (blocks / 8).min(8) as u32
+                + (r.out_deg / 4).min(4) as u32
+                + (r.strs / 4).min(3) as u32;
+            let d: u32 = danger
+                .get(&r.va)
+                .map_or(0, |m| m.values().sum::<u32>().min(20));
+            let s_score: u32 = sem
+                .get(r.va)
+                .map_or(0, |s| (s.algo_score() + s.audit_score()).min(24));
+            (flags + complexity + d + s_score, r)
+        })
+        .collect();
+    scored.sort_by_key(|(s, r)| (std::cmp::Reverse(*s), std::cmp::Reverse(r.size), r.va));
+
+    let head = vec![format!(
+        "# suspicious: top {} of {} app functions (score = fn.flags + blocks/calls/strs + dangerous imports + algo/audit)",
+        limit.min(scored.len()),
+        scored.len()
+    )];
+    let mut rows = Vec::new();
+    for (score, r) in scored.iter().take(limit) {
+        let mut line = format!(
+            "0x{:x} score={score} sz={} blk={} in={} out={} strs={}",
+            r.va,
+            r.size,
+            r.blocks.map_or_else(|| "-".to_string(), |b| b.to_string()),
+            r.in_deg,
+            r.out_deg,
+            r.strs
+        );
+        let tags = lyse_proto::format_fn_flags(r.flags);
+        if r.flags != 0 && tags != "-" {
+            line.push_str(&format!(" tags={tags}"));
+        }
+        if let Some(m) = danger.get(&r.va) {
+            let calls: Vec<&str> = m.keys().map(String::as_str).collect();
+            line.push_str(&format!(" calls={}", calls.join(",")));
+        }
+        line.push_str(&sem_suffix(&sem, r.va));
+        if let Some(n) = r.name.as_deref().filter(|n| is_printable_name(n)) {
+            line.push_str(&format!(" name={n}"));
+        }
+        rows.push(line);
+    }
+    let mut tail = Vec::new();
+    let top: Vec<String> = scored
+        .iter()
+        .take(3)
+        .map(|(_, r)| format!("0x{:x}", r.va))
+        .collect();
+    if !top.is_empty() {
+        tail.push(format!(
+            "next: lyse dossier {} | lyse view {} --c --rodata",
+            top[0],
+            top.join(" ")
+        ));
+    }
+    let report = EnrichedReport {
+        head,
+        rows,
+        tail,
+        exit: ExitCode::Success,
+    };
+    let mut out = io::stdout().lock();
+    report.write(&mut out)?;
+    writeln!(out, "{}", snap.manifest.format_footer()).map_err(io_err)?;
+    Ok(report.exit)
 }
 
 #[cfg(test)]

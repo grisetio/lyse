@@ -34,6 +34,7 @@ VERBS:
   q      '<sql>' [--header] [--hex] [--verify]
   query  paths --to <import|0xVA> [--max-depth N] | consts <hex|0xIMM|str:text> | suspicious [--limit N]
   diff   <ws_old> [ws_new] [--fn 0xVA] [--c|--asm]
+  dossier <0xVA> [--depth 0..3] [--lines S[:E]] | --audit | --diff <ws_old>
   mem    <va> [len] [--hex | --ascii | --u8|--u16|--u32|--u64 [--be]] [--max-bytes <n>]
   claim  <name|sig|type|const|impl|note> <VA> <value> [--check bytes|equiv]
   claim  impl <VA> (<source> | --file <path|-> | --src <path|->) [--domain <spec>] [--stub <spec>]...
@@ -92,13 +93,14 @@ fn run() -> Result<ExitCode, CliError> {
                     "q" => cmds::query::execute(&mut parser, &mut ws_flag, "q"),
                     "query" => cmds::query::execute(&mut parser, &mut ws_flag, "query"),
                     "diff" => cmds::diff::execute(&mut parser, &mut ws_flag),
+                    "dossier" => cmds::dossier::execute(&mut parser, &mut ws_flag),
                     "mem" => cmds::mem::execute(&mut parser, &mut ws_flag),
                     "claim" => cmds::claim::execute(&mut parser, &mut ws_flag),
                     "check" => cmds::check::execute(&mut parser, &mut ws_flag),
                     "run" => cmds::run::execute(&mut parser, &mut ws_flag),
                     "status" => cmds::status::execute(&mut parser, &mut ws_flag),
                     _ => Err(CliError::usage(format!(
-                        "E_INVALID_REQUEST: unknown verb '{verb}' (expected open|status|view|q|query|diff|mem|claim|check|run)"
+                        "E_INVALID_REQUEST: unknown verb '{verb}' (expected open|status|view|q|query|diff|dossier|mem|claim|check|run)"
                     ))),
                 };
             }

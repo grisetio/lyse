@@ -766,6 +766,7 @@ fn view_functions(
         reserved_rodata = groups;
         remaining = remaining.saturating_sub(cost);
     }
+    let mut inline_rodata: Option<rodata::InlineRodataResolver> = None;
     for (gi, row) in rows.iter().enumerate() {
         let left = rows.len() - gi;
         // Reserve 1 line when more functions follow so a batch continuation note fits inside INV-OUT-1.
@@ -950,10 +951,25 @@ fn view_functions(
                 let u = match skeleton {
                     Some(lines) => write_lines_bounded(&lines, kshare, &mut buf),
                     None => {
+                        let annotated;
+                        let render_text: &str = if rodata::has_dat_ref(content) {
+                            let resolver = inline_rodata.get_or_insert_with(|| {
+                                rodata::InlineRodataResolver::load(env, &snap)
+                            });
+                            annotated = resolver.annotate_content(content);
+                            &annotated
+                        } else {
+                            content
+                        };
                         let u = write_fn_file_bounded(
-                            path, content, opts.lines, kshare, &next_cmd, &mut buf,
+                            path,
+                            render_text,
+                            opts.lines,
+                            kshare,
+                            &next_cmd,
+                            &mut buf,
                         )?;
-                        if opts.lines.is_none() && u.lines < content.lines().count() {
+                        if opts.lines.is_none() && u.lines < render_text.lines().count() {
                             capped.push(format!("0x{:x} {}", row.entry_va, kind_flag(kind)));
                         }
                         u

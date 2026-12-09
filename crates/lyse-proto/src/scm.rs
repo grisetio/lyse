@@ -260,7 +260,14 @@ mod tests {
     #[test]
     fn scm_rights_passes_fd_over_unix_stream_pair() {
         let (tx_sock, rx_sock) = UnixStream::pair().unwrap();
-        let (mut pipe_tx, pipe_rx) = UnixStream::pair().unwrap();
+        // The passed descriptor is a pipe, not a socket. A Unix socket whose only
+        // reference is an in-flight `SCM_RIGHTS` message is a candidate for the
+        // kernel's socket garbage collector: on XNU a `unp_gc` pass triggered by any
+        // concurrent socket close can race `recvmsg`, judge the in-flight socket
+        // unreachable and `sorflush` its receive buffer, so the received descriptor
+        // reads EOF. Non-socket descriptors (the sample files `lyse` passes) are
+        // never flushed, so closing the sender's copy while in flight stays safe.
+        let (pipe_rx, mut pipe_tx) = std::io::pipe().unwrap();
 
         pipe_tx.write_all(b"immutable-sample-bytes").unwrap();
         drop(pipe_tx);
@@ -280,10 +287,52 @@ mod tests {
         assert_ne!(fd_flags & libc::FD_CLOEXEC, 0, "FD_CLOEXEC must be set");
 
         // Read the exact bytes through the received descriptor.
-        let mut received_stream = UnixStream::from(received_fd);
+        let mut received_pipe = std::io::PipeReader::from(received_fd);
         let mut content = Vec::new();
-        received_stream.read_to_end(&mut content).unwrap();
+        received_pipe.read_to_end(&mut content).unwrap();
         assert_eq!(content, b"immutable-sample-bytes");
+    }
+
+    /// Pass a descriptor whose only reference is the in-flight message while other
+    /// threads open and close sockets, which runs the kernel's socket GC concurrently.
+    /// With a socketpair end in place of the pipe, XNU loses the buffered bytes in a
+    /// large share of iterations; a pipe must always arrive intact.
+    #[test]
+    fn scm_rights_in_flight_fd_survives_concurrent_socket_churn() {
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 1000;
+        let lost: usize = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut lost = 0;
+                        for _ in 0..ROUNDS {
+                            let (tx_sock, rx_sock) = UnixStream::pair().unwrap();
+                            let (pipe_rx, mut pipe_tx) = std::io::pipe().unwrap();
+                            pipe_tx.write_all(b"immutable-sample-bytes").unwrap();
+                            drop(pipe_tx);
+                            send_with_fd(&tx_sock, b"open", pipe_rx.as_fd()).unwrap();
+                            drop(pipe_rx);
+                            let mut buf = [0u8; 8];
+                            let (_, fd) = recv_with_fd(&rx_sock, &mut buf).unwrap();
+                            let mut content = Vec::new();
+                            std::io::PipeReader::from(fd.expect("an SCM_RIGHTS fd"))
+                                .read_to_end(&mut content)
+                                .unwrap();
+                            lost += usize::from(content != b"immutable-sample-bytes");
+                        }
+                        lost
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).sum()
+        });
+        assert_eq!(
+            lost,
+            0,
+            "{lost}/{} in-flight descriptors lost data",
+            THREADS * ROUNDS
+        );
     }
 
     #[test]

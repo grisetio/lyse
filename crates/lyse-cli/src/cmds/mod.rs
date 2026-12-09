@@ -8,12 +8,14 @@ pub mod claim;
 pub mod claim_spec;
 pub mod compile_diag;
 pub mod diff;
+pub mod dossier;
 pub mod mem;
 pub mod open;
 pub mod outline;
 pub mod query;
 pub mod rodata;
 pub mod run;
+pub mod semantics;
 pub mod status;
 pub mod view;
 

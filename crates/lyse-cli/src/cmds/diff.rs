@@ -15,7 +15,7 @@
 //! handles, and lines of host-rendered `fn/` files, which `lyse view` prints anyway
 //! (INV-RED-1..7), within INV-OUT-1.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -26,10 +26,12 @@ use lyse_proto::exit_code::ExitCode;
 use lyse_proto::hash::hex_encode;
 use lyse_proto::id::SliceSha256;
 use lyse_proto::manifest::FnRenderKind;
+use lyse_proto::token::is_safe_token;
 
+use crate::cmds::semantics::is_cond_branch_mnemonic;
 use crate::cmds::view::{filter_nul_terminated_data_refs, read_exact_at, read_fresh_fn_file};
 use crate::cmds::{flag_value, parse_hex_va, print_verb_help, rodata};
-use crate::db::WorkspaceSnapshot;
+use crate::db::{WorkspaceSnapshot, is_canonical_handle};
 use crate::env::LyseEnv;
 use crate::error::CliError;
 use crate::graph::{DiffFacts, DiffFn, SegInfo};
@@ -192,6 +194,7 @@ enum How {
     Hash,
     CallGraph,
     Va,
+    Fingerprint,
 }
 
 impl How {
@@ -201,6 +204,7 @@ impl How {
             Self::Hash => "hash",
             Self::CallGraph => "cg",
             Self::Va => "va",
+            Self::Fingerprint => "fp",
         }
     }
 }
@@ -285,8 +289,192 @@ impl Matching {
                 m.pair(f.va, f.va, How::Va);
             }
         }
+        // 5: cross-build fallback by normalized opcode + constant + import fingerprint
+        // for relocated/modified functions without matching symbol or VA.
+        match_by_fingerprint(&mut m, old, new);
         m
     }
+}
+
+/// Cap per-side unmatched functions considered for O(n*m) fingerprint fallback.
+const MAX_FP_UNMATCHED: usize = 256;
+/// Minimum normalized similarity (0..=1000) to pair relocated functions.
+const MIN_FP_SIMILARITY_MILLI: u32 = 550;
+
+#[derive(Default)]
+struct FnFingerprint {
+    va: u64,
+    lib: bool,
+    opcodes: HashMap<String, u32>,
+    opcode_total: u32,
+    consts: BTreeSet<u64>,
+    imports: BTreeSet<String>,
+}
+
+impl FnFingerprint {
+    fn build(side: &Side, f: &DiffFn) -> Option<Self> {
+        let mut fp = Self {
+            va: f.va,
+            lib: f.lib,
+            ..Self::default()
+        };
+        for &c in side.callees.get(&f.va).into_iter().flatten() {
+            if let Some((key, _)) = side.imports.get(&c) {
+                fp.imports.insert(key.clone());
+            }
+        }
+        if let Some((_, asm)) = read_fresh_fn_file(&side.snap.ws_dir, f.va, FnRenderKind::Asm, 0) {
+            for line in asm.lines().skip(1) {
+                let body = strip_asm_prefix(line.trim());
+                if body.is_empty()
+                    || body.starts_with("//")
+                    || body.starts_with(';')
+                    || body.ends_with(':')
+                {
+                    continue;
+                }
+                if let Some(mnem) = body.split_whitespace().next() {
+                    let m = mnem.to_ascii_lowercase();
+                    if m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') {
+                        *fp.opcodes.entry(m).or_default() += 1;
+                        fp.opcode_total += 1;
+                    }
+                }
+                for c in extract_non_addr_consts(body, FnRenderKind::Asm) {
+                    if c >= 16 {
+                        fp.consts.insert(c);
+                    }
+                }
+            }
+        } else if let Some((_, c_text)) =
+            read_fresh_fn_file(&side.snap.ws_dir, f.va, FnRenderKind::C, 0)
+        {
+            for line in c_text.lines().skip(1) {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with("//") {
+                    continue;
+                }
+                for tok in extract_c_structural_tokens(t) {
+                    *fp.opcodes.entry(tok.to_string()).or_default() += 1;
+                    fp.opcode_total += 1;
+                }
+                for c in extract_non_addr_consts(t, FnRenderKind::C) {
+                    if c >= 16 {
+                        fp.consts.insert(c);
+                    }
+                }
+            }
+        }
+        let features = fp.opcode_total as usize + fp.consts.len() + fp.imports.len();
+        (features >= 3 && fp.opcode_total >= 2).then_some(fp)
+    }
+
+    fn similarity_milli(&self, other: &Self) -> u32 {
+        if self.lib != other.lib {
+            return 0;
+        }
+        let mut weighted_num = 0.0f64;
+        let mut weight_sum = 0.0f64;
+        if self.opcode_total > 0 && other.opcode_total > 0 {
+            let mut inter = 0u32;
+            for (k, &v1) in &self.opcodes {
+                if let Some(&v2) = other.opcodes.get(k) {
+                    inter += v1.min(v2);
+                }
+            }
+            let dice = (2.0 * f64::from(inter)) / f64::from(self.opcode_total + other.opcode_total);
+            weighted_num += 0.60 * dice;
+            weight_sum += 0.60;
+        }
+        if !self.consts.is_empty() || !other.consts.is_empty() {
+            let inter = self.consts.intersection(&other.consts).count();
+            let union = self.consts.union(&other.consts).count().max(1);
+            weighted_num += 0.25 * (inter as f64 / union as f64);
+            weight_sum += 0.25;
+        }
+        if !self.imports.is_empty() || !other.imports.is_empty() {
+            let inter = self.imports.intersection(&other.imports).count();
+            let union = self.imports.union(&other.imports).count().max(1);
+            weighted_num += 0.15 * (inter as f64 / union as f64);
+            weight_sum += 0.15;
+        }
+        if weight_sum == 0.0 {
+            0
+        } else {
+            ((weighted_num / weight_sum) * 1000.0).round() as u32
+        }
+    }
+}
+
+fn match_by_fingerprint(m: &mut Matching, old: &Side, new: &Side) {
+    let old_fps: Vec<FnFingerprint> = old
+        .facts
+        .fns
+        .iter()
+        .filter(|f| !m.old_to_new.contains_key(&f.va))
+        .take(MAX_FP_UNMATCHED)
+        .filter_map(|f| FnFingerprint::build(old, f))
+        .collect();
+    let new_fps: Vec<FnFingerprint> = new
+        .facts
+        .fns
+        .iter()
+        .filter(|f| !m.new_to_old.contains_key(&f.va))
+        .take(MAX_FP_UNMATCHED)
+        .filter_map(|f| FnFingerprint::build(new, f))
+        .collect();
+    if old_fps.is_empty() || new_fps.is_empty() {
+        return;
+    }
+    let mut pairs: Vec<(u32, u64, u64)> = Vec::new();
+    for a in &old_fps {
+        for b in &new_fps {
+            let sim = a.similarity_milli(b);
+            if sim >= MIN_FP_SIMILARITY_MILLI {
+                pairs.push((sim, a.va, b.va));
+            }
+        }
+    }
+    pairs.sort_by_key(|&(sim, ova, nva)| (std::cmp::Reverse(sim), ova, nva));
+    for (_, ova, nva) in pairs {
+        m.pair(ova, nva, How::Fingerprint);
+    }
+}
+
+fn extract_c_structural_tokens(line: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for tok in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        let kw = match tok {
+            "if" => "if",
+            "else" => "else",
+            "for" => "for",
+            "while" => "while",
+            "switch" => "switch",
+            "case" => "case",
+            "return" => "return",
+            "break" => "break",
+            "continue" => "continue",
+            "goto" => "goto",
+            _ => continue,
+        };
+        out.push(kw);
+    }
+    for (op, label) in [
+        ("<<", "shl"),
+        (">>", "shr"),
+        ("^", "xor"),
+        ("<=", "le"),
+        (">=", "ge"),
+        ("==", "eq"),
+        ("!=", "ne"),
+        ("+=", "addeq"),
+        ("-=", "subeq"),
+    ] {
+        if line.contains(op) {
+            out.push(label);
+        }
+    }
+    out
 }
 
 /// How one matched pair changed.
@@ -454,10 +642,16 @@ impl Comparison {
         for h in self.matching.how.values() {
             *by_how.entry(*h).or_default() += 1;
         }
-        let hows: Vec<String> = [How::Sym, How::Hash, How::CallGraph, How::Va]
-            .iter()
-            .map(|h| format!("{}={}", h.as_str(), by_how.get(h).copied().unwrap_or(0)))
-            .collect();
+        let hows: Vec<String> = [
+            How::Sym,
+            How::Hash,
+            How::CallGraph,
+            How::Va,
+            How::Fingerprint,
+        ]
+        .iter()
+        .map(|h| format!("{}={}", h.as_str(), by_how.get(h).copied().unwrap_or(0)))
+        .collect();
         format!(
             "# diff old={} new={}: fns old={} new={}; matched={} ({}); modified={} (+{} unchanged calling modified); added={} removed={}; strings +{} -{}",
             old.id(),
@@ -1003,6 +1197,7 @@ fn diff_lines(
         out.push("# renders identical after address normalization".to_string());
         return out;
     }
+    out.push(clip_line(semantic_summary(d, kind, &la, &lb, &ops)));
     // Hunks: changed ops plus CONTEXT kept lines around them.
     let changed: Vec<usize> = ops
         .iter()
@@ -1055,7 +1250,7 @@ fn diff_lines(
             }));
         }
     }
-    let room = max_lines.saturating_sub(1);
+    let room = max_lines.saturating_sub(2);
     if body.len() > room {
         let cut = room.saturating_sub(1);
         let rest = body.len() - cut;
@@ -1068,6 +1263,433 @@ fn diff_lines(
     }
     out.extend(body);
     out
+}
+
+// ---------------------------------------------------------------------------
+// Semantic guard / call / constant diff summary (INV-RED-7 closed tokens only)
+// ---------------------------------------------------------------------------
+
+/// Build a concise 1-line `# semantic:` summary from diff operations and `Delta` facts.
+///
+/// Emits ONLY closed keywords (`+guard`, `-guard`, `~guard`, `+call:`, `-call:`, `const:`),
+/// allowlisted safe tokens, canonical handles, and hex numbers (`0x...`) — never raw symbols.
+fn semantic_summary(d: &Delta, kind: FnRenderKind, la: &[&str], lb: &[&str], ops: &[Op]) -> String {
+    let mut del_guards = 0usize;
+    let mut add_guards = 0usize;
+    let mut del_calls: BTreeSet<String> = BTreeSet::new();
+    let mut add_calls: BTreeSet<String> = BTreeSet::new();
+    let mut del_consts: Vec<u64> = Vec::new();
+    let mut add_consts: Vec<u64> = Vec::new();
+    let mut del_const_set: HashSet<u64> = HashSet::new();
+    let mut add_const_set: HashSet<u64> = HashSet::new();
+
+    for op in ops {
+        match *op {
+            Op::Del(i) => {
+                let line = la[i];
+                if is_guard_line(line, kind) {
+                    del_guards += 1;
+                }
+                for c in extract_safe_calls(line, kind) {
+                    del_calls.insert(c);
+                }
+                for v in extract_non_addr_consts(line, kind) {
+                    if del_const_set.insert(v) {
+                        del_consts.push(v);
+                    }
+                }
+            }
+            Op::Add(j) => {
+                let line = lb[j];
+                if is_guard_line(line, kind) {
+                    add_guards += 1;
+                }
+                for c in extract_safe_calls(line, kind) {
+                    add_calls.insert(c);
+                }
+                for v in extract_non_addr_consts(line, kind) {
+                    if add_const_set.insert(v) {
+                        add_consts.push(v);
+                    }
+                }
+            }
+            Op::Keep(_, _) => {}
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+
+    // 1. Bounds checks / conditional branches.
+    if add_guards > del_guards {
+        let diff = add_guards - del_guards;
+        if diff == 1 {
+            parts.push("+guard".to_string());
+        } else {
+            parts.push(format!("+guard({diff})"));
+        }
+    } else if del_guards > add_guards {
+        let diff = del_guards - add_guards;
+        if diff == 1 {
+            parts.push("-guard".to_string());
+        } else {
+            parts.push(format!("-guard({diff})"));
+        }
+    } else if add_guards > 0 {
+        parts.push("~guard".to_string());
+    }
+
+    // 2. Added / removed calls (facts.db delta + safe calls from diff lines).
+    let mut calls_added: BTreeSet<String> = d
+        .callees_added
+        .iter()
+        .filter(|c| is_safe_call_label(c))
+        .cloned()
+        .collect();
+    let mut calls_removed: BTreeSet<String> = d
+        .callees_removed
+        .iter()
+        .filter(|c| is_safe_call_label(c))
+        .cloned()
+        .collect();
+    for c in add_calls.difference(&del_calls) {
+        calls_added.insert(c.clone());
+    }
+    for c in del_calls.difference(&add_calls) {
+        calls_removed.insert(c.clone());
+    }
+    if !calls_added.is_empty() {
+        let shown: Vec<&str> = calls_added.iter().take(4).map(String::as_str).collect();
+        parts.push(format!("+call: {}", shown.join(",")));
+    }
+    if !calls_removed.is_empty() {
+        let shown: Vec<&str> = calls_removed.iter().take(4).map(String::as_str).collect();
+        parts.push(format!("-call: {}", shown.join(",")));
+    }
+
+    // 3. Changed immediate constants.
+    let old_only: Vec<u64> = del_consts
+        .into_iter()
+        .filter(|v| !add_const_set.contains(v))
+        .collect();
+    let new_only: Vec<u64> = add_consts
+        .into_iter()
+        .filter(|v| !del_const_set.contains(v))
+        .collect();
+    let paired = old_only.len().min(new_only.len()).min(3);
+    for idx in 0..paired {
+        parts.push(format!(
+            "const: 0x{:x} -> 0x{:x}",
+            old_only[idx], new_only[idx]
+        ));
+    }
+    for &v in new_only.iter().skip(paired).take(2) {
+        parts.push(format!("+const: 0x{v:x}"));
+    }
+    for &v in old_only.iter().skip(paired).take(2) {
+        parts.push(format!("-const: 0x{v:x}"));
+    }
+
+    if parts.is_empty() {
+        "# semantic: body-delta".to_string()
+    } else {
+        format!("# semantic: {}", parts.join("; "))
+    }
+}
+
+fn is_safe_call_label(s: &str) -> bool {
+    is_safe_token(s)
+        || is_canonical_handle(s)
+        || s.strip_prefix("0x").is_some_and(|h| {
+            !h.is_empty() && h.len() <= 16 && h.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+fn is_guard_line(line: &str, kind: FnRenderKind) -> bool {
+    let t = line.trim();
+    if t.is_empty() || t.starts_with("//") || t.starts_with(';') {
+        return false;
+    }
+    match kind {
+        FnRenderKind::C => {
+            t.starts_with("if (")
+                || t.starts_with("if(")
+                || t.starts_with("else if")
+                || t.contains(" if (")
+                || t.contains(" if(")
+                || t.starts_with("while (")
+                || t.starts_with("while(")
+                || t.starts_with("for (")
+                || t.starts_with("for(")
+                || (t.contains('?')
+                    && (t.contains('<') || t.contains('>') || t.contains("==") || t.contains("!=")))
+        }
+        FnRenderKind::Asm => {
+            let body = strip_asm_prefix(t);
+            let Some(mnem) = body.split_whitespace().next() else {
+                return false;
+            };
+            is_cond_branch_mnemonic(&mnem.to_ascii_lowercase())
+        }
+    }
+}
+
+fn extract_safe_calls(line: &str, kind: FnRenderKind) -> Vec<String> {
+    let mut out = Vec::new();
+    match kind {
+        FnRenderKind::C => {
+            let b = line.as_bytes();
+            for i in 0..b.len() {
+                if b[i] == b'(' {
+                    let mut end = i;
+                    while end > 0 && b[end - 1].is_ascii_whitespace() {
+                        end -= 1;
+                    }
+                    let mut start = end;
+                    while start > 0
+                        && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_')
+                    {
+                        start -= 1;
+                    }
+                    if start < end {
+                        let name = &line[start..end];
+                        if is_safe_token(name) {
+                            out.push(name.to_string());
+                        } else if let Some(hex) = name.strip_prefix("sub_")
+                            && !hex.is_empty()
+                            && hex.len() <= 16
+                            && hex.bytes().all(|c| c.is_ascii_hexdigit())
+                        {
+                            out.push(format!("0x{}", hex.to_ascii_lowercase()));
+                        }
+                    }
+                }
+            }
+        }
+        FnRenderKind::Asm => {
+            let body = strip_asm_prefix(line.trim());
+            let mut parts = body.split_whitespace();
+            let Some(mnem) = parts.next() else {
+                return out;
+            };
+            if !matches!(mnem.to_ascii_lowercase().as_str(), "call" | "bl" | "blr") {
+                return out;
+            }
+            let ops = body[mnem.len()..].trim();
+            for tok in ops.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                if tok.is_empty() {
+                    continue;
+                }
+                if is_safe_token(tok) {
+                    out.push(tok.to_string());
+                } else if let Some(hex) = tok.strip_prefix("sub_")
+                    && !hex.is_empty()
+                    && hex.len() <= 16
+                    && hex.bytes().all(|c| c.is_ascii_hexdigit())
+                {
+                    out.push(format!("0x{}", hex.to_ascii_lowercase()));
+                } else if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X"))
+                    && !hex.is_empty()
+                    && hex.len() <= 16
+                    && hex.bytes().all(|c| c.is_ascii_hexdigit())
+                {
+                    out.push(format!("0x{}", hex.to_ascii_lowercase()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn strip_asm_prefix(line: &str) -> &str {
+    let Some((prefix, rest)) = line.split_once(':') else {
+        return line;
+    };
+    let p = prefix.trim();
+    let hex = p
+        .strip_prefix("0x")
+        .or_else(|| p.strip_prefix("0X"))
+        .unwrap_or(p);
+    if !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        rest.trim()
+    } else {
+        line
+    }
+}
+
+/// Extract numeric immediate constants from a render line, skipping instruction addresses,
+/// `sub_`/`dat_`/`loc_` labels, and branch/call target addresses.
+fn extract_non_addr_consts(line: &str, kind: FnRenderKind) -> Vec<u64> {
+    let mut out = Vec::new();
+    let body = match kind {
+        FnRenderKind::Asm => {
+            let b = strip_asm_prefix(line.trim());
+            let mnem = b
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(mnem.as_str(), "call" | "jmp" | "bl" | "b")
+                || is_cond_branch_mnemonic(&mnem)
+            {
+                return out;
+            }
+            b
+        }
+        FnRenderKind::C => line.split("//").next().unwrap_or(line),
+    };
+    let b = body.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'0' && matches!(b.get(i + 1), Some(b'x' | b'X')) {
+            let prev_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+            if prev_ok {
+                let start = i + 2;
+                let mut j = start;
+                while j < b.len() && b[j].is_ascii_hexdigit() {
+                    j += 1;
+                }
+                let mut k = j;
+                while k < b.len() && matches!(b[k], b'u' | b'U' | b'l' | b'L') {
+                    k += 1;
+                }
+                let end_ok = k == b.len() || !(b[k].is_ascii_alphanumeric() || b[k] == b'_');
+                if end_ok
+                    && (1..=16).contains(&(j - start))
+                    && let Ok(v) = u64::from_str_radix(&body[start..j], 16)
+                {
+                    out.push(v);
+                }
+                i = k;
+                continue;
+            }
+        }
+        if b[i].is_ascii_digit()
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        {
+            let start = i;
+            let mut j = start;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let mut k = j;
+            while k < b.len() && matches!(b[k], b'u' | b'U' | b'l' | b'L') {
+                k += 1;
+            }
+            let end_ok = k == b.len() || !(b[k].is_ascii_alphanumeric() || b[k] == b'_');
+            if end_ok
+                && j - start >= 2
+                && let Ok(v) = body[start..j].parse::<u64>()
+            {
+                out.push(v);
+            }
+            i = k;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Render a one-call sibling diff packet for `lyse dossier --diff <ws>`, bounded within INV-OUT-1.
+pub(crate) fn write_dossier_diff<W: Write>(
+    env: &LyseEnv,
+    old_prefix: &str,
+    out: &mut W,
+) -> Result<(), CliError> {
+    let with_ws = |p: &str| LyseEnv {
+        ws_override: Some(p.to_string()),
+        ..env.clone()
+    };
+    let (old_slice, old_dir) = with_ws(old_prefix).resolve_workspace()?;
+    let (new_slice, new_dir) = env.resolve_workspace()?;
+    if old_slice == new_slice {
+        return Err(CliError::usage(
+            "E_INVALID_REQUEST: both sides name the same workspace; pass a different sibling workspace prefix",
+        ));
+    }
+    let old = Side::open(old_slice, old_dir)?;
+    let new = Side::open(new_slice, new_dir)?;
+    let report = Comparison::build(&old, &new);
+
+    let mut w = Bounded::new();
+    w.line(format!(
+        "# dossier --diff old={} new={}: modified={} added={} removed={} strings=+{}-{}",
+        old.id(),
+        new.id(),
+        report.modified.len(),
+        report.added.len(),
+        report.removed.len(),
+        report.strs_added.len(),
+        report.strs_removed.len()
+    ));
+    w.line(report.summary(&old, &new));
+
+    if !report.modified.is_empty() {
+        w.line(format!("## modified ({}): new<-old", report.modified.len()));
+        for d in report.modified.iter().take(MAX_MODIFIED) {
+            w.line(report.delta_line(d, &old, &new));
+            if let Some((kind, a, b)) = render_pair(&old, &new, d.old_va, d.new_va, None) {
+                let la: Vec<&str> = a.lines().skip(1).collect();
+                let lb: Vec<&str> = b.lines().skip(1).collect();
+                let na: Vec<String> = la.iter().map(|l| normalize(l)).collect();
+                let nb: Vec<String> = lb.iter().map(|l| normalize(l)).collect();
+                if let Some(ops) = edit_script(&na, &nb)
+                    && ops.iter().any(|o| !matches!(o, Op::Keep(..)))
+                {
+                    w.line(clip_line(format!(
+                        "  {}",
+                        semantic_summary(d, kind, &la, &lb, &ops)
+                    )));
+                }
+            }
+        }
+        w.more(report.modified.len(), MAX_MODIFIED);
+    }
+
+    let app_first = |vas: &[u64], side: &Side| -> Vec<u64> {
+        let mut v = vas.to_vec();
+        v.sort_by_key(|va| (side.func(*va).is_some_and(|f| f.lib), *va));
+        v
+    };
+    if !report.added.is_empty() {
+        w.line(format!("## added ({})", report.added.len()));
+        for va in app_first(&report.added, &new).iter().take(MAX_ADDED) {
+            if let Some(f) = new.func(*va) {
+                w.line(Comparison::fn_line('+', f));
+            }
+        }
+        w.more(report.added.len(), MAX_ADDED);
+    }
+    if !report.removed.is_empty() {
+        w.line(format!("## removed ({})", report.removed.len()));
+        for va in app_first(&report.removed, &old).iter().take(MAX_REMOVED) {
+            if let Some(f) = old.func(*va) {
+                w.line(Comparison::fn_line('-', f));
+            }
+        }
+        w.more(report.removed.len(), MAX_REMOVED);
+    }
+
+    // Compact unified hunks for the top modified functions with cached renders.
+    let mut shown = 0usize;
+    for d in &report.modified {
+        if shown >= MAX_CODE_DIFFS || w.left().lines < 8 {
+            break;
+        }
+        if !d.hash_changed {
+            continue;
+        }
+        if let Some((kind, a, b)) = render_pair(&old, &new, d.old_va, d.new_va, None) {
+            let room = w.left().share(MAX_CODE_DIFFS - shown);
+            for l in diff_lines(d, kind, &a, &b, room.lines.saturating_sub(1), &old) {
+                w.line(l);
+            }
+            shown += 1;
+        }
+    }
+
+    w.line(new.snap.manifest.format_footer());
+    w.flush(out)
 }
 
 /// Lines of one side (old when `old`) covered by `ops`.
@@ -1203,5 +1825,87 @@ mod tests {
         assert!(w.lines.len() <= 200);
         assert!(w.lines.last().unwrap().starts_with("# lyse gen=1"));
         assert!(w.lines[w.lines.len() - 2].starts_with("# truncated: "));
+    }
+
+    #[test]
+    fn semantic_summary_reports_guards_safe_calls_and_const_deltas_only() {
+        let la = vec![
+            "int f(char *dst, char *src, int n) {",
+            "    if (n > 0x40) return -1;",
+            "    strcpy(dst, src);",
+            "    return 0;",
+            "}",
+        ];
+        let lb = vec![
+            "int f(char *dst, char *src, int n) {",
+            "    if (n < 0) return -1;",
+            "    if (n > 0x80) return -1;",
+            "    memcpy(dst, src, n);",
+            "    secret_target_helper(dst);",
+            "    return 0;",
+            "}",
+        ];
+        let na: Vec<String> = la.iter().map(|l| normalize(l)).collect();
+        let nb: Vec<String> = lb.iter().map(|l| normalize(l)).collect();
+        let ops = edit_script(&na, &nb).unwrap();
+        let d = Delta {
+            old_va: 0x401000,
+            new_va: 0x401000,
+            hash_changed: true,
+            ..Delta::default()
+        };
+        let s = semantic_summary(&d, FnRenderKind::C, &la, &lb, &ops);
+        assert!(s.starts_with("# semantic: "), "{s}");
+        assert!(s.contains("+guard"), "{s}");
+        assert!(s.contains("+call: memcpy"), "{s}");
+        assert!(s.contains("-call: strcpy"), "{s}");
+        assert!(s.contains("const: 0x40 -> 0x80"), "{s}");
+        // Raw target symbols must NEVER appear in semantic summaries (INV-RED-7).
+        assert!(!s.contains("secret_target_helper"), "{s}");
+    }
+
+    #[test]
+    fn fingerprint_similarity_pairs_relocated_modified_functions() {
+        let mut a = FnFingerprint {
+            va: 0x401000,
+            lib: false,
+            ..FnFingerprint::default()
+        };
+        for m in [
+            "push", "mov", "imul", "xor", "shr", "cmp", "jle", "call", "ret",
+        ] {
+            *a.opcodes.entry(m.to_string()).or_default() += 1;
+            a.opcode_total += 1;
+        }
+        a.consts.insert(0x9e37_79b1);
+        a.imports.insert("tok:memcpy".to_string());
+
+        let mut b = FnFingerprint {
+            va: 0x401800,
+            lib: false,
+            ..FnFingerprint::default()
+        };
+        for m in [
+            "push", "mov", "imul", "xor", "shr", "cmp", "jle", "jbe", "call", "ret",
+        ] {
+            *b.opcodes.entry(m.to_string()).or_default() += 1;
+            b.opcode_total += 1;
+        }
+        b.consts.insert(0x9e37_79b1);
+        b.imports.insert("tok:memcpy".to_string());
+
+        let mut unrelated = FnFingerprint {
+            va: 0x402000,
+            lib: false,
+            ..FnFingerprint::default()
+        };
+        for m in ["nop", "lea", "add", "sub", "ret"] {
+            *unrelated.opcodes.entry(m.to_string()).or_default() += 1;
+            unrelated.opcode_total += 1;
+        }
+        unrelated.consts.insert(0x1234_5678);
+
+        assert!(a.similarity_milli(&b) >= MIN_FP_SIMILARITY_MILLI);
+        assert!(a.similarity_milli(&unrelated) < MIN_FP_SIMILARITY_MILLI);
     }
 }

@@ -295,6 +295,11 @@ fn resolve_verdict_exit<W: Write>(
                 writeln!(out, "fail_args: {args}").map_err(io_err)?;
             }
         }
+        if mode == CheckMode::Equiv
+            && let Some(scope) = fail_scope_line(row.checked_items)
+        {
+            writeln!(out, "{scope}").map_err(io_err)?;
+        }
     }
     if code == ExitCode::CheckInconclusive {
         match row.reason.as_deref() {
@@ -499,6 +504,25 @@ fn verdict_line(row: &CheckRow) -> String {
         line.push_str(&format!(" tier={tier}"));
     }
     line
+}
+
+/// `# fail_scope: ...` for a failing `equiv` check: whether the candidate diverged on
+/// the very first input or only after passing earlier ones.
+///
+/// `checked_items` is the attested `cases_run` count, which on `fail` includes the
+/// diverging case and never shrink probes. Only that closed integer is used: no target
+/// output byte reaches this line (INV-ATT-5).
+fn fail_scope_line(checked_items: Option<u64>) -> Option<String> {
+    match checked_items? {
+        0 | 1 => Some(
+            "# fail_scope: diverged on first input (likely logic/constant/ABI mismatch)"
+                .to_string(),
+        ),
+        n => Some(format!(
+            "# fail_scope: passed {} cases before diverging (likely edge-case/sign/boundary bug)",
+            n - 1
+        )),
+    }
 }
 
 /// Stored enum labels (`compile_error`, `microvm-strict`, ...): short and closed charset.
@@ -719,5 +743,46 @@ mod tests {
             verdict_line(&row),
             "att@1 verdict=pass coverage=1/1 tier=process-jailed-degraded"
         );
+    }
+
+    #[test]
+    fn fail_scope_separates_first_input_from_edge_case_divergence() {
+        let first = "# fail_scope: diverged on first input (likely logic/constant/ABI mismatch)";
+        assert_eq!(fail_scope_line(Some(0)).as_deref(), Some(first));
+        assert_eq!(fail_scope_line(Some(1)).as_deref(), Some(first));
+        assert_eq!(
+            fail_scope_line(Some(2)).as_deref(),
+            Some(
+                "# fail_scope: passed 1 cases before diverging (likely edge-case/sign/boundary bug)"
+            )
+        );
+        assert_eq!(
+            fail_scope_line(Some(538)).as_deref(),
+            Some(
+                "# fail_scope: passed 537 cases before diverging (likely edge-case/sign/boundary bug)"
+            )
+        );
+        assert_eq!(fail_scope_line(None), None);
+
+        // The verdict line on `fail` stays free of `cases=`; the scope is its own line.
+        let row = CheckRow {
+            att_id: "8".to_string(),
+            claim_id: "3".to_string(),
+            verdict: "fail".to_string(),
+            payload: None,
+            signature: None,
+            isolation_tier: None,
+            fn_hash_alg: None,
+            fn_content_hash: None,
+            assumptions_count: None,
+            fail_input_hex: Some("0000008000000000".to_string()),
+            fail_observable: Some("return_value".to_string()),
+            fail_pc: Some(0x1000),
+            reason: None,
+            coverage_hit: None,
+            coverage_total: None,
+            checked_items: Some(538),
+        };
+        assert_eq!(verdict_line(&row), "att@8 verdict=fail");
     }
 }
