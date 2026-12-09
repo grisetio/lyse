@@ -14,7 +14,7 @@
 //!    identifiers ([`FORBIDDEN_IDENTS`]).
 //! 2. **Closed-world build.** The candidate compiles freestanding (`-nostdlibinc
 //!    -fno-builtin`) in a fresh private temp dir, then links statically with *only*
-//!    the libc-free helpers (`out_hex`, `out_u64`, `mem*`). Any reference to a symbol
+//!    the libc-free helpers (`out_hex`, `out_u64`, `mem*`, `strlen`). Any reference to a symbol
 //!    outside them (a libc call declared without `extern`, a `weakref`, a data symbol
 //!    such as `environ`) fails that link, so the candidate's code can reach nothing
 //!    but its own and the helpers'.
@@ -46,10 +46,10 @@ use crate::error::CliError;
 const USAGE: &str = "\
 usage: lyse calc '<c17 source>' | lyse calc --src -   (stdin, max 32 KiB)
   Compiles and runs pure freestanding C17 in a sandbox; stdout is hex only.
-  Define void calc(void) and print with out_hex(const uint8_t *buf, size_t len)
+  Define void calc(void) and print with out_hex(const void *buf, size_t len)
   (lowercase hex + newline) or out_u64(uint64_t v) (0x<16 hex> + newline), or
   define an integer-returning calc(void) whose value is printed with out_u64.
-  Provided: stdint.h stddef.h stdbool.h limits.h, memcpy memset memmove memcmp.
+  Provided: stdint.h stddef.h stdbool.h limits.h, memcpy memset memmove memcmp strlen.
   No libc, I/O, extern, asm, attributes, or main; 2 s limit; output max 4096 B / 200 lines.
   example: lyse calc 'uint64_t calc(void){ uint64_t h=0xcbf29ce484222325; h^=0x61; return h*0x100000001b3; }'";
 
@@ -141,6 +141,10 @@ const FORBIDDEN_IDENTS: &[&str] = &[
     "__attribute__",
     "__attribute",
     "__declspec",
+    "gnu",
+    "__gnu__",
+    "clang",
+    "_Clang",
 ];
 const RUNNER_PREFIX: &str = "lyse_runner_";
 
@@ -150,12 +154,13 @@ const PRELUDE: &str = "\
 #include <stddef.h>
 #include <stdbool.h>
 #include <limits.h>
-void out_hex(const uint8_t *buf, size_t len);
+void out_hex(const void *buf, size_t len);
 void out_u64(uint64_t v);
 void *memcpy(void *restrict dst, const void *restrict src, size_t n);
 void *memset(void *dst, int c, size_t n);
 void *memmove(void *dst, const void *src, size_t n);
 int memcmp(const void *a, const void *b, size_t n);
+size_t strlen(const char *s);
 #line 1
 ";
 
@@ -198,7 +203,7 @@ void lyse_runner_entry(void) {
 
 /// Libc-free helpers linked with the candidate, both in the closed-world probe and in
 /// the final binary. `out_*` append whole lines only, so a full buffer never splits
-/// one; the `mem*` are weak so a candidate may still define its own.
+/// one; the `mem*` and `strlen` are weak so a candidate may still define its own.
 const RUNNER_HELPERS_C: &str = r#"#include <stdint.h>
 #include <stddef.h>
 unsigned char lyse_runner_buf[4096] = {0};
@@ -213,14 +218,15 @@ static int lyse_runner_room(size_t need) {
     }
     return 1;
 }
-void out_hex(const uint8_t *buf, size_t len) {
+void out_hex(const void *buf, size_t len) {
     if (len >= sizeof lyse_runner_buf / 2 || !lyse_runner_room(2 * len + 1)) {
         lyse_runner_overflow = 1;
         return;
     }
+    const unsigned char *p = (const unsigned char *)buf;
     for (size_t i = 0; i < len; i++) {
-        lyse_runner_buf[lyse_runner_len++] = (unsigned char)lyse_runner_digits[buf[i] >> 4];
-        lyse_runner_buf[lyse_runner_len++] = (unsigned char)lyse_runner_digits[buf[i] & 15];
+        lyse_runner_buf[lyse_runner_len++] = (unsigned char)lyse_runner_digits[p[i] >> 4];
+        lyse_runner_buf[lyse_runner_len++] = (unsigned char)lyse_runner_digits[p[i] & 15];
     }
     lyse_runner_buf[lyse_runner_len++] = '\n';
     lyse_runner_lines++;
@@ -260,6 +266,11 @@ __attribute__((weak)) int memcmp(const void *a, const void *b, size_t n) {
     for (size_t i = 0; i < n; i++)
         if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
     return 0;
+}
+__attribute__((weak)) size_t strlen(const char *s) {
+    size_t n = 0;
+    while (s[n] != '\0') n++;
+    return n;
 }
 "#;
 
@@ -697,16 +708,20 @@ fn gate(source: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-/// The first forbidden identifier token in `source` (comments and literals skipped).
-/// Returns a name from [`FORBIDDEN_IDENTS`] (or the runner prefix), never candidate text.
+/// The first forbidden identifier or C23 attribute token in `source` (comments and
+/// literals skipped). Returns a static name from [`FORBIDDEN_IDENTS`], the runner
+/// prefix, or `"[["`, never candidate text.
 fn forbidden_identifier(source: &str) -> Option<&'static str> {
     let buf = splice_lines(source.as_bytes());
     let n = buf.len();
     let mut i = 0;
+    let mut prev_lbracket = false;
     while i < n {
         let c = buf[i];
         let next = buf.get(i + 1).copied();
-        if c == b'/' && next == Some(b'/') {
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'/' && next == Some(b'/') {
             while i < n && buf[i] != b'\n' && buf[i] != b'\r' {
                 i += 1;
             }
@@ -716,12 +731,21 @@ fn forbidden_identifier(source: &str) -> Option<&'static str> {
                 .position(|w| w == b"*/")
                 .map_or(n, |p| i + 2 + p + 2);
         } else if c == b'"' || c == b'\'' {
+            prev_lbracket = false;
             i += 1;
             while i < n && buf[i] != c && buf[i] != b'\n' {
                 i += if buf[i] == b'\\' { 2 } else { 1 };
             }
             i += 1;
+        } else if c == b'[' || (c == b'<' && next == Some(b':')) {
+            // Reject C23 `[[...]]` attribute syntax even across spaces, comments, or `<:` digraphs.
+            if prev_lbracket {
+                return Some("[[");
+            }
+            prev_lbracket = true;
+            i += if c == b'[' { 1 } else { 2 };
         } else if c.is_ascii_digit() || (c == b'.' && next.is_some_and(|d| d.is_ascii_digit())) {
+            prev_lbracket = false;
             // pp-number: digits, identifier characters, `.`, and signed exponents.
             i += 1;
             while i < n {
@@ -737,6 +761,7 @@ fn forbidden_identifier(source: &str) -> Option<&'static str> {
                 }
             }
         } else if is_ident_start(c) {
+            prev_lbracket = false;
             let start = i;
             while i < n && is_ident_continue(buf[i]) {
                 i += 1;
@@ -749,6 +774,7 @@ fn forbidden_identifier(source: &str) -> Option<&'static str> {
                 return Some(name);
             }
         } else {
+            prev_lbracket = false;
             i += 1;
         }
     }
@@ -921,7 +947,7 @@ fn build(clang: &Path, dir: &Path, source: &str) -> Result<(), CliError> {
     let probe = run_step(probe, None)?;
     if !probe.status.success() {
         return Err(compile_error(
-            "candidate references symbols outside calc's pure-compute world (only out_hex, out_u64, memcpy, memset, memmove, memcmp exist)",
+            "candidate references symbols outside calc's pure-compute world (only out_hex, out_u64, memcpy, memset, memmove, memcmp, strlen exist)",
             link_error_lines(&probe.stderr),
             &probe.status,
         ));
@@ -1479,6 +1505,13 @@ void calc(void) {
             ),
             "abcd\n0x0000000000000007\n"
         );
+        // `out_hex` accepts `const void *` (`char[]`, `uint32_t[]`, etc.) and `strlen` works.
+        assert_eq!(
+            calc_ok(
+                "uint64_t calc(void) { const char s[] = \"AB\"; out_hex(s, strlen(s)); return strlen(s); }"
+            ),
+            "4142\n0x0000000000000002\n"
+        );
     }
 
     #[test]
@@ -1524,6 +1557,18 @@ void calc(void) {
             (
                 "void calc(void) __attribute__((constructor)); void calc(void) {}",
                 "`__attribute__`",
+            ),
+            ("[[gnu::constructor]] void calc(void) {}", "`[[`"),
+            ("[ [gnu::constructor]] void calc(void) {}", "`[[`"),
+            ("[/**/[gnu::constructor]] void calc(void) {}", "`[[`"),
+            ("<:<:gnu::constructor:>:> void calc(void) {}", "`[[`"),
+            (
+                "#define LB [\nLB LB gnu::section(\"__DATA,__evil\")]] void calc(void) {}",
+                "`gnu`",
+            ),
+            (
+                "#define B(x) x\nB([) B([) clang::optnone]] void calc(void) {}",
+                "`clang`",
             ),
             ("void calc(void) { ex\\\nit(0); }", "`exit`"),
             (

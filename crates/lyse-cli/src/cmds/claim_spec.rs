@@ -7,6 +7,8 @@
 //! literals, and preprocessor lines, then reads the parameter list of the first
 //! function definition.
 
+use std::collections::BTreeMap;
+
 use lyse_proto::claim::{
     DomainParamType, InputParamDomain, MAX_INPUT_PARAMS, StubBehavior, StubEntry, StubTarget,
 };
@@ -214,6 +216,7 @@ fn parse_stub_behavior(s: &str) -> Result<StubBehavior, CliError> {
 pub fn infer_domain_from_c(source: &str) -> Result<Vec<InputParamDomain>, CliError> {
     let cleaned = strip_c(source);
     let tokens = tokenize_c(&cleaned);
+    let user_typedefs = collect_typedefs(&tokens);
     let params = first_definition_params(&tokens).ok_or_else(|| {
         usage("cannot find a C function definition to infer the input domain; pass --domain")
     })?;
@@ -228,7 +231,7 @@ pub fn infer_domain_from_c(source: &str) -> Result<Vec<InputParamDomain>, CliErr
     }
     let mut out = Vec::with_capacity(groups.len());
     for (i, g) in groups.iter().enumerate() {
-        let (t, bounds) = classify_param(g).map_err(|why| {
+        let (t, bounds) = classify_param(g, &user_typedefs).map_err(|why| {
             usage(format!(
                 "cannot infer domain for parameter {i} ({why}); pass --domain"
             ))
@@ -236,6 +239,80 @@ pub fn infer_domain_from_c(source: &str) -> Result<Vec<InputParamDomain>, CliErr
         out.push(param(i, t, bounds, false));
     }
     Ok(out)
+}
+
+/// Resolved parameter domain type and its inclusive bounds.
+type ResolvedParam = (DomainParamType, (i64, i64));
+
+/// Collect simple top-level `typedef <type> <alias>;` declarations so signatures written
+/// with local aliases (`typedef unsigned long long u64; u64 f(u64 a)`) infer domains.
+/// If the same alias is declared twice with different resolutions (for example across
+/// `#if`/`#else` branches), it is poisoned and omitted so inference fails closed.
+fn collect_typedefs(tokens: &[String]) -> BTreeMap<&str, ResolvedParam> {
+    let mut raw: BTreeMap<&str, Option<ResolvedParam>> = BTreeMap::new();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    while i < tokens.len() {
+        match tokens[i].as_str() {
+            "{" => {
+                brace_depth += 1;
+                i += 1;
+            }
+            "}" => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+            }
+            "typedef" if brace_depth == 0 => {
+                let start = i + 1;
+                let mut j = start;
+                let mut inner_braces = 0usize;
+                let mut complex = false;
+                while j < tokens.len() {
+                    match tokens[j].as_str() {
+                        "{" => {
+                            inner_braces += 1;
+                            complex = true;
+                        }
+                        "}" => {
+                            inner_braces = inner_braces.saturating_sub(1);
+                        }
+                        ";" if inner_braces == 0 => break,
+                        "(" | ")" | "[" | "]" | "," if inner_braces == 0 => {
+                            complex = true;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if !complex && j > start + 1 && j < tokens.len() {
+                    let alias = tokens[j - 1].as_str();
+                    if is_ident(alias) {
+                        let base: Vec<&str> =
+                            tokens[start..j - 1].iter().map(String::as_str).collect();
+                        let active: BTreeMap<&str, ResolvedParam> = raw
+                            .iter()
+                            .filter_map(|(&k, &v)| v.map(|r| (k, r)))
+                            .collect();
+                        let resolved = classify_param(&base, &active).ok();
+                        match raw.get(alias) {
+                            None => {
+                                raw.insert(alias, resolved);
+                            }
+                            Some(&prev) if prev == resolved => {}
+                            Some(_) => {
+                                raw.insert(alias, None);
+                            }
+                        }
+                    }
+                }
+                i = (j + 1).min(tokens.len());
+            }
+            _ => i += 1,
+        }
+    }
+    raw.into_iter()
+        .filter_map(|(k, v)| v.map(|r| (k, r)))
+        .collect()
 }
 
 /// Remove comments, preprocessor lines, and the contents of string/char literals.
@@ -482,7 +559,10 @@ fn is_type_word(w: &str) -> bool {
 }
 
 /// Map one parameter's tokens to a domain type with full-width bounds.
-fn classify_param(tokens: &[&str]) -> Result<(DomainParamType, (i64, i64)), &'static str> {
+fn classify_param(
+    tokens: &[&str],
+    user_typedefs: &BTreeMap<&str, ResolvedParam>,
+) -> Result<ResolvedParam, &'static str> {
     if tokens.windows(3).any(|w| w == [".", ".", "."]) {
         return Err("variadic");
     }
@@ -520,10 +600,13 @@ fn classify_param(tokens: &[&str]) -> Result<(DomainParamType, (i64, i64)), &'st
     if words.iter().any(|w| *w == "bool" || *w == "_Bool") {
         return Ok((DomainParamType::U8, (0, 1)));
     }
-    if words.len() == 1
-        && let Some((_, t)) = TYPEDEFS.iter().find(|(n, _)| *n == words[0])
-    {
-        return Ok((*t, full_width(*t)));
+    if words.len() == 1 {
+        if let Some(&resolved) = user_typedefs.get(words[0]) {
+            return Ok(resolved);
+        }
+        if let Some((_, t)) = TYPEDEFS.iter().find(|(n, _)| *n == words[0]) {
+            return Ok((*t, full_width(*t)));
+        }
     }
     if words.is_empty() || words.iter().any(|w| !BUILTIN_TYPE_WORDS.contains(w)) {
         return Err("unknown type");
@@ -773,5 +856,38 @@ uint64_t later(uint64_t z) { return z; }
         let dom_static = infer_domain_from_c(static_only).unwrap();
         assert_eq!(dom_static.len(), 1);
         assert_eq!(dom_static[0].param_type, U16);
+    }
+
+    #[test]
+    fn resolves_local_typedef_aliases_in_parameter_types() {
+        let src = r#"
+            typedef unsigned char u8;
+            typedef unsigned int u32;
+            typedef unsigned long long u64;
+            typedef u64 word_t;
+            typedef const u8 *cbytes_t;
+            typedef struct { int x; } pair_t;
+            u64 target(word_t a, u32 b, cbytes_t p, u8 *out) {
+                out[0] = p[0];
+                return a + b;
+            }
+        "#;
+        let dom = infer_domain_from_c(src).unwrap();
+        assert_eq!(dom.len(), 4);
+        assert_eq!(dom[0].param_type, U64);
+        assert_eq!(dom[1].param_type, U32);
+        assert_eq!(dom[2].param_type, PtrConstBuf);
+        assert_eq!(dom[3].param_type, PtrMutBuf);
+
+        // Struct typedefs still require explicit `--domain`.
+        let bad = "typedef struct { int x; } pair_t; int f(pair_t p) { return p.x; }";
+        assert!(infer_domain_from_c(bad).is_err());
+
+        // Parameter named after a typedef still infers its declared type, and
+        // conflicting typedefs (e.g. from `#if`/`#else`) fail closed.
+        let shadowed = "typedef unsigned char u8; int f(int u8) { return u8; }";
+        assert_eq!(infer_domain_from_c(shadowed).unwrap()[0].param_type, I32);
+        let conflict = "#if 1\ntypedef uint64_t w;\n#else\ntypedef uint32_t w;\n#endif\nw f(w x) { return x; }";
+        assert!(infer_domain_from_c(conflict).is_err());
     }
 }
