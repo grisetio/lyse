@@ -1135,6 +1135,17 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
         "raw per-check seed must NEVER be stored in claims.db!"
     );
 
+    // Verify `cases_run` persisted onto the published attested `"check"` row.
+    let pub_conn = rusqlite::Connection::open(engine.store().published_db_path()).unwrap();
+    let pub_checked: Option<i64> = pub_conn
+        .query_row(
+            "SELECT checked_items FROM \"check\" WHERE att_id = ?1",
+            [pass_att_id as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pub_checked, Some(1024));
+
     // 8. INV-ATT-2: Nonce replay against already-completed nonce is rejected with E_NONCE_REUSED!
     let replay_verdict = TypedVerdict {
         nonce: decoded.nonce,
@@ -2779,7 +2790,7 @@ fn s4_non_authoritative_slice_map_cannot_block_zone2b_authoritative_report() {
         verdict: Verdict::Pass,
     };
     let (bytes1, sig1) = secrets.sign_attestation(&payload1).unwrap();
-    store
+    let commit1 = store
         .record_check_completed(
             spoof_commit.claim_id,
             CheckMode::Equiv,
@@ -2788,8 +2799,20 @@ fn s4_non_authoritative_slice_map_cannot_block_zone2b_authoritative_report() {
             &bytes1,
             sig1,
             None,
+            Some(1024),
         )
         .expect("Zone 2B authoritative report must replace non-authoritative slice_map entry");
+
+    // Verify checked_items persisted onto the attested "check" row.
+    let raw_conn = rusqlite::Connection::open(store.trust_dir().join("claims.db")).unwrap();
+    let stored_cases: Option<i64> = raw_conn
+        .query_row(
+            "SELECT checked_items FROM \"check\" WHERE att_id = ?1",
+            [commit1.attestation_id as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_cases, Some(1024));
 
     assert_eq!(
         store
@@ -2839,6 +2862,7 @@ fn s4_non_authoritative_slice_map_cannot_block_zone2b_authoritative_report() {
             &payload2,
             &bytes2,
             sig2,
+            None,
             None,
         )
         .unwrap_err();

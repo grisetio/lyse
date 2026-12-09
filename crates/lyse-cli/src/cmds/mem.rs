@@ -381,8 +381,10 @@ pub fn render_c_array(
             format!("0x{v:0digits$x},", digits = w * 2)
         })
         .collect();
-    for chunk in elems.chunks(width.per_line()) {
-        lines.push(format!("    {}", chunk.join(" ")));
+    let row_bytes = (width.per_line() * w) as u64;
+    for (row_idx, chunk) in elems.chunks(width.per_line()).enumerate() {
+        let row_va = va.saturating_add((row_idx as u64).saturating_mul(row_bytes));
+        lines.push(format!("    {} /* 0x{row_va:x} */", chunk.join(" ")));
     }
     lines.push("};".to_string());
     let rest = bytes.len() - used;
@@ -455,18 +457,25 @@ mod tests {
         assert_eq!(lines[1], "static const uint32_t dat_402100[256] = {");
         assert_eq!(
             lines[2],
-            "    0x00000000, 0x77073096, 0xee0e612c, 0x990951ba, 0x076dc419, 0x706af48f, 0xe963a535, 0x9e6495a3,"
+            "    0x00000000, 0x77073096, 0xee0e612c, 0x990951ba, 0x076dc419, 0x706af48f, 0xe963a535, 0x9e6495a3, /* 0x402100 */"
         );
         assert_eq!(lines.last().unwrap(), "};");
         assert_eq!(lines.len(), 2 + 32 + 1);
         let cost = Budget::of_lines(&lines);
         assert!(cost.lines <= DEFAULT_MAX_LINES && cost.bytes <= OUT_MAX_BYTES);
-        assert!(lines.iter().all(|l| l.len() <= 110), "{lines:?}");
+        assert!(lines.iter().all(|l| l.len() <= 130), "{lines:?}");
         assert_numeric_only(&lines);
         // Every element round-trips to the source bytes (no transcription slips).
         let words: Vec<u32> = lines[2..34]
             .iter()
-            .flat_map(|l| l.split(',').map(str::trim).filter(|t| !t.is_empty()))
+            .flat_map(|l| {
+                l.split("/*")
+                    .next()
+                    .unwrap_or(l)
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+            })
             .map(|t| u32::from_str_radix(t.trim_start_matches("0x"), 16).unwrap())
             .collect();
         let want: Vec<u32> = crc
@@ -486,21 +495,27 @@ mod tests {
         assert_eq!(u8s[1], "static const uint8_t dat_10[20] = {");
         assert_eq!(
             u8s[2],
-            "    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,"
+            "    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, /* 0x10 */"
         );
-        assert_eq!(u8s[3], "    0x10, 0x11, 0x12, 0x13,");
+        assert_eq!(u8s[3], "    0x10, 0x11, 0x12, 0x13, /* 0x20 */");
 
         let u16le = render_c_array(0x10, &bytes[..4], 4, 0, Width::U16, false);
-        assert_eq!(u16le[2], "    0x0100, 0x0302,");
+        assert_eq!(u16le[2], "    0x0100, 0x0302, /* 0x10 */");
         let u16be = render_c_array(0x10, &bytes[..4], 4, 0, Width::U16, true);
         assert_eq!(u16be[0], "// mem 0x10 4B uint16_t be");
-        assert_eq!(u16be[2], "    0x0001, 0x0203,");
+        assert_eq!(u16be[2], "    0x0001, 0x0203, /* 0x10 */");
 
         let u64le = render_c_array(0x10, &bytes[..16], 16, 0, Width::U64, false);
         assert_eq!(u64le[1], "static const uint64_t dat_10[2] = {");
-        assert_eq!(u64le[2], "    0x0706050403020100, 0x0f0e0d0c0b0a0908,");
+        assert_eq!(
+            u64le[2],
+            "    0x0706050403020100, 0x0f0e0d0c0b0a0908, /* 0x10 */"
+        );
         let u64be = render_c_array(0x10, &bytes[..16], 16, 0, Width::U64, true);
-        assert_eq!(u64be[2], "    0x0001020304050607, 0x08090a0b0c0d0e0f,");
+        assert_eq!(
+            u64be[2],
+            "    0x0001020304050607, 0x08090a0b0c0d0e0f, /* 0x10 */"
+        );
         for lines in [&u8s, &u16le, &u16be, &u64le, &u64be] {
             assert_numeric_only(lines);
         }
@@ -513,7 +528,7 @@ mod tests {
         assert_eq!(lines[0], "// mem 0x400 8B uint32_t le");
         assert_eq!(lines[1], "// note: only 10 of 16 bytes are mapped");
         assert_eq!(lines[2], "static const uint32_t dat_400[2] = {");
-        assert_eq!(lines[3], "    0x00000001, 0x00000002,");
+        assert_eq!(lines[3], "    0x00000001, 0x00000002, /* 0x400 */");
         assert_eq!(lines[4], "};");
         assert_eq!(
             lines[5],

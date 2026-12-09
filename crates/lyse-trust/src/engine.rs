@@ -905,6 +905,7 @@ impl TrustEngine {
             .sign_attestation(&payload)
             .map_err(|_| TypedError::new(ErrorCode::Internal, 205))?;
 
+        let checked_items = (worker_verdict.cases_run > 0).then_some(worker_verdict.cases_run);
         let commit = self
             .store
             .record_check_completed(
@@ -915,6 +916,7 @@ impl TrustEngine {
                 &payload_bytes,
                 signature,
                 fail_feedback.as_ref(),
+                checked_items,
             )
             .map_err(|e| e.to_typed_error())?;
 

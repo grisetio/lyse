@@ -1060,6 +1060,7 @@ impl TrustStore {
         payload_bytes: &[u8],
         signature: [u8; 64],
         fail_feedback: Option<&FailFeedback>,
+        checked_items: Option<u32>,
     ) -> Result<AttestationCommitOutcome, StoreError> {
         self.ensure_writable()?;
         let slice_hex = zone2b_slice_sha256.as_sha256().to_hex();
@@ -1186,12 +1187,12 @@ impl TrustStore {
 
         tx.execute(
             "INSERT INTO \"check\"(
-                claim_id, mode, verdict, att_id, reason, nonce,
+                claim_id, mode, verdict, att_id, reason, nonce, checked_items,
                 payload, signature, key_id, isolation_tier,
                 fn_hash_alg, fn_content_hash, coverage_hit, coverage_total,
                 assumptions_count, fail_input_hex, fail_observable, fail_pc,
                 created_seq
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 claim_id as i64,
                 mode.as_str(),
@@ -1199,6 +1200,7 @@ impl TrustStore {
                 attestation_id as i64,
                 reason_str.as_deref(),
                 payload.nonce.as_slice(),
+                checked_items.map(i64::from),
                 payload_bytes,
                 signature.as_slice(),
                 payload.key_id.as_slice(),

@@ -2300,6 +2300,11 @@ fn view_attestation(env: &LyseEnv, att_id: &str) -> Result<ExitCode, CliError> {
     )
     .map_err(io_err)?;
     writeln!(out, "verdict={}", payload.verdict).map_err(io_err)?;
+    if payload.verdict == Verdict::Pass
+        && let Some(cases) = ck.checked_items.filter(|&n| n > 0)
+    {
+        writeln!(out, "checked_cases={cases} (unattested)").map_err(io_err)?;
+    }
 
     if payload.verdict == Verdict::Fail {
         if let Some(ref obs) = ck.fail_observable {

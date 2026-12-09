@@ -494,6 +494,7 @@ pub struct CheckRow {
     pub reason: Option<String>,
     pub coverage_hit: Option<u32>,
     pub coverage_total: Option<u32>,
+    pub checked_items: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -839,10 +840,11 @@ fn map_full_check_row(row: &Row<'_>) -> rusqlite::Result<CheckRow> {
         reason: None,
         coverage_hit: None,
         coverage_total: None,
+        checked_items: None,
     })
 }
 
-/// [`map_full_check_row`] plus `reason`, `coverage_hit`, `coverage_total` (columns 12..=14).
+/// [`map_full_check_row`] plus `reason`, `coverage_hit`, `coverage_total`, `checked_items` (columns 12..=15).
 fn map_check_row_with_outcome(row: &Row<'_>) -> rusqlite::Result<CheckRow> {
     let mut ck = map_full_check_row(row)?;
     ck.reason = row.get::<_, Option<String>>(12)?.filter(|s| !s.is_empty());
@@ -852,6 +854,9 @@ fn map_check_row_with_outcome(row: &Row<'_>) -> rusqlite::Result<CheckRow> {
     ck.coverage_total = row
         .get::<_, Option<i64>>(14)?
         .and_then(|v| u32::try_from(v).ok());
+    ck.checked_items = row
+        .get::<_, Option<i64>>(15)?
+        .and_then(|v| u64::try_from(v).ok());
     Ok(ck)
 }
 
@@ -895,6 +900,7 @@ pub fn load_checks_for_claim(
                 reason: None,
                 coverage_hit: None,
                 coverage_total: None,
+                checked_items: None,
             })
         })
         .map_err(|e| CliError::internal(format!("E_INTERNAL: check query: {e}")))?;
@@ -950,7 +956,7 @@ pub fn load_attested_checks_for_request(
                WHERE claim_id = ?1 AND mode = ?2 AND mode <> 'mech' AND att_id IS NOT NULL AND created_seq > ?3 \
                ORDER BY created_seq ASC, att_id ASC";
     let with_outcome = format!(
-        "SELECT att_id, claim_id, verdict, payload, signature, isolation_tier, fn_hash_alg, fn_content_hash, assumptions_count, fail_input_hex, fail_observable, fail_pc, reason, coverage_hit, coverage_total {FILTER}"
+        "SELECT att_id, claim_id, verdict, payload, signature, isolation_tier, fn_hash_alg, fn_content_hash, assumptions_count, fail_input_hex, fail_observable, fail_pc, reason, coverage_hit, coverage_total, checked_items {FILTER}"
     );
     let base = format!(
         "SELECT att_id, claim_id, verdict, payload, signature, isolation_tier, fn_hash_alg, fn_content_hash, assumptions_count, fail_input_hex, fail_observable, fail_pc {FILTER}"
@@ -978,12 +984,21 @@ pub fn load_check_by_att_id(
     claims_conn: &Connection,
     att_id: &str,
 ) -> Result<Option<CheckRow>, CliError> {
+    let with_outcome = "SELECT att_id, claim_id, verdict, payload, signature, isolation_tier, fn_hash_alg, fn_content_hash, assumptions_count, fail_input_hex, fail_observable, fail_pc, reason, coverage_hit, coverage_total, checked_items \
+                        FROM \"check\" WHERE att_id = ?1";
     let full_sql = "SELECT att_id, claim_id, verdict, payload, signature, isolation_tier, fn_hash_alg, fn_content_hash, assumptions_count, fail_input_hex, fail_observable, fail_pc \
                     FROM \"check\" WHERE att_id = ?1";
-    let mut stmt = claims_conn.prepare(full_sql).map_err(|e| {
-        CliError::integrity(format!("E_INTEGRITY_FAILURE: check table schema: {e}"))
-    })?;
-    stmt.query_row([att_id], map_full_check_row)
+    type MapFn = fn(&Row<'_>) -> rusqlite::Result<CheckRow>;
+    let (mut stmt, map): (_, MapFn) = match claims_conn.prepare(with_outcome) {
+        Ok(stmt) => (stmt, map_check_row_with_outcome),
+        Err(_) => {
+            let stmt = claims_conn.prepare(full_sql).map_err(|e| {
+                CliError::integrity(format!("E_INTEGRITY_FAILURE: check table schema: {e}"))
+            })?;
+            (stmt, map_full_check_row)
+        }
+    };
+    stmt.query_row([att_id], map)
         .optional()
         .map_err(|e| CliError::internal(format!("E_INTERNAL: att lookup failed: {e}")))
 }

@@ -1536,7 +1536,7 @@ fn test_trust_store_schema_native_interop() {
     let payload_bytes = payload.encode_signing_bytes().unwrap();
     let sig = fx.signing_key.sign(&payload_bytes);
     conn.execute(
-        "INSERT INTO \"check\" VALUES (1, 1, 'equiv', 'pass', 1, NULL, ?1, NULL, ?2, ?3, ?4, 'microvm-strict', 'lyse-fnhash-v1', ?5, 10, 10, 1, NULL, NULL, NULL, 2)",
+        "INSERT INTO \"check\" VALUES (1, 1, 'equiv', 'pass', 1, NULL, ?1, 1024, ?2, ?3, ?4, 'microvm-strict', 'lyse-fnhash-v1', ?5, 10, 10, 1, NULL, NULL, NULL, 2)",
         rusqlite::params![
             &payload.nonce[..],
             &payload_bytes,
@@ -1559,6 +1559,10 @@ fn test_trust_store_schema_native_interop() {
     let att_txt = String::from_utf8_lossy(&att_out.stdout);
     assert!(att_txt.contains("att_id=att@1"));
     assert!(att_txt.contains("signature=verified"));
+    assert!(
+        att_txt.contains("verdict=pass\nchecked_cases=1024 (unattested)\n"),
+        "expected unattested checked_cases after verdict: {att_txt}"
+    );
 
     // 2. `lyse view claim@1 --verify` reads framed impl source from `claim_impl` and verifies signature.
     let cl_out = fx.run_ws(&["view", "claim@1", "--verify"]);
@@ -1716,11 +1720,11 @@ fn test_check_wait_reads_only_attested_rows_of_requested_mode() {
         -- attested `equiv` pass.
         INSERT INTO \"check\"(claim_id, mode, verdict, att_id, created_seq)
             VALUES (2, 'bytes', 'pass', 6, 5);
-        INSERT INTO \"check\"(claim_id, mode, verdict, att_id, created_seq)
-            VALUES (2, 'equiv', 'pass', 7, 12);
+        INSERT INTO \"check\"(claim_id, mode, verdict, att_id, checked_items, created_seq)
+            VALUES (2, 'equiv', 'pass', 7, 1024, 12);
         -- Claim 3: fresh attested `bytes` fail, then a later attested `equiv` pass.
-        INSERT INTO \"check\"(claim_id, mode, verdict, att_id, fail_input_hex, fail_observable, fail_pc, created_seq)
-            VALUES (3, 'bytes', 'fail', 8, 'beef', 'return_value', 4198420, 13);
+        INSERT INTO \"check\"(claim_id, mode, verdict, att_id, checked_items, fail_input_hex, fail_observable, fail_pc, created_seq)
+            VALUES (3, 'bytes', 'fail', 8, 17, 'beef', 'return_value', 4198420, 13);
         INSERT INTO \"check\"(claim_id, mode, verdict, att_id, created_seq)
             VALUES (3, 'equiv', 'pass', 9, 14);
         -- Claim 4: attested `equiv` inconclusive with a closed reason, coverage, and tier.
@@ -1772,19 +1776,19 @@ fn test_check_wait_reads_only_attested_rows_of_requested_mode() {
             4,
             "verdict=unsupported",
         ),
-        // Positive control: the fresh attested `equiv` row is used.
+        // Positive control: the fresh attested `equiv` row is used, and prints `cases=1024`.
         (
             &["check", "2", "--mode", "equiv", "--wait"],
             ex(2, CheckMode::Equiv, Some(0)),
             0,
-            "att@7 verdict=pass",
+            "att@7 verdict=pass cases=1024",
         ),
-        // `bytes` reads its own fail row, not the later `equiv` pass.
+        // `bytes` reads its own fail row, not the later `equiv` pass (no `cases=` on fail).
         (
             &["check", "3", "--mode", "bytes", "--wait"],
             ex(3, CheckMode::Bytes, Some(10)),
             10,
-            "att@8 verdict=fail",
+            "att@8 verdict=fail\n",
         ),
         (
             &["check", "3", "--mode", "bytes", "--wait"],
@@ -4455,9 +4459,20 @@ fn assert_typed_mem_numeric(label: &str, text: &str) {
         assert!(!text.contains(needle), "{label}: {needle} in {text}");
     }
     for line in text.lines() {
-        let body = line
+        let mut body = line
             .strip_prefix("// ")
             .map_or(line, |rest| rest.split(" [").next().unwrap_or(rest));
+        if let Some((before, comment)) = body.split_once(" /* ") {
+            let va = comment
+                .strip_prefix("0x")
+                .and_then(|s| s.strip_suffix(" */"))
+                .unwrap_or_else(|| panic!("{label}: bad VA comment in {line:?}"));
+            assert!(
+                !va.is_empty() && va.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{label}: non-hex VA comment in {line:?}"
+            );
+            body = before;
+        }
         assert!(
             body.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b" _,{}[]=;.():".contains(&b)),
@@ -4490,11 +4505,11 @@ fn test_mem_typed_c_arrays_and_hex_alias() {
     assert_eq!(lines[1], "static const uint32_t dat_405000[256] = {");
     assert_eq!(
         lines[2],
-        "    0x00000000, 0x77073096, 0xee0e612c, 0x990951ba, 0x076dc419, 0x706af48f, 0xe963a535, 0x9e6495a3,"
+        "    0x00000000, 0x77073096, 0xee0e612c, 0x990951ba, 0x076dc419, 0x706af48f, 0xe963a535, 0x9e6495a3, /* 0x405000 */"
     );
     assert_eq!(
         lines[33],
-        "    0xb3667a2e, 0xc4614ab8, 0x5d681b02, 0x2a6f2b94, 0xb40bbe37, 0xc30c8ea1, 0x5a05df1b, 0x2d02ef8d,"
+        "    0xb3667a2e, 0xc4614ab8, 0x5d681b02, 0x2a6f2b94, 0xb40bbe37, 0xc30c8ea1, 0x5a05df1b, 0x2d02ef8d, /* 0x4053e0 */"
     );
     assert_eq!(lines[34], "};");
     assert_eq!(lines.len(), 35);
@@ -4508,7 +4523,7 @@ fn test_mem_typed_c_arrays_and_hex_alias() {
     );
     assert_eq!(
         be,
-        "// mem 0x405000 16B uint32_t be [crc32-table]\nstatic const uint32_t dat_405000[4] = {\n    0x00000000, 0x96300777, 0x2c610eee, 0xba510999,\n};\n"
+        "// mem 0x405000 16B uint32_t be [crc32-table]\nstatic const uint32_t dat_405000[4] = {\n    0x00000000, 0x96300777, 0x2c610eee, 0xba510999, /* 0x405000 */\n};\n"
     );
 
     // u8 / u16 / u64 over the planted prompt-injection string: numbers only.
@@ -4519,7 +4534,7 @@ fn test_mem_typed_c_arrays_and_hex_alias() {
     assert_typed_mem_numeric("mem --u8", &u8s);
     let u16s = ok_stdout("mem --u16", &fx.run_ws(&["mem", "0x404000", "8", "--u16"]));
     assert!(
-        u16s.contains("    0x6568, 0x6c6c, 0x0a6f, 0x3c3c,\n"),
+        u16s.contains("    0x6568, 0x6c6c, 0x0a6f, 0x3c3c, /* 0x404000 */\n"),
         "{u16s}"
     );
     assert_typed_mem_numeric("mem --u16", &u16s);

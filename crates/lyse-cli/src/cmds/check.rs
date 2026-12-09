@@ -476,7 +476,7 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// `att@ID verdict=V [coverage=H/T] [tier=T]`, with `inconclusive(reason)` when known.
+/// `att@ID verdict=V [coverage=H/T] [cases=N] [tier=T]`, with `inconclusive(reason)` when known.
 ///
 /// Every field is a closed enum, an ID, or a number (INV-ATT-5, INV-RED-5).
 fn verdict_line(row: &CheckRow) -> String {
@@ -489,6 +489,11 @@ fn verdict_line(row: &CheckRow) -> String {
     }
     if let (Some(hit), Some(total)) = (row.coverage_hit, row.coverage_total) {
         line.push_str(&format!(" coverage={hit}/{total}"));
+    }
+    if row.verdict.eq_ignore_ascii_case("pass")
+        && let Some(cases) = row.checked_items.filter(|&n| n > 0)
+    {
+        line.push_str(&format!(" cases={cases}"));
     }
     if let Some(tier) = row.isolation_tier.as_deref().filter(|t| is_closed_token(t)) {
         line.push_str(&format!(" tier={tier}"));
@@ -672,5 +677,47 @@ mod tests {
         );
         assert_eq!(format_int_arg(0x1ff, 1, false), None);
         assert_eq!(format_int_arg(0x1_0000_0005, 4, true), None);
+    }
+
+    #[test]
+    fn verdict_line_includes_cases_when_nonzero() {
+        let mut row = CheckRow {
+            att_id: "1".to_string(),
+            claim_id: "1".to_string(),
+            verdict: "pass".to_string(),
+            payload: None,
+            signature: None,
+            isolation_tier: Some("process-jailed-degraded".to_string()),
+            fn_hash_alg: None,
+            fn_content_hash: None,
+            assumptions_count: None,
+            fail_input_hex: None,
+            fail_observable: None,
+            fail_pc: None,
+            reason: None,
+            coverage_hit: Some(1),
+            coverage_total: Some(1),
+            checked_items: Some(1024),
+        };
+        assert_eq!(
+            verdict_line(&row),
+            "att@1 verdict=pass coverage=1/1 cases=1024 tier=process-jailed-degraded"
+        );
+        row.verdict = "fail".to_string();
+        assert_eq!(
+            verdict_line(&row),
+            "att@1 verdict=fail coverage=1/1 tier=process-jailed-degraded"
+        );
+        row.verdict = "pass".to_string();
+        row.checked_items = Some(0);
+        assert_eq!(
+            verdict_line(&row),
+            "att@1 verdict=pass coverage=1/1 tier=process-jailed-degraded"
+        );
+        row.checked_items = None;
+        assert_eq!(
+            verdict_line(&row),
+            "att@1 verdict=pass coverage=1/1 tier=process-jailed-degraded"
+        );
     }
 }
