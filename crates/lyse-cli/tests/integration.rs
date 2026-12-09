@@ -5560,7 +5560,7 @@ fn test_status_tips_advertise_calc_and_omit_empty_audit_hints() {
     assert!(
         tips.iter().any(
             |l| l.contains("claim impl 0xVA --src - [--data 0xVA:BYTES[:u32]]")
-                && l.contains("out_u64(v);}>' [--data 0xVA:BYTES[:u32]]")
+                && l.contains("out_u64(v);}' [--data 0xVA:BYTES[:u32]]")
         ),
         "{st}"
     );
