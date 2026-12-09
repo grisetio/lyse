@@ -37,12 +37,12 @@ VERBS:
   dossier <0xVA> [--depth 0..3] [--lines S[:E]] | --audit | --diff <ws_old>
   mem    <va> [len] [--hex | --ascii | --u8|--u16|--u32|--u64 [--be]] [--max-bytes <n>]
   claim  <name|sig|type|const|impl|note> <VA> <value> [--check bytes|equiv]
-  claim  impl <VA> (<source> | --file <path|-> | --src <path|->) [--domain <spec>] [--stub <spec>]...
+  claim  impl <VA> (<source> | --file <path|-> | --src <path|->) [--domain <spec>] [--stub <spec>]... [--data [name=]0xVA:LEN[:u8|u16|u32|u64|u16be|u32be|u64be]]...
   claim  --retract <id> | transfer --from <slice> [--to <slice>] [--dry-run]
   check  <claim_id|j-JOB> --mode bytes|equiv
   run    [--bp 0xVA]... [--entry] [--mem 0xVA:LEN]... [--regs N] [--max-stops N] [--timeout-ms N] [--backend auto|firecracker|lume|cold-linux] [--wait]
   status [job_id] [--verify]
-  calc   '<c17: void calc(void){out_hex(buf,n);} | uint64_t calc(void){...}>' | --src -   (sandboxed, hex-only stdout)
+  calc   '<c17: void calc(void){out_hex(buf,n);} | uint64_t calc(void){...}>' | --src -  [--data [name=]0xVA:LEN[:u32|...]]...   (sandboxed, hex-only stdout)
 
   view, claim, and check block by default (view 15 s, --t3 120 s, claim/check 30 s);
   --no-wait queues and prints the job ID; --wait [--timeout <s>] blocks up to 300 s.

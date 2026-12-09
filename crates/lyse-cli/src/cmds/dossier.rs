@@ -16,9 +16,9 @@ use lyse_proto::token::is_safe_token;
 
 use crate::cmds::rodata::{self, InlineRodataResolver};
 use crate::cmds::semantics::{self, FnSemantics, WorkspaceSemantics};
-use crate::cmds::view::{filter_nul_terminated_data_refs, read_fresh_fn_file};
+use crate::cmds::view::read_fresh_fn_file;
 use crate::cmds::{flag_value, parse_hex_va, parse_u64_any, print_verb_help};
-use crate::db::{FnContext, FnSort, WorkspaceSnapshot, is_canonical_handle};
+use crate::db::{DataRef, FnContext, FnSort, WorkspaceSnapshot, is_canonical_handle};
 use crate::env::LyseEnv;
 use crate::error::CliError;
 use crate::output::{Budget, LineRange};
@@ -38,16 +38,17 @@ const DEFAULT_DEPTH: u8 = 2;
 const MAX_DEPTH: u8 = 3;
 const MAX_CLOSURE_FNS: usize = 8;
 const SHORT_C_LINES: usize = 30;
-const MAX_ROOT_C_WITH_CLOSURE: usize = 72;
+const MIN_ROOT_BODY_LINES: usize = 60;
 const MAX_ASM_SUMMARY_LINES: usize = 24;
-const MAX_CALLEE_BODY_LINES: usize = 24;
+const MIN_CALLEE_BODY_LINES: usize = 24;
+const MAX_DOSSIER_DATA_REFS: usize = 16;
 const MAX_AUDIT_SECTION: usize = 12;
 const MAX_ENTRY_POINTS: usize = 12;
 
-/// Reserved budget for `.rodata` tables in a function dossier so code bodies do not starve them.
+/// Reserved budget for compact 1-line data descriptors in a function dossier.
 const DOSSIER_RODATA_RESERVE: Budget = Budget {
-    lines: 44,
-    bytes: 6 * 1024,
+    lines: 14,
+    bytes: 2 * 1024,
 };
 
 pub fn execute(
@@ -167,175 +168,398 @@ fn run_fn_dossier(
         callee_sems.insert(cva, semantics::scan_function(env, &snap, cva));
     }
 
-    // Collect deduplicated `.rodata` C arrays across root + closure functions.
-    let mut rodata_lines: Vec<String> = Vec::new();
+    // Collect deduplicated data refs across root + closure functions (`.rodata`,
+    // initialized `.data`, and non-function `r-x`) as 1-line `--data` descriptors.
+    let mut all_data_refs: Vec<DataRef> = Vec::new();
     {
         let mut seen_data: HashSet<u64> = HashSet::new();
-        let mut ro_used = Budget { lines: 0, bytes: 0 };
-        let mut all_ctxs: Vec<FnContext> = Vec::with_capacity(1 + callees.len());
-        all_ctxs.push(root_ctx.clone());
-        for &cva in &callees {
-            if let Some(ctx) = callee_ctxs.get(&cva) {
-                all_ctxs.push(ctx.clone());
-            }
-        }
-        for mut ctx in all_ctxs {
-            let left = DOSSIER_RODATA_RESERVE.saturating_sub(ro_used);
-            if left.lines == 0 {
-                break;
-            }
-            filter_nul_terminated_data_refs(env, &snap, &mut ctx.data_refs);
-            ctx.data_refs.retain(|d| seen_data.insert(d.va));
-            let groups = rodata::previews(env, &snap, &ctx, left);
-            for g in groups {
-                let cost = Budget::of_lines(&g);
-                if ro_used.lines + cost.lines > DOSSIER_RODATA_RESERVE.lines
-                    || ro_used.bytes + cost.bytes > DOSSIER_RODATA_RESERVE.bytes
-                {
-                    break;
+        for fva in std::iter::once(va).chain(callees.iter().copied()) {
+            for d in rodata::load_dossier_data_refs(env, &snap, fva, MAX_DOSSIER_DATA_REFS) {
+                if seen_data.insert(d.va) {
+                    all_data_refs.push(d);
                 }
-                ro_used.lines += cost.lines;
-                ro_used.bytes += cost.bytes;
-                rodata_lines.extend(g);
             }
         }
     }
+    let data_lines_budget = Budget {
+        lines: DOSSIER_RODATA_RESERVE.lines.saturating_sub(1),
+        bytes: DOSSIER_RODATA_RESERVE.bytes.saturating_sub(64),
+    };
+    let rodata_lines =
+        rodata::format_dossier_data_summary(env, &snap, &all_data_refs, data_lines_budget);
 
-    let mut doc: Vec<String> = Vec::new();
-    doc.push(format_fn_header(&root_ctx, &root_sem));
-    push_ctx_relations(&root_ctx, &mut doc);
+    // Referenced data descriptors (placed at the end of the doc, or promoted inside the
+    // output budget so they are not dropped when code is long).
+    let rodata_block = if rodata_lines.is_empty() {
+        Vec::new()
+    } else {
+        let mut v = Vec::with_capacity(rodata_lines.len() + 1);
+        v.push(format!("## rodata ({} ref(s))", rodata_lines.len()));
+        v.extend(rodata_lines);
+        v
+    };
 
-    // Root function C + asm summary (if C unavailable or short).
-    // When closure callees follow and no explicit `--lines` window is requested, cap root
-    // body lines so header + root + closure + `.rodata` all appear in one Turn-0 packet.
+    let mut header_lines: Vec<String> = Vec::new();
+    header_lines.push(format_fn_header(&root_ctx, &root_sem));
+    push_ctx_relations(&root_ctx, &mut header_lines);
+
+    // Pre-load & annotate root and closure function bodies so we can measure actual line
+    // counts and dynamically distribute the remaining INV-OUT-1 budget across the closure.
     let root_c = read_fresh_fn_file(&snap.ws_dir, va, FnRenderKind::C, 0).map(|(_, c)| c);
     let root_asm = read_fresh_fn_file(&snap.ws_dir, va, FnRenderKind::Asm, 0).map(|(_, c)| c);
-    let root_cap = if range.is_none() && !callees.is_empty() {
-        Some(MAX_ROOT_C_WITH_CLOSURE)
-    } else {
-        None
-    };
-    match (&root_c, &root_asm) {
+    let root_body = match (&root_c, &root_asm) {
         (Some(c_text), asm_opt) => {
             let ann_c = resolver.annotate_content(c_text);
-            let c_lines: Vec<&str> = ann_c.lines().collect();
-            let take_n = root_cap.map_or(c_lines.len(), |cap| c_lines.len().min(cap));
-            doc.push(format!("## c 0x{va:x} ({} lines)", c_lines.len()));
-            for l in c_lines.iter().take(take_n) {
-                doc.push((*l).to_string());
-            }
-            if take_n < c_lines.len() {
-                doc.push(format!(
-                    "// ... {} more C lines (full: lyse view 0x{va:x} --c --lines {}:{} or --outline)",
-                    c_lines.len() - take_n,
-                    take_n + 1,
-                    c_lines.len()
-                ));
-            }
-            if c_lines.len() <= SHORT_C_LINES
+            let lines: Vec<String> = ann_c.lines().map(str::to_string).collect();
+            let asm_summary = if lines.len() <= SHORT_C_LINES
                 && let Some(asm_text) = asm_opt
             {
                 let ann_asm = resolver.annotate_content(asm_text);
-                let asm_lines: Vec<&str> = ann_asm.lines().skip(1).collect();
-                doc.push(format!(
-                    "## asm summary 0x{va:x} ({} of {} lines)",
-                    asm_lines.len().min(MAX_ASM_SUMMARY_LINES),
-                    asm_lines.len()
-                ));
-                for l in asm_lines.iter().take(MAX_ASM_SUMMARY_LINES) {
-                    doc.push((*l).to_string());
-                }
+                let all_asm: Vec<String> = ann_asm.lines().skip(1).map(str::to_string).collect();
+                let total = all_asm.len();
+                let shown: Vec<String> = all_asm.into_iter().take(MAX_ASM_SUMMARY_LINES).collect();
+                Some((shown, total))
+            } else {
+                None
+            };
+            RootBody::Cached {
+                is_c: true,
+                lines,
+                asm_summary,
             }
         }
         (None, Some(asm_text)) => {
             let ann_asm = resolver.annotate_content(asm_text);
-            let asm_lines: Vec<&str> = ann_asm.lines().collect();
-            let take_n = root_cap.map_or(asm_lines.len(), |cap| asm_lines.len().min(cap));
-            doc.push(format!(
-                "## asm 0x{va:x} (C not cached; {} lines)",
-                asm_lines.len()
-            ));
-            for l in asm_lines.iter().take(take_n) {
-                doc.push((*l).to_string());
-            }
-            if take_n < asm_lines.len() {
-                doc.push(format!(
-                    "// ... {} more asm lines (full: lyse view 0x{va:x} --asm --lines {}:{})",
-                    asm_lines.len() - take_n,
-                    take_n + 1,
-                    asm_lines.len()
-                ));
+            let lines: Vec<String> = ann_asm.lines().map(str::to_string).collect();
+            RootBody::Cached {
+                is_c: false,
+                lines,
+                asm_summary: None,
             }
         }
-        (None, None) => {
+        (None, None) => RootBody::Uncached,
+    };
+
+    let mut callee_entries: Vec<CalleeEntry> = Vec::with_capacity(callees.len());
+    for &cva in &callees {
+        let c_sem = callee_sems.get(&cva);
+        let mut hdr = format!("// callee 0x{cva:x}");
+        if let Some(ctx) = callee_ctxs.get(&cva) {
+            hdr.push_str(&format!(" sz={}", ctx.size));
+            if let Some(b) = ctx.n_blocks {
+                hdr.push_str(&format!(" blk={b}"));
+            }
+        }
+        if let Some(s) = c_sem {
+            if !s.algos.is_empty() {
+                hdr.push_str(&format!(" algo={}", s.algo_csv()));
+            }
+            if !s.audits.is_empty() {
+                hdr.push_str(&format!(" audit={}", s.audit_csv()));
+            }
+        }
+        let body = if let Some((_, text)) =
+            read_fresh_fn_file(&snap.ws_dir, cva, FnRenderKind::C, 0)
+        {
+            let ann = resolver.annotate_content(&text);
+            Some((true, ann.lines().skip(1).map(str::to_string).collect()))
+        } else if let Some((_, text)) = read_fresh_fn_file(&snap.ws_dir, cva, FnRenderKind::Asm, 0)
+        {
+            let ann = resolver.annotate_content(&text);
+            Some((false, ann.lines().skip(1).map(str::to_string).collect()))
+        } else {
+            None
+        };
+        callee_entries.push(CalleeEntry {
+            va: cva,
+            header: hdr,
+            body,
+        });
+    }
+
+    let footer = snap.manifest.format_footer();
+    let doc = build_fn_dossier_doc(
+        va,
+        depth,
+        header_lines,
+        root_body,
+        callee_entries,
+        &rodata_block,
+        &footer,
+        range.is_none(),
+    );
+
+    let next_cmd = format!("lyse dossier 0x{va:x} --depth {depth}");
+    let mut out = io::stdout().lock();
+    emit_packet_bounded(&doc, &rodata_block, range, &next_cmd, &footer, &mut out)?;
+    Ok(ExitCode::Success)
+}
+
+enum RootBody {
+    Cached {
+        is_c: bool,
+        lines: Vec<String>,
+        asm_summary: Option<(Vec<String>, usize)>,
+    },
+    Uncached,
+}
+
+struct CalleeEntry {
+    va: u64,
+    header: String,
+    /// `(is_c, body_lines)` when cached, `None` when not cached.
+    body: Option<(bool, Vec<String>)>,
+}
+
+/// Assemble the closure-preserving function dossier body lines, dynamically distributing
+/// the remaining INV-OUT-1 line budget across root and internal callees when `bound_closure`
+/// is true (default mode without explicit `--lines`).
+#[allow(clippy::too_many_arguments)]
+fn build_fn_dossier_doc(
+    va: u64,
+    depth: u8,
+    header_lines: Vec<String>,
+    root_body: RootBody,
+    callee_entries: Vec<CalleeEntry>,
+    rodata_block: &[String],
+    footer: &str,
+    bound_closure: bool,
+) -> Vec<String> {
+    let root_overhead = match &root_body {
+        RootBody::Cached { asm_summary, .. } => {
+            1 + asm_summary.as_ref().map_or(0, |(shown, _)| 1 + shown.len())
+        }
+        RootBody::Uncached => 1,
+    };
+    let closure_overhead = if callee_entries.is_empty() {
+        0
+    } else {
+        1 + callee_entries
+            .iter()
+            .map(|c| if c.body.is_some() { 1 } else { 2 })
+            .sum::<usize>()
+    };
+    let fixed_overhead = header_lines.len() + root_overhead + closure_overhead;
+
+    let mut lengths: Vec<usize> = Vec::with_capacity(1 + callee_entries.len());
+    lengths.push(match &root_body {
+        RootBody::Cached { lines, .. } => lines.len(),
+        RootBody::Uncached => 0,
+    });
+    for c in &callee_entries {
+        lengths.push(c.body.as_ref().map_or(0, |(_, lines)| lines.len()));
+    }
+
+    let alloc = if bound_closure {
+        let footer_cost = Budget::of_lines(std::slice::from_ref(&footer));
+        let avail = Budget::FULL.saturating_sub(footer_cost);
+        let tail_cost = Budget::of_lines(rodata_block);
+        let keep_tail = !rodata_block.is_empty()
+            && tail_cost.lines + 16 <= avail.lines
+            && tail_cost.bytes + 1024 <= avail.bytes;
+        let body_cap_lines = if keep_tail {
+            avail.lines.saturating_sub(tail_cost.lines)
+        } else {
+            avail.lines
+        }
+        .saturating_sub(1);
+        let body_budget = body_cap_lines.saturating_sub(fixed_overhead);
+        allocate_closure_lines(&lengths, body_budget)
+    } else {
+        lengths
+    };
+
+    let mut doc: Vec<String> = header_lines;
+    match root_body {
+        RootBody::Cached {
+            is_c,
+            lines,
+            asm_summary,
+        } => {
+            let take_n = alloc[0].min(lines.len());
+            if is_c {
+                doc.push(format!("## c 0x{va:x} ({} lines)", lines.len()));
+            } else {
+                doc.push(format!(
+                    "## asm 0x{va:x} (C not cached; {} lines)",
+                    lines.len()
+                ));
+            }
+            doc.extend(lines.iter().take(take_n).cloned());
+            if take_n < lines.len() {
+                let flag = if is_c { "--c" } else { "--asm" };
+                doc.push(format!(
+                    "# ... ({} more lines; view 0x{va:x} {flag})",
+                    lines.len() - take_n
+                ));
+            }
+            if let Some((shown, total)) = asm_summary {
+                doc.push(format!(
+                    "## asm summary 0x{va:x} ({} of {total} lines)",
+                    shown.len()
+                ));
+                doc.extend(shown);
+            }
+        }
+        RootBody::Uncached => {
             doc.push(format!(
                 "# no cached C/asm for 0x{va:x}; render with: lyse view 0x{va:x} --c --asm"
             ));
         }
     }
 
-    // Internal closure (depth > 0).
-    if !callees.is_empty() {
-        let va_list: Vec<String> = callees.iter().map(|v| format!("0x{v:x}")).collect();
+    if !callee_entries.is_empty() {
+        let va_list: Vec<String> = callee_entries
+            .iter()
+            .map(|c| format!("0x{:x}", c.va))
+            .collect();
         doc.push(format!(
             "## closure (depth={depth}, {} internal callee(s)): {}",
-            callees.len(),
+            callee_entries.len(),
             va_list.join(" ")
         ));
-        for &cva in &callees {
-            let c_sem = callee_sems.get(&cva);
-            let mut hdr = format!("// callee 0x{cva:x}");
-            if let Some(ctx) = callee_ctxs.get(&cva) {
-                hdr.push_str(&format!(" sz={}", ctx.size));
-                if let Some(b) = ctx.n_blocks {
-                    hdr.push_str(&format!(" blk={b}"));
-                }
-            }
-            if let Some(s) = c_sem {
-                if !s.algos.is_empty() {
-                    hdr.push_str(&format!(" algo={}", s.algo_csv()));
-                }
-                if !s.audits.is_empty() {
-                    hdr.push_str(&format!(" audit={}", s.audit_csv()));
-                }
-            }
-            doc.push(hdr);
-            let rendered = read_fresh_fn_file(&snap.ws_dir, cva, FnRenderKind::C, 0)
-                .or_else(|| read_fresh_fn_file(&snap.ws_dir, cva, FnRenderKind::Asm, 0));
-            if let Some((_, body)) = rendered {
-                let ann = resolver.annotate_content(&body);
-                let body_lines: Vec<&str> = ann.lines().skip(1).collect();
-                for l in body_lines.iter().take(MAX_CALLEE_BODY_LINES) {
-                    doc.push((*l).to_string());
-                }
-                if body_lines.len() > MAX_CALLEE_BODY_LINES {
+        for (idx, c) in callee_entries.into_iter().enumerate() {
+            doc.push(c.header);
+            if let Some((is_c, lines)) = c.body {
+                let take_n = alloc[idx + 1].min(lines.len());
+                doc.extend(lines.iter().take(take_n).cloned());
+                if take_n < lines.len() {
+                    let flag = if is_c { "--c" } else { "--asm" };
                     doc.push(format!(
-                        "// ... {} more lines (lyse view 0x{cva:x} --c)",
-                        body_lines.len() - MAX_CALLEE_BODY_LINES
+                        "# ... ({} more lines; view 0x{:x} {flag})",
+                        lines.len() - take_n,
+                        c.va
                     ));
                 }
             } else {
-                doc.push(format!("// not cached; lyse view 0x{cva:x} --c"));
+                doc.push(format!("// not cached; lyse view 0x{:x} --c", c.va));
             }
         }
     }
 
-    // Referenced `.rodata` tables (placed at the end of the doc, or promoted inside the
-    // output budget so they are not dropped when code is long).
-    let rodata_block = if rodata_lines.is_empty() {
-        Vec::new()
-    } else {
-        let mut v = Vec::with_capacity(rodata_lines.len() + 1);
-        v.push(format!("## rodata ({} line(s))", rodata_lines.len()));
-        v.extend(rodata_lines);
-        v
+    doc
+}
+
+/// Dynamically distribute `body_budget` lines across `lengths` (index 0 = root, 1.. = callees).
+///
+/// - When all bodies fit (`sum(lengths) <= body_budget`), every function prints untruncated.
+/// - Otherwise, reserves 1 line per truncated function for its `# ... (N more lines; ...)`
+///   marker, guarantees fair minimums (`min(root, 60)`, `min(callee, 24)`) when they fit,
+///   and flows all unused slack from short functions proportionally to longer functions.
+fn allocate_closure_lines(lengths: &[usize], body_budget: usize) -> Vec<usize> {
+    let n = lengths.len();
+    if n == 0 || body_budget == 0 {
+        return vec![0; n];
+    }
+    let total: usize = lengths.iter().sum();
+    if total <= body_budget {
+        return lengths.to_vec();
+    }
+
+    let mins: Vec<usize> = lengths
+        .iter()
+        .enumerate()
+        .map(|(i, &len)| {
+            let floor = if i == 0 {
+                MIN_ROOT_BODY_LINES
+            } else {
+                MIN_CALLEE_BODY_LINES
+            };
+            len.min(floor)
+        })
+        .collect();
+
+    let total_cost = |alloc: &[usize]| -> usize {
+        alloc.iter().sum::<usize>() + alloc.iter().zip(lengths).filter(|&(&a, &l)| a < l).count()
     };
 
-    let footer = snap.manifest.format_footer();
-    let next_cmd = format!("lyse dossier 0x{va:x} --depth {depth}");
-    let mut out = io::stdout().lock();
-    emit_packet_bounded(&doc, &rodata_block, range, &next_cmd, &footer, &mut out)?;
-    Ok(ExitCode::Success)
+    let mut alloc = mins.clone();
+
+    if total_cost(&alloc) > body_budget {
+        let non_empty = lengths.iter().filter(|&&l| l > 0).count();
+        let eff = body_budget.saturating_sub(non_empty);
+        let min_sum: usize = mins.iter().sum();
+        if min_sum == 0 || eff == 0 {
+            alloc.fill(0);
+        } else {
+            for i in 0..n {
+                alloc[i] = (mins[i] * eff / min_sum).min(lengths[i]);
+            }
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by_key(|&i| (i != 0, std::cmp::Reverse(lengths[i] - alloc[i]), i));
+            for i in order {
+                if alloc[i] < lengths[i] {
+                    alloc[i] += 1;
+                    if total_cost(&alloc) > body_budget {
+                        alloc[i] -= 1;
+                    }
+                }
+            }
+        }
+        while total_cost(&alloc) > body_budget {
+            if let Some((i, _)) = alloc
+                .iter()
+                .enumerate()
+                .filter(|&(_, &a)| a > 0)
+                .max_by_key(|&(i, &a)| (i != 0, a))
+            {
+                alloc[i] -= 1;
+            } else {
+                break;
+            }
+        }
+    } else {
+        loop {
+            let used = total_cost(&alloc);
+            if used >= body_budget {
+                break;
+            }
+            let slack = body_budget - used;
+            let rem_demand: usize = (0..n).map(|i| lengths[i] - alloc[i]).sum();
+            if rem_demand == 0 {
+                break;
+            }
+            if rem_demand <= slack {
+                return lengths.to_vec();
+            }
+            let mut added_any = false;
+            let mut remainders: Vec<(usize, usize)> = Vec::new();
+            for i in 0..n {
+                let need = lengths[i] - alloc[i];
+                if need == 0 {
+                    continue;
+                }
+                let share = (slack * need / rem_demand).min(need);
+                if share > 0 {
+                    alloc[i] += share;
+                    added_any = true;
+                }
+                remainders.push((i, (slack * need) % rem_demand));
+            }
+            remainders.sort_by_key(|&(i, r)| (std::cmp::Reverse(r), i != 0, i));
+            for (i, _) in remainders {
+                if alloc[i] < lengths[i] {
+                    alloc[i] += 1;
+                    if total_cost(&alloc) > body_budget {
+                        alloc[i] -= 1;
+                    } else {
+                        added_any = true;
+                    }
+                }
+            }
+            if !added_any {
+                break;
+            }
+        }
+    }
+
+    // Printing the final remaining line costs the same (1 line) as a truncation notice.
+    for i in 0..n {
+        if alloc[i] + 1 == lengths[i] {
+            alloc[i] = lengths[i];
+        }
+    }
+    alloc
 }
 
 fn format_fn_header(ctx: &FnContext, sem: &FnSemantics) -> String {
@@ -653,4 +877,158 @@ fn emit_packet_bounded<W: Write>(
 
 fn io_err(e: io::Error) -> CliError {
     CliError::internal(format!("E_INTERNAL: stdout write failed: {}", e.kind()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES};
+
+    fn fake_lines(prefix: &str, count: usize) -> Vec<String> {
+        (0..count).map(|i| format!("    {prefix}_{i}();")).collect()
+    }
+
+    #[test]
+    fn closure_fitting_budget_prints_completely_untruncated() {
+        // 5-function closure totaling 120 lines (root=36, callees=30, 26, 16, 12):
+        // previously callees of 30 and 26 lines were clipped at 24 lines!
+        let lengths = [36, 30, 26, 16, 12];
+        assert_eq!(lengths.iter().sum::<usize>(), 120);
+        assert_eq!(allocate_closure_lines(&lengths, 155), lengths);
+
+        let root_body = RootBody::Cached {
+            is_c: true,
+            lines: fake_lines("root", 36),
+            asm_summary: None,
+        };
+        let callees: Vec<CalleeEntry> = [
+            (0x401100u64, 30usize),
+            (0x401200, 26),
+            (0x401300, 16),
+            (0x401400, 12),
+        ]
+        .into_iter()
+        .map(|(va, n)| CalleeEntry {
+            va,
+            header: format!("// callee 0x{va:x} sz=64"),
+            body: Some((true, fake_lines(&format!("c_{va:x}"), n))),
+        })
+        .collect();
+        let rodata_block = vec![
+            "## rodata (2 ref(s))".to_string(),
+            "0x402000 32B [sha256-iv] hex=00 | --data dat_402000=0x402000:32:u32 /* const uint32_t dat_402000[8] */".to_string(),
+            "0x402100 1024B [crc32-table] --data dat_402100=0x402100:1024:u32 /* const uint32_t dat_402100[256] */ (full: lyse mem 0x402100 1024 --u32)".to_string(),
+        ];
+        let footer = "# lyse gen=42 claims=0 tier=microvm-strict";
+        let doc = build_fn_dossier_doc(
+            0x401000,
+            2,
+            vec!["# dossier 0x401000 sz=128".to_string()],
+            root_body,
+            callees,
+            &rodata_block,
+            footer,
+            true,
+        );
+        let mut buf = Vec::new();
+        emit_packet_bounded(
+            &doc,
+            &rodata_block,
+            None,
+            "lyse dossier 0x401000 --depth 2",
+            footer,
+            &mut buf,
+        )
+        .unwrap();
+        let out = String::from_utf8(buf).unwrap();
+
+        assert!(!out.contains("# ... ("), "expected zero truncation:\n{out}");
+        assert!(out.contains("root_35();"), "{out}");
+        assert!(out.contains("c_401100_29();"), "{out}");
+        assert!(out.contains("c_401200_25();"), "{out}");
+        assert!(out.contains("c_401300_15();"), "{out}");
+        assert!(out.contains("c_401400_11();"), "{out}");
+        assert!(out.contains("## rodata (2 ref(s))"), "{out}");
+        assert!(out.lines().count() <= DEFAULT_MAX_LINES);
+        assert!(out.len() <= DEFAULT_MAX_BYTES);
+    }
+
+    #[test]
+    fn oversized_closure_allocates_proportionally_with_fair_minimums_and_stays_in_inv_out_1() {
+        // Mixed closure: root=120, short callee=8 (slack flows to longer fns), two large callees=80, 60.
+        let lengths = [120, 8, 80, 60];
+        let alloc = allocate_closure_lines(&lengths, 160);
+        assert_eq!(alloc[1], 8, "short callee must stay untruncated: {alloc:?}");
+        assert!(alloc[0] >= 60, "root must meet minimum 60: {alloc:?}");
+        assert!(alloc[2] >= 24, "callee 2 must meet minimum 24: {alloc:?}");
+        assert!(alloc[3] >= 24, "callee 3 must meet minimum 24: {alloc:?}");
+        assert!(
+            alloc[2] > alloc[3],
+            "longer callee gets larger proportional share: {alloc:?}"
+        );
+        let markers = alloc.iter().zip(lengths).filter(|&(&a, l)| a < l).count();
+        assert!(alloc.iter().sum::<usize>() + markers <= 160);
+
+        // Huge 8-function closure (root=200 + 7 callees x 100 = 900 lines) + 10 data descriptors:
+        // must stay strictly within INV-OUT-1 (<= 200 lines & <= 32 KiB) and preserve `## rodata`.
+        let root_body = RootBody::Cached {
+            is_c: true,
+            lines: fake_lines("huge_root", 200),
+            asm_summary: None,
+        };
+        let callees: Vec<CalleeEntry> = (0..7u64)
+            .map(|i| {
+                let va = 0x402000 + i * 0x100;
+                CalleeEntry {
+                    va,
+                    header: format!("// callee 0x{va:x} sz=256"),
+                    body: Some((true, fake_lines(&format!("huge_c{i}"), 100))),
+                }
+            })
+            .collect();
+        let mut rodata_block = vec!["## rodata (10 ref(s))".to_string()];
+        for i in 0..10u64 {
+            let dva = 0x410000 + i * 0x400;
+            rodata_block.push(format!(
+                "0x{dva:x} 1024B --data dat_{dva:x}=0x{dva:x}:1024:u8 /* const uint8_t dat_{dva:x}[1024] */ (full: lyse mem 0x{dva:x} 1024 --u8)"
+            ));
+        }
+        let footer = "# lyse gen=42 claims=0 tier=microvm-strict";
+        let doc = build_fn_dossier_doc(
+            0x401000,
+            2,
+            vec!["# dossier 0x401000 sz=512".to_string()],
+            root_body,
+            callees,
+            &rodata_block,
+            footer,
+            true,
+        );
+        let mut buf = Vec::new();
+        emit_packet_bounded(
+            &doc,
+            &rodata_block,
+            None,
+            "lyse dossier 0x401000 --depth 2",
+            footer,
+            &mut buf,
+        )
+        .unwrap();
+        let out = String::from_utf8(buf).unwrap();
+
+        assert!(
+            out.lines().count() <= DEFAULT_MAX_LINES,
+            "exceeded 200 lines: {}",
+            out.lines().count()
+        );
+        assert!(
+            out.len() <= DEFAULT_MAX_BYTES,
+            "exceeded 32 KiB: {}",
+            out.len()
+        );
+        assert!(out.contains("## rodata (10 ref(s))"), "{out}");
+        assert!(out.contains("# ... ("), "{out}");
+        assert!(out.contains("; view 0x401000 --c)"), "{out}");
+        assert_eq!(out.lines().last().unwrap(), footer);
+    }
 }

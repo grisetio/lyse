@@ -42,19 +42,19 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
 /// Description of the single `lyse` tool (kept short: it is sent on every `tools/list`).
 /// Mirrors the `tips:` lines of `lyse status`; at most 820 bytes (hard limit 850).
-pub const TOOL_DESCRIPTION: &str = "Run one lyse verb (open status view q query diff mem claim check run dossier calc) \
+pub const TOOL_DESCRIPTION: &str = "One lyse verb (open status view q query diff mem claim check run dossier calc) \
 as `command`; up to 8 read-only as `commands: [...]`. \
 Redacted: sym@/str@, fn.name=sub_<va>. \
 view/claim/check block (--no-wait: job ID). \
-`dossier 0xVA|--audit|--diff <ws>` (closure, consts, algo/vuln tags). \
+`dossier 0xVA|--audit|--diff <ws>` (closure/consts/algo/vuln tags). \
 `view --match <name> --c`, `view --all --c`, \
-`view 0xA --depth 2 --c --rodata --deref-syms`, `--lines S:E`, big fn `--outline`, deep `--t3`; \
+`view 0xA --depth 2 --c --rodata --deref-syms`, --lines S:E, big fn --outline, deep --t3; \
 `view idx/functions.tsv --match s`, `idx/strings.tsv --match s`; \
-audit `query paths --to <import|0xA>`, `query consts <hex|0xIMM|text>`, `query suspicious`, `q '<sql>'`; \
-tables `mem 0xVA <len> --u8|--u32|--u64` (--be); \
-`diff <ws_old>` (status lists sibling_ws); `open <bin> --preanalyze`; \
-verify `claim impl 0xA '<C>' --check equiv`; \
-`calc '<C17 void calc(){out_hex(p,n);out_u64(v);}>'`.";
+`query paths --to <import|0xA>`, `query consts <hex|0xIMM|text>`, query suspicious, q '<sql>'; \
+`mem 0xVA <len> --u8|--u32|--u64` (--be); \
+`diff <ws_old>` (status: sibling_ws); open <bin> --preanalyze; \
+`claim impl 0xA '<C>' --check equiv`; \
+`calc '<C17 void calc(){out_hex(p,n);out_u64(v);}>'`; both take `--data 0xVA:N[:u32]` as dat_<va>.";
 
 /// Exact 12 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1, plus `query`, `diff`, `dossier`
 /// and `calc`).
@@ -180,10 +180,11 @@ impl std::error::Error for ParseCommandError {}
 /// - Verb MUST be one of the 12 allowed verbs: `open`, `status`, `view`, `q`, `query`, `diff`,
 ///   `mem`, `claim`, `check`, `run`, `dossier`, `calc`.
 /// - Every flag token MUST be in the closed per-verb allowlist, and flags with a structured
-///   value (`--ws`, `--depth 0..=3`, `dossier --lines START[:END]`, `dossier --diff <hex>`) are
-///   validated here.
-/// - `calc` takes at most one positional (the inline C17 source) and only `-h`/`--help`; its
-///   `--src <file|->` form is rejected because an MCP caller has no stdin to pipe.
+///   value (`--ws`, `--depth 0..=3`, `dossier --lines START[:END]`, `dossier --diff <hex>`,
+///   `calc`/`claim --data [NAME=]0xVA:LEN[:TYPE]`) are validated here.
+/// - `calc` takes at most one positional (the inline C17 source), repeatable `--data <spec>`
+///   and `-h`/`--help`; its `--src <file|->` form is rejected because an MCP caller has no
+///   stdin to pipe.
 pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandError> {
     if command.len() > MAX_COMMAND_BYTES {
         return Err(ParseCommandError::CommandTooLong);
@@ -317,8 +318,64 @@ fn validate_flag_value(verb: &str, flag: &str, val: &str) -> Result<(), ParseCom
                 invalid("a workspace id of 1..=64 hex characters")
             }
         }
+        ("calc" | "claim", "--data") => {
+            if is_data_spec(val) {
+                Ok(())
+            } else {
+                invalid(
+                    "[NAME=]0xVA:LEN[:TYPE]: NAME a C identifier of 1..=32 chars, VA 1..=16 hex \
+                     digits, LEN 1..=16384, TYPE u8|u16|u32|u64|u16le|u32le|u64le|u16be|u32be|u64be",
+                )
+            }
+        }
         _ => Ok(()),
     }
+}
+
+/// Largest byte length one `--data` spec may bind (the CLI's per-spec cap).
+const MAX_DATA_LEN: usize = 16 * 1024;
+
+/// Element types a `--data` spec may request.
+const DATA_TYPES: [&str; 10] = [
+    "u8", "u16", "u16le", "u32", "u32le", "u64", "u64le", "u16be", "u32be", "u64be",
+];
+
+/// `[<ident>=]0x<hex_va>:<dec_len>[:<type>]` (`calc --data` / `claim --data`). Every
+/// accepted character is in `[A-Za-z0-9_=:]`, so paths, whitespace and shell
+/// metacharacters can never pass.
+fn is_data_spec(val: &str) -> bool {
+    let rest = match val.split_once('=') {
+        Some((ident, rest)) => {
+            if !is_c_ident(ident) {
+                return false;
+            }
+            rest
+        }
+        None => val,
+    };
+    let mut parts = rest.split(':');
+    let (Some(va), Some(len)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let ty = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    let va_ok = va
+        .strip_prefix("0x")
+        .or_else(|| va.strip_prefix("0X"))
+        .is_some_and(|h| (1..=16).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    let len_ok =
+        len.len() <= 5 && parse_decimal(len).is_some_and(|n| (1..=MAX_DATA_LEN).contains(&n));
+    va_ok && len_ok && ty.is_none_or(|t| DATA_TYPES.contains(&t))
+}
+
+/// `[A-Za-z_][A-Za-z0-9_]*`, 1..=32 bytes.
+fn is_c_ident(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=32).contains(&b.len())
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
 }
 
 /// Plain ASCII decimal (no sign, no whitespace), as `usize`.
@@ -432,6 +489,7 @@ fn verb_flag_takes_value(verb: &str, flag: &str) -> bool {
                 | "--timeout"
                 | "--from"
                 | "--to"
+                | "--data"
         ),
         "check" => matches!(flag, "--mode" | "--timeout"),
         "run" => matches!(
@@ -440,8 +498,9 @@ fn verb_flag_takes_value(verb: &str, flag: &str) -> bool {
         ),
         "status" => false,
         "dossier" => matches!(flag, "--depth" | "--diff" | "--lines"),
-        // No `--src <file|->`: the source must be the inline positional.
-        "calc" => false,
+        // No `--src <file|->`: the source must be the inline positional. `--data` (repeatable)
+        // binds target bytes; its value is a flag value, never the C17 positional.
+        "calc" => matches!(flag, "--data"),
         _ => false,
     }
 }
@@ -2337,6 +2396,8 @@ mod tests {
             "commands: [...]",
             "algo/vuln tags",
             "calc '<C17 void calc(){out_hex(p,n);out_u64(v);}>'",
+            "--data 0xVA:N[:u32]",
+            "dat_<va>",
         ] {
             assert!(
                 TOOL_DESCRIPTION.contains(needle),
@@ -2452,6 +2513,199 @@ mod tests {
         );
         assert_eq!(is_error(&reply), Some(false), "{reply:?}");
         assert_eq!(ran_log(&script), format!("calc {src}\n"));
+    }
+
+    #[test]
+    fn calc_and_claim_accept_repeatable_data_specs_as_flag_values() {
+        let src = "void calc(void){out_u64(mix[0]);}";
+        let cmd = format!("calc --data 0x402000:256:u8 --data mix=0x402100:1024:u32 '{src}'");
+        let want = vec![
+            "calc",
+            "--data",
+            "0x402000:256:u8",
+            "--data",
+            "mix=0x402100:1024:u32",
+            src,
+        ];
+        assert_eq!(parse_lyse_command(&cmd).unwrap(), want);
+        // `--data=<spec>` follows the `--flag=value` convention of every value flag.
+        assert_eq!(
+            parse_lyse_command(&format!("lyse --ws abcd calc --data=0X402000:64 '{src}'")).unwrap(),
+            vec!["--ws", "abcd", "calc", "--data=0X402000:64", src]
+        );
+        // `--data` values are not positionals: the source may come before or after them.
+        assert_eq!(
+            parse_lyse_command(&format!("calc '{src}' --data 0x1:16:u64be")).unwrap(),
+            vec!["calc", src, "--data", "0x1:16:u64be"]
+        );
+        let claim =
+            "claim impl 0x401000 --data 0x402000:256:u8 'uint64_t f(uint64_t a){return a;}'";
+        assert_eq!(
+            parse_lyse_command(claim).unwrap(),
+            vec![
+                "claim",
+                "impl",
+                "0x401000",
+                "--data",
+                "0x402000:256:u8",
+                "uint64_t f(uint64_t a){return a;}"
+            ]
+        );
+        let ok_specs = [
+            "0x1:1",
+            "0xffffffffffffffff:16384",
+            "_=0x1:16",
+            "abcdefghijklmnopqrstuvwxyz_01234=0x1:16",
+            "t=0xdeadBEEF:8:u16le",
+        ]
+        .map(String::from)
+        .into_iter()
+        .chain(DATA_TYPES.iter().map(|t| format!("k_{t}=0x1:8:{t}")));
+        for ok in ok_specs {
+            for verb in ["calc", "claim impl 0x401000"] {
+                let cmd = format!("{verb} --data {ok} 'x'");
+                assert!(parse_lyse_command(&cmd).is_ok(), "{cmd}");
+            }
+        }
+
+        // End to end over MCP: each spec reaches `lyse` as its own argv entry, byte for byte.
+        let script = TempScript::new(
+            "calc-data",
+            "#!/bin/sh\nprintf '[%s]\\n' \"$@\" >> \"$(dirname \"$0\")/ran\"\n",
+        );
+        let server = server_for(&script, 4096);
+        let reply = call_args(&server, vec![("command", JsonValue::String(cmd))]);
+        assert_eq!(is_error(&reply), Some(false), "{reply:?}");
+        let logged: String = want.iter().map(|a| format!("[{a}]\n")).collect();
+        assert_eq!(ran_log(&script), logged);
+        // `calc` stays out of batches, `--data` or not.
+        let reply = call_batch_json(&server, &["status", "calc --data 0x1:16 'x'"]);
+        assert_eq!(is_error(&reply), Some(true), "{reply:?}");
+        assert_eq!(ran_log(&script), logged, "nothing else may run");
+    }
+
+    #[test]
+    fn data_specs_are_validated_strictly() {
+        // Compared by flag only: the expected-grammar text is checked once below.
+        let bad_value = |flag: &str| ParseCommandError::InvalidFlagValue(flag.to_string(), "");
+        let same_kind = |got: &ParseCommandError, want: &ParseCommandError| match (got, want) {
+            (
+                ParseCommandError::InvalidFlagValue(a, _),
+                ParseCommandError::InvalidFlagValue(b, _),
+            ) => a == b,
+            _ => got == want,
+        };
+        let cases = [
+            ("calc --data /etc/passwd 'x'", bad_value("--data")),
+            ("calc --data 0x1:0 'x'", bad_value("--data")),
+            ("calc --data 0x1:99999 'x'", bad_value("--data")),
+            ("calc --data 0x1:16385 'x'", bad_value("--data")),
+            ("calc --data 0x1:016384 'x'", bad_value("--data")),
+            ("calc --data 0x1:16:f32 'x'", bad_value("--data")),
+            ("calc --data 0x1:16:U8 'x'", bad_value("--data")),
+            ("calc --data 0x1:16:u8le 'x'", bad_value("--data")),
+            ("calc --data 0x1:16:u8: 'x'", bad_value("--data")),
+            ("calc --data 0x1:16:u8:x 'x'", bad_value("--data")),
+            ("calc --data 1bad=0x1:16 'x'", bad_value("--data")),
+            ("calc --data =0x1:16 'x'", bad_value("--data")),
+            ("calc --data a=b=0x1:16 'x'", bad_value("--data")),
+            ("calc --data a-b=0x1:16 'x'", bad_value("--data")),
+            (
+                "calc --data abcdefghijklmnopqrstuvwxyz_012345=0x1:16 'x'",
+                bad_value("--data"),
+            ),
+            ("calc --data '0x1:16;id' 'x'", bad_value("--data")),
+            ("calc --data '0x1:16 x' 'x'", bad_value("--data")),
+            ("calc --data ' 0x1:16' 'x'", bad_value("--data")),
+            ("calc --data '0x1:16\n' 'x'", bad_value("--data")),
+            ("calc --data 0x1/2:16 'x'", bad_value("--data")),
+            ("calc --data ../0x1:16 'x'", bad_value("--data")),
+            ("calc --data 0x1 'x'", bad_value("--data")),
+            ("calc --data 0x1: 'x'", bad_value("--data")),
+            ("calc --data :16 'x'", bad_value("--data")),
+            ("calc --data 0x:16 'x'", bad_value("--data")),
+            ("calc --data 402000:16 'x'", bad_value("--data")),
+            (
+                "calc --data 0x10000000000000000:16 'x'",
+                bad_value("--data"),
+            ),
+            ("calc --data 0xg:16 'x'", bad_value("--data")),
+            ("calc --data 0x1:+16 'x'", bad_value("--data")),
+            ("calc --data 0x1:0x10 'x'", bad_value("--data")),
+            ("calc --data -x 'x'", bad_value("--data")),
+            ("calc --data=/etc/passwd 'x'", bad_value("--data")),
+            (
+                "claim impl 0x401000 --data /etc/passwd 'x'",
+                bad_value("--data"),
+            ),
+            (
+                "claim impl 0x401000 --data 0x1:99999 'x'",
+                bad_value("--data"),
+            ),
+            (
+                "calc --data 0x1:16;id",
+                ParseCommandError::ShellMetacharacter(';'),
+            ),
+            (
+                "calc --data 0x1:16 'x' | id",
+                ParseCommandError::ShellMetacharacter('|'),
+            ),
+            (
+                "calc --data '$(id)' 'x'",
+                ParseCommandError::ShellMetacharacter('$'),
+            ),
+            (
+                "calc --data",
+                ParseCommandError::MissingFlagValue("--data".to_string()),
+            ),
+            (
+                "calc 'x' --data",
+                ParseCommandError::MissingFlagValue("--data".to_string()),
+            ),
+            (
+                "calc --data= 'x'",
+                ParseCommandError::MissingFlagValue("--data".to_string()),
+            ),
+            (
+                "calc --data 0x1:16 0x2:16 'x'",
+                ParseCommandError::ExtraArgument("calc", "x".to_string()),
+            ),
+            (
+                "view 0x401000 --data 0x1:16",
+                ParseCommandError::DisallowedFlag("--data".to_string()),
+            ),
+            (
+                "status --data 0x1:16",
+                ParseCommandError::DisallowedFlag("--data".to_string()),
+            ),
+            (
+                "status --data=0x1:16",
+                ParseCommandError::DisallowedFlag("--data=0x1:16".to_string()),
+            ),
+            (
+                "mem 0x1 16 --data 0x1:16",
+                ParseCommandError::DisallowedFlag("--data".to_string()),
+            ),
+            (
+                "--data 0x1:16 calc 'x'",
+                ParseCommandError::DisallowedFlag("--data".to_string()),
+            ),
+        ];
+        for (cmd, want) in cases {
+            let got = parse_lyse_command(cmd).expect_err(cmd);
+            assert!(same_kind(&got, &want), "{cmd}: got {got:?}, want {want:?}");
+        }
+        // A clear usage error naming the grammar.
+        let msg = parse_lyse_command("calc --data 0x1:16:f32 'x'")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.starts_with("E_INVALID_REQUEST: invalid value for '--data'")
+                && msg.contains("[NAME=]0xVA:LEN[:TYPE]")
+                && msg.contains("1..=16384")
+                && msg.contains("u64be"),
+            "{msg}"
+        );
     }
 
     #[test]

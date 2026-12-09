@@ -2023,6 +2023,8 @@ fn run_cli(
 ) -> Result<()> {
     let mut calls = 0usize;
     let mut exits: BTreeMap<String, BTreeMap<i32, usize>> = BTreeMap::new();
+    // `calc --data` runs that exited 4 (no host clang or sandbox): one note, not a failure.
+    let mut calc_unsupported: Vec<String> = Vec::new();
     let mut go =
         |sc: &mut Scanner, class: &str, ws: Option<&str>, args: &[&str]| -> Result<Captured> {
             let out = cli(bin, layout, ws, args)?;
@@ -2200,6 +2202,20 @@ fn run_cli(
             st.query_map([], |r| r.get(0))?
                 .collect::<std::result::Result<_, _>>()?
         };
+        let segs: Vec<FileSeg> = {
+            let mut st = conn.prepare(
+                "SELECT va, file_off, file_size, kind FROM seg WHERE file_size > 0 ORDER BY va",
+            )?;
+            st.query_map([], |r| {
+                Ok(FileSeg {
+                    va: r.get::<_, i64>(0)? as u64,
+                    file_off: r.get::<_, i64>(1)? as u64,
+                    file_size: r.get::<_, i64>(2)? as u64,
+                    kind: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?
+        };
         drop(conn);
         for (_, _, h) in &strs {
             go(sc, "cli.view-str", w, &["view", h])?;
@@ -2242,7 +2258,96 @@ fn run_cli(
                 break;
             }
         }
-        let _ = sample;
+        // calc --data: bound target bytes may surface only as out_hex digits on
+        // stdout; never as marker text on either stream, and never echoed by the
+        // compiler, even when the candidate fails to compile.
+        match calc_data_window(&sc.marker, &segs, &sample) {
+            None => sc.notes.push(format!(
+                "cli.calc-data: workspace {ws} has no file-backed segment bytes; calc --data not run"
+            )),
+            Some(win) => {
+                let n = win.bytes.len();
+                let spec = format!("0x{:x}:{n}:u8", win.va);
+                let echo = if win.carries_marker {
+                    byte_echo_forms(&win.bytes[..n.min(12)])
+                } else {
+                    sc.notes.push(format!(
+                        "cli.calc-data: no marker bytes in the file-backed segments of {ws}; \
+                         bound {spec} ({} segment) is checked by the raw scan only",
+                        win.kind
+                    ));
+                    Vec::new()
+                };
+                let run_src = format!("void calc(void){{ out_hex(dat_{:x}, {n}); }}", win.va);
+                let args = ["--ws", ws, "calc", "--data", &spec, &run_src];
+                let r = go(sc, "cli.calc-data", w, &args)?;
+                check_byte_echo(sc, &format!("lyse calc --data {spec} [stderr]"), &r.stderr, &echo);
+                let rejected_protected = match r.code() {
+                    0 => {
+                        // Positive control: the bound bytes are exactly the file bytes.
+                        let want = hex_lower(&win.bytes);
+                        if find_sub(&r.stdout, want.as_bytes()).is_none() {
+                            sc.fail_once(
+                                "cli.calc-data",
+                                "bind",
+                                format!(
+                                    "lyse calc --data {spec} exited 0 but out_hex did not print the {n} file bytes at 0x{:x}",
+                                    win.va
+                                ),
+                            );
+                        }
+                        false
+                    }
+                    2 if r.stderr_lossy().contains("cannot be bound")
+                        || r.stderr_lossy().contains("only data inside code segments") =>
+                    {
+                        // Fail-closed refusal on a protected `sym`/`imp`/code range is valid;
+                        // both streams were still scanned above.
+                        sc.notes.push(format!(
+                            "cli.calc-data: {ws} {spec} refused as protected: {}",
+                            first_line(&r.stderr)
+                        ));
+                        true
+                    }
+                    4 => {
+                        calc_unsupported.push(format!("{spec}: {}", first_line(&r.stderr)));
+                        false
+                    }
+                    c => {
+                        sc.fail_once(
+                            "cli.calc-data",
+                            "exit",
+                            format!(
+                                "lyse calc --data {spec} exited {c} (want 0, or 4 without clang or sandbox): {}",
+                                first_line(&r.stderr)
+                            ),
+                        );
+                        false
+                    }
+                };
+                if !rejected_protected {
+                    let bad_src = "void calc(void){ undeclared_sym(); }";
+                    let args = ["--ws", ws, "calc", "--data", &spec, bad_src];
+                    let r = go(sc, "cli.calc-data", w, &args)?;
+                    for (stream, bytes) in [("stdout", &r.stdout), ("stderr", &r.stderr)] {
+                        let label = format!("lyse calc --data {spec} (compile error) [{stream}]");
+                        check_byte_echo(sc, &label, bytes, &echo);
+                    }
+                    match r.code() {
+                        2 => {}
+                        4 => calc_unsupported.push(format!("{spec}: {}", first_line(&r.stderr))),
+                        c => sc.fail_once(
+                            "cli.calc-data",
+                            "compile-error-exit",
+                            format!(
+                                "lyse calc --data {spec} with an undeclared call exited {c} (want 2 E_COMPILE_ERROR, or 4): {}",
+                                first_line(&r.stderr)
+                            ),
+                        ),
+                    }
+                }
+            }
+        }
         if primary == w {
             for c in claims {
                 let r = go(
@@ -2301,6 +2406,13 @@ fn run_cli(
             }
         }
     }
+    if let Some(first) = calc_unsupported.first() {
+        sc.notes.push(format!(
+            "cli.calc-data: {} lyse calc --data runs exited 4 (E_UNSUPPORTED: no host clang or sandbox); \
+             their output was scanned but the binding was not exercised ({first})",
+            calc_unsupported.len()
+        ));
+    }
     if sc.verbose {
         for (class, m) in &exits {
             println!("  exit codes {class:<16} {m:?}");
@@ -2311,6 +2423,124 @@ fn run_cli(
         workspaces.len()
     );
     Ok(())
+}
+
+/// One file-backed `seg` row of `facts.db`.
+struct FileSeg {
+    va: u64,
+    file_off: u64,
+    file_size: u64,
+    kind: String,
+}
+
+/// Target bytes bound by the `calc --data` probe.
+struct DataWindow {
+    va: u64,
+    kind: String,
+    bytes: Vec<u8>,
+    carries_marker: bool,
+}
+
+/// Bytes bound per `calc --data` probe.
+const CALC_DATA_LEN: usize = 64;
+
+/// The window for the `calc --data` probe: up to [`CALC_DATA_LEN`] file bytes starting at
+/// the first UTF-8 marker occurrence in a `rodata` segment (else a non-`text` segment,
+/// else any file-backed one), clamped to the segment's file range. Without any
+/// occurrence, the first file-backed bytes in the same preference order.
+fn calc_data_window(marker: &Marker, segs: &[FileSeg], sample: &[u8]) -> Option<DataWindow> {
+    let rank = |s: &FileSeg| match s.kind.as_str() {
+        "rodata" => 0,
+        "text" => 2,
+        _ => 1,
+    };
+    let mut ranked: Vec<&FileSeg> = segs.iter().collect();
+    ranked.sort_by_key(|s| (rank(s), s.va));
+    let bytes_of = |s: &FileSeg| -> &[u8] {
+        let start = usize::try_from(s.file_off).unwrap_or(usize::MAX);
+        let len = usize::try_from(s.file_size).unwrap_or(usize::MAX);
+        sample
+            .get(start..)
+            .map(|b| &b[..b.len().min(len)])
+            .unwrap_or_default()
+    };
+    let window = |s: &FileSeg, at: usize, len: usize, carries_marker: bool| {
+        let b = bytes_of(s);
+        DataWindow {
+            va: s.va + at as u64,
+            kind: s.kind.clone(),
+            bytes: b[at..b.len().min(at + len)].to_vec(),
+            carries_marker,
+        }
+    };
+    for s in &ranked {
+        if let Some(h) = marker
+            .find(bytes_of(s))
+            .iter()
+            .find(|h| h.encoding == Encoding::Utf8)
+        {
+            return Some(window(
+                s,
+                h.range.start,
+                h.range.len().min(CALC_DATA_LEN),
+                true,
+            ));
+        }
+    }
+    // Without a marker occurrence, only fall back to rodata/data segments: code
+    // segments begin at function bodies and `other`/`bss` segments cannot be bound.
+    ranked
+        .into_iter()
+        .find(|s| matches!(s.kind.as_str(), "rodata" | "data") && !bytes_of(s).is_empty())
+        .map(|s| window(s, 0, CALC_DATA_LEN, false))
+}
+
+/// Text forms in which a compiler or runner could echo bound bytes: contiguous hex,
+/// C initializer lists (hex and decimal) and `\x` escapes, as `(form, needle)`.
+fn byte_echo_forms(b: &[u8]) -> Vec<(&'static str, String)> {
+    if b.is_empty() {
+        return Vec::new();
+    }
+    let join = |f: &dyn Fn(&u8) -> String, sep: &str| b.iter().map(f).collect::<Vec<_>>().join(sep);
+    vec![
+        ("hex", hex_lower(b)),
+        ("HEX", hex_lower(b).to_ascii_uppercase()),
+        ("0x-list", join(&|x| format!("0x{x:02x}"), ", ")),
+        ("0x-list-tight", join(&|x| format!("0x{x:02x}"), ",")),
+        ("0X-list", join(&|x| format!("0x{x:02X}"), ", ")),
+        ("0X-list-tight", join(&|x| format!("0x{x:02X}"), ",")),
+        ("dec-list", join(&|x| x.to_string(), ", ")),
+        ("dec-list-tight", join(&|x| x.to_string(), ",")),
+        ("x-escape", join(&|x| format!("\\x{x:02x}"), "")),
+        ("X-escape", join(&|x| format!("\\x{x:02X}"), "")),
+    ]
+}
+
+/// Fail when `bytes` holds any of the `forms` of the bound target bytes.
+fn check_byte_echo(sc: &mut Scanner, label: &str, bytes: &[u8], forms: &[(&'static str, String)]) {
+    for (form, needle) in forms {
+        if let Some(pos) = find_sub(bytes, needle.as_bytes()) {
+            sc.fail_once(
+                "cli.calc-data",
+                &format!("echo-{form}"),
+                format!("{label}+{pos}: bound target bytes echoed as {form}"),
+            );
+        }
+    }
+}
+
+fn hex_lower(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// First line of a diagnostic stream, for notes and failure messages.
+fn first_line(b: &[u8]) -> String {
+    String::from_utf8_lossy(b)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -2445,6 +2675,73 @@ mod tests {
         assert_eq!(isa_word(TargetFormatIsa::ElfRiscv64), "riscv64");
         assert_eq!(isa_word(TargetFormatIsa::ElfRiscv32), "riscv32");
         assert_eq!(isa_word(TargetFormatIsa::ElfMips), "mips");
+    }
+
+    #[test]
+    fn calc_data_window_binds_the_marker_inside_a_file_backed_rodata_segment() {
+        let marker = Marker::from_random("abcdefghijklmnopqrstuvwx");
+        let mut sample = vec![0u8; 0x400];
+        // The marker sits in both text and rodata; rodata wins, and the window is
+        // clamped to the rodata segment's file range.
+        sample[0x10..0x10 + marker.text.len()].copy_from_slice(marker.text.as_bytes());
+        sample[0x3e0..0x3e0 + marker.text.len()].copy_from_slice(marker.text.as_bytes());
+        let seg = |va, file_off, file_size, kind: &str| FileSeg {
+            va,
+            file_off,
+            file_size,
+            kind: kind.into(),
+        };
+        let segs = [
+            seg(0x401000, 0, 0x100, "text"),
+            seg(0x402000, 0x100, 0x100, "data"),
+            seg(0x403000, 0x300, 0x100, "rodata"),
+        ];
+        let w = calc_data_window(&marker, &segs, &sample).unwrap();
+        assert_eq!(w.va, 0x4030e0);
+        assert_eq!(w.kind, "rodata");
+        assert!(w.carries_marker);
+        assert_eq!(w.bytes.len(), marker.text.len(), "exact marker window");
+        assert_eq!(w.bytes.as_slice(), marker.text.as_bytes());
+
+        // Without the marker anywhere: the first rodata bytes, flagged as such.
+        let clean = vec![0x11u8; 0x400];
+        let w = calc_data_window(&marker, &segs, &clean).unwrap();
+        assert_eq!(
+            (w.va, w.bytes.len(), w.carries_marker),
+            (0x403000, 64, false)
+        );
+        // Without a marker, `text`-only samples bind nothing (`--data` rejects function bodies).
+        assert!(calc_data_window(&marker, &segs, &clean[..0x10]).is_none());
+        assert!(calc_data_window(&marker, &segs, &[]).is_none());
+    }
+
+    #[test]
+    fn byte_echo_forms_cover_hex_initializer_and_escape_renderings() {
+        let forms: BTreeMap<&str, String> =
+            byte_echo_forms(&[0x4c, 0x0a, 0xfe]).into_iter().collect();
+        assert_eq!(forms["hex"], "4c0afe");
+        assert_eq!(forms["HEX"], "4C0AFE");
+        assert_eq!(forms["0x-list"], "0x4c, 0x0a, 0xfe");
+        assert_eq!(forms["0X-list-tight"], "0x4C,0x0A,0xFE");
+        assert_eq!(forms["dec-list"], "76, 10, 254");
+        assert_eq!(forms["x-escape"], "\\x4c\\x0a\\xfe");
+        assert!(byte_echo_forms(&[]).is_empty());
+
+        let mut sc = Scanner::new(
+            Marker::from_random("abcdefghijklmnopqrstuvwx"),
+            "t".into(),
+            false,
+        );
+        let all: Vec<(&'static str, String)> = byte_echo_forms(&[0x4c, 0x0a, 0xfe]);
+        check_byte_echo(
+            &mut sc,
+            "t",
+            b"error: use of undeclared identifier 'undeclared_sym'",
+            &all,
+        );
+        assert!(sc.failures.is_empty(), "{:?}", sc.failures);
+        check_byte_echo(&mut sc, "t", b"note: {0x4c,0x0a,0xfe, ...}", &all);
+        assert_eq!(sc.failures.len(), 1, "{:?}", sc.failures);
     }
 
     #[test]

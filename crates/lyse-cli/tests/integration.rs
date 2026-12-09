@@ -5555,6 +5555,14 @@ fn test_status_tips_advertise_calc_and_omit_empty_audit_hints() {
             .any(|l| l.contains("calc '<C17 void calc(){out_hex(p,n);out_u64(v);}>'")),
         "{st}"
     );
+    // `--data` is advertised on both `claim impl` and `calc`, still in three lines.
+    assert!(
+        tips.iter().any(
+            |l| l.contains("claim impl 0xVA --src - [--data 0xVA:N[:u32]]")
+                && l.contains("out_u64(v);}>' [--data 0xVA:N[:u32]]")
+        ),
+        "{st}"
+    );
     assert_no_leak("clean status", &st);
     assert_out_cap("clean status", &st);
 
@@ -5565,4 +5573,277 @@ fn test_status_tips_advertise_calc_and_omit_empty_audit_hints() {
         .take(2)
         .collect();
     assert_eq!(after_audit, vec!["## audit (0)", "  none detected"], "{d}");
+}
+
+// ---------------------------------------------------------------------------
+// V7-A: `--data` static table bindings for `calc` and `claim impl`.
+// ---------------------------------------------------------------------------
+
+/// Add the CRC table (0x405000), a `sym` name at file offset 0x380 (VA 0x404180), a
+/// partly file-backed `data` segment at 0x420000, and a 16 KiB `.rodata` table at
+/// 0x410000 (file offset 0x800).
+fn install_data_bind_facts(fx: &TestFixture) {
+    install_crc_table(fx);
+    let sample_path = fx
+        .state_dir
+        .join("samples")
+        .join(fx.slice_sha256.to_string());
+    let mut sample = fs::read(&sample_path).unwrap();
+    assert_eq!(sample.len(), 0x800);
+    sample.extend((0..16 * 1024u32).map(|i| (i.wrapping_mul(7) ^ (i >> 3)) as u8));
+    fs::write(&sample_path, &sample).unwrap();
+    let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    c.execute_batch(
+        "CREATE TABLE sym(handle TEXT PRIMARY KEY, va INTEGER, file_off INTEGER NOT NULL, byte_len INTEGER NOT NULL, safe_token TEXT);
+         INSERT INTO sym VALUES ('sym@x', 4211072, 896, 8, NULL);
+         INSERT INTO seg(va, size, file_off, file_size, perms, kind, slice_off) VALUES (4325376, 256, 1024, 16, 'rw-', 'data', 0);
+         INSERT INTO seg(va, size, file_off, file_size, perms, kind, slice_off) VALUES (4259840, 16384, 2048, 16384, 'r--', 'rodata', 0);",
+    )
+    .unwrap();
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn test_calc_data_binds_rodata_and_fails_closed() {
+    let fx = TestFixture::new("v7-calc-data");
+    install_data_bind_facts(&fx);
+    let ok_src = "uint64_t calc(void) { return 0; }";
+
+    if have_calc_sandbox() {
+        let src = "void calc(void) {\n\
+            out_u64(dat_405000[1]); out_u64(dat_405000_len);\n\
+            out_hex(custom, custom_len);\n\
+            out_u64(be[0]); out_u64(be[1]);\n\
+            uint32_t c = 0xffffffffu; const uint8_t m[] = \"123456789\";\n\
+            for (int i = 0; i < 9; i++) c = dat_405000[(c ^ m[i]) & 0xff] ^ (c >> 8);\n\
+            out_u64(c ^ 0xffffffffu);\n\
+            out_hex(code, code_len);\n\
+            out_u64(SUB84(CONCAT44(be[0], be[1]), 4));\n\
+        }";
+        let out = fx.run_ws(&[
+            "calc",
+            "--data",
+            "0x405000:1024:u32",
+            "--data",
+            "custom=0x404000:16:u8",
+            "--data",
+            "be=0x405004:8:u32be",
+            "--data",
+            "code=0x401100:8",
+            src,
+        ]);
+        if exit_code(&out) == 4 && stderr_of(&out).contains("needs a host clang") {
+            eprintln!("skipped: no host clang");
+        } else {
+            assert_eq!(exit_code(&out), 0, "{}", stderr_of(&out));
+            assert_hex_only("calc --data", &out.stdout);
+            let want = format!(
+                "0x0000000077073096\n0x0000000000000100\n{}\n0x0000000096300777\n0x000000002c610eee\n0x00000000cbf43926\n{}\n0x0000000096300777\n",
+                hex_of(b"hello\n<<lyse:end"),
+                hex_of(&[0x90; 8]),
+            );
+            assert_eq!(stdout_of(&out), want);
+            assert!(!stdout_of(&out).contains("hello"));
+        }
+    }
+
+    // Rejections happen before any compile, so they need no clang.
+    for (spec, code, needle) in [
+        ("0x602000:8", 2, "is in .bss"),
+        (
+            "0x900000:8",
+            5,
+            "E_NOT_FOUND: --data 0x900000:8: 0x900000 is unmapped",
+        ),
+        ("0x401010:16", 2, "overlaps the body of function 0x401000"),
+        ("0x400ff8:16", 5, "unmapped"),
+        ("0x4040f0:32", 2, "overlaps a `imp` name"),
+        ("0x404178:16", 2, "overlaps a `sym` name"),
+        ("0x4041f8:16", 2, "crosses the end of its segment"),
+        ("0x420008:16", 2, "not fully file-backed"),
+        ("0x405000:6:u32", 2, "not a multiple of the 4-byte"),
+        ("int=0x405000:4", 2, "is reserved"),
+    ] {
+        let out = fx.run_ws(&["calc", "--data", spec, ok_src]);
+        assert_eq!(exit_code(&out), code, "{spec}: {}", stderr_of(&out));
+        assert!(out.stdout.is_empty(), "{spec}");
+        let err = stderr_of(&out);
+        assert!(err.contains(needle), "{spec}: {err}");
+        assert_no_leak(spec, &err);
+    }
+    // Duplicate names and the binding count cap are usage errors too.
+    let dup = fx.run_ws(&[
+        "calc",
+        "--data",
+        "0x405000:4",
+        "--data",
+        "0x405000:8",
+        ok_src,
+    ]);
+    assert_eq!(exit_code(&dup), 2);
+    assert!(stderr_of(&dup).contains("collide"), "{}", stderr_of(&dup));
+    let mut many: Vec<String> = vec!["calc".into()];
+    for i in 0..17 {
+        many.push("--data".into());
+        many.push(format!("t{i}=0x405000:4"));
+    }
+    many.push(ok_src.into());
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let out = fx.run_ws(&many);
+    assert_eq!(exit_code(&out), 2);
+    assert!(stderr_of(&out).contains("at most 16 bindings"));
+
+    // A lexically rejected source fails before the workspace is opened.
+    let gated = fx.run_ws(&[
+        "calc",
+        "--data",
+        "0x900000:8",
+        "int fopen; void calc(void) {}",
+    ]);
+    assert_eq!(exit_code(&gated), 2);
+    assert!(stderr_of(&gated).contains("forbidden identifier `fopen`"));
+
+    // Fail closed: without a readable `fn` table no code bytes can be bound, while
+    // rodata still can.
+    let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    c.execute_batch("ALTER TABLE fn RENAME TO fn_gone;")
+        .unwrap();
+    drop(c);
+    let out = fx.run_ws(&["calc", "--data", "0x401100:8", ok_src]);
+    assert_eq!(exit_code(&out), 9, "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("E_INTEGRITY_FAILURE: --data cannot read fn"),
+        "{}",
+        stderr_of(&out)
+    );
+}
+
+#[test]
+fn test_calc_data_without_workspace_creates_nothing() {
+    let root = PathBuf::from(format!(
+        "/tmp/lyse-calc-data-{}-{}",
+        std::process::id(),
+        TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let out = calc_cmd(&root)
+        .args([
+            "calc",
+            "--data",
+            "0x1000:4",
+            "uint64_t calc(void) { return 0; }",
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(exit_code(&out), 0);
+    assert!(out.stdout.is_empty());
+    let left: Vec<_> = fs::read_dir(&root).unwrap().flatten().collect();
+    assert!(left.is_empty(), "{left:?}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_claim_impl_data_prepends_static_tables() {
+    let fx = TestFixture::new("v7-claim-data");
+    install_data_bind_facts(&fx);
+    let sock_path = fx.state_dir.join("run").join("lysed.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let jid = JobId::from_parts(1_765_400_000_000, [7; 10]).unwrap();
+    let server = serve_script(
+        listener,
+        vec![DaemonResponse::JobAccepted {
+            job_id: jid,
+            coalesced: false,
+        }],
+    );
+
+    // Rejected before the daemon is contacted: non-impl kinds, an over-cap combined
+    // source (16 KiB of u8 literals), and an unbindable range.
+    let name = fx.run_ws(&["claim", "name", "0x401000", "crc", "--data", "0x405000:4"]);
+    assert_eq!(exit_code(&name), 2);
+    assert!(stderr_of(&name).contains("--data, --file, and --src apply only to `lyse claim impl`"));
+    let big = fx.run_ws(&[
+        "claim",
+        "impl",
+        "0x401000",
+        "uint8_t f(uint32_t i) { return dat_410000[i & 0x3fff]; }",
+        "--data",
+        "0x410000:16384",
+        "--no-wait",
+    ]);
+    assert_eq!(exit_code(&big), 2, "{}", stderr_of(&big));
+    assert!(
+        stderr_of(&big).contains("over the 65536-byte limit"),
+        "{}",
+        stderr_of(&big)
+    );
+    let bss = fx.run_ws(&[
+        "claim",
+        "impl",
+        "0x401000",
+        "uint32_t f(uint32_t i) { return 0; }",
+        "--data",
+        "0x602000:8",
+        "--no-wait",
+    ]);
+    assert_eq!(exit_code(&bss), 2);
+    assert!(stderr_of(&bss).contains("is in .bss"));
+
+    let src = "uint32_t crc_step(uint32_t c, uint8_t b) { return crc[(c ^ b) & 0xff] ^ (c >> 8) ^ (uint32_t)dat_410000_len; }";
+    let out = fx.run_ws(&[
+        "claim",
+        "impl",
+        "0x401000",
+        src,
+        "--data",
+        "crc=0x405000:1024:u32",
+        "--data",
+        "0x410000:4096:u64be",
+        "--no-wait",
+    ]);
+    assert_eq!(exit_code(&out), 0, "{}", stderr_of(&out));
+    assert_eq!(stdout_of(&out).trim(), jid.to_string());
+
+    let seen = server.join().unwrap();
+    assert_eq!(seen.len(), 1);
+    let DaemonRequest::Claim {
+        value: ClaimValue::Impl(v),
+        ..
+    } = &seen[0]
+    else {
+        panic!("unexpected {:?}", seen[0]);
+    };
+    assert!(
+        v.source.starts_with(
+            "#include <stdint.h>\n#include <stddef.h>\nstatic const uint32_t crc[256] = {\n    0x00000000,0x77073096,"
+        ),
+        "{}",
+        &v.source[..200]
+    );
+    assert!(
+        v.source
+            .contains("};\nstatic const size_t crc_len = 256;\n")
+    );
+    assert!(
+        v.source
+            .contains("static const uint64_t dat_410000[512] = {\n")
+    );
+    assert!(
+        v.source
+            .contains("static const size_t dat_410000_len = 512;\n")
+    );
+    assert!(v.source.ends_with(src));
+    // The domain is inferred from the candidate's function, not the tables.
+    let types: Vec<_> = v.input_domain.iter().map(|p| p.param_type).collect();
+    assert_eq!(types.len(), 2, "{types:?}");
+    // Every prepended line is hex literals and fixed C words only.
+    let (tables, _) = v.source.split_at(v.source.len() - src.len());
+    assert_typed_mem_numeric(
+        "claim --data",
+        &tables.replace("#include <stdint.h>\n#include <stddef.h>\n", ""),
+    );
 }

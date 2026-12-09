@@ -8,6 +8,7 @@ pub mod check;
 pub mod claim;
 pub mod claim_spec;
 pub mod compile_diag;
+pub mod data_bind;
 pub mod diff;
 pub mod dossier;
 pub mod mem;

@@ -28,6 +28,18 @@
 //!
 //! Compiler and linker errors can echo candidate text, so they are only ever shown
 //! inside a `claim-impl` frame on stderr (INV-RED-6).
+//!
+//! `--data [name=]0xVA:LEN[:type]` is the one exception to "never meets the
+//! workspace": it binds a static table of the target (an S-box, a CRC table) as
+//! `const <type> name[N]` (see [`crate::cmds::data_bind`]). Only then does `calc` open
+//! the workspace, read-only and fail-closed. The bytes live in a separate trusted
+//! translation unit (`lyse_data.c`, hex literals only) that the prelude declares
+//! `extern const`, so a candidate compile error can never echo them and the
+//! candidate's source cap is unchanged. Without `--data`, nothing is opened.
+//!
+//! The prelude also defines Ghidra / Kuna decompiler intrinsics (`CONCAT44`,
+//! `SUB84`, `ZEXT48`, `SEXT48`, `CARRY4`, `SCARRY4`, `SBORROW4`, ...) as `static
+//! inline` helpers, so decompiled expressions paste in and compile.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -41,20 +53,30 @@ use lexopt::prelude::*;
 use lyse_proto::claim::{ImplClaimValue, validate_impl};
 use lyse_proto::exit_code::ExitCode;
 
+use crate::cmds::data_bind::{self, ResolvedBinding};
+use crate::env::LyseEnv;
 use crate::error::CliError;
 
 const USAGE: &str = "\
 usage: lyse calc '<c17 source>' | lyse calc --src -   (stdin, max 32 KiB)
+                 [--data [name=]0xVA:LEN[:u8|u16|u32|u64|u16be|u32be|u64be]]... [--ws <id>]
   Compiles and runs pure freestanding C17 in a sandbox; stdout is hex only.
   Define void calc(void) and print with out_hex(const void *buf, size_t len)
   (lowercase hex + newline) or out_u64(uint64_t v) (0x<16 hex> + newline), or
   define an integer-returning calc(void) whose value is printed with out_u64.
-  Provided: stdint.h stddef.h stdbool.h limits.h, memcpy memset memmove memcmp strlen.
+  Provided: stdint.h stddef.h stdbool.h limits.h, memcpy memset memmove memcmp strlen,
+  and Ghidra intrinsics CONCATxy ZEXTxy SEXTxy SUBxy CARRYn SCARRYn SBORROWn.
+  --data binds target bytes (rodata, initialized data, or non-function code; LEN is a
+  decimal byte count, default type u8, little-endian unless *be) as
+  const uintN_t <name>[N] plus const size_t <name>_len = N (default name dat_<va>);
+  at most 16 bindings, 16384 B each, 65536 B total. Only --data opens the workspace.
   No libc, I/O, extern, asm, attributes, or main; 2 s limit; output max 4096 B / 200 lines.
-  example: lyse calc 'uint64_t calc(void){ uint64_t h=0xcbf29ce484222325; h^=0x61; return h*0x100000001b3; }'";
+  example: lyse calc 'uint64_t calc(void){ uint64_t h=0xcbf29ce484222325; h^=0x61; return h*0x100000001b3; }'
+  example: lyse calc --data 0x405000:1024:u32 'void calc(void){ out_u64(dat_405000[1]); }'";
 
 /// Flag summary printed after a parse error (one line).
-const FLAGS_HINT: &str = "'<c17 source>' | --src -";
+const FLAGS_HINT: &str =
+    "'<c17 source>' | --src -  [--data [name=]0xVA:LEN[:u8|u16|u32|u64|u16be|u32be|u64be]]...";
 
 /// Largest accepted candidate source (inline or stdin).
 pub const MAX_SOURCE_BYTES: usize = 32 * 1024;
@@ -79,7 +101,7 @@ const RUNNER_EXIT_NO_SANDBOX: i32 = 4;
 /// Identifier tokens rejected anywhere in the candidate (outside comments and
 /// literals), on top of `validate_impl`'s asm / pragma / include checks. Any name
 /// starting with `lyse_runner_` is rejected too: those belong to the runner.
-const FORBIDDEN_IDENTS: &[&str] = &[
+pub(crate) const FORBIDDEN_IDENTS: &[&str] = &[
     "extern",
     "syscall",
     "system",
@@ -146,9 +168,11 @@ const FORBIDDEN_IDENTS: &[&str] = &[
     "clang",
     "_Clang",
 ];
-const RUNNER_PREFIX: &str = "lyse_runner_";
+pub(crate) const RUNNER_PREFIX: &str = "lyse_runner_";
 
-/// Prepended to the candidate. `#line 1` keeps diagnostics relative to its own text.
+/// Prepended to the candidate, before the intrinsics and any `--data` declarations;
+/// [`candidate_unit`] ends the prelude with `#line 1` so diagnostics stay relative to
+/// the candidate's own text.
 const PRELUDE: &str = "\
 #include <stdint.h>
 #include <stddef.h>
@@ -161,8 +185,107 @@ void *memset(void *dst, int c, size_t n);
 void *memmove(void *dst, const void *src, size_t n);
 int memcmp(const void *a, const void *b, size_t n);
 size_t strlen(const char *s);
-#line 1
 ";
+
+/// Smallest unsigned C type holding `bytes` bytes (1..=16).
+fn uint_type(bytes: u32) -> &'static str {
+    match bytes {
+        1 => "uint8_t",
+        2 => "uint16_t",
+        3 | 4 => "uint32_t",
+        5..=8 => "uint64_t",
+        _ => "unsigned __int128",
+    }
+}
+
+/// Signed C type of exactly `bytes` bytes (1, 2, 4, 8, or 16).
+fn int_type(bytes: u32) -> &'static str {
+    match bytes {
+        1 => "int8_t",
+        2 => "int16_t",
+        4 => "int32_t",
+        8 => "int64_t",
+        _ => "__int128",
+    }
+}
+
+/// `var` reduced to its low `bytes` bytes, typed as [`uint_type`]`(bytes)`.
+fn low_bytes(var: &str, bytes: u32) -> String {
+    match bytes {
+        1 | 2 | 4 | 8 | 16 => var.to_string(),
+        _ => format!(
+            "({var} & ((({ty})1 << {bits}) - 1))",
+            ty = uint_type(bytes),
+            bits = bytes * 8
+        ),
+    }
+}
+
+/// Ghidra / Kuna p-code intrinsics as `static inline` C (sizes are in bytes):
+/// `CONCATxy(hi, lo)` joins an x-byte high part and a y-byte low part; `ZEXTxy` /
+/// `SEXTxy` zero- / sign-extend x bytes to y; `SUBxy(v, off)` takes y bytes of the
+/// x-byte `v` starting at byte `off`; `CARRYn` is unsigned add overflow, `SCARRYn`
+/// signed add overflow, and `SBORROWn` signed subtract overflow, all on n bytes.
+fn intrinsics_c() -> String {
+    let mut out = String::new();
+    for x in 1..=8u32 {
+        for y in 1..=8u32 {
+            let ty = uint_type(x + y);
+            out.push_str(&format!(
+                "static inline {ty} CONCAT{x}{y}({hx} a, {hy} b) {{ return (({ty}){a} << {sh}) | ({ty}){b}; }}\n",
+                hx = uint_type(x),
+                hy = uint_type(y),
+                a = low_bytes("a", x),
+                b = low_bytes("b", y),
+                sh = y * 8,
+            ));
+        }
+    }
+    for x in [1u32, 2, 4, 8] {
+        for y in [2u32, 4, 8, 16].into_iter().filter(|&y| y > x) {
+            out.push_str(&format!(
+                "static inline {uy} ZEXT{x}{y}({ux} a) {{ return ({uy})a; }}\n\
+                 static inline {sy} SEXT{x}{y}({ux} a) {{ return ({sy})({sx})a; }}\n",
+                ux = uint_type(x),
+                uy = uint_type(y),
+                sx = int_type(x),
+                sy = int_type(y),
+            ));
+        }
+    }
+    for x in [2u32, 3, 4, 5, 6, 7, 8, 16] {
+        for y in 1..x.min(9) {
+            let masked = low_bytes("a", x);
+            let shifted = format!("({masked} >> (8 * off))");
+            out.push_str(&format!(
+                "static inline {uy} SUB{x}{y}({ux} a, int off) {{ return off < 0 || off >= {x} ? 0 : ({uy}){low}; }}\n",
+                ux = uint_type(x),
+                uy = uint_type(y),
+                low = low_bytes(&shifted, y),
+            ));
+        }
+    }
+    for n in [1u32, 2, 4, 8] {
+        let u = uint_type(n);
+        let top = n * 8 - 1;
+        out.push_str(&format!(
+            "static inline bool CARRY{n}({u} a, {u} b) {{ return ({u})(a + b) < a; }}\n\
+             static inline bool SCARRY{n}({u} a, {u} b) {{ {u} r = ({u})(a + b); return ((({u})(a ^ r) & ({u})(b ^ r)) >> {top}) & 1; }}\n\
+             static inline bool SBORROW{n}({u} a, {u} b) {{ {u} r = ({u})(a - b); return ((({u})(a ^ b) & ({u})(a ^ r)) >> {top}) & 1; }}\n",
+        ));
+    }
+    out
+}
+
+/// The candidate translation unit: prelude, intrinsics, `--data` declarations,
+/// `#line 1`, the candidate, and the entry trailer.
+fn candidate_unit(source: &str, bindings: &[ResolvedBinding]) -> String {
+    format!(
+        "{PRELUDE}{}{}#line 1\n{source}\n{ENTRY_TRAILER}",
+        intrinsics_c(),
+        data_bind::render_calc_extern_decls(bindings)
+    )
+}
 
 /// Appended to the candidate: `lyse_runner_entry` calls `calc` by its declared type,
 /// so `void calc(void)` and any integer-returning `calc(void)` both work without a
@@ -485,6 +608,9 @@ const AMBIENT_COMPILER_ENV: [&str; 12] = [
     "CCC_OVERRIDE_OPTIONS",
 ];
 
+/// Object file of the generated `--data` translation unit.
+const DATA_OBJECT: &str = "lyse_data.o";
+
 /// Entry symbol of the closed-world probe link (Mach-O prefixes C symbols with `_`).
 #[cfg(target_os = "macos")]
 const PROBE_ENTRY: &str = "-Wl,-e,_lyse_runner_entry";
@@ -493,10 +619,11 @@ const PROBE_ENTRY: &str = "-Wl,-e,lyse_runner_entry";
 
 pub fn execute(
     parser: &mut lexopt::Parser,
-    _ws_flag: &mut Option<String>,
+    ws_flag: &mut Option<String>,
 ) -> Result<ExitCode, CliError> {
     let mut inline: Option<String> = None;
     let mut from_stdin = false;
+    let mut data_specs: Vec<String> = Vec::new();
     while let Some(arg) = parser
         .next()
         .map_err(|e| crate::cmds::parse_err("calc", e, FLAGS_HINT))?
@@ -504,10 +631,11 @@ pub fn execute(
         match arg {
             Short('h') | Long("help") => return crate::cmds::print_verb_help(USAGE),
             Long("ws") => {
-                // Accepted for consistency with every other verb and `lyse-shim`, but
-                // ignored: `calc` never opens or touches any workspace (INV-CLM-1).
-                let _ = crate::cmds::flag_value(parser)?;
+                // Used only to resolve `--data`; without it `calc` never opens or
+                // touches any workspace (INV-CLM-1).
+                *ws_flag = Some(crate::cmds::flag_value(parser)?);
             }
+            Long("data") => data_specs.push(crate::cmds::flag_value(parser)?),
             Long("src") => {
                 let v = crate::cmds::flag_value(parser)?;
                 if v != "-" {
@@ -541,7 +669,15 @@ pub fn execute(
         }
     };
 
-    let result = run_calc(&source)?;
+    // Specs and the lexical gate are checked before any workspace is opened.
+    data_bind::parse_data_specs(&data_specs)?;
+    gate(&source)?;
+    let bindings = if data_specs.is_empty() {
+        Vec::new()
+    } else {
+        data_bind::resolve_data_bindings(&LyseEnv::from_process(ws_flag.clone()), &data_specs)?
+    };
+    let result = run_calc_with(&std::env::temp_dir(), &source, &bindings)?;
     let mut out = io::stdout().lock();
     out.write_all(&result.stdout).map_err(io_err)?;
     out.flush().map_err(io_err)?;
@@ -594,13 +730,19 @@ pub struct CalcOutput {
     pub truncated: bool,
 }
 
-/// Gate, build, and run `source` in a fresh directory under the system temp dir.
-pub fn run_calc(source: &str) -> Result<CalcOutput, CliError> {
-    run_calc_in(&std::env::temp_dir(), source)
+/// [`run_calc_with`] without `--data` bindings.
+#[cfg(test)]
+fn run_calc_in(temp_root: &Path, source: &str) -> Result<CalcOutput, CliError> {
+    run_calc_with(temp_root, source, &[])
 }
 
-/// [`run_calc`] with an explicit parent for the private build directory.
-fn run_calc_in(temp_root: &Path, source: &str) -> Result<CalcOutput, CliError> {
+/// Gate, build, and run `source` with its resolved `--data` bindings in a fresh
+/// private directory under `temp_root`.
+fn run_calc_with(
+    temp_root: &Path,
+    source: &str,
+    bindings: &[ResolvedBinding],
+) -> Result<CalcOutput, CliError> {
     // Layer 1 runs before anything touches the filesystem.
     gate(source)?;
     let clang = calc_clang().ok_or_else(|| {
@@ -614,7 +756,7 @@ fn run_calc_in(temp_root: &Path, source: &str) -> Result<CalcOutput, CliError> {
             e.kind()
         ))
     })?;
-    build(&clang, tmp.path(), source)?;
+    build(&clang, tmp.path(), source, bindings)?;
     let exe = tmp.path().join("calc_bin");
     let cmd = sandboxed_command(tmp.path(), &exe)?;
     let run = run_bounded(cmd, None, RUN_TIMEOUT, MAX_OUTPUT_BYTES + 1, 0)
@@ -897,11 +1039,18 @@ fn runner_main_compile_command(clang: &Path, dir: &Path, object: &str) -> Comman
     cmd
 }
 
-/// Compile the candidate and the runner, prove the candidate closed-world, and link
-/// `calc_bin`. Compile and link failures become a framed `E_COMPILE_ERROR`.
-fn build(clang: &Path, dir: &Path, source: &str) -> Result<(), CliError> {
-    let candidate = format!("{PRELUDE}{source}\n{ENTRY_TRAILER}");
-    let (cand, helpers, main) = thread::scope(|s| {
+/// Compile the candidate, the runner, and any `--data` unit, prove the candidate
+/// closed-world, and link `calc_bin`. Compile and link failures become a framed
+/// `E_COMPILE_ERROR`.
+fn build(
+    clang: &Path,
+    dir: &Path,
+    source: &str,
+    bindings: &[ResolvedBinding],
+) -> Result<(), CliError> {
+    let candidate = candidate_unit(source, bindings);
+    let data_unit = (!bindings.is_empty()).then(|| data_bind::render_calc_data_unit(bindings));
+    let (cand, helpers, main, data) = thread::scope(|s| {
         let cand = s.spawn(|| {
             run_step(
                 compile_command(clang, dir, "cand.o"),
@@ -920,10 +1069,19 @@ fn build(clang: &Path, dir: &Path, source: &str) -> Result<(), CliError> {
                 Some(RUNNER_MAIN_C.as_bytes().to_vec()),
             )
         });
+        let data = data_unit.map(|unit| {
+            s.spawn(|| {
+                run_step(
+                    compile_command(clang, dir, DATA_OBJECT),
+                    Some(unit.into_bytes()),
+                )
+            })
+        });
         (
             cand.join().unwrap_or_else(|_| Err(step_panicked())),
             helpers.join().unwrap_or_else(|_| Err(step_panicked())),
             main.join().unwrap_or_else(|_| Err(step_panicked())),
+            data.map(|d| d.join().unwrap_or_else(|_| Err(step_panicked()))),
         )
     });
     let cand = cand?;
@@ -936,6 +1094,14 @@ fn build(clang: &Path, dir: &Path, source: &str) -> Result<(), CliError> {
     }
     runner_step_ok("runner helpers", helpers?)?;
     runner_step_ok("runner main", main?)?;
+    // The data unit is generated hex literals only; its diagnostics carry no target text.
+    let data_objects: &[&str] = match data {
+        Some(step) => {
+            runner_step_ok("--data unit", step?)?;
+            &[DATA_OBJECT]
+        }
+        None => &[],
+    };
 
     // The candidate plus the libc-free helpers must link on their own, statically,
     // with no library: any other symbol it references is an undefined-symbol error.
@@ -944,10 +1110,11 @@ fn build(clang: &Path, dir: &Path, source: &str) -> Result<(), CliError> {
     #[cfg(target_os = "linux")]
     probe.arg("-no-pie");
     probe.args([PROBE_ENTRY, "-o", "probe", "cand.o", "helpers.o"]);
+    probe.args(data_objects);
     let probe = run_step(probe, None)?;
     if !probe.status.success() {
         return Err(compile_error(
-            "candidate references symbols outside calc's pure-compute world (only out_hex, out_u64, memcpy, memset, memmove, memcmp, strlen exist)",
+            "candidate references symbols outside calc's pure-compute world (only out_hex, out_u64, memcpy, memset, memmove, memcmp, strlen, and --data tables exist)",
             link_error_lines(&probe.stderr),
             &probe.status,
         ));
@@ -968,6 +1135,7 @@ fn build(clang: &Path, dir: &Path, source: &str) -> Result<(), CliError> {
     ]);
     #[cfg(not(target_os = "linux"))]
     link.args(["-o", "calc_bin", "cand.o", "helpers.o", "main.o"]);
+    link.args(data_objects);
     let link = run_step(link, None)?;
     if !link.status.success() {
         return Err(compile_error(
@@ -1854,6 +2022,169 @@ void lyse_runner_entry(void) {
         use std::os::unix::process::ExitStatusExt as _;
         assert_eq!(res.status.signal(), Some(9), "{:?}", res.status);
         drop(tmp);
+        assert!(root.is_empty());
+    }
+
+    /// Ghidra p-code semantics of the prelude intrinsics, checked against Rust.
+    #[test]
+    fn ghidra_intrinsics_match_pcode_semantics() {
+        if !have_clang() || !have_sandbox() {
+            return;
+        }
+        let src = "\
+void calc(void) {
+    out_u64(CONCAT44(0x12345678, 0x9abcdef0));
+    out_u64(CONCAT31(0xff123456u, 0x78));
+    out_u64(CONCAT11(0x1ab, 0xcd));
+    unsigned __int128 w = CONCAT48(0xdeadbeef, 0x0123456789abcdefULL);
+    out_u64(SUB168(w, 8));
+    out_u64(SUB168(w, 0));
+    out_u64(SUB164(w, 4));
+    out_u64(SUB168(CONCAT88(0x1111222233334444ULL, 0x5555666677778888ULL), 8));
+    out_u64(SUB84(0x1122334455667788ULL, 4));
+    out_u64(SUB84(0x1122334455667788ULL, 0));
+    out_u64(SUB81(0x1122334455667788ULL, 7));
+    out_u64(SUB84(0x1122334455667788ULL, 8));
+    out_u64(SUB32(0xff123456u, 2));
+    out_u64(ZEXT48(0x80000000u));
+    out_u64((uint64_t)SEXT48(0x80000000u));
+    out_u64((uint64_t)SEXT48(0x7fffffffu));
+    out_u64((uint32_t)SEXT14(0x80));
+    out_u64(CARRY4(0xffffffffu, 1));
+    out_u64(CARRY4(1, 2));
+    out_u64(CARRY8(0xffffffffffffffffULL, 1));
+    out_u64(SCARRY4(0x7fffffff, 1));
+    out_u64(SCARRY4(1, 1));
+    out_u64(SCARRY4(0x80000000u, 0x80000000u));
+    out_u64(SBORROW4(0x80000000u, 1));
+    out_u64(SBORROW4(5, 3));
+    out_u64(SBORROW8(0x8000000000000000ULL, 1));
+}
+";
+        let x = 0x1122_3344_5566_7788u64;
+        let want: Vec<u64> = vec![
+            0x1234_5678_9abc_def0,
+            0x1234_5678,
+            0xabcd,
+            0xdead_beef,
+            0x0123_4567_89ab_cdef,
+            ((0xdead_beefu128 << 64 | 0x0123_4567_89ab_cdef) >> 32) as u32 as u64,
+            0x1111_2222_3333_4444,
+            x >> 32,
+            x & 0xffff_ffff,
+            0x11,
+            0,
+            0x0012,
+            0x8000_0000,
+            i64::from(0x8000_0000u32 as i32) as u64,
+            0x7fff_ffff,
+            i32::from(0x80u8 as i8) as u32 as u64,
+            u64::from(0xffff_ffffu32.checked_add(1).is_none()),
+            0,
+            u64::from(u64::MAX.checked_add(1).is_none()),
+            u64::from(0x7fff_ffffi32.checked_add(1).is_none()),
+            0,
+            u64::from(i32::MIN.checked_add(i32::MIN).is_none()),
+            u64::from(i32::MIN.checked_sub(1).is_none()),
+            u64::from(5i32.checked_sub(3).is_none()),
+            u64::from(i64::MIN.checked_sub(1).is_none()),
+        ];
+        let want: String = want.iter().map(|v| format!("0x{v:016x}\n")).collect();
+        assert_eq!(calc_ok(src), want);
+    }
+
+    fn binding(spec: &str, bytes: &[u8]) -> ResolvedBinding {
+        ResolvedBinding {
+            spec: data_bind::parse_data_spec(spec).unwrap(),
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    /// `--data` tables link from their own object, decode exactly, and never show up
+    /// in a candidate compile error.
+    #[test]
+    fn data_bindings_link_from_a_separate_unit() {
+        if !have_clang() {
+            return;
+        }
+        let table: Vec<u8> = (0u8..16).map(|i| i.wrapping_mul(17) ^ 0xa5).collect();
+        let bindings = [
+            binding("0x405000:16:u32", &table),
+            binding("tbe=0x405000:16:u32be", &table),
+            binding("raw=0x405000:16", &table),
+            binding("q=0x405000:16:u64be", &table),
+        ];
+        let root = Root::new("data");
+        // A compile error names the binding, never its bytes.
+        let err = run_calc_with(&root.0, "void calc(void) { dat_405000[0] = 1; }", &bindings)
+            .unwrap_err();
+        assert!(
+            err.message.starts_with("E_COMPILE_ERROR: "),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("1:"), "{}", err.message);
+        let le0 = u32::from_le_bytes(table[0..4].try_into().unwrap());
+        assert!(
+            !err.message.contains(&format!("{le0:08x}")),
+            "{}",
+            err.message
+        );
+        assert!(root.is_empty());
+        if !have_sandbox() {
+            return;
+        }
+        let out = run_calc_with(
+            &root.0,
+            "void calc(void) {\n\
+             out_u64(dat_405000_len); out_u64(dat_405000[0]); out_u64(dat_405000[3]);\n\
+             out_u64(tbe[0]); out_u64(tbe[3]); out_hex(raw, raw_len); out_u64(sizeof q);\n\
+             out_u64(q[1]); out_u64(CONCAT44(tbe[1], tbe[2]) == q[0] ? 0 : 1);\n\
+             }",
+            &bindings,
+        )
+        .unwrap();
+        let w = |i: usize| &table[i * 4..i * 4 + 4];
+        let le = |i: usize| u64::from(u32::from_le_bytes(w(i).try_into().unwrap()));
+        let be = |i: usize| u64::from(u32::from_be_bytes(w(i).try_into().unwrap()));
+        let q1 = u64::from_be_bytes(table[8..16].try_into().unwrap());
+        let q0 = u64::from_be_bytes(table[0..8].try_into().unwrap());
+        // CONCAT44(tbe[1], tbe[2]) is the big-endian u64 at bytes 4..12, not q[0].
+        let mid = (be(1) << 32) | be(2);
+        let raw: String = table.iter().map(|b| format!("{b:02x}")).collect();
+        let want = format!(
+            "0x{:016x}\n0x{:016x}\n0x{:016x}\n0x{:016x}\n0x{:016x}\n{raw}\n0x{:016x}\n0x{q1:016x}\n0x{:016x}\n",
+            4,
+            le(0),
+            le(3),
+            be(0),
+            be(3),
+            16,
+            u64::from(mid != q0),
+        );
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), want);
+        assert!(root.is_empty());
+    }
+
+    /// The prelude and `--data` declarations end with `#line 1`, so candidate
+    /// diagnostics keep their own line and column.
+    #[test]
+    fn diagnostics_keep_candidate_line_numbers_with_data() {
+        if !have_clang() {
+            return;
+        }
+        let root = Root::new("line");
+        let bindings = [binding("0x1000:4:u32", &[1, 2, 3, 4])];
+        for b in [&bindings[..], &[]] {
+            let err =
+                run_calc_with(&root.0, "\nvoid calc(void) { undeclared_thing(); }", b).unwrap_err();
+            assert!(
+                err.message
+                    .contains("2:19: error: call to undeclared function 'undeclared_thing'"),
+                "{}",
+                err.message
+            );
+        }
         assert!(root.is_empty());
     }
 

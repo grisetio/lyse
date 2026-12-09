@@ -23,6 +23,7 @@ use lyse_proto::wire::{
 
 use crate::cmds::check::run_check_for_claim;
 use crate::cmds::claim_spec;
+use crate::cmds::data_bind;
 use crate::cmds::{
     CHECK_DEFAULT_WAIT_SECS, WaitMode, flag_value, parse_claim_id_u64, parse_timeout_secs,
     parse_u64_any, print_verb_help,
@@ -33,7 +34,7 @@ use crate::env::LyseEnv;
 use crate::error::CliError;
 
 /// Flag summary printed after a parse error (one line).
-const FLAGS_HINT: &str = "<name|sig|type|const|impl|note> <0xVA> <value> [--src <path|->] [--domain <spec>] [--stub <spec>] [--check bytes|equiv] [--tag <t>] [--wait|--no-wait] [--timeout <s>] | --retract <id> | transfer --from <ws>";
+const FLAGS_HINT: &str = "<name|sig|type|const|impl|note> <0xVA> <value> [--src <path|->] [--domain <spec>] [--stub <spec>] [--data [name=]0xVA:LEN[:u32|...]] [--check bytes|equiv] [--tag <t>] [--wait|--no-wait] [--timeout <s>] | --retract <id> | transfer --from <ws>";
 
 pub fn execute(
     parser: &mut lexopt::Parser,
@@ -50,6 +51,7 @@ pub fn execute(
     let mut impl_file: Option<PathBuf> = None;
     let mut domain_spec: Option<String> = None;
     let mut stub_specs: Vec<String> = Vec::new();
+    let mut data_specs: Vec<String> = Vec::new();
     let mut check_mode: Option<CheckMode> = None;
     let mut wait = WaitMode::Default;
     let mut timeout_secs: Option<u32> = None;
@@ -126,6 +128,7 @@ pub fn execute(
             }
             Long("domain") => domain_spec = Some(flag_value(parser)?),
             Long("stub") => stub_specs.push(flag_value(parser)?),
+            Long("data") => data_specs.push(flag_value(parser)?),
             Long("check") => {
                 let v = flag_value(parser)?;
                 check_mode = Some(v.parse::<CheckMode>().map_err(|_| {
@@ -171,6 +174,7 @@ pub fn execute(
             || impl_file.is_some()
             || domain_spec.is_some()
             || !stub_specs.is_empty()
+            || !data_specs.is_empty()
             || check_mode.is_some()
             || wait != WaitMode::Default
             || timeout_secs.is_some()
@@ -243,9 +247,13 @@ pub fn execute(
 
     // Retract path: `lyse claim --retract <claim_id>`
     if let Some(claim_id) = retract_id {
-        if check_mode.is_some() || domain_spec.is_some() || !stub_specs.is_empty() {
+        if check_mode.is_some()
+            || domain_spec.is_some()
+            || !stub_specs.is_empty()
+            || !data_specs.is_empty()
+        {
             return Err(CliError::usage(
-                "E_INVALID_REQUEST: --check, --domain, and --stub do not apply to --retract",
+                "E_INVALID_REQUEST: --check, --domain, --stub, and --data do not apply to --retract",
             ));
         }
         if !positional.is_empty() {
@@ -266,10 +274,13 @@ pub fn execute(
     }
 
     if positional[0] != "impl"
-        && (domain_spec.is_some() || !stub_specs.is_empty() || impl_file.is_some())
+        && (domain_spec.is_some()
+            || !stub_specs.is_empty()
+            || !data_specs.is_empty()
+            || impl_file.is_some())
     {
         return Err(CliError::usage(
-            "E_INVALID_REQUEST: --domain, --stub, --file, and --src apply only to `lyse claim impl`",
+            "E_INVALID_REQUEST: --domain, --stub, --data, --file, and --src apply only to `lyse claim impl`",
         ));
     }
     let submit = Submit {
@@ -348,10 +359,11 @@ pub fn execute(
                 (None, 3) => positional[2].clone(),
                 _ => {
                     return Err(CliError::usage(
-                        "E_INVALID_REQUEST: usage: lyse claim impl <0xVA> (<source> | --file <path|-> | --src <path|->) [--domain <spec>] [--stub <spec>]...",
+                        "E_INVALID_REQUEST: usage: lyse claim impl <0xVA> (<source> | --file <path|-> | --src <path|->) [--domain <spec>] [--stub <spec>]... [--data <spec>]...",
                     ));
                 }
             };
+            let source = prepend_data_bindings(&env, &data_specs, source)?;
             let input_domain = match domain_spec {
                 Some(ref spec) => claim_spec::parse_domain_spec(spec)?,
                 None => claim_spec::infer_domain_from_c(&source)?,
@@ -395,6 +407,29 @@ pub fn execute(
         .map_err(|e| CliError::usage(format!("E_VALIDATION_FAILED: {e}")))?;
 
     finish_claim_submit(&env, entry_va, claim_value, &submit)
+}
+
+/// Prepend `--data` tables to an `impl` source as `static const` arrays (hex
+/// literals only). Specs are checked before the workspace is opened, and the
+/// combined source must still fit [`MAX_IMPL_SOURCE_BYTES`].
+fn prepend_data_bindings(
+    env: &LyseEnv,
+    specs: &[String],
+    source: String,
+) -> Result<String, CliError> {
+    if specs.is_empty() {
+        return Ok(source);
+    }
+    let bindings = data_bind::resolve_data_bindings(env, specs)?;
+    let decls = data_bind::render_claim_static_decls(&bindings);
+    let total = decls.len() + source.len();
+    if total > MAX_IMPL_SOURCE_BYTES {
+        return Err(CliError::usage(format!(
+            "E_VALIDATION_FAILED: impl source with --data tables is {total} bytes, over the {MAX_IMPL_SOURCE_BYTES}-byte limit ({} bytes of tables); bind fewer or wider elements (:u32/:u64)",
+            decls.len()
+        )));
+    }
+    Ok(decls + &source)
 }
 
 /// Submission options shared by every claim kind.
@@ -684,12 +719,15 @@ fn diff_fn_hashes(src: &[(u64, String)], dst: &[(u64, String)]) -> Vec<String> {
 
 const USAGE: &str = "\
 usage: lyse claim <name|sig|type|const|impl|note> <VA> <value> [--tag <tag>] [--propose-human] [--base-rev <n>] [--no-wait | --wait] [--timeout <s>] [--check bytes|equiv]
-       lyse claim impl <VA> (<source> | --file <path|-> | --src <path|->) [--domain <spec>] [--stub <spec>]... [--check bytes|equiv]
+       lyse claim impl <VA> (<source> | --file <path|-> | --src <path|->) [--domain <spec>] [--stub <spec>]... [--data <spec>]... [--check bytes|equiv]
        lyse claim --retract <claim_id>
        lyse claim transfer --from <slice> [--to <slice>] [--dry-run]
   blocks by default (up to 30 s) and prints claim@<id>; --no-wait prints the job ID instead
   --domain: u64,ptr_const:0..64,ptr_mut:0..256:null (default: inferred from the C signature)
-  --stub:   0x401000:2:const(0) | malloc:1:hash | <target>:<arity>:arg(N)|trap[:name]";
+  --stub:   0x401000:2:const(0) | malloc:1:hash | <target>:<arity>:arg(N)|trap[:name]
+  --data:   [name=]0xVA:LEN[:u8|u16|u32|u64|u16be|u32be|u64be] prepends the target bytes as
+            static const uintN_t <name>[N]; static const size_t <name>_len = N; (default
+            name dat_<va>; rodata, initialized data, or non-function code only)";
 
 #[cfg(test)]
 mod transfer_tests {
