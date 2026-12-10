@@ -120,6 +120,14 @@ eval-replay *args:
     if [[ $status -gt 1 ]]; then echo "FAIL eval-replay: lyse-bench exited $status" >&2; exit "$status"; fi
     {{ dev }} python3 -I tests/eval/gen.py replay-check "$out"
 
+# Tier 0 surface check in seconds, no model: status/dossier size ceilings, calc tip compiles, --data and mem wiring (needs eval-build).
+surface-check:
+    @{{ dev }} python3 -I scripts/surface-check.py
+
+# Tier 1 fast live eval on spark-a2 plus transcript profile (scripts/eval-fast.sh --help).
+eval-fast *args:
+    scripts/eval-fast.sh {{ args }}
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

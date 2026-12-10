@@ -30,13 +30,15 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lyse_proto::id::Sha256;
 
 pub use oracle::elf_symbol;
 
-use crate::util::{Result, TempDir, err, hex, now_ms, random_bytes, repo_root, which};
+use crate::util::{BenchError, Result, TempDir, err, hex, now_ms, random_bytes, repo_root, which};
 use anon::{scrub_transcript, sha256_hex, write_scrubbed_gzip};
 use arms::{Arm, ArmInvocationEnv, ArmManifest, ArmSpec, run_arm_setup, run_arm_teardown};
 use driver::{
@@ -91,6 +93,11 @@ USAGE:
     --max-tokens <N>        token budget cap and failure-charge cap (default 500000)
     --wall-ms <MS>          hard process-group wall timeout per attempt (default 300000)
     --setup-ms-max <MS>     hard timeout for setup phase (default 120000)
+    -j, --jobs <N>          attempts run at once, 1..=32 (default 1). Above 1, attempts run
+                            concurrently, each in its own scratch directory; results keep the
+                            Latin-square order, but receipt.json records timing_valid: false
+                            because sibling attempts contend for CPU. Use --jobs 1 for
+                            wall-clock timing runs
     --replay-dir <DIR>      directory of recorded JSONL(.gz) streams for --driver replay
     --no-calibrate          skip 1-turn MCP/tool catalog calibration probe
     --protocol <v1|v2>      runtime task protocol (default v1, the frozen holdout protocol).
@@ -329,7 +336,12 @@ struct Opts {
     protocol: Protocol,
     eager: bool,
     self_test_oracles: bool,
+    /// Attempts run concurrently (`--jobs`, `1..=MAX_JOBS`).
+    jobs: usize,
 }
+
+/// Upper bound of `--jobs`.
+const MAX_JOBS: usize = 32;
 
 /// The `w-verify` toolchain of a run: a freestanding x86-64 ELF `clang` and a
 /// host-runnable `ld.lld`, shared by the scorer and the live stack.
@@ -404,6 +416,7 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
         protocol: Protocol::V1,
         eager: false,
         self_test_oracles: false,
+        jobs: 1,
     };
 
     let val = |p: &mut lexopt::Parser| -> Result<String> {
@@ -505,6 +518,18 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
             Long("protocol") => o.protocol = Protocol::parse(&val(args)?)?,
             Long("eager") => o.eager = true,
             Long("self-test-oracles") => o.self_test_oracles = true,
+            Long("jobs") | Short('j') => {
+                let v = val(args)?;
+                o.jobs = v
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=MAX_JOBS).contains(n))
+                    .ok_or_else(|| {
+                        err(format!(
+                            "--jobs requires an integer from 1 to {MAX_JOBS}, not {v:?}\n\n{USAGE}"
+                        ))
+                    })?;
+            }
             Long("help") | Short('h') => {
                 print!("{USAGE}");
                 return Ok(0);
@@ -534,6 +559,11 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
 
     // Legacy 1-phase `--mode live` without `--driver` and without `--suite`.
     if o.mode.as_deref() == Some("live") && o.driver.is_none() && o.suite.is_none() {
+        if o.jobs > 1 {
+            return Err(err(
+                "--jobs applies to the paired pipeline; legacy --mode live runs one attempt at a time",
+            ));
+        }
         return run_legacy_live(o);
     }
 
@@ -688,6 +718,24 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         }
     }
 
+    // Concurrent attempts own `runs/<task>/<arm>/seed-<n>` and their transcript path;
+    // two arms with one name would share both.
+    if o.jobs > 1 {
+        if driver == Driver::Print {
+            return Err(err(
+                "--driver print writes each attempt's prompt to stdout; run it with --jobs 1",
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if let Some(dup) = o.arms.iter().find(|a| !seen.insert(a.arm.as_str())) {
+            return Err(err(format!(
+                "--jobs {} needs distinct arm names; --arm {} is given twice",
+                o.jobs,
+                dup.arm.as_str()
+            )));
+        }
+    }
+
     let replay_dir = o.replay_dir.clone().or_else(|| {
         let def = repo.join("tests/eval/replay");
         def.is_dir().then_some(def)
@@ -733,7 +781,7 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
     });
 
     println!(
-        "eval: suite={} split={} driver={} ({}) arms={} tasks={} seeds={} protocol={}{}",
+        "eval: suite={} split={} driver={} ({}) arms={} tasks={} seeds={} protocol={}{}{}",
         suite.suite_id,
         suite.split.as_str(),
         driver.as_str(),
@@ -742,7 +790,12 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         suite.tasks.len(),
         o.seeds,
         o.protocol.as_str(),
-        if o.eager { " eager" } else { "" }
+        if o.eager { " eager" } else { "" },
+        if o.jobs > 1 {
+            format!(" jobs={}", o.jobs)
+        } else {
+            String::new()
+        }
     );
 
     // Optional output directory (never write raw private transcripts inside repo!).
@@ -762,7 +815,6 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         }
     }
     let mut prompt_template_sha256s: BTreeMap<String, String> = BTreeMap::new();
-    let mut arm_versions: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut calibrations: Vec<CalibrationRecord> = Vec::new();
     let mut catalog_by_arm: BTreeMap<String, u64> = BTreeMap::new();
 
@@ -859,66 +911,53 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         )?;
     }
 
-    let mut records: Vec<AttemptRecord> = Vec::new();
-    let mut effective_pinned_cpu = o.pin_cpu;
-
-    // Main paired Latin-square execution loop.
-    for seed in 0..o.seeds {
-        for (task_idx, task) in suite.tasks.iter().enumerate() {
-            let order = latin_square_arm_order(o.arms.len(), task_idx, seed, o.rng_seed);
-            for (order_pos, &arm_idx) in order.iter().enumerate() {
-                let arm_spec = &o.arms[arm_idx];
-                let attempt_dir = tmp
-                    .path()
-                    .join("runs")
-                    .join(&task.id)
-                    .join(arm_spec.arm.as_str())
-                    .join(format!("seed-{seed}"));
-                fs::create_dir_all(&attempt_dir)?;
-
-                let rec = execute_attempt(
-                    &o,
-                    &suite,
-                    task,
-                    arm_spec,
-                    driver,
-                    &driver_version,
-                    &model_label,
-                    &budget,
-                    &run_id,
-                    seed,
-                    order_pos as u32,
-                    &attempt_dir,
-                    bundle_dir.as_deref(),
-                    replay_dir.as_deref(),
-                    verify_scorer.as_ref(),
-                    catalog_by_arm
-                        .get(arm_spec.arm.as_str())
-                        .copied()
-                        .unwrap_or(0),
-                    &mut binary_sha256s,
-                    &mut prompt_template_sha256s,
-                    &mut arm_versions,
-                    &mut effective_pinned_cpu,
-                    &repo,
-                )?;
-
-                println!(
-                    "  seed={seed} {:<10} {:<14} {:<10} score={:.2} charged_tok={:>7} setup={:>5}ms task={:>6}ms [{}] {}",
-                    rec.arm,
-                    display_task_id(suite.split, &rec.task_id),
-                    rec.outcome.as_str(),
-                    rec.score,
-                    rec.charged_tokens,
-                    rec.setup_ms,
-                    rec.task_ms,
-                    rec.oracle,
-                    rec.oracle_detail
-                );
-                records.push(rec);
-            }
+    // Main paired Latin-square execution loop: one attempt at a time in schedule order,
+    // or `--jobs` workers whose results are put back into schedule order.
+    let schedule = latin_square_schedule(o.seeds, suite.tasks.len(), o.arms.len(), o.rng_seed);
+    let ctx = AttemptCtx {
+        o: &o,
+        suite: &suite,
+        driver,
+        driver_version: &driver_version,
+        model_label: &model_label,
+        budget: &budget,
+        run_id: &run_id,
+        runs_root: &tmp.path().join("runs"),
+        bundle_dir: bundle_dir.as_deref(),
+        replay_dir: replay_dir.as_deref(),
+        verify_scorer: verify_scorer.as_ref(),
+        catalog_by_arm: &catalog_by_arm,
+        repo: &repo,
+    };
+    let mut run_meta = AttemptMeta {
+        binary_sha256s,
+        prompt_template_sha256s,
+        arm_versions: BTreeMap::new(),
+        effective_pinned_cpu: o.pin_cpu,
+    };
+    let records: Vec<AttemptRecord> = if o.jobs == 1 {
+        let mut records = Vec::with_capacity(schedule.len());
+        for sa in &schedule {
+            let rec = ctx.run(sa, &mut run_meta)?;
+            println!("  {}", attempt_line(suite.split, &rec));
+            records.push(rec);
         }
-    }
+        records
+    } else {
+        run_attempts_parallel(&ctx, &schedule, o.jobs)?
+            .into_iter()
+            .map(|(rec, meta)| {
+                run_meta.merge(meta);
+                rec
+            })
+            .collect()
+    };
+    let AttemptMeta {
+        binary_sha256s,
+        prompt_template_sha256s,
+        arm_versions,
+        effective_pinned_cpu,
+    } = run_meta;
 
     if driver == Driver::Print {
         println!("eval: print completed (0 tokens spent)");
@@ -1011,7 +1050,8 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
             trust_mode: o.trust_mode,
             rss_method: default_rss_method().into(),
             pinned_cpu: effective_pinned_cpu,
-            timing_valid: true,
+            timing_valid: o.jobs == 1,
+            jobs: o.jobs,
             binary_sha256s,
             prompt_template_sha256s,
             arm_versions,
@@ -1057,6 +1097,214 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
     Ok(if pass { 0 } else { 1 })
 }
 
+/// One `(seed, task, arm)` attempt of the paired Latin-square schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScheduledAttempt {
+    /// Position in the sequential schedule; results are reported in this order.
+    schedule_idx: usize,
+    seed: u32,
+    task_idx: usize,
+    /// Position of the arm in this `(seed, task)` Latin-square row (`order_index`).
+    order_pos: usize,
+    arm_idx: usize,
+}
+
+/// The exact order the sequential loop runs: seeds, then tasks, then each task's
+/// Latin-square arm order.
+fn latin_square_schedule(
+    seeds: u32,
+    n_tasks: usize,
+    n_arms: usize,
+    rng_seed: u64,
+) -> Vec<ScheduledAttempt> {
+    let mut out = Vec::with_capacity(seeds as usize * n_tasks * n_arms);
+    for seed in 0..seeds {
+        for task_idx in 0..n_tasks {
+            let order = latin_square_arm_order(n_arms, task_idx, seed, rng_seed);
+            for (order_pos, &arm_idx) in order.iter().enumerate() {
+                out.push(ScheduledAttempt {
+                    schedule_idx: out.len(),
+                    seed,
+                    task_idx,
+                    order_pos,
+                    arm_idx,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Run metadata an attempt contributes to `receipt.json`. The sequential loop threads
+/// one value through every attempt; a concurrent attempt fills its own, and
+/// [`AttemptMeta::merge`] folds them in schedule order to the same result.
+#[derive(Debug, Default)]
+struct AttemptMeta {
+    /// First hash per binary wins.
+    binary_sha256s: BTreeMap<String, String>,
+    /// First template hash per arm wins.
+    prompt_template_sha256s: BTreeMap<String, String>,
+    /// Last reported versions per arm win.
+    arm_versions: BTreeMap<String, BTreeMap<String, String>>,
+    /// `--pin-cpu`, replaced by the pin a live stack reports it applied.
+    effective_pinned_cpu: Option<u32>,
+}
+
+impl AttemptMeta {
+    /// Fold a later attempt's metadata into `self` with the sequential loop's rules.
+    fn merge(&mut self, later: AttemptMeta) {
+        for (k, v) in later.binary_sha256s {
+            self.binary_sha256s.entry(k).or_insert(v);
+        }
+        for (k, v) in later.prompt_template_sha256s {
+            self.prompt_template_sha256s.entry(k).or_insert(v);
+        }
+        self.arm_versions.extend(later.arm_versions);
+        if later.effective_pinned_cpu.is_some() {
+            self.effective_pinned_cpu = later.effective_pinned_cpu;
+        }
+    }
+}
+
+/// Run-wide inputs shared by every attempt; read-only, so concurrent workers share it.
+struct AttemptCtx<'a> {
+    o: &'a Opts,
+    suite: &'a Suite,
+    driver: Driver,
+    driver_version: &'a str,
+    model_label: &'a str,
+    budget: &'a Budget,
+    run_id: &'a str,
+    /// `<scratch>/runs`; each attempt owns `runs/<task>/<arm>/seed-<n>`.
+    runs_root: &'a Path,
+    bundle_dir: Option<&'a Path>,
+    replay_dir: Option<&'a Path>,
+    verify_scorer: Option<&'a VerifyScorer>,
+    catalog_by_arm: &'a BTreeMap<String, u64>,
+    repo: &'a Path,
+}
+
+impl AttemptCtx<'_> {
+    /// Run one scheduled attempt in its own directory, recording its metadata in `meta`.
+    fn run(&self, sa: &ScheduledAttempt, meta: &mut AttemptMeta) -> Result<AttemptRecord> {
+        let task = &self.suite.tasks[sa.task_idx];
+        let arm_spec = &self.o.arms[sa.arm_idx];
+        let attempt_dir = self
+            .runs_root
+            .join(&task.id)
+            .join(arm_spec.arm.as_str())
+            .join(format!("seed-{}", sa.seed));
+        fs::create_dir_all(&attempt_dir)?;
+        execute_attempt(
+            self.o,
+            self.suite,
+            task,
+            arm_spec,
+            self.driver,
+            self.driver_version,
+            self.model_label,
+            self.budget,
+            self.run_id,
+            sa.seed,
+            sa.order_pos as u32,
+            &attempt_dir,
+            self.bundle_dir,
+            self.replay_dir,
+            self.verify_scorer,
+            self.catalog_by_arm
+                .get(arm_spec.arm.as_str())
+                .copied()
+                .unwrap_or(0),
+            meta,
+            self.repo,
+        )
+    }
+}
+
+/// The console progress line of a finished attempt.
+fn attempt_line(split: Split, rec: &AttemptRecord) -> String {
+    format!(
+        "seed={} {:<10} {:<14} {:<10} score={:.2} charged_tok={:>7} setup={:>5}ms task={:>6}ms [{}] {}",
+        rec.seed,
+        rec.arm,
+        display_task_id(split, &rec.task_id),
+        rec.outcome.as_str(),
+        rec.score,
+        rec.charged_tokens,
+        rec.setup_ms,
+        rec.task_ms,
+        rec.oracle,
+        rec.oracle_detail
+    )
+}
+
+/// Run `schedule` on `jobs` scoped worker threads pulling from a shared cursor. Returns
+/// each attempt's record and metadata in schedule order. The first error stops new
+/// attempts from starting; attempts already running finish, then that error returns.
+fn run_attempts_parallel(
+    ctx: &AttemptCtx<'_>,
+    schedule: &[ScheduledAttempt],
+    jobs: usize,
+) -> Result<Vec<(AttemptRecord, AttemptMeta)>> {
+    let cursor = AtomicUsize::new(0);
+    let finished = AtomicUsize::new(0);
+    let abort = AtomicBool::new(false);
+    let first_err: Mutex<Option<BenchError>> = Mutex::new(None);
+    let stdout = Mutex::new(());
+    let total = schedule.len();
+    let worker = || {
+        let mut done = Vec::new();
+        while !abort.load(Ordering::Acquire) {
+            let Some(sa) = schedule.get(cursor.fetch_add(1, Ordering::Relaxed)) else {
+                break;
+            };
+            let mut meta = AttemptMeta {
+                effective_pinned_cpu: ctx.o.pin_cpu,
+                ..AttemptMeta::default()
+            };
+            match ctx.run(sa, &mut meta) {
+                Ok(rec) => {
+                    let n = finished.fetch_add(1, Ordering::Relaxed) + 1;
+                    let line = attempt_line(ctx.suite.split, &rec);
+                    {
+                        let _stdout = stdout.lock().unwrap_or_else(PoisonError::into_inner);
+                        println!("  [{n:>w$}/{total}] {line}", w = total.to_string().len());
+                    }
+                    done.push((sa.schedule_idx, rec, meta));
+                }
+                Err(e) => {
+                    abort.store(true, Ordering::Release);
+                    first_err
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get_or_insert(e);
+                    break;
+                }
+            }
+        }
+        done
+    };
+    let mut results: Vec<(usize, AttemptRecord, AttemptMeta)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..jobs.min(total)).map(|_| s.spawn(worker)).collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    });
+    if let Some(e) = first_err
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+    {
+        return Err(e);
+    }
+    results.sort_unstable_by_key(|r| r.0);
+    debug_assert!(results.iter().map(|r| r.0).eq(0..total));
+    Ok(results
+        .into_iter()
+        .map(|(_, rec, meta)| (rec, meta))
+        .collect())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_attempt(
     o: &Opts,
@@ -1075,10 +1323,7 @@ fn execute_attempt(
     replay_dir: Option<&Path>,
     verify_scorer: Option<&VerifyScorer>,
     catalog_tokens: u64,
-    binary_sha256s: &mut BTreeMap<String, String>,
-    prompt_template_sha256s: &mut BTreeMap<String, String>,
-    arm_versions: &mut BTreeMap<String, BTreeMap<String, String>>,
-    effective_pinned_cpu: &mut Option<u32>,
+    meta: &mut AttemptMeta,
     repo: &Path,
 ) -> Result<AttemptRecord> {
     let run_dir = attempt_dir.join("work");
@@ -1135,12 +1380,12 @@ fn execute_attempt(
             driver,
             o,
             &attempt_dir.join("lyse-state"),
-            binary_sha256s,
+            &mut meta.binary_sha256s,
         ) {
             Ok(Some(mut st)) => {
                 setup_ms = setup_ms.saturating_add(st.start_ms);
                 if st.effective_pinned_cpu.is_some() {
-                    *effective_pinned_cpu = st.effective_pinned_cpu;
+                    meta.effective_pinned_cpu = st.effective_pinned_cpu;
                 }
                 match st.open(&binary_path, Duration::from_millis(budget.setup_ms_max)) {
                     Ok((ws, open_ms)) => {
@@ -1242,11 +1487,12 @@ fn execute_attempt(
     // recorded hash) is untouched.
     manifest.prompt = protocol_prompt(o.protocol, &manifest.prompt, budget);
 
-    prompt_template_sha256s
+    meta.prompt_template_sha256s
         .entry(arm_spec.arm.as_str().to_string())
         .or_insert_with(|| manifest.prompt_template_sha256.clone());
     if !manifest.versions.is_empty() {
-        arm_versions.insert(arm_spec.arm.as_str().to_string(), manifest.versions.clone());
+        meta.arm_versions
+            .insert(arm_spec.arm.as_str().to_string(), manifest.versions.clone());
     }
 
     // Collect backend PIDs for RSS/CPU tree sampling.
@@ -1259,7 +1505,7 @@ fn execute_attempt(
     // their whole tree; a spawned `claude` / `codex` counts only its descendants
     // (MCP servers and the tools they run), never the driver CLI itself.
     let track_driver = matches!(driver, Driver::Claude | Driver::Codex);
-    let sampler = RssSampler::start(backend_pids, *effective_pinned_cpu, track_driver);
+    let sampler = RssSampler::start(backend_pids, meta.effective_pinned_cpu, track_driver);
     let register_driver = |pid: u32| sampler.add_descendant_root(pid);
     let on_spawn: Option<&(dyn Fn(u32) + Sync)> = track_driver.then_some(&register_driver);
     // One driver session, plus the Protocol v2 forced final-answer turn when it ended at
@@ -2709,6 +2955,225 @@ fi
                 .get_path(&["arms", "plain-cli", "outcomes", "setup_failed"])
                 .and_then(json::JsonValue::as_u64),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn jobs_outside_1_to_32_is_a_usage_error() {
+        for bad in ["0", "33", "-1", "four"] {
+            for flag in ["--jobs", "-j"] {
+                let e = cmd_eval(&mut lexopt::Parser::from_args([flag, bad])).unwrap_err();
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("--jobs requires an integer from 1 to 32")
+                        && msg.contains("USAGE"),
+                    "{flag} {bad}: {msg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn latin_square_schedule_matches_the_sequential_loop_order() {
+        let sched = latin_square_schedule(2, 3, 4, 7);
+        assert_eq!(sched.len(), 2 * 3 * 4);
+        let mut expected = Vec::new();
+        for seed in 0..2 {
+            for task_idx in 0..3 {
+                for (order_pos, &arm_idx) in latin_square_arm_order(4, task_idx, seed, 7)
+                    .iter()
+                    .enumerate()
+                {
+                    expected.push((seed, task_idx, order_pos, arm_idx));
+                }
+            }
+        }
+        let got: Vec<_> = sched
+            .iter()
+            .map(|a| (a.seed, a.task_idx, a.order_pos, a.arm_idx))
+            .collect();
+        assert_eq!(got, expected);
+        assert!(sched.iter().map(|a| a.schedule_idx).eq(0..sched.len()));
+    }
+
+    #[test]
+    fn attempt_meta_merge_follows_sequential_rules() {
+        let map = |k: &str, v: &str| BTreeMap::from([(k.to_string(), v.to_string())]);
+        let mut run = AttemptMeta {
+            binary_sha256s: map("lysed", "a"),
+            effective_pinned_cpu: Some(2),
+            ..AttemptMeta::default()
+        };
+        run.merge(AttemptMeta {
+            binary_sha256s: map("lysed", "b"),
+            prompt_template_sha256s: map("lyse", "p1"),
+            arm_versions: BTreeMap::from([("lyse".to_string(), map("v", "1"))]),
+            effective_pinned_cpu: None,
+        });
+        run.merge(AttemptMeta {
+            prompt_template_sha256s: map("lyse", "p2"),
+            arm_versions: BTreeMap::from([("lyse".to_string(), map("v", "2"))]),
+            effective_pinned_cpu: Some(3),
+            ..AttemptMeta::default()
+        });
+        assert_eq!(run.binary_sha256s, map("lysed", "a"));
+        assert_eq!(run.prompt_template_sha256s, map("lyse", "p1"));
+        assert_eq!(run.arm_versions["lyse"], map("v", "2"));
+        assert_eq!(run.effective_pinned_cpu, Some(3));
+    }
+
+    /// A replay run with `--jobs <jobs>`: the `(task_id, arm, seed, order_index, score,
+    /// outcome, charged_tokens)` rows of `attempts.jsonl`, the receipt, and
+    /// `attempts.jsonl` + `summary.json` with the run id masked.
+    fn replay_rows_with_jobs(
+        clang: &Path,
+        out: &Path,
+        jobs: &str,
+    ) -> (Vec<String>, json::JsonValue, String) {
+        let args = [
+            "--driver", "replay", "--seeds", "2", "--task", "add-xor", "--task", "branchy",
+            "--task", "gcd", "--jobs", jobs, "--clang",
+        ]
+        .map(String::from)
+        .into_iter()
+        .chain([
+            clang.display().to_string(),
+            "--out".into(),
+            out.display().to_string(),
+        ]);
+        assert_eq!(cmd_eval(&mut lexopt::Parser::from_args(args)).unwrap(), 0);
+        let jsonl = fs::read_to_string(out.join("attempts.jsonl")).unwrap();
+        let rows = jsonl
+            .lines()
+            .map(|l| {
+                let r = parse_json(l).unwrap();
+                let s = |k: &str| {
+                    r.get(k)
+                        .and_then(json::JsonValue::as_str)
+                        .unwrap()
+                        .to_string()
+                };
+                let n = |k: &str| r.get(k).and_then(json::JsonValue::as_u64).unwrap();
+                let score = r.get("score").and_then(json::JsonValue::as_f64).unwrap();
+                format!(
+                    "{} {} {} {} {score} {} {}",
+                    s("task_id"),
+                    s("arm"),
+                    n("seed"),
+                    n("order_index"),
+                    s("outcome"),
+                    n("charged_tokens")
+                )
+            })
+            .collect();
+        let receipt = parse_json(&fs::read_to_string(out.join("receipt.json")).unwrap()).unwrap();
+        let run_id = receipt
+            .get("run_id")
+            .and_then(json::JsonValue::as_str)
+            .unwrap();
+        let summary = fs::read_to_string(out.join("summary.json")).unwrap();
+        let masked = format!("{jsonl}\n{summary}").replace(run_id, "RUN");
+        (rows, receipt, masked)
+    }
+
+    /// `--jobs 4` runs the same attempts as `--jobs 1` and reports them in the same
+    /// Latin-square order: `attempts.jsonl` and `summary.json` (scores, Wilson and
+    /// bootstrap intervals) are identical up to the run id, since replay timings come
+    /// from the recordings. Only the receipt's `jobs` and `timing_valid` differ.
+    #[test]
+    fn replay_with_jobs_4_matches_jobs_1_in_order_and_marks_timing_invalid() {
+        let Some(clang) = host_clang() else {
+            return;
+        };
+        let dir = TempDir::new("eval-jobs").unwrap();
+        let (seq, seq_receipt, seq_files) =
+            replay_rows_with_jobs(&clang, &dir.path().join("j1"), "1");
+        let (par, par_receipt, par_files) =
+            replay_rows_with_jobs(&clang, &dir.path().join("j4"), "4");
+        assert_eq!(seq.len(), 3 * DEFAULT_ARMS.len() * 2);
+        assert_eq!(seq, par);
+        assert_eq!(seq_files, par_files);
+        let u = |r: &json::JsonValue, k: &str| r.get(k).and_then(json::JsonValue::as_u64);
+        let b = |r: &json::JsonValue, k: &str| r.get(k).and_then(json::JsonValue::as_bool);
+        assert_eq!(u(&seq_receipt, "jobs"), Some(1));
+        assert_eq!(b(&seq_receipt, "timing_valid"), Some(true));
+        assert_eq!(u(&par_receipt, "jobs"), Some(4));
+        assert_eq!(b(&par_receipt, "timing_valid"), Some(false));
+        let card = fs::read_to_string(dir.path().join("j4/scorecard.md")).unwrap();
+        assert!(card.contains("timing_valid: false, jobs: 4"), "{card}");
+    }
+
+    /// An attempt that fails under `--jobs` stops the run with that error and writes no
+    /// bundle.
+    #[test]
+    fn jobs_run_returns_the_first_attempt_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(clang) = host_clang() else {
+            return;
+        };
+        let dir = TempDir::new("eval-jobs-err").unwrap();
+        let replay = dir.path().join("replay");
+        fs::create_dir_all(replay.join("gcd/plain-cli")).unwrap();
+        // An unreadable recording is an I/O error of the attempt, not a scored outcome.
+        let fixture = replay.join("gcd/plain-cli/0.jsonl");
+        fs::write(&fixture, b"{}").unwrap();
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&fixture).is_ok() {
+            return; // running as root
+        }
+        let out = dir.path().join("out");
+        let args = [
+            "--driver",
+            "replay",
+            "--task",
+            "add-xor",
+            "--task",
+            "gcd",
+            "--jobs",
+            "3",
+            "--replay-dir",
+        ]
+        .map(String::from)
+        .into_iter()
+        .chain([
+            replay.display().to_string(),
+            "--clang".into(),
+            clang.display().to_string(),
+            "--out".into(),
+            out.display().to_string(),
+        ]);
+        assert!(cmd_eval(&mut lexopt::Parser::from_args(args)).is_err());
+        assert!(!out.join("receipt.json").exists());
+    }
+
+    #[test]
+    fn jobs_rejects_duplicate_arm_names_and_the_print_driver() {
+        let Some(clang) = host_clang() else {
+            return;
+        };
+        let run = |extra: &[&str]| {
+            let args = ["--task", "add-xor", "--jobs", "2", "--clang"]
+                .map(String::from)
+                .into_iter()
+                .chain([clang.display().to_string()])
+                .chain(extra.iter().map(|s| s.to_string()));
+            cmd_eval(&mut lexopt::Parser::from_args(args))
+                .unwrap_err()
+                .to_string()
+        };
+        let msg = run(&["--driver", "print", "--arm", "lyse=/bin/true"]);
+        assert!(msg.contains("--jobs 1"), "{msg}");
+        let msg = run(&[
+            "--driver",
+            "replay",
+            "--arm",
+            "lyse=/bin/true",
+            "--arm",
+            "lyse=/bin/false",
+        ]);
+        assert!(
+            msg.contains("distinct arm names") && msg.contains("lyse"),
+            "{msg}"
         );
     }
 

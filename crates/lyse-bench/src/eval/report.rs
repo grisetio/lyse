@@ -719,7 +719,11 @@ pub struct RunReceiptMeta {
     pub trust_mode: TrustMode,
     pub rss_method: String,
     pub pinned_cpu: Option<u32>,
+    /// False when attempts ran concurrently (`--jobs > 1`): wall-clock and resource
+    /// numbers then include contention from sibling attempts.
     pub timing_valid: bool,
+    /// Attempts run concurrently (`--jobs`); 1 is the sequential, timing-valid mode.
+    pub jobs: usize,
     pub binary_sha256s: BTreeMap<String, String>,
     pub prompt_template_sha256s: BTreeMap<String, String>,
     pub arm_versions: BTreeMap<String, BTreeMap<String, String>>,
@@ -1124,13 +1128,14 @@ pub fn render_scorecard_md(
     );
     let _ = writeln!(
         md,
-        "- **Host / Trust / RSS:** `{}-{}` / `{}` / `{}` (pinned_cpu: {:?}, timing_valid: {})",
+        "- **Host / Trust / RSS:** `{}-{}` / `{}` / `{}` (pinned_cpu: {:?}, timing_valid: {}, jobs: {})",
         std::env::consts::OS,
         std::env::consts::ARCH,
         meta.trust_mode.as_str(),
         meta.rss_method,
         meta.pinned_cpu,
-        meta.timing_valid
+        meta.timing_valid,
+        meta.jobs
     );
     if meta.split_audit.split == Split::PublicHoldout {
         let cur_prompt_hash = meta.prompt_bundle_sha256();
@@ -1502,6 +1507,7 @@ fn render_receipt_json(
         ("rss_method", JsonValue::from(meta.rss_method.as_str())),
         ("trust_mode", JsonValue::from(meta.trust_mode.as_str())),
         ("timing_valid", JsonValue::from(meta.timing_valid)),
+        ("jobs", JsonValue::from(meta.jobs)),
         ("binary_sha256s", bins),
         ("prompt_template_sha256s", prompts),
         (
@@ -1908,6 +1914,7 @@ mod tests {
             rss_method: "none".into(),
             pinned_cpu: None,
             timing_valid: true,
+            jobs: 1,
             binary_sha256s: BTreeMap::new(),
             prompt_template_sha256s: BTreeMap::new(),
             arm_versions: BTreeMap::new(),
@@ -2070,6 +2077,21 @@ mod tests {
                 .and_then(JsonValue::as_str)
                 .is_some_and(|s| s.contains("0 broken"))
         );
+    }
+
+    #[test]
+    fn receipt_and_scorecard_record_jobs_next_to_timing_valid() {
+        let mut m = meta(Split::Dev, 0);
+        m.jobs = 4;
+        m.timing_valid = false;
+        let r = render_receipt_json(&m, "a", "p");
+        assert_eq!(r.get("jobs").and_then(JsonValue::as_u64), Some(4));
+        assert_eq!(
+            r.get("timing_valid").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        let md = render_scorecard_md(&[], &[], &[], &[], &m);
+        assert!(md.contains("timing_valid: false, jobs: 4"), "{md}");
     }
 
     #[test]
