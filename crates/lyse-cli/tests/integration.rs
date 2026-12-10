@@ -4970,6 +4970,76 @@ fn test_v5_semantics_status_and_query_enrichment() {
     assert_out_cap("v5 query suspicious", &qs);
 }
 
+/// V8: above 2,000 functions `lyse status` skips the full semantic scan but still
+/// reports `algo:` from one bounded raw-constant pass over code and `.rodata`.
+#[test]
+fn test_v8_status_large_binary_algo_fast_path() {
+    let fx = TestFixture::new("v8-large-algo");
+    install_daemon_facts(&fx);
+
+    // Code: `movabs rax, XXH64_PRIME64_1` inside app fn 0x401000 (file off 0x20).
+    // `.rodata`: AES S-box head at 0x404040 (file off 0x240), read by app fn 0x403000.
+    let sample_path = fx
+        .state_dir
+        .join("samples")
+        .join(fx.slice_sha256.to_string());
+    let mut sample = fs::read(&sample_path).unwrap();
+    sample[0x20..0x22].copy_from_slice(&[0x48, 0xb8]);
+    sample[0x22..0x2a].copy_from_slice(&0x9e37_79b1_85eb_ca87u64.to_le_bytes());
+    sample[0x240..0x250].copy_from_slice(&[
+        0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab,
+        0x76,
+    ]);
+    fs::write(&sample_path, &sample).unwrap();
+
+    // Grow the snapshot to 2,100 app functions (+1 lib) so `status` takes the fast path.
+    let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    c.execute(
+        "INSERT INTO xref VALUES (?1, ?2, ?3, 'data_read')",
+        [0x403004i64, 0x404040, 0x403000],
+    )
+    .unwrap();
+    {
+        let mut ins = c
+            .prepare(
+                "INSERT INTO fn VALUES (?1, 16, ?2, 0, 1, 1, ?3, 'lyse-fnhash-v1', ?3, 40, 40, 'kuna', NULL)",
+            )
+            .unwrap();
+        for i in 0..2_097i64 {
+            let va = 0x410000 + i * 16;
+            ins.execute(rusqlite::params![
+                va,
+                format!("sub_{va:x}"),
+                Sha256::digest(&va.to_le_bytes()).to_string()
+            ])
+            .unwrap();
+        }
+    }
+    drop(c);
+    let manifest_path = fx.ws_dir.join("MANIFEST");
+    let text = fs::read_to_string(&manifest_path).unwrap();
+    assert!(text.contains("app_fns=3\n"), "{text}");
+    fs::write(
+        &manifest_path,
+        text.replace("app_fns=3\n", "app_fns=2100\n"),
+    )
+    .unwrap();
+
+    let st = ok_stdout("v8 large status", &fx.run_ws(&["status"]));
+    let algo: Vec<&str> = st.lines().filter(|l| l.starts_with("algo: ")).collect();
+    assert_eq!(algo.len(), 1, "{st}");
+    assert!(algo[0].contains("0x401000[xxhash64]"), "{st}");
+    assert!(algo[0].contains("0x403000[aes-sbox]"), "{st}");
+    // Library fn 0x405000 and the string-only fn 0x402000 are never tagged.
+    assert!(!algo[0].contains("0x405000"), "{st}");
+    assert!(!algo[0].contains("0x402000"), "{st}");
+    // The fast path emits only closed `algo:` tags: no audit scan on huge snapshots.
+    assert!(!st.lines().any(|l| l.starts_with("audit_hints: ")), "{st}");
+    assert!(st.contains("app_fns=2100"), "{st}");
+    assert_no_leak("v8 large status", &st);
+    assert_out_cap("v8 large status", &st);
+}
+
 #[test]
 fn test_v5_view_inline_rodata_annotations_and_string_exclusion() {
     let fx = TestFixture::new("v5-inline-ro");

@@ -137,13 +137,14 @@ fn status_job(env: &LyseEnv, job_id: JobId) -> Result<ExitCode, CliError> {
 fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
     let snap = WorkspaceSnapshot::open(env)?;
     let triage = snap.load_triage_summary()?;
-    // Keep `status` within the G-READ 5 ms p50 gate on huge (20k-fn) snapshots;
-    // `dossier --audit`, `query consts`, and `query suspicious` still scan on demand.
+    // Keep `status` within the G-READ 5 ms p50 gate on huge (20k-fn) snapshots: above
+    // the cap only the bounded one-pass constant scan runs (`algo:` only); `dossier
+    // --audit`, `query consts`, and `query suspicious` still run the full scan on demand.
     let total_fns = snap.manifest.app_fns.saturating_add(snap.manifest.lib_fns);
     let sem = if total_fns <= SEMANTIC_SCAN_MAX_FNS {
         crate::cmds::semantics::scan_workspace(env, &snap)
     } else {
-        WorkspaceSemantics::default()
+        crate::cmds::semantics::scan_large_binary_algos(env, &snap)
     };
     let mut out = io::stdout().lock();
 
@@ -283,7 +284,7 @@ fn sibling_workspaces(ws_root: &std::path::Path, current: &str) -> (Vec<String>,
     (list, total)
 }
 
-/// Largest snapshot (app + lib functions) whose semantics `lyse status` scans.
+/// Largest snapshot (app + lib functions) whose semantics `lyse status` scans in full.
 const SEMANTIC_SCAN_MAX_FNS: u64 = 2_000;
 
 /// Most semantic `algo:` / `audit_hints:` functions surfaced in `lyse status`.

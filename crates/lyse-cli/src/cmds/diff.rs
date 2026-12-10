@@ -31,7 +31,7 @@ use lyse_proto::token::is_safe_token;
 use crate::cmds::semantics::is_cond_branch_mnemonic;
 use crate::cmds::view::{filter_nul_terminated_data_refs, read_exact_at, read_fresh_fn_file};
 use crate::cmds::{flag_value, parse_hex_va, print_verb_help, rodata};
-use crate::db::{WorkspaceSnapshot, is_canonical_handle};
+use crate::db::{FactsSchema, WorkspaceSnapshot, has, is_canonical_handle, pick};
 use crate::env::LyseEnv;
 use crate::error::CliError;
 use crate::graph::{DiffFacts, DiffFn, SegInfo};
@@ -128,6 +128,8 @@ struct Side {
     callees: HashMap<u64, Vec<u64>>,
     /// Import VA (slot or stub) to its `(key, label)`.
     imports: HashMap<u64, (String, String)>,
+    /// Sorted, disjoint `[lo, hi)` VA ranges of the mapped segments.
+    segs: Vec<(u64, u64)>,
 }
 
 impl Side {
@@ -160,12 +162,14 @@ impl Side {
                 imports.insert(va, (key.clone(), label.to_string()));
             }
         }
+        let segs = mapped_ranges(&snap);
         Ok(Self {
             snap,
             facts,
             by_va,
             callees,
             imports,
+            segs,
         })
     }
 
@@ -341,7 +345,7 @@ impl FnFingerprint {
                     }
                 }
                 for c in extract_non_addr_consts(body, FnRenderKind::Asm) {
-                    if c >= 16 {
+                    if c >= 16 && !is_mapped_addr(c, &side.segs) {
                         fp.consts.insert(c);
                     }
                 }
@@ -359,7 +363,7 @@ impl FnFingerprint {
                     fp.opcode_total += 1;
                 }
                 for c in extract_non_addr_consts(t, FnRenderKind::C) {
-                    if c >= 16 {
+                    if c >= 16 && !is_mapped_addr(c, &side.segs) {
                         fp.consts.insert(c);
                     }
                 }
@@ -840,7 +844,9 @@ impl Comparison {
             match render_pair(old, new, d.old_va, d.new_va, prefer) {
                 Some((kind, a, b)) => {
                     let room = w.left().share(MAX_CODE_DIFFS - shown);
-                    let lines = diff_lines(d, kind, &a, &b, room.lines.saturating_sub(1), old);
+                    let segs = [old.segs.as_slice(), new.segs.as_slice()];
+                    let max = room.lines.saturating_sub(1);
+                    let lines = diff_lines(d, kind, &a, &b, max, &old.id(), segs);
                     for l in lines {
                         w.line(l);
                     }
@@ -991,7 +997,7 @@ impl Comparison {
                 match render_pair(old, new, o, n, prefer) {
                     Some((kind, a, b)) => {
                         let room = w.left().lines.saturating_sub(2);
-                        for l in diff_lines(&d, kind, &a, &b, room, old) {
+                        for l in diff_lines(&d, kind, &a, &b, room, &old.id(), [&old.segs, &new.segs]) {
                             w.line(l);
                         }
                     }
@@ -1066,32 +1072,168 @@ fn render_pair(
     })
 }
 
-/// Address-insensitive form of a render line for comparison: hex runs of 4+ digits
-/// after `0x` or `_` (as in `sub_401000`, `DAT_00404040`) become `#`.
-fn normalize(line: &str) -> String {
+/// Sorted, disjoint `[lo, hi)` VA ranges of the mapped segments of `snap`. A segment
+/// spans the larger of its memory size (`seg.size`, so `.bss` counts) and file size;
+/// segments with a known permission label granting nothing (`---`, an unmapped guard
+/// such as Mach-O `__PAGEZERO`) are skipped. Empty when the facts carry no segments.
+fn mapped_ranges(snap: &WorkspaceSnapshot) -> Vec<(u64, u64)> {
+    let schema = FactsSchema::load(&snap.facts);
+    let seg = &schema.seg_cols;
+    if !has(seg, "va") {
+        return Vec::new();
+    }
+    let sql = format!(
+        "SELECT s.va, {size}, {file_size}, {perm} FROM seg s",
+        size = pick(seg, "s", &["size"], "0"),
+        file_size = pick(seg, "s", &["file_size"], "0"),
+        perm = pick(seg, "s", &["perm", "perms"], "NULL"),
+    );
+    let Ok(mut stmt) = snap.facts.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        let va = r.get::<_, Option<i64>>(0).ok().flatten().unwrap_or(0) as u64;
+        let sz = crate::db::sql_u64(r.get::<_, Option<i64>>(1).ok().flatten());
+        let fsz = crate::db::sql_u64(r.get::<_, Option<i64>>(2).ok().flatten());
+        let perm = r.get::<_, Option<String>>(3).ok().flatten();
+        Ok((va, sz.max(fsz), perm))
+    }) else {
+        return Vec::new();
+    };
+    let mut ranges: Vec<(u64, u64)> = rows
+        .filter_map(Result::ok)
+        .filter(|(_, _, perm)| {
+            perm.as_deref()
+                .is_none_or(|p| p.is_empty() || p.contains(['r', 'w', 'x']))
+        })
+        .map(|(va, size, _)| (va, va.saturating_add(size)))
+        .filter(|&(lo, hi)| lo < hi)
+        .collect();
+    merge_ranges(&mut ranges);
+    ranges
+}
+
+/// Sort `ranges` and merge overlapping or touching ones, for [`is_mapped`].
+fn merge_ranges(ranges: &mut Vec<(u64, u64)>) {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for &(lo, hi) in ranges.iter() {
+        match merged.last_mut() {
+            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+            _ => merged.push((lo, hi)),
+        }
+    }
+    *ranges = merged;
+}
+
+/// Minimum value treated as a mapped address when filtering small immediates on PIE
+/// ELF targets (`PT_LOAD[0]` starts at `va = 0`), matching the 4-hex-digit threshold.
+const MIN_MAPPED_ADDR: u64 = 0x1000;
+
+/// Whether `v` lies in one of the sorted, disjoint `[lo, hi)` ranges of `segs`.
+fn is_mapped(v: u64, segs: &[(u64, u64)]) -> bool {
+    let i = segs.partition_point(|&(lo, _)| lo <= v);
+    i > 0 && v < segs[i - 1].1
+}
+
+/// Whether `v` should be excluded as a mapped address (ignoring small immediates `< 0x1000`
+/// even when a PIE ELF maps its first `PT_LOAD` segment at `va = 0`).
+fn is_mapped_addr(v: u64, segs: &[(u64, u64)]) -> bool {
+    v >= MIN_MAPPED_ADDR && is_mapped(v, segs)
+}
+
+/// Labels whose hex suffix is always an address (`sub_401a00`, `DAT_00404040`, `dat_402000`).
+const ADDR_LABELS: &[&str] = &["sub", "DAT", "dat", "loc", "lbl", "FUN", "LAB", "PTR"];
+/// Handle prefixes whose hex digits are always a VA or a file offset.
+const ADDR_HANDLES: &[&str] = &["sym@0x", "str@0x", "sym@fo:0x", "str@fo:0x"];
+
+/// End of the hex digit run of `b` starting at `start`.
+fn hex_end(b: &[u8], start: usize) -> usize {
+    start
+        + b[start.min(b.len())..]
+            .iter()
+            .take_while(|c| c.is_ascii_hexdigit())
+            .count()
+}
+
+/// Address-insensitive form of a render line for comparison, so a relocated but identical
+/// function diffs clean while changed immediates stay visible. Masked to `#`:
+/// - a leading asm instruction address (`  0x401300:` becomes `  0x#:`);
+/// - the hex of address labels (`sub_401a00`, `DAT_00404040`, `thunk_FUN_00401000`) and of
+///   `sym@0x`/`str@0x`/`sym@fo:0x`/`str@fo:0x` handles (their `#hash12` is kept);
+/// - rip-relative displacements (`[rip + 0x2e8f]`);
+/// - any other `0x` run of 4+ hex digits, or 4+ hex digits after `_`, whose value lies
+///   inside a mapped segment of `segs`. Everything else (`0xe7037ed1a0b428db`,
+///   `0x1b873593ULL`, `local_1018`) is kept verbatim. With no `segs` every such run is
+///   masked, the address-blind fallback.
+fn normalize_with_segs(line: &str, segs: &[(u64, u64)]) -> String {
     let b = line.as_bytes();
+    let mapped = |hex: &str| {
+        segs.is_empty() || u64::from_str_radix(hex, 16).is_ok_and(|v| is_mapped_addr(v, segs))
+    };
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
+    let lead = b.iter().take_while(|&&c| c == b' ').count();
+    if b.get(lead) == Some(&b'0') && matches!(b.get(lead + 1), Some(b'x' | b'X')) {
+        let j = hex_end(b, lead + 2);
+        if j > lead + 2 && b.get(j) == Some(&b':') {
+            out.push_str(&line[..lead + 2]);
+            out.push_str("#:");
+            i = j + 1;
+        }
+    }
     while i < b.len() {
-        let prefix = if b[i] == b'0' && matches!(b.get(i + 1), Some(b'x' | b'X')) {
-            2
-        } else if b[i] == b'_' {
-            1
-        } else {
-            0
-        };
-        if prefix > 0 {
-            let start = i + prefix;
-            let mut j = start;
-            while j < b.len() && b[j].is_ascii_hexdigit() {
-                j += 1;
-            }
-            if j - start >= 4 {
-                out.push_str(&line[i..start]);
+        let c = b[i];
+        let prev_alnum = i > 0 && b[i - 1].is_ascii_alphanumeric();
+        let prev_ident = prev_alnum || (i > 0 && b[i - 1] == b'_');
+        if c == b's'
+            && !prev_ident
+            && let Some(h) = ADDR_HANDLES
+                .iter()
+                .find(|h| b[i..].starts_with(h.as_bytes()))
+        {
+            let s = i + h.len();
+            let j = hex_end(b, s);
+            if j > s {
+                out.push_str(&line[i..s]);
                 out.push('#');
                 i = j;
                 continue;
             }
+        }
+        if c == b'_' {
+            let s = i + 1;
+            let j = hex_end(b, s);
+            if j - s >= 4 && !b.get(j).is_some_and(u8::is_ascii_alphanumeric) {
+                let label_start = b[..i]
+                    .iter()
+                    .rposition(|ch| !ch.is_ascii_alphanumeric())
+                    .map_or(0, |k| k + 1);
+                if ADDR_LABELS.contains(&&line[label_start..i]) || mapped(&line[s..j]) {
+                    out.push_str("_#");
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        if c == b'0' && matches!(b.get(i + 1), Some(b'x' | b'X')) && !prev_ident {
+            let s = i + 2;
+            let j = hex_end(b, s);
+            let rip_rel = out.trim_end().strip_suffix(['+', '-']).is_some_and(|p| {
+                let t = p.trim_end();
+                t.ends_with("rip")
+                    && !t.as_bytes()[..t.len() - 3]
+                        .last()
+                        .is_some_and(|&ch| ch.is_ascii_alphanumeric() || ch == b'_')
+            });
+            out.push_str(&line[i..s]);
+            if j > s && (rip_rel || (j - s >= 4 && mapped(&line[s..j]))) {
+                out.push('#');
+            } else {
+                out.push_str(&line[s..j]);
+            }
+            i = j;
+            continue;
         }
         let ch = line[i..].chars().next().unwrap_or(' ');
         out.push(ch);
@@ -1158,14 +1300,16 @@ fn edit_script(a: &[String], b: &[String]) -> Option<Vec<Op>> {
 }
 
 /// A compact unified diff of two renders (line 1, the `// lyse gen=` header, skipped),
-/// at most `max_lines` lines including its heading.
+/// at most `max_lines` lines including its heading. `old_id` names the old workspace in
+/// the truncation hint; `[old_segs, new_segs]` are each side's mapped ranges.
 fn diff_lines(
     d: &Delta,
     kind: FnRenderKind,
     a: &str,
     b: &str,
     max_lines: usize,
-    old: &Side,
+    old_id: &str,
+    [old_segs, new_segs]: [&[(u64, u64)]; 2],
 ) -> Vec<String> {
     let flag = match kind {
         FnRenderKind::C => "--c",
@@ -1173,8 +1317,14 @@ fn diff_lines(
     };
     let la: Vec<&str> = a.lines().skip(1).collect();
     let lb: Vec<&str> = b.lines().skip(1).collect();
-    let na: Vec<String> = la.iter().map(|l| normalize(l)).collect();
-    let nb: Vec<String> = lb.iter().map(|l| normalize(l)).collect();
+    let na: Vec<String> = la
+        .iter()
+        .map(|l| normalize_with_segs(l, old_segs))
+        .collect();
+    let nb: Vec<String> = lb
+        .iter()
+        .map(|l| normalize_with_segs(l, new_segs))
+        .collect();
     let mut out = Vec::new();
     let Some(ops) = edit_script(&na, &nb) else {
         out.push(format!(
@@ -1197,7 +1347,9 @@ fn diff_lines(
         out.push("# renders identical after address normalization".to_string());
         return out;
     }
-    out.push(clip_line(semantic_summary(d, kind, &la, &lb, &ops)));
+    out.push(clip_line(semantic_summary(
+        d, kind, &la, &lb, &ops, old_segs, new_segs,
+    )));
     // Hunks: changed ops plus CONTEXT kept lines around them.
     let changed: Vec<usize> = ops
         .iter()
@@ -1256,8 +1408,7 @@ fn diff_lines(
         let rest = body.len() - cut;
         body.truncate(cut);
         body.push(format!(
-            "# {rest} more diff line(s); full: lyse diff {} --fn 0x{:x} {flag}",
-            old.id(),
+            "# {rest} more diff line(s); full: lyse diff {old_id} --fn 0x{:x} {flag}",
             d.new_va
         ));
     }
@@ -1273,7 +1424,17 @@ fn diff_lines(
 ///
 /// Emits ONLY closed keywords (`+guard`, `-guard`, `~guard`, `+call:`, `-call:`, `const:`),
 /// allowlisted safe tokens, canonical handles, and hex numbers (`0x...`) — never raw symbols.
-fn semantic_summary(d: &Delta, kind: FnRenderKind, la: &[&str], lb: &[&str], ops: &[Op]) -> String {
+/// Constants inside a side's mapped segments (`old_segs`, `new_segs`) are addresses, not
+/// immediates, and are left out of the `const:` deltas.
+fn semantic_summary(
+    d: &Delta,
+    kind: FnRenderKind,
+    la: &[&str],
+    lb: &[&str],
+    ops: &[Op],
+    old_segs: &[(u64, u64)],
+    new_segs: &[(u64, u64)],
+) -> String {
     let mut del_guards = 0usize;
     let mut add_guards = 0usize;
     let mut del_calls: BTreeSet<String> = BTreeSet::new();
@@ -1294,7 +1455,7 @@ fn semantic_summary(d: &Delta, kind: FnRenderKind, la: &[&str], lb: &[&str], ops
                     del_calls.insert(c);
                 }
                 for v in extract_non_addr_consts(line, kind) {
-                    if del_const_set.insert(v) {
+                    if !is_mapped_addr(v, old_segs) && del_const_set.insert(v) {
                         del_consts.push(v);
                     }
                 }
@@ -1308,7 +1469,7 @@ fn semantic_summary(d: &Delta, kind: FnRenderKind, la: &[&str], lb: &[&str], ops
                     add_calls.insert(c);
                 }
                 for v in extract_non_addr_consts(line, kind) {
-                    if add_const_set.insert(v) {
+                    if !is_mapped_addr(v, new_segs) && add_const_set.insert(v) {
                         add_consts.push(v);
                     }
                 }
@@ -1631,14 +1792,20 @@ pub(crate) fn write_dossier_diff<W: Write>(
             if let Some((kind, a, b)) = render_pair(&old, &new, d.old_va, d.new_va, None) {
                 let la: Vec<&str> = a.lines().skip(1).collect();
                 let lb: Vec<&str> = b.lines().skip(1).collect();
-                let na: Vec<String> = la.iter().map(|l| normalize(l)).collect();
-                let nb: Vec<String> = lb.iter().map(|l| normalize(l)).collect();
+                let na: Vec<String> = la
+                    .iter()
+                    .map(|l| normalize_with_segs(l, &old.segs))
+                    .collect();
+                let nb: Vec<String> = lb
+                    .iter()
+                    .map(|l| normalize_with_segs(l, &new.segs))
+                    .collect();
                 if let Some(ops) = edit_script(&na, &nb)
                     && ops.iter().any(|o| !matches!(o, Op::Keep(..)))
                 {
                     w.line(clip_line(format!(
                         "  {}",
-                        semantic_summary(d, kind, &la, &lb, &ops)
+                        semantic_summary(d, kind, &la, &lb, &ops, &old.segs, &new.segs)
                     )));
                 }
             }
@@ -1681,7 +1848,16 @@ pub(crate) fn write_dossier_diff<W: Write>(
         }
         if let Some((kind, a, b)) = render_pair(&old, &new, d.old_va, d.new_va, None) {
             let room = w.left().share(MAX_CODE_DIFFS - shown);
-            for l in diff_lines(d, kind, &a, &b, room.lines.saturating_sub(1), &old) {
+            let segs = [old.segs.as_slice(), new.segs.as_slice()];
+            for l in diff_lines(
+                d,
+                kind,
+                &a,
+                &b,
+                room.lines.saturating_sub(1),
+                &old.id(),
+                segs,
+            ) {
                 w.line(l);
             }
             shown += 1;
@@ -1784,13 +1960,215 @@ impl Bounded {
 mod tests {
     use super::*;
 
+    /// `.text` 0x401000..0x402000, `.rodata`+`.data`+`.bss` 0x404000..0x406000 (unsorted,
+    /// overlapping input, as [`mapped_ranges`] merges it).
+    fn segs() -> Vec<(u64, u64)> {
+        let mut r = vec![
+            (0x405000, 0x406000),
+            (0x401000, 0x402000),
+            (0x404000, 0x405000),
+        ];
+        merge_ranges(&mut r);
+        r
+    }
+
+    fn norm_all(lines: &[&str], segs: &[(u64, u64)]) -> Vec<String> {
+        lines.iter().map(|l| normalize_with_segs(l, segs)).collect()
+    }
+
+    #[test]
+    fn mapped_ranges_merge_and_lookup() {
+        let s = segs();
+        assert_eq!(s, vec![(0x401000, 0x402000), (0x404000, 0x406000)]);
+        for v in [0x401000, 0x401fff, 0x404000, 0x405fff] {
+            assert!(is_mapped(v, &s), "{v:#x}");
+        }
+        for v in [0, 0x400fff, 0x402000, 0x403000, 0x406000, u64::MAX] {
+            assert!(!is_mapped(v, &s), "{v:#x}");
+        }
+        assert!(!is_mapped(0x401000, &[]));
+    }
+
     #[test]
     fn normalize_masks_addresses_only() {
+        let s = segs();
         assert_eq!(
-            normalize("  uVar1 = sub_401a00(DAT_00404040, 0x401000, 0x10);"),
+            normalize_with_segs("  uVar1 = sub_401a00(DAT_00404040, 0x401000, 0x10);", &s),
             "  uVar1 = sub_#(DAT_#, 0x#, 0x10);"
         );
-        assert_eq!(normalize("x_y = a_b;"), "x_y = a_b;");
+        assert_eq!(normalize_with_segs("x_y = a_b;", &s), "x_y = a_b;");
+        // Asm instruction address prefix, mapped operands, and rip-relative displacements.
+        assert_eq!(
+            normalize_with_segs("  0x401300: mov edi, 0x404040", &s),
+            "  0x#: mov edi, 0x#"
+        );
+        assert_eq!(
+            normalize_with_segs("0x7fff0000: lea rdi, [rip + 0x2e8f]", &s),
+            "0x#: lea rdi, [rip + 0x#]"
+        );
+        assert_eq!(
+            normalize_with_segs("    call FUN_00401a00 ; thunk_FUN_00401b00 loc_4011f0", &s),
+            "    call FUN_# ; thunk_FUN_# loc_#"
+        );
+        // Handles: the address or file offset is masked, the content hash kept.
+        assert_eq!(
+            normalize_with_segs(
+                "puts(str@0x403000#ba7816bf8f01); sym@fo:0x1a0#0123456789ab",
+                &s
+            ),
+            "puts(str@0x##ba7816bf8f01); sym@fo:0x##0123456789ab"
+        );
+        // Other `_hex` suffixes only when mapped: `s_` string labels yes, stack slots no.
+        assert_eq!(
+            normalize_with_segs("p = s_hello_00404100; local_1018 = caseD_1000;", &s),
+            "p = s_hello_#; local_1018 = caseD_1000;"
+        );
+    }
+
+    #[test]
+    fn normalize_keeps_unmapped_immediates_verbatim() {
+        let s = segs();
+        for line in [
+            "    movabs rax, 0xc2b2ae3d27d4eb53",
+            "    movabs rax, 0xe7037ed1a0b428db",
+            "  h *= 0x9e3779b185ebca87ULL;",
+            "  k ^= 0x1b873593ULL;",
+            "  return 0xffffffffffffffff;",
+            "  x = 0x12345678901234567890;",
+        ] {
+            assert_eq!(normalize_with_segs(line, &s), line);
+        }
+        // Without segments the address-blind fallback masks every 4+ digit run.
+        assert_eq!(
+            normalize_with_segs("    movabs rax, 0xc2b2ae3d27d4eb53", &[]),
+            "    movabs rax, 0x#"
+        );
+        assert_eq!(
+            normalize_with_segs("  k ^= 0x1b873593ULL;", &[]),
+            "  k ^= 0x#ULL;"
+        );
+    }
+
+    #[test]
+    fn relocated_identical_function_diffs_clean() {
+        let old = [
+            "sub_401300:",
+            "  0x401300: push rbp",
+            "  0x401301: lea rdi, [rip + 0x2cf9]",
+            "  0x401308: mov esi, 0x404040",
+            "  0x40130d: call sub_401a00",
+            "  0x401312: movabs rax, 0xc2b2ae3d27d4eb53",
+        ];
+        let new = [
+            "sub_401340:",
+            "  0x401340: push rbp",
+            "  0x401341: lea rdi, [rip + 0x2cb9]",
+            "  0x401348: mov esi, 0x404080",
+            "  0x40134d: call sub_401a40",
+            "  0x401352: movabs rax, 0xc2b2ae3d27d4eb53",
+        ];
+        let s = segs();
+        let ops = edit_script(&norm_all(&old, &s), &norm_all(&new, &s)).unwrap();
+        assert!(ops.iter().all(|o| matches!(o, Op::Keep(..))), "{ops:?}");
+        let d = Delta {
+            old_va: 0x401300,
+            new_va: 0x401340,
+            ..Delta::default()
+        };
+        let text = |v: &[&str]| format!("// lyse gen=1\n{}\n", v.join("\n"));
+        let out = diff_lines(
+            &d,
+            FnRenderKind::Asm,
+            &text(&old),
+            &text(&new),
+            50,
+            "0123456789abcdef",
+            [&s, &s],
+        );
+        assert!(out[0].contains(": -0 +0 lines"), "{out:?}");
+        assert_eq!(out.len(), 2, "{out:?}");
+    }
+
+    #[test]
+    fn changed_unmapped_constants_are_real_hunks() {
+        let old = [
+            "  0x401300: imul rax, rcx",
+            "  0x401304: movabs rax, 0xc2b2ae3d27d4eb53",
+            "  0x40130e: rol rax, 0x1f",
+            "  0x401312: xor eax, 0x1b873593",
+            "  0x401317: ret",
+        ];
+        let new = [
+            "  0x401300: imul rax, rcx",
+            "  0x401304: movabs rax, 0xe7037ed1a0b428db",
+            "  0x40130e: rol rax, 0x1b",
+            "  0x401312: xor eax, 0x1b873593",
+            "  0x401317: ret",
+        ];
+        let s = segs();
+        let ops = edit_script(&norm_all(&old, &s), &norm_all(&new, &s)).unwrap();
+        assert_eq!(
+            ops,
+            vec![
+                Op::Keep(0, 0),
+                Op::Del(1),
+                Op::Del(2),
+                Op::Add(1),
+                Op::Add(2),
+                Op::Keep(3, 3),
+                Op::Keep(4, 4),
+            ]
+        );
+        let d = Delta {
+            old_va: 0x401300,
+            new_va: 0x401300,
+            hash_changed: true,
+            ..Delta::default()
+        };
+        let text = |v: &[&str]| format!("// lyse gen=1\n{}\n", v.join("\n"));
+        let out = diff_lines(
+            &d,
+            FnRenderKind::Asm,
+            &text(&old),
+            &text(&new),
+            50,
+            "0123456789abcdef",
+            [&s, &s],
+        );
+        assert!(out[0].contains(": -2 +2 lines"), "{out:?}");
+        assert!(
+            out[1].contains("const: 0xc2b2ae3d27d4eb53 -> 0xe7037ed1a0b428db"),
+            "{out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|l| l == "-  0x401304: movabs rax, 0xc2b2ae3d27d4eb53")
+        );
+        assert!(
+            out.iter()
+                .any(|l| l == "+  0x401304: movabs rax, 0xe7037ed1a0b428db")
+        );
+        // C renders: an unmapped 32-bit constant with a C suffix is a hunk too.
+        let (a, b) = (["  k ^= 0x1b873593ULL;"], ["  k ^= 0x1b873595ULL;"]);
+        let ops = edit_script(&norm_all(&a, &s), &norm_all(&b, &s)).unwrap();
+        assert_eq!(ops, vec![Op::Del(0), Op::Add(0)]);
+    }
+
+    #[test]
+    fn semantic_summary_skips_mapped_addresses_as_consts() {
+        let la = ["  0x401300: mov esi, 0x404040", "  0x401305: ret"];
+        let lb = [
+            "  0x401300: mov esi, 0x404080",
+            "  0x401305: nop",
+            "  0x401306: ret",
+        ];
+        let ops = vec![Op::Del(0), Op::Add(0), Op::Add(1), Op::Keep(1, 2)];
+        let d = Delta::default();
+        let s = segs();
+        let with = semantic_summary(&d, FnRenderKind::Asm, &la, &lb, &ops, &s, &s);
+        assert!(!with.contains("const"), "{with}");
+        let without = semantic_summary(&d, FnRenderKind::Asm, &la, &lb, &ops, &[], &[]);
+        assert!(without.contains("const: 0x404040 -> 0x404080"), "{without}");
     }
 
     #[test]
@@ -1845,16 +2223,14 @@ mod tests {
             "    return 0;",
             "}",
         ];
-        let na: Vec<String> = la.iter().map(|l| normalize(l)).collect();
-        let nb: Vec<String> = lb.iter().map(|l| normalize(l)).collect();
-        let ops = edit_script(&na, &nb).unwrap();
+        let ops = edit_script(&norm_all(&la, &segs()), &norm_all(&lb, &segs())).unwrap();
         let d = Delta {
             old_va: 0x401000,
             new_va: 0x401000,
             hash_changed: true,
             ..Delta::default()
         };
-        let s = semantic_summary(&d, FnRenderKind::C, &la, &lb, &ops);
+        let s = semantic_summary(&d, FnRenderKind::C, &la, &lb, &ops, &segs(), &segs());
         assert!(s.starts_with("# semantic: "), "{s}");
         assert!(s.contains("+guard"), "{s}");
         assert!(s.contains("+call: memcpy"), "{s}");
@@ -1907,5 +2283,32 @@ mod tests {
 
         assert!(a.similarity_milli(&b) >= MIN_FP_SIMILARITY_MILLI);
         assert!(a.similarity_milli(&unrelated) < MIN_FP_SIMILARITY_MILLI);
+    }
+
+    #[test]
+    fn pie_va_zero_segment_preserves_small_immediates_and_word_boundaries() {
+        let pie_segs = &[(0x0u64, 0x10_000u64)];
+        // Small immediates (< 0x1000) in semantic_summary stay visible on PIE ELF (va = 0).
+        let old = vec!["if (n > 0x40) return -1;"];
+        let new = vec!["if (n > 0x80) return -1;"];
+        let ops = vec![Op::Del(0), Op::Add(0)];
+        let d = Delta {
+            old_va: 0x1000,
+            new_va: 0x1000,
+            hash_changed: true,
+            ..Delta::default()
+        };
+        let s = semantic_summary(&d, FnRenderKind::C, &old, &new, &ops, pie_segs, pie_segs);
+        assert!(s.contains("const: 0x40 -> 0x80"), "{s}");
+
+        // `dat_<va>` is masked; `field_0x1000`, `strip + 0x10`, and zero-padded `< 0x1000`
+        // constants stay verbatim; multi-byte UTF-8 before `_<hex>` must not panic.
+        assert_eq!(
+            normalize_with_segs(
+                "x = dat_402000[i] + field_0x1000 + strip + 0x10 + 0x00ff; /* café_1234 «sub_401000» */",
+                pie_segs
+            ),
+            "x = dat_#[i] + field_0x1000 + strip + 0x10 + 0x00ff; /* café_# «sub_#» */"
+        );
     }
 }
