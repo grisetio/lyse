@@ -17,7 +17,9 @@ use lyse_proto::token::is_safe_token;
 use crate::cmds::alg_annotate::annotate_c_lines;
 use crate::cmds::rodata::{self, InlineRodataResolver};
 use crate::cmds::semantics::{self, FnSemantics, WorkspaceSemantics};
-use crate::cmds::view::{filter_nul_terminated_data_refs, read_fresh_fn_file};
+use crate::cmds::view::{
+    filter_nul_terminated_data_refs, materialize_fn_renders, need_gen, read_fresh_fn_file,
+};
 use crate::cmds::{flag_value, parse_hex_va, parse_u64_any, print_verb_help};
 use crate::db::{DataRef, FnContext, FnSort, WorkspaceSnapshot, is_canonical_handle};
 use crate::env::LyseEnv;
@@ -44,6 +46,8 @@ const MAX_ASM_SUMMARY_LINES: usize = 24;
 const MAX_CALLEE_BODY_LINES: usize = 24;
 const MAX_AUDIT_SECTION: usize = 12;
 const MAX_ENTRY_POINTS: usize = 12;
+/// Shared bound on the on-demand renders one function dossier waits for.
+const DOSSIER_WAIT_SECS: u32 = 15;
 
 /// Reserved budget for `.rodata` tables in a function dossier so code bodies do not starve them.
 const DOSSIER_RODATA_RESERVE: Budget = Budget {
@@ -147,15 +151,16 @@ fn run_fn_dossier(
     depth: u8,
     range: Option<LineRange>,
 ) -> Result<ExitCode, CliError> {
-    let snap = WorkspaceSnapshot::open(env)?;
-    let root_ctx = snap.load_fn_context(va)?.ok_or_else(|| {
-        CliError::not_found(format!(
-            "E_NOT_FOUND: function 0x{va:x} not found in facts.db"
-        ))
-    })?;
-
-    let closure = snap.expand_app_callees(&[va], depth, MAX_CLOSURE_FNS)?;
-    let callees: Vec<u64> = closure.into_iter().filter(|&v| v != va).collect();
+    let mut snap = WorkspaceSnapshot::open(env)?;
+    let mut root_ctx = load_root_ctx(&snap, va)?;
+    let mut callees = closure_callees(&snap, va, depth)?;
+    // Render missing or stale bodies first, so the semantic tags, `.rodata` tables, and
+    // `// bind:` line below all reflect the materialized C.
+    if let Some(fresh) = materialize_missing(env, &snap, va, &callees, DOSSIER_WAIT_SECS) {
+        snap = fresh;
+        root_ctx = load_root_ctx(&snap, va)?;
+        callees = closure_callees(&snap, va, depth)?;
+    }
     let resolver = InlineRodataResolver::load(env, &snap);
 
     let root_sem = semantics::scan_function(env, &snap, va);
@@ -212,8 +217,8 @@ fn run_fn_dossier(
     // Root function C + asm summary (if C unavailable or short).
     // When closure callees follow and no explicit `--lines` window is requested, cap root
     // body lines so header + root + closure + `.rodata` all appear in one Turn-0 packet.
-    let root_c = read_fresh_fn_file(&snap.ws_dir, va, FnRenderKind::C, 0).map(|(_, c)| c);
-    let root_asm = read_fresh_fn_file(&snap.ws_dir, va, FnRenderKind::Asm, 0).map(|(_, c)| c);
+    let root_c = fresh_body(&snap, va, FnRenderKind::C);
+    let root_asm = fresh_body(&snap, va, FnRenderKind::Asm);
     // `dat_<hex>` VAs named by the rendered root and closure bodies.
     let mut rendered_vas: Vec<u64> = Vec::new();
     for text in [root_c.as_deref(), root_asm.as_deref()]
@@ -312,12 +317,9 @@ fn run_fn_dossier(
                 }
             }
             doc.push(hdr);
-            let rendered = read_fresh_fn_file(&snap.ws_dir, cva, FnRenderKind::C, 0)
-                .map(|(_, body)| (body, true))
-                .or_else(|| {
-                    read_fresh_fn_file(&snap.ws_dir, cva, FnRenderKind::Asm, 0)
-                        .map(|(_, body)| (body, false))
-                });
+            let rendered = fresh_body(&snap, cva, FnRenderKind::C)
+                .map(|body| (body, true))
+                .or_else(|| fresh_body(&snap, cva, FnRenderKind::Asm).map(|body| (body, false)));
             if let Some((body, is_c)) = rendered {
                 rendered_vas.extend(rodata::dat_vas_in(&body));
                 let mut ann = resolver.annotate_content(&body);
@@ -358,6 +360,74 @@ fn run_fn_dossier(
     let mut out = io::stdout().lock();
     emit_packet_bounded(&doc, &rodata_block, range, &next_cmd, &footer, &mut out)?;
     Ok(ExitCode::Success)
+}
+
+fn load_root_ctx(snap: &WorkspaceSnapshot, va: u64) -> Result<FnContext, CliError> {
+    snap.load_fn_context(va)?.ok_or_else(|| {
+        CliError::not_found(format!(
+            "E_NOT_FOUND: function 0x{va:x} not found in facts.db"
+        ))
+    })
+}
+
+/// Internal callees of `va` up to `depth`, without `va` itself.
+fn closure_callees(snap: &WorkspaceSnapshot, va: u64, depth: u8) -> Result<Vec<u64>, CliError> {
+    let closure = snap.expand_app_callees(&[va], depth, MAX_CLOSURE_FNS)?;
+    Ok(closure.into_iter().filter(|&v| v != va).collect())
+}
+
+/// Body of the published `fn/<va>.<kind>` file when its generation is at least the
+/// `need_gen` of `va` in `facts.db` (INV-GEN-2); a stale render reads as missing.
+fn fresh_body(snap: &WorkspaceSnapshot, va: u64, kind: FnRenderKind) -> Option<String> {
+    let need = snap
+        .lookup_fn(va)
+        .ok()
+        .flatten()
+        .map_or(0, |row| need_gen(&row, kind));
+    read_fresh_fn_file(&snap.ws_dir, va, kind, need).map(|(_, body)| body)
+}
+
+/// Renders the dossier of `root` needs but no fresh file holds: root C and asm, each
+/// callee's C, and a callee's asm when its C is missing too.
+fn missing_renders(
+    snap: &WorkspaceSnapshot,
+    root: u64,
+    callees: &[u64],
+) -> Vec<(u64, FnRenderKind)> {
+    let mut out: Vec<(u64, FnRenderKind)> = Vec::new();
+    let missing = |va: u64, kind: FnRenderKind| fresh_body(snap, va, kind).is_none();
+    for kind in [FnRenderKind::C, FnRenderKind::Asm] {
+        if missing(root, kind) {
+            out.push((root, kind));
+        }
+    }
+    for &cva in callees {
+        if missing(cva, FnRenderKind::C) {
+            out.push((cva, FnRenderKind::C));
+            if missing(cva, FnRenderKind::Asm) {
+                out.push((cva, FnRenderKind::Asm));
+            }
+        }
+    }
+    out
+}
+
+/// Ask `lysed` for every render in [`missing_renders`] and wait at most `wait_secs` for
+/// all of them; the reopened snapshot when anything was dispatched. `None` when nothing
+/// is missing, no `lysed` socket exists, or `lysed` cannot render (the dossier then uses
+/// whatever fresh files are cached).
+fn materialize_missing(
+    env: &LyseEnv,
+    snap: &WorkspaceSnapshot,
+    root: u64,
+    callees: &[u64],
+    wait_secs: u32,
+) -> Option<WorkspaceSnapshot> {
+    let targets = missing_renders(snap, root, callees);
+    if targets.is_empty() || !env.daemon_sock().exists() {
+        return None;
+    }
+    materialize_fn_renders(env, snap, &targets, wait_secs).ok()
 }
 
 /// Half-open `[va, va + len)` ranges of `--data 0xVA:LEN:` specs already printed in `rodata_lines`.
@@ -749,5 +819,109 @@ mod tests {
                 .iter()
                 .any(|&(lo, hi)| 0x404140 >= lo && 0x404140 < hi)
         );
+    }
+
+    /// Workspace with app functions 0x401000 (`c_need_gen=2`, `asm_need_gen=0`) and
+    /// 0x402000 (both 0), plus a state dir without a `lysed` socket.
+    fn fresh_workspace(tag: &str) -> (std::path::PathBuf, WorkspaceSnapshot, LyseEnv) {
+        let dir = std::env::temp_dir().join(format!("lyse-dossier-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws_dir = dir.join("ws");
+        std::fs::create_dir_all(ws_dir.join("fn")).unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE fn(entry_va INTEGER PRIMARY KEY, c_need_gen INTEGER, asm_need_gen INTEGER,
+                             fn_hash_alg TEXT, fn_content_hash TEXT);
+             INSERT INTO fn VALUES (4198400, 2, 0, NULL, NULL), (4202496, 0, 0, NULL, NULL);",
+        )
+        .unwrap();
+        let slice = lyse_proto::id::SliceSha256::digest(tag.as_bytes());
+        let snap = WorkspaceSnapshot {
+            slice_sha256: slice,
+            ws_dir,
+            manifest: lyse_proto::manifest::Manifest {
+                manifest_version: lyse_proto::manifest::MANIFEST_VERSION,
+                slice_sha256: slice,
+                generation: 2,
+                claims_seq: 0,
+                tier: lyse_proto::attest::IsolationTier::MicrovmStrict,
+                app_fns: 2,
+                lib_fns: 0,
+                pseudocode_fns: 0,
+                asm_fns: 0,
+                idx_files: std::collections::BTreeMap::new(),
+            },
+            facts: conn,
+        };
+        let env = LyseEnv {
+            state_dir: dir.clone(),
+            trust_pub_path: dir.join("trust.pub"),
+            ws_override: None,
+        };
+        (dir, snap, env)
+    }
+
+    fn write_fn(snap: &WorkspaceSnapshot, va: u64, kind: &str, generation: u64) {
+        let engine = if kind == "c" { "kuna" } else { "lyse-disasm" };
+        std::fs::write(
+            snap.ws_dir.join("fn").join(format!("0x{va:x}.{kind}")),
+            format!("// lyse gen={generation} fn=0x{va:x} kind={kind} engine={engine}\nbody();\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn stale_renders_read_as_missing() {
+        let (dir, snap, _env) = fresh_workspace("fresh");
+        // `fn.c_need_gen = 2`: a gen-0 C render is stale, while gen-0 asm is fresh.
+        write_fn(&snap, 0x401000, "c", 0);
+        write_fn(&snap, 0x401000, "asm", 0);
+        assert_eq!(fresh_body(&snap, 0x401000, FnRenderKind::C), None);
+        assert!(fresh_body(&snap, 0x401000, FnRenderKind::Asm).is_some());
+        assert_eq!(
+            missing_renders(&snap, 0x401000, &[0x402000]),
+            vec![
+                (0x401000, FnRenderKind::C),
+                (0x402000, FnRenderKind::C),
+                (0x402000, FnRenderKind::Asm),
+            ]
+        );
+
+        // A render at the required generation is fresh; a callee with C needs no asm.
+        write_fn(&snap, 0x401000, "c", 2);
+        write_fn(&snap, 0x402000, "c", 0);
+        assert!(
+            fresh_body(&snap, 0x401000, FnRenderKind::C)
+                .is_some_and(|b| b.starts_with("// lyse gen=2 "))
+        );
+        assert!(missing_renders(&snap, 0x401000, &[0x402000]).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_renders_degrade_offline_without_lysed() {
+        let (dir, snap, env) = fresh_workspace("offline");
+        assert!(!missing_renders(&snap, 0x401000, &[0x402000]).is_empty());
+        // No socket: nothing is dispatched and the cached files stay in use.
+        assert!(!env.daemon_sock().exists());
+        assert!(materialize_missing(&env, &snap, 0x401000, &[0x402000], 1).is_none());
+
+        // A stale socket path nobody listens on: the request fails and the dossier
+        // degrades instead of failing.
+        std::fs::create_dir_all(env.daemon_sock().parent().unwrap()).unwrap();
+        std::fs::write(env.daemon_sock(), b"").unwrap();
+        let err = materialize_fn_renders(&env, &snap, &[(0x401000, FnRenderKind::C)], 1)
+            .err()
+            .unwrap();
+        assert_eq!(err.code, ExitCode::DaemonUnavailable);
+        assert!(materialize_missing(&env, &snap, 0x401000, &[0x402000], 1).is_none());
+
+        // Nothing missing: no request even with a socket present.
+        write_fn(&snap, 0x401000, "c", 2);
+        write_fn(&snap, 0x401000, "asm", 0);
+        write_fn(&snap, 0x402000, "c", 0);
+        assert!(missing_renders(&snap, 0x401000, &[0x402000]).is_empty());
+        assert!(materialize_missing(&env, &snap, 0x401000, &[0x402000], 1).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

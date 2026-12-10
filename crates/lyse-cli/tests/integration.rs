@@ -2775,6 +2775,140 @@ fn test_open_wait_prints_workspace_and_real_footer() {
     server.join().unwrap();
 }
 
+/// Fake `lysed` for one `open --wait` (or `--preanalyze`): accepts the open, reports
+/// `open_job` done, and, with `pre`, accepts a `Preanalyze` of exactly that slice.
+fn serve_open_job(
+    listener: UnixListener,
+    open_job: JobId,
+    pre: Option<(JobId, SliceSha256)>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 128];
+        let (n, fd) = recv_with_fd(&stream, &mut buf).unwrap();
+        drop(fd);
+        let req = DaemonRequest::decode_frame(&buf[..n], MAX_FRAME_LEN).unwrap();
+        assert!(matches!(req, DaemonRequest::Open { .. }));
+        let mut stream = stream;
+        write_frame(
+            &mut stream,
+            &DaemonResponse::JobAccepted {
+                job_id: open_job,
+                coalesced: false,
+            },
+        )
+        .unwrap();
+        let (mut s, _) = listener.accept().unwrap();
+        let req: DaemonRequest = read_frame(&mut s, MAX_FRAME_LEN).unwrap();
+        assert!(matches!(req, DaemonRequest::WaitJob { job_id, .. } if job_id == open_job));
+        write_frame(
+            &mut s,
+            &DaemonResponse::JobStatus {
+                job_id: open_job,
+                kind: JobKind::Open,
+                state: JobState::Done,
+                result_id: None,
+                error: None,
+            },
+        )
+        .unwrap();
+        if let Some((pre_job, slice)) = pre {
+            let (mut s, _) = listener.accept().unwrap();
+            let req: DaemonRequest = read_frame(&mut s, MAX_FRAME_LEN).unwrap();
+            assert!(
+                matches!(req, DaemonRequest::Preanalyze { slice_sha256, wait: false, .. } if slice_sha256 == slice),
+                "{req:?}"
+            );
+            write_frame(
+                &mut s,
+                &DaemonResponse::JobAccepted {
+                    job_id: pre_job,
+                    coalesced: false,
+                },
+            )
+            .unwrap();
+        }
+    })
+}
+
+/// `LYSE_WS` pinned to v1 must not hijack `open v2`: the opened slice's workspace is
+/// printed and preanalyzed, followed by one `prev_ws=` line pointing back at v1 (or at
+/// the newest sibling when nothing is pinned). The target path never reaches stdout.
+#[test]
+fn test_open_resolves_opened_slice_despite_pinned_ws() {
+    let fx = TestFixture::new("open-pinned-ws");
+    let (v1, _) = make_sibling_ws(&fx);
+    let v1_16 = v1.to_string()[..16].to_string();
+    let v2_16 = fx.slice_sha256.to_string()[..16].to_string();
+    let sample_file = fx.root.join("secret-target-v2.bin");
+    fs::write(&sample_file, b"thin-sample-bytes-v2").unwrap();
+    let sock_path = fx.state_dir.join("run").join("lysed.sock");
+
+    let open_job = JobId::from_parts(1_765_600_000_000, [0x41u8; 10]).unwrap();
+    let pre_job = JobId::from_parts(1_765_600_000_001, [0x42u8; 10]).unwrap();
+    let wait_job = JobId::from_parts(1_765_600_000_002, [0x43u8; 10]).unwrap();
+    let jobs = Connection::open(fx.state_dir.join("pub").join("jobs.db")).unwrap();
+    for (job, key) in [(open_job, "jk-pin-1"), (wait_job, "jk-pin-2")] {
+        jobs.execute(
+            "INSERT INTO job VALUES (?1, ?2, 'open', ?3, 'done', NULL, 1, 2)",
+            rusqlite::params![job.to_string(), key, fx.slice_sha256.to_string()],
+        )
+        .unwrap();
+    }
+    drop(jobs);
+
+    // `--preanalyze` with LYSE_WS pinned to v1: v2 is resolved and preanalyzed.
+    let server = serve_open_job(
+        UnixListener::bind(&sock_path).unwrap(),
+        open_job,
+        Some((pre_job, fx.slice_sha256)),
+    );
+    let out = fx
+        .cmd()
+        .env("LYSE_WS", &v1_16)
+        .args(["open", sample_file.to_str().unwrap(), "--preanalyze"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    let text = ok_stdout("open --preanalyze (LYSE_WS=v1)", &out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], open_job.to_string(), "{text}");
+    assert_eq!(lines[1], format!("workspace={}", fx.slice_sha256), "{text}");
+    assert_eq!(
+        lines[2],
+        format!("prev_ws={v1_16}; diff: lyse diff {v1_16} {v2_16} | inspect new: --ws {v2_16}"),
+        "{text}"
+    );
+    assert_eq!(lines[3], format!("preanalyze={pre_job}"), "{text}");
+    assert!(lines[4].starts_with("# lyse gen=42"), "{text}");
+    assert_eq!(lines.len(), 5, "{text}");
+    assert!(
+        !text.contains("secret-target") && !text.contains(".bin"),
+        "{text}"
+    );
+    assert!(!text.contains(&format!("workspace={v1}")), "{text}");
+
+    // `--wait` with nothing pinned: the newest sibling is named instead.
+    fs::remove_file(&sock_path).unwrap();
+    let server = serve_open_job(UnixListener::bind(&sock_path).unwrap(), wait_job, None);
+    let out = fx
+        .cmd()
+        .args(["open", sample_file.to_str().unwrap(), "--wait"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    let text = ok_stdout("open --wait (sibling)", &out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[1], format!("workspace={}", fx.slice_sha256), "{text}");
+    assert_eq!(
+        lines[2],
+        format!("prev_ws={v1_16}; diff: lyse diff {v1_16} {v2_16}"),
+        "{text}"
+    );
+    assert!(lines[3].starts_with("# lyse gen=42"), "{text}");
+    assert!(!text.contains("secret-target"), "{text}");
+}
+
 #[test]
 fn test_review_r1_s3_s4_s5_regressions() {
     let fx = TestFixture::new("review-r1-regressions");
@@ -4148,7 +4282,19 @@ fn test_v8_diff_zero_arg_resolves_sole_sibling() {
             "{args:?}: {err}"
         );
         assert!(!err.contains("libfoo"), "{err}");
+        assert!(
+            err.lines()
+                .nth(1)
+                .is_some_and(|l| l.starts_with("# hint: ")),
+            "{err}"
+        );
     }
+    // The same workspace on both sides: a one-line recovery hint follows.
+    let out = fx.run_ws(&["diff", &cur16, &cur16]);
+    assert_eq!(exit_code(&out), 2, "{}", stdout_of(&out));
+    let err = stderr_of(&out);
+    assert!(err.contains("both sides name the same workspace"), "{err}");
+    assert!(err.contains("\n# hint: "), "{err}");
 
     // Exactly one sibling: auto-selected, noted before the summary header.
     let (old_slice, old_dir) = make_sibling_ws(&fx);
@@ -4164,7 +4310,9 @@ fn test_v8_diff_zero_arg_resolves_sole_sibling() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(
         lines[0],
-        format!("# auto-selected sole sibling workspace {old16} as ws_old"),
+        format!(
+            "# auto-selected sole sibling workspace {old16} as ws_old -> ws_new={cur16}; reverse: lyse diff {cur16} {old16}"
+        ),
         "{text}"
     );
     assert!(
@@ -5705,6 +5853,66 @@ void calc(void) {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// `lyse status` lists active claims with a signed `pass` check as hex VAs and closed
+/// labels only; retracted, contradicted, unsigned, or failing ones are left out, and a
+/// workspace whose manifest records no claims never opens `claims.db`.
+#[test]
+fn test_status_lists_verified_claims_only() {
+    let fx = TestFixture::new("status-verified-claims");
+    let slice = fx.slice_sha256.to_string();
+    let c = Connection::open(fx.state_dir.join("trust-pub").join("claims.db")).unwrap();
+    for (id, va, kind, retracted, contradicted) in [
+        ("cl-v-impl", 0x401300i64, "impl", 0, 0),
+        ("cl-v-retr", 0x402000, "sig", 1, 0),
+        ("cl-v-contra", 0x402100, "name", 0, 1),
+        ("cl-v-unsigned", 0x402200, "type", 0, 0),
+    ] {
+        c.execute(
+            "INSERT INTO claim VALUES (?1, ?2, '-', ?2, ?3, ?4, 1, 'secret_claim_text', 'Verified', ?5, ?6, ?1, NULL, NULL, 0, NULL, 20)",
+            rusqlite::params![id, &slice, va, kind, contradicted, retracted],
+        )
+        .unwrap();
+        let (payload, sig): (Option<&[u8]>, Option<&[u8]>) = if id == "cl-v-unsigned" {
+            (None, None)
+        } else {
+            (Some(&b"payload"[..]), Some(&b"sig"[..]))
+        };
+        c.execute(
+            "INSERT INTO \"check\" VALUES (?1, ?2, ?3, 'pass', ?4, ?5, 'microvm-strict', 'lyse-fnhash-v1', NULL, 0, NULL, NULL, NULL, 21)",
+            rusqlite::params![format!("att-{id}"), id, id.as_bytes(), payload, sig],
+        )
+        .unwrap();
+    }
+    drop(c);
+
+    let st = ok_stdout("status", &fx.run_ws(&["status"]));
+    let line = st
+        .lines()
+        .find(|l| l.starts_with("verified_claims("))
+        .unwrap_or_else(|| panic!("no verified_claims line:\n{st}"));
+    assert_eq!(
+        line, "verified_claims(2): 0x401000[name:pass] 0x401300[impl:pass]",
+        "{st}"
+    );
+    assert!(
+        !st.contains("secret_claim_text") && !st.contains("decode_frame"),
+        "{st}"
+    );
+    assert_no_leak("status verified_claims", &st);
+    assert_out_cap("status verified_claims", &st);
+
+    // `claims_seq=0`: no line (and `claims.db` is not consulted).
+    let manifest = fs::read_to_string(fx.ws_dir.join("MANIFEST")).unwrap();
+    assert!(manifest.contains("claims_seq=5"), "{manifest}");
+    fs::write(
+        fx.ws_dir.join("MANIFEST"),
+        manifest.replace("claims_seq=5", "claims_seq=0"),
+    )
+    .unwrap();
+    let st = ok_stdout("status (claims_seq=0)", &fx.run_ws(&["status"]));
+    assert!(!st.contains("verified_claims"), "{st}");
+}
+
 #[test]
 fn test_status_tips_advertise_calc_and_omit_empty_audit_hints() {
     let fx = TestFixture::new("clean-audit");
@@ -5723,10 +5931,9 @@ fn test_status_tips_advertise_calc_and_omit_empty_audit_hints() {
     );
     // `--data` is advertised on both `claim impl` and `calc`, still in three lines.
     assert!(
-        tips.iter().any(
-            |l| l.contains("claim impl 0xVA --src - [--data 0xVA:BYTES[:u32]]")
-                && l.contains("out_u64(v);}' [--data 0xVA:BYTES[:u32]]")
-        ),
+        tips.iter().any(|l| l
+            .contains("claim impl 0xVA '<C>' [--data 0xVA:LEN[:u32]] --check equiv")
+            && l.contains("out_u64(v);}' [--data 0xVA:LEN[:u32]]")),
         "{st}"
     );
     assert_no_leak("clean status", &st);

@@ -61,7 +61,7 @@ use crate::error::CliError;
 
 const USAGE: &str = "\
 usage: lyse calc '<c17 source>' | lyse calc --src -   (stdin, max 32 KiB)
-                 [--data [name=]0xVA:BYTES[:u8|u16|u32|u64|u16be|u32be|u64be]]... [--ws <id>]
+                 [--data [name=]0xVA:LEN[:u8|u16|u32|u64|u16be|u32be|u64be]]... [--ws <id>]
   Compiles and runs pure freestanding C17 in a sandbox; stdout is hex only.
   Define void calc(void) and print with out_hex(const void *buf, size_t len)
   (lowercase hex + newline) or out_u64(uint64_t v) (0x<16 hex> + newline), or
@@ -69,9 +69,9 @@ usage: lyse calc '<c17 source>' | lyse calc --src -   (stdin, max 32 KiB)
   Provided: stdint.h stddef.h stdbool.h limits.h, memcpy memset memmove memcmp strlen,
   and Ghidra intrinsics CONCATxy ZEXTxy SEXTxy SUBxy CARRYn SCARRYn SBORROWn.
   Helpers: rotl32 rotr32 rotl64 rotr64 bswap16/32/64 modinv32/64 (odd a, else 0) inv_sbox(sbox,inv).
-  --data binds target bytes (rodata, initialized data, or non-function code; BYTES is a
-  decimal byte count, default type u8, little-endian unless *be) as
-  const uintN_t <name>[BYTES/width] plus const size_t <name>_len = BYTES/width
+  --data binds target bytes (rodata, initialized data, or non-function code; LEN is a
+  decimal byte count, e.g. 0x402000:256:u8; default type u8, little-endian unless *be) as
+  const uintN_t <name>[LEN/width] plus const size_t <name>_len = LEN/width
   (default name dat_<va>); at most 16 bindings, 16384 B each, 65536 B total.
   Only --data opens the workspace.
   No libc, I/O, extern, asm, attributes, or main; 2 s limit; output max 4096 B / 200 lines.
@@ -80,7 +80,11 @@ usage: lyse calc '<c17 source>' | lyse calc --src -   (stdin, max 32 KiB)
 
 /// Flag summary printed after a parse error (one line).
 const FLAGS_HINT: &str =
-    "'<c17 source>' | --src -  [--data [name=]0xVA:BYTES[:u8|u16|u32|u64|u16be|u32be|u64be]]...";
+    "'<c17 source>' | --src -  [--data [name=]0xVA:LEN[:u8|u16|u32|u64|u16be|u32be|u64be]]...";
+
+/// One-line recovery example for a bad `--data` spec (LEN is a byte count).
+const DATA_HINT: &str =
+    "# hint: lyse calc --data 0x402000:256:u32 'void calc(void){ out_u64(dat_402000[0]); }'";
 
 /// Largest accepted candidate source (inline or stdin).
 pub const MAX_SOURCE_BYTES: usize = 32 * 1024;
@@ -837,7 +841,7 @@ pub fn execute(
         (None, true) => read_stdin_source()?,
         (Some(_), true) => {
             return Err(CliError::usage(
-                "E_INVALID_REQUEST: give the source inline or with --src -, not both",
+                "E_INVALID_REQUEST: give the source inline or with --src -, not both\n# hint: lyse calc 'void calc(void){ out_u64(1); }'  or  lyse calc --src - < calc.c",
             ));
         }
         (None, false) => {
@@ -848,7 +852,8 @@ pub fn execute(
     };
 
     // Specs and the lexical gate are checked before any workspace is opened.
-    data_bind::parse_data_specs(&data_specs)?;
+    data_bind::parse_data_specs(&data_specs)
+        .map_err(|e| data_bind::with_data_hint(e, DATA_HINT))?;
     gate(&source)?;
     let bindings = if data_specs.is_empty() {
         Vec::new()

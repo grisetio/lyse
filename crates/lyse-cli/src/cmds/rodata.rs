@@ -202,6 +202,90 @@ pub fn crypto_tags(bytes: &[u8]) -> Vec<Tag> {
     out
 }
 
+/// Closed tag of a 256-byte table holding every byte value exactly once (a bijective
+/// substitution box) that no standard constant above names.
+const SBOX_256: Tag = Tag {
+    label: "sbox-256",
+    width: 1,
+    endian: Endian::Le,
+};
+
+/// `true` when `b` is 256 bytes holding every value `0..=255` once.
+fn is_byte_permutation(b: &[u8]) -> bool {
+    if b.len() != 256 {
+        return false;
+    }
+    let mut seen = [false; 256];
+    for &x in b {
+        let slot = &mut seen[usize::from(x)];
+        if *slot {
+            return false;
+        }
+        *slot = true;
+    }
+    true
+}
+
+/// Suggested `--data` length and closed tags for the `bytes` a binding at a table start
+/// may cover (at most [`DATA_BIND_MAX_BYTES`]). A leading 256-byte permutation is tagged
+/// `sbox-256` (unless a standard S-box tag already names it), and the length snaps to
+/// 256 when only zero padding follows it. Only the length and closed labels leave here.
+pub fn bind_shape(bytes: &[u8]) -> (u64, Vec<Tag>) {
+    let mut len = bytes.len();
+    let sbox = bytes.len() >= 256 && is_byte_permutation(&bytes[..256]);
+    if sbox && bytes[256..].iter().all(|&b| b == 0) {
+        len = 256;
+    }
+    let mut tags = crypto_tags(&bytes[..len]);
+    if sbox
+        && !tags
+            .iter()
+            .any(|t| t.label.starts_with("aes-") && t.width == 1)
+    {
+        tags.push(SBOX_256);
+    }
+    (len as u64, tags)
+}
+
+/// `a`, then every tag of `b` whose label `a` lacks.
+fn merge_tags(mut a: Vec<Tag>, b: &[Tag]) -> Vec<Tag> {
+    for t in b {
+        if !a.iter().any(|x| x.label == t.label) {
+            a.push(*t);
+        }
+    }
+    a
+}
+
+/// `--data` length and closed tags for data reference `d` at `file_off`: up to
+/// [`WorkspaceSnapshot::bind_extent`] (which spans unreferenced `str` rows but stops at
+/// referenced objects and `sym`/`imp` name bytes), the next start in `starts` inside the
+/// same segment, and [`DATA_BIND_MAX_BYTES`], then shaped by [`bind_shape`]. The bytes
+/// read past [`WorkspaceSnapshot::data_extent`] only feed the length and closed labels,
+/// never output (INV-RED-7). `None` when empty or unreadable.
+fn bind_for_ref(
+    snap: &WorkspaceSnapshot,
+    schema: &FactsSchema,
+    sample: &File,
+    d: &DataRef,
+    file_off: u64,
+    starts: &BTreeSet<u64>,
+) -> Option<(u64, Vec<Tag>)> {
+    let mut extent = snap.bind_extent(schema, d.va, file_off, d.max_avail);
+    if let Some(&next) = starts.range(d.va.saturating_add(1)..).next()
+        && next - d.va < d.max_avail
+    {
+        extent = extent.min(next - d.va);
+    }
+    let extent = extent.min(DATA_BIND_MAX_BYTES);
+    if extent == 0 {
+        return None;
+    }
+    let mut raw = vec![0u8; usize::try_from(extent).ok()?];
+    read_exact_at(sample, &mut raw, file_off).ok()?;
+    Some(bind_shape(&raw))
+}
+
 fn tag_list(tags: &[Tag]) -> String {
     tags.iter().map(|t| t.label).collect::<Vec<_>>().join(",")
 }
@@ -403,7 +487,10 @@ pub fn table_digests(
 /// `--rodata`: one atomic group per read-only data reference, within `budget`.
 ///
 /// A table that does not fit whole falls back to a 32-byte hex line plus the
-/// `lyse mem` command that shows the rest.
+/// `lyse mem` command that shows the rest. Printed bytes stop at
+/// [`WorkspaceSnapshot::data_extent`]; `--data` hints use the longer binding extent of
+/// [`bind_for_ref`], and a whole table whose binding length or tags differ from its
+/// preview gets one `// bind:` line (spec and closed tags only).
 pub fn previews(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -413,6 +500,9 @@ pub fn previews(
     if ctx.data_refs.is_empty() {
         return Vec::new();
     }
+    let schema = FactsSchema::load(&snap.facts);
+    let sample = File::open(env.sample_path(&snap.slice_sha256)).ok();
+    let ref_vas: BTreeSet<u64> = ctx.data_refs.iter().map(|d| d.va).collect();
     let mut out: Vec<Vec<String>> = Vec::new();
     let mut used = Budget { lines: 0, bytes: 0 };
     let tables = read_tables(env, snap, ctx.data_refs.iter().take(MAX_RODATA_REFS));
@@ -426,7 +516,24 @@ pub fn previews(
         let room = budget.saturating_sub(used).saturating_sub(reserve);
         let group = match raw {
             Some(raw) => {
-                let full = render_table(d.va, &raw, extent);
+                let preview_tags = crypto_tags(&raw);
+                let bind = sample
+                    .as_ref()
+                    .and_then(|f| bind_for_ref(snap, &schema, f, d, d.file_off, &ref_vas));
+                let (bind_len, tags) = match bind {
+                    Some((len, bind_tags)) => (len, merge_tags(preview_tags.clone(), &bind_tags)),
+                    None => (extent.clamp(1, DATA_BIND_MAX_BYTES), preview_tags.clone()),
+                };
+                let bl = bind_layout(bind_len, &tags);
+                let mut full = render_table(d.va, &raw, extent);
+                if bind_len != extent || tags.len() != preview_tags.len() {
+                    let mut line =
+                        format!("// bind: --data 0x{:x}:{bind_len}:{}", d.va, bl.bind_ty);
+                    if !tags.is_empty() {
+                        line.push_str(&format!(" # 0x{:x}={}", d.va, tag_list(&tags)));
+                    }
+                    full.push(line);
+                }
                 let cost = Budget::of_lines(&full);
                 if cost.lines <= room.lines && cost.bytes < room.bytes {
                     full
@@ -437,14 +544,11 @@ pub fn previews(
                     } else {
                         String::new()
                     };
-                    let tags = crypto_tags(&raw);
                     let tag_suffix = if tags.is_empty() {
                         String::new()
                     } else {
                         format!(" [{}]", tag_list(&tags))
                     };
-                    let bind_len = extent.clamp(1, DATA_BIND_MAX_BYTES);
-                    let bl = bind_layout(bind_len, &tags);
                     let line = format!(
                         "// rodata 0x{:x} ({k}B{more}): {}{tag_suffix} (rest: lyse mem 0x{:x} {} {} | bind: --data 0x{:x}:{}:{})",
                         d.va,
@@ -758,9 +862,11 @@ impl InlineRodataResolver {
     ///
     /// An extra VA is resolved like a data reference: it must lie in an immutable
     /// read-only segment, pass the fail-closed [`Self::bindable_off`] checks, and not
-    /// start a C string. `data_refs` extents stop at `snap.data_extent` and at the next
-    /// `data_refs` VA in the same segment (so scalar byte accesses like `dat_402011`
-    /// inside an already-referenced 16-byte object never clamp it down to 1 byte).
+    /// start a C string. `data_refs` extents stop at `snap.bind_extent` (which spans
+    /// unreferenced `str` rows inside binary tables), at [`DATA_BIND_MAX_BYTES`], and at the
+    /// next `data_refs` VA in the same segment (so scalar byte accesses like `dat_402011`
+    /// inside an already-referenced 16-byte object never clamp it down to 1 byte); a
+    /// leading 256-byte permutation followed by zero padding snaps to 256 bytes.
     /// Emits only `--data 0xVA:LEN:TY` specs and closed `# 0xVA=tag` labels, never
     /// target bytes, within [`COMPACT_BIND_MAX_LEN`] bytes.
     pub fn compact_bind_line_for_vas(
@@ -779,22 +885,20 @@ impl InlineRodataResolver {
         let mut tags: Vec<String> = Vec::new();
         let mut covered: Vec<(u64, u64)> = Vec::new();
 
-        let resolve_entry = |d: &DataRef, extent: u64| -> Option<(String, Option<String>)> {
-            if !(1..=DATA_BIND_MAX_BYTES).contains(&extent) {
-                return None;
-            }
-            let file_off = self.bindable_off(d, extent)?;
-            if self.starts_in_c_string(d, file_off) {
-                return None;
-            }
-            let mut raw = vec![0u8; extent as usize];
-            read_exact_at(sample, &mut raw, file_off).ok()?;
-            let t = crypto_tags(&raw);
-            let bl = bind_layout(extent, &t);
-            let spec = format!("--data 0x{:x}:{extent}:{}", d.va, bl.bind_ty);
-            let tag = (!t.is_empty()).then(|| format!("0x{:x}={}", d.va, tag_list(&t)));
-            Some((spec, tag))
-        };
+        // The binding at `d` stops at its `bind_extent` and the next of `starts`; it must
+        // then pass the fail-closed `--data` checks. Returns `(spec, tag, len)`.
+        let resolve_entry =
+            |d: &DataRef, starts: &BTreeSet<u64>| -> Option<(String, Option<String>, u64)> {
+                let file_off = self.bindable_off(d, 1)?;
+                let (len, t) = bind_for_ref(snap, &schema, sample, d, file_off, starts)?;
+                if self.bindable_off(d, len)? != file_off || self.starts_in_c_string(d, file_off) {
+                    return None;
+                }
+                let bl = bind_layout(len, &t);
+                let spec = format!("--data 0x{:x}:{len}:{}", d.va, bl.bind_ty);
+                let tag = (!t.is_empty()).then(|| format!("0x{:x}={}", d.va, tag_list(&t)));
+                Some((spec, tag, len))
+            };
 
         // Coalesce element-by-element accesses (`dat_402010`, `dat_402011`, ...) into one
         // start VA: only a gap of >= 8 bytes begins a separate candidate table, and an
@@ -833,18 +937,12 @@ impl InlineRodataResolver {
             if specs.len() == COMPACT_BIND_MAX_REFS {
                 break;
             }
-            let mut extent = snap.data_extent(&schema, d.va, d.file_off, d.max_avail);
-            if let Some(&next) = ref_vas.range(d.va.saturating_add(1)..).next()
-                && next - d.va < d.max_avail
-            {
-                extent = extent.min(next - d.va);
-            }
-            if let Some((spec, tag)) = resolve_entry(d, extent) {
+            if let Some((spec, tag, len)) = resolve_entry(d, &ref_vas) {
                 specs.push(spec);
                 if let Some(t) = tag {
                     tags.push(t);
                 }
-                if let Some(end) = d.va.checked_add(extent) {
+                if let Some(end) = d.va.checked_add(len) {
                     covered.push((d.va, end));
                 }
             }
@@ -861,18 +959,12 @@ impl InlineRodataResolver {
             let Some(d) = self.data_ref_at(va) else {
                 continue;
             };
-            let mut extent = snap.data_extent(&schema, d.va, d.file_off, d.max_avail);
-            if let Some(&next) = all_starts.range(d.va.saturating_add(1)..).next()
-                && next - d.va < d.max_avail
-            {
-                extent = extent.min(next - d.va);
-            }
-            if let Some((spec, tag)) = resolve_entry(&d, extent) {
+            if let Some((spec, tag, len)) = resolve_entry(&d, &all_starts) {
                 specs.push(spec);
                 if let Some(t) = tag {
                     tags.push(t);
                 }
-                if let Some(end) = d.va.checked_add(extent) {
+                if let Some(end) = d.va.checked_add(len) {
                     covered.push((d.va, end));
                 }
             }
@@ -1709,9 +1801,11 @@ mod tests {
             Some("// bind: --data 0x404040:256:u8 # 0x404040=aes-sbox".to_string())
         );
         // An unbindable C-string VA fewer than 8 bytes before a table must not suppress it.
+        // The binding runs past the unreferenced printable run at 0x40403f up to the
+        // referenced S-box at 0x404040.
         assert_eq!(
             resolver.compact_bind_line_for_vas(&snap, &[], &[0x40400c, 0x404010]),
-            Some("// bind: --data 0x404010:47:u8".to_string())
+            Some("// bind: --data 0x404010:48:u8".to_string())
         );
 
         // Fails closed without the sample file.
@@ -1753,5 +1847,218 @@ mod tests {
         let line = format_bind_line(&specs[..1], &tags[1..2]).unwrap();
         assert!(!line.contains('#'), "{line}");
         assert_eq!(format_bind_line(&[], &[]), None);
+    }
+
+    /// A bijective 256-byte S-box whose only `L`,`E`,`A`,`K` bytes sit at `+87..+91`.
+    fn sbox_with_printable_run() -> Vec<u8> {
+        let mut sbox: Vec<u8> = (0..=255u8)
+            .map(|i| i.wrapping_mul(167).wrapping_add(13))
+            .collect();
+        for (k, &b) in b"LEAK".iter().enumerate() {
+            let at = sbox.iter().position(|&x| x == b).unwrap();
+            sbox.swap(at, 87 + k);
+        }
+        assert!(is_byte_permutation(&sbox));
+        sbox
+    }
+
+    /// Workspace with a 1 KiB `rodata` segment at 0x402000 (file offset 0): `sbox` at
+    /// 0x402020, zero padding after it, plus the extra `facts` rows of `sql`.
+    fn sbox_workspace(
+        tag: &str,
+        sample: &[u8],
+        sql: &str,
+    ) -> (std::path::PathBuf, WorkspaceSnapshot, LyseEnv) {
+        let dir = std::env::temp_dir().join(format!("lyse-rodata-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let samples_dir = dir.join("samples");
+        let ws_dir = dir.join("ws");
+        std::fs::create_dir_all(&samples_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let slice = lyse_proto::id::SliceSha256::digest(sample);
+        std::fs::write(samples_dir.join(slice.to_string()), sample).unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE seg(va INTEGER, size INTEGER, file_off INTEGER, file_size INTEGER, perm TEXT, kind TEXT);
+             CREATE TABLE str(va INTEGER PRIMARY KEY, file_off INTEGER, byte_len INTEGER, blob_rel TEXT);
+             CREATE TABLE imp(slot_va INTEGER PRIMARY KEY, stub_va INTEGER, file_off INTEGER, byte_len INTEGER);
+             CREATE TABLE sym(handle TEXT PRIMARY KEY, va INTEGER, file_off INTEGER, byte_len INTEGER);
+             CREATE TABLE xref(fn_va INTEGER, to_va INTEGER);
+             INSERT INTO seg VALUES (4202496, 1024, 0, 1024, 'r--', 'rodata');",
+        )
+        .unwrap();
+        conn.execute_batch(sql).unwrap();
+        let snap = WorkspaceSnapshot {
+            slice_sha256: slice,
+            ws_dir,
+            manifest: lyse_proto::manifest::Manifest {
+                manifest_version: lyse_proto::manifest::MANIFEST_VERSION,
+                slice_sha256: slice,
+                generation: 1,
+                claims_seq: 0,
+                tier: lyse_proto::attest::IsolationTier::MicrovmStrict,
+                app_fns: 1,
+                lib_fns: 0,
+                pseudocode_fns: 0,
+                asm_fns: 0,
+                idx_files: std::collections::BTreeMap::new(),
+            },
+            facts: conn,
+        };
+        let env = LyseEnv {
+            state_dir: dir.clone(),
+            trust_pub_path: dir.join("trust.pub"),
+            ws_override: None,
+        };
+        (dir, snap, env)
+    }
+
+    fn sbox_ref() -> DataRef {
+        DataRef {
+            va: 0x402020,
+            perm: "r--".to_string(),
+            file_off: 0x20,
+            max_avail: 0x3e0,
+            str_byte_len: None,
+        }
+    }
+
+    #[test]
+    fn sbox_binding_spans_unreferenced_string_without_printing_its_bytes() {
+        let sbox = sbox_with_printable_run();
+        let mut raw = vec![0u8; 0x400];
+        raw[0x20..0x120].copy_from_slice(&sbox);
+        // T0's blind scan indexed `LEAK` (+87) as a `str` row; only the S-box is referenced.
+        let (dir, snap, env) = sbox_workspace(
+            "sbox",
+            &raw,
+            "INSERT INTO str VALUES (4202615, 119, 4, NULL);
+             INSERT INTO xref VALUES (4198400, 4202528);",
+        );
+        let schema = FactsSchema::load(&snap.facts);
+        let d = sbox_ref();
+        assert_eq!(snap.data_extent(&schema, d.va, d.file_off, d.max_avail), 87);
+        assert_eq!(
+            snap.bind_extent(&schema, d.va, d.file_off, d.max_avail),
+            0x3e0
+        );
+        let ctx = FnContext {
+            data_refs: vec![d],
+            ..FnContext::default()
+        };
+        let leaked = |text: &str| {
+            text.contains("0x4c,0x45") || text.contains("4c45414b") || text.contains("LEAK")
+        };
+
+        // Whole preview: 87 bytes, then the 256-byte binding with its closed tag.
+        let groups = previews(&env, &snap, &ctx, Budget::FULL);
+        assert_eq!(groups.len(), 1);
+        let text = groups[0].join("\n");
+        assert!(
+            groups[0][0].starts_with("// rodata 0x402020 (87B) u8[87] = {"),
+            "{text}"
+        );
+        assert_eq!(
+            groups[0].last().unwrap(),
+            "// bind: --data 0x402020:256:u8 # 0x402020=sbox-256"
+        );
+        assert!(!leaked(&text), "{text}");
+
+        // Fallback line: 32 preview bytes, binding past the string handle.
+        let groups = previews(
+            &env,
+            &snap,
+            &ctx,
+            Budget {
+                lines: 2,
+                bytes: 512,
+            },
+        );
+        let line = &groups[0][0];
+        assert!(
+            line.starts_with("// rodata 0x402020 (32B of 87B): "),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(
+                " [sbox-256] (rest: lyse mem 0x402020 256 --u8 | bind: --data 0x402020:256:u8)"
+            ),
+            "{line}"
+        );
+        assert!(!leaked(line), "{line}");
+
+        // Compact `// bind:` line of `view`/`dossier`.
+        let resolver = InlineRodataResolver::load(&env, &snap);
+        let line = resolver
+            .compact_bind_line_for_vas(&snap, &ctx.data_refs, &[])
+            .unwrap();
+        assert_eq!(line, "// bind: --data 0x402020:256:u8 # 0x402020=sbox-256");
+        assert_eq!(
+            resolver.compact_bind_line_for_vas(&snap, &[], &[0x402020]),
+            Some(line)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sbox_binding_stops_at_a_referenced_string_after_the_table() {
+        let sbox = sbox_with_printable_run();
+        let mut raw = vec![0u8; 0x400];
+        raw[0x20..0x120].copy_from_slice(&sbox);
+        raw[0x120..0x128].copy_from_slice(b"SECRET!\0");
+        let (dir, snap, env) = sbox_workspace(
+            "sbox-ref-str",
+            &raw,
+            "INSERT INTO str VALUES (4202784, 288, 8, NULL);
+             INSERT INTO xref VALUES (4198400, 4202528), (4198400, 4202784);",
+        );
+        let schema = FactsSchema::load(&snap.facts);
+        let d = sbox_ref();
+        assert_eq!(
+            snap.bind_extent(&schema, d.va, d.file_off, d.max_avail),
+            256
+        );
+        let ctx = FnContext {
+            data_refs: vec![d],
+            ..FnContext::default()
+        };
+        let line = InlineRodataResolver::load(&env, &snap)
+            .compact_bind_line_for_vas(&snap, &ctx.data_refs, &[])
+            .unwrap();
+        assert_eq!(line, "// bind: --data 0x402020:256:u8 # 0x402020=sbox-256");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_shape_snaps_zero_padded_sboxes_only() {
+        let sbox = sbox_with_printable_run();
+        let label = |tags: &[Tag]| tags.iter().map(|t| t.label).collect::<Vec<_>>();
+        // Exactly 256 bytes.
+        let (len, tags) = bind_shape(&sbox);
+        assert_eq!((len, label(&tags)), (256, vec!["sbox-256"]));
+        // Zero padding after the table snaps to 256.
+        let mut padded = sbox.clone();
+        padded.resize(992, 0);
+        let (len, tags) = bind_shape(&padded);
+        assert_eq!((len, label(&tags)), (256, vec!["sbox-256"]));
+        // Non-zero data after byte 256 keeps the full binding.
+        padded[300] = 0x11;
+        let (len, tags) = bind_shape(&padded);
+        assert_eq!((len, label(&tags)), (992, vec!["sbox-256"]));
+        // A standard AES S-box keeps its own tag.
+        let mut aes = sbox.clone();
+        for (k, &b) in AES_SBOX_HEAD[..8].iter().enumerate() {
+            let at = aes.iter().position(|&x| x == b).unwrap();
+            aes.swap(at, k);
+        }
+        aes.resize(300, 0);
+        let (len, tags) = bind_shape(&aes);
+        assert_eq!((len, label(&tags)), (256, vec!["aes-sbox"]));
+        // A repeated byte is no permutation; neither is a short table.
+        let mut dup = sbox.clone();
+        dup[1] = dup[0];
+        assert_eq!(bind_shape(&dup), (256, Vec::new()));
+        assert_eq!(bind_shape(&sbox[..255]), (255, Vec::new()));
     }
 }

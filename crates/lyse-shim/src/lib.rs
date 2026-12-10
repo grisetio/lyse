@@ -6,7 +6,8 @@
 //! - `#![forbid(unsafe_code)]`
 //! - Zero external crates beyond `std` and `lyse-proto` (zero `serde`).
 //! - Exposes **exactly one tool**: `lyse`, called with either `command: string` or a read-only
-//!   batch `commands: string[]` (1..=8 entries, verbs limited to [`READ_ONLY_VERBS`]).
+//!   batch `commands: string[]` (1..=8 entries; with 2+ entries, verbs are limited to
+//!   [`READ_ONLY_VERBS`], while a single entry may use any allowed verb, like `command`).
 //! - **Never invokes a shell** (`sh -c` is forbidden): tokenizes every command in Rust with strict
 //!   quoting rules, rejects shell metacharacters, enforces the closed 12-verb allowlist and per-verb
 //!   flag allowlist, and executes `lyse` directly via `Command::new(&lyse_bin).args(&argv)` with
@@ -54,7 +55,7 @@ view/claim/check block (--no-wait: job ID). \
 `mem 0xVA <len> --u8|--u32|--u64` (--be); \
 `diff [<ws_old>]` (status: sibling_ws); open <bin> --preanalyze; \
 `claim impl 0xA '<C>' --check equiv`; \
-`calc 'void calc(){out_hex(p,n);out_u64(v);}'`; both take `--data 0xVA:BYTES[:u32]` as dat_<va>.";
+`calc 'void calc(){out_hex(p,n);out_u64(v);}'`; both take `--data 0xVA:LEN[:u32]` as dat_<va>.";
 
 /// Exact 12 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1, plus `query`, `diff`, `dossier`
 /// and `calc`).
@@ -63,9 +64,9 @@ pub const ALLOWED_VERBS: [&str; 12] = [
     "calc",
 ];
 
-/// Verbs allowed inside a `commands` batch: every allowed verb except the mutating
-/// `open`, `claim`, `check` and `run` and the code-executing `calc`, which must be called
-/// individually via `command`.
+/// Verbs allowed inside a `commands` batch of 2+ entries: every allowed verb except the
+/// mutating `open`, `claim`, `check` and `run` and the code-executing `calc`, which must run
+/// alone (via `command`, or as the only entry of `commands`).
 pub const READ_ONLY_VERBS: [&str; 7] = ["status", "view", "q", "query", "mem", "diff", "dossier"];
 
 /// Maximum number of entries in one `commands` batch.
@@ -323,8 +324,8 @@ fn validate_flag_value(verb: &str, flag: &str, val: &str) -> Result<(), ParseCom
                 Ok(())
             } else {
                 invalid(
-                    "[NAME=]0xVA:BYTES[:TYPE]: NAME a C identifier of 1..=32 chars, VA 1..=16 hex \
-                     digits, BYTES 1..=16384, TYPE u8|u16|u32|u64|u16le|u32le|u64le|u16be|u32be|u64be",
+                    "[NAME=]0xVA:LEN[:TYPE]: NAME a C identifier of 1..=32 chars, VA 1..=16 hex \
+                     digits, LEN a byte count 1..=16384, TYPE u8|u16|u32|u64|u16le|u32le|u64le|u16be|u32be|u64be",
                 )
             }
         }
@@ -1399,7 +1400,7 @@ impl ShimServer {
                                     (
                                         "description".to_string(),
                                         JsonValue::String(
-                                            "Read-only commands run in order (not with command)."
+                                            "Read-only commands run in order (not with command); one entry may be any verb."
                                                 .to_string(),
                                         ),
                                     ),
@@ -1489,6 +1490,10 @@ impl ShimServer {
     }
 
     /// Validate every batch entry before running any of them, then run them in order.
+    ///
+    /// A single-entry batch whose verb is not read-only (`open`, `claim`, `check`, `run`,
+    /// `calc`) runs exactly like `command`: same allowlist, same runner, same output shape.
+    /// With 2+ entries, such verbs reject the whole batch so they never mix with others.
     fn call_batch(&self, id: JsonValue, commands: &[&str]) -> JsonValue {
         let mut argvs = Vec::with_capacity(commands.len());
         for (i, cmd) in commands.iter().enumerate() {
@@ -1499,12 +1504,16 @@ impl ShimServer {
                 }
             };
             if let Some(verb) = command_verb(&argv).filter(|v| !READ_ONLY_VERBS.contains(v)) {
+                if commands.len() == 1 {
+                    let output = execute_or_internal_error(&self.config, &argv);
+                    return tool_call_response(id, &output);
+                }
                 return tool_call_response(
                     id,
                     &usage_error(format!(
-                        "E_INVALID_REQUEST: commands[{i}] uses non-batch verb '{verb}'; a batch \
-                         accepts only read-only verbs (status|view|q|query|mem|diff|dossier). \
-                         Call open/claim/check/run/calc individually via 'command'."
+                        "E_INVALID_REQUEST: commands[{i}] uses non-batch verb '{verb}'; a batch of \
+                         2+ entries accepts only read-only verbs (status|view|q|query|mem|diff|dossier). \
+                         Run it alone: command: \"{verb} ...\""
                     )),
                 );
             }
@@ -2396,7 +2405,7 @@ mod tests {
             "commands: [...]",
             "algo/vuln tags",
             "calc 'void calc(){out_hex(p,n);out_u64(v);}'",
-            "--data 0xVA:BYTES[:u32]",
+            "--data 0xVA:LEN[:u32]",
             "dat_<va>",
         ] {
             assert!(
@@ -2578,7 +2587,7 @@ mod tests {
         assert_eq!(is_error(&reply), Some(false), "{reply:?}");
         let logged: String = want.iter().map(|a| format!("[{a}]\n")).collect();
         assert_eq!(ran_log(&script), logged);
-        // `calc` stays out of batches, `--data` or not.
+        // `calc` stays out of multi-entry batches, `--data` or not.
         let reply = call_batch_json(&server, &["status", "calc --data 0x1:16 'x'"]);
         assert_eq!(is_error(&reply), Some(true), "{reply:?}");
         assert_eq!(ran_log(&script), logged, "nothing else may run");
@@ -2701,8 +2710,8 @@ mod tests {
             .to_string();
         assert!(
             msg.starts_with("E_INVALID_REQUEST: invalid value for '--data'")
-                && msg.contains("[NAME=]0xVA:BYTES[:TYPE]")
-                && msg.contains("1..=16384")
+                && msg.contains("[NAME=]0xVA:LEN[:TYPE]")
+                && msg.contains("LEN a byte count 1..=16384")
                 && msg.contains("u64be"),
             "{msg}"
         );
@@ -3073,24 +3082,36 @@ mod tests {
             assert_eq!(rpc_error_code(&reply), Some(-32602), "{reply:?}");
         }
 
-        // Any mutating or code-executing verb anywhere rejects the whole batch.
-        for batch in [
-            vec!["claim name 0x401000 foo", "status"],
-            vec!["status", "check 42 --mode equiv", "view 0x1 --c"],
-            vec!["status", "view 0x1", "open /tmp/x.bin"],
-            vec!["status", "run --bp 0x401000"],
-            vec!["status", "--ws abcd claim note 0x1 hi"],
-            vec!["lyse open /tmp/x.bin --preanalyze"],
-            vec!["claim --help"],
-            vec!["status", "calc 'void calc(void){out_u64(42);}'"],
-            vec!["calc --help"],
+        // Any mutating or code-executing verb anywhere in a 2+ entry batch rejects the
+        // whole batch, with a one-line hint to run that verb alone.
+        for (batch, verb) in [
+            (vec!["claim name 0x401000 foo", "status"], "claim"),
+            (
+                vec!["status", "check 42 --mode equiv", "view 0x1 --c"],
+                "check",
+            ),
+            (vec!["status", "view 0x1", "open /tmp/x.bin"], "open"),
+            (vec!["open /tmp/x.bin --preanalyze", "status"], "open"),
+            (vec!["status", "run --bp 0x401000"], "run"),
+            (vec!["status", "--ws abcd claim note 0x1 hi"], "claim"),
+            (
+                vec!["status", "calc 'void calc(void){out_u64(42);}'"],
+                "calc",
+            ),
+            (vec!["calc --help", "claim --help"], "calc"),
         ] {
             let reply = call_batch_json(&server, &batch);
             assert_eq!(is_error(&reply), Some(true), "{batch:?}");
             let text = content_text(&reply);
-            assert!(text.contains("non-batch verb"), "{text}");
-            assert!(text.contains("individually via 'command'"), "{text}");
-            assert!(text.ends_with("# exit_code=2 (usage_error)"), "{text}");
+            assert!(text.contains(&format!("non-batch verb '{verb}'")), "{text}");
+            assert!(text.contains("a batch of 2+ entries"), "{text}");
+            assert!(
+                text.contains(&format!("Run it alone: command: \"{verb} ...\"")),
+                "{text}"
+            );
+            let (msg, exit) = text.split_once('\n').unwrap();
+            assert!(!msg.contains('\n'), "hint stays on one line: {text}");
+            assert_eq!(exit, "# exit_code=2 (usage_error)", "{text}");
         }
 
         // Shell injection or an invalid entry anywhere rejects the whole batch.
@@ -3125,5 +3146,78 @@ mod tests {
         let single = call_args(&server, vec![("command", s("claim name 0x401000 foo"))]);
         assert_eq!(is_error(&single), Some(false));
         assert_eq!(ran_log(&script), "claim name 0x401000 foo\n");
+    }
+
+    #[test]
+    fn single_entry_batch_accepts_any_allowed_verb_like_command() {
+        let script = TempScript::new("batch-one", RECORDING_MOCK);
+        let server = server_for(&script, 4096);
+        let s = |v: &str| JsonValue::String(v.to_string());
+        let calc = "calc --data 0x402000:16:u32 'void calc(void){out_hex(dat_402000, 16);}'";
+        let calc_argv = "calc --data 0x402000:16:u32 void calc(void){out_hex(dat_402000, 16);}";
+        let cases = [
+            (
+                "open /tmp/x.bin --preanalyze",
+                "open /tmp/x.bin --preanalyze",
+            ),
+            (
+                "lyse open /tmp/v2 --wait --timeout 10",
+                "open /tmp/v2 --wait --timeout 10",
+            ),
+            (calc, calc_argv),
+            ("calc --help", "calc --help"),
+            ("claim name 0x401000 foo", "claim name 0x401000 foo"),
+            ("check 42 --mode equiv", "check 42 --mode equiv"),
+            ("run --bp 0x401000", "run --bp 0x401000"),
+        ];
+        let mut want_log = String::new();
+        for (cmd, argv) in cases {
+            // Same output as `command`: no `=== [1/1] ===` batch framing.
+            let batch = call_batch_json(&server, &[cmd]);
+            let single = call_args(&server, vec![("command", s(cmd))]);
+            assert_eq!(is_error(&batch), Some(false), "{cmd}: {batch:?}");
+            assert_eq!(batch, single, "{cmd}");
+            assert_eq!(
+                content_text(&batch),
+                format!("out:{argv}\n# exit_code=0 (success)")
+            );
+            want_log.push_str(&format!("{argv}\n{argv}\n"));
+            assert_eq!(ran_log(&script), want_log, "{cmd}");
+        }
+
+        // The single-command allowlist still applies to every flag and value.
+        for (cmd, bad) in [
+            ("open /tmp/x -c", "-c"),
+            ("open /tmp/x --no-wait", "--no-wait"),
+            ("open /tmp/x --mode equiv", "--mode"),
+            ("calc --src - 'x'", "--src"),
+            ("calc --no-wait 'x'", "--no-wait"),
+            ("calc --data 0x1:16:f32 'x'", "--data"),
+            ("calc --data 0x1:0 'x'", "--data"),
+            ("calc --data /etc/passwd 'x'", "--data"),
+        ] {
+            let batch = call_batch_json(&server, &[cmd]);
+            assert_eq!(is_error(&batch), Some(true), "{cmd}: {batch:?}");
+            let text = content_text(&batch);
+            assert!(text.starts_with("E_INVALID_REQUEST"), "{cmd}: {text}");
+            assert!(text.contains(bad), "{cmd}: {text}");
+            assert!(text.contains("(commands[0])"), "{cmd}: {text}");
+            assert!(text.ends_with("# exit_code=2 (usage_error)"), "{text}");
+            let single = content_text(&call_args(&server, vec![("command", s(cmd))]));
+            assert!(
+                text.starts_with(&format!("{} (commands[0])", single.lines().next().unwrap())),
+                "{cmd}: batch {text:?} vs command {single:?}"
+            );
+        }
+        for cmd in ["open /tmp/x; id", "calc $(id)", "sh -c id", "open `id`"] {
+            let batch = call_batch_json(&server, &[cmd]);
+            assert_eq!(is_error(&batch), Some(true), "{cmd}");
+            assert!(content_text(&batch).starts_with("E_"), "{cmd}");
+        }
+        assert_eq!(ran_log(&script), want_log, "rejected entries never run");
+
+        // A single read-only entry keeps the batch framing.
+        let one = call_batch_json(&server, &["status"]);
+        assert!(content_text(&one).starts_with("=== [1/1] status ===\nout:status\n"));
     }
 }

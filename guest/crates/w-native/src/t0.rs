@@ -372,42 +372,50 @@ fn classify_seg_kind(perms: u8, file_size: u64, mem_size: u64) -> SegKind {
     }
 }
 
-fn push_seg_with_bss_split(
-    segs: &mut Vec<SegRecord>,
+struct SegSpec {
     va: u64,
     mem_size: u64,
     file_off: u64,
     file_size: u64,
     perms: u8,
     slice_offset: u64,
-) {
-    if mem_size == 0 || segs.len() >= MAX_SEGS {
+    kind_override: Option<SegKind>,
+}
+
+fn push_seg_with_bss_split(segs: &mut Vec<SegRecord>, spec: SegSpec) {
+    if spec.mem_size == 0 || segs.len() >= MAX_SEGS {
         return;
     }
-    let clamped_file_size = file_size.min(mem_size);
+    let clamped_file_size = spec.file_size.min(spec.mem_size);
     if clamped_file_size > 0 {
-        let kind = classify_seg_kind(perms, clamped_file_size, clamped_file_size);
+        let kind = spec
+            .kind_override
+            .unwrap_or_else(|| classify_seg_kind(spec.perms, clamped_file_size, clamped_file_size));
         segs.push(SegRecord {
-            va,
+            va: spec.va,
             size: clamped_file_size,
-            file_off,
+            file_off: spec.file_off,
             file_size: clamped_file_size,
-            perms: perms & 0x7,
+            perms: spec.perms & 0x7,
             kind,
-            slice_offset,
+            slice_offset: spec.slice_offset,
         });
     }
-    if mem_size > clamped_file_size && segs.len() < MAX_SEGS {
-        let bss_va = va.saturating_add(clamped_file_size);
-        let bss_size = mem_size - clamped_file_size;
+    if spec.mem_size > clamped_file_size && segs.len() < MAX_SEGS {
+        let bss_va = spec.va.saturating_add(clamped_file_size);
+        let bss_size = spec.mem_size - clamped_file_size;
         segs.push(SegRecord {
             va: bss_va,
             size: bss_size,
             file_off: 0,
             file_size: 0,
-            perms: perms & 0x7,
-            kind: SegKind::Bss,
-            slice_offset,
+            perms: spec.perms & 0x7,
+            kind: if spec.kind_override == Some(SegKind::Other) {
+                SegKind::Other
+            } else {
+                SegKind::Bss
+            },
+            slice_offset: spec.slice_offset,
         });
     }
 }
@@ -442,14 +450,22 @@ fn extract_segments(file: &File<'_>, slice_offset: u64) -> Vec<SegRecord> {
                 if perms == 0 && file_size == 0 {
                     continue;
                 }
+                // `__LINKEDIT` holds linker metadata (symtab, dyld info, code signature) rather
+                // than program `.rodata`; classify it (and any non-empty `__PAGEZERO`) as `Other`.
+                let seg_name = seg.name().ok().flatten().unwrap_or("");
+                let kind_override =
+                    matches!(seg_name, "__LINKEDIT" | "__PAGEZERO").then_some(SegKind::Other);
                 push_seg_with_bss_split(
                     &mut segs,
-                    seg.address(),
-                    mem_size,
-                    file_off,
-                    file_size,
-                    perms,
-                    slice_offset,
+                    SegSpec {
+                        va: seg.address(),
+                        mem_size,
+                        file_off,
+                        file_size,
+                        perms,
+                        slice_offset,
+                        kind_override,
+                    },
                 );
             }
         }
@@ -484,12 +500,15 @@ fn extract_elf_load_segments<Elf: FileHeader<Endian = Endianness>>(
             | (u8::from((flags.0 & PF_X.0) != 0) << 2);
         push_seg_with_bss_split(
             segs,
-            ph.p_vaddr(endian).into(),
-            ph.p_memsz(endian).into(),
-            ph.p_offset(endian).into(),
-            ph.p_filesz(endian).into(),
-            perms,
-            slice_offset,
+            SegSpec {
+                va: ph.p_vaddr(endian).into(),
+                mem_size: ph.p_memsz(endian).into(),
+                file_off: ph.p_offset(endian).into(),
+                file_size: ph.p_filesz(endian).into(),
+                perms,
+                slice_offset,
+                kind_override: None,
+            },
         );
     }
     found_load
@@ -527,12 +546,15 @@ fn extract_segments_from_sections(file: &File<'_>, slice_offset: u64, segs: &mut
         } else {
             push_seg_with_bss_split(
                 segs,
-                sec.address(),
-                mem_size,
-                file_off,
-                file_size,
-                perms,
-                slice_offset,
+                SegSpec {
+                    va: sec.address(),
+                    mem_size,
+                    file_off,
+                    file_size,
+                    perms,
+                    slice_offset,
+                    kind_override: None,
+                },
             );
         }
     }
@@ -1809,5 +1831,113 @@ mod tests {
         assert_eq!(shannon_entropy(&[0u8; 256]), 0.0);
         let uniform: Vec<u8> = (0..=255u8).collect();
         assert!((shannon_entropy(&uniform) - 8.0).abs() < 1e-6);
+    }
+
+    fn build_synthetic_macho64(segments: &[(&str, u64, u64, u64, u64, u32)]) -> Vec<u8> {
+        const MH_MAGIC_64: u32 = 0xFEED_FACF;
+        const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+        const MH_EXECUTE: u32 = 2;
+        const LC_SEGMENT_64: u32 = 0x19;
+        const SEG64_CMD_SIZE: u32 = 72;
+
+        let ncmds = segments.len() as u32;
+        let sizeofcmds = ncmds * SEG64_CMD_SIZE;
+        let mut total_file_len = 32usize + sizeofcmds as usize;
+        for &(_, _, _, file_off, file_size, _) in segments {
+            total_file_len = total_file_len.max((file_off + file_size) as usize);
+        }
+        let mut buf = vec![0u8; total_file_len];
+
+        // mach_header_64 (32 bytes)
+        buf[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+        buf[4..8].copy_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
+        buf[8..12].copy_from_slice(&0u32.to_le_bytes()); // cpusubtype
+        buf[12..16].copy_from_slice(&MH_EXECUTE.to_le_bytes());
+        buf[16..20].copy_from_slice(&ncmds.to_le_bytes());
+        buf[20..24].copy_from_slice(&sizeofcmds.to_le_bytes());
+        buf[24..28].copy_from_slice(&0u32.to_le_bytes()); // flags
+        buf[28..32].copy_from_slice(&0u32.to_le_bytes()); // reserved
+
+        let mut off = 32usize;
+        for &(name, vmaddr, vmsize, fileoff, filesize, initprot) in segments {
+            buf[off..off + 4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+            buf[off + 4..off + 8].copy_from_slice(&SEG64_CMD_SIZE.to_le_bytes());
+            let name_bytes = name.as_bytes();
+            let copy_len = name_bytes.len().min(16);
+            buf[off + 8..off + 8 + copy_len].copy_from_slice(&name_bytes[..copy_len]);
+            buf[off + 24..off + 32].copy_from_slice(&vmaddr.to_le_bytes());
+            buf[off + 32..off + 40].copy_from_slice(&vmsize.to_le_bytes());
+            buf[off + 40..off + 48].copy_from_slice(&fileoff.to_le_bytes());
+            buf[off + 48..off + 56].copy_from_slice(&filesize.to_le_bytes());
+            buf[off + 56..off + 60].copy_from_slice(&initprot.to_le_bytes()); // maxprot
+            buf[off + 60..off + 64].copy_from_slice(&initprot.to_le_bytes()); // initprot
+            // nsects = 0, flags = 0
+            off += SEG64_CMD_SIZE as usize;
+        }
+        buf
+    }
+
+    #[test]
+    fn macho_linkedit_classified_as_other_not_rodata() {
+        let macho = build_synthetic_macho64(&[
+            ("__PAGEZERO", 0x0, 0x1_0000_0000, 0, 0, 0),
+            ("__TEXT", 0x1_0000_0000, 0x4000, 0, 0x4000, 5), // R+X
+            ("__RODATA", 0x1_0000_4000, 0x4000, 0x4000, 0x1000, 1), // R
+            ("__DATA_CONST", 0x1_0000_8000, 0x4000, 0x5000, 0x1000, 3), // R+W
+            ("__LINKEDIT", 0x1_0000_C000, 0x4000, 0x6000, 0x800, 1), // R (linker metadata)
+        ]);
+
+        let file = File::parse(macho.as_slice()).expect("valid synthetic Mach-O");
+        let segs = extract_segments(&file, 0);
+
+        // `__PAGEZERO` is skipped.
+        assert!(segs.iter().all(|s| s.va != 0));
+
+        let kind_at = |va: u64| {
+            segs.iter()
+                .find(|s| s.va == va)
+                .map(|s| s.kind)
+                .expect("segment at expected VA")
+        };
+
+        assert_eq!(kind_at(0x1_0000_0000), SegKind::Code);
+        assert_eq!(kind_at(0x1_0000_4000), SegKind::RoData);
+        assert_eq!(kind_at(0x1_0000_8000), SegKind::Data);
+        // `__LINKEDIT` (both file-backed part and page-aligned zero tail) must be `Other`,
+        // never `RoData` or `Bss`.
+        let linkedit_segs: Vec<_> = segs
+            .iter()
+            .filter(|s| s.va >= 0x1_0000_C000 && s.va < 0x1_0001_0000)
+            .collect();
+        assert!(!linkedit_segs.is_empty());
+        for seg in &linkedit_segs {
+            assert_eq!(
+                seg.kind,
+                SegKind::Other,
+                "unexpected kind for __LINKEDIT: {seg:?}"
+            );
+        }
+        assert!(
+            segs.iter()
+                .filter(|s| s.kind == SegKind::RoData)
+                .all(|s| s.va == 0x1_0000_4000)
+        );
+
+        // Read-only `__DATA_CONST` (`initprot = 1`) remains `RoData`, while `__LINKEDIT` stays `Other`.
+        let macho_ro_data_const = build_synthetic_macho64(&[
+            ("__TEXT", 0x1_0000_0000, 0x4000, 0, 0x4000, 5),
+            ("__DATA_CONST", 0x1_0000_4000, 0x4000, 0x4000, 0x1000, 1),
+            ("__LINKEDIT", 0x1_0000_8000, 0x4000, 0x5000, 0x800, 1),
+        ]);
+        let file2 = File::parse(macho_ro_data_const.as_slice()).expect("valid Mach-O");
+        let segs2 = extract_segments(&file2, 0);
+        assert_eq!(
+            segs2.iter().find(|s| s.va == 0x1_0000_4000).unwrap().kind,
+            SegKind::RoData
+        );
+        assert_eq!(
+            segs2.iter().find(|s| s.va == 0x1_0000_8000).unwrap().kind,
+            SegKind::Other
+        );
     }
 }

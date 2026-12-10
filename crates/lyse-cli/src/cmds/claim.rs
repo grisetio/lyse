@@ -33,8 +33,12 @@ use crate::db::{WorkspaceSnapshot, load_app_fn_hashes, open_immutable_ro};
 use crate::env::LyseEnv;
 use crate::error::CliError;
 
+/// One-line recovery example for a malformed `claim impl` (missing source, bad `--data`).
+const IMPL_HINT: &str =
+    "# hint: lyse claim impl 0xVA 'uint64_t f(...){...}' [--data 0xVA:LEN[:u32]] --check equiv";
+
 /// Flag summary printed after a parse error (one line).
-const FLAGS_HINT: &str = "<name|sig|type|const|impl|note> <0xVA> <value> [--src <path|->] [--domain <spec>] [--stub <spec>] [--data [name=]0xVA:BYTES[:u32|...]] [--check bytes|equiv] [--tag <t>] [--wait|--no-wait] [--timeout <s>] | --retract <id> | transfer --from <ws>";
+const FLAGS_HINT: &str = "<name|sig|type|const|impl|note> <0xVA> <value> [--src <path|->] [--domain <spec>] [--stub <spec>] [--data [name=]0xVA:LEN[:u32|...]] [--check bytes|equiv] [--tag <t>] [--wait|--no-wait] [--timeout <s>] | --retract <id> | transfer --from <ws>";
 
 pub fn execute(
     parser: &mut lexopt::Parser,
@@ -269,6 +273,11 @@ pub fn execute(
         return dispatch_claim_request(&env, &req, wait, timeout_secs, None);
     }
 
+    if positional.first().map(String::as_str) == Some("impl") && positional.len() < 2 {
+        return Err(CliError::usage(format!(
+            "E_INVALID_REQUEST: `claim impl` needs <0xVA> and the C source (inline, --src <path|->, or --file <path|->)\n{IMPL_HINT}"
+        )));
+    }
     if positional.len() < 2 {
         return Err(CliError::usage(format!("E_INVALID_REQUEST: {USAGE}")));
     }
@@ -357,10 +366,20 @@ pub fn execute(
             let source = match (&impl_file, positional.len()) {
                 (Some(path), 2) => read_impl_source(path)?,
                 (None, 3) => positional[2].clone(),
+                (None, 2) => {
+                    return Err(CliError::usage(format!(
+                        "E_INVALID_REQUEST: missing impl source (inline '<C>', --src <path|->, or --file <path|->)\n{IMPL_HINT}"
+                    )));
+                }
+                (Some(_), _) => {
+                    return Err(CliError::usage(format!(
+                        "E_INVALID_REQUEST: give the impl source once (inline, or --src/--file, not both)\n{IMPL_HINT}"
+                    )));
+                }
                 _ => {
-                    return Err(CliError::usage(
-                        "E_INVALID_REQUEST: usage: lyse claim impl <0xVA> (<source> | --file <path|-> | --src <path|->) [--domain <spec>] [--stub <spec>]... [--data <spec>]...",
-                    ));
+                    return Err(CliError::usage(format!(
+                        "E_INVALID_REQUEST: too many arguments to `claim impl` (quote the C source as one argument)\n{IMPL_HINT}"
+                    )));
                 }
             };
             let source = prepend_data_bindings(&env, &data_specs, source)?;
@@ -420,6 +439,7 @@ fn prepend_data_bindings(
     if specs.is_empty() {
         return Ok(source);
     }
+    data_bind::parse_data_specs(specs).map_err(|e| data_bind::with_data_hint(e, IMPL_HINT))?;
     let bindings = data_bind::resolve_data_bindings(env, specs)?;
     let decls = data_bind::render_claim_static_decls(&bindings);
     let total = decls.len() + source.len();
@@ -459,7 +479,7 @@ fn read_impl_source(path: &Path) -> Result<String, CliError> {
     res.map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             CliError::not_found(format!(
-                "E_NOT_FOUND: impl source file {} not found",
+                "E_NOT_FOUND: impl source file {} not found\n{IMPL_HINT}",
                 path.display()
             ))
         } else {
@@ -730,9 +750,9 @@ usage: lyse claim <name|sig|type|const|impl|note> <VA> <value> [--tag <tag>] [--
   blocks by default (up to 30 s) and prints claim@<id>; --no-wait prints the job ID instead
   --domain: u64,ptr_const:0..64,ptr_mut:0..256:null (default: inferred from the C signature)
   --stub:   0x401000:2:const(0) | malloc:1:hash | <target>:<arity>:arg(N)|trap[:name]
-  --data:   [name=]0xVA:BYTES[:u8|u16|u32|u64|u16be|u32be|u64be] prepends target bytes
-            (BYTES is a decimal byte count) as static const uintN_t <name>[BYTES/width];
-            static const size_t <name>_len = BYTES/width; (default name dat_<va>; rodata,
+  --data:   [name=]0xVA:LEN[:u8|u16|u32|u64|u16be|u32be|u64be] prepends target bytes
+            (LEN is a decimal byte count, e.g. 0x402000:256:u8) as static const uintN_t
+            <name>[LEN/width]; static const size_t <name>_len = LEN/width; (default name dat_<va>; rodata,
             initialized data, or non-function code only)";
 
 #[cfg(test)]

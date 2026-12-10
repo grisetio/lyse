@@ -122,6 +122,9 @@ pub fn execute(
                         match resolve_opened_snapshot(&env, job_id, &file) {
                             Some(snap) => {
                                 writeln!(out, "workspace={}", snap.slice_sha256).map_err(io_err)?;
+                                if let Some(line) = prev_ws_line(&env, &snap) {
+                                    writeln!(out, "{line}").map_err(io_err)?;
+                                }
                                 if preanalyze {
                                     writeln!(out, "{}", request_preanalyze(&env, &snap))
                                         .map_err(io_err)?;
@@ -205,12 +208,11 @@ fn request_preanalyze(env: &LyseEnv, snap: &WorkspaceSnapshot) -> String {
     }
 }
 
-/// Workspace of a finished `open` job: `--ws`/`LYSE_WS` when set, else the slice the job
-/// recorded in `pub/jobs.db`, else the SHA-256 of a thin (single-slice) sample.
+/// Workspace of a finished `open` job: the slice the job recorded in `pub/jobs.db`,
+/// else the SHA-256 of a thin (single-slice) sample, else `pub/jobs.db` again after a
+/// bounded grace poll. `--ws`/`LYSE_WS` never applies: it names the workspace other
+/// commands read, not the file this command just opened.
 fn resolve_opened_snapshot(env: &LyseEnv, job_id: JobId, file: &File) -> Option<WorkspaceSnapshot> {
-    if env.ws_override.is_some() {
-        return WorkspaceSnapshot::open(env).ok();
-    }
     let from_jobs = || {
         load_job_outcome(&env.jobs_db(), &job_id)
             .and_then(|(_, _, slice)| slice)
@@ -237,6 +239,31 @@ fn resolve_opened_snapshot(env: &LyseEnv, job_id: JobId, file: &File) -> Option<
         }
     }
     None
+}
+
+/// Hex digits of a workspace named in the `prev_ws=` line (as `lyse status` lists them).
+const WS_PREFIX_LEN: usize = 16;
+
+/// One line pointing from the previously selected workspace to the one just opened:
+/// when `--ws`, `LYSE_WS`, or cwd pins a different workspace, how to diff against it
+/// and how to select the new one (later commands still read the pinned one); otherwise
+/// the newest sibling workspace and how to diff against it. Only 16-hex slice prefixes
+/// and static text are printed, never the target path (INV-RED-6/7).
+fn prev_ws_line(env: &LyseEnv, snap: &WorkspaceSnapshot) -> Option<String> {
+    let new_full = snap.slice_sha256.to_string();
+    let new16 = &new_full[..WS_PREFIX_LEN];
+    if let Ok((pinned, _)) = env.resolve_workspace()
+        && pinned != snap.slice_sha256
+    {
+        let prev_full = pinned.to_string();
+        let prev16 = &prev_full[..WS_PREFIX_LEN];
+        return Some(format!(
+            "prev_ws={prev16}; diff: lyse diff {prev16} {new16} | inspect new: --ws {new16}"
+        ));
+    }
+    let (siblings, _) = crate::cmds::status::sibling_workspaces(&env.ws_root(), &new_full);
+    let sib16 = siblings.first()?;
+    Some(format!("prev_ws={sib16}; diff: lyse diff {sib16} {new16}"))
 }
 
 /// Upper bound on waiting for `pub/jobs.db` to record an opened job's slice.

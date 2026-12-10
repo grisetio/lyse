@@ -113,18 +113,13 @@ pub fn execute(
         Some(p) => (p.clone(), None),
         None => {
             let name = sole_sibling(&env.ws_root(), &new_slice.to_string())?;
-            let note = format!(
-                "# auto-selected sole sibling workspace {} as ws_old",
-                &name[..SIBLING_PREFIX_LEN]
-            );
+            let note = auto_selected_note(&name, &new_slice.to_string());
             (name, Some(note))
         }
     };
     let (old_slice, old_dir) = with_ws(&old_prefix).resolve_workspace()?;
     if old_slice == new_slice {
-        return Err(CliError::usage(
-            "E_INVALID_REQUEST: both sides name the same workspace; pass two different ones (lyse status lists sibling_ws)",
-        ));
+        return Err(same_workspace_error(&env, &new_slice));
     }
     let old = Side::open(old_slice, old_dir)?;
     let new = Side::open(new_slice, new_dir)?;
@@ -138,14 +133,41 @@ pub fn execute(
     Ok(ExitCode::Success)
 }
 
+/// Note printed before the summary when `ws_old` was auto-selected: names both sides
+/// (16-hex prefixes) and the command for the reverse direction.
+fn auto_selected_note(old_full: &str, new_full: &str) -> String {
+    let old16 = &old_full[..SIBLING_PREFIX_LEN];
+    let new16 = &new_full[..SIBLING_PREFIX_LEN];
+    format!(
+        "# auto-selected sole sibling workspace {old16} as ws_old -> ws_new={new16}; reverse: lyse diff {new16} {old16}"
+    )
+}
+
+/// Both sides resolved to one workspace: a usage error whose `# hint:` line names the
+/// newest sibling to compare against, when there is one.
+fn same_workspace_error(env: &LyseEnv, slice: &SliceSha256) -> CliError {
+    let full = slice.to_string();
+    let new16 = &full[..SIBLING_PREFIX_LEN];
+    let (siblings, _) = crate::cmds::status::sibling_workspaces(&env.ws_root(), &full);
+    let hint = match siblings.first() {
+        Some(sib16) => format!("# hint: lyse diff {sib16} {new16}"),
+        None => "# hint: open the other build first: lyse open <path> --wait; then lyse diff"
+            .to_string(),
+    };
+    CliError::usage(format!(
+        "E_INVALID_REQUEST: both sides name the same workspace {new16}; pass two different ones (lyse status lists sibling_ws)\n{hint}"
+    ))
+}
+
 /// Rejects a workspace prefix with a non-hex byte (a file path, say) before resolution,
-/// pointing at the forms `lyse diff` accepts. Length is checked by the resolver.
+/// pointing at the forms `lyse diff` accepts. Length is checked by the resolver. The
+/// argument itself is never echoed (it may be a target path, INV-RED-6).
 fn check_hex_prefix(p: &str) -> Result<(), CliError> {
     if p.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(());
     }
     Err(CliError::usage(
-        "E_INVALID_REQUEST: workspace prefix must contain only hex digits (pass a sibling prefix from `lyse status`, or run `lyse diff` with no args when one sibling exists)",
+        "E_INVALID_REQUEST: workspace prefix must contain only hex digits (pass a sibling prefix from `lyse status`, or run `lyse diff` with no args when one sibling exists)\n# hint: files are not diffed directly: lyse open <path> --wait prints workspace=<ws>; then lyse diff <ws_old> [ws_new]",
     ))
 }
 
@@ -195,8 +217,9 @@ fn sole_sibling(ws_root: &Path, current: &str) -> Result<String, CliError> {
                 String::new()
             };
             Err(CliError::usage(format!(
-                "E_INVALID_REQUEST: multiple sibling workspaces exist ({}{more}); pass <ws_old>",
-                list.join(", ")
+                "E_INVALID_REQUEST: multiple sibling workspaces exist ({}{more}); pass <ws_old>\n# hint: lyse diff {}",
+                list.join(", "),
+                list[0]
             )))
         }
     }
@@ -427,7 +450,7 @@ impl FnFingerprint {
                         fp.opcode_total += 1;
                     }
                 }
-                for c in extract_non_addr_consts(body, FnRenderKind::Asm) {
+                for Imm { mag: c, .. } in extract_non_addr_consts(body, FnRenderKind::Asm) {
                     if c >= 16 && !is_mapped_addr(c, &side.segs) {
                         fp.consts.insert(c);
                     }
@@ -445,7 +468,7 @@ impl FnFingerprint {
                     *fp.opcodes.entry(tok.to_string()).or_default() += 1;
                     fp.opcode_total += 1;
                 }
-                for c in extract_non_addr_consts(t, FnRenderKind::C) {
+                for Imm { mag: c, .. } in extract_non_addr_consts(t, FnRenderKind::C) {
                     if c >= 16 && !is_mapped_addr(c, &side.segs) {
                         fp.consts.insert(c);
                     }
@@ -1531,10 +1554,10 @@ fn semantic_summary(
     let mut add_guards = 0usize;
     let mut del_calls: BTreeSet<String> = BTreeSet::new();
     let mut add_calls: BTreeSet<String> = BTreeSet::new();
-    let mut del_consts: Vec<u64> = Vec::new();
-    let mut add_consts: Vec<u64> = Vec::new();
-    let mut del_const_set: HashSet<u64> = HashSet::new();
-    let mut add_const_set: HashSet<u64> = HashSet::new();
+    let mut del_consts: Vec<Imm> = Vec::new();
+    let mut add_consts: Vec<Imm> = Vec::new();
+    let mut del_const_set: HashSet<Imm> = HashSet::new();
+    let mut add_const_set: HashSet<Imm> = HashSet::new();
 
     for op in ops {
         match *op {
@@ -1547,7 +1570,7 @@ fn semantic_summary(
                     del_calls.insert(c);
                 }
                 for v in extract_non_addr_consts(line, kind) {
-                    if !is_mapped_addr(v, old_segs) && del_const_set.insert(v) {
+                    if !v.is_mapped_addr(old_segs) && del_const_set.insert(v) {
                         del_consts.push(v);
                     }
                 }
@@ -1561,7 +1584,7 @@ fn semantic_summary(
                     add_calls.insert(c);
                 }
                 for v in extract_non_addr_consts(line, kind) {
-                    if !is_mapped_addr(v, new_segs) && add_const_set.insert(v) {
+                    if !v.is_mapped_addr(new_segs) && add_const_set.insert(v) {
                         add_consts.push(v);
                     }
                 }
@@ -1620,26 +1643,23 @@ fn semantic_summary(
     }
 
     // 3. Changed immediate constants.
-    let old_only: Vec<u64> = del_consts
+    let old_only: Vec<Imm> = del_consts
         .into_iter()
         .filter(|v| !add_const_set.contains(v))
         .collect();
-    let new_only: Vec<u64> = add_consts
+    let new_only: Vec<Imm> = add_consts
         .into_iter()
         .filter(|v| !del_const_set.contains(v))
         .collect();
     let paired = old_only.len().min(new_only.len()).min(3);
     for idx in 0..paired {
-        parts.push(format!(
-            "const: 0x{:x} -> 0x{:x}",
-            old_only[idx], new_only[idx]
-        ));
+        parts.push(format!("const: {} -> {}", old_only[idx], new_only[idx]));
     }
     for &v in new_only.iter().skip(paired).take(2) {
-        parts.push(format!("+const: 0x{v:x}"));
+        parts.push(format!("+const: {v}"));
     }
     for &v in old_only.iter().skip(paired).take(2) {
-        parts.push(format!("-const: 0x{v:x}"));
+        parts.push(format!("-const: {v}"));
     }
 
     if parts.is_empty() {
@@ -1769,9 +1789,68 @@ fn strip_asm_prefix(line: &str) -> &str {
     }
 }
 
+/// An immediate constant of a render line: its magnitude and whether a unary minus
+/// negates it (`-0x61c88647`, `x = -100`), so a sign flip is a constant change and the
+/// `# semantic:` summary prints the value as written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Imm {
+    neg: bool,
+    mag: u64,
+}
+
+impl Imm {
+    fn new(neg: bool, mag: u64) -> Self {
+        Self {
+            neg: neg && mag != 0,
+            mag,
+        }
+    }
+
+    /// A negated immediate is never an address.
+    fn is_mapped_addr(self, segs: &[(u64, u64)]) -> bool {
+        !self.neg && is_mapped_addr(self.mag, segs)
+    }
+}
+
+impl std::fmt::Display for Imm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sign = if self.neg { "-" } else { "" };
+        write!(f, "{sign}0x{:x}", self.mag)
+    }
+}
+
+/// Whether the `-` directly before byte `i` is a unary minus: the previous non-blank
+/// token does not end an operand (identifier, number, `)`, `]`, postfix `++`/`--`), or
+/// is a C prefix keyword (`return`, `case`, `else`, `sizeof`) or leading asm mnemonic
+/// (`push -0x10`), so `x - 0x41` and `[rbp-0x10]` stay subtractions while `= -0x41`,
+/// `return -0x61c88647`, `case -0x10`, `(-0x41`, `, -0x8`, and `a - -0x41` negate.
+fn unary_minus_before(b: &[u8], i: usize, kind: FnRenderKind) -> bool {
+    if i == 0 || b[i - 1] != b'-' {
+        return false;
+    }
+    let Some(p) = b[..i - 1].iter().rposition(|c| !c.is_ascii_whitespace()) else {
+        return true;
+    };
+    let c = b[p];
+    if c.is_ascii_alphanumeric() || c == b'_' {
+        let word_start = b[..=p]
+            .iter()
+            .rposition(|ch| !(ch.is_ascii_alphanumeric() || *ch == b'_'))
+            .map_or(0, |k| k + 1);
+        let word = &b[word_start..=p];
+        return match kind {
+            FnRenderKind::C => matches!(word, b"return" | b"case" | b"else" | b"sizeof"),
+            FnRenderKind::Asm => b[..word_start].iter().all(u8::is_ascii_whitespace),
+        };
+    }
+    let postfix = matches!(c, b'+' | b'-') && p > 0 && b[p - 1] == c;
+    !(postfix || matches!(c, b')' | b']'))
+}
+
 /// Extract numeric immediate constants from a render line, skipping instruction addresses,
-/// `sub_`/`dat_`/`loc_` labels, and branch/call target addresses.
-fn extract_non_addr_consts(line: &str, kind: FnRenderKind) -> Vec<u64> {
+/// `sub_`/`dat_`/`loc_` labels, and branch/call target addresses. A unary minus directly
+/// before a literal is kept as its sign.
+fn extract_non_addr_consts(line: &str, kind: FnRenderKind) -> Vec<Imm> {
     let mut out = Vec::new();
     let body = match kind {
         FnRenderKind::Asm => {
@@ -1810,7 +1889,7 @@ fn extract_non_addr_consts(line: &str, kind: FnRenderKind) -> Vec<u64> {
                     && (1..=16).contains(&(j - start))
                     && let Ok(v) = u64::from_str_radix(&body[start..j], 16)
                 {
-                    out.push(v);
+                    out.push(Imm::new(unary_minus_before(b, i, kind), v));
                 }
                 i = k;
                 continue;
@@ -1833,7 +1912,7 @@ fn extract_non_addr_consts(line: &str, kind: FnRenderKind) -> Vec<u64> {
                 && j - start >= 2
                 && let Ok(v) = body[start..j].parse::<u64>()
             {
-                out.push(v);
+                out.push(Imm::new(unary_minus_before(b, i, kind), v));
             }
             i = k;
             continue;
@@ -1856,9 +1935,7 @@ pub(crate) fn write_dossier_diff<W: Write>(
     let (old_slice, old_dir) = with_ws(old_prefix).resolve_workspace()?;
     let (new_slice, new_dir) = env.resolve_workspace()?;
     if old_slice == new_slice {
-        return Err(CliError::usage(
-            "E_INVALID_REQUEST: both sides name the same workspace; pass a different sibling workspace prefix",
-        ));
+        return Err(same_workspace_error(env, &new_slice));
     }
     let old = Side::open(old_slice, old_dir)?;
     let new = Side::open(new_slice, new_dir)?;
@@ -2401,6 +2478,64 @@ mod tests {
                 pie_segs
             ),
             "x = dat_#[i] + field_0x1000 + strip + 0x10 + 0x00ff; /* café_# «sub_#» */"
+        );
+    }
+    #[test]
+    fn negated_constants_keep_their_sign() {
+        let c = |l: &str| {
+            extract_non_addr_consts(l, FnRenderKind::C)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            c("  h = (h ^ -0x61c88647) + x - 0x41 + y-0x10;"),
+            ["-0x61c88647", "0x41", "0x10"]
+        );
+        assert_eq!(
+            c("  f(-0x8, a - -0x20, b-- -0x30, -100);"),
+            ["-0x8", "-0x20", "0x30", "-0x64"]
+        );
+        assert_eq!(c("  return -0x0;"), ["0x0"]);
+        assert_eq!(c("  x = -0x0;"), ["0x0"]);
+        assert_eq!(c("  return -0x61c88647;"), ["-0x61c88647"]);
+        assert_eq!(c("  case -0x10:"), ["-0x10"]);
+        let a = |l: &str| {
+            extract_non_addr_consts(l, FnRenderKind::Asm)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(a("  0x401000: add rsp, -0x18"), ["-0x18"]);
+        assert_eq!(a("  0x401000: push -0x10"), ["-0x10"]);
+        assert_eq!(
+            a("  0x401004: mov dword ptr [rbp-0x14], 0x7f"),
+            ["0x14", "0x7f"]
+        );
+
+        // A sign flip is a constant change, printed as written; a negated value inside a
+        // mapped segment is still an immediate, not an address.
+        let s = segs();
+        let la = ["  h = h * -0x61c88647;", "  v = v + -0x401000;"];
+        let lb = ["  h = h * 0x61c88647;", "  v = v + -0x401000;"];
+        let ops = vec![Op::Del(0), Op::Add(0), Op::Keep(1, 1)];
+        let d = Delta::default();
+        let sum = semantic_summary(&d, FnRenderKind::C, &la, &lb, &ops, &s, &s);
+        assert!(sum.contains("const: -0x61c88647 -> 0x61c88647"), "{sum}");
+        let la = ["  k = -0x401000;"];
+        let lb = ["  k = -0x401010;"];
+        let ops = vec![Op::Del(0), Op::Add(0)];
+        let sum = semantic_summary(&d, FnRenderKind::C, &la, &lb, &ops, &s, &s);
+        assert!(sum.contains("const: -0x401000 -> -0x401010"), "{sum}");
+    }
+
+    #[test]
+    fn auto_selected_note_names_both_sides_and_the_reverse() {
+        let old = "1111222233334444".repeat(4);
+        let new = "aaaabbbbccccdddd".repeat(4);
+        assert_eq!(
+            auto_selected_note(&old, &new),
+            "# auto-selected sole sibling workspace 1111222233334444 as ws_old -> ws_new=aaaabbbbccccdddd; reverse: lyse diff aaaabbbbccccdddd 1111222233334444"
         );
     }
 }

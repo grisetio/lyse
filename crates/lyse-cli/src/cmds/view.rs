@@ -402,7 +402,8 @@ fn kind_flag(kind: FnRenderKind) -> &'static str {
     }
 }
 
-fn need_gen(row: &FnRow, kind: FnRenderKind) -> u64 {
+/// INV-GEN-2 minimum generation a published `fn/` file of `kind` must carry for `row`.
+pub(crate) fn need_gen(row: &FnRow, kind: FnRenderKind) -> u64 {
     match kind {
         FnRenderKind::C => row.c_need_gen,
         FnRenderKind::Asm => row.asm_need_gen,
@@ -1247,6 +1248,59 @@ fn dispatch_view_miss(
         timeout_secs,
     };
     accepted_job(send_request(sock, &req)?, "ViewMiss")
+}
+
+/// Bounded on-demand renders for callers outside `view` (`dossier`): send one `ViewMiss`
+/// per `(va, kind)` before waiting on any (`lysed` coalesces and runs them concurrently),
+/// wait for every job under one shared `timeout_secs` deadline, then reopen the snapshot
+/// so newly published `fn/` files and `need_gen` values are visible. A job still running
+/// at the deadline stays queued and a failed job is not an error: callers read whatever
+/// fresh files exist. Errors only when no request was accepted (`lysed` unreachable,
+/// unsupported target, ...), when `lysed` stops answering, or when the reopen fails.
+pub(crate) fn materialize_fn_renders(
+    env: &LyseEnv,
+    snap: &WorkspaceSnapshot,
+    targets: &[(u64, FnRenderKind)],
+    timeout_secs: u32,
+) -> Result<WorkspaceSnapshot, CliError> {
+    let sock = env.daemon_sock();
+    let mut jobs: Vec<JobId> = Vec::new();
+    let mut first_err: Option<CliError> = None;
+    for &(va, kind) in targets {
+        match dispatch_view_miss(&sock, snap, va, kind, true, timeout_secs) {
+            Ok(job_id) if !jobs.contains(&job_id) => jobs.push(job_id),
+            Ok(_) => {}
+            // `lysed` is gone: the remaining requests would fail the same way.
+            Err(e) if e.code == ExitCode::DaemonUnavailable => {
+                first_err.get_or_insert(e);
+                break;
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if jobs.is_empty() {
+        return Err(first_err.unwrap_or_else(|| {
+            CliError::internal("E_INTERNAL: no render targets to materialize")
+        }));
+    }
+    let deadline = Instant::now() + std::time::Duration::from_secs(u64::from(timeout_secs));
+    for &job_id in &jobs {
+        let left_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        if left_ms == 0 {
+            break;
+        }
+        let left = u32::try_from(left_ms.div_ceil(1000)).unwrap_or(u32::MAX);
+        match wait_for_job(&sock, job_id, left) {
+            Ok(_) => {}
+            Err(e) if e.code == ExitCode::Timeout => break,
+            Err(e) => return Err(e),
+        }
+    }
+    WorkspaceSnapshot::open(env)
 }
 
 fn is_hex_text(s: &str) -> bool {

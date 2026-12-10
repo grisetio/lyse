@@ -135,6 +135,28 @@ impl WorkspaceSnapshot {
     /// import-name bytes after `file_off`, so a table preview never includes the bytes
     /// behind a handle (INV-RED-7). VA probes are indexed `MIN` lookups.
     pub fn data_extent(&self, schema: &FactsSchema, va: u64, file_off: u64, max_avail: u64) -> u64 {
+        self.extent_until(schema, va, file_off, max_avail, true)
+    }
+
+    /// Bytes from `va` to the next `xref` target, symbol, function entry, or sample-backed
+    /// `sym`/`imp` name bytes, capped at `max_avail`: the length a `--data` binding of the
+    /// table at `va` may cover. Unlike [`Self::data_extent`] it does not stop at `str`
+    /// rows that nothing references, which T0's blind scanner finds inside binary tables
+    /// (any 4 printable bytes of an S-box); a referenced string is an `xref` target and
+    /// still stops it. Only for lengths in `--data` specs, never for printed bytes.
+    pub fn bind_extent(&self, schema: &FactsSchema, va: u64, file_off: u64, max_avail: u64) -> u64 {
+        self.extent_until(schema, va, file_off, max_avail, false)
+    }
+
+    /// Shared body of [`Self::data_extent`] (`stop_at_str`) and [`Self::bind_extent`].
+    fn extent_until(
+        &self,
+        schema: &FactsSchema,
+        va: u64,
+        file_off: u64,
+        max_avail: u64,
+        stop_at_str: bool,
+    ) -> u64 {
         let min_after = |probes: &[String], from: u64| -> Option<u64> {
             let mut next: Option<u64> = None;
             for sql in probes {
@@ -153,7 +175,7 @@ impl WorkspaceSnapshot {
         if has(&schema.xref_cols, "to_va") {
             by_va.push("SELECT MIN(to_va) FROM xref WHERE to_va > ?1".into());
         }
-        if has(&schema.str_cols, "va") {
+        if stop_at_str && has(&schema.str_cols, "va") {
             by_va.push("SELECT MIN(va) FROM str WHERE va > ?1".into());
         }
         if has(&schema.sym_cols, "va") {
@@ -163,7 +185,7 @@ impl WorkspaceSnapshot {
             by_va.push("SELECT MIN(entry_va) FROM fn WHERE entry_va > ?1".into());
         }
         let mut by_off: Vec<String> = Vec::new();
-        if has(&schema.str_cols, "file_off") {
+        if stop_at_str && has(&schema.str_cols, "file_off") {
             let sample_backed = if has(&schema.str_cols, "blob_rel") {
                 " AND (blob_rel IS NULL OR blob_rel = '')"
             } else {
@@ -549,4 +571,99 @@ fn collect<T>(
         out.push(r.map_err(|e| ctx_err(what, e))?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(sql: &str) -> WorkspaceSnapshot {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE seg(va INTEGER, size INTEGER, file_off INTEGER, file_size INTEGER, perm TEXT, kind TEXT);
+             CREATE TABLE str(va INTEGER PRIMARY KEY, file_off INTEGER, byte_len INTEGER, blob_rel TEXT);
+             CREATE TABLE imp(slot_va INTEGER PRIMARY KEY, stub_va INTEGER, file_off INTEGER, byte_len INTEGER);
+             CREATE TABLE sym(handle TEXT PRIMARY KEY, va INTEGER, file_off INTEGER, byte_len INTEGER);
+             CREATE TABLE xref(fn_va INTEGER, to_va INTEGER);
+             CREATE TABLE fn(entry_va INTEGER PRIMARY KEY, size INTEGER);",
+        )
+        .unwrap();
+        conn.execute_batch(sql).unwrap();
+        let slice = lyse_proto::id::SliceSha256::digest(b"graph-extent");
+        WorkspaceSnapshot {
+            slice_sha256: slice,
+            ws_dir: std::env::temp_dir(),
+            manifest: lyse_proto::manifest::Manifest {
+                manifest_version: lyse_proto::manifest::MANIFEST_VERSION,
+                slice_sha256: slice,
+                generation: 1,
+                claims_seq: 0,
+                tier: lyse_proto::attest::IsolationTier::MicrovmStrict,
+                app_fns: 0,
+                lib_fns: 0,
+                pseudocode_fns: 0,
+                asm_fns: 0,
+                idx_files: std::collections::BTreeMap::new(),
+            },
+            facts: conn,
+        }
+    }
+
+    // Segment 0x402000 at file offset 0, a table at 0x402020 (off 0x20) referenced by code.
+    const TABLE_VA: u64 = 0x402020;
+    const TABLE_OFF: u64 = 0x20;
+    const AVAIL: u64 = 0x3e0;
+
+    #[test]
+    fn bind_extent_spans_unreferenced_strings_that_data_extent_stops_at() {
+        // A 4-byte printable run T0 indexed at +87 inside the table; nothing references it.
+        let snap = snapshot(
+            "INSERT INTO str VALUES (4202615, 119, 4, NULL);
+             INSERT INTO xref VALUES (4198400, 4202528), (4198400, 4202784);",
+        );
+        let schema = FactsSchema::load(&snap.facts);
+        assert_eq!(
+            snap.data_extent(&schema, TABLE_VA, TABLE_OFF, AVAIL),
+            87,
+            "previews stop before the string bytes (INV-RED-7)"
+        );
+        assert_eq!(snap.bind_extent(&schema, TABLE_VA, TABLE_OFF, AVAIL), 256);
+    }
+
+    #[test]
+    fn bind_extent_stops_at_referenced_strings_symbols_imports_and_functions() {
+        // A referenced string right after the 256-byte table.
+        let snap = snapshot(
+            "INSERT INTO str VALUES (4202784, 288, 8, NULL);
+             INSERT INTO xref VALUES (4198400, 4202528), (4198400, 4202784);",
+        );
+        let schema = FactsSchema::load(&snap.facts);
+        assert_eq!(snap.bind_extent(&schema, TABLE_VA, TABLE_OFF, AVAIL), 256);
+
+        // Sample-backed `sym` name bytes (by file offset only) at +100.
+        let snap = snapshot("INSERT INTO sym VALUES ('sym@x', NULL, 132, 6);");
+        let schema = FactsSchema::load(&snap.facts);
+        assert_eq!(snap.bind_extent(&schema, TABLE_VA, TABLE_OFF, AVAIL), 100);
+
+        // Import name bytes at +64 (offset 96); the zero-length row at +32 is ignored.
+        let snap = snapshot(
+            "INSERT INTO imp VALUES (1, NULL, 64, 0);
+             INSERT INTO imp VALUES (2, NULL, 96, 5);",
+        );
+        let schema = FactsSchema::load(&snap.facts);
+        assert_eq!(snap.bind_extent(&schema, TABLE_VA, TABLE_OFF, AVAIL), 64);
+
+        // A function entry at +32, a symbol VA at +16.
+        let snap = snapshot("INSERT INTO fn VALUES (4202560, 16);");
+        let schema = FactsSchema::load(&snap.facts);
+        assert_eq!(snap.bind_extent(&schema, TABLE_VA, TABLE_OFF, AVAIL), 32);
+        let snap = snapshot("INSERT INTO sym VALUES ('sym@y', 4202544, NULL, 0);");
+        let schema = FactsSchema::load(&snap.facts);
+        assert_eq!(snap.bind_extent(&schema, TABLE_VA, TABLE_OFF, AVAIL), 16);
+
+        // Nothing after the table: the segment's file-backed end.
+        let snap = snapshot("");
+        let schema = FactsSchema::load(&snap.facts);
+        assert_eq!(snap.bind_extent(&schema, TABLE_VA, TABLE_OFF, AVAIL), AVAIL);
+    }
 }

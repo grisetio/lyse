@@ -3,12 +3,15 @@
 //! Discovery runs in rounds until nothing changes:
 //!
 //! 1. **Recursive descent** from every known entry. Direct call targets become new entries.
-//!    Direct jumps to a known entry, to an address outside the code regions, or to an indirect-call
-//!    landing pad (`endbr64`, `bti c`) are tail calls. A call followed (after optional padding) by
-//!    a frame-setup prologue is treated as a call that does not return, and the prologue becomes a
-//!    new entry. Indirect jumps that dispatch through a jump table are resolved by
-//!    [`crate::jumptable`] (a forward symbolic data-flow pass over the function's blocks), and
-//!    descent continues at every validated case target until no new table resolves.
+//!    Direct jumps to a known entry or outside the code regions are tail calls, and unconditional
+//!    direct jumps to a landing pad, below the function's entry, across another non-speculative
+//!    entry, or (once intra-function descent finishes) to an unreached strong prologue are promoted
+//!    as tail-call targets.
+//!    A call followed (after optional padding) by a frame-setup prologue is treated as a call that
+//!    does not return, and the prologue becomes a new entry. Indirect jumps that dispatch through
+//!    a jump table are resolved by [`crate::jumptable`] (a forward symbolic data-flow pass over
+//!    the function's blocks), and descent continues at every validated case target until no new
+//!    table resolves.
 //! 2. **Refinement**: functions whose instructions now contain another entry are rebuilt, and
 //!    no-return functions are inferred as a fixpoint over tail calls. Calls to them end their
 //!    block, and their callers are rebuilt.
@@ -95,7 +98,7 @@ pub enum EntrySource {
     Seed(SeedKind),
     /// Target of a direct call.
     CallTarget,
-    /// Target of a direct jump that lands on an indirect-call landing pad.
+    /// Target of an unconditional direct jump promoted as a tail call.
     TailCallTarget,
     /// Target of an address-taking instruction.
     CodePointer,
@@ -103,6 +106,12 @@ pub enum EntrySource {
     Prologue,
     /// The first instruction after padding in an uncovered gap.
     GapStart,
+}
+
+impl EntrySource {
+    fn is_speculative(self) -> bool {
+        matches!(self, Self::CodePointer | Self::GapStart)
+    }
 }
 
 /// Tuning switches for [`analyze`]. The defaults favour recall on stripped binaries.
@@ -378,6 +387,9 @@ pub fn analyze(input: &AnalysisInput<'_>) -> Analysis {
         engine.stats.rounds = round + 1;
         engine.drain();
         engine.refine();
+        if engine.promote_provisional_tails() {
+            continue;
+        }
         let pointers = opts.code_pointer_scan && engine.scan_code_pointers();
         let prologues = opts.gap_prologue_scan && engine.scan_gaps(false);
         if pointers || prologues {
@@ -577,6 +589,9 @@ struct Meta {
     target_isas: Vec<(u64, Isa)>,
     tail_targets: Vec<u64>,
     promoted: Vec<(u64, EntrySource)>,
+    /// Candidate tail-call targets (backward, cross-region, cross-entry, or unreached strong
+    /// prologue) promoted by the engine only if no already-built function covers them.
+    provisional_tails: Vec<u64>,
 }
 
 struct FnState {
@@ -593,6 +608,9 @@ struct Ctx<'e, 'm> {
     noreturn: &'e HashSet<u64>,
     relocs: &'e [(u64, u8)],
     max_insns: usize,
+    /// True when the caller supplied table-level entry seeds (`Symbol`, `Unwind`, or
+    /// `FunctionStarts`), so unseeded `Prologue::Strong` targets are likely shrink-wrapped blocks.
+    has_entry_table: bool,
 }
 
 impl Ctx<'_, '_> {
@@ -651,6 +669,8 @@ struct Builder<'c, 'e, 'm> {
     isa: Isa,
     dec: &'static dyn Decoder,
     entry: u64,
+    /// True when descending a speculative `GapStart` or `CodePointer` candidate.
+    speculative: bool,
     insns: BTreeMap<u64, DecodedInsn>,
     leaders: BTreeSet<u64>,
     stops: HashSet<u64>,
@@ -662,6 +682,9 @@ struct Builder<'c, 'e, 'm> {
     indirect: Vec<u64>,
     /// Recovered jump tables by jump address.
     tables: BTreeMap<u64, JumpTable>,
+    /// Forward unconditional jumps `(from_va, target_va)` deferred until `work` drains so that
+    /// fallthroughs and conditional branches into the target are discovered first.
+    deferred: Vec<(u64, u64)>,
 }
 
 impl Builder<'_, '_, '_> {
@@ -675,6 +698,82 @@ impl Builder<'_, '_, '_> {
         } else {
             (target, Isa::Arm32)
         }
+    }
+
+    fn is_promoted(&self, target: u64) -> bool {
+        self.meta.promoted.iter().any(|&(va, _)| va == target)
+            || self.meta.provisional_tails.contains(&target)
+    }
+
+    fn promote_tail(&mut self, from: u64, target: u64) {
+        self.tail(from, target);
+        if !self.meta.promoted.iter().any(|&(va, _)| va == target) {
+            self.meta
+                .promoted
+                .push((target, EntrySource::TailCallTarget));
+        }
+    }
+
+    fn record_provisional_tail(&mut self, from: u64, target: u64) {
+        self.tail(from, target);
+        if !self.meta.provisional_tails.contains(&target) {
+            self.meta.provisional_tails.push(target);
+        }
+    }
+
+    fn has_entry_between(&self, lo: u64, hi: u64) -> bool {
+        if lo >= hi {
+            return false;
+        }
+        self.ctx
+            .entries
+            .range((lo + 1)..hi)
+            .any(|(_, src)| !src.is_speculative())
+            || self.meta.call_targets.iter().any(|&e| lo < e && e < hi)
+            || self.meta.promoted.iter().any(|&(e, _)| lo < e && e < hi)
+    }
+
+    /// True when an unconditional direct jump from `from` to `target` should end this block as a
+    /// provisional tail call without waiting for the rest of the current function to finish
+    /// descending.
+    fn is_provisional_immediate_tail(&self, from: u64, target: u64) -> bool {
+        let Some(bytes) = self.ctx.mem.slice_at(target) else {
+            return false;
+        };
+        let same_region = self
+            .ctx
+            .mem
+            .region(self.entry)
+            .zip(self.ctx.mem.region(target))
+            .is_some_and(|(a, b)| a.va == b.va);
+        if !same_region {
+            return true;
+        }
+        if (target < self.entry && from >= self.entry) || self.has_entry_between(self.entry, target)
+        {
+            let insn = self.dec.decode(target, bytes);
+            return insn.is_valid() && insn.flow != FlowKind::Trap;
+        }
+        false
+    }
+
+    /// True when a deferred forward unconditional jump to `target` lands on a separate tail-called
+    /// function rather than an intra-function block. Runs only after `self.work` drains, so
+    /// fallthroughs and conditional branches into shrink-wrapped blocks or loop headers have
+    /// already decoded into `self.insns`.
+    fn is_deferred_tail_call(&self, target: u64) -> bool {
+        let Some(bytes) = self.ctx.mem.slice_at(target) else {
+            return false;
+        };
+        let target_insn = self.dec.decode(target, bytes);
+        if !target_insn.is_valid() || target_insn.flow == FlowKind::Trap {
+            return false;
+        }
+        if self.insns.range(target..).next().is_some() {
+            return false;
+        }
+        (!self.ctx.has_entry_table && self.dec.prologue(bytes) >= Prologue::Strong)
+            || self.has_entry_between(self.entry, target)
     }
 
     fn branch_target(&mut self, from: u64, target: u64, conditional: bool) {
@@ -691,18 +790,27 @@ impl Builder<'_, '_, '_> {
             self.has_invalid = true;
             return;
         }
-        if !conditional
-            && !self.insns.contains_key(&target)
-            && ctx
+        if !conditional && !self.insns.contains_key(&target) && !self.leaders.contains(&target) {
+            if self.is_promoted(target) {
+                self.tail(from, target);
+                return;
+            }
+            if ctx
                 .mem
                 .slice_at(target)
                 .is_some_and(|b| self.dec.prologue(b) == Prologue::LandingPad)
-        {
-            self.tail(from, target);
-            self.meta
-                .promoted
-                .push((target, EntrySource::TailCallTarget));
-            return;
+            {
+                self.promote_tail(from, target);
+                return;
+            }
+            if !self.speculative {
+                if self.is_provisional_immediate_tail(from, target) {
+                    self.record_provisional_tail(from, target);
+                    return;
+                }
+                self.deferred.push((from, target));
+                return;
+            }
         }
         self.leaders.insert(target);
         self.work.push(target);
@@ -747,6 +855,51 @@ impl Builder<'_, '_, '_> {
     }
 
     fn descend(&mut self) {
+        loop {
+            self.descend_work();
+            // Resolve deferred forward unconditional jumps in ascending target order so that any
+            // earlier intra-function block decodes first (either falling through into a later
+            // target or recording its terminator before it).
+            let Some(idx) = self
+                .deferred
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &(from, target))| (target, from))
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            let (from, target) = self.deferred.swap_remove(idx);
+            if self.insns.contains_key(&target) || self.leaders.contains(&target) {
+                self.leaders.insert(target);
+                if !self.insns.contains_key(&target) {
+                    self.work.push(target);
+                }
+                continue;
+            }
+            if self.ctx.entries.contains_key(&target) || self.is_promoted(target) {
+                self.tail(from, target);
+                continue;
+            }
+            if self.is_deferred_tail_call(target) {
+                self.record_provisional_tail(from, target);
+            } else {
+                self.leaders.insert(target);
+                self.work.push(target);
+            }
+        }
+        for c in &self.calls {
+            if c.kind == CallKind::TailCall
+                && let Some(t) = c.target
+                && t != self.entry
+                && self.insns.contains_key(&t)
+            {
+                self.leaders.insert(t);
+            }
+        }
+    }
+
+    fn descend_work(&mut self) {
         let ctx = self.ctx;
         let align = self.isa.insn_align();
         let thumb = self.isa == Isa::Thumb;
@@ -1104,6 +1257,7 @@ fn build(ctx: &Ctx<'_, '_>, entry: u64, isa: Isa, source: EntrySource) -> FnStat
         isa,
         dec: decoder_for(isa),
         entry,
+        speculative: source.is_speculative(),
         insns: BTreeMap::new(),
         leaders: BTreeSet::from([entry]),
         stops: HashSet::new(),
@@ -1113,6 +1267,7 @@ fn build(ctx: &Ctx<'_, '_>, entry: u64, isa: Isa, source: EntrySource) -> FnStat
         has_invalid: false,
         indirect: Vec::new(),
         tables: BTreeMap::new(),
+        deferred: Vec::new(),
     };
     b.descend();
     while b.resolve_tables() {
@@ -1164,10 +1319,19 @@ fn build(ctx: &Ctx<'_, '_>, entry: u64, isa: Isa, source: EntrySource) -> FnStat
     data.dedup();
 
     let mut calls = b.calls;
+    calls.retain(|c| {
+        !(c.kind == CallKind::TailCall
+            && c.target
+                .is_some_and(|t| t != entry && b.insns.contains_key(&t)))
+    });
     calls.sort_unstable();
     calls.dedup();
 
     let mut meta = b.meta;
+    meta.tail_targets
+        .retain(|&t| !(t != entry && b.insns.contains_key(&t)));
+    meta.provisional_tails
+        .retain(|&t| !(t != entry && b.insns.contains_key(&t)));
     for v in [&mut meta.call_targets, &mut meta.tail_targets] {
         v.sort_unstable();
         v.dedup();
@@ -1336,6 +1500,8 @@ struct Engine<'a> {
     stats: AnalysisStats,
     /// Bytes covered by built functions; `None` after a rebuild shrank a function.
     cov: Option<Coverage>,
+    /// True when input seeds include `Symbol`, `Unwind`, or `FunctionStarts`.
+    has_entry_table: bool,
 }
 
 impl<'a> Engine<'a> {
@@ -1345,6 +1511,12 @@ impl<'a> Engine<'a> {
         relocs.retain(|r| r.1 > 0);
         relocs.sort_unstable();
         let hints: HashSet<u64> = input.noreturn.iter().copied().collect();
+        let has_entry_table = input.seeds.iter().any(|s| {
+            matches!(
+                s.kind,
+                SeedKind::Symbol | SeedKind::Unwind | SeedKind::FunctionStarts
+            )
+        });
         let mut engine = Engine {
             isa: input.isa,
             mem,
@@ -1358,6 +1530,7 @@ impl<'a> Engine<'a> {
             queue: Vec::new(),
             stats: AnalysisStats::default(),
             cov: None,
+            has_entry_table,
         };
         engine.stats.total_bytes = engine
             .mem
@@ -1386,6 +1559,7 @@ impl<'a> Engine<'a> {
             noreturn: &self.noreturn,
             relocs: &self.relocs,
             max_insns: self.opts.max_fn_insns,
+            has_entry_table: self.has_entry_table,
         }
     }
 
@@ -1561,10 +1735,21 @@ impl<'a> Engine<'a> {
             .find(|b| b.start_va == va)
             .and_then(|b| b.insns.first())
             .is_some_and(|i| i.flow != FlowKind::Trap);
+        let tail_hits_covered = st
+            .meta
+            .promoted
+            .iter()
+            .any(|&(t, src)| src == EntrySource::TailCallTarget && covered.find(t).is_some())
+            || st
+                .meta
+                .provisional_tails
+                .iter()
+                .any(|&t| covered.find(t).is_some());
         let clean = entry_ok
             && !st.func.has_invalid
             && !st.meta.fell_off
             && !st.meta.truncated
+            && !tail_hits_covered
             && st.func.insns().all(|i| !i.rare && !covered.conflicts(i));
         if !clean {
             self.stats.speculative_rejected += 1;
@@ -1587,6 +1772,27 @@ impl<'a> Engine<'a> {
         covered.insert_fn(&st);
         self.absorb(&st.meta, isa);
         self.funcs.insert(va, st);
+    }
+
+    /// Promote provisional tail-call targets recorded by built functions, skipping any target
+    /// that already lies inside a built function's instructions (for example, a GCC `.cold`
+    /// fragment jumping back into a join block of its parent function).
+    fn promote_provisional_tails(&mut self) -> bool {
+        let covered = self.take_coverage();
+        let mut candidates: BTreeMap<u64, Isa> = BTreeMap::new();
+        for st in self.funcs.values() {
+            for &t in &st.meta.provisional_tails {
+                if !self.entries.contains_key(&t) && covered.find(t).is_none() {
+                    candidates.entry(t).or_insert(st.func.isa);
+                }
+            }
+        }
+        self.cov = Some(covered);
+        let mut added = false;
+        for (t, isa) in candidates {
+            added |= self.add_entry(t, isa, EntrySource::TailCallTarget);
+        }
+        added
     }
 
     fn scan_code_pointers(&mut self) -> bool {
@@ -1787,5 +1993,770 @@ impl<'a> Engine<'a> {
             functions,
             stats,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed(va: u64) -> Seed {
+        Seed {
+            va,
+            kind: SeedKind::EntryPoint,
+        }
+    }
+
+    fn emit_jmp32(buf: &mut Vec<u8>, base: u64, target: u64) -> u64 {
+        let va = base + buf.len() as u64;
+        let rel = (target as i64 - (va as i64 + 5)) as i32;
+        buf.push(0xE9);
+        buf.extend_from_slice(&rel.to_le_bytes());
+        va
+    }
+
+    fn emit_call32(buf: &mut Vec<u8>, base: u64, target: u64) {
+        let va = base + buf.len() as u64;
+        let rel = (target as i64 - (va as i64 + 5)) as i32;
+        buf.push(0xE8);
+        buf.extend_from_slice(&rel.to_le_bytes());
+    }
+
+    fn pad_to(buf: &mut Vec<u8>, base: u64, target: u64, fill: u8) {
+        assert!(base + buf.len() as u64 <= target);
+        buf.resize((target - base) as usize, fill);
+    }
+
+    #[test]
+    fn forward_tail_call_to_strong_prologue_promotes_callee_and_shared_epilogue_does_not() {
+        let base = 0x40_1000u64;
+        let helper_va = 0x40_1020u64;
+
+        // Forward tail call to an unreached strong-prologue callee (`push rbp; mov rbp, rsp`)
+        // promotes the callee.
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x85, 0xFF]); // test edi, edi
+        code.extend_from_slice(&[0x74, 0x08]); // je +8 -> .Lret
+        code.extend_from_slice(&[0x83, 0xC7, 0x01]); // add edi, 1
+        let jmp_va = emit_jmp32(&mut code, base, helper_va);
+        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        code.push(0xC3); // ret
+        pad_to(&mut code, base, helper_va, 0x90);
+        // callee at 0x40_1020 with strong prologue:
+        //   push rbp; mov rbp, rsp; mov eax, edi; pop rbp; ret
+        code.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, 0x89, 0xF8, 0x5D, 0xC3]);
+
+        let an = analyze_code_section(Isa::X86_64, base, &code, &[seed(base)], &[]);
+        assert_eq!(an.entries(), vec![base, helper_va]);
+
+        let caller = an.function(base).unwrap();
+        let helper = an.function(helper_va).unwrap();
+        assert_eq!(helper.source, EntrySource::TailCallTarget);
+        assert_eq!(
+            caller.calls,
+            vec![CallEdge {
+                from_va: jmp_va,
+                target: Some(helper_va),
+                kind: CallKind::TailCall,
+            }]
+        );
+        assert!(caller.span().1 < helper_va);
+
+        // S10: framed shared epilogue (`pop rbx; ret`) after 16-byte NOP padding with no
+        // intervening function must NOT be split into a separate function.
+        let mut epilogue_code = Vec::new();
+        epilogue_code.push(0x53); // push rbx
+        epilogue_code.extend_from_slice(&[0x85, 0xFF]); // test edi, edi
+        epilogue_code.extend_from_slice(&[0x74, 0x07]); // je +7 -> second jmp
+        epilogue_code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        emit_jmp32(&mut epilogue_code, base, helper_va);
+        epilogue_code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+        emit_jmp32(&mut epilogue_code, base, helper_va);
+        pad_to(&mut epilogue_code, base, helper_va, 0x90);
+        epilogue_code.extend_from_slice(&[0x5B, 0xC3]); // pop rbx; ret
+
+        let an_ep = analyze_code_section(Isa::X86_64, base, &epilogue_code, &[seed(base)], &[]);
+        assert_eq!(an_ep.entries(), vec![base]);
+        assert!(an_ep.function(base).unwrap().calls.is_empty());
+    }
+
+    #[test]
+    fn backward_tail_call_below_entry_promotes_leaf_helper() {
+        let base = 0x40_1000u64;
+        let helper_va = base;
+        let caller_va = 0x40_1010u64;
+
+        let mut code = Vec::new();
+        // leaf_helper at 0x40_1000 (not seeded, no prologue):
+        //   lea eax, [rdi + 1]
+        //   ret
+        code.extend_from_slice(&[0x8D, 0x47, 0x01, 0xC3]);
+        pad_to(&mut code, base, caller_va, 0x90);
+        // caller at 0x40_1010 (seeded):
+        //   add edi, edi
+        //   jmp helper_va (backward < self.entry)
+        code.extend_from_slice(&[0x01, 0xFF]);
+        let jmp_va = emit_jmp32(&mut code, base, helper_va);
+
+        let an = analyze_code_section(Isa::X86_64, base, &code, &[seed(caller_va)], &[]);
+        assert_eq!(an.entries(), vec![helper_va, caller_va]);
+
+        let caller = an.function(caller_va).unwrap();
+        let helper = an.function(helper_va).unwrap();
+        assert_eq!(helper.source, EntrySource::TailCallTarget);
+        assert_eq!(
+            caller.calls,
+            vec![CallEdge {
+                from_va: jmp_va,
+                target: Some(helper_va),
+                kind: CallKind::TailCall,
+            }]
+        );
+        assert_eq!(caller.span().0, caller_va);
+        assert!(!caller.noreturn);
+        assert!(!helper.noreturn);
+    }
+
+    #[test]
+    fn forward_tail_call_past_called_helper_promotes_stripped_leaf_helper() {
+        let base = 0x40_1000u64;
+        let mid_va = 0x40_1100u64;
+        let tail_va = 0x40_1200u64;
+
+        let mut code = Vec::new();
+        // caller at 0x40_1000 calls mid_va and tail-calls stripped leaf tail_va.
+        emit_call32(&mut code, base, mid_va);
+        code.extend_from_slice(&[0x89, 0xC7]); // mov edi, eax
+        let jmp_va = emit_jmp32(&mut code, base, tail_va);
+        pad_to(&mut code, base, mid_va, 0xCC);
+        // mid_va: leaf helper
+        code.extend_from_slice(&[0x8D, 0x47, 0x02, 0xC3]); // lea eax, [rdi+2]; ret
+        pad_to(&mut code, base, tail_va, 0xCC);
+        // tail_va: stripped leaf helper (no endbr64, no push rbp)
+        code.extend_from_slice(&[0x8D, 0x47, 0x05, 0xC3]); // lea eax, [rdi+5]; ret
+
+        let an = analyze_code_section(Isa::X86_64, base, &code, &[seed(base)], &[]);
+        assert_eq!(an.entries(), vec![base, mid_va, tail_va]);
+
+        let caller = an.function(base).unwrap();
+        assert_eq!(
+            an.function(tail_va).unwrap().source,
+            EntrySource::TailCallTarget
+        );
+        assert!(caller.calls.contains(&CallEdge {
+            from_va: jmp_va,
+            target: Some(tail_va),
+            kind: CallKind::TailCall,
+        }));
+        assert!(caller.span().1 < mid_va);
+    }
+
+    #[test]
+    fn intra_function_nop_padded_loop_header_is_not_split() {
+        let base = 0x40_1000u64;
+        let loop_va = 0x40_1020u64;
+
+        // Pattern A: forward unconditional `jmp` to a 16-byte-aligned NOP-padded loop header
+        // whose other predecessor falls through after a normal instruction (`xor eax, eax`).
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x85, 0xFF]); // test edi, edi
+        code.extend_from_slice(&[0x74, 0x0A]); // je +10 -> .Lzero
+        code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+        emit_jmp32(&mut code, base, loop_va);
+        // .Lzero: normal instruction falling through NOP padding into loop_va
+        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        pad_to(&mut code, base, loop_va, 0x90);
+        // .Lloop (16-byte aligned):
+        code.extend_from_slice(&[0x83, 0xC0, 0x01]); // add eax, 1
+        code.extend_from_slice(&[0x39, 0xF8]); // cmp eax, edi
+        code.extend_from_slice(&[0x7C, 0xF9]); // jl .Lloop (-7)
+        code.push(0xC3); // ret
+
+        let an = analyze_code_section(Isa::X86_64, base, &code, &[seed(base)], &[]);
+        assert_eq!(an.entries(), vec![base], "Pattern A must not split loop");
+        assert!(an.function(base).unwrap().calls.is_empty());
+
+        // Pattern B: fallthrough through NOP padding into a 16-byte-aligned loop header with an
+        // unconditional back-edge `jmp` to the loop header.
+        let mut code_b = Vec::new();
+        code_b.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        pad_to(&mut code_b, base, 0x40_1010, 0x90);
+        // .Lloop at 0x40_1010:
+        code_b.extend_from_slice(&[0x83, 0xC0, 0x01]); // add eax, 1
+        code_b.extend_from_slice(&[0x39, 0xF8]); // cmp eax, edi
+        code_b.extend_from_slice(&[0x7D, 0x05]); // jge .Ldone (+5, past jmp32)
+        emit_jmp32(&mut code_b, base, 0x40_1010);
+        // .Ldone:
+        code_b.push(0xC3); // ret
+
+        let an_b = analyze_code_section(Isa::X86_64, base, &code_b, &[seed(base)], &[]);
+        assert_eq!(an_b.entries(), vec![base], "Pattern B must not split loop");
+        assert!(an_b.function(base).unwrap().calls.is_empty());
+
+        // Pattern C: forward unconditional `jmp` over a NOP-padded loop body to the loop check.
+        let mut code_c = Vec::new();
+        let body_va = 0x40_1010u64;
+        let cond_va = 0x40_1013u64;
+        code_c.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        emit_jmp32(&mut code_c, base, cond_va);
+        pad_to(&mut code_c, base, body_va, 0x90);
+        // .Lbody (16-byte aligned):
+        code_c.extend_from_slice(&[0x83, 0xC0, 0x01]); // add eax, 1 (3 bytes -> 0x40_1013)
+        // .Lcond:
+        code_c.extend_from_slice(&[0x39, 0xF8]); // cmp eax, edi
+        code_c.extend_from_slice(&[0x7C, 0xF9]); // jl .Lbody (-7)
+        code_c.push(0xC3); // ret
+
+        let an_c = analyze_code_section(Isa::X86_64, base, &code_c, &[seed(base)], &[]);
+        assert_eq!(an_c.entries(), vec![base], "Pattern C must not split loop");
+        assert!(an_c.function(base).unwrap().calls.is_empty());
+    }
+
+    #[test]
+    fn aarch64_tail_call_backward_and_forward_past_called_helper() {
+        let base = 0x1_0000u64;
+        let mut words: Vec<u32> = Vec::new();
+        let b_word = |from_idx: usize, to_idx: usize| -> u32 {
+            let imm26 = ((to_idx as isize - from_idx as isize) as u32) & 0x03FF_FFFF;
+            0x1400_0000 | imm26
+        };
+        let bl_word = |from_idx: usize, to_idx: usize| -> u32 {
+            let imm26 = ((to_idx as isize - from_idx as isize) as u32) & 0x03FF_FFFF;
+            0x9400_0000 | imm26
+        };
+        // idx 0..2: backward leaf helper (no bti, no stp): add x0, x0, #1; ret
+        words.push(0x9100_0400); // add x0, x0, #1
+        words.push(0xD65F_03C0); // ret
+        // idx 2..6: caller (seeded at idx 2):
+        //   cbz x0, idx 4
+        //   b idx 0 (backward tail call)
+        //   bl idx 6 (calls intervening helper)
+        //   b idx 8 (forward tail call past intervening helper)
+        // idx 6..8: mid helper: add x0, x0, #3; ret
+        // idx 8..10: forward leaf helper (no bti, no stp): add x0, x0, #2; ret
+        let caller_va = base + 2 * 4;
+        let mid_va = base + 6 * 4;
+        let fwd_helper_va = base + 8 * 4;
+        words.push(0xB400_0040); // cbz x0, +8 (idx 4)
+        words.push(b_word(3, 0)); // b idx 0
+        words.push(bl_word(4, 6)); // bl idx 6
+        words.push(b_word(5, 8)); // b idx 8
+        words.push(0x9100_0C00); // add x0, x0, #3
+        words.push(0xD65F_03C0); // ret
+        words.push(0x9100_0800); // add x0, x0, #2
+        words.push(0xD65F_03C0); // ret
+
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let an = analyze_code_section(Isa::Aarch64, base, &code, &[seed(caller_va)], &[]);
+        assert_eq!(an.entries(), vec![base, caller_va, mid_va, fwd_helper_va]);
+        assert_eq!(
+            an.function(base).unwrap().source,
+            EntrySource::TailCallTarget
+        );
+        assert_eq!(
+            an.function(fwd_helper_va).unwrap().source,
+            EntrySource::TailCallTarget
+        );
+        let caller = an.function(caller_va).unwrap();
+        assert_eq!(
+            caller.calls,
+            vec![
+                CallEdge {
+                    from_va: base + 3 * 4,
+                    target: Some(base),
+                    kind: CallKind::TailCall,
+                },
+                CallEdge {
+                    from_va: base + 4 * 4,
+                    target: Some(mid_va),
+                    kind: CallKind::Call,
+                },
+                CallEdge {
+                    from_va: base + 5 * 4,
+                    target: Some(fwd_helper_va),
+                    kind: CallKind::TailCall,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn aarch64_shrink_wrapped_strong_prologue_join_block_is_not_split() {
+        let base = 0x1_0000u64;
+        // S9 repro (`lua_closeslot` shape): a branch and a fallthrough both reach an interior
+        // `stp x29, x30, [sp, #-16]!` shrink-wrapped save point.
+        let words: [u32; 8] = [
+            0xB400_0040, // cbz x0, +8 -> idx 2 (branch around fast path)
+            0x1400_0002, // b +8 -> idx 3 (unconditional branch to shrink-wrapped stp)
+            0x9100_0400, // add x0, x0, #1 (falls through into idx 3)
+            0xA9BF_7BFD, // stp x29, x30, [sp, #-16]! (Prologue::Strong join block)
+            0x9100_03FD, // mov x29, sp
+            0x9100_0800, // add x0, x0, #2
+            0xA8C1_7BFD, // ldp x29, x30, [sp], #16
+            0xD65F_03C0, // ret
+        ];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let an = analyze_code_section(Isa::Aarch64, base, &code, &[seed(base)], &[]);
+        assert_eq!(an.entries(), vec![base]);
+        let func = an.function(base).unwrap();
+        assert!(func.calls.is_empty());
+        assert!(func.insns().any(|i| i.va == base + 3 * 4));
+    }
+
+    #[test]
+    fn speculative_gap_after_inferred_noreturn_jumping_back_into_caller_is_rejected() {
+        let base = 0x40_1000u64;
+        let abort_va = base;
+        let caller_va = 0x40_1010u64;
+
+        // Pattern 1 (GapStart): dead code immediately after an inferred no-return call jumps back
+        // into an earlier block of `caller`. Speculative descent must follow the jump into
+        // `caller`'s return instead of promoting it as a tail call, so the gap candidate is
+        // rejected and `caller` is not split.
+        let mut code = Vec::new();
+        // abort_fn at 0x40_1000: `ud2` (inferred no-return)
+        code.extend_from_slice(&[0x0F, 0x0B]);
+        pad_to(&mut code, base, caller_va, 0xCC);
+        // caller at 0x40_1010:
+        //   0x40_1010: test edi, edi
+        //   0x40_1012: jne .Lfail (+3 -> 0x40_1017)
+        // .Lret (0x40_1014):
+        //   0x40_1014: xor eax, eax
+        //   0x40_1016: ret
+        // .Lfail (0x40_1017):
+        //   0x40_1017: call abort_va (ends at 0x40_101C; inferred no-return on refine)
+        // dead gap (0x40_101C):
+        //   0x40_101C: add eax, 1
+        //   0x40_101F: jmp .Lret (0x40_1014)
+        code.extend_from_slice(&[0x85, 0xFF]); // test edi, edi
+        code.extend_from_slice(&[0x75, 0x03]); // jne +3 -> .Lfail
+        let ret_block_va = base + code.len() as u64;
+        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        code.push(0xC3); // ret
+        emit_call32(&mut code, base, abort_va);
+        let gap_va = base + code.len() as u64;
+        code.extend_from_slice(&[0x83, 0xC0, 0x01]); // add eax, 1
+        emit_jmp32(&mut code, base, ret_block_va);
+
+        let an = analyze_code_section(Isa::X86_64, base, &code, &[seed(caller_va)], &[]);
+        assert_eq!(an.entries(), vec![abort_va, caller_va]);
+        assert!(an.function(gap_va).is_none());
+        assert!(an.function(ret_block_va).is_none());
+        assert!(an.stats.speculative_rejected > 0);
+        assert!(an.function(abort_va).unwrap().noreturn);
+        assert!(!an.function(caller_va).unwrap().noreturn);
+
+        // Pattern 2 (Prologue in gap): even if dead gap code contains a frame prologue that
+        // `scan_gaps` tries speculatively, promoting a tail call into already-covered bytes of
+        // `caller` must reject the candidate.
+        let mut code_p = Vec::new();
+        code_p.extend_from_slice(&[0x0F, 0x0B]); // abort_fn: ud2
+        pad_to(&mut code_p, base, caller_va, 0xCC);
+        code_p.extend_from_slice(&[0x85, 0xFF]); // test edi, edi
+        code_p.extend_from_slice(&[0x75, 0x03]); // jne +3 -> .Lfail
+        let ret_block_p = base + code_p.len() as u64;
+        code_p.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        code_p.push(0xC3); // ret
+        emit_call32(&mut code_p, base, abort_va);
+        code_p.extend_from_slice(&[0x83, 0xC0, 0x01]); // dead insn so `function_after_call` skips
+        let gap_p = base + code_p.len() as u64;
+        code_p.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5]); // push rbp; mov rbp, rsp
+        emit_jmp32(&mut code_p, base, ret_block_p);
+
+        let an_p = analyze_code_section(Isa::X86_64, base, &code_p, &[seed(caller_va)], &[]);
+        assert_eq!(an_p.entries(), vec![abort_va, caller_va]);
+        assert!(an_p.function(gap_p).is_none());
+        assert!(an_p.function(ret_block_p).is_none());
+        assert!(an_p.stats.speculative_rejected > 0);
+    }
+
+    #[test]
+    fn nop_padded_loop_header_with_decoded_code_past_target_is_not_split() {
+        let base = 0x40_1000u64;
+        let header_va = 0x40_1020u64;
+        let exit_va = 0x40_1030u64;
+
+        // Reproduces the `luaK_finish` / `auxsort` layout: an early branch reaches `.Lexit` past
+        // `.Lheader`, then `jmp .Lheader` jumps over NOP padding into a 16-byte-aligned loop
+        // header that has its own back-edge `jmp .Lheader`.
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x85, 0xFF]); // test edi, edi
+        code.extend_from_slice(&[0x7E, (exit_va - (base + 4)) as u8]); // jle .Lexit
+        emit_jmp32(&mut code, base, header_va);
+        pad_to(&mut code, base, header_va, 0x90);
+        // .Lheader (16-byte aligned):
+        code.extend_from_slice(&[0x83, 0xEF, 0x01]); // sub edi, 1
+        let jz_next = base + code.len() as u64 + 2;
+        code.extend_from_slice(&[0x74, (exit_va - jz_next) as u8]); // jz .Lexit
+        emit_jmp32(&mut code, base, header_va);
+        pad_to(&mut code, base, exit_va, 0x90);
+        // .Lexit:
+        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        code.push(0xC3); // ret
+
+        let an = analyze_code_section(Isa::X86_64, base, &code, &[seed(base)], &[]);
+        assert_eq!(an.entries(), vec![base]);
+        assert!(an.function(header_va).is_none());
+        assert!(an.function(base).unwrap().calls.is_empty());
+    }
+
+    #[test]
+    fn arm32_branch_over_zero_literal_pool_word_is_not_split() {
+        let base = 0x1_0000u64;
+        // A32 function:
+        //   0x10000: ldr r0, [pc, #0]  ; loads literal at 0x10008 (pc = 0x10000 + 8)
+        //   0x10004: b 0x1000C         ; skip zero literal-pool word
+        //   0x10008: .word 0x00000000  ; all-zero literal-pool word
+        //   0x1000C: bx lr             ; return
+        let words: [u32; 4] = [
+            0xE59F_0000, // ldr r0, [pc, #0]
+            0xEA00_0000, // b +8 (pc+8 = 0x1000C)
+            0x0000_0000, // zero literal-pool word
+            0xE12F_FF1E, // bx lr
+        ];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let an = analyze_code_section(Isa::Arm32, base, &code, &[seed(base)], &[]);
+        assert_eq!(an.entries(), vec![base]);
+        assert!(an.function(base).unwrap().calls.is_empty());
+    }
+
+    #[test]
+    fn x86_64_exit_block_before_nop_padded_loop_header_is_not_split() {
+        let base = 0x40_1000u64;
+        let hdr_va = 0x40_1020u64;
+
+        // S2 x86-64 layout:
+        //   0x401000: test edi, edi
+        //   0x401002: jle .Lexit (0x40100b)
+        //   0x401004: xor eax, eax
+        //   0x401006: jmp .Lhdr (0x401020)
+        // .Lexit (0x40100b):
+        //   0x40100b: xor eax, eax
+        //   0x40100d: ret
+        //   0x40100e..0x401020: NOP pad
+        // .Lhdr (0x401020, 16-aligned):
+        //   0x401020: add eax, 1
+        //   0x401023: sub edi, 1
+        //   0x401026: jne .Lhdr (-8)
+        //   0x401028: ret
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x85, 0xFF]); // test edi, edi
+        code.extend_from_slice(&[0x7E, 0x07]); // jle .Lexit (+7 -> 0x40100b)
+        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        emit_jmp32(&mut code, base, hdr_va);
+        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        code.push(0xC3); // ret
+        pad_to(&mut code, base, hdr_va, 0x90);
+        code.extend_from_slice(&[0x83, 0xC0, 0x01]); // add eax, 1
+        code.extend_from_slice(&[0x83, 0xEF, 0x01]); // sub edi, 1
+        code.extend_from_slice(&[0x75, 0xF8]); // jne .Lhdr (-8)
+        code.push(0xC3); // ret
+
+        let an = analyze_code_section(Isa::X86_64, base, &code, &[seed(base)], &[]);
+        assert_eq!(an.entries(), vec![base]);
+        let func = an.function(base).unwrap();
+        assert!(func.calls.is_empty());
+        assert!(func.insns().any(|i| i.va == hdr_va));
+    }
+
+    #[test]
+    fn aarch64_exit_block_before_nop_padded_loop_header_is_not_split() {
+        let base = 0x1_0000u64;
+        let hdr_va = 0x1_0018u64;
+
+        // S2 AArch64 layout:
+        //   0x10000: cbz x0, .Lexit (+12 -> 0x1000c)
+        //   0x10004: add x1, x0, #1
+        //   0x10008: b .Lhdr (+16 -> 0x10018)
+        // .Lexit (0x1000c):
+        //   0x1000c: movz x0, #0
+        //   0x10010: ret
+        //   0x10014: nop
+        // .Lhdr (0x10018):
+        //   0x10018: add x1, x1, #1
+        //   0x1001c: subs x0, x0, #1
+        //   0x10020: b.ne .Lhdr (-8 -> 0x10018)
+        //   0x10024: ret
+        let words: [u32; 10] = [
+            0xB400_0060, // cbz x0, +12
+            0x9100_0401, // add x1, x0, #1
+            0x1400_0004, // b +16
+            0xD280_0000, // movz x0, #0
+            0xD65F_03C0, // ret
+            0xD503_201F, // nop
+            0x9100_0421, // add x1, x1, #1
+            0xF100_0400, // subs x0, x0, #1
+            0x54FF_FFC1, // b.ne -8
+            0xD65F_03C0, // ret
+        ];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+
+        let an = analyze_code_section(Isa::Aarch64, base, &code, &[seed(base)], &[]);
+        assert_eq!(an.entries(), vec![base]);
+        let func = an.function(base).unwrap();
+        assert!(func.calls.is_empty());
+        assert!(func.insns().any(|i| i.va == hdr_va));
+    }
+
+    #[test]
+    fn x86_64_loop_header_jumping_back_to_early_exit_block_does_not_cascade_split() {
+        let base = 0x40_1000u64;
+        let hdr_va = 0x40_1020u64;
+
+        // S7 x86-64 layout: S2 with `jmp .Lexit` at the end of `.Lhdr`.
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x85, 0xFF]); // test edi, edi
+        code.extend_from_slice(&[0x7E, 0x07]); // jle .Lexit (+7 -> 0x40100b)
+        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        emit_jmp32(&mut code, base, hdr_va);
+        let exit_va = base + code.len() as u64;
+        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        code.push(0xC3); // ret
+        pad_to(&mut code, base, hdr_va, 0x90);
+        code.extend_from_slice(&[0x83, 0xC0, 0x01]); // add eax, 1
+        code.extend_from_slice(&[0x83, 0xEF, 0x01]); // sub edi, 1
+        code.extend_from_slice(&[0x75, 0xF8]); // jne .Lhdr (-8)
+        emit_jmp32(&mut code, base, exit_va);
+
+        let an = analyze_code_section(Isa::X86_64, base, &code, &[seed(base)], &[]);
+        assert_eq!(an.entries(), vec![base]);
+        let func = an.function(base).unwrap();
+        assert!(func.calls.is_empty());
+        assert!(func.insns().any(|i| i.va == exit_va));
+        assert!(func.insns().any(|i| i.va == hdr_va));
+
+        // Non-loop variant: exercises caller-body hit rejection independently of self-loop checks.
+        let mut code_noloop = Vec::new();
+        code_noloop.extend_from_slice(&[0x85, 0xFF]); // test edi, edi
+        code_noloop.extend_from_slice(&[0x7E, 0x07]); // jle .Lexit (+7 -> 0x40100b)
+        code_noloop.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        emit_jmp32(&mut code_noloop, base, hdr_va);
+        let exit_va_2 = base + code_noloop.len() as u64;
+        code_noloop.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        code_noloop.push(0xC3); // ret
+        pad_to(&mut code_noloop, base, hdr_va, 0x90);
+        code_noloop.extend_from_slice(&[0x83, 0xC0, 0x01]); // add eax, 1
+        emit_jmp32(&mut code_noloop, base, exit_va_2);
+
+        let an2 = analyze_code_section(Isa::X86_64, base, &code_noloop, &[seed(base)], &[]);
+        assert_eq!(an2.entries(), vec![base]);
+        let func2 = an2.function(base).unwrap();
+        assert!(func2.calls.is_empty());
+        assert!(func2.insns().any(|i| i.va == exit_va_2));
+        assert!(func2.insns().any(|i| i.va == hdr_va));
+
+        // S2 70-instruction loop body variant: must not split regardless of loop length.
+        let mut code_long = Vec::new();
+        code_long.extend_from_slice(&[0x85, 0xFF]); // test edi, edi
+        code_long.extend_from_slice(&[0x7E, 0x07]); // jle .Lexit
+        code_long.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        emit_jmp32(&mut code_long, base, hdr_va);
+        code_long.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        code_long.push(0xC3); // ret
+        pad_to(&mut code_long, base, hdr_va, 0x90);
+        for _ in 0..70 {
+            code_long.extend_from_slice(&[0x83, 0xC0, 0x01]); // add eax, 1
+        }
+        code_long.extend_from_slice(&[0x83, 0xEF, 0x01]); // sub edi, 1
+        let jne_va = base + code_long.len() as u64;
+        let rel = (hdr_va as i64 - (jne_va as i64 + 6)) as i32;
+        code_long.extend_from_slice(&[0x0F, 0x85]); // jne rel32
+        code_long.extend_from_slice(&rel.to_le_bytes());
+        code_long.push(0xC3); // ret
+
+        let an_long = analyze_code_section(Isa::X86_64, base, &code_long, &[seed(base)], &[]);
+        assert_eq!(an_long.entries(), vec![base]);
+        assert!(an_long.function(base).unwrap().calls.is_empty());
+
+        // S7 pending-deferred shared join block: `.Lzero: xor; jmp .Lblk+3`, `.Lblk: add eax,1;
+        // add eax,2; ret`. Must stay one function without splitting `.Lblk` or `.Lblk+3`.
+        let mut code_join = Vec::new();
+        let blk_va = 0x40_1020u64;
+        let join_va = blk_va + 3;
+        code_join.extend_from_slice(&[0x85, 0xFF]); // test edi, edi
+        code_join.extend_from_slice(&[0x7E, 0x07]); // jle .Lzero
+        code_join.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        emit_jmp32(&mut code_join, base, blk_va);
+        // .Lzero:
+        code_join.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        emit_jmp32(&mut code_join, base, join_va);
+        pad_to(&mut code_join, base, blk_va, 0x90);
+        // .Lblk:
+        code_join.extend_from_slice(&[0x83, 0xC0, 0x01]); // add eax, 1 (3 bytes)
+        // .Lblk+3:
+        code_join.extend_from_slice(&[0x83, 0xC0, 0x02]); // add eax, 2
+        code_join.push(0xC3); // ret
+
+        let an_join = analyze_code_section(Isa::X86_64, base, &code_join, &[seed(base)], &[]);
+        assert_eq!(an_join.entries(), vec![base]);
+        assert!(an_join.function(base).unwrap().calls.is_empty());
+    }
+
+    #[test]
+    fn gcc_cold_fragment_jumping_into_parent_join_does_not_split_parent() {
+        // S12 forward layout: `foo.cold` at 0x401000 jumps across `foo` (0x401010) to `.Ljoin`
+        // inside `foo`. Provisional promotion must see `.Ljoin` is covered by `foo` and skip it.
+        let base = 0x40_1000u64;
+        let cold_va = base;
+        let foo_va = 0x40_1010u64;
+        let join_va = foo_va + 8; // test(2) + jne rel32(6)
+
+        let mut code = Vec::new();
+        // foo.cold at 0x401000: add edi, 1 (3B); jmp .Ljoin (5B)
+        code.extend_from_slice(&[0x83, 0xC7, 0x01]);
+        emit_jmp32(&mut code, base, join_va);
+        pad_to(&mut code, base, foo_va, 0x90);
+        // foo at 0x401010: test edi, edi (2B); jne foo.cold (6B); .Ljoin: xor eax, eax (2B); ret
+        code.extend_from_slice(&[0x85, 0xFF]);
+        let jne_va = base + code.len() as u64;
+        let jne_rel = (cold_va as i64 - (jne_va as i64 + 6)) as i32;
+        code.extend_from_slice(&[0x0F, 0x85]);
+        code.extend_from_slice(&jne_rel.to_le_bytes());
+        assert_eq!(base + code.len() as u64, join_va);
+        code.extend_from_slice(&[0x31, 0xC0, 0xC3]);
+
+        let seeds = [
+            Seed {
+                va: cold_va,
+                kind: SeedKind::Unwind,
+            },
+            Seed {
+                va: foo_va,
+                kind: SeedKind::Unwind,
+            },
+        ];
+        let an = analyze_code_section(Isa::X86_64, base, &code, &seeds, &[]);
+        assert_eq!(an.entries(), vec![cold_va, foo_va]);
+        assert_eq!(an.function(foo_va).unwrap().span(), (foo_va, join_va + 3));
+
+        // S12 mirror layout: `foo` at 0x401000, `foo.cold` at 0x401010 jumping backward to `.Ljoin`
+        // at 0x401008 inside `foo`.
+        let foo2_va = base;
+        let join2_va = foo2_va + 8;
+        let cold2_va = 0x40_1010u64;
+        let mut code2 = Vec::new();
+        code2.extend_from_slice(&[0x85, 0xFF]);
+        let jne2_va = base + code2.len() as u64;
+        let jne2_rel = (cold2_va as i64 - (jne2_va as i64 + 6)) as i32;
+        code2.extend_from_slice(&[0x0F, 0x85]);
+        code2.extend_from_slice(&jne2_rel.to_le_bytes());
+        assert_eq!(base + code2.len() as u64, join2_va);
+        code2.extend_from_slice(&[0x31, 0xC0, 0xC3]);
+        pad_to(&mut code2, base, cold2_va, 0x90);
+        code2.extend_from_slice(&[0x83, 0xC7, 0x01]);
+        emit_jmp32(&mut code2, base, join2_va);
+
+        let seeds2 = [
+            Seed {
+                va: foo2_va,
+                kind: SeedKind::Symbol,
+            },
+            Seed {
+                va: cold2_va,
+                kind: SeedKind::Symbol,
+            },
+        ];
+        let an2 = analyze_code_section(Isa::X86_64, base, &code2, &seeds2, &[]);
+        assert_eq!(an2.entries(), vec![foo2_va, cold2_va]);
+        assert_eq!(
+            an2.function(foo2_va).unwrap().span(),
+            (foo2_va, join2_va + 3)
+        );
+    }
+
+    #[test]
+    fn aarch64_shrink_wrapped_branch_only_strong_prologue_with_unwind_seed_is_not_split() {
+        // S13 repro: early return precedes a shrink-wrapped `stp x29, x30, [sp, #-16]!` reached
+        // only by unconditional `b`. When `Unwind` seeds are present, it must stay one function.
+        let base = 0x1_0000u64;
+        let words: [u32; 10] = [
+            0xB400_0060, // cbz x0, +12 -> idx 3 (.Lret)
+            0x9100_0400, // add x0, x0, #1
+            0x1400_0003, // b +12 -> idx 5 (.Lsw)
+            0xD280_0000, // .Lret: movz x0, #0
+            0xD65F_03C0, // ret
+            0xA9BF_7BFD, // .Lsw: stp x29, x30, [sp, #-16]!
+            0x9100_03FD, // mov x29, sp
+            0x9100_0800, // add x0, x0, #2
+            0xA8C1_7BFD, // ldp x29, x30, [sp], #16
+            0xD65F_03C0, // ret
+        ];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let unwind_seed = Seed {
+            va: base,
+            kind: SeedKind::Unwind,
+        };
+        let an = analyze_code_section(Isa::Aarch64, base, &code, &[unwind_seed], &[]);
+        assert_eq!(an.entries(), vec![base]);
+        let func = an.function(base).unwrap();
+        assert!(func.calls.is_empty());
+        assert!(func.insns().any(|i| i.va == base + 5 * 4));
+    }
+
+    #[test]
+    fn cold_block_below_entry_jumping_to_second_cold_block_is_not_split() {
+        // S14 repro: `.text.unlikely` sits below `foo` in a binary without entry tables; `foo`
+        // reaches `foo.cold` via `jne` and `foo.cold` jumps to a second cold block below `foo`.
+        let base = 0x40_1000u64;
+        let cold1_va = base;
+        let cold2_va = 0x40_1010u64;
+        let foo_va = 0x40_1020u64;
+
+        let mut code = Vec::new();
+        // cold1 at 0x401000: add edi, 1; jmp cold2
+        code.extend_from_slice(&[0x83, 0xC7, 0x01]);
+        emit_jmp32(&mut code, base, cold2_va);
+        pad_to(&mut code, base, cold2_va, 0x90);
+        // cold2 at 0x401010: mov eax, edi; ret
+        code.extend_from_slice(&[0x89, 0xF8, 0xC3]);
+        pad_to(&mut code, base, foo_va, 0x90);
+        // foo at 0x401020: test edi, edi; jne cold1; xor eax, eax; ret
+        code.extend_from_slice(&[0x85, 0xFF]);
+        let jne_va = base + code.len() as u64;
+        let jne_rel = (cold1_va as i64 - (jne_va as i64 + 6)) as i32;
+        code.extend_from_slice(&[0x0F, 0x85]);
+        code.extend_from_slice(&jne_rel.to_le_bytes());
+        code.extend_from_slice(&[0x31, 0xC0, 0xC3]);
+
+        let an = analyze_code_section(Isa::X86_64, base, &code, &[seed(foo_va)], &[]);
+        assert_eq!(an.entries(), vec![foo_va]);
+        let func = an.function(foo_va).unwrap();
+        assert!(func.calls.is_empty());
+        assert!(func.insns().any(|i| i.va == cold1_va));
+        assert!(func.insns().any(|i| i.va == cold2_va));
+    }
+
+    #[test]
+    fn cold_fallthrough_into_earlier_provisional_tail_target_keeps_cfg_successor() {
+        // S16 repro: `jmp T` (below `foo`) is first recorded as a provisional tail call, then
+        // `cold_a` falls through into `T`. `T` must become a block leader so `jmp T` retains its
+        // intra-function successor edge in `blocks()`.
+        let base = 0x40_1000u64;
+        let cold_a_va = base;
+        let target_va = base + 3;
+        let foo_va = 0x40_1010u64;
+
+        let mut code = Vec::new();
+        // 0x401000 cold_a: add edi, 1 (3B), falls through into T
+        code.extend_from_slice(&[0x83, 0xC7, 0x01]);
+        assert_eq!(base + code.len() as u64, target_va);
+        // 0x401003 T: mov eax, edi (2B); ret (1B)
+        code.extend_from_slice(&[0x89, 0xF8, 0xC3]);
+        pad_to(&mut code, base, foo_va, 0x90);
+        // 0x401010 foo: test edi, edi (2B); jne cold_a (6B); jmp T (5B)
+        code.extend_from_slice(&[0x85, 0xFF]);
+        let jne_va = base + code.len() as u64;
+        let jne_rel = (cold_a_va as i64 - (jne_va as i64 + 6)) as i32;
+        code.extend_from_slice(&[0x0F, 0x85]);
+        code.extend_from_slice(&jne_rel.to_le_bytes());
+        let jmp_va = emit_jmp32(&mut code, base, target_va);
+
+        let an = analyze_code_section(Isa::X86_64, base, &code, &[seed(foo_va)], &[]);
+        assert_eq!(an.entries(), vec![foo_va]);
+        let func = an.function(foo_va).unwrap();
+        assert!(func.calls.is_empty());
+        assert!(func.blocks.iter().any(|b| b.start_va == target_va));
+        let jmp_block = func.block_containing(jmp_va).unwrap();
+        assert_eq!(jmp_block.succs, vec![target_va]);
     }
 }

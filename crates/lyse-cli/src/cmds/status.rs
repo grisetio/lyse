@@ -224,6 +224,10 @@ fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
         writeln!(out, "attestations_verified={verified_count}").map_err(io_err)?;
     }
 
+    if let Some(line) = verified_claims_line(env, &snap) {
+        writeln!(out, "{line}").map_err(io_err)?;
+    }
+
     // Sibling workspaces (earlier versions, other slices) so `lyse diff` needs no lookup.
     let (siblings, total) = sibling_workspaces(&env.ws_root(), &snap.slice_sha256.to_string());
     if !siblings.is_empty() {
@@ -244,6 +248,62 @@ fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
     Ok(ExitCode::Success)
 }
 
+/// Most verified claims listed by `lyse status`.
+const MAX_VERIFIED_CLAIMS: usize = 8;
+
+/// `verified_claims(N): 0x401300[impl:pass] ...`: active (not retracted, not
+/// contradicted) claims on this workspace that carry a signed `pass` check, lowest VA
+/// first, at most [`MAX_VERIFIED_CLAIMS`]. Only hex VAs and closed kind and verdict
+/// labels are printed, never claim values (INV-RED-6). `None` when there are none.
+///
+/// Skips `claims.db` entirely when the manifest records no claims, so a fresh
+/// workspace pays nothing (G-READ).
+fn verified_claims_line(env: &LyseEnv, snap: &WorkspaceSnapshot) -> Option<String> {
+    if snap.manifest.claims_seq == 0 {
+        return None;
+    }
+    let claims_path = env.claims_db();
+    if !claims_path.is_file() {
+        return None;
+    }
+    let conn = open_immutable_ro(&claims_path).ok()?;
+    // Driven by the few attested `check` rows via `check_att` (`att_id >= i64::MIN` uses
+    // the index on both INTEGER and TEXT `att_id` columns, skipping NULL unsigned checks),
+    // each joined to its claim by key. `trust-pub/claims.db` keys claims by `id`; older
+    // layouts by `claim_id`.
+    let sql = |key: &str| {
+        format!(
+            "SELECT DISTINCT cl.entry_va, cl.kind FROM \"check\" AS ck \
+             CROSS JOIN claim AS cl ON cl.{key} = ck.claim_id \
+             WHERE ck.att_id >= -9223372036854775808 AND ck.verdict = 'pass' \
+             AND ck.payload IS NOT NULL AND ck.signature IS NOT NULL \
+             AND cl.slice_sha256 = ?1 AND cl.retracted = 0 AND cl.contradicted = 0 \
+             ORDER BY cl.entry_va, cl.kind"
+        )
+    };
+    let mut stmt = conn
+        .prepare(&sql("id"))
+        .or_else(|_| conn.prepare(&sql("claim_id")))
+        .ok()?;
+    let rows = stmt
+        .query_map([snap.slice_sha256.to_string()], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .ok()?;
+    let mut total = 0usize;
+    let mut shown: Vec<String> = Vec::new();
+    for (va, kind) in rows.flatten() {
+        if !is_closed_label(&kind) {
+            continue;
+        }
+        total += 1;
+        if shown.len() < MAX_VERIFIED_CLAIMS {
+            shown.push(format!("0x{:x}[{kind}:pass]", va as u64));
+        }
+    }
+    (total > 0).then(|| format!("verified_claims({total}): {}", shown.join(" ")))
+}
+
 /// Most sibling workspaces listed by `lyse status`.
 const MAX_SIBLINGS: usize = 4;
 /// Hex digits of a listed sibling workspace (enough for `--ws` and `lyse diff`).
@@ -252,7 +312,7 @@ const SIBLING_PREFIX_LEN: usize = 16;
 /// Up to [`MAX_SIBLINGS`] other workspace prefixes under `ws_root`, newest `MANIFEST`
 /// first, and how many there are. Names are 64-hex slice digests only, so nothing
 /// target-derived is listed; one `read_dir` plus one `stat` per workspace.
-fn sibling_workspaces(ws_root: &std::path::Path, current: &str) -> (Vec<String>, usize) {
+pub(crate) fn sibling_workspaces(ws_root: &std::path::Path, current: &str) -> (Vec<String>, usize) {
     let Ok(entries) = fs::read_dir(ws_root) else {
         return (Vec::new(), 0);
     };
@@ -369,7 +429,7 @@ const SCHEMA_LINE: &str = "schema: fn(entry_va,size,name,lib,n_blocks,sym,flags)
 const HINT_LINES: [&str; 3] = [
     "tips: dossier 0xVA|--audit|--diff <ws> | view 0xVA --c --depth 2 --rodata --deref-syms | view --match <pat> --c | view --all --c | view 0xVA --c --outline | --t3",
     "tips: diff [<ws_old> [ws_new]] | query paths --to <import|0xVA> | query consts <hex|0xIMM|text> | query suspicious | q '<sql>' --header --hex | view idx/strings.tsv --match <s>",
-    "tips: claim impl 0xVA --src - [--data 0xVA:BYTES[:u32]] --check equiv (blocks; verdict = exit code) | mem 0xVA <len> --u8|--u32|--u64 (C array) | calc 'void calc(){out_hex(p,n);out_u64(v);}' [--data 0xVA:BYTES[:u32]] (sandboxed hex; CONCAT44/SUB84/ZEXT48 ok) | open <bin> --preanalyze | --no-wait queues",
+    "tips: claim impl 0xVA '<C>' [--data 0xVA:LEN[:u32]] --check equiv (blocks; verdict = exit code) | mem 0xVA <len> --u8|--u32|--u64 (C array) | calc 'void calc(){out_hex(p,n);out_u64(v);}' [--data 0xVA:LEN[:u32]] (sandboxed hex; CONCAT44/SUB84/ZEXT48 ok) | open <bin> --preanalyze | --no-wait queues",
 ];
 
 fn current_host_os_isa() -> Option<HostOsIsa> {

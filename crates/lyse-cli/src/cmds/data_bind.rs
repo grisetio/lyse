@@ -17,6 +17,7 @@
 
 use std::fs::File;
 
+use lyse_proto::exit_code::ExitCode;
 use rusqlite::Connection;
 
 use crate::cmds::calc;
@@ -35,7 +36,7 @@ pub const MAX_TOTAL_BYTES: u64 = 65_536;
 const MAX_NAME_LEN: usize = 32;
 
 /// The `--data` grammar, for usage text and errors.
-pub const SPEC_HINT: &str = "[name=]0xVA:BYTES[:u8|u16|u32|u64|u16be|u32be|u64be]";
+pub const SPEC_HINT: &str = "[name=]0xVA:LEN[:u8|u16|u32|u64|u16be|u32be|u64be]";
 
 /// C17 / C23 keywords and common compiler extension keywords.
 const C_KEYWORDS: &[&str] = &[
@@ -204,6 +205,15 @@ fn usage(msg: impl std::fmt::Display) -> CliError {
     CliError::usage(format!("E_INVALID_REQUEST: --data {msg}"))
 }
 
+/// Appends a one-line `# hint:` recovery example to a `--data` usage error that has none.
+pub fn with_data_hint(mut e: CliError, hint: &str) -> CliError {
+    if e.code == ExitCode::UsageError && !e.message.contains("\n# hint:") {
+        e.message.push('\n');
+        e.message.push_str(hint);
+    }
+    e
+}
+
 /// Parse every `--data` spec and enforce the count, size, and name rules. Touches no
 /// file: callers run this before opening any workspace.
 pub fn parse_data_specs(specs: &[String]) -> Result<Vec<DataSpec>, CliError> {
@@ -245,7 +255,7 @@ pub fn parse_data_spec(raw: &str) -> Result<DataSpec, CliError> {
     let va_s = parts.next().unwrap_or_default();
     let len_s = parts.next().ok_or_else(|| {
         usage(format!(
-            "spec '{raw}' is missing :BYTES (expected {SPEC_HINT})"
+            "spec '{raw}' is missing :LEN (expected {SPEC_HINT}; LEN is a byte count, e.g. 0x402000:256:u8)"
         ))
     })?;
     let ty_s = parts.next();
@@ -261,7 +271,7 @@ pub fn parse_data_spec(raw: &str) -> Result<DataSpec, CliError> {
     })?;
     if len_s.is_empty() || !len_s.bytes().all(|b| b.is_ascii_digit()) {
         return Err(usage(format!(
-            "spec '{raw}': BYTES must be a decimal byte count 1..={MAX_BINDING_BYTES}"
+            "spec '{raw}': LEN must be a decimal byte count 1..={MAX_BINDING_BYTES} (e.g. 0x402000:256:u8)"
         )));
     }
     let len = len_s
@@ -270,7 +280,7 @@ pub fn parse_data_spec(raw: &str) -> Result<DataSpec, CliError> {
         .filter(|&n| (1..=MAX_BINDING_BYTES).contains(&n))
         .ok_or_else(|| {
             usage(format!(
-                "spec '{raw}': BYTES must be a decimal byte count 1..={MAX_BINDING_BYTES}"
+                "spec '{raw}': LEN must be a decimal byte count 1..={MAX_BINDING_BYTES} (e.g. 0x402000:256:u8)"
             ))
         })?;
     let elem = match ty_s {
@@ -709,7 +719,6 @@ pub fn render_claim_static_decls(bindings: &[ResolvedBinding]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lyse_proto::exit_code::ExitCode;
 
     fn spec(s: &str) -> Result<DataSpec, CliError> {
         parse_data_spec(s)
@@ -764,13 +773,13 @@ mod tests {
     #[test]
     fn rejects_malformed_specs() {
         for (bad, needle) in [
-            ("0x1000", "missing :BYTES"),
+            ("0x1000", "missing :LEN"),
             ("1000:4", "VA must be 0x<hex>"),
             ("0x:4", "VA must be 0x<hex>"),
-            ("0x1000:0", "BYTES must be"),
-            ("0x1000:0x10", "BYTES must be"),
-            ("0x1000:-1", "BYTES must be"),
-            ("0x1000:16385", "BYTES must be"),
+            ("0x1000:0", "LEN must be"),
+            ("0x1000:0x10", "LEN must be"),
+            ("0x1000:-1", "LEN must be"),
+            ("0x1000:16385", "LEN must be"),
             ("0x1000:4:i32", "unknown type"),
             ("0x1000:4:u32:x", "too many fields"),
             ("0x1000:6:u32", "not a multiple of the 4-byte"),
