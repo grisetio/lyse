@@ -4099,20 +4099,115 @@ fn test_v3_status_hints_siblings_and_diff() {
         stderr_of(&out)
     );
 
-    let out = fx.run_ws(&["diff"]);
-    assert_eq!(exit_code(&out), 2, "{}", stdout_of(&out));
-    assert!(
-        stderr_of(&out).contains("usage: lyse diff <ws_old>"),
-        "{}",
-        stderr_of(&out)
-    );
+    // With no `<ws_old>`, the sole sibling is the old side.
+    let text = ok_stdout("diff (auto)", &fx.run_ws(&["diff"]));
+    assert!(text.contains("-    return a - 1;"), "{text}");
     let out = fx.run_ws(&["diff", &old_prefix, "--wat"]);
     assert_eq!(exit_code(&out), 2, "{}", stdout_of(&out));
     assert!(
-        stderr_of(&out).contains("# hint: lyse diff <ws_old>"),
+        stderr_of(&out).contains("# hint: lyse diff [<ws_old> [ws_new]]"),
         "{}",
         stderr_of(&out)
     );
+}
+
+/// `lyse diff` with no `<ws_old>`: none, one, or several sibling workspaces, and a
+/// file path where a workspace prefix belongs.
+#[test]
+fn test_v8_diff_zero_arg_resolves_sole_sibling() {
+    let fx = TestFixture::new("v8-diff-auto");
+    install_daemon_facts(&fx);
+    let cur16 = fx.slice_sha256.to_string()[..16].to_string();
+
+    // No sibling yet; a 64-hex directory without `MANIFEST` (even with `facts.db`) does not count.
+    let stray = SliceSha256::digest(b"half-published").to_string();
+    let stray_dir = fx.state_dir.join("ws").join(&stray);
+    fs::create_dir_all(&stray_dir).unwrap();
+    fs::write(stray_dir.join("facts.db"), b"").unwrap();
+    let out = fx.run_ws(&["diff"]);
+    assert_eq!(exit_code(&out), 2, "{}", stdout_of(&out));
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("missing <ws_old> and no sibling workspace exists")
+            && err.contains("`lyse open <path> --wait`"),
+        "{err}"
+    );
+    assert!(stdout_of(&out).is_empty());
+
+    // A file path where a prefix belongs gets the hex-prefix hint, for either side.
+    for args in [
+        &["diff", "../v2/libfoo.so"][..],
+        &["diff", "./v2"],
+        &["diff", &cur16, "v1.bin"],
+    ] {
+        let out = fx.run_ws(args);
+        assert_eq!(exit_code(&out), 2, "{args:?}: {}", stdout_of(&out));
+        let err = stderr_of(&out);
+        assert!(
+            err.contains("workspace prefix must contain only hex digits (pass a sibling prefix from `lyse status`, or run `lyse diff` with no args when one sibling exists)"),
+            "{args:?}: {err}"
+        );
+        assert!(!err.contains("libfoo"), "{err}");
+    }
+
+    // Exactly one sibling: auto-selected, noted before the summary header.
+    let (old_slice, old_dir) = make_sibling_ws(&fx);
+    let old16 = old_slice.to_string()[..16].to_string();
+    let c = Connection::open(old_dir.join("facts.db")).unwrap();
+    c.execute(
+        "UPDATE fn SET fn_hash = ?1, fn_content_hash = ?1 WHERE entry_va = 4198400",
+        [Sha256::digest(b"fn-401000-old").to_string()],
+    )
+    .unwrap();
+    drop(c);
+    let text = ok_stdout("diff (auto)", &fx.run_ws(&["diff"]));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[0],
+        format!("# auto-selected sole sibling workspace {old16} as ws_old"),
+        "{text}"
+    );
+    assert!(
+        lines[1].starts_with(&format!("# diff old={old16} new={cur16}:")),
+        "{text}"
+    );
+    assert!(text.contains("## modified (1)"), "{text}");
+    assert!(lines.last().unwrap().starts_with("# lyse gen="), "{text}");
+    assert_no_leak("diff (auto)", &text);
+    assert_out_cap("diff (auto)", &text);
+    // The focus form resolves the same way.
+    let text = ok_stdout(
+        "diff (auto) --fn",
+        &fx.run_ws(&["diff", "--fn", "0x401000"]),
+    );
+    assert!(
+        text.starts_with("# auto-selected sole sibling workspace "),
+        "{text}"
+    );
+    assert!(text.contains("0x401000"), "{text}");
+    // An explicit `<ws_old>` prints no note.
+    let text = ok_stdout("diff old", &fx.run_ws(&["diff", &old16]));
+    assert!(text.starts_with("# diff old="), "{text}");
+
+    // Two siblings: a usage error listing both prefixes.
+    let second = SliceSha256::digest(b"another-build").to_string();
+    copy_dir(&old_dir, &fx.state_dir.join("ws").join(&second));
+    let out = fx.run_ws(&["diff"]);
+    assert_eq!(exit_code(&out), 2, "{}", stdout_of(&out));
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("E_INVALID_REQUEST: multiple sibling workspaces exist (")
+            && err.contains(&old16)
+            && err.contains(&second[..16])
+            && err.contains("); pass <ws_old>")
+            && !err.contains(&cur16)
+            && !err.contains(&stray[..16]),
+        "{err}"
+    );
+    assert!(stdout_of(&out).is_empty());
+    // An explicit prefix still works with several siblings.
+    let text = ok_stdout("diff old (2 siblings)", &fx.run_ws(&["diff", &old16]));
+    assert!(text.contains(&format!("# diff old={old16}")), "{text}");
 }
 
 #[test]

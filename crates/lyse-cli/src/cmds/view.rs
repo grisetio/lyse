@@ -28,7 +28,7 @@ use lyse_proto::wire::{DaemonRequest, DaemonResponse, TypedError};
 use crate::attest::TrustVerifier;
 use crate::cmds::check::decode_fail_args;
 use crate::cmds::{
-    VIEW_DEFAULT_WAIT_SECS, VIEW_T3_DEFAULT_WAIT_SECS, WaitMode, flag_value, outline,
+    VIEW_DEFAULT_WAIT_SECS, VIEW_T3_DEFAULT_WAIT_SECS, WaitMode, alg_annotate, flag_value, outline,
     parse_claim_tier, parse_hex_va, parse_isolation_tier, parse_max_bytes, parse_timeout_secs,
     parse_u64_any, print_verb_help, rodata,
 };
@@ -869,6 +869,19 @@ fn view_functions(
             if opts.ctx || opts.outline {
                 trailer.extend(ctx_lines(&ctx).into_iter().map(|l| vec![l]));
             }
+            // Without `--rodata`, one `// bind:` line names the `--data` flags for the
+            // referenced tables (no bytes), so `calc`/`claim` need no extra lookup.
+            if opts.ctx
+                && !opts.rodata
+                && !opts.outline
+                && kinds.contains(&FnRenderKind::C)
+                && !ctx.data_refs.is_empty()
+                && let Some(line) = inline_rodata
+                    .get_or_insert_with(|| rodata::InlineRodataResolver::load(env, &snap))
+                    .compact_bind_line(&snap, &ctx)
+            {
+                trailer.push(vec![line]);
+            }
             if opts.outline
                 && !opts.rodata
                 && let Some(line) = rodata::table_summary(env, &snap, &ctx)
@@ -952,7 +965,7 @@ fn view_functions(
                     Some(lines) => write_lines_bounded(&lines, kshare, &mut buf),
                     None => {
                         let annotated;
-                        let render_text: &str = if rodata::has_dat_ref(content) {
+                        let mut render_text: &str = if rodata::has_dat_ref(content) {
                             let resolver = inline_rodata.get_or_insert_with(|| {
                                 rodata::InlineRodataResolver::load(env, &snap)
                             });
@@ -961,6 +974,11 @@ fn view_functions(
                         } else {
                             content
                         };
+                        let alg_annotated;
+                        if kind == FnRenderKind::C {
+                            alg_annotated = alg_annotate::annotate_c_lines(render_text);
+                            render_text = &alg_annotated;
+                        }
                         let u = write_fn_file_bounded(
                             path,
                             render_text,

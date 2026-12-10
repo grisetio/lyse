@@ -52,7 +52,7 @@ view/claim/check block (--no-wait: job ID). \
 `view idx/functions.tsv --match s`, `idx/strings.tsv --match s`; \
 `query paths --to <import|0xA>`, `query consts <hex|0xIMM|text>`, query suspicious, q '<sql>'; \
 `mem 0xVA <len> --u8|--u32|--u64` (--be); \
-`diff <ws_old>` (status: sibling_ws); open <bin> --preanalyze; \
+`diff [<ws_old>]` (status: sibling_ws); open <bin> --preanalyze; \
 `claim impl 0xA '<C>' --check equiv`; \
 `calc 'void calc(){out_hex(p,n);out_u64(v);}'`; both take `--data 0xVA:BYTES[:u32]` as dat_<va>.";
 
@@ -2387,7 +2387,7 @@ mod tests {
             "query paths --to",
             "query consts",
             "query suspicious",
-            "diff <ws_old>",
+            "diff [<ws_old>]",
             "sibling_ws",
             "--preanalyze",
             "--check equiv",

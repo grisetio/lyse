@@ -2,6 +2,7 @@
 
 //! Subcommand implementations for every `lyse` verb (§3.1).
 
+pub mod alg_annotate;
 pub mod audit;
 pub mod calc;
 pub mod check;

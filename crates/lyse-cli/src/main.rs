@@ -33,7 +33,7 @@ VERBS:
   view   <idx/NAME|claim@ID|att@ID|str@...|sym@...>... [--max-bytes <n>] [--verify]
   q      '<sql>' [--header] [--hex] [--verify]
   query  paths --to <import|0xVA> [--max-depth N] | consts <hex|0xIMM|str:text> | suspicious [--limit N]
-  diff   <ws_old> [ws_new] [--fn 0xVA] [--c|--asm]
+  diff   [<ws_old> [ws_new]] [--fn 0xVA] [--c|--asm]
   dossier <0xVA> [--depth 0..3] [--lines S[:E]] | --audit | --diff <ws_old>
   mem    <va> [len] [--hex | --ascii | --u8|--u16|--u32|--u64 [--be]] [--max-bytes <n>]
   claim  <name|sig|type|const|impl|note> <VA> <value> [--check bytes|equiv]

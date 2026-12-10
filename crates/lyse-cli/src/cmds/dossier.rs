@@ -14,6 +14,7 @@ use lyse_proto::exit_code::ExitCode;
 use lyse_proto::manifest::FnRenderKind;
 use lyse_proto::token::is_safe_token;
 
+use crate::cmds::alg_annotate::annotate_c_lines;
 use crate::cmds::rodata::{self, InlineRodataResolver};
 use crate::cmds::semantics::{self, FnSemantics, WorkspaceSemantics};
 use crate::cmds::view::{filter_nul_terminated_data_refs, read_fresh_fn_file};
@@ -217,7 +218,7 @@ fn run_fn_dossier(
     };
     match (&root_c, &root_asm) {
         (Some(c_text), asm_opt) => {
-            let ann_c = resolver.annotate_content(c_text);
+            let ann_c = annotate_c_lines(&resolver.annotate_content(c_text));
             let c_lines: Vec<&str> = ann_c.lines().collect();
             let take_n = root_cap.map_or(c_lines.len(), |cap| c_lines.len().min(cap));
             doc.push(format!("## c 0x{va:x} ({} lines)", c_lines.len()));
@@ -301,9 +302,16 @@ fn run_fn_dossier(
             }
             doc.push(hdr);
             let rendered = read_fresh_fn_file(&snap.ws_dir, cva, FnRenderKind::C, 0)
-                .or_else(|| read_fresh_fn_file(&snap.ws_dir, cva, FnRenderKind::Asm, 0));
-            if let Some((_, body)) = rendered {
-                let ann = resolver.annotate_content(&body);
+                .map(|(_, body)| (body, true))
+                .or_else(|| {
+                    read_fresh_fn_file(&snap.ws_dir, cva, FnRenderKind::Asm, 0)
+                        .map(|(_, body)| (body, false))
+                });
+            if let Some((body, is_c)) = rendered {
+                let mut ann = resolver.annotate_content(&body);
+                if is_c {
+                    ann = annotate_c_lines(&ann);
+                }
                 let body_lines: Vec<&str> = ann.lines().skip(1).collect();
                 for l in body_lines.iter().take(MAX_CALLEE_BODY_LINES) {
                     doc.push((*l).to_string());

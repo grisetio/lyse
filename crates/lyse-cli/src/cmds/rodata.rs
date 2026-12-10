@@ -495,6 +495,39 @@ pub fn table_summary(env: &LyseEnv, snap: &WorkspaceSnapshot, ctx: &FnContext) -
     ))
 }
 
+/// Most tables named by [`InlineRodataResolver::compact_bind_line`].
+const COMPACT_BIND_MAX_REFS: usize = 4;
+/// Byte cap of the [`InlineRodataResolver::compact_bind_line`] line.
+const COMPACT_BIND_MAX_LEN: usize = 160;
+
+/// `// bind: SPEC...` within [`COMPACT_BIND_MAX_LEN`] bytes, then ` # 0xVA=tags` for
+/// each shown table while they fit. `None` when no spec fits.
+fn format_bind_line(specs: &[String], tags: &[String]) -> Option<String> {
+    let mut line = String::from("// bind:");
+    for spec in specs {
+        if line.len() + 1 + spec.len() <= COMPACT_BIND_MAX_LEN {
+            line.push(' ');
+            line.push_str(spec);
+        }
+    }
+    if line.len() == "// bind:".len() {
+        return None;
+    }
+    let mut sep = " #";
+    for tag in tags {
+        let addr = tag.split('=').next().unwrap_or_default();
+        if line.contains(&format!("--data {addr}:"))
+            && line.len() + sep.len() + 1 + tag.len() <= COMPACT_BIND_MAX_LEN
+        {
+            line.push_str(sep);
+            line.push(' ');
+            line.push_str(tag);
+            sep = "";
+        }
+    }
+    Some(line)
+}
+
 // ---------------------------------------------------------------------------
 // Inline immutable `.rodata` numeric constant annotations for `view` & `dossier`.
 // ---------------------------------------------------------------------------
@@ -512,6 +545,8 @@ pub struct InlineRodataResolver {
     fn_ranges: Vec<(u64, u64)>,
     str_va_ranges: Vec<(u64, u64)>,
     protected_off_ranges: Vec<(u64, u64)>,
+    /// Sample-backed `sym` and `imp` name bytes, which `--data` refuses to bind.
+    sym_imp_off_ranges: Vec<(u64, u64)>,
     sample: Option<File>,
 }
 
@@ -626,6 +661,7 @@ impl InlineRodataResolver {
             fn_ranges: Vec::new(),
             str_va_ranges: Vec::new(),
             protected_off_ranges: Vec::new(),
+            sym_imp_off_ranges: Vec::new(),
             sample: None,
         }
     }
@@ -705,15 +741,53 @@ impl InlineRodataResolver {
         let Some(sym_imp_offs) = load_sym_imp_off_ranges(facts, schema) else {
             return Self::disabled();
         };
-        protected_off_ranges.extend(sym_imp_offs);
+        protected_off_ranges.extend(sym_imp_offs.iter().copied());
 
         Self {
             ro_segs,
             fn_ranges,
             str_va_ranges,
             protected_off_ranges,
+            sym_imp_off_ranges: sym_imp_offs,
             sample,
         }
+    }
+
+    /// Build the one-line `// bind:` summary reusing this already-loaded resolver.
+    pub fn compact_bind_line(&self, snap: &WorkspaceSnapshot, ctx: &FnContext) -> Option<String> {
+        if ctx.data_refs.is_empty() {
+            return None;
+        }
+        let sample = self.sample.as_ref()?;
+        let schema = FactsSchema::load(&snap.facts);
+        let mut specs: Vec<String> = Vec::new();
+        let mut tags: Vec<String> = Vec::new();
+        for d in &ctx.data_refs {
+            if specs.len() == COMPACT_BIND_MAX_REFS {
+                break;
+            }
+            let extent = snap.data_extent(&schema, d.va, d.file_off, d.max_avail);
+            if !(1..=DATA_BIND_MAX_BYTES).contains(&extent) {
+                continue;
+            }
+            let Some(file_off) = self.bindable_off(d, extent) else {
+                continue;
+            };
+            if self.starts_in_c_string(d, file_off) {
+                continue;
+            }
+            let mut raw = vec![0u8; extent as usize];
+            if read_exact_at(sample, &mut raw, file_off).is_err() {
+                continue;
+            }
+            let t = crypto_tags(&raw);
+            let bl = bind_layout(extent, &t);
+            specs.push(format!("--data 0x{:x}:{extent}:{}", d.va, bl.bind_ty));
+            if !t.is_empty() {
+                tags.push(format!("0x{:x}={}", d.va, tag_list(&t)));
+            }
+        }
+        format_bind_line(&specs, &tags)
     }
 
     fn overlaps_protected(&self, va: u64, file_off: u64, len: u64) -> bool {
@@ -737,6 +811,60 @@ impl InlineRodataResolver {
 
     fn in_fn_body(&self, va: u64) -> bool {
         self.fn_ranges.iter().any(|&(lo, hi)| va >= lo && va < hi)
+    }
+
+    /// File offset of `len` bytes at data reference `d` when `lyse calc --data` would
+    /// accept them: fully file-backed inside one immutable non-`.bss` segment, in a
+    /// `rodata`/`data` segment or outside every function body of a code segment, and
+    /// clear of `sym`/`imp` name bytes. Returns `None` on any doubt or overflow.
+    fn bindable_off(&self, d: &DataRef, len: u64) -> Option<u64> {
+        self.sample.as_ref()?;
+        let va = d.va;
+        let end = va.checked_add(len)?;
+        let seg = self.ro_segs.iter().find(|s| {
+            s.va.checked_add(s.file_size)
+                .is_some_and(|seg_end| va >= s.va && end <= seg_end)
+        })?;
+        if seg.is_code() {
+            if self.fn_ranges.iter().any(|&(lo, hi)| lo < end && va < hi) {
+                return None;
+            }
+        } else if !matches!(seg.kind.to_ascii_lowercase().as_str(), "rodata" | "data") {
+            return None;
+        }
+        let file_off = seg.file_off.checked_add(va - seg.va)?;
+        let off_end = file_off.checked_add(len)?;
+        if self
+            .sym_imp_off_ranges
+            .iter()
+            .any(|&(lo, hi)| file_off < hi && lo < off_end)
+        {
+            return None;
+        }
+        Some(file_off)
+    }
+
+    /// `true` when data reference `d` (at `file_off`) starts inside a recorded `str` run
+    /// followed by NUL, that is, a C string rather than a binary table. Printable runs
+    /// that T0 finds inside binary tables (`"c|w{"` in the AES S-box) are not followed by
+    /// NUL and stay bindable. Fails closed (`true`) when the terminator is unreadable.
+    fn starts_in_c_string(&self, d: &DataRef, file_off: u64) -> bool {
+        let Some(sample) = self.sample.as_ref() else {
+            return true;
+        };
+        self.str_va_ranges
+            .iter()
+            .filter(|&&(lo, hi)| lo <= d.va && d.va < hi)
+            .any(|&(_, hi)| {
+                let t = hi - d.va;
+                if t >= d.max_avail {
+                    return true;
+                }
+                let mut next = [0u8; 1];
+                file_off.checked_add(t).is_none_or(|off| {
+                    read_exact_at(sample, &mut next, off).is_err() || next[0] == 0
+                })
+            })
     }
 
     /// Resolve one `dat_<hex>` VA into a closed hex-only comment annotation.
@@ -1056,6 +1184,7 @@ mod tests {
             fn_ranges: Vec::new(),
             str_va_ranges: vec![(0x404000, 0x404010)],
             protected_off_ranges: vec![(0x00, 0x10)],
+            sym_imp_off_ranges: Vec::new(),
             sample: Some(File::open(&sample_path).unwrap()),
         };
 
@@ -1212,6 +1341,7 @@ mod tests {
             fn_ranges: Vec::new(),
             str_va_ranges: Vec::new(),
             protected_off_ranges: Vec::new(),
+            sym_imp_off_ranges: Vec::new(),
             sample: Some(File::open(&sample_path).unwrap()),
         };
         assert!(overflow_resolver.overlaps_protected(u64::MAX - 2, 0, 8));
@@ -1310,5 +1440,138 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_bind_line_names_bindable_tables_without_bytes() {
+        let dir =
+            std::env::temp_dir().join(format!("lyse-rodata-compact-bind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let samples_dir = dir.join("samples");
+        let ws_dir = dir.join("ws");
+        std::fs::create_dir_all(&samples_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        // 0x404000: C string; 0x404040: S-box (printable 4-byte `str` prefix); 0x404140:
+        // plain table up to the `sym` name at 0x404300; 0x404400..: `const` segment.
+        let mut raw = vec![0u8; 0x500];
+        raw[0x00..0x10].copy_from_slice(b"SECRET_STRING!!\0");
+        raw[0x40..0x50].copy_from_slice(&AES_SBOX_HEAD);
+        raw[0x140..0x150].copy_from_slice(&[0x11; 16]);
+        // A printable run from 0x40403f into the S-box, not NUL-terminated: still bindable.
+        raw[0x3f] = b'?';
+        raw[0x300..0x308].copy_from_slice(b"SYMNAME\0");
+        let slice = lyse_proto::id::SliceSha256::digest(&raw);
+        std::fs::write(samples_dir.join(slice.to_string()), &raw).unwrap();
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE seg(va INTEGER, size INTEGER, file_off INTEGER, file_size INTEGER, perm TEXT, kind TEXT);
+             CREATE TABLE str(va INTEGER PRIMARY KEY, file_off INTEGER, byte_len INTEGER, blob_rel TEXT);
+             CREATE TABLE imp(slot_va INTEGER PRIMARY KEY, stub_va INTEGER, file_off INTEGER, byte_len INTEGER);
+             CREATE TABLE sym(handle TEXT PRIMARY KEY, va INTEGER, file_off INTEGER, byte_len INTEGER);
+             INSERT INTO seg VALUES (4210688, 1024, 0, 1024, 'r--', 'rodata');
+             INSERT INTO seg VALUES (4211712, 256, 1024, 256, 'r--', 'const');
+             INSERT INTO str VALUES (4210688, 0, 16, NULL);
+             INSERT INTO str VALUES (4210752, 64, 4, NULL);
+             INSERT INTO str VALUES (4210751, 63, 5, NULL);
+             CREATE TABLE xref(fn_va INTEGER, to_va INTEGER);
+             INSERT INTO sym VALUES ('sym@x', 4211456, 768, 8);
+             INSERT INTO xref VALUES (4198400, 4210752), (4198400, 4211008);",
+        )
+        .unwrap();
+
+        let snap = WorkspaceSnapshot {
+            slice_sha256: slice,
+            ws_dir,
+            manifest: lyse_proto::manifest::Manifest {
+                manifest_version: lyse_proto::manifest::MANIFEST_VERSION,
+                slice_sha256: slice,
+                generation: 1,
+                claims_seq: 0,
+                tier: lyse_proto::attest::IsolationTier::MicrovmStrict,
+                app_fns: 1,
+                lib_fns: 0,
+                pseudocode_fns: 0,
+                asm_fns: 0,
+                idx_files: std::collections::BTreeMap::new(),
+            },
+            facts: conn,
+        };
+        let env = LyseEnv {
+            state_dir: dir.clone(),
+            trust_pub_path: dir.join("trust.pub"),
+            ws_override: None,
+        };
+        let dref = |va: u64, str_byte_len: Option<u64>| DataRef {
+            va,
+            perm: "r--".to_string(),
+            file_off: va - 0x404000,
+            max_avail: 0x404400 - va,
+            str_byte_len,
+        };
+        let ctx = FnContext {
+            data_refs: vec![
+                dref(0x404000, Some(16)), // NUL-terminated string: skipped
+                dref(0x404004, None),     // inside a string: skipped
+                dref(0x404040, Some(4)),  // S-box with printable prefix: kept
+                dref(0x404140, None),     // plain table up to the sym name: kept
+                dref(0x404300, None),     // sym name bytes: skipped
+                DataRef {
+                    va: 0x404400,
+                    perm: "r--".to_string(),
+                    file_off: 0x400,
+                    max_avail: 0x100,
+                    str_byte_len: None,
+                }, // `const` segment, which `--data` rejects: skipped
+            ],
+            ..FnContext::default()
+        };
+        let resolver = InlineRodataResolver::load(&env, &snap);
+        let line = resolver.compact_bind_line(&snap, &ctx).unwrap();
+        assert_eq!(
+            line,
+            "// bind: --data 0x404040:256:u8 --data 0x404140:448:u8 # 0x404040=aes-sbox"
+        );
+        assert!(!line.contains("SECRET") && !line.contains("SYMNAME"));
+
+        // Fails closed without the sample file.
+        std::fs::remove_file(samples_dir.join(slice.to_string())).unwrap();
+        assert_eq!(
+            InlineRodataResolver::load(&env, &snap).compact_bind_line(&snap, &ctx),
+            None
+        );
+        assert_eq!(
+            resolver.compact_bind_line(&snap, &FnContext::default()),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_line_fits_its_byte_cap() {
+        let specs: Vec<String> = (0..4)
+            .map(|i| format!("--data 0x{:x}:16384:u32be", 0x1_0000_0000_0000u64 + i))
+            .collect();
+        let tags: Vec<String> = (0..4)
+            .map(|i| format!("0x{:x}=crc32-table,crc32-poly", 0x1_0000_0000_0000u64 + i))
+            .collect();
+        let line = format_bind_line(&specs, &tags).unwrap();
+        assert!(line.len() <= COMPACT_BIND_MAX_LEN, "{line}");
+        assert_eq!(line.matches("--data ").count(), 4, "{line}");
+        // No room left for tags after four long specs: they are dropped, never cut.
+        assert!(!line.contains('#'), "{line}");
+        let line = format_bind_line(&specs[..2], &tags).unwrap();
+        assert_eq!(
+            line,
+            "// bind: --data 0x1000000000000:16384:u32be --data 0x1000000000001:16384:u32be \
+             # 0x1000000000000=crc32-table,crc32-poly 0x1000000000001=crc32-table,crc32-poly"
+        );
+        assert!(line.len() <= COMPACT_BIND_MAX_LEN, "{line}");
+        // Tags only name tables shown on the line.
+        let line = format_bind_line(&specs[..1], &tags[1..2]).unwrap();
+        assert!(!line.contains('#'), "{line}");
+        assert_eq!(format_bind_line(&[], &[]), None);
     }
 }

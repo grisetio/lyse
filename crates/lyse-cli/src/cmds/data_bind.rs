@@ -102,7 +102,8 @@ const C_KEYWORDS: &[&str] = &[
 /// or break (`_t`, `_MAX`, `_MIN`, `_C`, and `_WIDTH` suffixes are rejected by rule).
 const HEADER_NAMES: &[&str] = &["NULL", "offsetof", "CHAR_BIT", "MB_LEN_MAX", "noreturn"];
 
-/// Names the `calc` prelude declares (besides the Ghidra intrinsics).
+/// Names the `calc` prelude declares (besides the Ghidra intrinsics and the crypto
+/// helpers of [`calc::CRYPTO_HELPERS`]).
 const PRELUDE_NAMES: &[&str] = &[
     "out_hex", "out_u64", "memcpy", "memset", "memmove", "memcmp", "strlen", "calc",
 ];
@@ -337,7 +338,7 @@ fn reserved_reason(ident: &str) -> Option<&'static str> {
     if ident.starts_with(calc::RUNNER_PREFIX) {
         return Some("runner prefix");
     }
-    if PRELUDE_NAMES.contains(&ident) {
+    if PRELUDE_NAMES.contains(&ident) || calc::CRYPTO_HELPERS.iter().any(|(n, _)| *n == ident) {
         return Some("calc prelude");
     }
     if is_intrinsic_name(ident) {
@@ -847,6 +848,24 @@ mod tests {
                 err.message
             );
         }
+        // The crypto helpers are reserved too, at any table size.
+        for name in [
+            "rotl32", "rotr32", "rotl64", "rotr64", "bswap16", "bswap32", "bswap64", "modinv32",
+            "modinv64", "inv_sbox",
+        ] {
+            let err = spec(&format!("{name}=0x1000:8")).unwrap_err();
+            assert!(
+                err.message.contains("is reserved (calc prelude)"),
+                "{name}: {}",
+                err.message
+            );
+        }
+        let err = spec("inv_sbox=0x1000:256").unwrap_err();
+        assert!(
+            err.message.contains("'inv_sbox' is reserved"),
+            "{}",
+            err.message
+        );
         // `CONCAT` alone, `SUBkey`, and lowercase helper names stay usable.
         for name in ["CONCAT", "SUBkey", "concat44", "sub84", "sbox", "_x"] {
             assert!(spec(&format!("{name}=0x1000:4")).is_ok(), "{name}");

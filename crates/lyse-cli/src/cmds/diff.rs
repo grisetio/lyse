@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! `lyse diff <ws_old> [ws_new] [--fn 0xVA] [--c|--asm]`: what changed between two
-//! published workspaces (for example `v1` and `v2` of a binary), in one call.
+//! `lyse diff [<ws_old> [ws_new]] [--fn 0xVA] [--c|--asm]`: what changed between two
+//! published workspaces (for example `v1` and `v2` of a binary), in one call. With no
+//! `<ws_old>`, the sole sibling workspace of the current one is used.
 //!
 //! Functions are matched by symbol identity (`fn.sym` hash), then a unique
 //! `fn_content_hash`, then call-graph position (equal-length lists of unmatched callees
@@ -38,13 +39,19 @@ use crate::graph::{DiffFacts, DiffFn, SegInfo};
 use crate::output::Budget;
 
 const USAGE: &str = "\
-usage: lyse diff <ws_old> [ws_new] [--fn 0xVA] [--c | --asm]
+usage: lyse diff [<ws_old> [ws_new]] [--fn 0xVA] [--c | --asm]
   ws_new defaults to the current workspace (--ws, LYSE_WS, or cwd); prefixes as for --ws.
+  with no ws_old, the sole sibling workspace (lyse status sibling_ws) is used.
   shows matched/added/removed/modified functions (content hash, callees, strings), callers
   of modified helpers, changed strings and .rodata tables, and unified diffs of cached renders.
   --fn 0xVA: one function (new VA, or old VA if removed) with its full render diff.";
 
-const FLAGS_HINT: &str = "<ws_old> [ws_new] [--fn 0xVA] [--c|--asm]";
+const FLAGS_HINT: &str = "[<ws_old> [ws_new]] [--fn 0xVA] [--c|--asm]";
+
+/// Hex digits of a sibling workspace prefix (as `lyse status` lists them).
+const SIBLING_PREFIX_LEN: usize = 16;
+/// Most sibling prefixes listed when `<ws_old>` is ambiguous.
+const MAX_SIBLINGS_LISTED: usize = 5;
 
 /// Most functions listed per section.
 const MAX_MODIFIED: usize = 24;
@@ -90,19 +97,30 @@ pub fn execute(
             _ => return Err(crate::cmds::unexpected_arg("diff", arg, FLAGS_HINT)),
         }
     }
-    let Some(old_prefix) = positional.first() else {
-        return Err(CliError::usage(format!("E_INVALID_REQUEST: {USAGE}")));
-    };
+    for p in &positional {
+        check_hex_prefix(p)?;
+    }
     let env = LyseEnv::from_process(ws_flag.clone());
     let with_ws = |p: &str| LyseEnv {
         ws_override: Some(p.to_string()),
         ..env.clone()
     };
-    let (old_slice, old_dir) = with_ws(old_prefix).resolve_workspace()?;
     let (new_slice, new_dir) = match positional.get(1) {
         Some(p) => with_ws(p).resolve_workspace()?,
         None => env.resolve_workspace()?,
     };
+    let (old_prefix, note) = match positional.first() {
+        Some(p) => (p.clone(), None),
+        None => {
+            let name = sole_sibling(&env.ws_root(), &new_slice.to_string())?;
+            let note = format!(
+                "# auto-selected sole sibling workspace {} as ws_old",
+                &name[..SIBLING_PREFIX_LEN]
+            );
+            (name, Some(note))
+        }
+    };
+    let (old_slice, old_dir) = with_ws(&old_prefix).resolve_workspace()?;
     if old_slice == new_slice {
         return Err(CliError::usage(
             "E_INVALID_REQUEST: both sides name the same workspace; pass two different ones (lyse status lists sibling_ws)",
@@ -110,13 +128,78 @@ pub fn execute(
     }
     let old = Side::open(old_slice, old_dir)?;
     let new = Side::open(new_slice, new_dir)?;
-    let report = Comparison::build(&old, &new);
+    let mut report = Comparison::build(&old, &new);
+    report.note = note;
     let mut out = io::stdout().lock();
     match focus {
         Some(va) => report.write_focus(&env, &old, &new, va, prefer, &mut out)?,
         None => report.write_overview(&env, &old, &new, prefer, &mut out)?,
     }
     Ok(ExitCode::Success)
+}
+
+/// Rejects a workspace prefix with a non-hex byte (a file path, say) before resolution,
+/// pointing at the forms `lyse diff` accepts. Length is checked by the resolver.
+fn check_hex_prefix(p: &str) -> Result<(), CliError> {
+    if p.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(());
+    }
+    Err(CliError::usage(
+        "E_INVALID_REQUEST: workspace prefix must contain only hex digits (pass a sibling prefix from `lyse status`, or run `lyse diff` with no args when one sibling exists)",
+    ))
+}
+
+/// The 64-hex name of the only other workspace under `ws_root` that has a
+/// `facts.db`, or a usage error naming the candidates (newest `facts.db` first) when
+/// there are none or several (as 16-hex prefixes). Names are 64-hex slice digests only.
+fn sole_sibling(ws_root: &Path, current: &str) -> Result<String, CliError> {
+    let mut found: Vec<(std::time::SystemTime, String)> = Vec::new();
+    for e in std::fs::read_dir(ws_root).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name == current
+            || name.len() != 64
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            continue;
+        }
+        if !e.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(e.path().join("facts.db")) else {
+            continue;
+        };
+        if !meta.is_file() || !e.path().join("MANIFEST").is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        found.push((mtime, name.to_string()));
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    match found.len() {
+        0 => Err(CliError::usage(
+            "E_INVALID_REQUEST: missing <ws_old> and no sibling workspace exists; open the other binary with `lyse open <path> --wait` first",
+        )),
+        1 => Ok(found.remove(0).1),
+        n => {
+            let list: Vec<&str> = found
+                .iter()
+                .take(MAX_SIBLINGS_LISTED)
+                .map(|(_, p)| &p[..SIBLING_PREFIX_LEN])
+                .collect();
+            let more = if n > MAX_SIBLINGS_LISTED {
+                format!(", +{} more", n - MAX_SIBLINGS_LISTED)
+            } else {
+                String::new()
+            };
+            Err(CliError::usage(format!(
+                "E_INVALID_REQUEST: multiple sibling workspaces exist ({}{more}); pass <ws_old>",
+                list.join(", ")
+            )))
+        }
+    }
 }
 
 /// One workspace: snapshot plus every compared fact.
@@ -513,6 +596,8 @@ struct Comparison {
     removed: Vec<u64>,
     strs_added: Vec<String>,
     strs_removed: Vec<String>,
+    /// Header line printed before the summary (the auto-selected `ws_old`).
+    note: Option<String>,
 }
 
 /// Callee identity set of `va` on one side: imports by name, functions by their
@@ -638,6 +723,7 @@ impl Comparison {
             removed,
             strs_added,
             strs_removed,
+            note: None,
         }
     }
 
@@ -753,6 +839,9 @@ impl Comparison {
         out: &mut W,
     ) -> Result<(), CliError> {
         let mut w = Bounded::new();
+        if let Some(n) = &self.note {
+            w.line(n.clone());
+        }
         w.line(self.summary(old, new));
 
         // Application functions first; library churn is rarely the point.
@@ -957,6 +1046,9 @@ impl Comparison {
         out: &mut W,
     ) -> Result<(), CliError> {
         let mut w = Bounded::new();
+        if let Some(n) = &self.note {
+            w.line(n.clone());
+        }
         w.line(self.summary(old, new));
         let pair = if new.by_va.contains_key(&va) {
             (self.matching.new_to_old.get(&va).copied(), Some(va))

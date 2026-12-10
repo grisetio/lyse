@@ -39,7 +39,9 @@
 //!
 //! The prelude also defines Ghidra / Kuna decompiler intrinsics (`CONCAT44`,
 //! `SUB84`, `ZEXT48`, `SEXT48`, `CARRY4`, `SCARRY4`, `SBORROW4`, ...) as `static
-//! inline` helpers, so decompiled expressions paste in and compile.
+//! inline` helpers, so decompiled expressions paste in and compile, and the crypto /
+//! inversion helpers of [`CRYPTO_HELPERS`] (`rotl32`, `bswap64`, `modinv64`,
+//! `inv_sbox`, ...) for each one the candidate calls without defining it itself.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -66,6 +68,7 @@ usage: lyse calc '<c17 source>' | lyse calc --src -   (stdin, max 32 KiB)
   define an integer-returning calc(void) whose value is printed with out_u64.
   Provided: stdint.h stddef.h stdbool.h limits.h, memcpy memset memmove memcmp strlen,
   and Ghidra intrinsics CONCATxy ZEXTxy SEXTxy SUBxy CARRYn SCARRYn SBORROWn.
+  Helpers: rotl32 rotr32 rotl64 rotr64 bswap16/32/64 modinv32/64 (odd a, else 0) inv_sbox(sbox,inv).
   --data binds target bytes (rodata, initialized data, or non-function code; BYTES is a
   decimal byte count, default type u8, little-endian unless *be) as
   const uintN_t <name>[BYTES/width] plus const size_t <name>_len = BYTES/width
@@ -188,6 +191,178 @@ int memcmp(const void *a, const void *b, size_t n);
 size_t strlen(const char *s);
 ";
 
+/// Pure-arithmetic `static inline` helpers for recomputing ciphers and inverting
+/// their steps, by name. Shift counts are masked, so no input is undefined behavior.
+/// `modinvN(a)` is the inverse of odd `a` modulo 2^N by Newton iteration (an odd
+/// `a` is its own inverse to 3 bits, and each step doubles the correct bits), or 0
+/// for even `a`. `inv_sbox(sbox, inv)` writes the inverse of a byte permutation.
+/// [`candidate_unit`] emits only those the candidate calls and never defines, so a
+/// candidate keeping its own `rotl32` or an `inv_sbox` array still compiles.
+pub(crate) const CRYPTO_HELPERS: &[(&str, &str)] = &[
+    (
+        "rotl32",
+        "static inline uint32_t rotl32(uint32_t x, unsigned r) { r &= 31u; return r ? (x << r) | (x >> (32u - r)) : x; }\n",
+    ),
+    (
+        "rotr32",
+        "static inline uint32_t rotr32(uint32_t x, unsigned r) { r &= 31u; return r ? (x >> r) | (x << (32u - r)) : x; }\n",
+    ),
+    (
+        "rotl64",
+        "static inline uint64_t rotl64(uint64_t x, unsigned r) { r &= 63u; return r ? (x << r) | (x >> (64u - r)) : x; }\n",
+    ),
+    (
+        "rotr64",
+        "static inline uint64_t rotr64(uint64_t x, unsigned r) { r &= 63u; return r ? (x >> r) | (x << (64u - r)) : x; }\n",
+    ),
+    (
+        "bswap16",
+        "static inline uint16_t bswap16(uint16_t x) { return (uint16_t)((((unsigned)x & 0xffu) << 8) | ((unsigned)x >> 8)); }\n",
+    ),
+    (
+        "bswap32",
+        "static inline uint32_t bswap32(uint32_t x) { return (x >> 24) | ((x >> 8) & 0xff00u) | ((x << 8) & 0xff0000u) | (x << 24); }\n",
+    ),
+    (
+        "bswap64",
+        "static inline uint64_t bswap64(uint64_t x) { \
+x = ((x & 0x00ff00ff00ff00ffULL) << 8) | ((x >> 8) & 0x00ff00ff00ff00ffULL); \
+x = ((x & 0x0000ffff0000ffffULL) << 16) | ((x >> 16) & 0x0000ffff0000ffffULL); \
+return (x << 32) | (x >> 32); }\n",
+    ),
+    (
+        "modinv32",
+        "static inline uint32_t modinv32(uint32_t a) { if ((a & 1u) == 0u) return 0u; uint32_t x = a; \
+x *= 2u - a * x; x *= 2u - a * x; x *= 2u - a * x; x *= 2u - a * x; x *= 2u - a * x; return x; }\n",
+    ),
+    (
+        "modinv64",
+        "static inline uint64_t modinv64(uint64_t a) { if ((a & 1ULL) == 0ULL) return 0ULL; uint64_t x = a; \
+x *= 2ULL - a * x; x *= 2ULL - a * x; x *= 2ULL - a * x; x *= 2ULL - a * x; x *= 2ULL - a * x; x *= 2ULL - a * x; return x; }\n",
+    ),
+    (
+        "inv_sbox",
+        "static inline void inv_sbox(const uint8_t sbox[256], uint8_t inv[256]) { uint8_t tmp[256]; for (size_t i = 0; i < 256; i++) tmp[i] = sbox[i]; for (size_t i = 0; i < 256; i++) inv[tmp[i]] = (uint8_t)i; }\n",
+    ),
+];
+
+/// The [`CRYPTO_HELPERS`] definitions `source` needs: a helper is emitted when every
+/// mention of its name (outside comments and literals) is a call: `name(...)` not
+/// followed by `{` nor preceded by a type name. A definition or prototype of its own,
+/// an array, a variable, or a function pointer use of the name leaves the helper out,
+/// so the candidate never meets a redefinition it did not write.
+fn crypto_helpers_c(source: &str) -> String {
+    let buf = splice_lines(source.as_bytes());
+    let toks = c_tokens(&buf);
+    let mut out = String::new();
+    for (name, def) in CRYPTO_HELPERS {
+        let mut called = false;
+        let mut other = false;
+        for (i, t) in toks.iter().enumerate() {
+            if *t != CTok::Ident(name.as_bytes()) {
+                continue;
+            }
+            let declared = match i.checked_sub(1).map(|p| toks[p]) {
+                Some(CTok::Ident(prev)) => {
+                    !matches!(prev, b"return" | b"case" | b"sizeof" | b"else" | b"do")
+                }
+                _ => false,
+            };
+            if declared || toks.get(i + 1) != Some(&CTok::Punct(b'(')) {
+                other = true;
+                continue;
+            }
+            let mut depth = 0usize;
+            let mut close = None;
+            for (j, u) in toks.iter().enumerate().skip(i + 1) {
+                match u {
+                    CTok::Punct(b'(') => depth += 1,
+                    CTok::Punct(b')') => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(j);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match close {
+                Some(j) if toks.get(j + 1) != Some(&CTok::Punct(b'{')) => called = true,
+                _ => other = true,
+            }
+        }
+        if called && !other {
+            out.push_str(def);
+        }
+    }
+    out
+}
+
+/// One significant C token: an identifier, or one punctuation byte. Literals and
+/// pp-numbers become `Punct(b'"')` / `Punct(b'0')`; comments and whitespace vanish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CTok<'a> {
+    Ident(&'a [u8]),
+    Punct(u8),
+}
+
+/// The significant tokens of spliced source `buf`, lexed as [`forbidden_identifier`]
+/// lexes it.
+fn c_tokens(buf: &[u8]) -> Vec<CTok<'_>> {
+    let n = buf.len();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let c = buf[i];
+        let next = buf.get(i + 1).copied();
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'/' && next == Some(b'/') {
+            while i < n && buf[i] != b'\n' && buf[i] != b'\r' {
+                i += 1;
+            }
+        } else if c == b'/' && next == Some(b'*') {
+            i = buf[i + 2..]
+                .windows(2)
+                .position(|w| w == b"*/")
+                .map_or(n, |p| i + 2 + p + 2);
+        } else if c == b'"' || c == b'\'' {
+            i += 1;
+            while i < n && buf[i] != c && buf[i] != b'\n' {
+                i += if buf[i] == b'\\' { 2 } else { 1 };
+            }
+            i += 1;
+            toks.push(CTok::Punct(b'"'));
+        } else if c.is_ascii_digit() || (c == b'.' && next.is_some_and(|d| d.is_ascii_digit())) {
+            i += 1;
+            while i < n {
+                let d = buf[i];
+                if matches!(d, b'e' | b'E' | b'p' | b'P')
+                    && matches!(buf.get(i + 1), Some(b'+' | b'-'))
+                {
+                    i += 2;
+                } else if is_ident_continue(d) || d == b'.' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            toks.push(CTok::Punct(b'0'));
+        } else if is_ident_start(c) {
+            let start = i;
+            while i < n && is_ident_continue(buf[i]) {
+                i += 1;
+            }
+            toks.push(CTok::Ident(&buf[start..i]));
+        } else {
+            toks.push(CTok::Punct(c));
+            i += 1;
+        }
+    }
+    toks
+}
+
 /// Smallest unsigned C type holding `bytes` bytes (1..=16).
 fn uint_type(bytes: u32) -> &'static str {
     match bytes {
@@ -278,12 +453,14 @@ fn intrinsics_c() -> String {
     out
 }
 
-/// The candidate translation unit: prelude, intrinsics, `--data` declarations,
-/// `#line 1`, the candidate, and the entry trailer.
+/// The candidate translation unit: prelude, intrinsics, the crypto helpers the
+/// candidate calls, `--data` declarations, `#line 1`, the candidate, and the entry
+/// trailer.
 fn candidate_unit(source: &str, bindings: &[ResolvedBinding]) -> String {
     format!(
-        "{PRELUDE}{}{}#line 1\n{source}\n{ENTRY_TRAILER}",
+        "{PRELUDE}{}{}{}#line 1\n{source}\n{ENTRY_TRAILER}",
         intrinsics_c(),
+        crypto_helpers_c(source),
         data_bind::render_calc_extern_decls(bindings)
     )
 }
@@ -2101,6 +2278,149 @@ void calc(void) {
         assert_eq!(calc_ok(src), want);
     }
 
+    /// The crypto helpers against Rust's rotate, byte swap, and wrapping arithmetic.
+    #[test]
+    fn crypto_helpers_match_rust() {
+        if !have_clang() || !have_sandbox() {
+            return;
+        }
+        let src = r#"
+void calc(void) {
+    uint32_t a = 0x80000001u;
+    uint64_t b = 0x8000000000000001ULL;
+    out_u64(rotl32(a, 1)); out_u64(rotl32(a, 0)); out_u64(rotl32(a, 32)); out_u64(rotl32(0x12345678u, 13));
+    out_u64(rotr32(a, 1)); out_u64(rotr32(a, 0)); out_u64(rotr32(a, 32)); out_u64(rotr32(0x12345678u, 33));
+    out_u64(rotl64(b, 4)); out_u64(rotl64(b, 0)); out_u64(rotl64(b, 64)); out_u64(rotl64(0x0123456789abcdefULL, 71));
+    out_u64(rotr64(b, 4)); out_u64(rotr64(b, 0)); out_u64(rotr64(b, 64)); out_u64(rotr64(0x0123456789abcdefULL, 13));
+    out_u64(bswap16(0x1234)); out_u64(bswap32(0x12345678u)); out_u64(bswap64(0x0123456789abcdefULL));
+    uint32_t i32 = modinv32(0xdeadbeefu);
+    out_u64(i32); out_u64((uint32_t)(0xdeadbeefu * i32)); out_u64(modinv32(0x10u)); out_u64(modinv32(0u));
+    uint64_t i64 = modinv64(0x9e3779b185ebca87ULL);
+    out_u64(i64); out_u64(0x9e3779b185ebca87ULL * i64); out_u64(modinv64(2ULL));
+    uint8_t s[256], inv[256];
+    for (size_t i = 0; i < 256; i++) s[i] = (uint8_t)(i * 7u + 3u);
+    inv_sbox(s, inv);
+    uint64_t ok = 0;
+    for (size_t i = 0; i < 256; i++) ok += (inv[s[i]] == i) + (s[inv[i]] == i);
+    inv_sbox(s, s);
+    for (size_t i = 0; i < 256; i++) ok += (s[i] == inv[i]);
+    out_u64(ok);
+    out_hex(inv, 8);
+}
+"#;
+        let (a, b) = (0x8000_0001u32, 0x8000_0000_0000_0001u64);
+        let inv32 = modinv_ref(0xdead_beef, 32) as u32;
+        let inv64 = modinv_ref(0x9e37_79b1_85eb_ca87, 64);
+        assert_eq!(0x9e37_79b1_85eb_ca87u64.wrapping_mul(inv64), 1);
+        assert_eq!(0xdead_beefu32.wrapping_mul(inv32), 1);
+        let sbox: Vec<u8> = (0..256u32).map(|i| (i * 7 + 3) as u8).collect();
+        let mut inv = [0u8; 256];
+        for (i, &v) in sbox.iter().enumerate() {
+            inv[v as usize] = i as u8;
+        }
+        let vals: [u64; 27] = [
+            a.rotate_left(1).into(),
+            a.into(),
+            a.into(),
+            0x1234_5678u32.rotate_left(13).into(),
+            a.rotate_right(1).into(),
+            a.into(),
+            a.into(),
+            0x1234_5678u32.rotate_right(1).into(),
+            b.rotate_left(4),
+            b,
+            b,
+            0x0123_4567_89ab_cdefu64.rotate_left(7),
+            b.rotate_right(4),
+            b,
+            b,
+            0x0123_4567_89ab_cdefu64.rotate_right(13),
+            0x3412,
+            0x7856_3412,
+            0xefcd_ab89_6745_2301,
+            inv32.into(),
+            1,
+            0,
+            0,
+            inv64,
+            1,
+            0,
+            768,
+        ];
+        let mut want: String = vals.iter().map(|v| format!("0x{v:016x}\n")).collect();
+        want.push_str(&hex(&inv[..8]));
+        want.push('\n');
+        assert_eq!(calc_ok(src), want);
+    }
+
+    /// Inverse of odd `a` modulo 2^bits by exhaustive bit-by-bit lifting (Hensel),
+    /// independent of the Newton iteration under test.
+    fn modinv_ref(a: u64, bits: u32) -> u64 {
+        let mask = if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        let mut x = 1u64;
+        for k in 1..bits {
+            if (a.wrapping_mul(x) >> k) & 1 == 1 {
+                x |= 1u64 << k;
+            }
+        }
+        x & mask
+    }
+
+    /// Helpers are emitted only for names the candidate calls and never declares.
+    #[test]
+    fn crypto_helpers_follow_candidate_use() {
+        let emitted = |src: &str| -> Vec<&str> {
+            let c = crypto_helpers_c(src);
+            CRYPTO_HELPERS
+                .iter()
+                .filter(|(n, _)| c.contains(&format!(" {n}(")))
+                .map(|(n, _)| *n)
+                .collect()
+        };
+        assert!(emitted("uint64_t calc(void) { return 1; }").is_empty());
+        assert_eq!(
+            emitted("uint64_t calc(void) { return rotl32(1u, 3) + modinv64(3) + bswap16(1); }"),
+            ["rotl32", "bswap16", "modinv64"]
+        );
+        // Comments and literals are not mentions.
+        assert!(
+            emitted("/* rotl32(1,2) */ void calc(void) { out_hex(\"rotr64(\", 1); }").is_empty()
+        );
+        // The candidate's own definition, prototype, array, or pointer use wins.
+        for src in [
+            "static uint32_t rotl32(uint32_t v, int c) { return v; } uint64_t calc(void) { return rotl32(1, 2); }",
+            "uint32_t rotl32(uint32_t, int); uint64_t calc(void) { return rotl32(1, 2); }",
+            "static uint8_t rotl32[256]; uint64_t calc(void) { return rotl32[1]; }",
+            "uint64_t calc(void) { uint32_t (*f)(uint32_t, unsigned) = rotl32; return f(1, 2); }",
+            "static uint8_t sbox[256], rotl32[256]; uint64_t calc(void) { return rotl32[1]; }",
+        ] {
+            assert!(emitted(src).is_empty(), "{src}");
+        }
+        // A macro wrapping a helper still gets it.
+        assert_eq!(
+            emitted("#define R(x) rotl32((x), 7)\nuint64_t calc(void) { return R(1u); }"),
+            ["rotl32"]
+        );
+    }
+
+    /// A candidate that keeps its own `rotl32` and an `inv_sbox` table still compiles.
+    #[test]
+    fn candidate_definitions_shadow_crypto_helpers() {
+        if !have_clang() || !have_sandbox() {
+            return;
+        }
+        let src = r#"
+static uint32_t rotl32(uint32_t v, int c) { return (v << c) | (v >> (32 - c)); }
+static uint8_t inv_sbox[4] = {3, 2, 1, 0};
+uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u); }
+"#;
+        assert_eq!(calc_ok(src), "0x0000000000000014\n");
+    }
+
     fn binding(spec: &str, bytes: &[u8]) -> ResolvedBinding {
         ResolvedBinding {
             spec: data_bind::parse_data_spec(spec).unwrap(),
@@ -2189,6 +2509,19 @@ void calc(void) {
             assert!(
                 err.message
                     .contains("2:19: error: call to undeclared function 'undeclared_thing'"),
+                "{}",
+                err.message
+            );
+            // Emitted crypto helpers sit before `#line 1` too.
+            let err = run_calc_with(
+                &root.0,
+                "\n\nvoid calc(void) { out_u64(rotl32(1u, 3) ^ modinv64(3) ^ bswap64(1));\n  undeclared_thing(); }",
+                b,
+            )
+            .unwrap_err();
+            assert!(
+                err.message
+                    .contains("4:3: error: call to undeclared function 'undeclared_thing'"),
                 "{}",
                 err.message
             );
