@@ -19,7 +19,7 @@ use crate::cmds::rodata::{self, InlineRodataResolver};
 use crate::cmds::semantics::{self, FnSemantics, WorkspaceSemantics};
 use crate::cmds::view::{filter_nul_terminated_data_refs, read_fresh_fn_file};
 use crate::cmds::{flag_value, parse_hex_va, parse_u64_any, print_verb_help};
-use crate::db::{FnContext, FnSort, WorkspaceSnapshot, is_canonical_handle};
+use crate::db::{DataRef, FnContext, FnSort, WorkspaceSnapshot, is_canonical_handle};
 use crate::env::LyseEnv;
 use crate::error::CliError;
 use crate::output::{Budget, LineRange};
@@ -170,6 +170,8 @@ fn run_fn_dossier(
 
     // Collect deduplicated `.rodata` C arrays across root + closure functions.
     let mut rodata_lines: Vec<String> = Vec::new();
+    // Every deduplicated data reference of root + closure, for the `// bind:` line.
+    let mut bind_refs: Vec<DataRef> = Vec::new();
     {
         let mut seen_data: HashSet<u64> = HashSet::new();
         let mut ro_used = Budget { lines: 0, bytes: 0 };
@@ -181,12 +183,13 @@ fn run_fn_dossier(
             }
         }
         for mut ctx in all_ctxs {
-            let left = DOSSIER_RODATA_RESERVE.saturating_sub(ro_used);
-            if left.lines == 0 {
-                break;
-            }
             filter_nul_terminated_data_refs(env, &snap, &mut ctx.data_refs);
             ctx.data_refs.retain(|d| seen_data.insert(d.va));
+            bind_refs.extend(ctx.data_refs.iter().cloned());
+            let left = DOSSIER_RODATA_RESERVE.saturating_sub(ro_used);
+            if left.lines == 0 {
+                continue;
+            }
             let groups = rodata::previews(env, &snap, &ctx, left);
             for g in groups {
                 let cost = Budget::of_lines(&g);
@@ -211,6 +214,14 @@ fn run_fn_dossier(
     // body lines so header + root + closure + `.rodata` all appear in one Turn-0 packet.
     let root_c = read_fresh_fn_file(&snap.ws_dir, va, FnRenderKind::C, 0).map(|(_, c)| c);
     let root_asm = read_fresh_fn_file(&snap.ws_dir, va, FnRenderKind::Asm, 0).map(|(_, c)| c);
+    // `dat_<hex>` VAs named by the rendered root and closure bodies.
+    let mut rendered_vas: Vec<u64> = Vec::new();
+    for text in [root_c.as_deref(), root_asm.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        rendered_vas.extend(rodata::dat_vas_in(text));
+    }
     let root_cap = if range.is_none() && !callees.is_empty() {
         Some(MAX_ROOT_C_WITH_CLOSURE)
     } else {
@@ -308,6 +319,7 @@ fn run_fn_dossier(
                         .map(|(_, body)| (body, false))
                 });
             if let Some((body, is_c)) = rendered {
+                rendered_vas.extend(rodata::dat_vas_in(&body));
                 let mut ann = resolver.annotate_content(&body);
                 if is_c {
                     ann = annotate_c_lines(&ann);
@@ -330,20 +342,72 @@ fn run_fn_dossier(
 
     // Referenced `.rodata` tables (placed at the end of the doc, or promoted inside the
     // output budget so they are not dropped when code is long).
-    let rodata_block = if rodata_lines.is_empty() {
+    let bind_line = closure_bind_line(&resolver, &snap, &bind_refs, &rendered_vas, &rodata_lines);
+    let mut rodata_block = if rodata_lines.is_empty() {
         Vec::new()
     } else {
-        let mut v = Vec::with_capacity(rodata_lines.len() + 1);
+        let mut v = Vec::with_capacity(rodata_lines.len() + 2);
         v.push(format!("## rodata ({} line(s))", rodata_lines.len()));
         v.extend(rodata_lines);
         v
     };
+    rodata_block.extend(bind_line);
 
     let footer = snap.manifest.format_footer();
     let next_cmd = format!("lyse dossier 0x{va:x} --depth {depth}");
     let mut out = io::stdout().lock();
     emit_packet_bounded(&doc, &rodata_block, range, &next_cmd, &footer, &mut out)?;
     Ok(ExitCode::Success)
+}
+
+/// Half-open `[va, va + len)` ranges of `--data 0xVA:LEN:` specs already printed in `rodata_lines`.
+fn printed_bind_ranges(rodata_lines: &[String]) -> Vec<(u64, u64)> {
+    const NEEDLE: &str = "--data 0x";
+    let mut out = Vec::new();
+    for line in rodata_lines {
+        let mut rest = line.as_str();
+        while let Some(pos) = rest.find(NEEDLE) {
+            rest = &rest[pos + NEEDLE.len()..];
+            let hex_len = rest.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+            let (hex, after_va) = rest.split_at(hex_len);
+            let Some(after_colon) = after_va.strip_prefix(':') else {
+                continue;
+            };
+            let dec_len = after_colon
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let dec = &after_colon[..dec_len];
+            if let (Ok(va), Ok(len)) = (u64::from_str_radix(hex, 16), dec.parse::<u64>())
+                && len > 0
+                && let Some(end) = va.checked_add(len)
+            {
+                out.push((va, end));
+            }
+        }
+    }
+    out
+}
+
+/// At most one `// bind: --data ...` line for the tables of the root and its closure
+/// (`xref` data references, then `dat_<hex>` VAs of the rendered bodies) not covered by
+/// a `--data` spec already printed in the `.rodata` previews. Specs and closed tags only.
+fn closure_bind_line(
+    resolver: &InlineRodataResolver,
+    snap: &WorkspaceSnapshot,
+    refs: &[DataRef],
+    rendered_vas: &[u64],
+    rodata_lines: &[String],
+) -> Option<String> {
+    let printed = printed_bind_ranges(rodata_lines);
+    let covered = |va: u64| printed.iter().any(|&(lo, hi)| va >= lo && va < hi);
+    let refs: Vec<DataRef> = refs.iter().filter(|d| !covered(d.va)).cloned().collect();
+    let vas: Vec<u64> = rendered_vas
+        .iter()
+        .copied()
+        .filter(|&va| !covered(va))
+        .collect();
+    resolver.compact_bind_line_for_vas(snap, &refs, &vas)
 }
 
 fn format_fn_header(ctx: &FnContext, sem: &FnSemantics) -> String {
@@ -661,4 +725,29 @@ fn emit_packet_bounded<W: Write>(
 
 fn io_err(e: io::Error) -> CliError {
     CliError::internal(format!("E_INTERNAL: stdout write failed: {}", e.kind()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printed_bind_ranges_cover_interior_table_offsets() {
+        let lines = vec![
+            "// rodata 0x404040 (32B of 256B): 637c... [aes-sbox] (rest: lyse mem 0x404040 256 --u8 | bind: --data 0x404040:256:u8)".to_string(),
+            "// rodata 0x405000 (16B): 0102...".to_string(),
+        ];
+        let ranges = printed_bind_ranges(&lines);
+        assert_eq!(ranges, vec![(0x404040, 0x404140)]);
+        assert!(
+            ranges
+                .iter()
+                .any(|&(lo, hi)| 0x404041 >= lo && 0x404041 < hi)
+        );
+        assert!(
+            !ranges
+                .iter()
+                .any(|&(lo, hi)| 0x404140 >= lo && 0x404140 < hi)
+        );
+    }
 }

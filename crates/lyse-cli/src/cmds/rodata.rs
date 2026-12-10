@@ -6,7 +6,7 @@
 //! text, so no target text reaches the output (INV-RED-7). Tags are closed labels picked
 //! from a fixed list of well-known constants.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 
 use lyse_proto::hash::hex_encode;
@@ -495,9 +495,9 @@ pub fn table_summary(env: &LyseEnv, snap: &WorkspaceSnapshot, ctx: &FnContext) -
     ))
 }
 
-/// Most tables named by [`InlineRodataResolver::compact_bind_line`].
+/// Most tables named by [`InlineRodataResolver::compact_bind_line_for_vas`].
 const COMPACT_BIND_MAX_REFS: usize = 4;
-/// Byte cap of the [`InlineRodataResolver::compact_bind_line`] line.
+/// Byte cap of the [`InlineRodataResolver::compact_bind_line_for_vas`] line.
 const COMPACT_BIND_MAX_LEN: usize = 160;
 
 /// `// bind: SPEC...` within [`COMPACT_BIND_MAX_LEN`] bytes, then ` # 0xVA=tags` for
@@ -753,41 +753,148 @@ impl InlineRodataResolver {
         }
     }
 
-    /// Build the one-line `// bind:` summary reusing this already-loaded resolver.
-    pub fn compact_bind_line(&self, snap: &WorkspaceSnapshot, ctx: &FnContext) -> Option<String> {
-        if ctx.data_refs.is_empty() {
+    /// One-line `// bind:` summary for `data_refs` (in order), then for `dat_<hex>` VAs
+    /// taken from rendered `c`/`asm` (`extra_vas`) that fall outside every covered range.
+    ///
+    /// An extra VA is resolved like a data reference: it must lie in an immutable
+    /// read-only segment, pass the fail-closed [`Self::bindable_off`] checks, and not
+    /// start a C string. `data_refs` extents stop at `snap.data_extent` and at the next
+    /// `data_refs` VA in the same segment (so scalar byte accesses like `dat_402011`
+    /// inside an already-referenced 16-byte object never clamp it down to 1 byte).
+    /// Emits only `--data 0xVA:LEN:TY` specs and closed `# 0xVA=tag` labels, never
+    /// target bytes, within [`COMPACT_BIND_MAX_LEN`] bytes.
+    pub fn compact_bind_line_for_vas(
+        &self,
+        snap: &WorkspaceSnapshot,
+        data_refs: &[DataRef],
+        extra_vas: &[u64],
+    ) -> Option<String> {
+        if data_refs.is_empty() && extra_vas.is_empty() {
             return None;
         }
         let sample = self.sample.as_ref()?;
         let schema = FactsSchema::load(&snap.facts);
+        let ref_vas: BTreeSet<u64> = data_refs.iter().map(|d| d.va).collect();
         let mut specs: Vec<String> = Vec::new();
         let mut tags: Vec<String> = Vec::new();
-        for d in &ctx.data_refs {
+        let mut covered: Vec<(u64, u64)> = Vec::new();
+
+        let resolve_entry = |d: &DataRef, extent: u64| -> Option<(String, Option<String>)> {
+            if !(1..=DATA_BIND_MAX_BYTES).contains(&extent) {
+                return None;
+            }
+            let file_off = self.bindable_off(d, extent)?;
+            if self.starts_in_c_string(d, file_off) {
+                return None;
+            }
+            let mut raw = vec![0u8; extent as usize];
+            read_exact_at(sample, &mut raw, file_off).ok()?;
+            let t = crypto_tags(&raw);
+            let bl = bind_layout(extent, &t);
+            let spec = format!("--data 0x{:x}:{extent}:{}", d.va, bl.bind_ty);
+            let tag = (!t.is_empty()).then(|| format!("0x{:x}={}", d.va, tag_list(&t)));
+            Some((spec, tag))
+        };
+
+        // Coalesce element-by-element accesses (`dat_402010`, `dat_402011`, ...) into one
+        // start VA: only a gap of >= 8 bytes begins a separate candidate table, and an
+        // `extra_va` within 8 bytes after an existing `data_refs` VA is an interior field.
+        // Filter out unbindable/string VAs first so a short string right before a table
+        // never suppresses the table's start VA.
+        let mut extra_starts: BTreeSet<u64> = BTreeSet::new();
+        let mut prev_va: Option<u64> = None;
+        for va in extra_vas.iter().copied().collect::<BTreeSet<u64>>() {
+            let Some(d) = self.data_ref_at(va) else {
+                continue;
+            };
+            let Some(off) = self.bindable_off(&d, 1) else {
+                continue;
+            };
+            if self.starts_in_c_string(&d, off) {
+                continue;
+            }
+            let near_prev_extra = prev_va.is_some_and(|p| va.saturating_sub(p) < 8);
+            let near_ref = ref_vas
+                .range(..=va)
+                .next_back()
+                .is_some_and(|&r| va.saturating_sub(r) < 8);
+            if !near_prev_extra && !near_ref {
+                extra_starts.insert(va);
+            }
+            prev_va = Some(va);
+        }
+        let mut all_starts = ref_vas.clone();
+        all_starts.extend(extra_starts.iter().copied());
+
+        // 1. Real `xref` data references first (authoritative table starts). Clamp only
+        // against other `ref_vas`, never against `extra_starts`, so interior lane loads
+        // (`dat_402008`, `dat_402010` inside a larger table) never truncate the binding.
+        for d in data_refs {
             if specs.len() == COMPACT_BIND_MAX_REFS {
                 break;
             }
-            let extent = snap.data_extent(&schema, d.va, d.file_off, d.max_avail);
-            if !(1..=DATA_BIND_MAX_BYTES).contains(&extent) {
-                continue;
+            let mut extent = snap.data_extent(&schema, d.va, d.file_off, d.max_avail);
+            if let Some(&next) = ref_vas.range(d.va.saturating_add(1)..).next()
+                && next - d.va < d.max_avail
+            {
+                extent = extent.min(next - d.va);
             }
-            let Some(file_off) = self.bindable_off(d, extent) else {
-                continue;
-            };
-            if self.starts_in_c_string(d, file_off) {
-                continue;
-            }
-            let mut raw = vec![0u8; extent as usize];
-            if read_exact_at(sample, &mut raw, file_off).is_err() {
-                continue;
-            }
-            let t = crypto_tags(&raw);
-            let bl = bind_layout(extent, &t);
-            specs.push(format!("--data 0x{:x}:{extent}:{}", d.va, bl.bind_ty));
-            if !t.is_empty() {
-                tags.push(format!("0x{:x}={}", d.va, tag_list(&t)));
+            if let Some((spec, tag)) = resolve_entry(d, extent) {
+                specs.push(spec);
+                if let Some(t) = tag {
+                    tags.push(t);
+                }
+                if let Some(end) = d.va.checked_add(extent) {
+                    covered.push((d.va, end));
+                }
             }
         }
+
+        // 2. Fallback `dat_<hex>` table starts not covered by any emitted range above.
+        for &va in &extra_starts {
+            if specs.len() == COMPACT_BIND_MAX_REFS {
+                break;
+            }
+            if covered.iter().any(|&(lo, hi)| va >= lo && va < hi) {
+                continue;
+            }
+            let Some(d) = self.data_ref_at(va) else {
+                continue;
+            };
+            let mut extent = snap.data_extent(&schema, d.va, d.file_off, d.max_avail);
+            if let Some(&next) = all_starts.range(d.va.saturating_add(1)..).next()
+                && next - d.va < d.max_avail
+            {
+                extent = extent.min(next - d.va);
+            }
+            if let Some((spec, tag)) = resolve_entry(&d, extent) {
+                specs.push(spec);
+                if let Some(t) = tag {
+                    tags.push(t);
+                }
+                if let Some(end) = d.va.checked_add(extent) {
+                    covered.push((d.va, end));
+                }
+            }
+        }
+
         format_bind_line(&specs, &tags)
+    }
+
+    /// A [`DataRef`] for `va` inside one of the read-only segments, or `None`.
+    fn data_ref_at(&self, va: u64) -> Option<DataRef> {
+        let seg = self.ro_segs.iter().find(|s| {
+            s.va.checked_add(s.file_size)
+                .is_some_and(|end| va >= s.va && va < end)
+        })?;
+        let delta = va - seg.va;
+        Some(DataRef {
+            va,
+            perm: seg.perm.clone(),
+            file_off: seg.file_off.checked_add(delta)?,
+            max_avail: seg.file_size - delta,
+            str_byte_len: None,
+        })
     }
 
     fn overlaps_protected(&self, va: u64, file_off: u64, len: u64) -> bool {
@@ -1005,6 +1112,32 @@ pub fn extract_dat_vas(line: &str) -> Vec<u64> {
             }
         }
         i += 1;
+    }
+    out
+}
+
+/// Most `dat_<hex>` VAs [`dat_vas_in`] collects from one rendered body.
+const MAX_RENDERED_DAT_VAS: usize = 32;
+
+/// Distinct `dat_<hex>` / `DAT_<hex>` VAs referenced by code lines of rendered `c`/`asm`
+/// (the `// lyse gen=` header and `//` comment lines are skipped), in first-use order.
+pub fn dat_vas_in(text: &str) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    if !has_dat_ref(text) {
+        return out;
+    }
+    for line in text.lines() {
+        if line.trim_start().starts_with("//") || !has_dat_ref(line) {
+            continue;
+        }
+        for va in extract_dat_vas(line) {
+            if !out.contains(&va) {
+                out.push(va);
+                if out.len() == MAX_RENDERED_DAT_VAS {
+                    return out;
+                }
+            }
+        }
     }
     out
 }
@@ -1442,6 +1575,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Rendered C naming `.rodata` VAs; the comment line's VA must be ignored.
+    fn rodata_render_with_dats() -> String {
+        "// lyse gen=1 fn=0x401000 kind=c engine=kuna\n\
+         // see dat_404444\n\
+         x = dat_404140[i] + DAT_404180[j];\n\
+         s = dat_404000; n = dat_404300; t = dat_404040; dat_404140;\n\
+         u = dat_500000;\n"
+            .to_string()
+    }
+
     #[test]
     fn compact_bind_line_names_bindable_tables_without_bytes() {
         let dir =
@@ -1528,23 +1671,60 @@ mod tests {
             ..FnContext::default()
         };
         let resolver = InlineRodataResolver::load(&env, &snap);
-        let line = resolver.compact_bind_line(&snap, &ctx).unwrap();
+        let line = resolver
+            .compact_bind_line_for_vas(&snap, &ctx.data_refs, &[])
+            .unwrap();
         assert_eq!(
             line,
             "// bind: --data 0x404040:256:u8 --data 0x404140:448:u8 # 0x404040=aes-sbox"
         );
         assert!(!line.contains("SECRET") && !line.contains("SYMNAME"));
 
+        // `dat_<hex>` VAs from rendered code that `xref` missed: bound after the data
+        // refs, each clamped at the next referenced VA; strings, `sym` bytes, VAs outside
+        // every read-only segment, and duplicates of data refs are dropped.
+        let rendered = rodata_render_with_dats();
+        let extra = dat_vas_in(&rendered);
+        assert_eq!(
+            extra,
+            vec![0x404140, 0x404180, 0x404000, 0x404300, 0x404040, 0x50_0000]
+        );
+        let line = resolver
+            .compact_bind_line_for_vas(&snap, &ctx.data_refs[2..3], &extra)
+            .unwrap();
+        assert_eq!(
+            line,
+            "// bind: --data 0x404040:256:u8 --data 0x404140:64:u8 --data 0x404180:384:u8 # 0x404040=aes-sbox"
+        );
+        assert!(line.len() <= COMPACT_BIND_MAX_LEN);
+        // Rendered VAs alone (no `xref` data refs at all) still bind.
+        assert_eq!(
+            resolver.compact_bind_line_for_vas(&snap, &[], &[0x404140]),
+            Some("// bind: --data 0x404140:448:u8".to_string())
+        );
+        // Interior lane loads (`+8`, `+16`) inside an authoritative `data_refs` table must
+        // neither truncate the table nor emit duplicate bindings.
+        assert_eq!(
+            resolver.compact_bind_line_for_vas(&snap, &ctx.data_refs[2..3], &[0x404048, 0x404050]),
+            Some("// bind: --data 0x404040:256:u8 # 0x404040=aes-sbox".to_string())
+        );
+        // An unbindable C-string VA fewer than 8 bytes before a table must not suppress it.
+        assert_eq!(
+            resolver.compact_bind_line_for_vas(&snap, &[], &[0x40400c, 0x404010]),
+            Some("// bind: --data 0x404010:47:u8".to_string())
+        );
+
         // Fails closed without the sample file.
         std::fs::remove_file(samples_dir.join(slice.to_string())).unwrap();
         assert_eq!(
-            InlineRodataResolver::load(&env, &snap).compact_bind_line(&snap, &ctx),
+            InlineRodataResolver::load(&env, &snap).compact_bind_line_for_vas(
+                &snap,
+                &ctx.data_refs,
+                &extra
+            ),
             None
         );
-        assert_eq!(
-            resolver.compact_bind_line(&snap, &FnContext::default()),
-            None
-        );
+        assert_eq!(resolver.compact_bind_line_for_vas(&snap, &[], &[]), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

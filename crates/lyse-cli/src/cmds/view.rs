@@ -416,6 +416,19 @@ enum MissState {
     NotRendered(JobId),
 }
 
+/// `view --match` found nothing for a pattern that looks like an immediate or byte
+/// string. Never echoes the pattern.
+const ZERO_MATCH_HEX_HINT: &str = "# 0 functions matched (note: --match searches function names; to search immediates or bytes use: lyse query consts <0xIMM|hex>)";
+
+/// `true` for `0x`/`0X` and at least 4 hex digits, or at least 6 bare hex digits.
+fn looks_like_hex_needle(pat: &str) -> bool {
+    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    match pat.strip_prefix("0x").or_else(|| pat.strip_prefix("0X")) {
+        Some(digits) => digits.len() >= 4 && hex(digits),
+        None => pat.len() >= 6 && hex(pat),
+    }
+}
+
 /// `lyse view --match <s>` / `lyse view --all`: pick the functions, then render them
 /// like a VA batch. `--match` always discloses the verified symbol of each match.
 fn view_selected_functions(env: &LyseEnv, opts: &ViewOpts) -> Result<ExitCode, CliError> {
@@ -425,7 +438,12 @@ fn view_selected_functions(env: &LyseEnv, opts: &ViewOpts) -> Result<ExitCode, C
     let vas = if let Some(needle) = opts.needle.clone() {
         let (vas, total) = match_functions(env, &snap, &needle)?;
         if vas.is_empty() {
-            writeln!(io::stdout().lock(), "# 0 functions matched").map_err(io_err)?;
+            let line = if looks_like_hex_needle(&needle) {
+                ZERO_MATCH_HEX_HINT
+            } else {
+                "# 0 functions matched"
+            };
+            writeln!(io::stdout().lock(), "{line}").map_err(io_err)?;
             return Ok(ExitCode::Success);
         }
         opts.deref_syms = true;
@@ -870,16 +888,21 @@ fn view_functions(
                 trailer.extend(ctx_lines(&ctx).into_iter().map(|l| vec![l]));
             }
             // Without `--rodata`, one `// bind:` line names the `--data` flags for the
-            // referenced tables (no bytes), so `calc`/`claim` need no extra lookup.
-            if opts.ctx
-                && !opts.rodata
-                && !opts.outline
-                && !ctx.data_refs.is_empty()
-                && let Some(line) = inline_rodata
-                    .get_or_insert_with(|| rodata::InlineRodataResolver::load(env, &snap))
-                    .compact_bind_line(&snap, &ctx)
-            {
-                trailer.push(vec![line]);
+            // referenced tables (no bytes), so `calc`/`claim` need no extra lookup. Tables
+            // the render names as `dat_<hex>` but `xref` missed are bound too.
+            if opts.ctx && !opts.rodata && !opts.outline {
+                let rendered_vas: Vec<u64> = kinds
+                    .iter()
+                    .filter_map(|&k| files.get(&(row.entry_va, k)))
+                    .flat_map(|(_, content)| rodata::dat_vas_in(content))
+                    .collect();
+                if (!ctx.data_refs.is_empty() || !rendered_vas.is_empty())
+                    && let Some(line) = inline_rodata
+                        .get_or_insert_with(|| rodata::InlineRodataResolver::load(env, &snap))
+                        .compact_bind_line_for_vas(&snap, &ctx.data_refs, &rendered_vas)
+                {
+                    trailer.push(vec![line]);
+                }
             }
             if opts.outline
                 && !opts.rodata

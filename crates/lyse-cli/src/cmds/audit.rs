@@ -21,7 +21,7 @@ use std::io::{self, Write};
 use lyse_proto::exit_code::ExitCode;
 use lyse_proto::hash::hex_encode;
 
-use crate::cmds::{parse_hex_va, view::read_exact_at};
+use crate::cmds::{parse_hex_va, semantics, view::read_exact_at};
 use crate::db::{FactsSchema, FnSort, WorkspaceSnapshot};
 use crate::env::LyseEnv;
 use crate::error::CliError;
@@ -472,10 +472,38 @@ fn find_all(hay: &[u8], needle: &[u8], cap: usize) -> Vec<usize> {
     out
 }
 
+/// Needle index of hits found by the AArch64 `movz`/`movn`/`movk` decoder.
+const MOV_IMM_NEEDLE: usize = usize::MAX;
+
+/// Start VAs of the AArch64 `movz`/`movn` (+ `movk`) sequences in `code` (mapped at
+/// `va`) whose final value is exactly `v`, up to `cap`, in address order. A sequence
+/// that passes through `v` and then gets another `movk` builds a different constant and
+/// does not count; a lone `movz`/`movn` counts when it alone is `v`.
+pub(crate) fn mov_imm_sites(code: &[u8], va: u64, v: u64, cap: usize) -> Vec<u64> {
+    let skip = va.wrapping_neg() & 3;
+    let Some(words) = code.get(skip as usize..) else {
+        return Vec::new();
+    };
+    // Sequence start VA -> whether its latest value is `v`.
+    let mut last_is_v: BTreeMap<u64, bool> = BTreeMap::new();
+    semantics::scan_aarch64_mov_imms(words, va + skip, true, |m| {
+        if m.val == v {
+            last_is_v.insert(m.va, true);
+        } else if let Some(hit) = last_is_v.get_mut(&m.va) {
+            *hit = false;
+        }
+    });
+    last_is_v
+        .into_iter()
+        .filter_map(|(site, hit)| hit.then_some(site))
+        .take(cap)
+        .collect()
+}
+
 /// Where a pattern occurrence lives.
 enum HitSite {
-    /// Inside a function body (an immediate or inline constant).
-    Code { fn_va: u64 },
+    /// Inside a code segment (with owning function VA when inside a recorded function).
+    Code { fn_va: Option<u64> },
     /// In data: the containing object (an `xref` target) and the functions referencing it.
     Data {
         obj: Option<u64>,
@@ -505,13 +533,28 @@ fn consts(
         ))
     })?;
 
-    // (va, needle index, segment index)
+    // AArch64 code builds immediates with `movz`/`movn` + `movk`; decode those too.
+    let mov_target =
+        imm.filter(|_| semantics::is_aarch64_format(semantics::workspace_format(snap).as_deref()));
+    // (va, needle index or `MOV_IMM_NEEDLE`, segment index)
     let mut hits: Vec<(u64, usize, usize)> = Vec::new();
     let mut truncated = false;
     for (si, seg) in segs.iter().enumerate() {
         let mut buf = vec![0u8; seg.file_size as usize];
         if read_exact_at(&sample, &mut buf, seg.file_off).is_err() {
             continue;
+        }
+        if let Some(v) = mov_target
+            && seg.is_code()
+        {
+            let left = MAX_CONST_HITS.saturating_sub(hits.len());
+            if left == 0 {
+                truncated = true;
+            } else {
+                let found = mov_imm_sites(&buf, seg.va, v, left);
+                truncated |= found.len() >= left;
+                hits.extend(found.into_iter().map(|va| (va, MOV_IMM_NEEDLE, si)));
+            }
         }
         for (ni, n) in needles.iter().enumerate() {
             let left = MAX_CONST_HITS.saturating_sub(hits.len());
@@ -537,7 +580,9 @@ fn consts(
         let seg = &segs[si];
         let in_fn = snap.fn_containing(va)?;
         let site = match (seg.is_code(), in_fn) {
-            (true, Some((fn_va, _))) => HitSite::Code { fn_va },
+            (true, Some((fn_va, _))) => HitSite::Code { fn_va: Some(fn_va) },
+            // A decoded `mov` sequence outside every function: code, but no owner.
+            (true, None) if ni == MOV_IMM_NEEDLE => HitSite::Code { fn_va: None },
             _ => {
                 let obj = snap.object_start(va, OBJECT_WINDOW)?;
                 let fns = match obj {
@@ -551,9 +596,11 @@ fn consts(
                 }
             }
         };
-        let label = needles[ni].desc.split(' ').next().unwrap_or("");
+        let label = needles
+            .get(ni)
+            .map_or("mov-imm", |n| n.desc.split(' ').next().unwrap_or(""));
         let line = match &site {
-            HitSite::Code { fn_va } => {
+            HitSite::Code { fn_va: Some(fn_va) } => {
                 n_code += 1;
                 per_fn.entry(*fn_va).or_default().0 += 1;
                 format!(
@@ -561,6 +608,10 @@ fn consts(
                     va_name(snap, *fn_va),
                     va - fn_va
                 )
+            }
+            HitSite::Code { fn_va: None } => {
+                n_code += 1;
+                format!("0x{va:x} {label} code")
             }
             HitSite::Data {
                 obj,
@@ -598,13 +649,13 @@ fn consts(
         }
     }
 
+    let mut descs: Vec<&str> = needles.iter().map(|n| n.desc.as_str()).collect();
+    if mov_target.is_some() {
+        descs.push("mov-imm aarch64");
+    }
     let mut head = vec![format!(
         "# consts {}: hits={} (code={n_code} data={n_data}{}) fns={}",
-        needles
-            .iter()
-            .map(|n| n.desc.as_str())
-            .collect::<Vec<_>>()
-            .join(" | "),
+        descs.join(" | "),
         hits.len(),
         if truncated { ", capped" } else { "" },
         per_fn.len()
@@ -903,6 +954,35 @@ mod tests {
 
         assert!(parse_needles("ab").is_err());
         assert!(parse_needles("hex:abc").is_err());
+    }
+
+    #[test]
+    fn mov_imm_sites_match_final_aarch64_values_only() {
+        let mw = |op: u32, rd: u32, imm: u32, hw: u32| op | (hw << 21) | (imm << 5) | rd;
+        let words = [
+            mw(0xd280_0000, 0, 0xca87, 0), // 0x2000 movz x0
+            mw(0xf280_0000, 0, 0x85eb, 1), // 0x2004 movk: x0 = 0x85ebca87 for now
+            mw(0xf280_0000, 0, 0x79b1, 2), // 0x2008
+            mw(0xf280_0000, 0, 0x9e37, 3), // 0x200c: x0 = XXH64 prime 1
+            mw(0x5280_0000, 1, 0xca87, 0), // 0x2010 movz w1
+            mw(0x7280_0000, 1, 0x85eb, 1), // 0x2014: w1 = 0x85ebca87
+            0xd65f_03c0,                   // 0x2018 ret
+            mw(0x5280_0000, 2, 0x1234, 1), // 0x201c: w2 = 0x12340000 in one movz
+            mw(0x9280_0000, 3, 0, 0),      // 0x2020: x3 = !0 in one movn
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(mov_imm_sites(&code, 0x2000, 0x85eb_ca87, 8), vec![0x2010]);
+        assert_eq!(
+            mov_imm_sites(&code, 0x2000, 0x9e37_79b1_85eb_ca87, 8),
+            vec![0x2000]
+        );
+        assert_eq!(mov_imm_sites(&code, 0x2000, 0x1234_0000, 8), vec![0x201c]);
+        assert_eq!(mov_imm_sites(&code, 0x2000, u64::MAX, 8), vec![0x2020]);
+        assert!(mov_imm_sites(&code, 0x2000, 0x85eb_ca87, 0).is_empty());
+        // A code buffer that starts off a 4-byte boundary decodes from the next word.
+        let mut padded = vec![0u8; 2];
+        padded.extend_from_slice(&code);
+        assert_eq!(mov_imm_sites(&padded, 0x1ffe, 0x85eb_ca87, 8), vec![0x2010]);
     }
 
     #[test]

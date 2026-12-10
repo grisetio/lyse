@@ -6040,3 +6040,180 @@ fn test_claim_impl_data_prepends_static_tables() {
         &tables.replace("#include <stdint.h>\n#include <stddef.h>\n", ""),
     );
 }
+
+// ---------------------------------------------------------------------------
+// Track V9-A: AArch64 split immediates, `view --match` hex hint, `dat_<hex>` binds.
+// ---------------------------------------------------------------------------
+
+/// AArch64 `movz`/`movk` words that build `v` in `xRD`, low halfword first (as clang does).
+fn a64_mov_x(rd: u32, v: u64) -> Vec<u32> {
+    (0..4u32)
+        .map(|i| {
+            let op = if i == 0 { 0xd280_0000 } else { 0xf280_0000 };
+            op | (i << 21) | ((((v >> (16 * i)) & 0xffff) as u32) << 5) | rd
+        })
+        .collect()
+}
+
+#[test]
+fn test_v9_aarch64_mov_imm_status_consts_and_dossier() {
+    let fx = TestFixture::new("v9-a64");
+    install_daemon_facts(&fx);
+    // fn 0x401000 (64 B at file offset 0): x8 = XXH64 prime 1, w9 = FNV-1a 32 basis,
+    // x10 = arbitrary 64-bit constant (non-algorithm), ret.
+    let mut words = a64_mov_x(8, 0x9e37_79b1_85eb_ca87);
+    words.extend([0x5293_b8a9, 0x72b0_2389]);
+    words.extend(a64_mov_x(10, 0x1122_3344_5566_7788));
+    words.push(0xd65f_03c0);
+    let sample_path = fx
+        .state_dir
+        .join("samples")
+        .join(fx.slice_sha256.to_string());
+    let mut sample = fs::read(&sample_path).unwrap();
+    for (i, w) in words.iter().enumerate() {
+        sample[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    fs::write(&sample_path, &sample).unwrap();
+    for f in ["0x401000.c", "0x401000.asm"] {
+        let _ = fs::remove_file(fx.ws_dir.join("fn").join(f));
+    }
+    let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    c.execute(
+        "UPDATE meta SET value = 'elf-x86_64' WHERE key = 'format'",
+        [],
+    )
+    .unwrap();
+    drop(c);
+
+    // On x86 the words are no constant: nothing decoded.
+    let out = fx.run_ws(&["query", "consts", "0x9e3779b185ebca87"]);
+    assert!(
+        !stdout_of(&out).contains("code fn=0x401000"),
+        "{}",
+        stdout_of(&out)
+    );
+    let st = ok_stdout("x86 status", &fx.run_ws(&["status"]));
+    assert!(!st.contains("xxhash64"), "{st}");
+
+    let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    c.execute(
+        "UPDATE meta SET value = 'macho-arm64' WHERE key = 'format'",
+        [],
+    )
+    .unwrap();
+    drop(c);
+
+    let st = ok_stdout("a64 status", &fx.run_ws(&["status"]));
+    let algo = st.lines().find(|l| l.starts_with("algo: ")).unwrap_or("");
+    assert!(
+        algo.contains("0x401000[fnv1a,xxhash64]") || algo.contains("0x401000[xxhash64,fnv1a]"),
+        "{st}"
+    );
+    assert_no_leak("a64 status", &st);
+
+    // `query consts` decodes both algorithm immediates and arbitrary 64-bit movz/movk constants.
+    for (imm, tag, site) in [
+        (
+            "0x9e3779b185ebca87",
+            Some("xxhash64"),
+            "0x401000 mov-imm code fn=0x401000 (+0x0)",
+        ),
+        (
+            "0x811c9dc5",
+            Some("fnv1a"),
+            "0x401010 mov-imm code fn=0x401000 (+0x10)",
+        ),
+        (
+            "0x1122334455667788",
+            None,
+            "0x401018 mov-imm code fn=0x401000 (+0x18)",
+        ),
+    ] {
+        let q = ok_stdout("a64 consts", &fx.run_ws(&["query", "consts", imm]));
+        if let Some(tag) = tag {
+            assert!(
+                q.contains(&format!(" tag={tag}: hits=1 (code=1 data=0) fns=1\n")),
+                "{q}"
+            );
+        } else {
+            assert!(q.contains(": hits=1 (code=1 data=0) fns=1\n"), "{q}");
+        }
+        assert!(q.contains(&format!("\n{site} algo=")), "{q}");
+        assert_no_leak("a64 consts", &q);
+    }
+    // The low half that x8 passes through on its way to the prime is not a constant.
+    let out = fx.run_ws(&["query", "consts", "0x85ebca87"]);
+    assert!(
+        !stdout_of(&out).contains("code fn=0x401000"),
+        "{}",
+        stdout_of(&out)
+    );
+
+    let d = ok_stdout("a64 dossier", &fx.run_ws(&["dossier", "0x401000"]));
+    let hdr = d.lines().next().unwrap_or("");
+    assert!(
+        hdr.starts_with("# dossier 0x401000 ") && hdr.contains("xxhash64"),
+        "{d}"
+    );
+    assert_out_cap("a64 dossier", &d);
+}
+
+#[test]
+fn test_v9_view_match_hex_hint_and_dat_bind_fallback() {
+    let fx = TestFixture::new("v9-bind");
+    install_daemon_facts(&fx);
+    install_wave2_facts(&fx);
+
+    // Name searches that look like immediates or bytes point at `query consts`.
+    let hint = "# 0 functions matched (note: --match searches function names; to search immediates or bytes use: lyse query consts <0xIMM|hex>)\n";
+    for pat in ["0x9e3779b1", "0XABCD", "deadbeef12", "c0ffee"] {
+        let out = fx.run_ws(&["view", "--match", pat, "--c"]);
+        assert_eq!(exit_code(&out), 0);
+        assert_eq!(stdout_of(&out), hint, "{pat}");
+    }
+    for pat in ["0x12", "0xabc", "beef", "zzz-not-there", "0xnothex1"] {
+        let out = fx.run_ws(&["view", "--match", pat, "--c"]);
+        assert_eq!(stdout_of(&out), "# 0 functions matched\n", "{pat}");
+    }
+
+    // 0x401000's only `xref` target is a C string; remove the wave2 `data_read` xref at
+    // 0x404040 so its C naming `dat_404080` exercises the unindexed fallback cleanly.
+    let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    c.execute("DELETE FROM xref WHERE to_va = 4210752", [])
+        .unwrap();
+    drop(c);
+    let sample_path = fx
+        .state_dir
+        .join("samples")
+        .join(fx.slice_sha256.to_string());
+    let mut sample = fs::read(&sample_path).unwrap();
+    for lane in 0..4 {
+        sample[0x280 + lane * 4..0x284 + lane * 4].copy_from_slice(&0x2545_f491u32.to_le_bytes());
+    }
+    fs::write(&sample_path, &sample).unwrap();
+    write_fresh_c(
+        &fx,
+        0x401000,
+        "uint32_t sub_401000(uint32_t x) {\n    // dat_404000 is the banner\n    uint32_t k = SUB164(dat_404080, 0);\n    return x ^ k;\n}",
+    );
+    let v = ok_stdout("view bind", &fx.run_ws(&["view", "0x401000", "--c"]));
+    let binds: Vec<&str> = v.lines().filter(|l| l.starts_with("// bind: ")).collect();
+    assert_eq!(binds.len(), 1, "{v}");
+    assert!(binds[0].contains("--data 0x404080:"), "{v}");
+    assert!(!binds[0].contains("0x404000"), "{v}");
+    assert!(binds[0].len() <= 160, "{v}");
+    assert_no_leak("view bind", &v);
+
+    // `dossier` on the caller: one closure-level `// bind:` line names the callee's table.
+    let d = ok_stdout("dossier bind", &fx.run_ws(&["dossier", "0x402000"]));
+    let binds: Vec<&str> = d.lines().filter(|l| l.starts_with("// bind: ")).collect();
+    assert_eq!(binds.len(), 1, "{d}");
+    assert!(binds[0].contains("--data 0x404080:"), "{d}");
+    assert!(binds[0].len() <= 160, "{d}");
+    assert!(
+        d.lines().last().unwrap().starts_with("# lyse gen=42"),
+        "{d}"
+    );
+    assert_no_leak("dossier bind", &d);
+    assert_out_cap("dossier bind", &d);
+}

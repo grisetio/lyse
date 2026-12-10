@@ -98,6 +98,11 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
     // Mapped data outside every executable section: where a register-carried load or an x86
     // absolute operand reads data worth naming.
     let is_data = |va: u64| flag_ctx.seg_of(va).is_some() && !flag_ctx.in_code(va);
+    // Only an image linked at a fixed base encodes absolute data addresses in x86
+    // displacements. Position-independent ELF images (PIE, shared objects) map VA 0 and reach
+    // their data RIP-relatively or through the GOT, so a large displacement there is a structure
+    // or GOT offset that may alias a low data address.
+    let fixed_base = !t0.segs.iter().any(|s| s.va == 0 && s.perms != 0);
 
     let mut fns: Vec<FnRecord> = Vec::with_capacity(analysis.functions.len().min(MAX_FNS));
     let mut calls: Vec<CallRecord> = Vec::new();
@@ -172,7 +177,7 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
 
         // Loads through a register that carries a data address (`adrp`+`add`, then
         // `ld1 {v0.16b}, [x1]`) read that data too.
-        let carried = carried_reads(func, &is_data);
+        let carried = carried_reads(func, &is_data, fixed_base);
         let mut fn_xrefs: Vec<XrefRecord> = func
             .xrefs
             .iter()
@@ -194,7 +199,7 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
         fn_xrefs.extend(carried.iter().map(|(&from_va, r)| XrefRecord {
             from_va,
             to_va: r.target,
-            kind: XrefKind::Read,
+            kind: r.kind,
         }));
         // Stable: records with equal addresses keep the `lyse-disasm` order.
         fn_xrefs.sort_by_key(|x| (x.from_va, x.to_va));
@@ -1022,16 +1027,21 @@ fn window_has_crypto_const(window: &[u8]) -> bool {
 }
 
 // ===========================================================================
-// Loads Through Registers That Carry a Data Address (`XrefKind::Read`)
+// Loads Through Registers That Carry a Data Address, and x86 Table Displacements
 // ===========================================================================
 
-/// A load whose address a general register carries from an address computation.
+/// A memory operand whose data address the instruction does not encode PC-relatively or as a
+/// bare absolute: a register carries it from an address computation, or (x86) an indexed or
+/// register-relative operand holds it as its displacement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CarriedRead {
-    /// The first data address the instruction reads.
+    /// The first data address the instruction reads, or the table address an x86 `lea`
+    /// indexes.
     target: u64,
-    /// The memory operand is the register plus a constant without writeback, so the token
-    /// emitter can show the data address in its place.
+    /// [`XrefKind::Read`] for a load, [`XrefKind::Addr`] for an x86 `lea`.
+    kind: XrefKind,
+    /// The token emitter can show the data address in place of the memory operand (the register
+    /// plus a constant without writeback), or of its displacement when that is the address.
     nameable: bool,
 }
 
@@ -1052,7 +1062,8 @@ fn meet_reg_addrs(a: &RegAddrs, b: &RegAddrs) -> RegAddrs {
 /// input, which then reports no carried reads at all.
 const CARRY_VISITS_PER_BLOCK: usize = 64;
 
-/// Loads in `func` that read mapped data through a register holding a computed address.
+/// Loads in `func` that read mapped data through a register holding a computed address, and
+/// x86 operands whose displacement is the address of a data table.
 ///
 /// `lyse-disasm` records the address an instruction computes (`lea rax, [rip + X]`,
 /// `adrp` + `add`, `adr`, `mov eax, imm32`) and the loads that encode their address
@@ -1063,9 +1074,19 @@ const CARRY_VISITS_PER_BLOCK: usize = 64;
 /// A forward must-analysis over the CFG tracks which general registers hold a known address
 /// (from those computations, `add`/`sub` of a constant, and register moves; any other write and
 /// every call clears a register). A load whose base register holds an address, with no index
-/// register, reads that address plus its constant offset. Only targets for which `is_data`
-/// holds are kept.
-fn carried_reads(func: &Function, is_data: &dyn Fn(u64) -> bool) -> HashMap<u64, CarriedRead> {
+/// register, reads that address plus its constant offset. On x86 an index register may select
+/// the entry too (`lea rbx, [rip + T]; movzx eax, byte [rbx + rcx]` reads table `T`).
+///
+/// When `fixed_base` holds (the image is not position-independent), an x86 operand with a
+/// register whose address is unknown and a 32-bit displacement of at least
+/// [`MIN_TABLE_DISP`] names that displacement as a table: `movzx esi, byte [rsi + T]` and
+/// `mov eax, [rax*4 + T]` read `T`, and `lea rcx, [rax + T]` takes its address. Stack-frame
+/// registers are left out. Only targets for which `is_data` holds are kept.
+fn carried_reads(
+    func: &Function,
+    is_data: &dyn Fn(u64) -> bool,
+    fixed_base: bool,
+) -> HashMap<u64, CarriedRead> {
     let n = func.blocks.len();
     let mut reads = HashMap::new();
     if n == 0 {
@@ -1113,6 +1134,7 @@ fn carried_reads(func: &Function, is_data: &dyn Fn(u64) -> bool) -> HashMap<u64,
     let mut sink = ReadSink {
         reads: &mut reads,
         is_data,
+        fixed_base,
     };
     for (block, state) in func.blocks.iter().zip(entry) {
         tracker.run_block(block, state.unwrap_or_default(), Some(&mut sink));
@@ -1124,17 +1146,36 @@ fn carried_reads(func: &Function, is_data: &dyn Fn(u64) -> bool) -> HashMap<u64,
 struct ReadSink<'a> {
     reads: &'a mut HashMap<u64, CarriedRead>,
     is_data: &'a dyn Fn(u64) -> bool,
+    /// x86 displacements may hold absolute data addresses (see [`carried_reads`]).
+    fixed_base: bool,
 }
 
 impl ReadSink<'_> {
+    /// The instruction reads `target`.
     fn record(&mut self, insn: &DecodedInsn, target: u64, nameable: bool) {
+        self.insert(insn, target, XrefKind::Read, nameable);
+    }
+
+    /// The instruction computes an address in the table at `target`, which its displacement
+    /// encodes.
+    fn record_addr(&mut self, insn: &DecodedInsn, target: u64) {
+        self.insert(insn, target, XrefKind::Addr, true);
+    }
+
+    fn insert(&mut self, insn: &DecodedInsn, target: u64, kind: XrefKind, nameable: bool) {
         if (self.is_data)(target) {
-            self.reads
-                .entry(insn.va)
-                .or_insert(CarriedRead { target, nameable });
+            self.reads.entry(insn.va).or_insert(CarriedRead {
+                target,
+                kind,
+                nameable,
+            });
         }
     }
 }
+
+/// Smallest x86 displacement read as the address of a data table. The first page is never
+/// mapped, and smaller displacements are the field offsets of ordinary structures.
+const MIN_TABLE_DISP: u64 = 0x1000;
 
 /// True for an access that reads memory.
 fn x86_access_reads(access: OpAccess) -> bool {
@@ -1212,19 +1253,46 @@ impl CarryTracker {
         };
         let info = self.x86_info.info(&ins);
 
-        // The explicit memory operand reads `[base + disp]` through a register that holds an
-        // address.
+        // The explicit memory operand `[base + index*scale + disp]`, outside the FS/GS thread
+        // block. (`lyse-disasm` records RIP-relative and bare absolute operands itself.)
         if let Some(sink) = sink
-            && ins.mnemonic() != IcedMnemonic::Lea
             && let Some(op) = (0..ins.op_count()).find(|&i| ins.op_kind(i) == OpKind::Memory)
-            && x86_access_reads(info.op_access(op))
             && !ins.is_ip_rel_memory_operand()
-            && ins.memory_index() == IcedReg::None
             && !matches!(ins.memory_segment(), IcedReg::FS | IcedReg::GS)
-            && let Some(base) = held(state, ins.memory_base())
         {
-            let target = base.wrapping_add(ins.memory_displacement64()) & mask;
-            sink.record(insn, target, true);
+            let lea = ins.mnemonic() == IcedMnemonic::Lea;
+            let reads = !lea && x86_access_reads(info.op_access(op));
+            let (base, index) = (ins.memory_base(), ins.memory_index());
+            let frame = |r: IcedReg| matches!(r.full_register(), IcedReg::RSP | IcedReg::RBP);
+            if let Some(addr) = held(state, base) {
+                // The base register holds an address: the load reads it plus the displacement
+                // (the table's first entry, when an index register selects one).
+                if reads {
+                    let target = addr.wrapping_add(ins.memory_displacement64()) & mask;
+                    sink.record(insn, target, index == IcedReg::None);
+                }
+            } else if sink.fixed_base
+                && (base != IcedReg::None || index != IcedReg::None)
+                && !frame(base)
+                && !frame(index)
+                && ins.memory_displ_size() >= 4
+            {
+                // A register of unknown value plus a 32-bit displacement: in a fixed-base image,
+                // a displacement in mapped data is the address of the table the register indexes.
+                // x86-64 sign-extends it, so a negative one is an offset, never an address.
+                let disp = ins.memory_displacement64();
+                let table = disp & mask;
+                let address = if self.isa.address_bits() == 64 {
+                    disp as i64 >= MIN_TABLE_DISP as i64
+                } else {
+                    table >= MIN_TABLE_DISP
+                };
+                if address && lea {
+                    sink.record_addr(insn, table);
+                } else if address && reads {
+                    sink.record(insn, table, true);
+                }
+            }
         }
 
         // The address this instruction puts in its destination, from the state before it.
@@ -1477,8 +1545,8 @@ fn step_arm32(isa: Isa, insn: &DecodedInsn, state: &mut RegAddrs, sink: Option<&
 }
 
 /// Data addresses the memory operands of `func` read without encoding them PC-relatively, keyed
-/// by instruction address: nameable [`carried_reads`], and x86 absolute operands (`[abs32]`)
-/// that point into mapped data.
+/// by instruction address: nameable [`carried_reads`] (x86 table displacements included), and
+/// x86 absolute operands (`[abs32]`) that point into mapped data.
 fn operand_data_refs(
     func: &Function,
     carried: &HashMap<u64, CarriedRead>,
@@ -1687,6 +1755,8 @@ pub(crate) fn iced_reg_to_table(r: IcedReg) -> Option<u16> {
 
 /// Emit one x86 instruction. `data` names the data address the explicit memory operand reads
 /// when its encoding does not (a register-carried address, or an absolute address in mapped data).
+/// When the operand has registers and its displacement is that address (a table the registers
+/// index), only the displacement shows the name.
 fn emit_x86_insn_tokens(
     bitness: u32,
     insn: &DecodedInsn,
@@ -1816,15 +1886,21 @@ fn emit_x86_insn_tokens(
             }
             OpKind::Memory => {
                 out.push(Token::Punct(Punct::LBracket));
+                let base = ins.memory_base();
+                let index = ins.memory_index();
+                let mask = if bitness == 64 { u64::MAX } else { 0xFFFF_FFFF };
+                let table = data.filter(|&t| {
+                    (base != IcedReg::None || index != IcedReg::None)
+                        && t == ins.memory_displacement64() & mask
+                });
                 if ins.is_ip_rel_memory_operand() {
                     let target = ins.ip_rel_memory_address();
                     out.push(names.resolve(target));
-                } else if let Some(target) = data {
+                } else if let (Some(target), None) = (data, table) {
                     // A register-carried or absolute address of mapped data.
                     out.push(names.resolve(target));
                 } else {
                     let mut has_term = false;
-                    let base = ins.memory_base();
                     if base != IcedReg::None {
                         if let Some(idx) = iced_reg_to_table(base) {
                             out.push(Token::Register(idx));
@@ -1833,7 +1909,6 @@ fn emit_x86_insn_tokens(
                         }
                         has_term = true;
                     }
-                    let index = ins.memory_index();
                     if index != IcedReg::None {
                         if has_term {
                             out.push(Token::Operator(Operator::Add));
@@ -1856,7 +1931,11 @@ fn emit_x86_insn_tokens(
                     }
                     let disp = ins.memory_displacement64() as i64;
                     if disp != 0 || !has_term {
-                        if has_term {
+                        if let Some(target) = table {
+                            // The table that the registers index.
+                            out.push(Token::Operator(Operator::Add));
+                            out.push(names.resolve(target));
+                        } else if has_term {
                             if disp < 0 {
                                 out.push(Token::Operator(Operator::Sub));
                                 out.push(Token::Number {
@@ -3719,7 +3798,18 @@ mod tests {
             xrefs_from(&t1, via_copy_va),
             [(RODATA_VA + 0x120, XrefKind::Read)]
         );
-        for va in [store_va, indexed_va, clobbered_va] {
+        // An index register selects an entry of the table the base register holds; the operand
+        // keeps its registers.
+        assert_eq!(
+            xrefs_from(&t1, indexed_va),
+            [(RODATA_VA + 0x100, XrefKind::Read)]
+        );
+        assert!(
+            !insn_tokens(&t1, indexed_va)
+                .iter()
+                .any(|t| matches!(t, Token::DataRef(_)))
+        );
+        for va in [store_va, clobbered_va] {
             assert!(xrefs_from(&t1, va).is_empty(), "{va:#x}");
             assert!(
                 !insn_tokens(&t1, va)
@@ -3751,6 +3841,199 @@ mod tests {
             width: 64,
             radix: Radix::Hex,
         }));
+    }
+
+    /// Append `bytes` to `code` and return the instruction's address.
+    fn x86_push(code: &mut Vec<u8>, bytes: &[u8]) -> u64 {
+        let va = CODE_VA + code.len() as u64;
+        code.extend_from_slice(bytes);
+        va
+    }
+
+    /// `bytes` followed by the 32-bit displacement `disp`.
+    fn x86_disp32(code: &mut Vec<u8>, bytes: &[u8], disp: u64) -> u64 {
+        let va = x86_push(code, bytes);
+        code.extend_from_slice(&(disp as u32).to_le_bytes());
+        va
+    }
+
+    /// The memory operand keeps its registers and names `target` as its displacement:
+    /// `[... + dat_<target>]`.
+    fn names_table(tokens: &[Token], target: u64) -> bool {
+        let open = tokens
+            .iter()
+            .position(|t| *t == Token::Punct(Punct::LBracket));
+        open.is_some_and(|i| {
+            matches!(tokens.get(i + 1), Some(Token::Register(_)))
+                && tokens[i..].windows(3).any(|w| {
+                    w == [
+                        Token::Operator(Operator::Add),
+                        Token::DataRef(target),
+                        Token::Punct(Punct::RBracket),
+                    ]
+                })
+        })
+    }
+
+    /// Non-PIE table lookups: a register of unknown value indexes a table whose address is the
+    /// displacement. Returns the code and the `(va, target, kind)` each lookup must produce.
+    fn x86_table_lookups() -> (Vec<u8>, Vec<(u64, u64, XrefKind)>) {
+        let mut code = Vec::new();
+        let sites = vec![
+            // movzx esi, byte ptr [rsi + RODATA_VA]
+            (
+                x86_disp32(&mut code, &[0x0f, 0xb6, 0xb6], RODATA_VA),
+                RODATA_VA,
+                XrefKind::Read,
+            ),
+            // mov eax, dword ptr [rax*4 + RODATA_VA + 0x100]
+            (
+                x86_disp32(&mut code, &[0x8b, 0x04, 0x85], RODATA_VA + 0x100),
+                RODATA_VA + 0x100,
+                XrefKind::Read,
+            ),
+            // mov eax, dword ptr [rcx + rax*4 + DATA_VA]
+            (
+                x86_disp32(&mut code, &[0x8b, 0x84, 0x81], DATA_VA),
+                DATA_VA,
+                XrefKind::Read,
+            ),
+            // lea rcx, [rax + RODATA_VA + 0x20]
+            (
+                x86_disp32(&mut code, &[0x48, 0x8d, 0x88], RODATA_VA + 0x20),
+                RODATA_VA + 0x20,
+                XrefKind::Addr,
+            ),
+        ];
+        code.push(0xc3);
+        (code, sites)
+    }
+
+    #[test]
+    fn x86_64_indexed_table_displacements_read_rodata() {
+        let (code, sites) = x86_table_lookups();
+        let t1 = t1_of(&FlagFixture::new(Isa::X86_64, &code));
+        for (va, target, kind) in sites {
+            assert_eq!(xrefs_from(&t1, va), [(target, kind)], "{va:#x}");
+            assert!(names_table(&insn_tokens(&t1, va), target), "{va:#x}");
+        }
+    }
+
+    #[test]
+    fn i386_indexed_table_displacements_read_rodata() {
+        let mut code = Vec::new();
+        // movzx esi, byte ptr [esi + RODATA_VA]
+        let movzx_va = x86_disp32(&mut code, &[0x0f, 0xb6, 0xb6], RODATA_VA);
+        // mov eax, dword ptr [eax*4 + RODATA_VA + 0x100]
+        let scaled_va = x86_disp32(&mut code, &[0x8b, 0x04, 0x85], RODATA_VA + 0x100);
+        // mov eax, dword ptr [esi - 0x1000]   (0xfffff000: unmapped)
+        let negative_va = x86_disp32(&mut code, &[0x8b, 0x86], 0xffff_f000);
+        code.push(0xc3);
+        let t1 = t1_of(&FlagFixture::new(Isa::X86, &code));
+        for (va, target) in [(movzx_va, RODATA_VA), (scaled_va, RODATA_VA + 0x100)] {
+            assert_eq!(xrefs_from(&t1, va), [(target, XrefKind::Read)], "{va:#x}");
+            assert!(names_table(&insn_tokens(&t1, va), target), "{va:#x}");
+        }
+        assert!(xrefs_from(&t1, negative_va).is_empty());
+    }
+
+    #[test]
+    fn x86_64_pie_table_indexed_through_a_lea_register_reads_rodata() {
+        let mut code = Vec::new();
+        // lea rbx, [rip + RODATA_VA]
+        x86_rip(&mut code, &[0x48, 0x8d, 0x1d], RODATA_VA);
+        // movzx eax, byte ptr [rbx + rcx]
+        let byte_va = x86_push(&mut code, &[0x0f, 0xb6, 0x04, 0x0b]);
+        // mov eax, dword ptr [rbx + rcx*4 + 0x10]
+        let dword_va = x86_push(&mut code, &[0x8b, 0x44, 0x8b, 0x10]);
+        // mov dword ptr [rbx + rcx*4], eax   (a store)
+        let store_va = x86_push(&mut code, &[0x89, 0x04, 0x8b]);
+        code.push(0xc3);
+        // The base register carries the address, so a position-independent image reads it too.
+        let mut fx = FlagFixture::new(Isa::X86_64, &code);
+        fx.segs.push(pie_header_seg());
+        let t1 = t1_of(&fx);
+        for (va, target) in [(byte_va, RODATA_VA), (dword_va, RODATA_VA + 0x10)] {
+            assert_eq!(xrefs_from(&t1, va), [(target, XrefKind::Read)], "{va:#x}");
+            // The registers stay in the operand.
+            assert!(
+                !insn_tokens(&t1, va)
+                    .iter()
+                    .any(|t| matches!(t, Token::DataRef(_))),
+                "{va:#x}"
+            );
+        }
+        assert!(xrefs_from(&t1, store_va).is_empty());
+    }
+
+    /// The first `PT_LOAD` of a position-independent ELF image: the headers, read-only, at VA 0.
+    fn pie_header_seg() -> SegRecord {
+        SegRecord {
+            va: 0,
+            size: 0x1000,
+            file_off: 0,
+            file_size: 0x1000,
+            perms: 0b001,
+            kind: SegKind::RoData,
+            slice_offset: 0,
+        }
+    }
+
+    #[test]
+    fn x86_64_table_displacements_skip_a_position_independent_image() {
+        let (code, sites) = x86_table_lookups();
+        let mut fx = FlagFixture::new(Isa::X86_64, &code);
+        fx.segs.push(pie_header_seg());
+        let t1 = t1_of(&fx);
+        for (va, _, _) in sites {
+            assert!(xrefs_from(&t1, va).is_empty(), "{va:#x}");
+            assert!(
+                !insn_tokens(&t1, va)
+                    .iter()
+                    .any(|t| matches!(t, Token::DataRef(_))),
+                "{va:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn x86_64_frame_struct_and_unmapped_displacements_are_not_tables() {
+        let mut code = Vec::new();
+        let none = [
+            // mov eax, [rbp - 0x40]
+            x86_push(&mut code, &[0x8b, 0x45, 0xc0]),
+            // mov eax, [rsp + 0x20]
+            x86_push(&mut code, &[0x8b, 0x44, 0x24, 0x20]),
+            // mov eax, [rdi + 0x10]
+            x86_push(&mut code, &[0x8b, 0x47, 0x10]),
+            // mov eax, [rdi + 0x10]   (disp32)
+            x86_disp32(&mut code, &[0x8b, 0x87], 0x10),
+            // mov eax, [rbp + RODATA_VA]   (frame register)
+            x86_disp32(&mut code, &[0x8b, 0x85], RODATA_VA),
+            // mov eax, [rsp + RODATA_VA]   (frame register)
+            x86_disp32(&mut code, &[0x8b, 0x84, 0x24], RODATA_VA),
+            // mov eax, fs:[rax + RODATA_VA]   (thread block)
+            x86_disp32(&mut code, &[0x64, 0x8b, 0x80], RODATA_VA),
+            // mov eax, [rsi + 0x12345678]   (unmapped)
+            x86_disp32(&mut code, &[0x8b, 0x86], 0x1234_5678),
+            // mov eax, [rsi - 0x1000]   (sign-extended: an offset)
+            x86_disp32(&mut code, &[0x8b, 0x86], 0xffff_f000),
+            // mov eax, [rsi + CODE_VA]   (code, not data)
+            x86_disp32(&mut code, &[0x8b, 0x86], CODE_VA),
+            // mov [rsi + RODATA_VA], eax   (a store)
+            x86_disp32(&mut code, &[0x89, 0x86], RODATA_VA),
+        ];
+        code.push(0xc3);
+        let t1 = t1_of(&FlagFixture::new(Isa::X86_64, &code));
+        for va in none {
+            assert!(xrefs_from(&t1, va).is_empty(), "{va:#x}");
+            assert!(
+                !insn_tokens(&t1, va)
+                    .iter()
+                    .any(|t| matches!(t, Token::DataRef(_))),
+                "{va:#x}"
+            );
+        }
     }
 
     /// `B.cond` from `from` to `to` (`cond` 1 = NE).

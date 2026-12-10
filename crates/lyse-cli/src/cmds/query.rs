@@ -14,8 +14,10 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Error as SqlError, ErrorCode as SqlErrorCode};
 
 use crate::attest::TrustVerifier;
-use crate::cmds::audit::{AuditKind, AuditOpts};
-use crate::cmds::semantics::{AlgoTag, WorkspaceSemantics, algo_for_imm, scan_workspace};
+use crate::cmds::audit::{AuditKind, AuditOpts, mov_imm_sites};
+use crate::cmds::semantics::{
+    AlgoTag, WorkspaceSemantics, algo_for_imm, is_aarch64_format, scan_workspace, workspace_format,
+};
 use crate::cmds::view::read_exact_at;
 use crate::cmds::{flag_value, parse_hex_va};
 use crate::db::{
@@ -771,12 +773,29 @@ fn run_enriched_consts(
         ))
     })?;
 
+    // AArch64 code builds immediates with `movz`/`movn` + `movk`; decode those too.
+    const MOV_IMM_NEEDLE: usize = usize::MAX;
+    let mov_target = imm.filter(|_| is_aarch64_format(workspace_format(&snap).as_deref()));
     let mut hits: Vec<(u64, usize, usize)> = Vec::new();
     let mut truncated = false;
     for (si, seg) in segs.iter().enumerate() {
         let mut buf = vec![0u8; seg.file_size as usize];
         if read_exact_at(&sample, &mut buf, seg.file_off).is_err() {
             continue;
+        }
+        if let Some(v) = mov_target
+            && seg.is_code()
+        {
+            let left = MAX_CONST_HITS.saturating_sub(hits.len());
+            if left == 0 {
+                truncated = true;
+            } else {
+                let found = mov_imm_sites(&buf, seg.va, v, left);
+                if found.len() >= left {
+                    truncated = true;
+                }
+                hits.extend(found.into_iter().map(|va| (va, MOV_IMM_NEEDLE, si)));
+            }
         }
         for (ni, n) in needles.iter().enumerate() {
             let left = MAX_CONST_HITS.saturating_sub(hits.len());
@@ -801,7 +820,11 @@ fn run_enriched_consts(
     for &(va, ni, si) in &hits {
         let seg = &segs[si];
         let in_fn = snap.fn_containing(va)?;
-        let label = needles[ni].desc.split(' ').next().unwrap_or("");
+        let label = if ni == MOV_IMM_NEEDLE {
+            "mov-imm"
+        } else {
+            needles[ni].desc.split(' ').next().unwrap_or("")
+        };
         let line = match (seg.is_code(), in_fn) {
             (true, Some((fn_va, _))) => {
                 n_code += 1;
@@ -812,6 +835,10 @@ fn run_enriched_consts(
                     va - fn_va,
                     sem_suffix(&sem, fn_va)
                 )
+            }
+            (true, None) if ni == MOV_IMM_NEEDLE => {
+                n_code += 1;
+                format!("0x{va:x} {label} code")
             }
             _ => {
                 n_data += 1;
