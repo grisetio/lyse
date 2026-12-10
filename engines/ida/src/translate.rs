@@ -215,6 +215,10 @@ pub fn translate_facts(facts: &RawFacts) -> (T0T1Facts, FactStats) {
         imps: Vec::new(),
         syms: Vec::new(),
         asm_streams: Vec::new(),
+        fn_imms: Vec::new(),
+        fn_algos: Vec::new(),
+        fn_profiles: Vec::new(),
+        fn_bounds: Vec::new(),
     };
 
     for s in &facts.segments {

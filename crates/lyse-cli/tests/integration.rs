@@ -6424,3 +6424,297 @@ fn test_v9_view_match_hex_hint_and_dat_bind_fallback() {
     assert_no_leak("dossier bind", &d);
     assert_out_cap("dossier bind", &d);
 }
+
+// ---------------------------------------------------------------------------
+// V10 Wave 2 Track C: indexed `fn_imm` / `fn_algo` / `fn_profile` / `fn_bounds` consumers.
+// ---------------------------------------------------------------------------
+
+/// The four V10 Wave 2 semantic tables, exactly as `lyse-daemon` publishes them.
+const SEM_TABLES_DDL: &str = "
+    CREATE TABLE fn_imm(fn_va INTEGER NOT NULL, insn_va INTEGER NOT NULL, val INTEGER NOT NULL, width INTEGER NOT NULL);
+    CREATE INDEX idx_fn_imm_val ON fn_imm(val, fn_va);
+    CREATE INDEX idx_fn_imm_fn ON fn_imm(fn_va, insn_va);
+    CREATE TABLE fn_algo(fn_va INTEGER NOT NULL, tag TEXT NOT NULL, hits INTEGER NOT NULL, total INTEGER NOT NULL);
+    CREATE INDEX idx_fn_algo_tag ON fn_algo(tag, fn_va);
+    CREATE INDEX idx_fn_algo_fn ON fn_algo(fn_va);
+    CREATE TABLE fn_profile(fn_va INTEGER PRIMARY KEY, n_loops INTEGER NOT NULL, n_mul INTEGER NOT NULL, n_rot INTEGER NOT NULL, n_xor INTEGER NOT NULL, n_tbl INTEGER NOT NULL, n_simd INTEGER NOT NULL);
+    CREATE TABLE fn_bounds(fn_va INTEGER PRIMARY KEY, frame_bytes INTEGER NOT NULL, buf_slot_off INTEGER NOT NULL, buf_slot_bytes INTEGER NOT NULL, guard_arg INTEGER NOT NULL, guard_kind TEXT NOT NULL, guard_lo INTEGER NOT NULL, guard_hi INTEGER NOT NULL, sink_kind TEXT NOT NULL, verdict TEXT NOT NULL);";
+
+/// Lines of a `query consts` report that are result rows (not `#` notes or the `# lyse`
+/// coverage footer, and not `next:`).
+fn report_rows(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|l| !l.starts_with('#') && !l.starts_with("next:"))
+        .collect()
+}
+
+fn set_manifest_app_fns(fx: &TestFixture, n: u64) {
+    let path = fx.ws_dir.join("MANIFEST");
+    let text = fs::read_to_string(&path).unwrap();
+    let out: Vec<String> = text
+        .lines()
+        .map(|l| {
+            if l.starts_with("app_fns=") {
+                format!("app_fns={n}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    fs::write(&path, out.join("\n") + "\n").unwrap();
+}
+
+#[test]
+fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
+    let fx = TestFixture::new("v10-track-c");
+    install_daemon_facts(&fx);
+    // A `.rodata`-only constant: the byte search must still find it when `fn_imm` misses.
+    let sample_path = fx
+        .state_dir
+        .join("samples")
+        .join(fx.slice_sha256.to_string());
+    let mut sample = fs::read(&sample_path).unwrap();
+    sample[0x3f0..0x3f4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+    fs::write(&sample_path, &sample).unwrap();
+
+    let bounds_line = "// bounds: frame=0x70 stack_slot[bp-0x60]=64B guard=arg2:1..=64(unsigned-range) sink=inline-copy -> within-stack-slot";
+    let run_all = |label: &str| -> Vec<(String, String)> {
+        let cmds: [&[&str]; 6] = [
+            &["status"],
+            &["query", "consts", "4889e5"],
+            &["query", "consts", "0xdeadbeef"],
+            &["view", "0x401000", "--c"],
+            &["view", "0x401000", "--asm"],
+            &["dossier", "0x401000", "--depth", "0"],
+        ];
+        cmds.iter()
+            .map(|args| {
+                let name = format!("{label} {}", args.join(" "));
+                let text = ok_stdout(&name, &fx.run_ws(args));
+                assert_no_leak(&name, &text);
+                assert_out_cap(&name, &text);
+                (name, text)
+            })
+            .collect()
+    };
+
+    // 1. Legacy snapshot: no semantic tables at all.
+    let legacy = run_all("legacy");
+    for (name, text) in &legacy {
+        assert!(!text.contains("// bounds:"), "{name}: {text}");
+        assert!(!text.contains("algo_outliers:"), "{name}: {text}");
+        assert!(!text.contains("indexed fn_imm"), "{name}: {text}");
+    }
+    assert!(legacy[1].1.contains("0x401000"), "{}", legacy[1].1);
+    assert!(legacy[2].1.contains("0x4041f0"), "{}", legacy[2].1);
+    let out = fx.run_ws(&["query", "consts", "0x9e3779b185ebca87"]);
+    assert_eq!(exit_code(&out), 5, "{}", stdout_of(&out));
+    // Several needles on a legacy snapshot: one byte search each, then the intersection.
+    let text = ok_stdout(
+        "legacy all-of",
+        &fx.run_ws(&["query", "consts", "4889e5", "hex:4883ec"]),
+    );
+    assert!(text.contains("byte search fns=1"), "{text}");
+    assert_eq!(report_rows(&text).len(), 1, "{text}");
+    assert!(report_rows(&text)[0].starts_with("0x401000"), "{text}");
+
+    // 2. The tables exist but are empty: every command falls back and prints the same.
+    let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    c.execute_batch(SEM_TABLES_DDL).unwrap();
+    drop(c);
+    let empty = run_all("empty");
+    for ((name, a), (_, b)) in legacy.iter().zip(&empty) {
+        assert_eq!(a, b, "{name}: empty tables must match the legacy output");
+    }
+
+    // 3. Populated tables.
+    let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    c.execute_batch(
+        "INSERT INTO fn_algo VALUES
+            (4198400, 'xxhash64', 5, 5), (4198400, 'simd-vector', 1, 1),
+            (4206592, 'crc32', 2, 3), (4202496, 'crc32', 1, 1),
+            (4214784, 'xxhash64', 5, 5),
+            (4206592, 'evil<tag>', 1, 1);
+         INSERT INTO fn_imm VALUES
+            (4198400, 4198416, -7046029288634856825, 8),
+            (4198400, 4198432, -4417276706812531889, 8),
+            (4202496, 4202512, -7046029288634856825, 8),
+            (4206592, 4206596, 1640531527, 4);
+         INSERT INTO fn_profile VALUES
+            (4198400, 2, 1, 1, 3, 1, 0),
+            (4202496, 1, 3, 4, 5, 0, 0),
+            (4206592, 0, 9, 9, 9, 0, 0),
+            (4214784, 9, 9, 9, 9, 9, 0);
+         INSERT INTO fn_bounds VALUES
+            (4198400, 112, -96, 64, 2, 'unsigned-range', 1, 64, 'inline-copy', 'within-stack-slot'),
+            (4202496, 0, 0, 0, 0, 'none', 0, 0, 'none', 'unknown'),
+            (4206592, 16, -8, 8, 1, 'none', 0, 0, 'evil', 'exceeds-stack-slot');",
+    )
+    .unwrap();
+    drop(c);
+    set_manifest_app_fns(&fx, 40);
+
+    // `algo:` from `fn_algo`: specific tags first, `hits/total` when total > 1, `, sole`
+    // only for a specific tag on exactly one app function (the lib `xxhash64` row does
+    // not count), unknown labels never print, and no outliers while a crypto tag exists.
+    let st = ok_stdout("indexed status", &fx.run_ws(&["status"]));
+    assert_no_leak("indexed status", &st);
+    let algo = st.lines().find(|l| l.starts_with("algo: ")).unwrap();
+    assert_eq!(
+        algo, "algo: 0x401000[xxhash64 5/5, sole; simd-vector] 0x403000[crc32 2/3] 0x402000[crc32]",
+        "{st}"
+    );
+    assert!(!st.contains("evil"), "{st}");
+    assert!(!st.contains("algo_outliers:"), "{st}");
+
+    // `query consts A B`: only the function holding both constants.
+    let text = ok_stdout(
+        "indexed all-of",
+        &fx.run_ws(&[
+            "query",
+            "consts",
+            "0x9e3779b185ebca87",
+            "0xc2b2ae3d27d4eb4f",
+        ]),
+    );
+    assert!(text.contains("indexed fn_imm fns=1"), "{text}");
+    let rows = report_rows(&text);
+    assert_eq!(rows.len(), 1, "{text}");
+    assert!(
+        rows[0].starts_with("0x401000")
+            && rows[0].contains("0x9e3779b185ebca87@0x401010")
+            && rows[0].contains("0xc2b2ae3d27d4eb4f@0x401020")
+            && rows[0].contains("algo=xxhash64 5/5,simd-vector"),
+        "{text}"
+    );
+    assert!(!text.contains("0x402000"), "{text}");
+    assert_no_leak("indexed all-of", &text);
+    // Decimal needles work too; no common function exits 5 with per-constant counts.
+    let out = fx.run_ws(&["query", "consts", "0x9e3779b185ebca87", "4660"]);
+    assert_eq!(exit_code(&out), 5, "{}", stdout_of(&out));
+    let text = stdout_of(&out);
+    assert!(text.contains("no function holds all 2 constants"), "{text}");
+    assert!(
+        text.contains("0x9e3779b185ebca87 fns=2 0x1234 fns=0"),
+        "{text}"
+    );
+
+    // 35 sites of A ahead of 2 sites of B in one function: every constant still lists
+    // its first sites and the exact count of the rest.
+    let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    c.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 34)
+         INSERT INTO fn_imm SELECT 4202496, 4202752 + i * 4, 287454020, 4 FROM n;
+         INSERT INTO fn_imm VALUES (4202496, 4203008, 1432778632, 4),
+             (4202496, 4203012, 1432778632, 4);",
+    )
+    .unwrap();
+    drop(c);
+    let text = ok_stdout(
+        "crowded all-of",
+        &fx.run_ws(&["query", "consts", "0x11223344", "0x55667788"]),
+    );
+    assert!(text.contains("indexed fn_imm fns=1"), "{text}");
+    let rows = report_rows(&text);
+    assert_eq!(rows.len(), 1, "{text}");
+    assert!(
+        rows[0].starts_with("0x402000")
+            && rows[0].contains(" 0x11223344@0x402100,0x402104,0x402108,0x40210c+31 ")
+            && rows[0].contains(" 0x55667788@0x402200,0x402204"),
+        "{text}"
+    );
+    assert!(!rows[0].contains("0x55667788@0x402200,0x402204+"), "{text}");
+    assert!(!rows[0].contains("@ ") && !rows[0].ends_with('@'), "{text}");
+    assert_no_leak("crowded all-of", &text);
+
+    // One constant: indexed rows, including the 32-bit negated encoding.
+    let text = ok_stdout(
+        "indexed single",
+        &fx.run_ws(&["query", "consts", "0x9e3779b9"]),
+    );
+    assert!(text.contains("indexed fn_imm hits=1"), "{text}");
+    assert!(
+        text.contains("0x403004 imm-neg code fn=0x403000 (+0x4) w=32 algo=crc32 2/3"),
+        "{text}"
+    );
+    // One constant absent from `fn_imm`: the byte search still finds the `.rodata` copy.
+    let text = ok_stdout(
+        "rodata fallback",
+        &fx.run_ws(&["query", "consts", "0xdeadbeef"]),
+    );
+    assert!(!text.contains("indexed fn_imm"), "{text}");
+    assert!(text.contains("0x4041f0"), "{text}");
+
+    // `// bounds:` in the view context trailer (C and asm) and in the dossier head.
+    for args in [
+        &["view", "0x401000", "--c"][..],
+        &["view", "0x401000", "--asm"][..],
+        &["dossier", "0x401000", "--depth", "0"][..],
+    ] {
+        let name = args.join(" ");
+        let text = ok_stdout(&name, &fx.run_ws(args));
+        assert!(text.lines().any(|l| l == bounds_line), "{name}: {text}");
+        assert_no_leak(&name, &text);
+        assert_out_cap(&name, &text);
+    }
+    let d = ok_stdout(
+        "dossier head",
+        &fx.run_ws(&["dossier", "0x401000", "--depth", "0"]),
+    );
+    let pos = d.lines().position(|l| l == bounds_line).unwrap();
+    assert!(pos <= 6, "bounds must follow the header: {d}");
+    let text = ok_stdout(
+        "view --no-ctx",
+        &fx.run_ws(&["view", "0x401000", "--c", "--no-ctx"]),
+    );
+    assert!(!text.contains("// bounds:"), "{text}");
+    // An unknown verdict with no slot or sink prints nothing; an unknown label drops the row.
+    for va in ["0x402000", "0x403000"] {
+        let text = ok_stdout(va, &fx.run_ws(&["dossier", va, "--depth", "0"]));
+        assert!(!text.contains("// bounds:"), "{va}: {text}");
+        assert!(!text.contains("evil"), "{va}: {text}");
+    }
+
+    // No specific tag left: `algo_outliers:` ranks app `fn_profile` rows (the lib row
+    // and the loop-free row are excluded), only above 32 app functions.
+    let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    c.execute("DELETE FROM fn_algo WHERE tag <> 'simd-vector'", [])
+        .unwrap();
+    drop(c);
+    let st = ok_stdout("outliers status", &fx.run_ws(&["status"]));
+    let lines: Vec<&str> = st.lines().collect();
+    assert!(lines.contains(&"algo: 0x401000[simd-vector]"), "{st}");
+    assert!(
+        lines.contains(
+            &"algo_outliers: 0x402000[rot=4,mul=3,xor=5,loop=1] 0x401000[rot=1,mul=1,xor=3,tbl=1,loop=2]"
+        ),
+        "{st}"
+    );
+    assert_no_leak("outliers status", &st);
+    // `dossier --audit` lists them without the `status` latency cap.
+    let d = ok_stdout("audit outliers", &fx.run_ws(&["dossier", "--audit"]));
+    assert!(d.contains("## algo_outliers (2)"), "{d}");
+    assert!(
+        d.contains("  0x402000 sz=512 rot=4,mul=3,xor=5,loop=1"),
+        "{d}"
+    );
+    assert_no_leak("audit outliers", &d);
+    assert_out_cap("audit outliers", &d);
+    // Above the cap `status` points to `dossier --audit` instead of scanning every row.
+    let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    c.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+         INSERT INTO fn_profile SELECT 1048576 + i * 16, 0, 0, 0, 1, 0, 0 FROM n;",
+    )
+    .unwrap();
+    drop(c);
+    let st = ok_stdout("capped status", &fx.run_ws(&["status"]));
+    assert!(
+        st.lines()
+            .any(|l| l == "algo_outliers: 5004 profiled fns; ranked list: lyse dossier --audit"),
+        "{st}"
+    );
+    set_manifest_app_fns(&fx, 3);
+    let st = ok_stdout("small status", &fx.run_ws(&["status"]));
+    assert!(!st.contains("algo_outliers:"), "{st}");
+}

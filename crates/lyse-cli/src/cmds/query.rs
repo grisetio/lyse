@@ -30,12 +30,13 @@ use crate::graph::{SegInfo, is_printable_name};
 use crate::output::{BoundedSpillWriter, Budget};
 
 /// Flag summary printed after a parse error (one line).
-const FLAGS_HINT: &str = "'<sql>' [--header] [--hex] [--verify] | paths --to <import|0xVA> [--max-depth N] | consts <hex|0xIMM|text> | suspicious [--limit N]";
+const FLAGS_HINT: &str = "'<sql>' [--header] [--hex] [--verify] | paths --to <import|0xVA> [--max-depth N] | consts <hex|0xIMM|text>... | suspicious [--limit N]";
 
 const USAGE: &str = "\
 usage: lyse q '<sql>' [--header] [--hex] [--verify]
        lyse query paths --to <import|sym@...|0xVA> [--max-depth 1..16]   shortest call paths from roots
        lyse query consts <hex bytes|0xIMM|text> [--limit N]             functions using a constant
+       lyse query consts <0xIMM|decimal> <0xIMM|decimal>... [--limit N]  functions holding all of them
        lyse query suspicious [--limit N]                                ranked audit starting points
   `q` and `query` are the same verb; a first argument other than paths|consts|suspicious is SQL.";
 
@@ -664,100 +665,238 @@ fn find_all_bytes(hay: &[u8], needle: &[u8], cap: usize) -> Vec<usize> {
     out
 }
 
-fn run_enriched_consts(
+/// Most needles one `lyse query consts` accepts.
+const MAX_CONST_NEEDLES: usize = 8;
+/// Constant sites listed per needle on one all-of row.
+const ALL_OF_SITES_PER_NEEDLE: usize = 4;
+
+const CONSTS_USAGE: &str = "E_INVALID_REQUEST: usage: lyse query consts [hex bytes|0xIMM|str:text|<algo_tag>] [--limit N] | lyse query consts <0xIMM|decimal> <0xIMM|decimal>... (functions holding all, up to 8)";
+
+/// An integer immediate needle: `0x<hex>` always; with `decimal`, also `[-]<digits>`
+/// (two's complement for negatives).
+fn parse_imm_needle(arg: &str, decimal: bool) -> Option<u64> {
+    if arg.starts_with("0x") || arg.starts_with("0X") {
+        return parse_hex_va(arg).ok();
+    }
+    if !decimal {
+        return None;
+    }
+    match arg.strip_prefix('-') {
+        Some(d) if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) => {
+            arg.parse::<i64>().ok().map(|v| v as u64)
+        }
+        Some(_) => None,
+        None if !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_digit()) => arg.parse().ok(),
+        None => None,
+    }
+}
+
+/// ` algo=xxhash64 5/5,simd-vector` from the indexed `fn_algo` table, or empty.
+fn indexed_algo_suffix(snap: &WorkspaceSnapshot, fn_va: u64) -> String {
+    let tags = snap.load_fn_algo_tags(fn_va);
+    if tags.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = tags
+        .iter()
+        .map(|t| {
+            if t.total > 1 {
+                format!("{} {}/{}", t.tag.as_str(), t.hits, t.total)
+            } else {
+                t.tag.as_str().to_string()
+            }
+        })
+        .collect();
+    format!(" algo={}", parts.join(","))
+}
+
+/// `-neg` when the stored immediate is a negation of the searched constant.
+fn neg_label(stored: u64, searched: u64) -> &'static str {
+    if stored == searched { "" } else { "-neg" }
+}
+
+fn print_report(snap: &WorkspaceSnapshot, report: &EnrichedReport) -> Result<ExitCode, CliError> {
+    let mut out = io::stdout().lock();
+    report.write(&mut out)?;
+    writeln!(out, "{}", snap.manifest.format_footer()).map_err(io_err)?;
+    Ok(report.exit)
+}
+
+/// `lyse query consts 0xIMM` answered from the `fn_imm` index (`idx_fn_imm_val`): one
+/// row per instruction immediate. `None` when the index holds no match, so the caller
+/// runs the byte search (the constant may live only in `.rodata`).
+fn indexed_single_const(
+    snap: &WorkspaceSnapshot,
+    v: u64,
+    limit: usize,
+) -> Result<Option<EnrichedReport>, CliError> {
+    let hits = snap.query_fn_imms(v, MAX_CONST_HITS);
+    if hits.is_empty() {
+        return Ok(None);
+    }
+    let capped = hits.len() >= MAX_CONST_HITS;
+    let mut per_fn: BTreeMap<u64, usize> = BTreeMap::new();
+    for h in &hits {
+        *per_fn.entry(h.fn_va).or_default() += 1;
+    }
+    let mut suffix: HashMap<u64, String> = HashMap::new();
+    let mut labels: HashMap<u64, String> = HashMap::new();
+    for &f in per_fn.keys() {
+        suffix.insert(f, indexed_algo_suffix(snap, f));
+        labels.insert(f, va_label(snap, f));
+    }
+    let rows: Vec<String> = hits
+        .iter()
+        .take(limit)
+        .map(|h| {
+            format!(
+                "0x{:x} imm{} code fn={} (+0x{:x}) w={}{}",
+                h.insn_va,
+                neg_label(h.val, v),
+                labels[&h.fn_va],
+                h.insn_va.wrapping_sub(h.fn_va),
+                u32::from(h.width) * 8,
+                suffix[&h.fn_va]
+            )
+        })
+        .collect();
+    let tag_hdr = algo_for_imm(v)
+        .map(|t| format!(" tag={}", t.as_str()))
+        .unwrap_or_default();
+    let mut head = vec![format!(
+        "# consts imm 0x{v:x}{tag_hdr}: indexed fn_imm hits={}{} fns={}",
+        hits.len(),
+        if capped { " (capped)" } else { "" },
+        per_fn.len()
+    )];
+    let addr_fns = snap.fns_referencing(v, 16)?;
+    if !addr_fns.is_empty() {
+        let f: Vec<String> = addr_fns.iter().map(|va| va_label(snap, *va)).collect();
+        head.push(format!("# referenced as an address by: {}", f.join(" ")));
+    }
+    let mut ranked: Vec<(u64, usize)> = per_fn.into_iter().collect();
+    ranked.sort_by_key(|&(va, n)| (std::cmp::Reverse(n), va));
+    let items: Vec<String> = ranked
+        .iter()
+        .take(16)
+        .map(|(va, n)| format!("{}(imm={n})", labels[va]))
+        .collect();
+    head.push(format!("# fns: {}", items.join(" ")));
+    let mut tail = Vec::new();
+    if hits.len() > rows.len() {
+        tail.push(format!(
+            "# {} more hit(s) not listed (--limit up to 100)",
+            hits.len() - rows.len()
+        ));
+    }
+    let le = match u32::try_from(v) {
+        Ok(w) => hex_encode(&w.to_le_bytes()),
+        Err(_) => hex_encode(&v.to_le_bytes()),
+    };
+    tail.push(format!(
+        "# instruction immediates only; data/.rodata copies: lyse query consts hex:{le}"
+    ));
+    let vas: Vec<String> = ranked
+        .iter()
+        .take(4)
+        .map(|(va, _)| format!("0x{va:x}"))
+        .collect();
+    tail.push(format!("next: lyse view {} --c --rodata", vas.join(" ")));
+    Ok(Some(EnrichedReport {
+        head,
+        rows,
+        tail,
+        exit: ExitCode::Success,
+    }))
+}
+
+/// `lyse query consts 0xA 0xB ...` answered from the `fn_imm` index: the functions whose
+/// instruction immediates hold every constant (SQL `INTERSECT` on `idx_fn_imm_val`),
+/// each with the instruction sites of every constant.
+fn indexed_all_of_consts(snap: &WorkspaceSnapshot, vals: &[u64], limit: usize) -> EnrichedReport {
+    let needles = vals
+        .iter()
+        .map(|v| format!("0x{v:x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (hits, more) = snap.query_fn_imms_all_of(vals, limit, ALL_OF_SITES_PER_NEEDLE);
+    if hits.is_empty() {
+        let counts: Vec<String> = vals
+            .iter()
+            .map(|&v| format!("0x{v:x} fns={}", snap.count_fn_imm_fns(v)))
+            .collect();
+        return EnrichedReport {
+            head: vec![format!(
+                "# consts all-of {needles}: no function holds all {} constants as instruction immediates (indexed fn_imm)",
+                vals.len()
+            )],
+            rows: Vec::new(),
+            tail: vec![
+                format!("# per constant: {}", counts.join(" ")),
+                "# data/.rodata copies are not indexed; one constant at a time: lyse query consts 0xIMM".to_string(),
+            ],
+            exit: ExitCode::NotFound,
+        };
+    }
+    let mut rows: Vec<String> = Vec::new();
+    for f in &hits {
+        let mut line = va_label(snap, f.fn_va);
+        for (v, at) in vals.iter().zip(&f.per_val) {
+            let shown: Vec<String> = at
+                .sites
+                .iter()
+                .map(|h| format!("0x{:x}{}", h.insn_va, neg_label(h.val, *v)))
+                .collect();
+            line.push_str(&format!(" 0x{v:x}@{}", shown.join(",")));
+            if at.total > at.sites.len() {
+                line.push_str(&format!("+{}", at.total - at.sites.len()));
+            }
+        }
+        line.push_str(&indexed_algo_suffix(snap, f.fn_va));
+        rows.push(line);
+    }
+    let head = vec![format!(
+        "# consts all-of {needles}: indexed fn_imm fns={}{}",
+        hits.len(),
+        if more { "+ (raise --limit)" } else { "" }
+    )];
+    let vas: Vec<String> = hits
+        .iter()
+        .take(4)
+        .map(|f| format!("0x{:x}", f.fn_va))
+        .collect();
+    EnrichedReport {
+        head,
+        rows,
+        tail: vec![format!("next: lyse view {} --c --rodata", vas.join(" "))],
+        exit: ExitCode::Success,
+    }
+}
+
+/// Byte-search result of one `query consts` needle.
+struct ConstScan {
+    needles: Vec<ConstNeedle>,
+    imm: Option<u64>,
+    imm_tag: Option<AlgoTag>,
+    rows: Vec<String>,
+    /// Function VA -> (code hits, data hits).
+    per_fn: BTreeMap<u64, (usize, usize)>,
+    n_code: usize,
+    n_data: usize,
+    truncated: bool,
+    addr_fns: Vec<u64>,
+}
+
+/// Search the sample's segments for one needle (bytes, text, or an immediate in either
+/// byte order, plus AArch64 `movz`/`movk` sequences) and attribute every hit to the
+/// function that contains or references it.
+fn scan_const(
     env: &LyseEnv,
-    args: &[String],
-    opts: &AuditOpts,
-) -> Result<ExitCode, CliError> {
-    if opts.to.is_some() || opts.max_depth.is_some() {
-        return Err(CliError::usage(
-            "E_INVALID_REQUEST: --to/--max-depth does not apply to `query consts`",
-        ));
-    }
-    if args.len() > 1 {
-        return Err(CliError::usage(
-            "E_INVALID_REQUEST: usage: lyse query consts [hex bytes|0xIMM|str:text|<algo_tag>] [--limit N]",
-        ));
-    }
-    let limit = opts.limit.unwrap_or(DEFAULT_CONST_HITS);
-    let snap = WorkspaceSnapshot::open(env)?;
-    let sem = scan_workspace(env, &snap);
-
-    // No argument: list detected algorithm / constant signatures across the workspace.
-    if args.is_empty() {
-        let top = sem.top_algo_fns(limit);
-        let head = vec![format!(
-            "# consts: detected algorithm/constant tags in {} function(s)",
-            top.len()
-        )];
-        let rows: Vec<String> = top
-            .iter()
-            .map(|s| format!("{}{}", va_label(&snap, s.va), sem_suffix(&sem, s.va)))
-            .collect();
-        let mut tail = Vec::new();
-        if let Some(first) = top.first() {
-            tail.push(format!("next: lyse dossier 0x{:x}", first.va));
-        }
-        let report = EnrichedReport {
-            head,
-            rows,
-            tail,
-            exit: if top.is_empty() {
-                ExitCode::NotFound
-            } else {
-                ExitCode::Success
-            },
-        };
-        let mut out = io::stdout().lock();
-        report.write(&mut out)?;
-        writeln!(out, "{}", snap.manifest.format_footer()).map_err(io_err)?;
-        return Ok(report.exit);
-    }
-
-    let arg = &args[0];
-
-    // Closed algorithm tag filter (e.g. `lyse query consts xxhash64`).
-    if !arg.starts_with("str:")
-        && !arg.starts_with("hex:")
-        && !arg.starts_with("0x")
-        && !arg.starts_with("0X")
-        && let Some(tag) = AlgoTag::parse(arg)
-    {
-        let matched: Vec<_> = sem
-            .by_fn
-            .values()
-            .filter(|s| s.algos.contains(&tag))
-            .take(limit)
-            .collect();
-        let head = vec![format!(
-            "# consts tag={}: {} matching function(s)",
-            tag.as_str(),
-            matched.len()
-        )];
-        let rows: Vec<String> = matched
-            .iter()
-            .map(|s| format!("{}{}", va_label(&snap, s.va), sem_suffix(&sem, s.va)))
-            .collect();
-        let mut tail = Vec::new();
-        if let Some(first) = matched.first() {
-            tail.push(format!("next: lyse dossier 0x{:x}", first.va));
-        }
-        let report = EnrichedReport {
-            head,
-            rows,
-            tail,
-            exit: if matched.is_empty() {
-                ExitCode::NotFound
-            } else {
-                ExitCode::Success
-            },
-        };
-        let mut out = io::stdout().lock();
-        report.write(&mut out)?;
-        writeln!(out, "{}", snap.manifest.format_footer()).map_err(io_err)?;
-        return Ok(report.exit);
-    }
-
+    snap: &WorkspaceSnapshot,
+    sem: &WorkspaceSemantics,
+    arg: &str,
+    limit: usize,
+) -> Result<ConstScan, CliError> {
     let (needles, imm) = parse_const_needles(arg)?;
     let schema = FactsSchema::load(&snap.facts);
     let segs: Vec<SegInfo> = snap
@@ -775,7 +914,7 @@ fn run_enriched_consts(
 
     // AArch64 code builds immediates with `movz`/`movn` + `movk`; decode those too.
     const MOV_IMM_NEEDLE: usize = usize::MAX;
-    let mov_target = imm.filter(|_| is_aarch64_format(workspace_format(&snap).as_deref()));
+    let mov_target = imm.filter(|_| is_aarch64_format(workspace_format(snap).as_deref()));
     let mut hits: Vec<(u64, usize, usize)> = Vec::new();
     let mut truncated = false;
     for (si, seg) in segs.iter().enumerate() {
@@ -831,9 +970,9 @@ fn run_enriched_consts(
                 per_fn.entry(fn_va).or_default().0 += 1;
                 format!(
                     "0x{va:x} {label} code fn={} (+0x{:x}){}",
-                    va_label(&snap, fn_va),
+                    va_label(snap, fn_va),
                     va - fn_va,
-                    sem_suffix(&sem, fn_va)
+                    sem_suffix(sem, fn_va)
                 )
             }
             (true, None) if ni == MOV_IMM_NEEDLE => {
@@ -895,13 +1034,237 @@ fn run_enriched_consts(
                     rows.push(format!(
                         "0x{:x} imm code fn={}{}",
                         s.va,
-                        va_label(&snap, s.va),
-                        sem_suffix(&sem, s.va)
+                        va_label(snap, s.va),
+                        sem_suffix(sem, s.va)
                     ));
                 }
             }
         }
     }
+    Ok(ConstScan {
+        needles,
+        imm,
+        imm_tag,
+        rows,
+        per_fn,
+        n_code,
+        n_data,
+        truncated,
+        addr_fns,
+    })
+}
+
+/// `lyse query consts A B ...` on a snapshot without the `fn_imm` index (or with a
+/// non-integer needle): one byte search per needle, then the functions attributed to
+/// every needle.
+fn byte_all_of_consts(
+    env: &LyseEnv,
+    snap: &WorkspaceSnapshot,
+    sem: &WorkspaceSemantics,
+    args: &[String],
+    limit: usize,
+) -> Result<EnrichedReport, CliError> {
+    let mut descs: Vec<String> = Vec::new();
+    let mut per_needle: Vec<BTreeMap<u64, (usize, usize)>> = Vec::new();
+    for arg in args {
+        // Decimal integers are immediates here, not hex byte strings.
+        let arg = match parse_imm_needle(arg, true) {
+            Some(v) => format!("0x{v:x}"),
+            None => arg.clone(),
+        };
+        let scan = scan_const(env, snap, sem, &arg, 0)?;
+        descs.push(match scan.imm {
+            Some(v) => format!("0x{v:x}"),
+            None => scan
+                .needles
+                .first()
+                .map(|n| n.desc.clone())
+                .unwrap_or_default(),
+        });
+        per_needle.push(scan.per_fn);
+    }
+    let mut common: Vec<u64> = per_needle
+        .first()
+        .map(|m| m.keys().copied().collect())
+        .unwrap_or_default();
+    common.retain(|va| per_needle.iter().all(|m| m.contains_key(va)));
+    let header = descs.join(" | ");
+    if common.is_empty() {
+        let counts: Vec<String> = descs
+            .iter()
+            .zip(&per_needle)
+            .map(|(d, m)| format!("{d} fns={}", m.len()))
+            .collect();
+        return Ok(EnrichedReport {
+            head: vec![format!(
+                "# consts all-of {header}: no function holds all {} constants (byte search)",
+                args.len()
+            )],
+            rows: Vec::new(),
+            tail: vec![format!("# per constant: {}", counts.join(" | "))],
+            exit: ExitCode::NotFound,
+        });
+    }
+    let rows: Vec<String> = common
+        .iter()
+        .take(limit)
+        .map(|va| {
+            let counts: Vec<String> = per_needle
+                .iter()
+                .map(|m| {
+                    let (c, d) = m[va];
+                    format!("(code={c},data={d})")
+                })
+                .collect();
+            format!(
+                "{} {}{}",
+                va_label(snap, *va),
+                counts.join(" "),
+                sem_suffix(sem, *va)
+            )
+        })
+        .collect();
+    let vas: Vec<String> = common
+        .iter()
+        .take(4)
+        .map(|va| format!("0x{va:x}"))
+        .collect();
+    Ok(EnrichedReport {
+        head: vec![format!(
+            "# consts all-of {header}: byte search fns={}",
+            common.len()
+        )],
+        rows,
+        tail: vec![format!("next: lyse view {} --c --rodata", vas.join(" "))],
+        exit: ExitCode::Success,
+    })
+}
+
+fn run_enriched_consts(
+    env: &LyseEnv,
+    args: &[String],
+    opts: &AuditOpts,
+) -> Result<ExitCode, CliError> {
+    if opts.to.is_some() || opts.max_depth.is_some() {
+        return Err(CliError::usage(
+            "E_INVALID_REQUEST: --to/--max-depth does not apply to `query consts`",
+        ));
+    }
+    if args.len() > MAX_CONST_NEEDLES {
+        return Err(CliError::usage(CONSTS_USAGE));
+    }
+    let limit = opts.limit.unwrap_or(DEFAULT_CONST_HITS);
+    let snap = WorkspaceSnapshot::open(env)?;
+
+    // Indexed instruction immediates (`fn_imm`) answer integer needles without reading
+    // the sample. One needle with no indexed match still runs the byte search below.
+    let multi = args.len() > 1;
+    let imm_vals: Option<Vec<u64>> = (!args.is_empty())
+        .then(|| {
+            args.iter()
+                .map(|a| parse_imm_needle(a, multi))
+                .collect::<Option<Vec<u64>>>()
+        })
+        .flatten();
+    if let Some(vals) = imm_vals.as_deref()
+        && snap.fn_imm_indexed()
+    {
+        if let [v] = vals {
+            if let Some(report) = indexed_single_const(&snap, *v, limit)? {
+                return print_report(&snap, &report);
+            }
+        } else {
+            return print_report(&snap, &indexed_all_of_consts(&snap, vals, limit));
+        }
+    }
+
+    let sem = scan_workspace(env, &snap);
+
+    if multi {
+        let report = byte_all_of_consts(env, &snap, &sem, args, limit)?;
+        return print_report(&snap, &report);
+    }
+
+    // No argument: list detected algorithm / constant signatures across the workspace.
+    if args.is_empty() {
+        let top = sem.top_algo_fns(limit);
+        let head = vec![format!(
+            "# consts: detected algorithm/constant tags in {} function(s)",
+            top.len()
+        )];
+        let rows: Vec<String> = top
+            .iter()
+            .map(|s| format!("{}{}", va_label(&snap, s.va), sem_suffix(&sem, s.va)))
+            .collect();
+        let mut tail = Vec::new();
+        if let Some(first) = top.first() {
+            tail.push(format!("next: lyse dossier 0x{:x}", first.va));
+        }
+        let report = EnrichedReport {
+            head,
+            rows,
+            tail,
+            exit: if top.is_empty() {
+                ExitCode::NotFound
+            } else {
+                ExitCode::Success
+            },
+        };
+        return print_report(&snap, &report);
+    }
+
+    let arg = &args[0];
+
+    // Closed algorithm tag filter (e.g. `lyse query consts xxhash64`).
+    if !arg.starts_with("str:")
+        && !arg.starts_with("hex:")
+        && !arg.starts_with("0x")
+        && !arg.starts_with("0X")
+        && let Some(tag) = AlgoTag::parse(arg)
+    {
+        let matched: Vec<_> = sem
+            .by_fn
+            .values()
+            .filter(|s| s.algos.contains(&tag))
+            .take(limit)
+            .collect();
+        let head = vec![format!(
+            "# consts tag={}: {} matching function(s)",
+            tag.as_str(),
+            matched.len()
+        )];
+        let rows: Vec<String> = matched
+            .iter()
+            .map(|s| format!("{}{}", va_label(&snap, s.va), sem_suffix(&sem, s.va)))
+            .collect();
+        let mut tail = Vec::new();
+        if let Some(first) = matched.first() {
+            tail.push(format!("next: lyse dossier 0x{:x}", first.va));
+        }
+        let report = EnrichedReport {
+            head,
+            rows,
+            tail,
+            exit: if matched.is_empty() {
+                ExitCode::NotFound
+            } else {
+                ExitCode::Success
+            },
+        };
+        return print_report(&snap, &report);
+    }
+
+    let ConstScan {
+        needles,
+        imm: _,
+        imm_tag,
+        rows,
+        per_fn,
+        n_code,
+        n_data,
+        truncated,
+        addr_fns,
+    } = scan_const(env, &snap, &sem, arg, limit)?;
 
     let tag_hdr = imm_tag
         .map(|t| format!(" tag={}", t.as_str()))
@@ -964,10 +1327,7 @@ fn run_enriched_consts(
         tail,
         exit,
     };
-    let mut out = io::stdout().lock();
-    report.write(&mut out)?;
-    writeln!(out, "{}", snap.manifest.format_footer()).map_err(io_err)?;
-    Ok(report.exit)
+    print_report(&snap, &report)
 }
 
 const DANGER_IMPORTS: &[(&str, u32, &[&str])] = &[
@@ -1205,7 +1565,7 @@ fn run_enriched_suspicious(
 
 #[cfg(test)]
 mod tests {
-    use super::fn_name_needle;
+    use super::{fn_name_needle, parse_imm_needle};
 
     #[test]
     fn fn_name_needle_strips_wildcards_and_needs_fn_and_name() {
@@ -1236,5 +1596,21 @@ mod tests {
         );
         assert_eq!(fn_name_needle("SELECT * FROM fn WHERE name = '-x'"), None);
         assert_eq!(fn_name_needle("SELECT * FROM fnx WHERE name = 'x'"), None);
+    }
+
+    #[test]
+    fn parse_imm_needle_accepts_full_i64_range() {
+        assert_eq!(
+            parse_imm_needle("-9223372036854775808", true),
+            Some(0x8000_0000_0000_0000u64)
+        );
+        assert_eq!(parse_imm_needle("-1", true), Some(u64::MAX));
+        assert_eq!(parse_imm_needle("-0", true), Some(0));
+        assert_eq!(parse_imm_needle("4660", true), Some(0x1234));
+        assert_eq!(parse_imm_needle("0x1234", false), Some(0x1234));
+        assert_eq!(parse_imm_needle("-9223372036854775809", true), None);
+        assert_eq!(parse_imm_needle("-", true), None);
+        assert_eq!(parse_imm_needle("--1", true), None);
+        assert_eq!(parse_imm_needle("-1", false), None);
     }
 }

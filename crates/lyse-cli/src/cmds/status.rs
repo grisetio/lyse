@@ -12,11 +12,11 @@ use lyse_proto::id::JobId;
 use lyse_proto::wire::{DaemonRequest, DaemonResponse};
 
 use crate::attest::TrustVerifier;
-use crate::cmds::semantics::WorkspaceSemantics;
+use crate::cmds::semantics::{self, WorkspaceSemantics};
 use crate::daemon::send_request;
 use crate::db::{
-    TriageSummary, WorkspaceSnapshot, load_all_signed_checks, load_job_from_snapshot,
-    open_immutable_ro,
+    DbFnProfile, FnAlgoSummary, TriageSummary, WorkspaceSnapshot, format_profile_counts,
+    is_generic_algo, load_all_signed_checks, load_job_from_snapshot, open_immutable_ro,
 };
 use crate::env::LyseEnv;
 use crate::error::CliError;
@@ -140,12 +140,46 @@ fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
     // Keep `status` within the G-READ 5 ms p50 gate on huge (20k-fn) snapshots: above
     // the cap only the bounded one-pass constant scan runs (`algo:` only); `dossier
     // --audit`, `query consts`, and `query suspicious` still run the full scan on demand.
+    //
+    // When the indexed `fn_algo` table is populated it answers `algo:` directly: small
+    // snapshots run only the audit-hint scan, large ones skip the byte scan entirely.
+    // Older snapshots (table absent or empty) keep the byte scanners.
     let total_fns = snap.manifest.app_fns.saturating_add(snap.manifest.lib_fns);
-    let sem = if total_fns <= SEMANTIC_SCAN_MAX_FNS {
-        crate::cmds::semantics::scan_workspace(env, &snap)
-    } else {
-        crate::cmds::semantics::scan_large_binary_algos(env, &snap)
+    let small = total_fns <= SEMANTIC_SCAN_MAX_FNS;
+    let indexed = snap.load_fn_algo_summary(TRIAGE_SEMANTIC_HITS);
+    let sem = match (&indexed, small) {
+        (Some(_), true) => semantics::scan_workspace_audits(env, &snap),
+        (Some(_), false) => WorkspaceSemantics::default(),
+        (None, true) => semantics::scan_workspace(env, &snap),
+        (None, false) => semantics::scan_large_binary_algos(env, &snap),
     };
+    let (algo_line, has_specific) = match &indexed {
+        Some(summary) => (format_indexed_algo(summary), summary.has_specific()),
+        None => (
+            sem.format_status_algo(TRIAGE_SEMANTIC_HITS),
+            sem.by_fn
+                .values()
+                .any(|s| s.algos.iter().any(|t| !t.is_generic())),
+        ),
+    };
+    // No recognized crypto/hash anywhere: name the functions whose arithmetic profile
+    // looks like an unrecognized round function instead. The exact ranking reads every
+    // `fn_profile` row (~1.8k instructions per row), so above the cap `status` points to
+    // `dossier --audit`, which lists them without a latency budget.
+    let outliers_line = if !has_specific && snap.manifest.app_fns > ALGO_OUTLIER_MIN_APP_FNS {
+        match snap.count_fn_profiles() {
+            0 => None,
+            n if n <= STATUS_OUTLIER_SCAN_MAX_ROWS => {
+                format_algo_outliers(&snap.load_fn_algo_outliers(ALGO_OUTLIERS))
+            }
+            n => Some(format!(
+                "algo_outliers: {n} profiled fns; ranked list: lyse dossier --audit"
+            )),
+        }
+    } else {
+        None
+    };
+    let algo_lines: Vec<String> = algo_line.into_iter().chain(outliers_line).collect();
     let mut out = io::stdout().lock();
 
     writeln!(out, "workspace={}", snap.slice_sha256).map_err(io_err)?;
@@ -198,7 +232,7 @@ fn status_workspace(env: &LyseEnv, verify: bool) -> Result<ExitCode, CliError> {
         }
     }
 
-    write_triage(&triage, &sem, &mut out)?;
+    write_triage(&triage, &algo_lines, &sem, &mut out)?;
 
     // §3.2: `--verify` checks Ed25519 signatures of workspace attestations against `trust.pub`.
     if verify {
@@ -350,9 +384,64 @@ const SEMANTIC_SCAN_MAX_FNS: u64 = 2_000;
 /// Most semantic `algo:` / `audit_hints:` functions surfaced in `lyse status`.
 const TRIAGE_SEMANTIC_HITS: usize = 6;
 
+/// `algo_outliers:` appears only on workspaces with more than this many app functions.
+const ALGO_OUTLIER_MIN_APP_FNS: u64 = 32;
+
+/// Most `algo_outliers:` functions surfaced in `lyse status`.
+const ALGO_OUTLIERS: usize = 3;
+
+/// Largest `fn_profile` table `lyse status` ranks for `algo_outliers:` within G-READ
+/// (~7M instructions, about 0.5 ms). Lifting it needs an index on the ranking
+/// expression in `facts.db`.
+const STATUS_OUTLIER_SCAN_MAX_ROWS: usize = 4_096;
+
+/// `algo: 0x411320[xxhash64 5/5, sole] 0x401800[crc32; simd-vector]` from the indexed
+/// `fn_algo` table: closed tag labels, corroborated `hits/total` when the signature has
+/// more than one feature, and `, sole` when exactly one application function in the
+/// workspace carries that specific crypto/hash tag. `None` when no function is listed.
+fn format_indexed_algo(s: &FnAlgoSummary) -> Option<String> {
+    if s.fns.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = s
+        .fns
+        .iter()
+        .map(|(va, tags)| {
+            let parts: Vec<String> = tags
+                .iter()
+                .map(|t| {
+                    let mut p = t.tag.as_str().to_string();
+                    if t.total > 1 {
+                        p.push_str(&format!(" {}/{}", t.hits, t.total));
+                    }
+                    if !is_generic_algo(t.tag) && s.specific_fns.get(&t.tag) == Some(&1) {
+                        p.push_str(", sole");
+                    }
+                    p
+                })
+                .collect();
+            format!("0x{va:x}[{}]", parts.join("; "))
+        })
+        .collect();
+    Some(format!("algo: {}", items.join(" ")))
+}
+
+/// `algo_outliers: 0x401200[rot=4,mul=3,xor=5,loop=1] ...` from `fn_profile` counters.
+fn format_algo_outliers(rows: &[DbFnProfile]) -> Option<String> {
+    if rows.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = rows
+        .iter()
+        .map(|p| format!("0x{:x}[{}]", p.fn_va, format_profile_counts(p)))
+        .collect();
+    Some(format!("algo_outliers: {}", items.join(" ")))
+}
+
 /// Compact triage block: only enums, numbers, VAs, and allowlisted safe tokens.
 fn write_triage<W: Write>(
     t: &TriageSummary,
+    algo_lines: &[String],
     sem: &WorkspaceSemantics,
     out: &mut W,
 ) -> Result<(), CliError> {
@@ -404,7 +493,7 @@ fn write_triage<W: Write>(
         )
         .map_err(io_err)?;
     }
-    if let Some(line) = sem.format_status_algo(TRIAGE_SEMANTIC_HITS) {
+    for line in algo_lines {
         writeln!(out, "{line}").map_err(io_err)?;
     }
     if let Some(line) = sem.format_status_audit(TRIAGE_SEMANTIC_HITS) {

@@ -23,7 +23,8 @@
 //! variables: [{name, type, kind, arg_index, ...}], ...}]}`.
 //! The C text in `code` (or `pseudocode`) goes through
 //! [`translate_c_pseudocode_redacted`]. Either form's tokens then go through
-//! [`crate::simplify::simplify_tokens`], which only removes tokens.
+//! [`crate::simplify::simplify_tokens`], which removes noise and rewrites proven integer idioms
+//! (rotates, wrap-around range checks, negated hex constants) into closed tokens.
 //!
 //! A record can instead carry a structured `ast` object. Its schema is below; it
 //! is translated node by node, and any free-form text inside it (type spellings,
@@ -457,7 +458,8 @@ pub fn translate_record_parts(
             None => return Err(engine_error(rec.get("error"))),
         }
     };
-    // Both forms are C: drop unused declarations, identities, and stacked casts.
+    // Both forms are C: drop unused declarations, identities, and stacked casts, and rewrite
+    // proven integer idioms.
     simplify::simplify_tokens(&mut tokens);
 
     Ok((tokens, record_diags(rec)))
@@ -2009,6 +2011,10 @@ mod tests {
                 safe_token: None,
             }],
             asm_streams: vec![],
+            fn_imms: Vec::new(),
+            fn_algos: Vec::new(),
+            fn_profiles: Vec::new(),
+            fn_bounds: Vec::new(),
         }
     }
 

@@ -1248,6 +1248,23 @@ pub fn scan_function(env: &LyseEnv, snap: &WorkspaceSnapshot, va: u64) -> FnSema
 
 /// Scan the workspace for algorithm and defensive audit tags.
 pub fn scan_workspace(env: &LyseEnv, snap: &WorkspaceSnapshot) -> WorkspaceSemantics {
+    scan_workspace_with(env, snap, true)
+}
+
+/// [`scan_workspace`] for audit hints only: imports and cached renders, no `.rodata`
+/// table reads, raw code-byte constant scans, or large-binary algorithm pass. For
+/// snapshots whose indexed `fn_algo` table already answers `algo:`; the returned
+/// algorithm tags are cleared so they never mix with the indexed ones.
+pub fn scan_workspace_audits(env: &LyseEnv, snap: &WorkspaceSnapshot) -> WorkspaceSemantics {
+    let mut sem = scan_workspace_with(env, snap, false);
+    for s in sem.by_fn.values_mut() {
+        s.algos.clear();
+    }
+    sem.by_fn.retain(|_, s| !s.is_empty() || !s.apis.is_empty());
+    sem
+}
+
+fn scan_workspace_with(env: &LyseEnv, snap: &WorkspaceSnapshot, algos: bool) -> WorkspaceSemantics {
     let schema = FactsSchema::load(&snap.facts);
     if !has(&schema.fn_cols, "entry_va") {
         return WorkspaceSemantics::default();
@@ -1335,8 +1352,14 @@ pub fn scan_workspace(env: &LyseEnv, snap: &WorkspaceSnapshot) -> WorkspaceSeman
     let cached = load_cached_fn_renders(&snap.ws_dir, &app_fns);
 
     // 4. Load `.rodata` tags and constants referenced by app functions (bulk query).
-    let sample = File::open(env.sample_path(&snap.slice_sha256)).ok();
-    let segs = snap.segments(&schema).unwrap_or_default();
+    let sample = algos
+        .then(|| File::open(env.sample_path(&snap.slice_sha256)).ok())
+        .flatten();
+    let segs = if algos {
+        snap.segments(&schema).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut fn_ro_tags: HashMap<u64, Vec<&'static str>> = HashMap::new();
     let mut fn_extra64: HashMap<u64, Vec<u64>> = HashMap::new();
     let mut fn_extra32: HashMap<u64, Vec<u32>> = HashMap::new();
@@ -1472,7 +1495,7 @@ pub fn scan_workspace(env: &LyseEnv, snap: &WorkspaceSnapshot) -> WorkspaceSeman
     // table scan short, the bounded one-pass constant scan covers the rest, so no
     // workspace size falls between the two scanners.
     let mut sem = WorkspaceSemantics { by_fn };
-    if !can_scan_code || scanned_refs >= MAX_RODATA_SCAN_REFS {
+    if algos && (!can_scan_code || scanned_refs >= MAX_RODATA_SCAN_REFS) {
         sem.merge_algos(scan_large_binary_algos(env, snap));
     }
     sem

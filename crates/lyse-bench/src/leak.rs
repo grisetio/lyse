@@ -1889,6 +1889,56 @@ fn publish_workspace(
                     len
                 ])?;
             }
+            // V10 Wave 2 semantic tables, as the daemon writes them: integers, plus
+            // closed enum labels for every TEXT cell (INV-DB-5).
+            let mut st = tx.prepare("INSERT INTO fn_imm VALUES (?1, ?2, ?3, ?4)")?;
+            for r in &f.fn_imms {
+                st.execute(params![
+                    r.fn_va as i64,
+                    r.insn_va as i64,
+                    r.val as i64,
+                    i64::from(r.width)
+                ])?;
+            }
+            let mut st = tx.prepare("INSERT INTO fn_algo VALUES (?1, ?2, ?3, ?4)")?;
+            for r in &f.fn_algos {
+                st.execute(params![
+                    r.fn_va as i64,
+                    r.tag.as_str(),
+                    i64::from(r.hits),
+                    i64::from(r.total)
+                ])?;
+            }
+            let mut st = tx
+                .prepare("INSERT OR REPLACE INTO fn_profile VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
+            for r in &f.fn_profiles {
+                st.execute(params![
+                    r.fn_va as i64,
+                    i64::from(r.n_loops),
+                    i64::from(r.n_mul),
+                    i64::from(r.n_rot),
+                    i64::from(r.n_xor),
+                    i64::from(r.n_tbl),
+                    i64::from(r.n_simd)
+                ])?;
+            }
+            let mut st = tx.prepare(
+                "INSERT OR REPLACE INTO fn_bounds VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for r in &f.fn_bounds {
+                st.execute(params![
+                    r.fn_va as i64,
+                    i64::from(r.frame_bytes),
+                    i64::from(r.buf_slot_off),
+                    i64::from(r.buf_slot_bytes),
+                    i64::from(r.guard_arg),
+                    r.guard_kind.as_str(),
+                    r.guard_lo as i64,
+                    r.guard_hi as i64,
+                    r.sink_kind.as_str(),
+                    r.verdict.as_str()
+                ])?;
+            }
         }
         tx.commit()?;
     }

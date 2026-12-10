@@ -3,6 +3,7 @@
 //! Read-only immutable SQLite snapshot access, INV-GEN-1 verification, authorizer,
 //! and progress handler (§3.3, §4.2, INV-DB-2).
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -12,6 +13,9 @@ use lyse_proto::handle::{Handle, HandleKind};
 use lyse_proto::hash::hex_encode;
 use lyse_proto::id::{JobId, SliceSha256};
 use lyse_proto::manifest::Manifest;
+use lyse_proto::wire::{
+    AlgoTag, BoundsGuardKind, BoundsSinkKind, BoundsVerdict, FnAlgoRecord, MAX_BOUNDS_GUARD_ARG,
+};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
 use rusqlite::types::ValueRef;
@@ -2405,6 +2409,726 @@ pub fn load_app_fn_hashes(conn: &Connection) -> Vec<(u64, String)> {
     rows.filter_map(Result::ok).collect()
 }
 
+// ---------------------------------------------------------------------------
+// V10 Wave 2 indexed semantics: `fn_imm`, `fn_algo`, `fn_profile`, `fn_bounds`.
+//
+// Older snapshots lack these tables or carry them empty. Callers probe presence once
+// ([`SemTables::load`], one `sqlite_master` read) and fall back to the byte scanners in
+// `cmds::semantics` / `cmds::query` when a table is absent or empty. Every `TEXT` cell is
+// re-validated through its closed enum's `from_label`, so only closed labels print
+// (INV-RED-6); rows with an unknown label or an out-of-range number are skipped.
+// ---------------------------------------------------------------------------
+
+/// Which V10 Wave 2 semantic tables exist in `facts.db`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SemTables {
+    pub has_fn_imm: bool,
+    pub has_fn_algo: bool,
+    pub has_fn_profile: bool,
+    pub has_fn_bounds: bool,
+}
+
+impl SemTables {
+    /// One `sqlite_master` lookup for all four tables.
+    pub fn load(conn: &Connection) -> Self {
+        let mut t = Self::default();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' \
+             AND name IN ('fn_imm', 'fn_algo', 'fn_profile', 'fn_bounds')",
+        ) else {
+            return t;
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return t;
+        };
+        for name in rows.flatten() {
+            match name.as_str() {
+                "fn_imm" => t.has_fn_imm = true,
+                "fn_algo" => t.has_fn_algo = true,
+                "fn_profile" => t.has_fn_profile = true,
+                "fn_bounds" => t.has_fn_bounds = true,
+                _ => {}
+            }
+        }
+        t
+    }
+}
+
+/// `true` when `table` has at least one row (one index or rowid probe).
+fn table_has_rows(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        &format!("SELECT 1 FROM \"{table}\" LIMIT 1"),
+        [],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// SQL condition that keeps `<alias>.fn_va` rows whose function is not a library
+/// function. Functions missing from `fn` count as application code.
+fn app_fn_cond(conn: &Connection, alias: &str) -> String {
+    let cols = table_columns(conn, "fn");
+    if !has(&cols, "entry_va") {
+        return "1".to_string();
+    }
+    let lib = pick(&cols, "f", &["lib", "is_lib"], "0");
+    format!("NOT EXISTS (SELECT 1 FROM fn f WHERE f.entry_va = {alias}.fn_va AND {lib} <> 0)")
+}
+
+/// `'a', 'b', ...` SQL literal list of closed algorithm labels.
+fn algo_label_list(generic: bool) -> String {
+    AlgoTag::ALL
+        .iter()
+        .filter(|t| is_generic_algo(**t) == generic)
+        .map(|t| format!("'{}'", t.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Structural algorithm tags that name no specific crypto/hash algorithm.
+pub(crate) const fn is_generic_algo(tag: AlgoTag) -> bool {
+    matches!(
+        tag,
+        AlgoTag::SimdVector | AlgoTag::JumpTable | AlgoTag::BitmixLoop
+    )
+}
+
+/// One validated `fn_algo` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbFnAlgo {
+    pub fn_va: u64,
+    pub tag: AlgoTag,
+    pub hits: u16,
+    pub total: u16,
+}
+
+/// Add `a` to one function's tags. A repeated tag keeps the row with the largest
+/// `(hits, total)`.
+fn merge_fn_algo(tags: &mut Vec<DbFnAlgo>, a: DbFnAlgo) {
+    match tags.iter_mut().find(|t| t.tag == a.tag) {
+        Some(t) if (t.hits, t.total) < (a.hits, a.total) => *t = a,
+        Some(_) => {}
+        None => tags.push(a),
+    }
+}
+
+fn map_fn_algo(fn_va: i64, tag: &str, hits: i64, total: i64) -> Option<DbFnAlgo> {
+    let tag = AlgoTag::from_label(tag)?;
+    let hits = u16::try_from(hits).ok()?;
+    let total = u16::try_from(total).ok()?;
+    FnAlgoRecord::is_valid_score(hits, total).then_some(DbFnAlgo {
+        fn_va: fn_va as u64,
+        tag,
+        hits,
+        total,
+    })
+}
+
+/// Ranked `fn_algo` summary for `lyse status`.
+#[derive(Debug, Clone, Default)]
+pub struct FnAlgoSummary {
+    /// At most `limit` application functions, best first, each with all of its tags
+    /// (specific tags first, then by hits).
+    pub fns: Vec<(u64, Vec<DbFnAlgo>)>,
+    /// Application functions carrying each specific tag across the whole workspace.
+    pub specific_fns: HashMap<AlgoTag, usize>,
+}
+
+impl FnAlgoSummary {
+    /// `true` when any application function carries a specific crypto/hash tag.
+    pub fn has_specific(&self) -> bool {
+        !self.specific_fns.is_empty()
+    }
+}
+
+/// One validated `fn_profile` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbFnProfile {
+    pub fn_va: u64,
+    pub n_loops: u16,
+    pub n_mul: u16,
+    pub n_rot: u16,
+    pub n_xor: u16,
+    pub n_tbl: u16,
+    pub n_simd: u16,
+}
+
+/// One validated `fn_bounds` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbFnBounds {
+    pub fn_va: u64,
+    pub frame_bytes: u32,
+    pub buf_slot_off: i32,
+    pub buf_slot_bytes: u32,
+    /// `0` = none, `1..=6` = 1-based positional argument.
+    pub guard_arg: u8,
+    pub guard_kind: BoundsGuardKind,
+    pub guard_lo: u64,
+    pub guard_hi: u64,
+    pub sink_kind: BoundsSinkKind,
+    pub verdict: BoundsVerdict,
+}
+
+/// One `fn_imm` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbFnImm {
+    pub fn_va: u64,
+    pub insn_va: u64,
+    pub val: u64,
+    /// Operand size in bytes (`1 | 2 | 4 | 8`).
+    pub width: u8,
+}
+
+fn map_fn_imm(r: &Row<'_>) -> rusqlite::Result<DbFnImm> {
+    Ok(DbFnImm {
+        fn_va: r.get::<_, i64>(0)? as u64,
+        insn_va: r.get::<_, i64>(1)? as u64,
+        val: r.get::<_, i64>(2)? as u64,
+        width: u8::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+    })
+}
+
+/// Site and count statements for one function (`?1`) and the `n` stored forms of one
+/// searched constant (`?2..`); the site statement takes its row limit last.
+///
+/// `insn_va + 0` keeps `idx_fn_imm_fn` from serving the sort: with it SQLite walks every
+/// `fn_imm` row of the function, while `idx_fn_imm_val` seeks exactly the matching rows.
+fn fn_imm_site_sql(n: usize) -> (String, String) {
+    let cond = format!("fn_va = ?1 AND val IN ({})", placeholders(2, n));
+    (
+        format!(
+            "SELECT fn_va, insn_va, val, width FROM fn_imm WHERE {cond} \
+             ORDER BY insn_va + 0 LIMIT ?{}",
+            n + 2
+        ),
+        format!("SELECT COUNT(*) FROM fn_imm WHERE {cond}"),
+    )
+}
+
+/// Sites of one searched constant in one function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbFnImmSites {
+    /// The first sites by instruction VA.
+    pub sites: Vec<DbFnImm>,
+    /// Every matching `fn_imm` row of the function, listed or not.
+    pub total: usize,
+}
+
+/// One function that holds every searched constant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbFnImmAllOf {
+    pub fn_va: u64,
+    /// One entry per searched constant, in search order.
+    pub per_val: Vec<DbFnImmSites>,
+}
+
+/// Stored `fn_imm.val` forms that match a searched constant `v`: `v` itself and its 64-
+/// and 32-bit two's-complement negations (`add r, -K` encodes `K` negated).
+pub(crate) fn imm_match_vals(v: u64) -> Vec<u64> {
+    let mut out = vec![v, v.wrapping_neg()];
+    if let Ok(w) = u32::try_from(v) {
+        out.push(u64::from(w.wrapping_neg()));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// `?N, ?N+1, ...` placeholders for `n` values starting at `first`.
+fn placeholders(first: usize, n: usize) -> String {
+    (first..first + n)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Generic-tag rows read per tag when filling `algo:` with generic-only functions.
+const GENERIC_POOL_PER_TAG: usize = 64;
+
+impl WorkspaceSnapshot {
+    /// Presence of the V10 Wave 2 semantic tables (one `sqlite_master` read).
+    pub fn sem_tables(&self) -> SemTables {
+        SemTables::load(&self.facts)
+    }
+
+    /// `true` when `fn_imm` exists and has rows, so constant lookups can use the index.
+    pub fn fn_imm_indexed(&self) -> bool {
+        self.sem_tables().has_fn_imm && table_has_rows(&self.facts, "fn_imm")
+    }
+
+    /// Ranked `fn_algo` summary of application functions, or `None` when `fn_algo` is
+    /// absent or empty (older snapshots: callers fall back to the byte scanners).
+    ///
+    /// Functions with a specific crypto/hash tag rank strictly above functions with only
+    /// generic tags (`simd-vector`, `jump-table`, `bitmix-loop`); within each group more
+    /// matched signature features (`hits`) rank first, then lower VA. Specific rows are
+    /// read through `idx_fn_algo_tag`. Generic-only functions are read only when fewer
+    /// than `limit` functions carry a specific tag, from a bounded index pool (see below).
+    pub fn load_fn_algo_summary(&self, limit: usize) -> Option<FnAlgoSummary> {
+        if !self.sem_tables().has_fn_algo || !table_has_rows(&self.facts, "fn_algo") {
+            return None;
+        }
+        let app = app_fn_cond(&self.facts, "a");
+        let mut summary = FnAlgoSummary::default();
+
+        // Specific tags: every row (rare), for ranking and per-tag workspace counts.
+        let mut specific: BTreeMap<u64, Vec<DbFnAlgo>> = BTreeMap::new();
+        let sql = format!(
+            "SELECT a.fn_va, a.tag, a.hits, a.total FROM fn_algo a \
+             WHERE a.tag IN ({}) AND {app}",
+            algo_label_list(false)
+        );
+        if let Ok(mut stmt) = self.facts.prepare(&sql)
+            && let Ok(rows) = stmt.query_map([], |r| {
+                Ok(map_fn_algo(
+                    r.get::<_, i64>(0)?,
+                    &r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+        {
+            for a in rows.flatten().flatten() {
+                merge_fn_algo(specific.entry(a.fn_va).or_default(), a);
+            }
+        }
+        for tags in specific.values() {
+            for t in tags {
+                *summary.specific_fns.entry(t.tag).or_default() += 1;
+            }
+        }
+        let mut ranked: Vec<(u64, u32)> = specific
+            .iter()
+            .map(|(va, tags)| (*va, tags.iter().map(|t| u32::from(t.hits)).sum()))
+            .collect();
+        ranked.sort_by_key(|&(va, hits)| (std::cmp::Reverse(hits), va));
+        let mut chosen: Vec<u64> = ranked.into_iter().take(limit).map(|(va, _)| va).collect();
+
+        // Generic-only functions fill the remaining slots. An exact hits ranking would
+        // aggregate every generic row (O(rows): ~25 ms for 60k rows on a 20k-function
+        // snapshot, far past G-READ), and producers emit generic tags as `1/1`, so hits
+        // barely separate them. Instead read the lowest-VA `GENERIC_POOL_PER_TAG` app
+        // rows of each generic tag straight from `idx_fn_algo_tag` and rank that pool.
+        if chosen.len() < limit {
+            let sql = format!(
+                "SELECT a.fn_va, a.hits FROM fn_algo a WHERE a.tag = ?1 AND {app} \
+                 ORDER BY a.fn_va LIMIT {GENERIC_POOL_PER_TAG}"
+            );
+            let mut pool: BTreeMap<u64, u32> = BTreeMap::new();
+            if let Ok(mut stmt) = self.facts.prepare(&sql) {
+                for tag in AlgoTag::ALL.into_iter().filter(|t| is_generic_algo(*t)) {
+                    let Ok(rows) = stmt.query_map([tag.as_str()], |r| {
+                        Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)?))
+                    }) else {
+                        continue;
+                    };
+                    for (va, hits) in rows.flatten() {
+                        if !specific.contains_key(&va) {
+                            *pool.entry(va).or_default() +=
+                                u32::try_from(hits.clamp(0, i64::from(u16::MAX))).unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            let mut pool: Vec<(u64, u32)> = pool.into_iter().collect();
+            pool.sort_by_key(|&(va, hits)| (std::cmp::Reverse(hits), va));
+            let room = limit - chosen.len();
+            chosen.extend(pool.into_iter().take(room).map(|(va, _)| va));
+        }
+
+        // Every tag of each listed function (`idx_fn_algo_fn`).
+        let Ok(mut stmt) = self
+            .facts
+            .prepare("SELECT fn_va, tag, hits, total FROM fn_algo WHERE fn_va = ?1")
+        else {
+            return Some(summary);
+        };
+        for va in chosen {
+            let mut tags: Vec<DbFnAlgo> = Vec::new();
+            if let Ok(rows) = stmt.query_map([va as i64], |r| {
+                Ok(map_fn_algo(
+                    r.get::<_, i64>(0)?,
+                    &r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            }) {
+                for a in rows.flatten().flatten() {
+                    merge_fn_algo(&mut tags, a);
+                }
+            }
+            if tags.is_empty() {
+                continue;
+            }
+            tags.sort_by_key(|t| {
+                (
+                    is_generic_algo(t.tag),
+                    std::cmp::Reverse(t.hits),
+                    t.tag.as_u8(),
+                )
+            });
+            summary.fns.push((va, tags));
+        }
+        Some(summary)
+    }
+
+    /// Validated `fn_algo` tags of one function, specific tags first, then by hits.
+    /// Empty when `fn_algo` is absent.
+    pub fn load_fn_algo_tags(&self, fn_va: u64) -> Vec<DbFnAlgo> {
+        let Ok(mut stmt) = self
+            .facts
+            .prepare("SELECT fn_va, tag, hits, total FROM fn_algo WHERE fn_va = ?1")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([fn_va as i64], |r| {
+            Ok(map_fn_algo(
+                r.get::<_, i64>(0)?,
+                &r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        }) else {
+            return Vec::new();
+        };
+        let mut tags: Vec<DbFnAlgo> = Vec::new();
+        for a in rows.flatten().flatten() {
+            merge_fn_algo(&mut tags, a);
+        }
+        tags.sort_by_key(|t| {
+            (
+                is_generic_algo(t.tag),
+                std::cmp::Reverse(t.hits),
+                t.tag.as_u8(),
+            )
+        });
+        tags
+    }
+
+    /// Top `limit` application functions whose `fn_profile` counters look like an
+    /// unrecognized hash/cipher round: a loop with `rot + mul + xor >= 6`, or a table
+    /// lookup with `xor >= 3`. Ranked by `rot*4 + mul*3 + tbl*3 + xor`, then VA. Empty
+    /// when `fn_profile` is absent.
+    ///
+    /// One pass over `fn_profile` with a bounded top-N sort. The library filter runs only
+    /// on the returned rows: a per-row `fn` lookup would touch most of the much larger
+    /// `fn` table on every cold `lyse` start, and producers write no library rows anyway.
+    pub fn load_fn_algo_outliers(&self, limit: usize) -> Vec<DbFnProfile> {
+        if limit == 0 || !self.sem_tables().has_fn_profile {
+            return Vec::new();
+        }
+        let sql = "SELECT p.fn_va, p.n_loops, p.n_mul, p.n_rot, p.n_xor, p.n_tbl, p.n_simd \
+             FROM fn_profile p \
+             WHERE (p.n_loops > 0 AND p.n_rot + p.n_mul + p.n_xor >= 6) \
+                OR (p.n_tbl > 0 AND p.n_xor >= 3) \
+             ORDER BY p.n_rot * 4 + p.n_mul * 3 + p.n_tbl * 3 + p.n_xor DESC, p.fn_va \
+             LIMIT ?1";
+        let Ok(mut stmt) = self.facts.prepare(sql) else {
+            return Vec::new();
+        };
+        let fn_cols = table_columns(&self.facts, "fn");
+        let mut lib_stmt = has(&fn_cols, "entry_va")
+            .then(|| {
+                let lib = pick(&fn_cols, "f", &["lib", "is_lib"], "0");
+                self.facts
+                    .prepare(&format!("SELECT {lib} FROM fn f WHERE f.entry_va = ?1"))
+                    .ok()
+            })
+            .flatten();
+        let mut is_lib = |va: u64| -> bool {
+            lib_stmt.as_mut().is_some_and(|st| {
+                st.query_row([va as i64], |r| r.get::<_, Option<i64>>(0))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|l| l != 0)
+            })
+        };
+        // Over-fetch so a few library rows cannot crowd out application rows; widen
+        // only if they did.
+        let mut fetch = limit.saturating_mul(4);
+        loop {
+            let Ok(rows) = stmt.query_map([fetch as i64], |r| {
+                let mut v = [0i64; 7];
+                for (i, x) in v.iter_mut().enumerate() {
+                    *x = r.get(i)?;
+                }
+                Ok(v)
+            }) else {
+                return Vec::new();
+            };
+            let rows: Vec<[i64; 7]> = rows.flatten().collect();
+            let exhausted = rows.len() < fetch;
+            let out: Vec<DbFnProfile> = rows
+                .iter()
+                .filter_map(|v| {
+                    let n = |i: usize| u16::try_from(v[i]).ok();
+                    Some(DbFnProfile {
+                        fn_va: v[0] as u64,
+                        n_loops: n(1)?,
+                        n_mul: n(2)?,
+                        n_rot: n(3)?,
+                        n_xor: n(4)?,
+                        n_tbl: n(5)?,
+                        n_simd: n(6)?,
+                    })
+                })
+                .filter(|p| !is_lib(p.fn_va))
+                .take(limit)
+                .collect();
+            if out.len() >= limit || exhausted {
+                return out;
+            }
+            fetch = fetch.saturating_mul(4);
+        }
+    }
+
+    /// `fn_profile` rows (a b-tree page count, not a row scan); `0` when absent.
+    pub fn count_fn_profiles(&self) -> usize {
+        self.facts
+            .query_row("SELECT count(*) FROM fn_profile", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|n| n.max(0) as usize)
+            .unwrap_or(0)
+    }
+
+    /// The validated `fn_bounds` row of `fn_va` (primary-key lookup), or `None` when the
+    /// table or the row is absent, or a cell is out of range or not a closed label.
+    pub fn load_fn_bounds(&self, fn_va: u64) -> Option<DbFnBounds> {
+        self.facts
+            .query_row(
+                "SELECT frame_bytes, buf_slot_off, buf_slot_bytes, guard_arg, guard_kind, \
+                 guard_lo, guard_hi, sink_kind, verdict FROM fn_bounds WHERE fn_va = ?1",
+                [fn_va as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                    ))
+                },
+            )
+            .ok()
+            .and_then(|(frame, off, slot, arg, gk, lo, hi, sk, v)| {
+                let guard_arg = u8::try_from(arg)
+                    .ok()
+                    .filter(|a| *a <= MAX_BOUNDS_GUARD_ARG)?;
+                Some(DbFnBounds {
+                    fn_va,
+                    frame_bytes: u32::try_from(frame).ok()?,
+                    buf_slot_off: i32::try_from(off).ok()?,
+                    buf_slot_bytes: u32::try_from(slot).ok()?,
+                    guard_arg,
+                    guard_kind: BoundsGuardKind::from_label(&gk)?,
+                    guard_lo: lo as u64,
+                    guard_hi: hi as u64,
+                    sink_kind: BoundsSinkKind::from_label(&sk)?,
+                    verdict: BoundsVerdict::from_label(&v)?,
+                })
+            })
+    }
+
+    /// Indexed `fn_imm` lookup of one constant (`idx_fn_imm_val`): up to `limit` rows
+    /// whose value is `v` or one of its 32/64-bit two's-complement negations
+    /// ([`imm_match_vals`]), ordered by function then instruction.
+    pub fn query_fn_imms(&self, v: u64, limit: usize) -> Vec<DbFnImm> {
+        let set: Vec<i64> = imm_match_vals(v).into_iter().map(|x| x as i64).collect();
+        let sql = format!(
+            "SELECT fn_va, insn_va, val, width FROM fn_imm WHERE val IN ({}) \
+             ORDER BY fn_va, insn_va LIMIT ?{}",
+            placeholders(1, set.len()),
+            set.len() + 1
+        );
+        let mut params = set;
+        params.push(limit as i64);
+        let Ok(mut stmt) = self.facts.prepare(&sql) else {
+            return Vec::new();
+        };
+        stmt.query_map(rusqlite::params_from_iter(params), map_fn_imm)
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Functions whose `fn_imm` rows hold *every* value of `vals` (each value also
+    /// matches its negations, [`imm_match_vals`]): SQL `INTERSECT` on `idx_fn_imm_val`,
+    /// lowest VA first. Returns up to `limit` functions and whether more exist.
+    ///
+    /// Every function carries one [`DbFnImmSites`] per searched value, in `vals` order:
+    /// its first `sites_per_val` sites by instruction VA and the exact site count. Each
+    /// `(fn_va, value)` pair is read on its own through `idx_fn_imm_val`, so a value with
+    /// many sites never crowds out another value's sites.
+    pub fn query_fn_imms_all_of(
+        &self,
+        vals: &[u64],
+        limit: usize,
+        sites_per_val: usize,
+    ) -> (Vec<DbFnImmAllOf>, bool) {
+        if vals.is_empty() {
+            return (Vec::new(), false);
+        }
+        let sets: Vec<Vec<i64>> = vals
+            .iter()
+            .map(|&v| imm_match_vals(v).into_iter().map(|x| x as i64).collect())
+            .collect();
+        let mut parts = Vec::with_capacity(sets.len());
+        let mut params: Vec<i64> = Vec::new();
+        for set in &sets {
+            parts.push(format!(
+                "SELECT fn_va FROM fn_imm WHERE val IN ({})",
+                placeholders(params.len() + 1, set.len())
+            ));
+            params.extend_from_slice(set);
+        }
+        let sql = format!(
+            "{} ORDER BY 1 LIMIT ?{}",
+            parts.join(" INTERSECT "),
+            params.len() + 1
+        );
+        params.push(limit.saturating_add(1) as i64);
+        let Ok(mut stmt) = self.facts.prepare(&sql) else {
+            return (Vec::new(), false);
+        };
+        let mut fns: Vec<i64> = stmt
+            .query_map(rusqlite::params_from_iter(params), |r| r.get::<_, i64>(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default();
+        let more = fns.len() > limit;
+        fns.truncate(limit);
+
+        // One site statement and one count statement per searched value.
+        let mut per_val = Vec::with_capacity(sets.len());
+        for set in &sets {
+            let (sites, count) = fn_imm_site_sql(set.len());
+            let (Ok(sites), Ok(count)) = (self.facts.prepare(&sites), self.facts.prepare(&count))
+            else {
+                return (Vec::new(), false);
+            };
+            per_val.push((set, sites, count));
+        }
+        let mut out = Vec::with_capacity(fns.len());
+        'fns: for f in fns {
+            let mut found = Vec::with_capacity(per_val.len());
+            for (set, sites_stmt, count_stmt) in &mut per_val {
+                let mut params = Vec::with_capacity(set.len() + 2);
+                params.push(f);
+                params.extend_from_slice(set);
+                let base = params.clone();
+                params.push(sites_per_val.saturating_add(1) as i64);
+                let mut sites: Vec<DbFnImm> = sites_stmt
+                    .query_map(rusqlite::params_from_iter(params), map_fn_imm)
+                    .map(|rows| rows.flatten().collect())
+                    .unwrap_or_default();
+                let total = if sites.len() > sites_per_val {
+                    count_stmt
+                        .query_row(rusqlite::params_from_iter(base), |r| r.get::<_, i64>(0))
+                        .map(|n| usize::try_from(n).unwrap_or(0))
+                        .unwrap_or(0)
+                        .max(sites.len())
+                } else {
+                    sites.len()
+                };
+                sites.truncate(sites_per_val);
+                // The INTERSECT guarantees a site; a failed read drops the function rather
+                // than printing a constant with no address.
+                if total == 0 {
+                    continue 'fns;
+                }
+                found.push(DbFnImmSites { sites, total });
+            }
+            out.push(DbFnImmAllOf {
+                fn_va: f as u64,
+                per_val: found,
+            });
+        }
+        (out, more)
+    }
+
+    /// Distinct functions whose `fn_imm` rows hold `v` (or its negations).
+    pub fn count_fn_imm_fns(&self, v: u64) -> usize {
+        let set: Vec<i64> = imm_match_vals(v).into_iter().map(|x| x as i64).collect();
+        let sql = format!(
+            "SELECT COUNT(DISTINCT fn_va) FROM fn_imm WHERE val IN ({})",
+            placeholders(1, set.len())
+        );
+        self.facts
+            .query_row(&sql, rusqlite::params_from_iter(set), |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|n| n.max(0) as usize)
+            .unwrap_or(0)
+    }
+}
+
+/// `rot=4,mul=3,xor=5,loop=1` counters of one `fn_profile` row (`tbl=` and `simd=` only
+/// when non-zero).
+pub(crate) fn format_profile_counts(p: &DbFnProfile) -> String {
+    let mut c = format!("rot={},mul={},xor={}", p.n_rot, p.n_mul, p.n_xor);
+    if p.n_tbl > 0 {
+        c.push_str(&format!(",tbl={}", p.n_tbl));
+    }
+    if p.n_simd > 0 {
+        c.push_str(&format!(",simd={}", p.n_simd));
+    }
+    c.push_str(&format!(",loop={}", p.n_loops));
+    c
+}
+
+/// Compact factual `// bounds:` line for one function: closed enum labels and numbers
+/// only (INV-RED-6/7). `None` when the row carries no finding (unknown verdict, no stack
+/// slot, no sink).
+///
+/// `// bounds: frame=0x70 stack_slot[bp-0x60]=64B guard=arg2:1..=64(unsigned-range)
+/// sink=inline-copy -> within-stack-slot`
+pub(crate) fn format_fn_bounds(b: &DbFnBounds) -> Option<String> {
+    use core::fmt::Write as _;
+    if b.verdict == BoundsVerdict::Unknown
+        && b.buf_slot_bytes == 0
+        && b.sink_kind == BoundsSinkKind::None
+    {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if b.frame_bytes != 0 {
+        parts.push(format!("frame=0x{:x}", b.frame_bytes));
+    }
+    if b.buf_slot_bytes != 0 {
+        let off = b.buf_slot_off;
+        let base = if off < 0 {
+            format!("bp-0x{:x}", off.unsigned_abs())
+        } else {
+            format!("sp+0x{off:x}")
+        };
+        parts.push(format!("stack_slot[{base}]={}B", b.buf_slot_bytes));
+    }
+    if b.guard_kind != BoundsGuardKind::None {
+        let mut g = String::from("guard=");
+        if b.guard_arg > 0 {
+            let _ = write!(g, "arg{}:", b.guard_arg);
+        }
+        if b.guard_lo != 0 {
+            let _ = write!(g, "{}", b.guard_lo);
+        }
+        let _ = write!(g, "..={}({})", b.guard_hi, b.guard_kind.as_str());
+        parts.push(g);
+    }
+    if b.sink_kind != BoundsSinkKind::None {
+        parts.push(format!("sink={}", b.sink_kind.as_str()));
+    }
+    if b.verdict != BoundsVerdict::Unknown {
+        parts.push(format!("-> {}", b.verdict.as_str()));
+    }
+    Some(format!("// bounds: {}", parts.join(" ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2520,5 +3244,223 @@ mod tests {
         assert_eq!(load_claim_input_domain(&conn, "2"), Some(domain()));
         assert_eq!(load_claim_input_domain(&conn, "3"), None);
         assert_eq!(load_claim_input_domain(&conn, "4"), None);
+    }
+
+    fn bounds(verdict: BoundsVerdict) -> DbFnBounds {
+        DbFnBounds {
+            fn_va: 0x401000,
+            frame_bytes: 0x70,
+            buf_slot_off: -0x60,
+            buf_slot_bytes: 64,
+            guard_arg: 2,
+            guard_kind: BoundsGuardKind::UnsignedRange,
+            guard_lo: 1,
+            guard_hi: 64,
+            sink_kind: BoundsSinkKind::InlineCopyLoop,
+            verdict,
+        }
+    }
+
+    #[test]
+    fn format_fn_bounds_prints_closed_labels_and_omits_empty_parts() {
+        assert_eq!(
+            format_fn_bounds(&bounds(BoundsVerdict::WithinStackSlot)).as_deref(),
+            Some(
+                "// bounds: frame=0x70 stack_slot[bp-0x60]=64B guard=arg2:1..=64(unsigned-range) sink=inline-copy -> within-stack-slot"
+            )
+        );
+        // Non-negative slot offsets are stack-pointer relative; a guard without a known
+        // argument or lower bound prints only its upper bound; unknown verdicts drop `->`.
+        let b = DbFnBounds {
+            frame_bytes: 0,
+            buf_slot_off: 0x10,
+            guard_arg: 0,
+            guard_kind: BoundsGuardKind::SignedMaxNoNegCheck,
+            guard_lo: 0,
+            sink_kind: BoundsSinkKind::None,
+            ..bounds(BoundsVerdict::Unknown)
+        };
+        assert_eq!(
+            format_fn_bounds(&b).as_deref(),
+            Some("// bounds: stack_slot[sp+0x10]=64B guard=..=64(signed-max-no-neg-check)")
+        );
+        let none = DbFnBounds {
+            buf_slot_bytes: 0,
+            sink_kind: BoundsSinkKind::None,
+            ..bounds(BoundsVerdict::Unknown)
+        };
+        assert_eq!(format_fn_bounds(&none), None);
+        let sink_only = DbFnBounds {
+            frame_bytes: 0,
+            buf_slot_bytes: 0,
+            guard_kind: BoundsGuardKind::None,
+            sink_kind: BoundsSinkKind::Strcpy,
+            ..bounds(BoundsVerdict::Unknown)
+        };
+        assert_eq!(
+            format_fn_bounds(&sink_only).as_deref(),
+            Some("// bounds: sink=strcpy")
+        );
+    }
+
+    #[test]
+    fn imm_match_vals_cover_32_and_64_bit_negations() {
+        assert_eq!(
+            imm_match_vals(0x9e37_79b9),
+            vec![0x61c8_8647, 0x9e37_79b9, 0xffff_ffff_61c8_8647]
+        );
+        let v = 0x9e37_79b1_85eb_ca87u64;
+        assert_eq!(imm_match_vals(v), vec![v.wrapping_neg(), v]);
+        assert_eq!(imm_match_vals(0), vec![0]);
+    }
+
+    #[test]
+    fn sem_tables_and_indexed_loaders_degrade_on_legacy_and_bad_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert_eq!(SemTables::load(&conn), SemTables::default());
+        conn.execute_batch(
+            "CREATE TABLE fn(entry_va INTEGER PRIMARY KEY, lib INTEGER);
+             CREATE TABLE fn_algo(fn_va INTEGER, tag TEXT, hits INTEGER, total INTEGER);
+             CREATE TABLE fn_bounds(fn_va INTEGER PRIMARY KEY, frame_bytes INTEGER,
+                 buf_slot_off INTEGER, buf_slot_bytes INTEGER, guard_arg INTEGER,
+                 guard_kind TEXT, guard_lo INTEGER, guard_hi INTEGER, sink_kind TEXT,
+                 verdict TEXT);",
+        )
+        .unwrap();
+        let t = SemTables::load(&conn);
+        assert!(t.has_fn_algo && t.has_fn_bounds && !t.has_fn_imm && !t.has_fn_profile);
+        assert!(!table_has_rows(&conn, "fn_algo"));
+        assert_eq!(
+            map_fn_algo(1, "xxhash64", 5, 5).map(|a| a.tag),
+            Some(AlgoTag::XxHash64)
+        );
+        assert_eq!(map_fn_algo(1, "evil", 1, 1), None);
+        assert_eq!(map_fn_algo(1, "crc32", 0, 1), None);
+        assert_eq!(map_fn_algo(1, "crc32", 3, 2), None);
+        assert_eq!(map_fn_algo(1, "crc32", 1, 70_000), None);
+        assert!(is_generic_algo(AlgoTag::BitmixLoop) && !is_generic_algo(AlgoTag::Aes));
+    }
+
+    fn sem_snapshot(sql: &str) -> WorkspaceSnapshot {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE fn_imm(fn_va INTEGER NOT NULL, insn_va INTEGER NOT NULL,
+                 val INTEGER NOT NULL, width INTEGER NOT NULL);
+             CREATE INDEX idx_fn_imm_val ON fn_imm(val, fn_va);
+             CREATE INDEX idx_fn_imm_fn ON fn_imm(fn_va, insn_va);
+             CREATE TABLE fn_algo(fn_va INTEGER NOT NULL, tag TEXT NOT NULL,
+                 hits INTEGER NOT NULL, total INTEGER NOT NULL);
+             CREATE INDEX idx_fn_algo_fn ON fn_algo(fn_va);",
+        )
+        .unwrap();
+        conn.execute_batch(sql).unwrap();
+        let slice = SliceSha256::digest(b"sem-snapshot");
+        WorkspaceSnapshot {
+            slice_sha256: slice,
+            ws_dir: std::env::temp_dir(),
+            manifest: Manifest {
+                manifest_version: lyse_proto::manifest::MANIFEST_VERSION,
+                slice_sha256: slice,
+                generation: 1,
+                claims_seq: 0,
+                tier: lyse_proto::attest::IsolationTier::MicrovmStrict,
+                app_fns: 0,
+                lib_fns: 0,
+                pseudocode_fns: 0,
+                asm_fns: 0,
+                idx_files: BTreeMap::new(),
+            },
+            facts: conn,
+        }
+    }
+
+    #[test]
+    fn fn_imms_all_of_lists_every_value_with_exact_totals() {
+        // 0x1000: 35 sites of A below 2 sites of B (one stored negated); 0x2000: one of
+        // each; 0x3000: only A.
+        let snap = sem_snapshot(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 34)
+             INSERT INTO fn_imm SELECT 4096, 4100 + i * 4, 43981, 4 FROM n;
+             INSERT INTO fn_imm VALUES (4096, 5000, 4660, 4), (4096, 5004, -4660, 8),
+                 (8192, 8200, 4660, 4), (8192, 8196, 43981, 4), (12288, 12300, 43981, 4);",
+        );
+        let (fns, more) = snap.query_fn_imms_all_of(&[0xabcd, 0x1234], 8, 4);
+        assert!(!more);
+        assert_eq!(
+            fns.iter().map(|f| f.fn_va).collect::<Vec<_>>(),
+            [0x1000, 0x2000]
+        );
+        let f = &fns[0];
+        assert_eq!(f.per_val.len(), 2);
+        assert_eq!(f.per_val[0].total, 35);
+        assert_eq!(
+            f.per_val[0]
+                .sites
+                .iter()
+                .map(|h| h.insn_va)
+                .collect::<Vec<_>>(),
+            [4100, 4104, 4108, 4112]
+        );
+        assert_eq!(f.per_val[1].total, 2);
+        assert_eq!(
+            f.per_val[1]
+                .sites
+                .iter()
+                .map(|h| (h.insn_va, h.val))
+                .collect::<Vec<_>>(),
+            [(5000, 0x1234), (5004, 0x1234u64.wrapping_neg())]
+        );
+        assert_eq!(fns[1].per_val[0].total, 1);
+        assert_eq!(fns[1].per_val[1].sites[0].insn_va, 8200);
+        // Search order decides the order of `per_val`; `limit` caps functions.
+        let (fns, more) = snap.query_fn_imms_all_of(&[0x1234, 0xabcd], 1, 4);
+        assert!(more);
+        assert_eq!(fns.len(), 1);
+        assert_eq!(fns[0].per_val[0].total, 2);
+        assert_eq!(fns[0].per_val[1].total, 35);
+        assert_eq!(snap.query_fn_imms_all_of(&[], 8, 4), (Vec::new(), false));
+        assert!(
+            snap.query_fn_imms_all_of(&[0xabcd, 0x9999], 8, 4)
+                .0
+                .is_empty()
+        );
+
+        // Each `(fn_va, value)` read seeks `idx_fn_imm_val` instead of walking the function.
+        let (sites, count) = fn_imm_site_sql(2);
+        for (sql, params) in [
+            (sites, &[4096, 43981, -43981, 5][..]),
+            (count, &[4096, 43981, -43981][..]),
+        ] {
+            let plan: Vec<String> = snap
+                .facts
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(params), |r| {
+                    r.get::<_, String>(3)
+                })
+                .unwrap()
+                .flatten()
+                .collect();
+            assert!(
+                plan.iter().any(|l| l.contains("idx_fn_imm_val"))
+                    && !plan.iter().any(|l| l.contains("idx_fn_imm_fn")),
+                "{sql}: {plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_fn_algo_tags_keeps_the_strongest_repeated_tag() {
+        let snap = sem_snapshot(
+            "INSERT INTO fn_algo VALUES
+                 (4096, 'crc32', 1, 3), (4096, 'crc32', 3, 3), (4096, 'crc32', 2, 3),
+                 (4096, 'simd-vector', 1, 1), (4096, 'evil', 9, 9), (8192, 'crc32', 1, 1);",
+        );
+        let tags: Vec<(AlgoTag, u16, u16)> = snap
+            .load_fn_algo_tags(0x1000)
+            .iter()
+            .map(|t| (t.tag, t.hits, t.total))
+            .collect();
+        assert_eq!(tags, [(AlgoTag::Crc32, 3, 3), (AlgoTag::SimdVector, 1, 1)]);
     }
 }

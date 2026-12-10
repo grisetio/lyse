@@ -272,15 +272,69 @@ fn gpr(op: &Operand) -> Option<u16> {
 /// operand slot counts as written even for stores and compares).
 fn written_gprs(inst: &Instruction) -> u32 {
     let mut set = 0u32;
-    if let Some(n) = gpr(&inst.operands[0]) {
-        set |= 1 << n;
-    }
-    if matches!(
-        inst.opcode,
-        Opcode::LDP | Opcode::LDPSW | Opcode::LDNP | Opcode::LDXP | Opcode::LDAXP
-    ) && let Some(n) = gpr(&inst.operands[1])
-    {
-        set |= 1 << n;
+    match inst.opcode {
+        // LSE atomic memory ops (`SWP*`, `LDADD*`, `LDCLR*`, `LDEOR*`, `LDSET*`,
+        // `LD{S,U}{MAX,MIN}*`) write `Rt` (operand 1), NOT `Rs` (operand 0).
+        Opcode::SWP(_)
+        | Opcode::SWPB(_)
+        | Opcode::SWPH(_)
+        | Opcode::LDADD(_)
+        | Opcode::LDADDB(_)
+        | Opcode::LDADDH(_)
+        | Opcode::LDCLR(_)
+        | Opcode::LDCLRB(_)
+        | Opcode::LDCLRH(_)
+        | Opcode::LDEOR(_)
+        | Opcode::LDEORB(_)
+        | Opcode::LDEORH(_)
+        | Opcode::LDSET(_)
+        | Opcode::LDSETB(_)
+        | Opcode::LDSETH(_)
+        | Opcode::LDSMAX(_)
+        | Opcode::LDSMAXB(_)
+        | Opcode::LDSMAXH(_)
+        | Opcode::LDSMIN(_)
+        | Opcode::LDSMINB(_)
+        | Opcode::LDSMINH(_)
+        | Opcode::LDUMAX(_)
+        | Opcode::LDUMAXB(_)
+        | Opcode::LDUMAXH(_)
+        | Opcode::LDUMIN(_)
+        | Opcode::LDUMINB(_)
+        | Opcode::LDUMINH(_) => {
+            if let Some(n) = gpr(&inst.operands[1]) {
+                set |= 1 << n;
+            }
+        }
+        // `CAS*` writes `Rs` (operand 0).
+        Opcode::CAS(_) | Opcode::CASB(_) | Opcode::CASH(_) => {
+            if let Some(n) = gpr(&inst.operands[0]) {
+                set |= 1 << n;
+            }
+        }
+        // `CASP*` writes the register pair `Rs` and `Rs + 1` (operand 0).
+        Opcode::CASP(_) => {
+            if let Operand::RegisterPair(_, rs) = inst.operands[0] {
+                if rs < 31 {
+                    set |= 1 << rs;
+                }
+                if rs + 1 < 31 {
+                    set |= 1 << (rs + 1);
+                }
+            }
+        }
+        _ => {
+            if let Some(n) = gpr(&inst.operands[0]) {
+                set |= 1 << n;
+            }
+            if matches!(
+                inst.opcode,
+                Opcode::LDP | Opcode::LDPSW | Opcode::LDNP | Opcode::LDXP | Opcode::LDAXP
+            ) && let Some(n) = gpr(&inst.operands[1])
+            {
+                set |= 1 << n;
+            }
+        }
     }
     for op in &inst.operands {
         match *op {
@@ -436,4 +490,41 @@ fn is_rare_word(w: u32) -> bool {
             | 0x5A16
             | 0x5A17
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn written_gprs_lse_atomics() {
+        let dec = Aarch64Decoder;
+        // `swp x9, x1, [x10]` -> writes Rt = x1 (NOT Rs = x9)
+        let swp = dec.decode(0x1000, &0xf829_8141u32.to_le_bytes());
+        assert_eq!(swp.gpr_writes, 1 << 1);
+
+        // `ldadd x9, x1, [x10]` -> writes Rt = x1 (NOT Rs = x9)
+        let ldadd = dec.decode(0x1000, &0xf829_0141u32.to_le_bytes());
+        assert_eq!(ldadd.gpr_writes, 1 << 1);
+
+        // `stadd x9, [x10]` (`ldadd x9, xzr, [x10]`) -> writes no GPR (Rt = 31)
+        let stadd = dec.decode(0x1000, &0xf829_015fu32.to_le_bytes());
+        assert_eq!(stadd.gpr_writes, 0);
+
+        // `ldsetb w9, w3, [x10]` -> writes Rt = w3
+        let ldsetb = dec.decode(0x1000, &0x3829_3143u32.to_le_bytes());
+        assert_eq!(ldsetb.gpr_writes, 1 << 3);
+
+        // `cas x9, x1, [x10]` -> writes Rs = x9
+        let cas = dec.decode(0x1000, &0xc8a9_7d41u32.to_le_bytes());
+        assert_eq!(cas.gpr_writes, 1 << 9);
+
+        // `casp x2, x3, x4, x5, [x10]` -> writes Rs = x2 AND Rs + 1 = x3
+        let casp = dec.decode(0x1000, &0x4822_7d44u32.to_le_bytes());
+        assert_eq!(casp.gpr_writes, (1 << 2) | (1 << 3));
+
+        // `casp x30, xzr, x4, x5, [x10]` -> writes Rs = x30 only (Rs + 1 = 31 is xzr)
+        let casp_x30 = dec.decode(0x1000, &0x483e_7d44u32.to_le_bytes());
+        assert_eq!(casp_x30.gpr_writes, 1 << 30);
+    }
 }

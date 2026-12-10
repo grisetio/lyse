@@ -3308,6 +3308,10 @@ size = 0
             strs: Vec::new(),
             imps: Vec::new(),
             syms: Vec::new(),
+            fn_imms: Vec::new(),
+            fn_algos: Vec::new(),
+            fn_profiles: Vec::new(),
+            fn_bounds: Vec::new(),
         }
     }
 

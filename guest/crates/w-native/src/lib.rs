@@ -14,13 +14,17 @@
 //! - [`flirt`]: FLIRT `.pat`/`.sig` library matcher (`lancelot-flirt`).
 //! - [`t1`]: T1 disassembly via `lyse-disasm`, library tagging, `fn_content_hash` v1,
 //!   and closed `Token` IR generation.
+//! - [`semantics`]: T1 immediate-constant, algorithm-family, and arithmetic-profile extraction.
+//! - [`bounds`]: T1 conservative static stack-frame and write-bounds analyzer.
 //! - [`mech_check`]: Write-time mechanical checks (`sig`, `type`, `const`).
 //! - [`worker`]: `lyse_proto::wire` request dispatcher and stdio loop.
 
+pub mod bounds;
 pub mod demangle;
 pub mod flirt;
 pub mod macho_cleanroom;
 pub mod mech_check;
+pub mod semantics;
 pub mod slice;
 pub mod t0;
 pub mod t1;

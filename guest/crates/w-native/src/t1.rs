@@ -23,9 +23,10 @@ use lyse_proto::token::{
 };
 use lyse_proto::wire::{
     CallKind, CallRecord, FN_FLAG_BITMIX, FN_FLAG_CRYPTO_CONST, FN_FLAG_CRYPTO_ISA, FN_FLAG_LOOP,
-    FN_FLAG_RODATA_REF, FN_FLAG_SWITCH, FN_FLAGS_KNOWN, FnRecord, FnTokenStream, MAX_CALLS,
-    MAX_FN_TOKEN_STREAMS, MAX_FNS, MAX_TOKENS_PER_STREAM, MAX_XREFS, SegKind, SegRecord, StrRecord,
-    T0T1Facts, XrefKind, XrefRecord,
+    FN_FLAG_RODATA_REF, FN_FLAG_SWITCH, FN_FLAGS_KNOWN, FnAlgoRecord, FnBoundsRecord, FnImmRecord,
+    FnProfileRecord, FnRecord, FnTokenStream, MAX_CALLS, MAX_FN_TOKEN_STREAMS, MAX_FNS,
+    MAX_TOKENS_PER_STREAM, MAX_XREFS, SegKind, SegRecord, StrRecord, T0T1Facts, XrefKind,
+    XrefRecord,
 };
 use yaxpeax_arch::{Decoder as _, U8Reader};
 use yaxpeax_arm::armv7::{
@@ -38,8 +39,10 @@ use yaxpeax_arm::armv8::a64::{
     ShiftStyle, SizeCode,
 };
 
+use crate::bounds::{BoundsCtx, analyze_fn_bounds};
 use crate::demangle::CompositeDemangler;
 use crate::flirt::FlirtBank;
+use crate::semantics::{SemanticsCtx, extract_fn_semantics, push_fn_semantics};
 use crate::t0::{CodeRegionSpan, RedactedSymMeta, T0Output, read_virtual_bytes};
 
 /// Complete T1 output pairing wire-ready [`T0T1Facts`] with the [`Analysis`] (kept
@@ -65,6 +68,10 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
             imps: t0.imps,
             syms: t0.syms,
             asm_streams: Vec::new(),
+            fn_imms: Vec::new(),
+            fn_algos: Vec::new(),
+            fn_profiles: Vec::new(),
+            fn_bounds: Vec::new(),
         };
         return T1Output {
             analysis: None,
@@ -87,12 +94,20 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
 
     let known_fns: HashSet<u64> = analysis.functions.iter().map(|f| f.entry_va).collect();
     let object_starts = data_object_starts(&analysis, &t0);
+    let table_starts = data_table_starts(&analysis, &t0);
     let flag_ctx = FlagCtx::new(
         &t0.segs,
         slice_bytes,
         &t0.code_regions,
         &t0.strs,
         object_starts,
+    );
+    let mut sem_ctx = SemanticsCtx::new(
+        &t0.segs,
+        slice_bytes,
+        &t0.code_regions,
+        &t0.strs,
+        table_starts,
     );
 
     // Mapped data outside every executable section: where a register-carried load or an x86
@@ -109,6 +124,11 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
     let mut xrefs: Vec<XrefRecord> = Vec::new();
     let mut asm_streams: Vec<FnTokenStream> =
         Vec::with_capacity(analysis.functions.len().min(MAX_FN_TOKEN_STREAMS));
+    let mut fn_imms: Vec<FnImmRecord> = Vec::new();
+    let mut fn_algos: Vec<FnAlgoRecord> = Vec::new();
+    let mut fn_profiles: Vec<FnProfileRecord> = Vec::new();
+    let mut fn_bounds: Vec<FnBoundsRecord> = Vec::new();
+    let mut bounds_ctx = BoundsCtx::new(&analysis.functions, t0.format);
 
     for func in analysis.functions.iter().take(MAX_FNS) {
         let (span_lo, span_hi) = func.span();
@@ -136,6 +156,7 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
         // Name the function by its symbol (or, for a PLT/`__stubs` entry, its import).
         // Only re-verifiable handles are emitted so `lyse view sym@...` always resolves.
         let sym_meta = t0.sym_by_va.get(&func.entry_va);
+        let fn_flags = compute_fn_flags(&flag_ctx, func);
         fns.push(FnRecord {
             entry_va: func.entry_va,
             size: fn_size,
@@ -145,7 +166,7 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
             block_count: u32::try_from(func.blocks.len()).unwrap_or(u32::MAX),
             sym: sym_meta.filter(|m| m.is_backed()).map(|m| m.handle),
             sym_safe_token: sym_meta.and_then(|m| m.safe_token),
-            flags: compute_fn_flags(&flag_ctx, func),
+            flags: fn_flags,
         });
 
         for edge in &func.calls {
@@ -204,6 +225,17 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
         // Stable: records with equal addresses keep the `lyse-disasm` order.
         fn_xrefs.sort_by_key(|x| (x.from_va, x.to_va));
         fn_xrefs.dedup();
+
+        // V10 Wave 2 semantic extraction (immediates, algorithm tags, profile counters)
+        // and conservative static stack-bounds analysis.
+        let sem_out = extract_fn_semantics(&mut sem_ctx, func, is_lib, fn_flags, &fn_xrefs);
+        push_fn_semantics(sem_out, &mut fn_imms, &mut fn_algos, &mut fn_profiles);
+        if let Some(bounds_rec) =
+            analyze_fn_bounds(func, t0.format, is_lib, &t0.sym_by_va, &mut bounds_ctx)
+        {
+            fn_bounds.push(bounds_rec);
+        }
+
         let room = MAX_XREFS.saturating_sub(xrefs.len());
         xrefs.extend(fn_xrefs.into_iter().take(room));
 
@@ -233,6 +265,10 @@ pub fn analyze_t1(t0: T0Output, slice_bytes: &[u8], flirt: &FlirtBank) -> T1Outp
         imps: t0.imps,
         syms: t0.syms,
         asm_streams,
+        fn_imms,
+        fn_algos,
+        fn_profiles,
+        fn_bounds,
     };
 
     T1Output {
@@ -317,6 +353,21 @@ fn data_object_starts(analysis: &Analysis, t0: &T0Output) -> Vec<u64> {
         .iter()
         .flat_map(|f| f.xrefs.iter().map(|x| x.to_va))
         .chain(t0.strs.iter().filter_map(|s| s.va))
+        .chain(t0.sym_by_va.keys().copied())
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    starts
+}
+
+/// Sorted data-table boundary VAs without raw printable string runs, so a 4-byte printable
+/// subsequence inside a 256-byte S-box or 1 KiB CRC/SHA table does not prematurely truncate
+/// the 4 KiB algorithm signature window.
+fn data_table_starts(analysis: &Analysis, t0: &T0Output) -> Vec<u64> {
+    let mut starts: Vec<u64> = analysis
+        .functions
+        .iter()
+        .flat_map(|f| f.xrefs.iter().map(|x| x.to_va))
         .chain(t0.sym_by_va.keys().copied())
         .collect();
     starts.sort_unstable();

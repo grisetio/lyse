@@ -34,9 +34,9 @@ use crate::cmds::{
 };
 use crate::daemon::{job_status_once, send_request, wait_for_job};
 use crate::db::{
-    CheckRow, ClaimRow, FnContext, FnRow, FnSort, WorkspaceSnapshot, is_canonical_handle,
-    load_check_by_att_id, load_checks_for_claim, load_claim_by_id, load_claim_impl_source,
-    load_claim_input_domain, load_fn_claims, open_immutable_ro,
+    CheckRow, ClaimRow, FnContext, FnRow, FnSort, WorkspaceSnapshot, format_fn_bounds,
+    is_canonical_handle, load_check_by_att_id, load_checks_for_claim, load_claim_by_id,
+    load_claim_impl_source, load_claim_input_domain, load_fn_claims, open_immutable_ro,
 };
 use crate::env::LyseEnv;
 use crate::error::CliError;
@@ -887,6 +887,14 @@ fn view_functions(
             }
             if opts.ctx || opts.outline {
                 trailer.extend(ctx_lines(&ctx).into_iter().map(|l| vec![l]));
+                // Indexed stack-bounds fact (`fn_bounds`), one closed-label line.
+                if let Some(line) = snap
+                    .load_fn_bounds(row.entry_va)
+                    .as_ref()
+                    .and_then(format_fn_bounds)
+                {
+                    trailer.push(vec![line]);
+                }
             }
             // Without `--rodata`, one `// bind:` line names the `--data` flags for the
             // referenced tables (no bytes), so `calc`/`claim` need no extra lookup. Tables

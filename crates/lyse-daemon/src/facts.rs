@@ -18,8 +18,9 @@ use lyse_proto::id::{BinarySha256, FnContentHash, FnHashAlg, Sha256, SliceId, Sl
 use lyse_proto::manifest::{FnFileHeader, FnRenderKind, MANIFEST_VERSION, Manifest, RenderEngine};
 use lyse_proto::token::{SAFE_TOKENS, Token, safe_token_name};
 use lyse_proto::wire::{
-    CallKind, ContainerKind, FN_FLAGS_KNOWN, MAX_FRAME_LEN, MobileContainerFacts,
-    SegKind as WireSegKind, T0T1Facts, WireCodec, WorkerResponse, XrefKind as WireXrefKind,
+    AlgoTag, BoundsGuardKind, BoundsSinkKind, BoundsVerdict, CallKind, ContainerKind,
+    FN_FLAGS_KNOWN, MAX_FRAME_LEN, MobileContainerFacts, SegKind as WireSegKind, T0T1Facts,
+    WireCodec, WorkerResponse, XrefKind as WireXrefKind,
 };
 use lyse_render::{
     CallRow, CallTarget, ClaimsOverlay, DataModel, FnOrigin, FunctionRow, IdxFile, ImportRow,
@@ -159,6 +160,47 @@ CREATE TABLE IF NOT EXISTS mobile_fact (
     idx INTEGER PRIMARY KEY,
     kind TEXT NOT NULL,
     handle TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fn_imm (
+    fn_va INTEGER NOT NULL,
+    insn_va INTEGER NOT NULL,
+    val INTEGER NOT NULL,
+    width INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fn_imm_val ON fn_imm(val, fn_va);
+CREATE INDEX IF NOT EXISTS idx_fn_imm_fn ON fn_imm(fn_va, insn_va);
+
+CREATE TABLE IF NOT EXISTS fn_algo (
+    fn_va INTEGER NOT NULL,
+    tag TEXT NOT NULL,
+    hits INTEGER NOT NULL,
+    total INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fn_algo_tag ON fn_algo(tag, fn_va);
+CREATE INDEX IF NOT EXISTS idx_fn_algo_fn ON fn_algo(fn_va);
+
+CREATE TABLE IF NOT EXISTS fn_profile (
+    fn_va INTEGER PRIMARY KEY,
+    n_loops INTEGER NOT NULL,
+    n_mul INTEGER NOT NULL,
+    n_rot INTEGER NOT NULL,
+    n_xor INTEGER NOT NULL,
+    n_tbl INTEGER NOT NULL,
+    n_simd INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fn_bounds (
+    fn_va INTEGER PRIMARY KEY,
+    frame_bytes INTEGER NOT NULL,
+    buf_slot_off INTEGER NOT NULL,
+    buf_slot_bytes INTEGER NOT NULL,
+    guard_arg INTEGER NOT NULL,
+    guard_kind TEXT NOT NULL,
+    guard_lo INTEGER NOT NULL,
+    guard_hi INTEGER NOT NULL,
+    sink_kind TEXT NOT NULL,
+    verdict TEXT NOT NULL
 );
 "#;
 
@@ -362,6 +404,15 @@ fn is_allowed_enum_or_meta_key(val: &str) -> bool {
             | "microvm-strict"
             | "process-jailed-degraded"
     ) {
+        return true;
+    }
+    // V10 Wave 2 closed labels: `fn_algo.tag`, `fn_bounds.guard_kind` / `sink_kind` /
+    // `verdict`. Each comes only from its enum's `as_str()`.
+    if AlgoTag::ALL.iter().any(|t| t.as_str() == val)
+        || BoundsGuardKind::ALL.iter().any(|k| k.as_str() == val)
+        || BoundsSinkKind::ALL.iter().any(|k| k.as_str() == val)
+        || BoundsVerdict::ALL.iter().any(|v| v.as_str() == val)
+    {
         return true;
     }
     // Target format ISAs: every closed `TargetFormatIsa` value, so new capability rows
@@ -797,7 +848,9 @@ impl WorkspaceStore {
             let tx = self.conn.unchecked_transaction()?;
             tx.execute_batch(
                 "DELETE FROM seg; DELETE FROM fn; DELETE FROM call;
-                 DELETE FROM xref; DELETE FROM str; DELETE FROM imp; DELETE FROM sym;",
+                 DELETE FROM xref; DELETE FROM str; DELETE FROM imp; DELETE FROM sym;
+                 DELETE FROM fn_imm; DELETE FROM fn_algo; DELETE FROM fn_profile;
+                 DELETE FROM fn_bounds;",
             )?;
 
             set_meta_in_tx(&tx, "gen", &gen_str)?;
@@ -985,6 +1038,8 @@ impl WorkspaceStore {
                 }
             }
 
+            insert_fn_semantics(&tx, facts)?;
+
             tx.commit()?;
         }
         self.target_format = Some(facts.format);
@@ -1161,7 +1216,9 @@ impl WorkspaceStore {
             let tx = self.conn.unchecked_transaction()?;
             tx.execute_batch(
                 "DELETE FROM seg; DELETE FROM fn; DELETE FROM call;
-                 DELETE FROM xref; DELETE FROM str; DELETE FROM imp; DELETE FROM sym;",
+                 DELETE FROM xref; DELETE FROM str; DELETE FROM imp; DELETE FROM sym;
+                 DELETE FROM fn_imm; DELETE FROM fn_algo; DELETE FROM fn_profile;
+                 DELETE FROM fn_bounds;",
             )?;
             set_meta_in_tx(&tx, "gen", &gen_str)?;
             set_meta_in_tx(&tx, "slice_sha256", &slice_hex)?;
@@ -2046,6 +2103,88 @@ fn set_meta_in_tx(
         "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
         params![key, value],
     )?;
+    Ok(())
+}
+
+/// Insert the V10 Wave 2 `fn_imm`, `fn_algo`, `fn_profile`, and `fn_bounds` rows.
+///
+/// `INV-DB-5`: every `TEXT` cell is a closed enum's `as_str()`; every other cell is an
+/// integer, with `u64` values stored bit-preserving as `i64` like every other VA column.
+fn insert_fn_semantics(
+    tx: &rusqlite::Transaction<'_>,
+    facts: &T0T1Facts,
+) -> Result<(), FactsError> {
+    {
+        let mut stmt =
+            tx.prepare("INSERT INTO fn_imm(fn_va, insn_va, val, width) VALUES (?1, ?2, ?3, ?4)")?;
+        for r in &facts.fn_imms {
+            stmt.execute(params![
+                r.fn_va as i64,
+                r.insn_va as i64,
+                r.val as i64,
+                i64::from(r.width),
+            ])?;
+        }
+    }
+    {
+        let mut stmt =
+            tx.prepare("INSERT INTO fn_algo(fn_va, tag, hits, total) VALUES (?1, ?2, ?3, ?4)")?;
+        for r in &facts.fn_algos {
+            let tag = r.tag.as_str();
+            validate_facts_text_cell(tag)?;
+            stmt.execute(params![
+                r.fn_va as i64,
+                tag,
+                i64::from(r.hits),
+                i64::from(r.total),
+            ])?;
+        }
+    }
+    {
+        let mut stmt = tx.prepare(
+            "INSERT OR REPLACE INTO fn_profile(fn_va, n_loops, n_mul, n_rot, n_xor, n_tbl, n_simd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for r in &facts.fn_profiles {
+            stmt.execute(params![
+                r.fn_va as i64,
+                i64::from(r.n_loops),
+                i64::from(r.n_mul),
+                i64::from(r.n_rot),
+                i64::from(r.n_xor),
+                i64::from(r.n_tbl),
+                i64::from(r.n_simd),
+            ])?;
+        }
+    }
+    {
+        let mut stmt = tx.prepare(
+            "INSERT OR REPLACE INTO fn_bounds(
+                fn_va, frame_bytes, buf_slot_off, buf_slot_bytes, guard_arg, guard_kind,
+                guard_lo, guard_hi, sink_kind, verdict
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        for r in &facts.fn_bounds {
+            let guard_kind = r.guard_kind.as_str();
+            let sink_kind = r.sink_kind.as_str();
+            let verdict = r.verdict.as_str();
+            for s in [guard_kind, sink_kind, verdict] {
+                validate_facts_text_cell(s)?;
+            }
+            stmt.execute(params![
+                r.fn_va as i64,
+                i64::from(r.frame_bytes),
+                i64::from(r.buf_slot_off),
+                i64::from(r.buf_slot_bytes),
+                i64::from(r.guard_arg),
+                guard_kind,
+                r.guard_lo as i64,
+                r.guard_hi as i64,
+                sink_kind,
+                verdict,
+            ])?;
+        }
+    }
     Ok(())
 }
 

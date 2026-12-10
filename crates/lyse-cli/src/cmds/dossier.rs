@@ -21,7 +21,10 @@ use crate::cmds::view::{
     filter_nul_terminated_data_refs, materialize_fn_renders, need_gen, read_fresh_fn_file,
 };
 use crate::cmds::{flag_value, parse_hex_va, parse_u64_any, print_verb_help};
-use crate::db::{DataRef, FnContext, FnSort, WorkspaceSnapshot, is_canonical_handle};
+use crate::db::{
+    DataRef, FnContext, FnSort, WorkspaceSnapshot, format_fn_bounds, format_profile_counts,
+    is_canonical_handle,
+};
 use crate::env::LyseEnv;
 use crate::error::CliError;
 use crate::output::{Budget, LineRange};
@@ -46,6 +49,8 @@ const MAX_ASM_SUMMARY_LINES: usize = 24;
 const MAX_CALLEE_BODY_LINES: usize = 24;
 const MAX_AUDIT_SECTION: usize = 12;
 const MAX_ENTRY_POINTS: usize = 12;
+/// Most `## algo_outliers` functions in `lyse dossier --audit`.
+const MAX_AUDIT_OUTLIERS: usize = 6;
 /// Shared bound on the on-demand renders one function dossier waits for.
 const DOSSIER_WAIT_SECS: u32 = 15;
 
@@ -213,6 +218,9 @@ fn run_fn_dossier(
     let mut doc: Vec<String> = Vec::new();
     doc.push(format_fn_header(&root_ctx, &root_sem));
     push_ctx_relations(&root_ctx, &mut doc);
+    if let Some(line) = snap.load_fn_bounds(va).as_ref().and_then(format_fn_bounds) {
+        doc.push(line);
+    }
 
     // Root function C + asm summary (if C unavailable or short).
     // When closure callees follow and no explicit `--lines` window is requested, cap root
@@ -596,6 +604,26 @@ fn run_audit_dossier(env: &LyseEnv, range: Option<LineRange>) -> Result<ExitCode
             if !s.audits.is_empty() {
                 line.push_str(&format!(" audit={}", s.audit_csv()));
             }
+            doc.push(line);
+        }
+    }
+
+    // 1b. Functions whose `fn_profile` counters look like an unrecognized round function
+    // (indexed snapshots only), besides those already listed above.
+    let outliers: Vec<_> = snap
+        .load_fn_algo_outliers(MAX_AUDIT_OUTLIERS + algo_hits.len())
+        .into_iter()
+        .filter(|p| !algo_hits.iter().any(|s| s.va == p.fn_va))
+        .take(MAX_AUDIT_OUTLIERS)
+        .collect();
+    if !outliers.is_empty() {
+        doc.push(format!("## algo_outliers ({})", outliers.len()));
+        for p in &outliers {
+            let mut line = format!("  0x{:x}", p.fn_va);
+            if let Some(r) = by_va.get(&p.fn_va) {
+                line.push_str(&format!(" sz={}", r.size));
+            }
+            line.push_str(&format!(" {}", format_profile_counts(p)));
             doc.push(line);
         }
     }

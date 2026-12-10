@@ -715,6 +715,10 @@ printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1;
             imps: vec![],
             syms: vec![],
             asm_streams: vec![],
+            fn_imms: Vec::new(),
+            fn_algos: Vec::new(),
+            fn_profiles: Vec::new(),
+            fn_bounds: Vec::new(),
         };
         let compact = HandleFacts::from_t0t1(slice, &facts);
         let path = dir.path().join("facts.bin");

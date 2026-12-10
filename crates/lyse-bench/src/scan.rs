@@ -474,13 +474,23 @@ pub fn classify_text_cell(s: &str) -> Option<&'static str> {
     if is_hex_digest(s) {
         return Some("digest");
     }
-    if ENUM_WORDS.contains(&s) || is_perm(s) || is_slice_id(s) {
+    if ENUM_WORDS.contains(&s) || is_v10_semantic_label(s) || is_perm(s) || is_slice_id(s) {
         return Some("enum");
     }
     if lyse_proto::token::is_safe_token(s) {
         return Some("safe-token");
     }
     None
+}
+
+/// Closed labels of the V10 Wave 2 `fn_algo.tag` and `fn_bounds.guard_kind` /
+/// `sink_kind` / `verdict` cells, taken from the wire enums themselves.
+fn is_v10_semantic_label(s: &str) -> bool {
+    use lyse_proto::wire::{AlgoTag, BoundsGuardKind, BoundsSinkKind, BoundsVerdict};
+    AlgoTag::from_label(s).is_some()
+        || BoundsGuardKind::from_label(s).is_some()
+        || BoundsSinkKind::from_label(s).is_some()
+        || BoundsVerdict::from_label(s).is_some()
 }
 
 fn is_number(s: &str) -> bool {

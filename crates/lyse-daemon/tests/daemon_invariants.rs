@@ -43,11 +43,12 @@ use lyse_proto::manifest::{FnFileHeader, FnRenderKind, Manifest, RenderEngine};
 use lyse_proto::scm::send_with_fd;
 use lyse_proto::token::{Keyword, Layout, Punct, Radix, Token, lookup_mnemonic};
 use lyse_proto::wire::{
-    CallKind, CallRecord, DaemonRequest, DaemonResponse, DecompileBatchEntry, ErrorCode,
-    FN_FLAG_BITMIX, FN_FLAG_CRYPTO_ISA, FN_FLAG_LOOP, FN_FLAG_RODATA_REF, FN_FLAG_SWITCH, FnRecord,
-    FnTokenStream, ImpRecord, MAX_FRAME_LEN, SegKind, SegRecord, SliceRecord, StrRecord, SymRecord,
-    T0T1Facts, TypedError, WireCodec, WorkerRequest, WorkerResponse, XrefKind, XrefRecord,
-    read_frame, write_frame,
+    AlgoTag, BoundsGuardKind, BoundsSinkKind, BoundsVerdict, CallKind, CallRecord, DaemonRequest,
+    DaemonResponse, DecompileBatchEntry, ErrorCode, FN_FLAG_BITMIX, FN_FLAG_CRYPTO_ISA,
+    FN_FLAG_LOOP, FN_FLAG_RODATA_REF, FN_FLAG_SWITCH, FnAlgoRecord, FnBoundsRecord, FnImmRecord,
+    FnProfileRecord, FnRecord, FnTokenStream, ImpRecord, MAX_FRAME_LEN, SegKind, SegRecord,
+    SliceRecord, StrRecord, SymRecord, T0T1Facts, TypedError, WireCodec, WorkerRequest,
+    WorkerResponse, XrefKind, XrefRecord, read_frame, write_frame,
 };
 use rusqlite::{Connection, params};
 
@@ -337,6 +338,10 @@ fn synthetic_t0_t1_facts(base_va: u64) -> T0T1Facts {
                 tokens: sample_asm_tokens(f3_lib),
             },
         ],
+        fn_imms: Vec::new(),
+        fn_algos: Vec::new(),
+        fn_profiles: Vec::new(),
+        fn_bounds: Vec::new(),
     }
 }
 
@@ -3346,4 +3351,253 @@ fn w2_lysed_sock_is_not_bound_when_startup_fails_before_caps_and_jobs() {
 #[test]
 fn w2_render_apple_o_dsync_matches_libc() {
     assert_eq!(lyse_render::APPLE_O_DSYNC, libc::O_DSYNC);
+}
+
+/// V10 Wave 2: `fn_imm`, `fn_algo`, `fn_profile`, and `fn_bounds` publish into
+/// `facts.db` as integers plus closed enum labels (INV-DB-5), with `u64` values stored
+/// bit-preserving as `i64`, and a re-index replaces them.
+#[test]
+fn inv_db_5_v10_semantic_tables_publish_integers_and_closed_labels() {
+    let dir = TempDir::new("inv-db-v10-semantics");
+    let state = dir.path();
+    let bin_sha = BinarySha256::digest(b"inv-db-v10-semantics-sample");
+    let slice_sha = SliceSha256(*bin_sha.as_sha256());
+    let base = 0x1000_4000u64;
+
+    let mut facts = synthetic_t0_t1_facts(base);
+    facts.fn_imms = vec![
+        FnImmRecord {
+            fn_va: base,
+            insn_va: base + 4,
+            val: 0x9e37_79b9_7f4a_7c15,
+            width: 8,
+        },
+        FnImmRecord {
+            fn_va: base,
+            insn_va: base + 12,
+            val: u64::MAX,
+            width: 4,
+        },
+    ];
+    facts.fn_algos = vec![
+        FnAlgoRecord {
+            fn_va: base,
+            tag: AlgoTag::SplitMix64,
+            hits: 3,
+            total: 3,
+        },
+        FnAlgoRecord {
+            fn_va: base + 0x100,
+            tag: AlgoTag::SimdVector,
+            hits: 1,
+            total: 4,
+        },
+    ];
+    let profile = |fn_va, n_xor| FnProfileRecord {
+        fn_va,
+        n_loops: 1,
+        n_mul: 2,
+        n_rot: 3,
+        n_xor,
+        n_tbl: 5,
+        n_simd: u16::MAX,
+    };
+    // A repeated `fn_va` keeps the last record (`INSERT OR REPLACE`), as for `fn`.
+    facts.fn_profiles = vec![profile(base, 1), profile(base, 4)];
+    facts.fn_bounds = vec![FnBoundsRecord {
+        fn_va: base + 0x100,
+        frame_bytes: 0x120,
+        buf_slot_off: -0x110,
+        buf_slot_bytes: 0x100,
+        guard_arg: 2,
+        guard_kind: BoundsGuardKind::SignedMaxNoNegCheck,
+        guard_lo: 0,
+        guard_hi: u64::MAX,
+        sink_kind: BoundsSinkKind::InlineCopyLoop,
+        verdict: BoundsVerdict::SignedGuardBypass,
+    }];
+    // The records cross the wire unchanged.
+    let frame = WorkerResponse::T0T1Result(Box::new(facts.clone()))
+        .encode_frame()
+        .unwrap();
+    let WorkerResponse::T0T1Result(back) =
+        WorkerResponse::decode_frame(&frame, MAX_FRAME_LEN).unwrap()
+    else {
+        panic!("expected T0T1Result");
+    };
+    assert_eq!(*back, facts);
+
+    let mut ws = WorkspaceStore::open(state, slice_sha, Duration::from_millis(0)).unwrap();
+    let ingest = |ws: &mut WorkspaceStore, facts: &T0T1Facts| {
+        ws.ingest_t0_t1_and_publish(
+            bin_sha,
+            SliceId::Thin,
+            facts,
+            &lyse_render::ClaimsOverlay::default(),
+            0,
+            IsolationTier::MicrovmStrict,
+        )
+        .unwrap();
+    };
+    ingest(&mut ws, &facts);
+
+    let conn = open_immutable_ro(&ws.published_facts_path()).unwrap();
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE name LIKE 'idx_fn_%' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for idx in [
+        "idx_fn_algo_fn",
+        "idx_fn_algo_tag",
+        "idx_fn_imm_fn",
+        "idx_fn_imm_val",
+    ] {
+        assert!(names.iter().any(|n| n == idx), "missing index {idx}");
+    }
+
+    // Every cell has the declared storage class: TEXT only for closed labels.
+    let text_cols = ["tag", "guard_kind", "sink_kind", "verdict"];
+    for table in ["fn_imm", "fn_algo", "fn_profile", "fn_bounds"] {
+        let cols: Vec<String> = conn
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!cols.is_empty(), "{table} missing");
+        for col in cols {
+            let want = if text_cols.contains(&col.as_str()) {
+                "text"
+            } else {
+                "integer"
+            };
+            let bad: i64 = conn
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE typeof({col}) != '{want}'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(bad, 0, "{table}.{col} must be {want}");
+        }
+    }
+
+    let imms: Vec<(u64, u64, u64, u8)> = conn
+        .prepare("SELECT fn_va, insn_va, val, width FROM fn_imm ORDER BY insn_va")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, i64>(2)? as u64,
+                r.get::<_, i64>(3)? as u8,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let want: Vec<_> = facts
+        .fn_imms
+        .iter()
+        .map(|r| (r.fn_va, r.insn_va, r.val, r.width))
+        .collect();
+    assert_eq!(imms, want);
+    // Bit-preserving: `u64::MAX` is stored as `-1` and found by the `val` index.
+    let hit: i64 = conn
+        .query_row(
+            "SELECT insn_va FROM fn_imm WHERE val = ?1",
+            params![u64::MAX as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hit as u64, base + 12);
+
+    let algos: Vec<(u64, String, u16, u16)> = conn
+        .prepare("SELECT fn_va, tag, hits, total FROM fn_algo ORDER BY fn_va")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        algos,
+        [
+            (base, "splitmix64".to_string(), 3, 3),
+            (base + 0x100, "simd-vector".to_string(), 1, 4),
+        ]
+    );
+
+    let prof: (i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT count(*), n_xor, n_rot, n_simd FROM fn_profile",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(prof, (1, 4, 3, i64::from(u16::MAX)));
+
+    #[allow(clippy::type_complexity)]
+    let b: (i64, i64, i64, i64, i64, String, i64, i64, String, String) = conn
+        .query_row(
+            "SELECT fn_va, frame_bytes, buf_slot_off, buf_slot_bytes, guard_arg, guard_kind,
+                    guard_lo, guard_hi, sink_kind, verdict FROM fn_bounds",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        b,
+        (
+            (base + 0x100) as i64,
+            0x120,
+            -0x110,
+            0x100,
+            2,
+            "signed-max-no-neg-check".to_string(),
+            0,
+            -1,
+            "inline-copy".to_string(),
+            "signed-guard-bypass".to_string(),
+        )
+    );
+    WorkspaceStore::audit_published_text_cells(&ws.published_facts_path()).unwrap();
+    for label in [
+        "splitmix64",
+        "none",
+        "stack-write",
+        "unknown",
+        "bitmix-loop",
+    ] {
+        validate_facts_text_cell(label).unwrap();
+    }
+    drop(conn);
+
+    // Re-indexing without semantic facts empties every table.
+    ingest(&mut ws, &synthetic_t0_t1_facts(base));
+    let conn = open_immutable_ro(&ws.published_facts_path()).unwrap();
+    for table in ["fn_imm", "fn_algo", "fn_profile", "fn_bounds"] {
+        let n: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "{table} not cleared on re-index");
+    }
 }

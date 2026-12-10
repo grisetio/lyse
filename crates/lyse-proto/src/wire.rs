@@ -430,6 +430,343 @@ pub struct SymRecord {
     pub safe_token: Option<u16>,
 }
 
+/// Maximum [`FnImmRecord`]s in one [`T0T1Facts`].
+pub const MAX_FN_IMMS: usize = 250_000;
+/// Maximum [`FnAlgoRecord`]s in one [`T0T1Facts`].
+pub const MAX_FN_ALGOS: usize = 65_536;
+/// Highest [`FnBoundsRecord::guard_arg`] the wire accepts.
+pub const MAX_BOUNDS_GUARD_ARG: u8 = 6;
+
+/// One immediate operand inside a function (`fn_imm` table, V10 Wave 2, INV-DB-5).
+///
+/// Numbers only: `val` is the zero-extended immediate, `width` its operand size in
+/// bytes (`1 | 2 | 4 | 8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FnImmRecord {
+    pub fn_va: u64,
+    pub insn_va: u64,
+    pub val: u64,
+    pub width: u8,
+}
+
+impl FnImmRecord {
+    /// `true` when `width` is a legal immediate size in bytes.
+    pub const fn is_valid_width(width: u8) -> bool {
+        matches!(width, 1 | 2 | 4 | 8)
+    }
+}
+
+/// Closed algorithm-family tag for [`FnAlgoRecord`] (`fn_algo.tag`, INV-DB-5).
+///
+/// Discriminants are persisted on the wire: append only, never renumber.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AlgoTag {
+    XxHash64 = 0,
+    XxHash32 = 1,
+    Murmur3 = 2,
+    SipHash = 3,
+    Fnv1a = 4,
+    SplitMix64 = 5,
+    Crc32 = 6,
+    Crc32c = 7,
+    Adler32 = 8,
+    Sha256 = 9,
+    Sha1 = 10,
+    Sha512 = 11,
+    Md5 = 12,
+    Blake2 = 13,
+    Aes = 14,
+    ChaCha = 15,
+    Salsa20 = 16,
+    Xtea = 17,
+    Tea = 18,
+    Rc4 = 19,
+    Des = 20,
+    Blowfish = 21,
+    Base64 = 22,
+    Zlib = 23,
+    SimdVector = 24,
+    JumpTable = 25,
+    BitmixLoop = 26,
+}
+
+impl AlgoTag {
+    /// Every tag, in discriminant order.
+    pub const ALL: [Self; 27] = [
+        Self::XxHash64,
+        Self::XxHash32,
+        Self::Murmur3,
+        Self::SipHash,
+        Self::Fnv1a,
+        Self::SplitMix64,
+        Self::Crc32,
+        Self::Crc32c,
+        Self::Adler32,
+        Self::Sha256,
+        Self::Sha1,
+        Self::Sha512,
+        Self::Md5,
+        Self::Blake2,
+        Self::Aes,
+        Self::ChaCha,
+        Self::Salsa20,
+        Self::Xtea,
+        Self::Tea,
+        Self::Rc4,
+        Self::Des,
+        Self::Blowfish,
+        Self::Base64,
+        Self::Zlib,
+        Self::SimdVector,
+        Self::JumpTable,
+        Self::BitmixLoop,
+    ];
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        if (v as usize) < Self::ALL.len() {
+            Some(Self::ALL[v as usize])
+        } else {
+            None
+        }
+    }
+
+    /// Canonical closed ASCII label stored in `fn_algo.tag`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::XxHash64 => "xxhash64",
+            Self::XxHash32 => "xxhash32",
+            Self::Murmur3 => "murmur3",
+            Self::SipHash => "siphash",
+            Self::Fnv1a => "fnv1a",
+            Self::SplitMix64 => "splitmix64",
+            Self::Crc32 => "crc32",
+            Self::Crc32c => "crc32c",
+            Self::Adler32 => "adler32",
+            Self::Sha256 => "sha256",
+            Self::Sha1 => "sha1",
+            Self::Sha512 => "sha512",
+            Self::Md5 => "md5",
+            Self::Blake2 => "blake2",
+            Self::Aes => "aes",
+            Self::ChaCha => "chacha",
+            Self::Salsa20 => "salsa20",
+            Self::Xtea => "xtea",
+            Self::Tea => "tea",
+            Self::Rc4 => "rc4",
+            Self::Des => "des",
+            Self::Blowfish => "blowfish",
+            Self::Base64 => "base64",
+            Self::Zlib => "zlib",
+            Self::SimdVector => "simd-vector",
+            Self::JumpTable => "jump-table",
+            Self::BitmixLoop => "bitmix-loop",
+        }
+    }
+
+    /// Inverse of [`Self::as_str`].
+    pub fn from_label(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.as_str() == s)
+    }
+}
+
+/// Algorithm-family match for one function (`fn_algo` table, V10 Wave 2).
+///
+/// `hits` of the tag's `total` signature features matched; the wire enforces
+/// `0 < hits <= total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FnAlgoRecord {
+    pub fn_va: u64,
+    pub tag: AlgoTag,
+    pub hits: u16,
+    pub total: u16,
+}
+
+impl FnAlgoRecord {
+    /// `true` when `0 < hits <= total`.
+    pub const fn is_valid_score(hits: u16, total: u16) -> bool {
+        hits > 0 && hits <= total
+    }
+}
+
+/// Per-function arithmetic profile counters (`fn_profile` table, V10 Wave 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FnProfileRecord {
+    pub fn_va: u64,
+    pub n_loops: u16,
+    pub n_mul: u16,
+    pub n_rot: u16,
+    pub n_xor: u16,
+    pub n_tbl: u16,
+    pub n_simd: u16,
+}
+
+/// How a length argument is guarded before it reaches a copy sink (`fn_bounds.guard_kind`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BoundsGuardKind {
+    None = 0,
+    UnsignedRange = 1,
+    UnsignedMax = 2,
+    SignedMaxNoNegCheck = 3,
+}
+
+impl BoundsGuardKind {
+    /// Every kind, in discriminant order.
+    pub const ALL: [Self; 4] = [
+        Self::None,
+        Self::UnsignedRange,
+        Self::UnsignedMax,
+        Self::SignedMaxNoNegCheck,
+    ];
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        if (v as usize) < Self::ALL.len() {
+            Some(Self::ALL[v as usize])
+        } else {
+            None
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::UnsignedRange => "unsigned-range",
+            Self::UnsignedMax => "unsigned-max",
+            Self::SignedMaxNoNegCheck => "signed-max-no-neg-check",
+        }
+    }
+
+    /// Inverse of [`Self::as_str`].
+    pub fn from_label(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+}
+
+/// The copy sink a guarded length flows into (`fn_bounds.sink_kind`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BoundsSinkKind {
+    None = 0,
+    Memcpy = 1,
+    Strcpy = 2,
+    Sprintf = 3,
+    InlineCopyLoop = 4,
+    StackIndexedWrite = 5,
+}
+
+impl BoundsSinkKind {
+    /// Every kind, in discriminant order.
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Memcpy,
+        Self::Strcpy,
+        Self::Sprintf,
+        Self::InlineCopyLoop,
+        Self::StackIndexedWrite,
+    ];
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        if (v as usize) < Self::ALL.len() {
+            Some(Self::ALL[v as usize])
+        } else {
+            None
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Memcpy => "memcpy",
+            Self::Strcpy => "strcpy",
+            Self::Sprintf => "sprintf",
+            Self::InlineCopyLoop => "inline-copy",
+            Self::StackIndexedWrite => "stack-write",
+        }
+    }
+
+    /// Inverse of [`Self::as_str`].
+    pub fn from_label(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+}
+
+/// Static stack-bounds verdict for one function (`fn_bounds.verdict`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BoundsVerdict {
+    Unknown = 0,
+    WithinStackSlot = 1,
+    ExceedsStackSlot = 2,
+    SignedGuardBypass = 3,
+}
+
+impl BoundsVerdict {
+    /// Every verdict, in discriminant order.
+    pub const ALL: [Self; 4] = [
+        Self::Unknown,
+        Self::WithinStackSlot,
+        Self::ExceedsStackSlot,
+        Self::SignedGuardBypass,
+    ];
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        if (v as usize) < Self::ALL.len() {
+            Some(Self::ALL[v as usize])
+        } else {
+            None
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::WithinStackSlot => "within-stack-slot",
+            Self::ExceedsStackSlot => "exceeds-stack-slot",
+            Self::SignedGuardBypass => "signed-guard-bypass",
+        }
+    }
+
+    /// Inverse of [`Self::as_str`].
+    pub fn from_label(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == s)
+    }
+}
+
+/// Stack-buffer bounds summary for one function (`fn_bounds` table, V10 Wave 2).
+///
+/// `buf_slot_off` is the buffer's signed offset in the stack frame. `guard_arg` is the
+/// index of the guarded argument; the wire rejects values above [`MAX_BOUNDS_GUARD_ARG`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FnBoundsRecord {
+    pub fn_va: u64,
+    pub frame_bytes: u32,
+    pub buf_slot_off: i32,
+    pub buf_slot_bytes: u32,
+    pub guard_arg: u8,
+    pub guard_kind: BoundsGuardKind,
+    pub guard_lo: u64,
+    pub guard_hi: u64,
+    pub sink_kind: BoundsSinkKind,
+    pub verdict: BoundsVerdict,
+}
+
 /// Disassembly or decompilation token stream for one function (§6.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnTokenStream {
@@ -450,6 +787,25 @@ pub struct T0T1Facts {
     /// At most [`MAX_SYMS_PER_SLICE`] entries.
     pub syms: Vec<SymRecord>,
     pub asm_streams: Vec<FnTokenStream>,
+    /// At most [`MAX_FN_IMMS`] entries.
+    pub fn_imms: Vec<FnImmRecord>,
+    /// At most [`MAX_FN_ALGOS`] entries.
+    pub fn_algos: Vec<FnAlgoRecord>,
+    /// At most [`MAX_FNS`] entries.
+    pub fn_profiles: Vec<FnProfileRecord>,
+    /// At most [`MAX_FNS`] entries.
+    pub fn_bounds: Vec<FnBoundsRecord>,
+}
+
+impl T0T1Facts {
+    /// `true` when no V10 Wave 2 semantic record is present, so the wire omits the
+    /// trailing block that carries them.
+    fn semantics_empty(&self) -> bool {
+        self.fn_imms.is_empty()
+            && self.fn_algos.is_empty()
+            && self.fn_profiles.is_empty()
+            && self.fn_bounds.is_empty()
+    }
 }
 
 /// Compact handle-index projection of [`T0T1Facts`] for one slice.
@@ -1079,6 +1435,10 @@ impl Encoder {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
+    fn put_i32(&mut self, v: i32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
     fn put_i64(&mut self, v: i64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
@@ -1418,6 +1778,11 @@ impl<'a> Decoder<'a> {
         Self { buf }
     }
 
+    /// `true` when every byte has been consumed.
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
     pub fn finish(self) -> Result<(), WireError> {
         if self.buf.is_empty() {
             Ok(())
@@ -1462,6 +1827,11 @@ impl<'a> Decoder<'a> {
         Ok(u64::from_le_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         ]))
+    }
+
+    fn i32(&mut self) -> Result<i32, WireError> {
+        let b = self.take(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     fn i64(&mut self) -> Result<i64, WireError> {
@@ -2589,6 +2959,10 @@ impl WireCodec for WorkerResponse {
                     || facts.imps.len() > MAX_IMPS
                     || facts.syms.len() > MAX_SYMS_PER_SLICE
                     || facts.asm_streams.len() > MAX_FN_TOKEN_STREAMS
+                    || facts.fn_imms.len() > MAX_FN_IMMS
+                    || facts.fn_algos.len() > MAX_FN_ALGOS
+                    || facts.fn_profiles.len() > MAX_FNS
+                    || facts.fn_bounds.len() > MAX_FNS
                 {
                     return Err(WireError::SizeLimitExceeded);
                 }
@@ -2639,6 +3013,12 @@ impl WireCodec for WorkerResponse {
                 for stream in &facts.asm_streams {
                     enc.put_u64(stream.entry_va);
                     enc.put_tokens(&stream.tokens)?;
+                }
+
+                // V10 Wave 2 trailer: present only when it carries a record, so frames
+                // without semantic facts keep their pre-Wave-2 bytes.
+                if !facts.semantics_empty() {
+                    put_fn_semantics(enc, facts)?;
                 }
             }
             Self::DecompileResult {
@@ -2888,7 +3268,7 @@ impl WireCodec for WorkerResponse {
                     asm_streams.push(FnTokenStream { entry_va, tokens });
                 }
 
-                Ok(Self::T0T1Result(Box::new(T0T1Facts {
+                let mut facts = T0T1Facts {
                     format,
                     segs,
                     fns,
@@ -2898,7 +3278,15 @@ impl WireCodec for WorkerResponse {
                     imps,
                     syms,
                     asm_streams,
-                })))
+                    fn_imms: Vec::new(),
+                    fn_algos: Vec::new(),
+                    fn_profiles: Vec::new(),
+                    fn_bounds: Vec::new(),
+                };
+                if !dec.is_empty() {
+                    get_fn_semantics(dec, &mut facts)?;
+                }
+                Ok(Self::T0T1Result(Box::new(facts)))
             }
             3 => Ok(Self::DecompileResult {
                 entry_va: dec.u64()?,
@@ -3625,6 +4013,163 @@ fn get_count(dec: &mut Decoder<'_>, cap: usize) -> Result<usize, WireError> {
         return Err(WireError::SizeLimitExceeded);
     }
     Ok(n)
+}
+
+// ---------------------------------------------------------------------------
+// V10 Wave 2 semantic trailer of `T0T1Facts`: `fn_imm`, `fn_algo`, `fn_profile`,
+// `fn_bounds`, each a `u32` count followed by fixed-size records.
+//
+// The trailer is present iff at least one list is non-empty. A trailer whose four
+// counts are all zero is rejected, so every `T0T1Facts` has exactly one encoding.
+// ---------------------------------------------------------------------------
+
+fn put_fn_semantics(enc: &mut Encoder, facts: &T0T1Facts) -> Result<(), WireError> {
+    if facts.fn_imms.len() > MAX_FN_IMMS
+        || facts.fn_algos.len() > MAX_FN_ALGOS
+        || facts.fn_profiles.len() > MAX_FNS
+        || facts.fn_bounds.len() > MAX_FNS
+    {
+        return Err(WireError::SizeLimitExceeded);
+    }
+
+    enc.put_u32(facts.fn_imms.len() as u32);
+    for r in &facts.fn_imms {
+        if !FnImmRecord::is_valid_width(r.width) {
+            return Err(WireError::InvalidField);
+        }
+        enc.put_u64(r.fn_va);
+        enc.put_u64(r.insn_va);
+        enc.put_u64(r.val);
+        enc.put_u8(r.width);
+    }
+
+    enc.put_u32(facts.fn_algos.len() as u32);
+    for r in &facts.fn_algos {
+        if !FnAlgoRecord::is_valid_score(r.hits, r.total) {
+            return Err(WireError::InvalidField);
+        }
+        enc.put_u64(r.fn_va);
+        enc.put_u8(r.tag.as_u8());
+        enc.put_u16(r.hits);
+        enc.put_u16(r.total);
+    }
+
+    enc.put_u32(facts.fn_profiles.len() as u32);
+    for r in &facts.fn_profiles {
+        enc.put_u64(r.fn_va);
+        enc.put_u16(r.n_loops);
+        enc.put_u16(r.n_mul);
+        enc.put_u16(r.n_rot);
+        enc.put_u16(r.n_xor);
+        enc.put_u16(r.n_tbl);
+        enc.put_u16(r.n_simd);
+    }
+
+    enc.put_u32(facts.fn_bounds.len() as u32);
+    for r in &facts.fn_bounds {
+        if r.guard_arg > MAX_BOUNDS_GUARD_ARG {
+            return Err(WireError::InvalidField);
+        }
+        enc.put_u64(r.fn_va);
+        enc.put_u32(r.frame_bytes);
+        enc.put_i32(r.buf_slot_off);
+        enc.put_u32(r.buf_slot_bytes);
+        enc.put_u8(r.guard_arg);
+        enc.put_u8(r.guard_kind.as_u8());
+        enc.put_u64(r.guard_lo);
+        enc.put_u64(r.guard_hi);
+        enc.put_u8(r.sink_kind.as_u8());
+        enc.put_u8(r.verdict.as_u8());
+    }
+    Ok(())
+}
+
+fn get_fn_semantics(dec: &mut Decoder<'_>, facts: &mut T0T1Facts) -> Result<(), WireError> {
+    let n = get_count(dec, MAX_FN_IMMS)?;
+    facts.fn_imms.reserve(n.min(1024));
+    for _ in 0..n {
+        let fn_va = dec.u64()?;
+        let insn_va = dec.u64()?;
+        let val = dec.u64()?;
+        let width = dec.u8()?;
+        if !FnImmRecord::is_valid_width(width) {
+            return Err(WireError::InvalidField);
+        }
+        facts.fn_imms.push(FnImmRecord {
+            fn_va,
+            insn_va,
+            val,
+            width,
+        });
+    }
+
+    let n = get_count(dec, MAX_FN_ALGOS)?;
+    facts.fn_algos.reserve(n.min(1024));
+    for _ in 0..n {
+        let fn_va = dec.u64()?;
+        let tag = AlgoTag::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
+        let hits = dec.u16()?;
+        let total = dec.u16()?;
+        if !FnAlgoRecord::is_valid_score(hits, total) {
+            return Err(WireError::InvalidField);
+        }
+        facts.fn_algos.push(FnAlgoRecord {
+            fn_va,
+            tag,
+            hits,
+            total,
+        });
+    }
+
+    let n = get_count(dec, MAX_FNS)?;
+    facts.fn_profiles.reserve(n.min(1024));
+    for _ in 0..n {
+        facts.fn_profiles.push(FnProfileRecord {
+            fn_va: dec.u64()?,
+            n_loops: dec.u16()?,
+            n_mul: dec.u16()?,
+            n_rot: dec.u16()?,
+            n_xor: dec.u16()?,
+            n_tbl: dec.u16()?,
+            n_simd: dec.u16()?,
+        });
+    }
+
+    let n = get_count(dec, MAX_FNS)?;
+    facts.fn_bounds.reserve(n.min(1024));
+    for _ in 0..n {
+        let fn_va = dec.u64()?;
+        let frame_bytes = dec.u32()?;
+        let buf_slot_off = dec.i32()?;
+        let buf_slot_bytes = dec.u32()?;
+        let guard_arg = dec.u8()?;
+        if guard_arg > MAX_BOUNDS_GUARD_ARG {
+            return Err(WireError::InvalidField);
+        }
+        let guard_kind = BoundsGuardKind::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
+        let guard_lo = dec.u64()?;
+        let guard_hi = dec.u64()?;
+        let sink_kind = BoundsSinkKind::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
+        let verdict = BoundsVerdict::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
+        facts.fn_bounds.push(FnBoundsRecord {
+            fn_va,
+            frame_bytes,
+            buf_slot_off,
+            buf_slot_bytes,
+            guard_arg,
+            guard_kind,
+            guard_lo,
+            guard_hi,
+            sink_kind,
+            verdict,
+        });
+    }
+
+    // Non-canonical: an all-empty trailer must be omitted, not sent as four zeros.
+    if facts.semantics_empty() {
+        return Err(WireError::InvalidField);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -4675,6 +5220,10 @@ mod tests {
                     entry_va: 0x401000,
                     tokens: tokens.clone(),
                 }],
+                fn_imms: Vec::new(),
+                fn_algos: Vec::new(),
+                fn_profiles: Vec::new(),
+                fn_bounds: Vec::new(),
             })),
             WorkerResponse::DecompileResult {
                 entry_va: 0x401000,
@@ -5831,6 +6380,10 @@ mod wave1_symbols_and_batch_tests {
             imps: vec![],
             syms: vec![],
             asm_streams: vec![],
+            fn_imms: Vec::new(),
+            fn_algos: Vec::new(),
+            fn_profiles: Vec::new(),
+            fn_bounds: Vec::new(),
         }
     }
 
@@ -6562,6 +7115,10 @@ mod v2_1a_fn_flags_and_handle_facts_tests {
                 },
             ],
             asm_streams: vec![],
+            fn_imms: Vec::new(),
+            fn_algos: Vec::new(),
+            fn_profiles: Vec::new(),
+            fn_bounds: Vec::new(),
         }
     }
 
@@ -6779,5 +7336,534 @@ mod v2_1a_fn_flags_and_handle_facts_tests {
         hf.imps.clear();
         hf.syms[0].handle.kind = HandleKind::Str;
         assert_eq!(hf.encode_frame().unwrap_err(), WireError::InvalidField);
+    }
+}
+
+#[cfg(test)]
+mod v10_wave2_semantic_facts_tests {
+    //! V10 Wave 2: closed `fn_imm` / `fn_algo` / `fn_profile` / `fn_bounds` records
+    //! carried in the optional trailer of `T0T1Result`.
+
+    use super::*;
+
+    fn roundtrip(msg: &WorkerResponse) -> Vec<u8> {
+        let bytes = msg.encode_frame().unwrap();
+        assert_eq!(
+            &WorkerResponse::decode_frame(&bytes, MAX_FRAME_LEN).unwrap(),
+            msg
+        );
+        for cut in 0..bytes.len() {
+            assert!(
+                WorkerResponse::decode_frame(&bytes[..cut], MAX_FRAME_LEN).is_err(),
+                "truncation at {cut} should fail"
+            );
+        }
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert_eq!(
+            WorkerResponse::decode_frame(&extra, MAX_FRAME_LEN).unwrap_err(),
+            WireError::TrailingBytes
+        );
+        bytes
+    }
+
+    fn body_of(msg: &WorkerResponse) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        msg.encode_body(&mut enc).unwrap();
+        enc.into_bytes()
+    }
+
+    fn frame(body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn decode_body_err(body: &[u8]) -> WireError {
+        WorkerResponse::decode_frame(&frame(body), MAX_FRAME_LEN).unwrap_err()
+    }
+
+    fn msg(f: T0T1Facts) -> WorkerResponse {
+        WorkerResponse::T0T1Result(Box::new(f))
+    }
+
+    fn empty_facts() -> T0T1Facts {
+        T0T1Facts {
+            format: TargetFormatIsa::ElfX86_64,
+            segs: vec![],
+            fns: vec![],
+            calls: vec![],
+            xrefs: vec![],
+            strs: vec![],
+            imps: vec![],
+            syms: vec![],
+            asm_streams: vec![],
+            fn_imms: Vec::new(),
+            fn_algos: Vec::new(),
+            fn_profiles: Vec::new(),
+            fn_bounds: Vec::new(),
+        }
+    }
+
+    fn imm(width: u8) -> FnImmRecord {
+        FnImmRecord {
+            fn_va: 0x1000,
+            insn_va: 0x1004,
+            val: 0x9e37_79b9_7f4a_7c15,
+            width,
+        }
+    }
+
+    fn algo(tag: AlgoTag, hits: u16, total: u16) -> FnAlgoRecord {
+        FnAlgoRecord {
+            fn_va: 0x1000,
+            tag,
+            hits,
+            total,
+        }
+    }
+
+    fn profile(fn_va: u64) -> FnProfileRecord {
+        FnProfileRecord {
+            fn_va,
+            n_loops: 1,
+            n_mul: 2,
+            n_rot: 3,
+            n_xor: 4,
+            n_tbl: 5,
+            n_simd: 6,
+        }
+    }
+
+    fn bounds(guard_arg: u8) -> FnBoundsRecord {
+        FnBoundsRecord {
+            fn_va: 0x2000,
+            frame_bytes: 0x120,
+            buf_slot_off: -0x110,
+            buf_slot_bytes: 0x100,
+            guard_arg,
+            guard_kind: BoundsGuardKind::SignedMaxNoNegCheck,
+            guard_lo: 0,
+            guard_hi: 0x100,
+            sink_kind: BoundsSinkKind::Memcpy,
+            verdict: BoundsVerdict::SignedGuardBypass,
+        }
+    }
+
+    /// Wire sizes of one record of each list.
+    const IMM_LEN: usize = 8 + 8 + 8 + 1;
+    const ALGO_LEN: usize = 8 + 1 + 2 + 2;
+    const PROFILE_LEN: usize = 8 + 6 * 2;
+    const BOUNDS_LEN: usize = 8 + 4 + 4 + 4 + 1 + 1 + 8 + 8 + 1 + 1;
+
+    // ------------------------------------------------------------------ enums
+
+    #[test]
+    fn closed_enum_labels_are_pinned() {
+        let algo_labels: Vec<_> = AlgoTag::ALL.iter().map(|t| t.as_str()).collect();
+        assert_eq!(
+            algo_labels,
+            [
+                "xxhash64",
+                "xxhash32",
+                "murmur3",
+                "siphash",
+                "fnv1a",
+                "splitmix64",
+                "crc32",
+                "crc32c",
+                "adler32",
+                "sha256",
+                "sha1",
+                "sha512",
+                "md5",
+                "blake2",
+                "aes",
+                "chacha",
+                "salsa20",
+                "xtea",
+                "tea",
+                "rc4",
+                "des",
+                "blowfish",
+                "base64",
+                "zlib",
+                "simd-vector",
+                "jump-table",
+                "bitmix-loop",
+            ]
+        );
+        let guard: Vec<_> = BoundsGuardKind::ALL.iter().map(|k| k.as_str()).collect();
+        assert_eq!(
+            guard,
+            [
+                "none",
+                "unsigned-range",
+                "unsigned-max",
+                "signed-max-no-neg-check"
+            ]
+        );
+        let sink: Vec<_> = BoundsSinkKind::ALL.iter().map(|k| k.as_str()).collect();
+        assert_eq!(
+            sink,
+            [
+                "none",
+                "memcpy",
+                "strcpy",
+                "sprintf",
+                "inline-copy",
+                "stack-write"
+            ]
+        );
+        let verdict: Vec<_> = BoundsVerdict::ALL.iter().map(|v| v.as_str()).collect();
+        assert_eq!(
+            verdict,
+            [
+                "unknown",
+                "within-stack-slot",
+                "exceeds-stack-slot",
+                "signed-guard-bypass"
+            ]
+        );
+    }
+
+    #[test]
+    fn closed_enums_are_dense_and_invert() {
+        // `ALL` is in discriminant order, `from_u8` / `from_label` invert `as_u8` /
+        // `as_str`, and the first value past the table is rejected.
+        macro_rules! check {
+            ($ty:ty) => {{
+                for (i, v) in <$ty>::ALL.into_iter().enumerate() {
+                    assert_eq!(usize::from(v.as_u8()), i);
+                    assert_eq!(<$ty>::from_u8(v.as_u8()), Some(v));
+                    assert_eq!(<$ty>::from_label(v.as_str()), Some(v));
+                    let s = v.as_str();
+                    assert!(
+                        !s.is_empty()
+                            && s.bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                        "{s:?}"
+                    );
+                }
+                let n = <$ty>::ALL.len();
+                for b in n..=usize::from(u8::MAX) {
+                    assert_eq!(<$ty>::from_u8(b as u8), None);
+                }
+                assert_eq!(<$ty>::from_label(""), None);
+                assert_eq!(<$ty>::from_label("XXHASH64"), None);
+            }};
+        }
+        check!(AlgoTag);
+        check!(BoundsGuardKind);
+        check!(BoundsSinkKind);
+        check!(BoundsVerdict);
+        assert_eq!(AlgoTag::BitmixLoop.as_u8(), 26);
+        assert_eq!(BoundsSinkKind::StackIndexedWrite.as_u8(), 5);
+    }
+
+    // -------------------------------------------------------------- roundtrip
+
+    #[test]
+    fn semantic_records_roundtrip_with_extreme_values() {
+        let mut f = empty_facts();
+        f.fn_imms = [1u8, 2, 4, 8]
+            .into_iter()
+            .map(|w| FnImmRecord {
+                fn_va: u64::MAX,
+                insn_va: u64::MAX - u64::from(w),
+                val: u64::MAX,
+                width: w,
+            })
+            .collect();
+        f.fn_algos = AlgoTag::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(i, tag)| FnAlgoRecord {
+                fn_va: 0x1000 + i as u64,
+                tag,
+                hits: 1 + i as u16,
+                total: if i % 2 == 0 { u16::MAX } else { 1 + i as u16 },
+            })
+            .collect();
+        f.fn_profiles = vec![
+            profile(0),
+            FnProfileRecord {
+                fn_va: u64::MAX,
+                n_loops: u16::MAX,
+                n_mul: u16::MAX,
+                n_rot: u16::MAX,
+                n_xor: u16::MAX,
+                n_tbl: u16::MAX,
+                n_simd: u16::MAX,
+            },
+        ];
+        let mut bs = Vec::new();
+        for (i, guard_kind) in BoundsGuardKind::ALL.into_iter().enumerate() {
+            for sink_kind in BoundsSinkKind::ALL {
+                for verdict in BoundsVerdict::ALL {
+                    bs.push(FnBoundsRecord {
+                        fn_va: 0x4000 + bs.len() as u64,
+                        frame_bytes: u32::MAX,
+                        buf_slot_off: if i % 2 == 0 { i32::MIN } else { i32::MAX },
+                        buf_slot_bytes: u32::MAX,
+                        guard_arg: (bs.len() % 7) as u8,
+                        guard_kind,
+                        guard_lo: u64::MAX,
+                        guard_hi: 0,
+                        sink_kind,
+                        verdict,
+                    });
+                }
+            }
+        }
+        f.fn_bounds = bs;
+        roundtrip(&msg(f));
+    }
+
+    #[test]
+    fn each_list_alone_roundtrips_with_exact_trailer_size() {
+        let base_len = body_of(&msg(empty_facts())).len();
+        let cases: [(T0T1Facts, usize); 4] = [
+            (
+                T0T1Facts {
+                    fn_imms: vec![imm(4)],
+                    ..empty_facts()
+                },
+                IMM_LEN,
+            ),
+            (
+                T0T1Facts {
+                    fn_algos: vec![algo(AlgoTag::Crc32, 3, 4)],
+                    ..empty_facts()
+                },
+                ALGO_LEN,
+            ),
+            (
+                T0T1Facts {
+                    fn_profiles: vec![profile(0x1000)],
+                    ..empty_facts()
+                },
+                PROFILE_LEN,
+            ),
+            (
+                T0T1Facts {
+                    fn_bounds: vec![bounds(MAX_BOUNDS_GUARD_ARG)],
+                    ..empty_facts()
+                },
+                BOUNDS_LEN,
+            ),
+        ];
+        for (f, rec_len) in cases {
+            let m = msg(f);
+            roundtrip(&m);
+            assert_eq!(body_of(&m).len(), base_len + 4 * 4 + rec_len);
+        }
+    }
+
+    #[test]
+    fn empty_semantics_keep_pre_wave2_bytes_and_one_encoding() {
+        // No trailer: the body still ends with the `asm_streams` count.
+        let body = body_of(&msg(empty_facts()));
+        assert_eq!(
+            body,
+            [2, TargetFormatIsa::ElfX86_64.as_u8()]
+                .iter()
+                .copied()
+                .chain([0u8; 4 * 8])
+                .collect::<Vec<_>>()
+        );
+        roundtrip(&msg(empty_facts()));
+
+        // Four zero counts are a second spelling of "no records": rejected.
+        let mut zeros = body.clone();
+        zeros.extend_from_slice(&[0u8; 16]);
+        assert_eq!(decode_body_err(&zeros), WireError::InvalidField);
+
+        // A partial trailer is a truncated frame.
+        for n in 1..16 {
+            let mut partial = body.clone();
+            partial.extend(std::iter::repeat_n(0u8, n));
+            assert_eq!(decode_body_err(&partial), WireError::UnexpectedEof, "{n}");
+        }
+    }
+
+    // ------------------------------------------------------- encode rejection
+
+    #[test]
+    fn encoder_rejects_invalid_fields() {
+        for width in [0u8, 3, 5, 6, 7, 9, 16, u8::MAX] {
+            let f = T0T1Facts {
+                fn_imms: vec![imm(width)],
+                ..empty_facts()
+            };
+            assert_eq!(
+                msg(f).encode_frame().unwrap_err(),
+                WireError::InvalidField,
+                "width {width}"
+            );
+        }
+        for (hits, total) in [(0u16, 0u16), (0, 5), (6, 5), (u16::MAX, 1)] {
+            let f = T0T1Facts {
+                fn_algos: vec![algo(AlgoTag::Aes, hits, total)],
+                ..empty_facts()
+            };
+            assert_eq!(
+                msg(f).encode_frame().unwrap_err(),
+                WireError::InvalidField,
+                "{hits}/{total}"
+            );
+        }
+        for guard_arg in [MAX_BOUNDS_GUARD_ARG + 1, u8::MAX] {
+            let f = T0T1Facts {
+                fn_bounds: vec![bounds(guard_arg)],
+                ..empty_facts()
+            };
+            assert_eq!(msg(f).encode_frame().unwrap_err(), WireError::InvalidField);
+        }
+    }
+
+    #[test]
+    fn encoder_enforces_caps() {
+        let over = [
+            T0T1Facts {
+                fn_imms: vec![imm(8); MAX_FN_IMMS + 1],
+                ..empty_facts()
+            },
+            T0T1Facts {
+                fn_algos: vec![algo(AlgoTag::Md5, 1, 1); MAX_FN_ALGOS + 1],
+                ..empty_facts()
+            },
+            T0T1Facts {
+                fn_profiles: vec![profile(0); MAX_FNS + 1],
+                ..empty_facts()
+            },
+            T0T1Facts {
+                fn_bounds: vec![bounds(0); MAX_FNS + 1],
+                ..empty_facts()
+            },
+        ];
+        for f in over {
+            assert_eq!(
+                msg(f).encode_frame().unwrap_err(),
+                WireError::SizeLimitExceeded
+            );
+        }
+        // Exactly at the cap still encodes.
+        let at_cap = T0T1Facts {
+            fn_algos: vec![algo(AlgoTag::Md5, 1, 1); MAX_FN_ALGOS],
+            ..empty_facts()
+        };
+        roundtrip_quick(&msg(at_cap));
+    }
+
+    fn roundtrip_quick(m: &WorkerResponse) {
+        let bytes = m.encode_frame().unwrap();
+        assert_eq!(
+            &WorkerResponse::decode_frame(&bytes, MAX_FRAME_LEN).unwrap(),
+            m
+        );
+    }
+
+    // ------------------------------------------------------- decode rejection
+
+    #[test]
+    fn decoder_rejects_forged_imm_width() {
+        let body = body_of(&msg(T0T1Facts {
+            fn_imms: vec![imm(4)],
+            ..empty_facts()
+        }));
+        // Trailer: [1][imm][0][0][0]; `width` is the record's last byte.
+        let width_pos = body.len() - 3 * 4 - 1;
+        assert_eq!(body[width_pos], 4);
+        for w in [0u8, 3, 9, u8::MAX] {
+            let mut b = body.clone();
+            b[width_pos] = w;
+            assert_eq!(decode_body_err(&b), WireError::InvalidField, "width {w}");
+        }
+    }
+
+    #[test]
+    fn decoder_rejects_forged_algo_tag_and_score() {
+        let body = body_of(&msg(T0T1Facts {
+            fn_algos: vec![algo(AlgoTag::Sha256, 3, 4)],
+            ..empty_facts()
+        }));
+        // Trailer: [0][1][algo][0][0].
+        let rec = body.len() - 2 * 4 - ALGO_LEN;
+        assert_eq!(body[rec + 8], AlgoTag::Sha256.as_u8());
+
+        for tag in [AlgoTag::ALL.len() as u8, u8::MAX] {
+            let mut b = body.clone();
+            b[rec + 8] = tag;
+            assert_eq!(decode_body_err(&b), WireError::InvalidEnum, "tag {tag}");
+        }
+        for (hits, total) in [(0u16, 4u16), (5, 4), (1, 0)] {
+            let mut b = body.clone();
+            b[rec + 9..rec + 11].copy_from_slice(&hits.to_le_bytes());
+            b[rec + 11..rec + 13].copy_from_slice(&total.to_le_bytes());
+            assert_eq!(
+                decode_body_err(&b),
+                WireError::InvalidField,
+                "{hits}/{total}"
+            );
+        }
+    }
+
+    #[test]
+    fn decoder_rejects_forged_bounds_fields() {
+        let body = body_of(&msg(T0T1Facts {
+            fn_bounds: vec![bounds(2)],
+            ..empty_facts()
+        }));
+        // Trailer: [0][0][0][1][bounds]; the record ends the body.
+        let rec = body.len() - BOUNDS_LEN;
+        let (arg, guard, sink, verdict) = (rec + 20, rec + 21, rec + 38, rec + 39);
+        assert_eq!(body[arg], 2);
+        assert_eq!(body[guard], BoundsGuardKind::SignedMaxNoNegCheck.as_u8());
+        assert_eq!(body[sink], BoundsSinkKind::Memcpy.as_u8());
+        assert_eq!(body[verdict], BoundsVerdict::SignedGuardBypass.as_u8());
+
+        let forge = |pos: usize, v: u8| {
+            let mut b = body.clone();
+            b[pos] = v;
+            decode_body_err(&b)
+        };
+        assert_eq!(
+            forge(arg, MAX_BOUNDS_GUARD_ARG + 1),
+            WireError::InvalidField
+        );
+        assert_eq!(forge(arg, u8::MAX), WireError::InvalidField);
+        assert_eq!(
+            forge(guard, BoundsGuardKind::ALL.len() as u8),
+            WireError::InvalidEnum
+        );
+        assert_eq!(
+            forge(sink, BoundsSinkKind::ALL.len() as u8),
+            WireError::InvalidEnum
+        );
+        assert_eq!(
+            forge(verdict, BoundsVerdict::ALL.len() as u8),
+            WireError::InvalidEnum
+        );
+    }
+
+    #[test]
+    fn decoder_rejects_counts_past_caps_before_reading_records() {
+        let body = body_of(&msg(T0T1Facts {
+            fn_bounds: vec![bounds(0)],
+            ..empty_facts()
+        }));
+        let trailer = body.len() - BOUNDS_LEN - 4 * 4;
+        let caps = [MAX_FN_IMMS, MAX_FN_ALGOS, MAX_FNS, MAX_FNS];
+        for (i, cap) in caps.into_iter().enumerate() {
+            let at = trailer + 4 * i;
+            let mut b = body.clone();
+            b[at..at + 4].copy_from_slice(&((cap + 1) as u32).to_le_bytes());
+            assert_eq!(
+                decode_body_err(&b),
+                WireError::SizeLimitExceeded,
+                "count field {i}"
+            );
+        }
     }
 }

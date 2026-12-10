@@ -230,6 +230,10 @@ pub fn fallback_facts(bytes: &[u8]) -> SliceFacts {
             entry_va: 0,
             tokens,
         }],
+        fn_imms: Vec::new(),
+        fn_algos: Vec::new(),
+        fn_profiles: Vec::new(),
+        fn_bounds: Vec::new(),
     };
     SliceFacts {
         slice_id: SliceId::Thin,

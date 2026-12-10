@@ -205,6 +205,10 @@ fn t0t1() -> WorkerResponse {
         imps: vec![],
         syms: vec![],
         asm_streams: vec![],
+        fn_imms: Vec::new(),
+        fn_algos: Vec::new(),
+        fn_profiles: Vec::new(),
+        fn_bounds: Vec::new(),
     }))
 }
 

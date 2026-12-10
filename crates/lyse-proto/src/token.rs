@@ -1430,6 +1430,11 @@ pub const SAFE_TOKENS: &[&str] = &[
     "bool",
     "true",
     "false",
+    // Closed rotate intrinsics emitted by native lifters (V10 Wave 2)
+    "rotl32",
+    "rotr32",
+    "rotl64",
+    "rotr64",
 ];
 
 /// Host-owned mnemonic table covering x86-64 and ARM64 Wave 1 disassembly.
@@ -2966,6 +2971,23 @@ mod tests {
         ] {
             let idx = lookup_safe_token(name).unwrap_or_else(|| panic!("missing {name}"));
             assert!(usize::from(idx) >= FROZEN_SAFE_TOKEN_PREFIX_LEN, "{name}");
+            assert!(Token::SafeToken(idx).validate().is_ok());
+        }
+    }
+
+    /// V10 Wave 2: the closed rotate intrinsics are appended after every earlier
+    /// entry, so no previously persisted index moves.
+    #[test]
+    fn v10_rotate_intrinsics_are_appended_last() {
+        let n = SAFE_TOKENS.len();
+        assert_eq!(
+            &SAFE_TOKENS[n - 4..],
+            &["rotl32", "rotr32", "rotl64", "rotr64"]
+        );
+        let false_idx = lookup_safe_token("false").unwrap();
+        for (i, name) in ["rotl32", "rotr32", "rotl64", "rotr64"].iter().enumerate() {
+            let idx = lookup_safe_token(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(usize::from(idx), usize::from(false_idx) + 1 + i);
             assert!(Token::SafeToken(idx).validate().is_ok());
         }
     }

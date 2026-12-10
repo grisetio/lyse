@@ -303,6 +303,10 @@ fn make_native_facts(format: TargetFormatIsa, entry_va: u64, str_seed: &[u8]) ->
             entry_va,
             tokens: sample_asm_tokens(entry_va),
         }],
+        fn_imms: Vec::new(),
+        fn_algos: Vec::new(),
+        fn_profiles: Vec::new(),
+        fn_bounds: Vec::new(),
     }
 }
 
@@ -330,7 +334,7 @@ enum ContainerRoute {
 enum NativeRoute {
     Ok {
         format: TargetFormatIsa,
-        facts: T0T1Facts,
+        facts: Box<T0T1Facts>,
     },
     ScanError(TypedError),
 }
@@ -449,7 +453,7 @@ impl Zone2ATransport for MockMobileZone2A {
             }
             WorkerRequest::AnalyzeT0T1 { .. } => match self.natives.get(&binary_sha256) {
                 Some(NativeRoute::Ok { facts, .. }) => {
-                    Ok(WorkerResponse::T0T1Result(Box::new(facts.clone())))
+                    Ok(WorkerResponse::T0T1Result(facts.clone()))
                 }
                 _ => Ok(WorkerResponse::Error(TypedError::new(
                     ErrorCode::NotFound,
@@ -1258,14 +1262,14 @@ fn apk_with_embedded_native_slices_indexes_primary_and_leaks_zero_canaries() {
         BinarySha256(primary_sha),
         NativeRoute::Ok {
             format: elf_fmt,
-            facts: make_native_facts(elf_fmt, 0x1100, canary.as_bytes()),
+            facts: Box::new(make_native_facts(elf_fmt, 0x1100, canary.as_bytes())),
         },
     );
     mock.natives.insert(
         BinarySha256(secondary_sha),
         NativeRoute::Ok {
             format: elf_fmt,
-            facts: make_native_facts(elf_fmt, 0x2200, b"secondary-string"),
+            facts: Box::new(make_native_facts(elf_fmt, 0x2200, b"secondary-string")),
         },
     );
     let transport = Arc::new(mock);
@@ -1557,7 +1561,11 @@ fn decrypted_ipa_extracts_macho_and_records_apple_facts() {
         BinarySha256(macho_sha),
         NativeRoute::Ok {
             format: TargetFormatIsa::MachoArm64,
-            facts: make_native_facts(TargetFormatIsa::MachoArm64, 0x100004000, canary.as_bytes()),
+            facts: Box::new(make_native_facts(
+                TargetFormatIsa::MachoArm64,
+                0x100004000,
+                canary.as_bytes(),
+            )),
         },
     );
 
@@ -1877,7 +1885,7 @@ fn mobile_zone3_trace_resolves_container_enforces_inv_3_1_and_reverts() {
         BinarySha256(so_sha),
         NativeRoute::Ok {
             format: elf_fmt,
-            facts: make_native_facts(elf_fmt, 0x1100, b"android-fn"),
+            facts: Box::new(make_native_facts(elf_fmt, 0x1100, b"android-fn")),
         },
     );
 
@@ -1926,7 +1934,11 @@ fn mobile_zone3_trace_resolves_container_enforces_inv_3_1_and_reverts() {
         BinarySha256(macho_sha),
         NativeRoute::Ok {
             format: TargetFormatIsa::MachoArm64,
-            facts: make_native_facts(TargetFormatIsa::MachoArm64, 0x1200, b"ios-fn"),
+            facts: Box::new(make_native_facts(
+                TargetFormatIsa::MachoArm64,
+                0x1200,
+                b"ios-fn",
+            )),
         },
     );
 
@@ -2303,7 +2315,11 @@ fn inspect_apk_size_limit_exceeded_falls_back_to_inspect_ipa() {
         BinarySha256(macho_sha),
         NativeRoute::Ok {
             format: TargetFormatIsa::MachoArm64,
-            facts: make_native_facts(TargetFormatIsa::MachoArm64, 0x100004000, b"large-ipa"),
+            facts: Box::new(make_native_facts(
+                TargetFormatIsa::MachoArm64,
+                0x100004000,
+                b"large-ipa",
+            )),
         },
     );
 
@@ -2858,7 +2874,7 @@ fn mobile_zone3_e2e_deferred_so_jdwp_and_full_ipa_bundle() {
         BinarySha256(so_sha),
         NativeRoute::Ok {
             format: elf_fmt,
-            facts: make_native_facts(elf_fmt, 0x1100, b"deferred-jni-fn"),
+            facts: Box::new(make_native_facts(elf_fmt, 0x1100, b"deferred-jni-fn")),
         },
     );
 
@@ -2907,7 +2923,11 @@ fn mobile_zone3_e2e_deferred_so_jdwp_and_full_ipa_bundle() {
         BinarySha256(macho_sha),
         NativeRoute::Ok {
             format: TargetFormatIsa::MachoArm64,
-            facts: make_native_facts(TargetFormatIsa::MachoArm64, 0x1200, b"bundle-demo-fn"),
+            facts: Box::new(make_native_facts(
+                TargetFormatIsa::MachoArm64,
+                0x1200,
+                b"bundle-demo-fn",
+            )),
         },
     );
 

@@ -189,6 +189,10 @@ fn facts(format: TargetFormatIsa, n_app: usize) -> T0T1Facts {
         imps: Vec::new(),
         syms: Vec::new(),
         asm_streams,
+        fn_imms: Vec::new(),
+        fn_algos: Vec::new(),
+        fn_profiles: Vec::new(),
+        fn_bounds: Vec::new(),
     }
 }
 

@@ -19,7 +19,8 @@ use crate::bail;
 use crate::util::Result;
 
 /// `facts.db` DDL. Columns and indexes follow `tests/perf/queries.sql` and the
-/// reference snapshot of `scripts/perf-gate.py`.
+/// reference snapshot of `scripts/perf-gate.py`. The V10 Wave 2 `fn_imm`, `fn_algo`,
+/// `fn_profile`, and `fn_bounds` tables are byte-identical to `lyse-daemon`'s DDL.
 pub const FACTS_DDL: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value) WITHOUT ROWID;
 CREATE TABLE seg(va INTEGER PRIMARY KEY, size INTEGER, file_off INTEGER, file_size INTEGER,
@@ -44,6 +45,47 @@ CREATE TABLE sym(handle TEXT PRIMARY KEY, va INTEGER, file_off INTEGER, byte_len
 CREATE INDEX sym_va ON sym(va);
 CREATE TABLE type(id INTEGER PRIMARY KEY, kind TEXT, size INTEGER, name TEXT);
 CREATE INDEX type_name ON type(name);
+
+CREATE TABLE IF NOT EXISTS fn_imm (
+    fn_va INTEGER NOT NULL,
+    insn_va INTEGER NOT NULL,
+    val INTEGER NOT NULL,
+    width INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fn_imm_val ON fn_imm(val, fn_va);
+CREATE INDEX IF NOT EXISTS idx_fn_imm_fn ON fn_imm(fn_va, insn_va);
+
+CREATE TABLE IF NOT EXISTS fn_algo (
+    fn_va INTEGER NOT NULL,
+    tag TEXT NOT NULL,
+    hits INTEGER NOT NULL,
+    total INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fn_algo_tag ON fn_algo(tag, fn_va);
+CREATE INDEX IF NOT EXISTS idx_fn_algo_fn ON fn_algo(fn_va);
+
+CREATE TABLE IF NOT EXISTS fn_profile (
+    fn_va INTEGER PRIMARY KEY,
+    n_loops INTEGER NOT NULL,
+    n_mul INTEGER NOT NULL,
+    n_rot INTEGER NOT NULL,
+    n_xor INTEGER NOT NULL,
+    n_tbl INTEGER NOT NULL,
+    n_simd INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fn_bounds (
+    fn_va INTEGER PRIMARY KEY,
+    frame_bytes INTEGER NOT NULL,
+    buf_slot_off INTEGER NOT NULL,
+    buf_slot_bytes INTEGER NOT NULL,
+    guard_arg INTEGER NOT NULL,
+    guard_kind TEXT NOT NULL,
+    guard_lo INTEGER NOT NULL,
+    guard_hi INTEGER NOT NULL,
+    sink_kind TEXT NOT NULL,
+    verdict TEXT NOT NULL
+);
 ";
 
 /// `claims.db` snapshot DDL readable by both `tests/perf/queries.sql`
