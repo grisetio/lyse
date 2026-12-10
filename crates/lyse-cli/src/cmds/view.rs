@@ -874,7 +874,6 @@ fn view_functions(
             if opts.ctx
                 && !opts.rodata
                 && !opts.outline
-                && kinds.contains(&FnRenderKind::C)
                 && !ctx.data_refs.is_empty()
                 && let Some(line) = inline_rodata
                     .get_or_insert_with(|| rodata::InlineRodataResolver::load(env, &snap))
