@@ -29,11 +29,11 @@ use lyse_proto::id::{
 use lyse_proto::manifest::{FnRenderKind, RenderEngine};
 use lyse_proto::scm::recv_with_fd;
 use lyse_proto::wire::{
-    ContainerKind, DaemonRequest, DaemonResponse, ErrorCode, MAX_FRAME_LEN, MAX_SLICE_CHUNK_BYTES,
-    MobileContainerFacts, RunTraceResponse, SliceRecord, SubmitClaimRequest, TraceBackendKind,
-    TransferClaimsDaemonResponse, TransferClaimsRequest, TransferFnEntry, TrustRequest,
-    TrustResponse, TypedError, WireCodec, WorkerRequest, WorkerResponse, Zone3TraceRequest,
-    read_frame, write_frame,
+    ContainerKind, DaemonRequest, DaemonResponse, ErrorCode, EvalFnRequest, MAX_FRAME_LEN,
+    MAX_SLICE_CHUNK_BYTES, MobileContainerFacts, RunTraceResponse, SliceRecord,
+    SolveTransformRequest, SubmitClaimRequest, TraceBackendKind, TransferClaimsDaemonResponse,
+    TransferClaimsRequest, TransferFnEntry, TrustRequest, TrustResponse, TypedError, WireCodec,
+    WorkerRequest, WorkerResponse, Zone3TraceRequest, read_frame, write_frame,
 };
 
 use lyse_vmm::zone3::Zone3Refusal;
@@ -73,6 +73,10 @@ pub struct DaemonConfig {
     /// application functions, run only while no foreground job is queued or running.
     /// Default `false`, so a cold `lyse view` miss stays a miss.
     pub bg_t2: bool,
+    /// Concrete `w-sleigh` micro-emulation (`EvalFn`, §8.1 `eval-fn`): `lysed --enable-eval`
+    /// or `LYSE_ENABLE_EVAL=1`. Default `false`, so a strict static-only daemon answers
+    /// every `EvalFn` `unsupported`. `SolveTransform` never needs it.
+    pub enable_eval: bool,
 }
 
 /// Functions per background T2 warm-up job.
@@ -111,6 +115,7 @@ impl DaemonConfig {
             claims_sync_timeout: Duration::from_secs(5),
             zone3: None,
             bg_t2: false,
+            enable_eval: false,
         }
     }
 
@@ -472,6 +477,13 @@ impl LyseDaemon {
         let caps = match current_host_os_isa() {
             Some(host) if host_has_proven_tier(&caps, host) => zone3.augment_caps(&caps, host),
             _ => caps,
+        };
+        // Zone 2A `w-sleigh`: `solve-transform` on every proven native row when the worker
+        // is provisioned, and `eval-fn` only with `--enable-eval` as well.
+        let caps = if transport.sleigh_provisioned() {
+            caps.with_sleigh(config.enable_eval)
+        } else {
+            caps
         };
         publish_caps_tsv(&config.state_dir, &caps)?;
 
@@ -1015,6 +1027,137 @@ fn run_transfer_claims_request(
     TransferClaimsDaemonResponse::TransferCompleted(resp)
 }
 
+/// `lysed` error details for `SolveTransform` and `EvalFn`.
+mod sleigh_detail {
+    /// The request failed its closed-schema validation.
+    pub const INVALID: u64 = 400;
+    /// No workspace for `slice_sha256`.
+    pub const NO_WORKSPACE: u64 = 401;
+    /// The workspace has no recorded target format.
+    pub const NO_FORMAT: u64 = 402;
+    /// The workspace identity could not be read.
+    pub const IDENTITY: u64 = 403;
+    /// `w-sleigh` answered with a result that does not answer the request.
+    pub const MISMATCH: u64 = 404;
+    /// Zone 2A answered with another response kind.
+    pub const KIND: u64 = 405;
+}
+
+/// Resolve the Zone 2A session of a `w-sleigh` request for `slice_sha256`: enforce `op`'s
+/// capability cell for the workspace's target (`INV-TIER-1`, `INV-OUT-3`) and return the
+/// workspace's `binary_sha256`. Creates no job row and never starts a worker on refusal.
+fn sleigh_session(
+    shared: &SharedState,
+    op: Operation,
+    slice_sha256: SliceSha256,
+) -> Result<BinarySha256, DaemonResponse> {
+    if !shared.workspace_exists_on_disk(slice_sha256) {
+        // Without the operation anywhere the answer is `unsupported`, whatever the slice.
+        return Err(match shared.check_capability(op, None) {
+            Err(reasons) => DaemonResponse::Unsupported { reasons },
+            Ok(()) => DaemonResponse::Error(TypedError::new(
+                ErrorCode::NotFound,
+                sleigh_detail::NO_WORKSPACE,
+            )),
+        });
+    }
+    let Some(target) = shared.workspace_target_format(slice_sha256) else {
+        return Err(DaemonResponse::Error(TypedError::new(
+            ErrorCode::NotFound,
+            sleigh_detail::NO_FORMAT,
+        )));
+    };
+    if let Err(reasons) = shared.check_capability(op, Some(target)) {
+        return Err(DaemonResponse::Unsupported { reasons });
+    }
+    let identity = || TypedError::new(ErrorCode::Internal, sleigh_detail::IDENTITY);
+    let ws_arc = shared
+        .get_or_open_workspace(slice_sha256)
+        .map_err(DaemonResponse::Error)?;
+    let ws = ws_arc
+        .lock()
+        .map_err(|_| DaemonResponse::Error(identity()))?;
+    let binary = ws
+        .binary_sha256()
+        .map_err(|_| DaemonResponse::Error(identity()))?
+        .unwrap_or(BinarySha256(*slice_sha256.as_sha256()));
+    Ok(binary)
+}
+
+/// One `w-sleigh` round trip on the slice's Zone 2A session (`INV-2A-1`). The RPC is
+/// bounded by the transport's per-request timeout; the request's own budgets
+/// (`timeout_ms`, `max_insns`) are capped by its closed schema.
+fn sleigh_round_trip(
+    shared: &SharedState,
+    op: Operation,
+    slice_sha256: SliceSha256,
+    req: WorkerRequest,
+) -> Result<WorkerResponse, DaemonResponse> {
+    let binary = sleigh_session(shared, op, slice_sha256)?;
+    let sample_path = shared.samples.binary_path(&binary);
+    match shared.transport.send_request(binary, &sample_path, &req) {
+        Ok(WorkerResponse::Error(e)) | Err(e) => Err(DaemonResponse::Error(e)),
+        Ok(resp) => Ok(resp),
+    }
+}
+
+/// Handle `DaemonRequest::SolveTransform` (§8.1 `solve-transform`): a pure-static solve
+/// on `w-sleigh`, answered on the connection thread without a job row.
+fn run_solve_transform(shared: &SharedState, req: &SolveTransformRequest) -> DaemonResponse {
+    if req.validate().is_err() {
+        return DaemonResponse::Error(TypedError::new(
+            ErrorCode::InvalidRequest,
+            sleigh_detail::INVALID,
+        ));
+    }
+    let worker_req = WorkerRequest::SolveTransform(req.clone());
+    match sleigh_round_trip(
+        shared,
+        Operation::SolveTransform,
+        req.slice_sha256,
+        worker_req,
+    ) {
+        // Zone 2A is not trusted to answer the request it was sent.
+        Ok(WorkerResponse::SolveTransform(res)) if res.answers(req) => {
+            DaemonResponse::SolveTransform(res)
+        }
+        Ok(WorkerResponse::SolveTransform(_)) => DaemonResponse::Error(TypedError::new(
+            ErrorCode::WorkerFailed,
+            sleigh_detail::MISMATCH,
+        )),
+        Ok(_) => DaemonResponse::Error(TypedError::new(
+            ErrorCode::WorkerFailed,
+            sleigh_detail::KIND,
+        )),
+        Err(resp) => resp,
+    }
+}
+
+/// Handle `DaemonRequest::EvalFn` (§8.1 `eval-fn`): concrete micro-emulation on
+/// `w-sleigh`, only when `lysed` runs with `--enable-eval` (the `eval-fn` cells are
+/// `unsupported` otherwise). Answered on the connection thread without a job row.
+fn run_eval_fn(shared: &SharedState, req: &EvalFnRequest) -> DaemonResponse {
+    if req.validate().is_err() {
+        return DaemonResponse::Error(TypedError::new(
+            ErrorCode::InvalidRequest,
+            sleigh_detail::INVALID,
+        ));
+    }
+    let worker_req = WorkerRequest::EvalFn(req.clone());
+    match sleigh_round_trip(shared, Operation::EvalFn, req.slice_sha256, worker_req) {
+        Ok(WorkerResponse::EvalFn(res)) if res.answers(req) => DaemonResponse::EvalFn(res),
+        Ok(WorkerResponse::EvalFn(_)) => DaemonResponse::Error(TypedError::new(
+            ErrorCode::WorkerFailed,
+            sleigh_detail::MISMATCH,
+        )),
+        Ok(_) => DaemonResponse::Error(TypedError::new(
+            ErrorCode::WorkerFailed,
+            sleigh_detail::KIND,
+        )),
+        Err(resp) => resp,
+    }
+}
+
 fn dispatch_request(
     shared: &SharedState,
     req: DaemonRequest,
@@ -1043,6 +1186,10 @@ fn dispatch_request(
         }
 
         DaemonRequest::JobStatus { job_id } => job_status_response(shared, job_id),
+
+        DaemonRequest::SolveTransform(req) => run_solve_transform(shared, &req),
+
+        DaemonRequest::EvalFn(req) => run_eval_fn(shared, &req),
 
         DaemonRequest::WaitJob {
             job_id,
@@ -2756,9 +2903,9 @@ mod run_trace_tests {
         }
     }
 
-    struct Tmp(PathBuf);
+    pub(super) struct Tmp(pub(super) PathBuf);
     impl Tmp {
-        fn new(tag: &str) -> Self {
+        pub(super) fn new(tag: &str) -> Self {
             let p = PathBuf::from(format!("/tmp/ldr-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&p);
             fs::create_dir_all(&p).unwrap();
@@ -2771,7 +2918,7 @@ mod run_trace_tests {
         }
     }
 
-    fn host_elf() -> TargetFormatIsa {
+    pub(super) fn host_elf() -> TargetFormatIsa {
         match GuestArch::host().unwrap() {
             GuestArch::Aarch64 => TargetFormatIsa::ElfAarch64,
             GuestArch::X86_64 => TargetFormatIsa::ElfX86_64,
@@ -2779,7 +2926,7 @@ mod run_trace_tests {
     }
 
     /// Publish a one-segment ELF workspace and its immutable sample copy.
-    fn make_workspace(state: &Path) -> SliceSha256 {
+    pub(super) fn make_workspace(state: &Path) -> SliceSha256 {
         let bytes = b"\x7fELF lyse zone3 daemon test sample";
         let slice = SliceSha256::digest(bytes);
         fs::create_dir_all(state.join("samples")).unwrap();
@@ -2843,13 +2990,13 @@ mod run_trace_tests {
         read_frame(&mut s, MAX_FRAME_LEN).unwrap()
     }
 
-    fn send_generic(sock: &Path, req: &DaemonRequest) -> DaemonResponse {
+    pub(super) fn send_generic(sock: &Path, req: &DaemonRequest) -> DaemonResponse {
         let mut s = UnixStream::connect(sock).unwrap();
         write_frame(&mut s, req).unwrap();
         read_frame(&mut s, MAX_FRAME_LEN).unwrap()
     }
 
-    fn job_rows(state: &Path) -> i64 {
+    pub(super) fn job_rows(state: &Path) -> i64 {
         let conn = rusqlite::Connection::open(state.join("daemon/jobs.db")).unwrap();
         conn.query_row("SELECT COUNT(*) FROM job", [], |r| r.get(0))
             .unwrap()
@@ -3115,5 +3262,281 @@ mod run_trace_tests {
         assert_eq!(forwarded.dst_fns[0].fn_content_hash, h_shared);
 
         daemon.stop();
+    }
+}
+
+#[cfg(test)]
+mod sleigh_dispatch_tests {
+    use super::run_trace_tests::{Tmp, host_elf, job_rows, make_workspace, send_generic};
+    use super::*;
+    use lyse_proto::attest::IsolationTier;
+    use lyse_proto::wire::{
+        EvalArg, EvalFnResult, EvalMode, EvalStatus, SolveGoal, SolveInputSpec, SolveMode,
+        SolveStatus, SolveTransformResult, SolveUnknownReason, SolvedArg,
+    };
+
+    /// A Zone 2A transport that records every request and answers with `reply`.
+    struct SleighZone2A {
+        provisioned: bool,
+        reply: Mutex<Option<WorkerResponse>>,
+        seen: Mutex<Vec<(BinarySha256, WorkerRequest)>>,
+    }
+
+    impl SleighZone2A {
+        fn new(provisioned: bool) -> Arc<Self> {
+            Arc::new(Self {
+                provisioned,
+                reply: Mutex::new(None),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn answer(&self, resp: WorkerResponse) {
+            *self.reply.lock().unwrap() = Some(resp);
+        }
+
+        fn calls(&self) -> usize {
+            self.seen.lock().unwrap().len()
+        }
+    }
+
+    impl Zone2ATransport for SleighZone2A {
+        fn isolation_tier(&self) -> IsolationTier {
+            IsolationTier::MicrovmStrict
+        }
+        fn prove_capabilities(&self) -> CapabilityMatrix {
+            CapabilityMatrix::wave1_default()
+        }
+        fn sleigh_provisioned(&self) -> bool {
+            self.provisioned
+        }
+        fn send_request(
+            &self,
+            b: BinarySha256,
+            _p: &Path,
+            r: &WorkerRequest,
+        ) -> Result<WorkerResponse, TypedError> {
+            self.seen.lock().unwrap().push((b, r.clone()));
+            self.reply
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or(TypedError::new(ErrorCode::WorkerFailed, 0))
+        }
+    }
+
+    fn solve_req(slice: SliceSha256) -> SolveTransformRequest {
+        SolveTransformRequest {
+            slice_sha256: slice,
+            entry_va: 0x1100,
+            mode: SolveMode::Invert,
+            inputs: vec![SolveInputSpec::SymBuf { arg_idx: 0, len: 4 }],
+            goal: SolveGoal::RetEq(0),
+            max_steps: 10_000,
+            timeout_ms: 1_000,
+        }
+    }
+
+    fn sat(bytes: &[u8]) -> SolveTransformResult {
+        SolveTransformResult {
+            status: SolveStatus::Sat,
+            unknown_reason: SolveUnknownReason::None,
+            stages: Vec::new(),
+            solutions: vec![SolvedArg {
+                arg_idx: 0,
+                bytes: bytes.to_vec(),
+            }],
+            verified_forward: true,
+            insns_lifted: 12,
+            stages_inverted: 0,
+            elapsed_ms: 1,
+        }
+    }
+
+    fn eval_req(slice: SliceSha256) -> EvalFnRequest {
+        EvalFnRequest {
+            slice_sha256: slice,
+            entry_va: 0x1100,
+            mode: EvalMode::Call,
+            args: vec![EvalArg::Buf(vec![0; 4]), EvalArg::U64(4)],
+            taps: Vec::new(),
+            captures: Vec::new(),
+            max_insns: 10_000,
+        }
+    }
+
+    fn eval_ok() -> EvalFnResult {
+        EvalFnResult {
+            status: EvalStatus::Ok,
+            detail_va: 0,
+            ret: 7,
+            insns: 42,
+            out_bufs: vec![(0, vec![1, 2, 3, 4])],
+            mem_diffs: Vec::new(),
+            tap_hits: Vec::new(),
+            probe: None,
+        }
+    }
+
+    fn start(state: &Path, z: &Arc<SleighZone2A>, enable_eval: bool) -> LyseDaemon {
+        let mut cfg = DaemonConfig::new(state.to_path_buf());
+        cfg.enable_background_t3 = false;
+        cfg.enable_eval = enable_eval;
+        LyseDaemon::start(cfg, Arc::clone(z) as Arc<dyn Zone2ATransport>).unwrap()
+    }
+
+    fn published_cell(state: &Path, op: Operation) -> SupportLevel {
+        let caps =
+            CapabilityMatrix::from_tsv(&fs::read_to_string(state.join("pub/caps.tsv")).unwrap())
+                .unwrap();
+        let host = current_host_os_isa().unwrap();
+        caps.lookup(CapabilityKey {
+            host,
+            guest: host.default_guest(),
+            target: host_elf(),
+            op,
+        })
+        .level
+    }
+
+    fn unsupported() -> DaemonResponse {
+        DaemonResponse::Unsupported {
+            reasons: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn without_w_sleigh_both_operations_are_unsupported_and_start_nothing() {
+        let tmp = Tmp::new("sleigh-none");
+        let state = tmp.0.as_path();
+        let slice = make_workspace(state);
+        let z = SleighZone2A::new(false);
+        // Even `--enable-eval` cannot enable `eval-fn` without the worker.
+        let daemon = start(state, &z, true);
+        let wave1 = CapabilityMatrix::wave1_default().to_tsv();
+        assert_eq!(
+            fs::read_to_string(state.join("pub/caps.tsv")).unwrap(),
+            wave1,
+            "caps.tsv is unchanged without w-sleigh"
+        );
+        for s in [slice, SliceSha256::digest(b"missing")] {
+            let sock = daemon.sock_path();
+            let solve = send_generic(sock, &DaemonRequest::SolveTransform(solve_req(s)));
+            assert_eq!(solve, unsupported());
+            let eval = send_generic(sock, &DaemonRequest::EvalFn(eval_req(s)));
+            assert_eq!(eval, unsupported());
+        }
+        assert_eq!(z.calls(), 0);
+        daemon.stop();
+        assert_eq!(job_rows(state), 0);
+    }
+
+    #[test]
+    fn strict_static_mode_solves_but_never_evaluates() {
+        let tmp = Tmp::new("sleigh-static");
+        let state = tmp.0.as_path();
+        let slice = make_workspace(state);
+        let z = SleighZone2A::new(true);
+        let daemon = start(state, &z, false);
+        assert_eq!(
+            published_cell(state, Operation::SolveTransform),
+            SupportLevel::Supported
+        );
+        assert_eq!(
+            published_cell(state, Operation::EvalFn),
+            SupportLevel::Unsupported
+        );
+        let sock = daemon.sock_path();
+
+        z.answer(WorkerResponse::SolveTransform(Box::new(sat(b"KEY!"))));
+        let resp = send_generic(sock, &DaemonRequest::SolveTransform(solve_req(slice)));
+        assert_eq!(resp, DaemonResponse::SolveTransform(Box::new(sat(b"KEY!"))));
+        {
+            let seen = z.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            // The slice's own Zone 2A session (INV-2A-1) gets the request unchanged.
+            assert_eq!(seen[0].0, BinarySha256(*slice.as_sha256()));
+            assert_eq!(seen[0].1, WorkerRequest::SolveTransform(solve_req(slice)));
+        }
+
+        // `eval-fn` is refused before Zone 2A is reached.
+        let eval = send_generic(sock, &DaemonRequest::EvalFn(eval_req(slice)));
+        assert_eq!(eval, unsupported());
+        assert_eq!(z.calls(), 1);
+
+        // A result that does not answer the request never reaches the client.
+        z.answer(WorkerResponse::SolveTransform(Box::new(sat(b"TOO-LONG"))));
+        let resp = send_generic(sock, &DaemonRequest::SolveTransform(solve_req(slice)));
+        assert_eq!(
+            resp,
+            DaemonResponse::Error(TypedError::new(
+                ErrorCode::WorkerFailed,
+                sleigh_detail::MISMATCH
+            ))
+        );
+        z.answer(WorkerResponse::EvalFn(Box::new(eval_ok())));
+        let resp = send_generic(sock, &DaemonRequest::SolveTransform(solve_req(slice)));
+        assert_eq!(
+            resp,
+            DaemonResponse::Error(TypedError::new(
+                ErrorCode::WorkerFailed,
+                sleigh_detail::KIND
+            ))
+        );
+        // A typed Zone 2A error passes through.
+        let typed = TypedError::new(ErrorCode::Unsupported, 11);
+        z.answer(WorkerResponse::Error(typed));
+        let resp = send_generic(sock, &DaemonRequest::SolveTransform(solve_req(slice)));
+        assert_eq!(resp, DaemonResponse::Error(typed));
+
+        // An unknown workspace is `not found`; nothing is sent.
+        let before = z.calls();
+        let missing = SliceSha256::digest(b"missing");
+        let resp = send_generic(sock, &DaemonRequest::SolveTransform(solve_req(missing)));
+        assert_eq!(
+            resp,
+            DaemonResponse::Error(TypedError::new(
+                ErrorCode::NotFound,
+                sleigh_detail::NO_WORKSPACE
+            ))
+        );
+        assert_eq!(z.calls(), before);
+        daemon.stop();
+        assert_eq!(job_rows(state), 0, "solver queries never touch jobs.db");
+    }
+
+    #[test]
+    fn enable_eval_runs_eval_fn_on_zone_2a() {
+        let tmp = Tmp::new("sleigh-eval");
+        let state = tmp.0.as_path();
+        let slice = make_workspace(state);
+        let z = SleighZone2A::new(true);
+        let daemon = start(state, &z, true);
+        assert_eq!(
+            published_cell(state, Operation::EvalFn),
+            SupportLevel::Supported
+        );
+        let sock = daemon.sock_path();
+        z.answer(WorkerResponse::EvalFn(Box::new(eval_ok())));
+        let resp = send_generic(sock, &DaemonRequest::EvalFn(eval_req(slice)));
+        assert_eq!(resp, DaemonResponse::EvalFn(Box::new(eval_ok())));
+        assert_eq!(
+            z.seen.lock().unwrap()[0].1,
+            WorkerRequest::EvalFn(eval_req(slice))
+        );
+        // An output buffer for a non-buffer argument does not answer the request.
+        let mut bad = eval_ok();
+        bad.out_bufs[0].0 = 1;
+        z.answer(WorkerResponse::EvalFn(Box::new(bad)));
+        let resp = send_generic(sock, &DaemonRequest::EvalFn(eval_req(slice)));
+        assert_eq!(
+            resp,
+            DaemonResponse::Error(TypedError::new(
+                ErrorCode::WorkerFailed,
+                sleigh_detail::MISMATCH
+            ))
+        );
+        daemon.stop();
+        assert_eq!(job_rows(state), 0);
     }
 }

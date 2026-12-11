@@ -30,6 +30,19 @@ use crate::id::{
 use crate::manifest::{FnRenderKind, RenderEngine};
 use crate::token::{DiagCode, Keyword, Layout, Operator, Punct, Radix, Token, safe_token_name};
 
+mod sleigh;
+
+pub use sleigh::{
+    EvalArg, EvalCaptureRange, EvalFnRequest, EvalFnResult, EvalMemDiff, EvalMode,
+    EvalProbeSummary, EvalStatus, EvalTap, EvalTapHit, MAX_CALL_ARGS, MAX_EVAL_ARGS,
+    MAX_EVAL_BUF_BYTES, MAX_EVAL_CAPTURE_BYTES, MAX_EVAL_CAPTURES, MAX_EVAL_INSNS,
+    MAX_EVAL_MEM_DIFFS, MAX_EVAL_OUT_BUFS, MAX_EVAL_PROBE_BYTES, MAX_EVAL_TAP_BYTES,
+    MAX_EVAL_TAP_HITS, MAX_EVAL_TAPS, MAX_SOLVE_BUF_BYTES, MAX_SOLVE_INPUTS, MAX_SOLVE_SOLUTIONS,
+    MAX_SOLVE_STAGES, MAX_SOLVE_TIMEOUT_MS, SolveGoal, SolveInputSpec, SolveMode, SolveStatus,
+    SolveTransformRequest, SolveTransformResult, SolveUnknownReason, SolvedArg, StageKind,
+    TransformStage,
+};
+
 /// Default hard outer frame cap (16 MiB).
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const MAX_SLICES_PER_BINARY: usize = 32;
@@ -1072,6 +1085,14 @@ pub enum DaemonRequest {
         wait: bool,
         timeout_secs: u32,
     },
+    /// Pure-static `w-sleigh` transform solve (§8.1 `solve-transform`). Answered
+    /// synchronously, without a job row, by [`DaemonResponse::SolveTransform`],
+    /// `Unsupported`, or `Error`. Tag 13.
+    SolveTransform(SolveTransformRequest),
+    /// Zone 2A `w-sleigh` micro-emulation (§8.1 `eval-fn`, off unless `lysed --enable-eval`).
+    /// Answered synchronously, without a job row, by [`DaemonResponse::EvalFn`],
+    /// `Unsupported`, or `Error`. Tag 14.
+    EvalFn(EvalFnRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1091,6 +1112,11 @@ pub enum DaemonResponse {
         reasons: Vec<DegradedReason>,
     },
     Error(TypedError),
+    /// Reply to [`DaemonRequest::SolveTransform`]. Tag 7 (5 and 6 belong to
+    /// [`RunTraceResponse`] and [`TransferClaimsDaemonResponse`]).
+    SolveTransform(Box<SolveTransformResult>),
+    /// Reply to [`DaemonRequest::EvalFn`]. Tag 8.
+    EvalFn(Box<EvalFnResult>),
 }
 
 // ===========================================================================
@@ -1262,6 +1288,11 @@ pub enum WorkerRequest {
         slice_sha256: SliceSha256,
         entry_vas: Vec<u64>,
     },
+    /// Zone 2A `w-sleigh` static transform solve. Answered with
+    /// [`WorkerResponse::SolveTransform`]. Tag 11.
+    SolveTransform(SolveTransformRequest),
+    /// Zone 2A `w-sleigh` micro-emulation. Answered with [`WorkerResponse::EvalFn`]. Tag 12.
+    EvalFn(EvalFnRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1294,6 +1325,10 @@ pub enum WorkerResponse {
         engine: RenderEngine,
         results: Vec<DecompileBatchEntry>,
     },
+    /// Reply to [`WorkerRequest::SolveTransform`]. Tag 11.
+    SolveTransform(Box<SolveTransformResult>),
+    /// Reply to [`WorkerRequest::EvalFn`]. Tag 12.
+    EvalFn(Box<EvalFnResult>),
 }
 
 /// Check that `vas` is non-empty, within `MAX_T2_BATCH_VAS`, and free of duplicates.
@@ -2242,6 +2277,14 @@ impl WireCodec for DaemonRequest {
                 enc.put_bool(*wait);
                 enc.put_u32(*timeout_secs);
             }
+            Self::SolveTransform(req) => {
+                enc.put_u8(13);
+                sleigh::put_solve_transform_request(enc, req)?;
+            }
+            Self::EvalFn(req) => {
+                enc.put_u8(14);
+                sleigh::put_eval_fn_request(enc, req)?;
+            }
         }
         Ok(())
     }
@@ -2304,6 +2347,10 @@ impl WireCodec for DaemonRequest {
                 wait: dec.bool()?,
                 timeout_secs: dec.u32()?,
             }),
+            13 => Ok(Self::SolveTransform(sleigh::get_solve_transform_request(
+                dec,
+            )?)),
+            14 => Ok(Self::EvalFn(sleigh::get_eval_fn_request(dec)?)),
             t => Err(WireError::UnknownTag(t)),
         }
     }
@@ -2357,6 +2404,14 @@ impl WireCodec for DaemonResponse {
                 enc.put_u8(4);
                 enc.put_typed_error(*err);
             }
+            Self::SolveTransform(res) => {
+                enc.put_u8(7);
+                sleigh::put_solve_transform_result(enc, res)?;
+            }
+            Self::EvalFn(res) => {
+                enc.put_u8(8);
+                sleigh::put_eval_fn_result(enc, res)?;
+            }
         }
         Ok(())
     }
@@ -2397,6 +2452,10 @@ impl WireCodec for DaemonResponse {
                 Ok(Self::Unsupported { reasons })
             }
             4 => Ok(Self::Error(dec.typed_error()?)),
+            7 => Ok(Self::SolveTransform(Box::new(
+                sleigh::get_solve_transform_result(dec)?,
+            ))),
+            8 => Ok(Self::EvalFn(Box::new(sleigh::get_eval_fn_result(dec)?))),
             t => Err(WireError::UnknownTag(t)),
         }
     }
@@ -2838,6 +2897,14 @@ impl WireCodec for WorkerRequest {
                     enc.put_u64(va);
                 }
             }
+            Self::SolveTransform(req) => {
+                enc.put_u8(11);
+                sleigh::put_solve_transform_request(enc, req)?;
+            }
+            Self::EvalFn(req) => {
+                enc.put_u8(12);
+                sleigh::put_eval_fn_request(enc, req)?;
+            }
         }
         Ok(())
     }
@@ -2926,6 +2993,10 @@ impl WireCodec for WorkerRequest {
                     entry_vas,
                 })
             }
+            11 => Ok(Self::SolveTransform(sleigh::get_solve_transform_request(
+                dec,
+            )?)),
+            12 => Ok(Self::EvalFn(sleigh::get_eval_fn_request(dec)?)),
             t => Err(WireError::UnknownTag(t)),
         }
     }
@@ -3146,6 +3217,14 @@ impl WireCodec for WorkerResponse {
                         enc.put_u16(d.as_u16());
                     }
                 }
+            }
+            Self::SolveTransform(res) => {
+                enc.put_u8(11);
+                sleigh::put_solve_transform_result(enc, res)?;
+            }
+            Self::EvalFn(res) => {
+                enc.put_u8(12);
+                sleigh::put_eval_fn_result(enc, res)?;
             }
         }
         Ok(())
@@ -3464,6 +3543,10 @@ impl WireCodec for WorkerResponse {
                 validate_batch_vas(results.iter().map(|r| r.entry_va))?;
                 Ok(Self::DecompileBatchResult { engine, results })
             }
+            11 => Ok(Self::SolveTransform(Box::new(
+                sleigh::get_solve_transform_result(dec)?,
+            ))),
+            12 => Ok(Self::EvalFn(Box::new(sleigh::get_eval_fn_result(dec)?))),
             t => Err(WireError::UnknownTag(t)),
         }
     }
@@ -3982,9 +4065,10 @@ impl From<DaemonResponse> for RunTraceResponse {
         match resp {
             DaemonResponse::Unsupported { reasons } => Self::Unsupported { reasons },
             DaemonResponse::Error(e) => Self::Error(e),
-            DaemonResponse::JobAccepted { .. } | DaemonResponse::JobStatus { .. } => {
-                Self::Error(TypedError::new(ErrorCode::Internal, 0))
-            }
+            DaemonResponse::JobAccepted { .. }
+            | DaemonResponse::JobStatus { .. }
+            | DaemonResponse::SolveTransform(_)
+            | DaemonResponse::EvalFn(_) => Self::Error(TypedError::new(ErrorCode::Internal, 0)),
         }
     }
 }
@@ -4617,9 +4701,10 @@ impl From<DaemonResponse> for TransferClaimsDaemonResponse {
         match resp {
             DaemonResponse::Unsupported { reasons } => Self::Unsupported { reasons },
             DaemonResponse::Error(e) => Self::Error(e),
-            DaemonResponse::JobAccepted { .. } | DaemonResponse::JobStatus { .. } => {
-                Self::Error(TypedError::new(ErrorCode::Internal, 0))
-            }
+            DaemonResponse::JobAccepted { .. }
+            | DaemonResponse::JobStatus { .. }
+            | DaemonResponse::SolveTransform(_)
+            | DaemonResponse::EvalFn(_) => Self::Error(TypedError::new(ErrorCode::Internal, 0)),
         }
     }
 }
@@ -6007,8 +6092,8 @@ mod mobile_container_tests {
         );
 
         assert_eq!(
-            WorkerRequest::decode_frame(&frame(&[11]), MAX_FRAME_LEN).unwrap_err(),
-            WireError::UnknownTag(11)
+            WorkerRequest::decode_frame(&frame(&[13]), MAX_FRAME_LEN).unwrap_err(),
+            WireError::UnknownTag(13)
         );
     }
 
@@ -6296,8 +6381,8 @@ mod mobile_container_tests {
 
         // Unknown response tag.
         assert_eq!(
-            WorkerResponse::decode_frame(&frame(&[11]), MAX_FRAME_LEN).unwrap_err(),
-            WireError::UnknownTag(11)
+            WorkerResponse::decode_frame(&frame(&[13]), MAX_FRAME_LEN).unwrap_err(),
+            WireError::UnknownTag(13)
         );
     }
 }
@@ -6727,8 +6812,8 @@ mod wave1_symbols_and_batch_tests {
     }
 
     #[test]
-    fn daemon_request_tags_after_preanalyze_are_unknown() {
-        for tag in [0u8, 13, 14, u8::MAX] {
+    fn daemon_request_tags_after_eval_fn_are_unknown() {
+        for tag in [0u8, 15, 16, u8::MAX] {
             assert_eq!(
                 DaemonRequest::decode_frame(&frame(&[tag]), MAX_FRAME_LEN).unwrap_err(),
                 WireError::UnknownTag(tag)

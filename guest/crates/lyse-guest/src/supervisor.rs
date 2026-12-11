@@ -7,22 +7,24 @@
 //! | `DecompileT3` | `w-ghidra` | `jvm-decompiler` | 2A |
 //! | `InspectApk`, `ExtractContainerSlice` of an APK | `w-dex` | `strict-rust` | 2A |
 //! | `InspectIpa`, `ExtractContainerSlice` of an IPA | `w-apple` | `strict-rust` | 2A |
+//! | `SolveTransform`, `EvalFn` | `w-sleigh` (resident, optional) | `strict-rust` | 2A |
 //! | `VerifyCheck` | `w-verify` | own jails (INV-2B-5) | 2B |
 //!
 //! A request for the other zone is refused with `Unauthorized` and never
 //! reaches a worker. A request for a worker that is not configured, or for an
-//! optional one ([`WorkerKind::is_optional`], `w-ghidra`) whose program is not
-//! installed, is answered `Unsupported` without starting anything. Zone 2B answers exactly one frame and then ends the
-//! session (INV-2B-1). Every reply is one closed `WorkerResponse`; worker
-//! bytes reach the host only after they decode under the closed schema and
-//! answer the request that was sent.
+//! optional one ([`WorkerKind::is_optional`], `w-ghidra` and `w-sleigh`) whose
+//! program is not installed, is answered `Unsupported` without starting
+//! anything. Zone 2B answers exactly one frame and then ends the session
+//! (INV-2B-1). Every reply is one closed `WorkerResponse`; worker bytes reach
+//! the host only after they decode under the closed schema and answer the
+//! request that was sent.
 //!
-//! Every worker is a fresh process per request except `w-native` and
-//! `w-kuna`, which are resident ([`WorkerKind::is_resident`],
+//! Every worker is a fresh process per request except `w-native`, `w-kuna`,
+//! and `w-sleigh`, which are resident ([`WorkerKind::is_resident`],
 //! [`crate::resident`]). Each starts on its first request, serves the next ones
 //! over the same pipes, is replaced after any failure, and is shut down when
 //! the supervisor is dropped. Each kind has its own slot and lock, so a long T2
-//! request never delays a T0/T1 one.
+//! request never delays a T0/T1 one, and a long solve delays neither.
 //!
 //! `w-native` is shut down right after it answers `AnalyzeT0T1`. The analysis
 //! it caches for `MechCheck` (and the allocator arenas left over from building
@@ -86,6 +88,9 @@ pub mod mismatch {
     pub const CONTAINER_KIND: u64 = 5;
     /// `SliceChunk.bytes` is longer than the request's `max_len`.
     pub const CHUNK_LEN: u64 = 6;
+    /// A `SolveTransform` or `EvalFn` result does not answer its request
+    /// (`SolveTransformResult::answers`, `EvalFnResult::answers`).
+    pub const SLEIGH_ANSWER: u64 = 7;
 }
 
 /// The path of the saved [`HandleFacts`] of `slice` in `scratch`.
@@ -456,6 +461,20 @@ pub fn check_response(req: &WorkerRequest, resp: &WorkerResponse) -> Result<(), 
                 Err(mismatch::ENTRY_VA)
             } else {
                 Ok(())
+            }
+        }
+        (Q::SolveTransform(q), R::SolveTransform(r)) => {
+            if r.answers(q) {
+                Ok(())
+            } else {
+                Err(mismatch::SLEIGH_ANSWER)
+            }
+        }
+        (Q::EvalFn(q), R::EvalFn(r)) => {
+            if r.answers(q) {
+                Ok(())
+            } else {
+                Err(mismatch::SLEIGH_ANSWER)
             }
         }
         (Q::VerifyCheck { nonce, .. }, R::TypedVerdict(v)) => {

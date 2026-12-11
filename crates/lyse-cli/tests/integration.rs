@@ -6421,8 +6421,47 @@ fn test_v9_view_match_hex_hint_and_dat_bind_fallback() {
         d.lines().last().unwrap().starts_with("# lyse gen=42"),
         "{d}"
     );
+    // The bound `.rodata` table makes the caller worth solving: one `// solve:` line.
+    assert_eq!(
+        d.lines()
+            .filter(|l| l.starts_with("// solve: "))
+            .collect::<Vec<_>>(),
+        ["// solve: lyse solve 0x402000 --summary | lyse solve 0x402000 --in buf0:16 --ascii"],
+        "{d}"
+    );
     assert_no_leak("dossier bind", &d);
     assert_out_cap("dossier bind", &d);
+
+    // Its 128-byte binding is no block size, so the hint keeps the default 16. Once the body also names `dat_404090`, 0x404080 binds as a 16-byte object, and
+    // `lyse solve 0x401000` sizes its default symbolic buffer from it.
+    write_fresh_c(
+        &fx,
+        0x401000,
+        "uint32_t sub_401000(uint32_t x) {\n    uint32_t k = SUB164(dat_404080, 0) ^ SUB164(dat_404090, 0);\n    return x ^ k;\n}",
+    );
+    let v = ok_stdout("view bind16", &fx.run_ws(&["view", "0x401000", "--c"]));
+    assert!(v.contains("// bind: --data 0x404080:16:"), "{v}");
+    let sock_path = fx.state_dir.join("run").join("lysed.sock");
+    fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let server = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let req: DaemonRequest = read_frame(&mut s, MAX_FRAME_LEN).unwrap();
+        let reply = DaemonResponse::Error(TypedError::new(ErrorCode::Timeout, 0));
+        write_frame(&mut s, &reply).unwrap();
+        req
+    });
+    let out = fx.run_ws(&["solve", "0x401000"]);
+    assert_eq!(exit_code(&out), 8, "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).starts_with("# solve: --in buf0:16 (.rodata 0x404080)\n"),
+        "{}",
+        stderr_of(&out)
+    );
+    match server.join().unwrap() {
+        DaemonRequest::SolveTransform(r) => assert_eq!(r.sym_buf_len(0), Some(16)),
+        other => panic!("expected SolveTransform, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6717,4 +6756,206 @@ fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
     set_manifest_app_fns(&fx, 3);
     let st = ok_stdout("small status", &fx.run_ws(&["status"]));
     assert!(!st.contains("algo_outliers:"), "{st}");
+}
+
+// ---------------------------------------------------------------------------
+// V11 Wave 2 Track C: `lyse solve` and `lyse eval` against a mock `lysed`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_solve_and_eval_send_closed_requests_and_print_hex_only() {
+    use lyse_proto::wire::{
+        EvalArg, EvalFnResult, EvalMode, EvalStatus, SolveGoal, SolveInputSpec, SolveMode,
+        SolveStatus, SolveTransformResult, SolveUnknownReason, SolvedArg, StageKind,
+        TransformStage,
+    };
+
+    let fx = TestFixture::new("solve-eval");
+    let sock_path = fx.state_dir.join("run").join("lysed.sock");
+    fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let stage = TransformStage {
+        callee_va: 0x401000,
+        kind: StageKind::SubBytes,
+        in_bits: 128,
+        out_bits: 128,
+        rank: None,
+        invertible: true,
+        table_va: Some(0x404000),
+        table_len: Some(256),
+        table_bijective: Some(true),
+        target_va: None,
+        target_bytes: Vec::new(),
+        rounds: 1,
+        detail_code: 0,
+    };
+    let solve_result = move |status: SolveStatus, solutions: Vec<SolvedArg>| SolveTransformResult {
+        status,
+        unknown_reason: SolveUnknownReason::None,
+        stages: vec![stage.clone()],
+        solutions,
+        verified_forward: status == SolveStatus::Sat,
+        insns_lifted: 64,
+        stages_inverted: u16::from(status == SolveStatus::Sat),
+        elapsed_ms: 3,
+    };
+    let server = thread::spawn(move || {
+        let mut seen = Vec::new();
+        for i in 0..6 {
+            let (mut s, _) = listener.accept().unwrap();
+            let req: DaemonRequest = read_frame(&mut s, MAX_FRAME_LEN).unwrap();
+            let reply = match (i, &req) {
+                // Sat: fill the requested symbolic buffer with "<flag>" padding.
+                (0, DaemonRequest::SolveTransform(r)) => {
+                    let len = usize::from(r.sym_buf_len(0).unwrap());
+                    let mut bytes = b"<flag>".to_vec();
+                    bytes.resize(len, b'!');
+                    DaemonResponse::SolveTransform(Box::new(solve_result(
+                        SolveStatus::Sat,
+                        vec![SolvedArg { arg_idx: 0, bytes }],
+                    )))
+                }
+                (1, DaemonRequest::SolveTransform(_)) => DaemonResponse::SolveTransform(Box::new(
+                    solve_result(SolveStatus::SummaryOnly, Vec::new()),
+                )),
+                (2, DaemonRequest::SolveTransform(_)) => DaemonResponse::SolveTransform(Box::new(
+                    solve_result(SolveStatus::Unsat, Vec::new()),
+                )),
+                // A solution for a buffer the request never asked for.
+                (3, DaemonRequest::SolveTransform(_)) => {
+                    DaemonResponse::SolveTransform(Box::new(solve_result(
+                        SolveStatus::Sat,
+                        vec![SolvedArg {
+                            arg_idx: 5,
+                            bytes: vec![0; 4],
+                        }],
+                    )))
+                }
+                (4, DaemonRequest::EvalFn(_)) => DaemonResponse::Unsupported {
+                    reasons: Vec::new(),
+                },
+                (5, DaemonRequest::EvalFn(_)) => DaemonResponse::EvalFn(Box::new(EvalFnResult {
+                    status: EvalStatus::Ok,
+                    detail_va: 0,
+                    ret: 0x2a,
+                    insns: 99,
+                    out_bufs: vec![(0, b"AB<".to_vec())],
+                    mem_diffs: Vec::new(),
+                    tap_hits: Vec::new(),
+                    probe: None,
+                })),
+                other => panic!("unexpected request {other:?}"),
+            };
+            seen.push(req);
+            write_frame(&mut s, &reply).unwrap();
+        }
+        seen
+    });
+
+    // 1. Defaults: invert, auto goal, one symbolic buffer in argument 0, hex-only output.
+    let out = fx.run_ws(&["solve", "0x401000"]);
+    let text = ok_stdout("solve default", &out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[0],
+        "solve 0x401000: status=sat verified=true stages=1 inverted=1 insns=64 (3ms)"
+    );
+    assert_eq!(
+        lines[1],
+        "  stage[0] 0x401000 sub-bytes 128b->128b invertible table=0x404000(256B,bijective)"
+    );
+    assert!(lines[2].starts_with("solution arg0 ("), "{text}");
+    assert!(lines[2].contains(": 3c666c61673e21"), "{text}");
+    assert!(
+        !text.contains("flag") && !text.contains("lyse:untrusted"),
+        "{text}"
+    );
+    assert!(
+        stderr_of(&out).starts_with("# solve: --in buf0:"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_out_cap("solve default", &text);
+    assert_no_leak("solve default", &text);
+
+    // 2. `--summary`: stages only, exit 0.
+    let text = ok_stdout(
+        "solve --summary",
+        &fx.run_ws(&["solve", "0x401000", "--summary", "--ascii"]),
+    );
+    assert!(text.starts_with("solve 0x401000: status=summary-only verified=false"));
+    assert_eq!(text.lines().count(), 2, "{text}");
+
+    // 3. `--out` sizes the default buffer from the goal; unsat exits 10.
+    let out = fx.run_ws(&[
+        "solve",
+        "0x401000",
+        "--in",
+        "arg0:u64:7",
+        "--out",
+        "buf1:00112233",
+    ]);
+    assert_eq!(exit_code(&out), 10, "{}", stderr_of(&out));
+    assert!(stdout_of(&out).starts_with("solve 0x401000: status=unsat "));
+
+    // 4. A result that does not answer the request is an integrity failure.
+    let out = fx.run_ws(&["solve", "0x401000", "--in", "buf0:4"]);
+    assert_eq!(exit_code(&out), 9, "{}", stderr_of(&out));
+    assert!(out.stdout.is_empty());
+
+    // 5. Static-only `lysed`: one line on stderr and exit 4.
+    let out = fx.run_ws(&["eval", "0x401000"]);
+    assert_eq!(exit_code(&out), 4);
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        stderr_of(&out).trim_end(),
+        "E_UNSUPPORTED: eval unavailable (static-only mode; enable with lysed --enable-eval or use pure-static `lyse solve 0x401000`)"
+    );
+
+    // 6. `--ascii` frames each output buffer after its hex line.
+    let text = ok_stdout(
+        "eval --ascii",
+        &fx.run_ws(&["eval", "0x401000", "--in", "buf:41423c", "--ascii"]),
+    );
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "eval 0x401000: status=ok ret=0x2a insns=99");
+    assert_eq!(lines[1], "out arg0 (3B): 41423c");
+    assert!(lines[2].starts_with("<<lyse:untrusted kind=mem-ascii len=3 sha="));
+    assert_eq!(lines[3], "AB\\x3c");
+    assert!(lines[4].starts_with("<<lyse:end "));
+    assert_out_cap("eval --ascii", &text);
+
+    let seen = server.join().unwrap();
+    let solve_req = |i: usize| match &seen[i] {
+        DaemonRequest::SolveTransform(r) => r.clone(),
+        other => panic!("expected SolveTransform, got {other:?}"),
+    };
+    let r0 = solve_req(0);
+    assert_eq!(r0.slice_sha256, fx.slice_sha256);
+    assert_eq!((r0.entry_va, r0.mode), (0x401000, SolveMode::Invert));
+    assert_eq!(r0.goal, SolveGoal::Auto);
+    assert_eq!((r0.timeout_ms, r0.max_steps), (15_000, 50_000));
+    assert!(matches!(
+        r0.inputs.as_slice(),
+        [SolveInputSpec::SymBuf { arg_idx: 0, len }] if [8, 16, 32].contains(len)
+    ));
+    let r1 = solve_req(1);
+    assert_eq!(r1.mode, SolveMode::Summary);
+    assert!(r1.inputs.is_empty());
+    let r2 = solve_req(2);
+    assert_eq!(
+        r2.inputs,
+        vec![
+            SolveInputSpec::ConstU64 { arg_idx: 0, val: 7 },
+            SolveInputSpec::SymBuf { arg_idx: 1, len: 4 },
+        ]
+    );
+    match &seen[5] {
+        DaemonRequest::EvalFn(r) => {
+            assert_eq!(r.mode, EvalMode::Call);
+            assert_eq!(r.args, vec![EvalArg::Buf(vec![0x41, 0x42, 0x3c])]);
+            assert_eq!(r.max_insns, 1_000_000);
+        }
+        other => panic!("expected EvalFn, got {other:?}"),
+    }
 }

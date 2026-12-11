@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "w-verify"
 path = "src/main.rs"
 
+[[bin]]
+name = "w-sleigh"
+path = "src/bin/w_sleigh.rs"
+
 [[test]]
 name = "e2e"
 path = "src/tests/e2e.rs"

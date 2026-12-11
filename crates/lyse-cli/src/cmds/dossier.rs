@@ -13,6 +13,7 @@ use lexopt::prelude::*;
 use lyse_proto::exit_code::ExitCode;
 use lyse_proto::manifest::FnRenderKind;
 use lyse_proto::token::is_safe_token;
+use lyse_proto::wire::AlgoTag;
 
 use crate::cmds::alg_annotate::annotate_c_lines;
 use crate::cmds::rodata::{self, InlineRodataResolver};
@@ -367,6 +368,17 @@ fn run_fn_dossier(
         v
     };
     rodata_block.extend(bind_line);
+    let indexed_algo = snap
+        .load_fn_algo_tags(va)
+        .iter()
+        .any(|t| !matches!(t.tag, AlgoTag::SimdVector | AlgoTag::JumpTable));
+    rodata_block.extend(solve_hint_line(
+        va,
+        &root_ctx,
+        &root_sem,
+        indexed_algo,
+        &rodata_block,
+    ));
 
     let footer = snap.manifest.format_footer();
     if !sections.is_empty() {
@@ -497,7 +509,7 @@ fn closure_callees(snap: &WorkspaceSnapshot, va: u64, depth: u8) -> Result<Vec<u
 
 /// Body of the published `fn/<va>.<kind>` file when its generation is at least the
 /// `need_gen` of `va` in `facts.db` (INV-GEN-2); a stale render reads as missing.
-fn fresh_body(snap: &WorkspaceSnapshot, va: u64, kind: FnRenderKind) -> Option<String> {
+pub(crate) fn fresh_body(snap: &WorkspaceSnapshot, va: u64, kind: FnRenderKind) -> Option<String> {
     let need = snap
         .lookup_fn(va)
         .ok()
@@ -550,7 +562,7 @@ fn materialize_missing(
 }
 
 /// Half-open `[va, va + len)` ranges of `--data 0xVA:LEN:` specs already printed in `rodata_lines`.
-fn printed_bind_ranges(rodata_lines: &[String]) -> Vec<(u64, u64)> {
+pub(crate) fn printed_bind_ranges(rodata_lines: &[String]) -> Vec<(u64, u64)> {
     const NEEDLE: &str = "--data 0x";
     let mut out = Vec::new();
     for line in rodata_lines {
@@ -602,6 +614,44 @@ fn closure_bind_line(
         !rodata_lines.iter().any(|l| l.starts_with(&head))
     };
     resolver.compact_bind_line_previewing(snap, &refs, &vas, previewed)
+}
+
+/// `.rodata` tags of crypto, CRC, and substitution tables (`// rodata` previews and the
+/// `// bind:` line).
+const SOLVE_TABLE_TAGS: [&str; 4] = ["sbox-256", "gf2-crc-table", "crc32-table", "crc32c-table"];
+
+/// `fn.flags` bits that mark a transform worth solving.
+const SOLVE_FN_FLAGS: u32 =
+    lyse_proto::FN_FLAG_BITMIX | lyse_proto::FN_FLAG_CRYPTO_CONST | lyse_proto::FN_FLAG_CRYPTO_ISA;
+
+/// One `// solve:` line naming `lyse solve` for a function with crypto, table, or
+/// transform indicators: a crypto table tag in `tail` (its `## rodata` and `// bind:`
+/// lines), a `.rodata` object of at least 16 bytes bound there, a bit-mixing or crypto
+/// `fn.flags` bit, a specific `algo=` tag, or an indexed `fn_algo` hit. The suggested
+/// symbolic buffer is a 16- or 32-byte bound object's size (a block or compare target),
+/// else 16.
+fn solve_hint_line(
+    va: u64,
+    ctx: &FnContext,
+    sem: &FnSemantics,
+    indexed_algo: bool,
+    tail: &[String],
+) -> Option<String> {
+    let tagged = tail
+        .iter()
+        .any(|l| SOLVE_TABLE_TAGS.iter().any(|t| l.contains(t)));
+    let table = printed_bind_ranges(tail)
+        .iter()
+        .any(|&(lo, hi)| hi - lo >= 16);
+    let flagged = ctx.flags & SOLVE_FN_FLAGS != 0;
+    let algo = sem.algos.iter().any(|t| !t.is_generic());
+    if !(tagged || table || flagged || algo || indexed_algo) {
+        return None;
+    }
+    let len = crate::cmds::solve::block_object(tail, &[16, 32]).map_or(16, |(_, len)| len);
+    Some(format!(
+        "// solve: lyse solve 0x{va:x} --summary | lyse solve 0x{va:x} --in buf0:{len} --ascii"
+    ))
 }
 
 fn format_fn_header(ctx: &FnContext, sem: &FnSemantics) -> String {
@@ -1052,6 +1102,120 @@ mod tests {
         ));
         tail.push("// bind: --data 0x402020:256:u8 # 0x402020=sbox-256,bijective".to_string());
         tail
+    }
+
+    fn ctx(flags: u32) -> FnContext {
+        FnContext {
+            va: 0x401000,
+            size: 64,
+            n_blocks: None,
+            lib: false,
+            name: None,
+            sym: None,
+            fn_hash_short: None,
+            callers: Vec::new(),
+            callers_total: 0,
+            callees: Vec::new(),
+            callees_total: 0,
+            strs: Vec::new(),
+            strs_total: 0,
+            flags,
+            data_refs: Vec::new(),
+        }
+    }
+
+    fn sem(algos: Vec<semantics::AlgoTag>) -> FnSemantics {
+        FnSemantics {
+            va: 0x401000,
+            algos,
+            audits: Vec::new(),
+            apis: Vec::new(),
+            guard_count: 0,
+        }
+    }
+
+    #[test]
+    fn solve_hint_needs_a_crypto_table_or_transform_indicator() {
+        let plain = ctx(0);
+        let none = sem(Vec::new());
+        let hint = |c: &FnContext, s: &FnSemantics, idx: bool, tail: &[&str]| {
+            let tail: Vec<String> = tail.iter().map(|l| (*l).to_string()).collect();
+            solve_hint_line(0x401000, c, s, idx, &tail)
+        };
+        // Nothing crypto-like: no line.
+        assert_eq!(hint(&plain, &none, false, &[]), None);
+        assert_eq!(
+            hint(&plain, &none, false, &["// bind: --data 0x402000:8:u64"]),
+            None,
+            "an 8-byte constant alone is not a table"
+        );
+        assert_eq!(
+            hint(
+                &plain,
+                &sem(vec![semantics::AlgoTag::JumpTable]),
+                false,
+                &[]
+            ),
+            None,
+            "generic algo tags do not count"
+        );
+        let want16 = Some(
+            "// solve: lyse solve 0x401000 --summary | lyse solve 0x401000 --in buf0:16 --ascii"
+                .to_string(),
+        );
+        // A tagged table: buffer size defaults to 16.
+        assert_eq!(
+            hint(
+                &plain,
+                &none,
+                false,
+                &["// bind: --data 0x402020:256:u8 # 0x402020=sbox-256,bijective"]
+            ),
+            want16
+        );
+        // A 32-byte compare target sizes the buffer.
+        assert_eq!(
+            hint(
+                &plain,
+                &none,
+                false,
+                &["// bind: --data 0x402020:256:u8 --data 0x402000:32:u8 # 0x402000=hex:00"]
+            ),
+            Some(
+                "// solve: lyse solve 0x401000 --summary | lyse solve 0x401000 --in buf0:32 --ascii"
+                    .to_string()
+            )
+        );
+        // Flags, specific algo tags, and indexed `fn_algo` hits each suffice.
+        assert_eq!(
+            hint(&ctx(lyse_proto::FN_FLAG_BITMIX), &none, false, &[]),
+            want16
+        );
+        assert_eq!(
+            hint(&plain, &sem(vec![semantics::AlgoTag::Tea]), false, &[]),
+            want16
+        );
+        assert_eq!(hint(&plain, &none, true, &[]), want16);
+    }
+
+    #[test]
+    fn solve_hint_stays_inside_the_dossier_cap() {
+        let root = filler("    root", MAX_ROOT_C_WITH_CLOSURE + 1, 60);
+        let sections: Vec<CalleeSection> = (0..8u64)
+            .map(|i| callee(0x401100 + i * 0x100, 100))
+            .collect();
+        let mut tail = rodata_tail(DOSSIER_RODATA_RESERVE.lines - 2);
+        let line = solve_hint_line(0x401000, &ctx(0), &sem(Vec::new()), false, &tail).unwrap();
+        tail.push(line.clone());
+        let (_, text) = render_fn_dossier(&root, &sections, &tail);
+        assert!(
+            text.lines().count() <= DOSSIER_FN_CAP.lines,
+            "{}",
+            text.lines().count()
+        );
+        assert!(text.len() <= DOSSIER_FN_CAP.bytes, "{}", text.len());
+        assert!(text.contains(&line), "{text}");
+        assert!(text.contains("// bind: --data 0x402020:256:u8"), "{text}");
     }
 
     #[test]

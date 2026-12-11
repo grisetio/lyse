@@ -180,6 +180,9 @@ pub fn execute(
         DaemonResponse::JobStatus { .. } => Err(CliError::internal(
             "E_INTERNAL: unexpected JobStatus response to open",
         )),
+        DaemonResponse::SolveTransform(_) | DaemonResponse::EvalFn(_) => Err(CliError::internal(
+            "E_INTERNAL: unexpected solver response to open",
+        )),
     }
 }
 
@@ -200,6 +203,9 @@ fn request_preanalyze(env: &LyseEnv, snap: &WorkspaceSnapshot) -> String {
         Ok(DaemonResponse::Error(err)) => format!("preanalyze=error({err})"),
         Ok(DaemonResponse::JobStatus { job_id, state, .. }) => {
             format!("preanalyze={job_id} state={state}")
+        }
+        Ok(DaemonResponse::SolveTransform(_) | DaemonResponse::EvalFn(_)) => {
+            "preanalyze=error(E_INTERNAL)".to_string()
         }
         Err(e) => format!(
             "preanalyze=error({})",

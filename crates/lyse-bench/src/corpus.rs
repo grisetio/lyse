@@ -2318,6 +2318,8 @@ fn kind_of(r: &WorkerResponse) -> &'static str {
         WorkerResponse::MobileContainerResult(_) => "MobileContainerResult",
         WorkerResponse::SliceChunk { .. } => "SliceChunk",
         WorkerResponse::DecompileBatchResult { .. } => "DecompileBatchResult",
+        WorkerResponse::SolveTransform(_) => "SolveTransform",
+        WorkerResponse::EvalFn(_) => "EvalFn",
     }
 }
 

@@ -225,6 +225,9 @@ fn terminal_from_status(
         DaemonResponse::JobAccepted { .. } => Err(CliError::internal(
             "E_INTERNAL: unexpected JobAccepted response to a job wait",
         )),
+        DaemonResponse::SolveTransform(_) | DaemonResponse::EvalFn(_) => Err(CliError::internal(
+            "E_INTERNAL: unexpected solver response to a job wait",
+        )),
     }
 }
 

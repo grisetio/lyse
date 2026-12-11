@@ -35,10 +35,8 @@ use lyse_proto::claim::{DomainParamType, StubBehavior};
 use lyse_proto::hash::Sha256Hasher;
 use pcode::Op;
 
-use crate::abi::{
-    AbiKind, AbiRegs, CANDIDATE_CODE_BASE, INPUT_BUF_BASE, INPUT_BUF_STRIDE, RETURN_SENTINEL_VA,
-    STACK_BASE, STACK_SIZE, STUB_TRAMPOLINE_BASE, stub_pure_hash,
-};
+use crate::abi::{AbiKind, AbiRegs, INPUT_BUF_STRIDE, STACK_SIZE, stub_pure_hash};
+use crate::crypto_isa;
 use crate::ipc::{
     CaseExecStatus, CaseInput, CaseTrace, ConcreteParam, EmuInit, EmuReady, EmuRole, FaultKind,
     LoadedStub, MappedSegment, StubCall, read_ipc_frame, write_ipc_frame,
@@ -196,15 +194,20 @@ impl CodeRanges {
 
 /// Code injector for `target-emu`:
 /// - Tracks executed root-function basic blocks (`hit_blocks`)
-/// - Flags executed floating-point p-code (`FpSimd`); integer SIMD runs natively
+/// - Tracks the last executed instruction PC inside the target (every lifted block's final
+///   instruction, including internal callees and return continuations) for accurate mismatch PCs
+/// - Flags executed floating-point p-code (`FpSimd`); integer SIMD and Crypto-ISA userops run
+///   natively
 /// - Flags control reaching code outside the closure that is not a stub or the return sentinel
 ///   (`UnstubbedCall`)
 /// - Checks the call depth at every lifted block group entry inside the closure
 struct TargetCodeInjector {
+    return_sentinel_va: u64,
     block_va_set: HashSet<u64>,
     stub_vas: HashSet<u64>,
     closure: CodeRanges,
     block_hook: pcode::HookId,
+    last_pc_hook: pcode::HookId,
     fp_hook: pcode::HookId,
     unstubbed_hook: pcode::HookId,
     depth_hook: Option<pcode::HookId>,
@@ -216,14 +219,15 @@ impl CodeInjector for TargetCodeInjector {
         let entry_block = &mut code.blocks[group.blocks.0];
         let start = entry_block.start;
 
+        // Stubs and the return sentinel are handled by their own hooks/breakpoints and must not
+        // overwrite `last_target_pc` or run target instrumentation.
+        if start == self.return_sentinel_va || self.stub_vas.contains(&start) {
+            return;
+        }
+
         // Control left the binary's own code: an import thunk, an unresolved pointer slot, or a
-        // non-code address -> UnstubbedCall. Stubs and the return sentinel are handled by
-        // their own hooks.
-        if start != RETURN_SENTINEL_VA
-            && !self.stub_vas.contains(&start)
-            && !self.closure.is_empty()
-            && !self.closure.contains(start)
-        {
+        // non-code address -> UnstubbedCall.
+        if !self.closure.is_empty() && !self.closure.contains(start) {
             entry_block
                 .pcode
                 .instructions
@@ -234,6 +238,12 @@ impl CodeInjector for TargetCodeInjector {
 
         for id in group.range() {
             let block = &mut code.blocks[id];
+            let last_marker_idx = block
+                .pcode
+                .instructions
+                .iter()
+                .rposition(|stmt| matches!(stmt.op, Op::InstructionMarker));
+
             let mut changed = false;
             self.tmp_block.clear();
             self.tmp_block.next_tmp = block.pcode.next_tmp;
@@ -241,7 +251,7 @@ impl CodeInjector for TargetCodeInjector {
             let mut fp_injected_for_insn = false;
             let mut first_insn = id == group.blocks.0;
 
-            for stmt in block.pcode.instructions.drain(..) {
+            for (idx, stmt) in block.pcode.instructions.drain(..).enumerate() {
                 if let Op::InstructionMarker = stmt.op {
                     let current_insn_va = stmt.inputs.first().as_u64();
                     fp_injected_for_insn = false;
@@ -256,6 +266,9 @@ impl CodeInjector for TargetCodeInjector {
                     }
                     if self.block_va_set.contains(&current_insn_va) {
                         self.tmp_block.push(Op::Hook(self.block_hook));
+                        changed = true;
+                    } else if Some(idx) == last_marker_idx {
+                        self.tmp_block.push(Op::Hook(self.last_pc_hook));
                         changed = true;
                     }
                     continue;
@@ -366,19 +379,22 @@ fn map_segments(vm: &mut Vm, segments: &[MappedSegment]) -> Result<(), String> {
     Ok(())
 }
 
-fn is_excluded_written_page(page_va: u64, role: EmuRole) -> bool {
+fn is_excluded_written_page(page_va: u64, role: EmuRole, abi_kind: AbiKind) -> bool {
+    let stack_base = abi_kind.stack_base();
     // Stack pages are function-local scratch.
-    if (STACK_BASE..STACK_BASE + STACK_SIZE).contains(&page_va) {
+    if (stack_base..stack_base + STACK_SIZE).contains(&page_va) {
         return true;
     }
     // Input/out buffers are compared explicitly byte-for-byte in `out_buffers`.
-    let buf_end = INPUT_BUF_BASE + 64 * INPUT_BUF_STRIDE;
-    if (INPUT_BUF_BASE..buf_end).contains(&page_va) {
+    let input_buf_base = abi_kind.input_buf_base();
+    let buf_end = input_buf_base + 64 * INPUT_BUF_STRIDE;
+    if (input_buf_base..buf_end).contains(&page_va) {
         return true;
     }
-    // Candidate's private relocated data/GOT pages live at CANDIDATE_CODE_BASE..STUB_TRAMPOLINE_BASE.
-    if role == EmuRole::Candidate && (CANDIDATE_CODE_BASE..STUB_TRAMPOLINE_BASE).contains(&page_va)
-    {
+    // Candidate's private relocated data/GOT pages live at candidate_code_base..stub_trampoline_base.
+    let cand_base = abi_kind.candidate_code_base();
+    let stub_base = abi_kind.stub_trampoline_base();
+    if role == EmuRole::Candidate && (cand_base..stub_base).contains(&page_va) {
         return true;
     }
     false
@@ -501,6 +517,13 @@ struct EmulatorSession {
 
 fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
     let abi_kind = AbiKind::from_arch_abi(init.target_arch_abi);
+    build_emulator_session_for_abi(init, abi_kind)
+}
+
+fn build_emulator_session_for_abi(
+    init: &EmuInit,
+    abi_kind: AbiKind,
+) -> Result<EmulatorSession, String> {
     let mut config = Config::from_target_triple(abi_kind.icicle_triple());
     // Pure-Rust interpreter mode: compatible with `lyse-jail` `strict-rust` (no PROT_EXEC).
     config.enable_jit = false;
@@ -519,6 +542,10 @@ fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
     vm.enable_jit = false;
     vm.enable_recompilation = false;
 
+    // Install pure-Rust Crypto-ISA SLEIGH `CALLOTHER` handlers (AES-NI/VAES, PCLMUL/PMULL,
+    // CRC32/CRC32C, SHA-NI/ARMv8 SHA-256) so hardware crypto executes natively.
+    crypto_isa::install_crypto_userops(&mut vm);
+
     let abi_regs = AbiRegs::resolve(&vm.cpu, abi_kind)?;
     let state = Rc::new(RefCell::new(CaseRunState::default()));
 
@@ -532,7 +559,7 @@ fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
             continue;
         }
         let page_lo = seg.va & !0xfff;
-        if is_excluded_written_page(page_lo, init.role) {
+        if is_excluded_written_page(page_lo, init.role, abi_kind) {
             continue;
         }
         let state_w = Rc::clone(&state);
@@ -549,8 +576,9 @@ fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
     }
 
     // Map stack (1 MiB with unmapped guard pages above and below).
+    let stack_base = abi_kind.stack_base();
     if !vm.cpu.mem.map_memory_len(
-        STACK_BASE,
+        stack_base,
         STACK_SIZE,
         Mapping {
             perm: perm::READ | perm::WRITE | perm::INIT,
@@ -561,8 +589,9 @@ fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
     }
 
     // Map return sentinel page and place a breakpoint on it.
+    let return_sentinel_va = abi_kind.return_sentinel_va();
     if !vm.cpu.mem.map_memory_len(
-        RETURN_SENTINEL_VA,
+        return_sentinel_va,
         0x1000,
         Mapping {
             perm: perm::READ | perm::EXEC | perm::INIT,
@@ -574,12 +603,12 @@ fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
     vm.cpu
         .mem
         .write_bytes(
-            RETURN_SENTINEL_VA,
+            return_sentinel_va,
             abi_kind.sentinel_insn_bytes(),
             perm::NONE,
         )
         .map_err(|e| format!("failed to write return sentinel: {e}"))?;
-    vm.add_breakpoint(RETURN_SENTINEL_VA);
+    vm.add_breakpoint(return_sentinel_va);
 
     // Map stub trampolines (if not already mapped) and register stub hooks.
     let mut stub_vas = HashSet::new();
@@ -613,8 +642,8 @@ fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
         });
     }
 
-    // Install Target-role instrumentation: basic-block coverage, FP/SIMD detection,
-    // and unstubbed external call detection.
+    // Install Target-role instrumentation: basic-block coverage, last-executed PC tracking,
+    // FP/SIMD detection, and unstubbed external call detection.
     if init.role == EmuRole::Target {
         let block_index: HashMap<u64, u32> = init
             .target_blocks
@@ -629,6 +658,11 @@ fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
             if let Some(&idx) = block_index.get(&addr) {
                 st.hit_blocks.insert(idx);
             }
+        });
+
+        let state_pc = Rc::clone(&state);
+        let last_pc_hook = vm.cpu.add_hook(move |_cpu: &mut Cpu, addr: u64| {
+            state_pc.borrow_mut().last_target_pc = addr;
         });
 
         let state_fp = Rc::clone(&state);
@@ -661,10 +695,12 @@ fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
         });
 
         let injector = TargetCodeInjector {
+            return_sentinel_va,
             block_va_set: init.target_blocks.iter().copied().collect(),
             stub_vas,
             closure: CodeRanges::new(init.closure_code_ranges.clone()),
             block_hook,
+            last_pc_hook,
             fp_hook,
             unstubbed_hook,
             depth_hook,
@@ -682,7 +718,7 @@ fn build_emulator_session(init: &EmuInit) -> Result<EmulatorSession, String> {
     let base_snapshot = vm.snapshot();
 
     let mut escape_exempt: HashSet<u64> = init.stubs.iter().map(|s| s.va).collect();
-    escape_exempt.insert(RETURN_SENTINEL_VA);
+    escape_exempt.insert(return_sentinel_va);
 
     Ok(EmulatorSession {
         role: init.role,
@@ -723,7 +759,8 @@ impl EmulatorSession {
                     }
                 }
                 ConcreteParam::Buf(Some(bytes)) => {
-                    let buf_va = INPUT_BUF_BASE + (idx as u64) * INPUT_BUF_STRIDE;
+                    let buf_va =
+                        self.abi_regs.kind.input_buf_base() + (idx as u64) * INPUT_BUF_STRIDE;
                     let is_mut = ptype == DomainParamType::PtrMutBuf;
                     if !bytes.is_empty() {
                         let p = if is_mut {
@@ -830,7 +867,9 @@ impl EmulatorSession {
             }
         } else {
             match exit {
-                VmExit::Breakpoint if cur_pc == RETURN_SENTINEL_VA => CaseExecStatus::Ok,
+                VmExit::Breakpoint if cur_pc == self.abi_regs.kind.return_sentinel_va() => {
+                    CaseExecStatus::Ok
+                }
                 VmExit::InstructionLimit => CaseExecStatus::BudgetExhausted { pc: cur_pc },
                 VmExit::UnhandledException((code, _)) => match code {
                     ExceptionCode::InvalidInstruction
@@ -911,7 +950,7 @@ impl EmulatorSession {
         modified_set.extend(hooked_written);
         let mut written_pages = Vec::new();
         for page_va in modified_set {
-            if is_excluded_written_page(page_va, self.role) {
+            if is_excluded_written_page(page_va, self.role, self.abi_regs.kind) {
                 continue;
             }
             if let Some(digest) = read_page_digest(&mut self.vm, page_va) {
@@ -938,5 +977,315 @@ impl EmulatorSession {
             hit_blocks,
             last_pc,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lyse_proto::attest::{DataModel, TargetArchAbi, TargetTriple};
+
+    use crate::coordinator::default_sleigh_processors_dir;
+    use crate::crypto_isa::{aesenc, arm_aese, arm_aesmc, arm_crc32cw, crc32_u32};
+
+    fn make_init(
+        triple: TargetTriple,
+        entry_va: u64,
+        segments: Vec<MappedSegment>,
+        target_blocks: Vec<u64>,
+        closure_code_ranges: Vec<(u64, u64)>,
+        input_param_types: Vec<DomainParamType>,
+    ) -> EmuInit {
+        EmuInit {
+            role: EmuRole::Target,
+            target_arch_abi: TargetArchAbi {
+                triple,
+                data_model: DataModel::Lp64,
+            },
+            sleigh_processors_dir: default_sleigh_processors_dir()
+                .to_string_lossy()
+                .into_owned(),
+            entry_va,
+            segments,
+            stubs: Vec::new(),
+            target_blocks,
+            closure_code_ranges,
+            max_call_depth: 16,
+            input_param_types,
+            insn_budget: 10_000,
+        }
+    }
+
+    #[test]
+    fn target_emu_runs_x86_64_aesenc_and_crc32_without_fpsimd_or_unsupported() {
+        let code_va = 0x0010_0000u64;
+        // Function: (rdi = u32 data, rsi = const u8* state16, rdx = const u8* key16) -> u64
+        //   f3 0f 6f 06        movdqu xmm0, [rsi]
+        //   f3 0f 6f 0a        movdqu xmm1, [rdx]
+        //   66 0f 38 dc c1     aesenc xmm0, xmm1
+        //   66 0f 7e c0        movd   eax, xmm0
+        //   f2 0f 38 f1 c7     crc32  eax, edi
+        //   c3                 ret
+        let code: &[u8] = &[
+            0xf3, 0x0f, 0x6f, 0x06, // movdqu xmm0, [rsi]
+            0xf3, 0x0f, 0x6f, 0x0a, // movdqu xmm1, [rdx]
+            0x66, 0x0f, 0x38, 0xdc, 0xc1, // aesenc xmm0, xmm1
+            0x66, 0x0f, 0x7e, 0xc0, // movd eax, xmm0
+            0xf2, 0x0f, 0x38, 0xf1, 0xc7, // crc32 eax, edi
+            0xc3, // ret (at code_va + 22)
+        ];
+        let init = make_init(
+            TargetTriple::X86_64LinuxGnu,
+            code_va,
+            vec![MappedSegment {
+                va: code_va,
+                mem_size: code.len() as u64,
+                data: code.to_vec(),
+                read: true,
+                write: false,
+                exec: true,
+            }],
+            vec![code_va],
+            vec![(code_va, code_va + code.len() as u64)],
+            vec![
+                DomainParamType::U64,
+                DomainParamType::PtrConstBuf,
+                DomainParamType::PtrConstBuf,
+            ],
+        );
+        let mut session = build_emulator_session(&init).expect("build target session");
+
+        let state = [
+            0x19u8, 0x3d, 0xe3, 0xbe, 0xa0, 0xf4, 0xe2, 0x2b, 0x9a, 0xc6, 0x8d, 0x2a, 0xe9, 0xf8,
+            0x48, 0x08,
+        ];
+        let key = [
+            0xa0u8, 0xfa, 0xfe, 0x17, 0x88, 0x54, 0x2c, 0xb1, 0x23, 0xa3, 0x39, 0x39, 0x2a, 0x6c,
+            0x76, 0x05,
+        ];
+        let word = u32::from_le_bytes(*b"1234");
+        let trace = session.run_case(&CaseInput {
+            params: vec![
+                ConcreteParam::Int(u64::from(word)),
+                ConcreteParam::Buf(Some(state.to_vec())),
+                ConcreteParam::Buf(Some(key.to_vec())),
+            ],
+        });
+
+        assert_eq!(trace.status, CaseExecStatus::Ok);
+        let aes_out = aesenc(state, key);
+        let low32 = u32::from_le_bytes([aes_out[0], aes_out[1], aes_out[2], aes_out[3]]);
+        assert_eq!(trace.return_value, u64::from(crc32_u32(low32, word)));
+        // Returning instruction PC (ret at code_va + 22), not root block entry!
+        assert_eq!(trace.last_pc, code_va + 22);
+    }
+
+    #[test]
+    fn target_emu_runs_aarch64_aese_aesmc_crc32_without_fpsimd_or_unsupported() {
+        let code_va = 0x0010_0000u64;
+        // Function: (w0 = u32 data, x1 = const u8* state16, x2 = const u8* key16) -> u64
+        //   3dc00020  ldr     q0, [x1]
+        //   3dc00041  ldr     q1, [x2]
+        //   4e284820  aese    v0.16b, v1.16b
+        //   4e286800  aesmc   v0.16b, v0.16b
+        //   0e043c03  umov    w3, v0.s[0]
+        //   1ac05860  crc32cw w0, w3, w0
+        //   d65f03c0  ret
+        let insns: [u32; 7] = [
+            0x3dc0_0020,
+            0x3dc0_0041,
+            0x4e28_4820,
+            0x4e28_6800,
+            0x0e04_3c03,
+            0x1ac0_5860,
+            0xd65f_03c0,
+        ];
+        let mut code = Vec::with_capacity(insns.len() * 4);
+        for w in insns {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        let init = make_init(
+            TargetTriple::Aarch64LinuxGnu,
+            code_va,
+            vec![MappedSegment {
+                va: code_va,
+                mem_size: code.len() as u64,
+                data: code.clone(),
+                read: true,
+                write: false,
+                exec: true,
+            }],
+            vec![code_va],
+            vec![(code_va, code_va + code.len() as u64)],
+            vec![
+                DomainParamType::U64,
+                DomainParamType::PtrConstBuf,
+                DomainParamType::PtrConstBuf,
+            ],
+        );
+        let mut session = build_emulator_session(&init).expect("build aarch64 target session");
+
+        let state = [
+            0x32u8, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37,
+            0x07, 0x34,
+        ];
+        let key = [
+            0x2bu8, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        let word = u32::from_le_bytes(*b"5678");
+        let trace = session.run_case(&CaseInput {
+            params: vec![
+                ConcreteParam::Int(u64::from(word)),
+                ConcreteParam::Buf(Some(state.to_vec())),
+                ConcreteParam::Buf(Some(key.to_vec())),
+            ],
+        });
+
+        assert_eq!(trace.status, CaseExecStatus::Ok);
+        let aes_out = arm_aesmc(arm_aese(state, key));
+        let low32 = u32::from_le_bytes([aes_out[0], aes_out[1], aes_out[2], aes_out[3]]);
+        assert_eq!(trace.return_value, u64::from(arm_crc32cw(low32, word)));
+        // Returning `ret` at code_va + 24.
+        assert_eq!(trace.last_pc, code_va + 24);
+    }
+
+    #[test]
+    fn last_target_pc_tracks_internal_call_return_and_tail_call_return() {
+        // Case 1: root calls internal helper, helper returns to root mid-block, root returns.
+        //   0x100000: e8 1b 00 00 00   call 0x100020
+        //   0x100005: 48 83 c0 01      add  rax, 1
+        //   0x100009: c3               ret           <-- expected last_pc!
+        //   0x100020: 48 8d 47 0a      lea  rax, [rdi + 10]
+        //   0x100024: c3               ret
+        let code_va = 0x0010_0000u64;
+        let mut buf = vec![0x90u8; 0x40];
+        buf[0x00..0x0a].copy_from_slice(&[
+            0xe8, 0x1b, 0x00, 0x00, 0x00, // call +0x1b (target = 0x100020)
+            0x48, 0x83, 0xc0, 0x01, // add rax, 1
+            0xc3, // ret at 0x100009
+        ]);
+        buf[0x20..0x25].copy_from_slice(&[
+            0x48, 0x8d, 0x47, 0x0a, // lea rax, [rdi + 10]
+            0xc3, // ret at 0x100024
+        ]);
+
+        let init = make_init(
+            TargetTriple::X86_64LinuxGnu,
+            code_va,
+            vec![MappedSegment {
+                va: code_va,
+                mem_size: buf.len() as u64,
+                data: buf,
+                read: true,
+                write: false,
+                exec: true,
+            }],
+            vec![code_va], // ONLY root entry is in `target_blocks`!
+            vec![(code_va, code_va + 0x40)],
+            vec![DomainParamType::U64],
+        );
+        let mut session = build_emulator_session(&init).expect("build internal-call session");
+        let trace = session.run_case(&CaseInput {
+            params: vec![ConcreteParam::Int(5)],
+        });
+        assert_eq!(trace.status, CaseExecStatus::Ok);
+        assert_eq!(trace.return_value, 16);
+        assert_eq!(trace.last_pc, code_va + 0x09);
+
+        // Case 2: root tail-calls internal helper; helper returns directly to sentinel.
+        //   0x100000: e9 1b 00 00 00   jmp  0x100020
+        //   0x100020: 48 8d 47 2a      lea  rax, [rdi + 42]
+        //   0x100024: c3               ret           <-- expected last_pc!
+        let mut tail_buf = vec![0x90u8; 0x40];
+        tail_buf[0x00..0x05].copy_from_slice(&[0xe9, 0x1b, 0x00, 0x00, 0x00]);
+        tail_buf[0x20..0x25].copy_from_slice(&[0x48, 0x8d, 0x47, 0x2a, 0xc3]);
+
+        let tail_init = make_init(
+            TargetTriple::X86_64LinuxGnu,
+            code_va,
+            vec![MappedSegment {
+                va: code_va,
+                mem_size: tail_buf.len() as u64,
+                data: tail_buf,
+                read: true,
+                write: false,
+                exec: true,
+            }],
+            vec![code_va],
+            vec![(code_va, code_va + 0x40)],
+            vec![DomainParamType::U64],
+        );
+        let mut tail_session = build_emulator_session(&tail_init).expect("build tail-call session");
+        let tail_trace = tail_session.run_case(&CaseInput {
+            params: vec![ConcreteParam::Int(8)],
+        });
+        assert_eq!(tail_trace.status, CaseExecStatus::Ok);
+        assert_eq!(tail_trace.return_value, 50);
+        assert_eq!(tail_trace.last_pc, code_va + 0x24);
+    }
+
+    #[test]
+    fn emulator_session_executes_32bit_x86_cdecl_and_arm32_aapcs() {
+        // x86-32 cdecl: return [esp+4] + [esp+8]
+        let code_va = 0x0010_0000u64;
+        let x86_code: &[u8] = &[
+            0x8b, 0x44, 0x24, 0x04, // mov eax, [esp+4]
+            0x03, 0x44, 0x24, 0x08, // add eax, [esp+8]
+            0xc3, // ret (code_va + 8)
+        ];
+        let x86_init = make_init(
+            TargetTriple::X86_64LinuxGnu,
+            code_va,
+            vec![MappedSegment {
+                va: code_va,
+                mem_size: x86_code.len() as u64,
+                data: x86_code.to_vec(),
+                read: true,
+                write: false,
+                exec: true,
+            }],
+            vec![code_va],
+            vec![(code_va, code_va + x86_code.len() as u64)],
+            vec![DomainParamType::U32, DomainParamType::U32],
+        );
+        let mut x86_sess =
+            build_emulator_session_for_abi(&x86_init, AbiKind::X86Cdecl).expect("x86 session");
+        let x86_trace = x86_sess.run_case(&CaseInput {
+            params: vec![ConcreteParam::Int(19), ConcreteParam::Int(23)],
+        });
+        assert_eq!(x86_trace.status, CaseExecStatus::Ok);
+        assert_eq!(x86_trace.return_value, 42);
+        assert_eq!(x86_trace.last_pc, code_va + 8);
+
+        // ARM32 AAPCS: return r0 + r1
+        let arm_insns: [u32; 2] = [0xe080_0001, 0xe12f_ff1e]; // add r0, r0, r1; bx lr
+        let mut arm_code = Vec::new();
+        for w in arm_insns {
+            arm_code.extend_from_slice(&w.to_le_bytes());
+        }
+        let arm_init = make_init(
+            TargetTriple::Aarch64LinuxGnu,
+            code_va,
+            vec![MappedSegment {
+                va: code_va,
+                mem_size: arm_code.len() as u64,
+                data: arm_code.clone(),
+                read: true,
+                write: false,
+                exec: true,
+            }],
+            vec![code_va],
+            vec![(code_va, code_va + arm_code.len() as u64)],
+            vec![DomainParamType::U32, DomainParamType::U32],
+        );
+        let mut arm_sess =
+            build_emulator_session_for_abi(&arm_init, AbiKind::Arm32Aapcs).expect("arm32 session");
+        let arm_trace = arm_sess.run_case(&CaseInput {
+            params: vec![ConcreteParam::Int(100), ConcreteParam::Int(234)],
+        });
+        assert_eq!(arm_trace.status, CaseExecStatus::Ok);
+        assert_eq!(arm_trace.return_value, 334);
+        assert_eq!(arm_trace.last_pc, code_va + 4);
     }
 }

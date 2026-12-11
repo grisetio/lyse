@@ -18,6 +18,7 @@ use object::{
     ObjectSymbol, SectionFlags, SectionKind, SegmentFlags, SymbolKind,
 };
 
+use crate::abi::AbiKind;
 use crate::ipc::MappedSegment;
 
 /// Parsed target binary slice ready for `bytes` or `equiv` verification.
@@ -123,15 +124,18 @@ fn is_macho_arm64e(slice: &[u8]) -> bool {
 }
 
 /// Classify the slice. `arch_abi` is `None` for every format without a wire
-/// [`TargetTriple`]: 32-bit x86 and Arm (whose functions `lyse-disasm` still recovers and hashes)
-/// and RISC-V / MIPS (no native disassembler). Their checks report `Verdict::Unsupported`.
+/// [`TargetTriple`]: 32-bit x86 and Arm (whose functions `lyse-disasm` still recovers and hashes,
+/// and whose emulation ABI is resolved via [`AbiKind::from_format_isa`] / [`ParsedTarget::abi_kind`])
+/// and RISC-V / MIPS (no native disassembler).
 fn classify_target(
     file: &File<'_>,
     slice: &[u8],
 ) -> (TargetFormatIsa, Option<Isa>, Option<TargetArchAbi>) {
     match (file.format(), file.architecture()) {
         (BinaryFormat::Elf, Architecture::I386) => (TargetFormatIsa::ElfX86, Some(Isa::X86), None),
-        (BinaryFormat::Pe, Architecture::I386) => (TargetFormatIsa::PeX86, Some(Isa::X86), None),
+        (BinaryFormat::Pe | BinaryFormat::Coff, Architecture::I386) => {
+            (TargetFormatIsa::PeX86, Some(Isa::X86), None)
+        }
         (BinaryFormat::Elf, Architecture::Arm) if file.is_little_endian() => {
             (TargetFormatIsa::ElfArm32, Some(Isa::Arm32), None)
         }
@@ -576,6 +580,12 @@ pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarg
 }
 
 impl ParsedTarget {
+    /// Resolve the emulation [`AbiKind`] for this target slice, including 32-bit
+    /// `ElfArm32` (`Arm32Aapcs`) and `ElfX86` / `PeX86` (`X86Cdecl`).
+    pub const fn abi_kind(&self) -> Option<AbiKind> {
+        AbiKind::from_format_isa(self.format_isa)
+    }
+
     /// Run `lyse-disasm` to recover the function at `entry_va` and compute its
     /// `fn_content_hash` v1 (INV-2B-7).
     pub fn analyze_function(&self, entry_va: u64) -> Option<(Function, FnContentHash)> {

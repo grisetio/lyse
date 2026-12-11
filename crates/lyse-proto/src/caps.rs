@@ -279,10 +279,31 @@ pub enum Operation {
     CheckBytes = 6,
     CheckEquiv = 7,
     Run = 8,
+    /// Pure-static SLEIGH symbolic lifting and stage-wise inversion of a transform
+    /// (`w-sleigh` in Zone 2A). Never executes target code.
+    SolveTransform = 9,
+    /// Concrete SLEIGH p-code micro-emulation of one function (`w-sleigh` in Zone 2A).
+    /// Off unless `lysed` is started with `--enable-eval` (or `LYSE_ENABLE_EVAL=1`).
+    EvalFn = 10,
 }
 
 impl Operation {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
+        Self::Index,
+        Self::Disasm,
+        Self::DecompFast,
+        Self::DecompDeep,
+        Self::MechCheck,
+        Self::CheckBytes,
+        Self::CheckEquiv,
+        Self::Run,
+        Self::SolveTransform,
+        Self::EvalFn,
+    ];
+
+    /// The Wave 1 operations: every one has an explicit cell in
+    /// [`CapabilityMatrix::wave1_default`].
+    pub const WAVE1: [Self; 8] = [
         Self::Index,
         Self::Disasm,
         Self::DecompFast,
@@ -292,6 +313,9 @@ impl Operation {
         Self::CheckEquiv,
         Self::Run,
     ];
+
+    /// The Zone 2A `w-sleigh` operations, added by [`CapabilityMatrix::with_sleigh`].
+    pub const SLEIGH: [Self; 2] = [Self::SolveTransform, Self::EvalFn];
 
     pub const fn as_u8(self) -> u8 {
         self as u8
@@ -307,6 +331,8 @@ impl Operation {
             6 => Some(Self::CheckBytes),
             7 => Some(Self::CheckEquiv),
             8 => Some(Self::Run),
+            9 => Some(Self::SolveTransform),
+            10 => Some(Self::EvalFn),
             _ => None,
         }
     }
@@ -321,6 +347,8 @@ impl Operation {
             Self::CheckBytes => "check-bytes",
             Self::CheckEquiv => "check-equiv",
             Self::Run => "run",
+            Self::SolveTransform => "solve-transform",
+            Self::EvalFn => "eval-fn",
         }
     }
 }
@@ -344,6 +372,8 @@ impl FromStr for Operation {
             "check-bytes" => Ok(Self::CheckBytes),
             "check-equiv" => Ok(Self::CheckEquiv),
             "run" => Ok(Self::Run),
+            "solve-transform" => Ok(Self::SolveTransform),
+            "eval-fn" => Ok(Self::EvalFn),
             _ => Err(CapsError::InvalidOperation(s.to_string())),
         }
     }
@@ -595,7 +625,7 @@ impl CapabilityMatrix {
         for host in HostOsIsa::ALL {
             let guest = host.default_guest();
             for target in TargetFormatIsa::ALL {
-                for op in Operation::ALL {
+                for op in Operation::WAVE1 {
                     let key = CapabilityKey {
                         host,
                         guest,
@@ -620,7 +650,10 @@ impl CapabilityMatrix {
                         (TargetFormatIsa::AndroidApk | TargetFormatIsa::IosIpa, _) => {
                             CapabilityCell::unsupported()
                         }
-                        (TargetFormatIsa::Other, _) | (_, Operation::Run) => {
+                        // `w-sleigh` cells come only from `with_sleigh`; `WAVE1` never
+                        // reaches them.
+                        (TargetFormatIsa::Other, _)
+                        | (_, Operation::Run | Operation::SolveTransform | Operation::EvalFn) => {
                             CapabilityCell::unsupported()
                         }
                         (
@@ -683,6 +716,46 @@ impl CapabilityMatrix {
             };
             out.insert(key, updated)
                 .expect("degraded cell satisfies INV-CAP-1");
+        }
+        out
+    }
+
+    /// Produce a copy of this matrix with the Zone 2A `w-sleigh` cells (§8.1, INV-CAP-1).
+    ///
+    /// Every `(host, guest, target)` row whose `mech-check` cell is not `unsupported` gets a
+    /// `solve-transform` cell with the same level and degraded reasons, so a
+    /// `process_jailed` tier stays degraded. `mech-check` is the source because both
+    /// `w-sleigh` operations emulate target code under a calling convention, and
+    /// `mech-check` is declared exactly on the targets that have an emulation ABI
+    /// (`AbiKind::from_format_isa`). The disassembly-only rows `elf-riscv64`,
+    /// `elf-riscv32`, and `elf-mips` have no ABI and so stay `unsupported`. With
+    /// `enable_eval` the row also gets an `eval-fn` cell; without it `eval-fn` stays
+    /// `unsupported`, so a strict static-only daemon never emulates target code.
+    /// Containers and `other` have no `mech-check` cell and so never gain either
+    /// operation. Other cells are unchanged.
+    pub fn with_sleigh(&self, enable_eval: bool) -> Self {
+        let mut out = self.clone();
+        for (key, cell) in &self.cells {
+            if key.op != Operation::MechCheck || cell.level == SupportLevel::Unsupported {
+                continue;
+            }
+            for op in Operation::SLEIGH {
+                if op == Operation::EvalFn && !enable_eval {
+                    continue;
+                }
+                let test = format!(
+                    "conformance::{}::{}",
+                    key.target.as_str().replace('-', "_"),
+                    op.as_str().replace('-', "_")
+                );
+                let sleigh_cell = CapabilityCell {
+                    level: cell.level,
+                    reasons: cell.reasons.clone(),
+                    conformance_test: Some(test),
+                };
+                out.insert(CapabilityKey { op, ..*key }, sleigh_cell)
+                    .expect("w-sleigh cells mirror a valid mech-check cell");
+            }
         }
         out
     }
@@ -892,7 +965,7 @@ mod tests {
                 (TargetFormatIsa::ElfArm32, TargetFormatIsa::ElfAarch64),
                 (TargetFormatIsa::PeX86, TargetFormatIsa::PeX86_64),
             ] {
-                for op in Operation::ALL {
+                for op in Operation::WAVE1 {
                     let n = cell(narrow, op);
                     if matches!(op, Operation::CheckBytes | Operation::CheckEquiv) {
                         assert_eq!(n.level, SupportLevel::Unsupported, "{narrow} {op}");
@@ -1058,6 +1131,128 @@ mod tests {
             "apk".parse::<TargetFormatIsa>(),
             Err(CapsError::InvalidTarget("apk".to_string()))
         );
+    }
+
+    #[test]
+    fn operation_codes_and_strings_roundtrip() {
+        for (i, op) in Operation::ALL.into_iter().enumerate() {
+            assert_eq!(op.as_u8() as usize, i + 1);
+            assert_eq!(Operation::from_u8(op.as_u8()), Some(op));
+            assert_eq!(op.as_str().parse::<Operation>(), Ok(op));
+        }
+        assert_eq!(Operation::WAVE1[..], Operation::ALL[..8]);
+        assert_eq!(Operation::SLEIGH[..], Operation::ALL[8..]);
+        assert_eq!(Operation::SolveTransform.as_u8(), 9);
+        assert_eq!(Operation::EvalFn.as_u8(), 10);
+        assert_eq!(Operation::SolveTransform.as_str(), "solve-transform");
+        assert_eq!(Operation::EvalFn.as_str(), "eval-fn");
+        assert_eq!(Operation::from_u8(0), None);
+        assert_eq!(Operation::from_u8(11), None);
+        assert_eq!(
+            "eval".parse::<Operation>(),
+            Err(CapsError::InvalidOperation("eval".to_string()))
+        );
+    }
+
+    #[test]
+    fn wave1_default_has_no_sleigh_cells_and_unchanged_tsv() {
+        let m = CapabilityMatrix::wave1_default();
+        assert!(m.iter().all(|(k, _)| !Operation::SLEIGH.contains(&k.op)));
+        assert!(!m.to_tsv().contains("solve-transform"));
+        assert!(!m.to_tsv().contains("eval-fn"));
+    }
+
+    #[test]
+    fn with_sleigh_mirrors_proven_mech_check_rows_and_gates_eval() {
+        for (base, jailed) in [
+            (CapabilityMatrix::wave1_default(), false),
+            (
+                CapabilityMatrix::wave1_default().with_process_jailed_degraded(),
+                true,
+            ),
+        ] {
+            let static_only = base.with_sleigh(false);
+            let with_eval = base.with_sleigh(true);
+            for host in HostOsIsa::ALL {
+                let guest = host.default_guest();
+                for target in TargetFormatIsa::ALL {
+                    let key = |op| CapabilityKey {
+                        host,
+                        guest,
+                        target,
+                        op,
+                    };
+                    let mech = base.lookup(key(Operation::MechCheck));
+                    let test = |op: Operation| {
+                        format!(
+                            "conformance::{}::{}",
+                            target.as_str().replace('-', "_"),
+                            op.as_str().replace('-', "_")
+                        )
+                    };
+                    let solve = static_only.lookup(key(Operation::SolveTransform));
+                    // Strict static-only: `eval-fn` stays unsupported everywhere.
+                    assert_eq!(
+                        static_only.lookup(key(Operation::EvalFn)),
+                        CapabilityCell::unsupported()
+                    );
+                    if mech.level == SupportLevel::Unsupported {
+                        assert_eq!(solve, CapabilityCell::unsupported(), "{target}");
+                        assert_eq!(
+                            with_eval.lookup(key(Operation::EvalFn)),
+                            CapabilityCell::unsupported()
+                        );
+                        continue;
+                    }
+                    assert_eq!(solve.level, mech.level, "{target}");
+                    assert_eq!(solve.reasons, mech.reasons, "{target}");
+                    assert_eq!(
+                        solve.reasons.contains(&DegradedReason::ProcessJailed),
+                        jailed
+                    );
+                    assert_eq!(
+                        solve.conformance_test,
+                        Some(test(Operation::SolveTransform))
+                    );
+                    let eval = with_eval.lookup(key(Operation::EvalFn));
+                    assert_eq!(eval.level, mech.level, "{target}");
+                    assert_eq!(eval.conformance_test, Some(test(Operation::EvalFn)));
+                    assert_eq!(with_eval.lookup(key(Operation::SolveTransform)), solve);
+                }
+                // Containers, `other`, and the disassembly-only rows with no emulation
+                // ABI never gain a `w-sleigh` operation (INV-CAP-1).
+                for target in [
+                    TargetFormatIsa::AndroidApk,
+                    TargetFormatIsa::IosIpa,
+                    TargetFormatIsa::Other,
+                    TargetFormatIsa::ElfRiscv64,
+                    TargetFormatIsa::ElfRiscv32,
+                    TargetFormatIsa::ElfMips,
+                ] {
+                    for op in Operation::SLEIGH {
+                        let c = with_eval.lookup(CapabilityKey {
+                            host,
+                            guest,
+                            target,
+                            op,
+                        });
+                        assert_eq!(c, CapabilityCell::unsupported(), "{target} {op}");
+                    }
+                }
+            }
+            // 9 rows with an emulation ABI per host; every Wave 1 cell is untouched.
+            let added = |m: &CapabilityMatrix| m.len() - base.len();
+            assert_eq!(added(&static_only), 3 * 9);
+            assert_eq!(added(&with_eval), 3 * 9 * 2);
+            for (k, c) in base.iter() {
+                assert_eq!(&with_eval.lookup(*k), c);
+            }
+            for m in [&static_only, &with_eval] {
+                assert_eq!(&CapabilityMatrix::from_tsv(&m.to_tsv()).unwrap(), m);
+            }
+        }
+        // An unproven tier (empty matrix) stays empty.
+        assert!(CapabilityMatrix::new().with_sleigh(true).is_empty());
     }
 
     #[test]

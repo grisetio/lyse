@@ -1236,6 +1236,9 @@ fn accepted_job(resp: DaemonResponse, what: &str) -> Result<JobId, CliError> {
         DaemonResponse::JobStatus { .. } => Err(CliError::internal(format!(
             "E_INTERNAL: unexpected JobStatus response to {what}"
         ))),
+        DaemonResponse::SolveTransform(_) | DaemonResponse::EvalFn(_) => Err(CliError::internal(
+            format!("E_INTERNAL: unexpected solver response to {what}"),
+        )),
     }
 }
 

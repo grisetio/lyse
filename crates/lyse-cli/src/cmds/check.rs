@@ -234,6 +234,9 @@ pub fn run_check_for_claim(
         DaemonResponse::JobStatus { .. } => Err(CliError::internal(
             "E_INTERNAL: unexpected JobStatus response to check",
         )),
+        DaemonResponse::SolveTransform(_) | DaemonResponse::EvalFn(_) => Err(CliError::internal(
+            "E_INTERNAL: unexpected solver response to check",
+        )),
     }
 }
 

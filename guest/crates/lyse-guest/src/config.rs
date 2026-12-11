@@ -55,11 +55,15 @@ workers:
                           processes, INV-2B-5)
   --w-dex <path>          InspectApk, ExtractContainerSlice of an APK (strict-rust)
   --w-apple <path>        InspectIpa, ExtractContainerSlice of an IPA (strict-rust)
+  --w-sleigh <path>       SolveTransform, EvalFn (strict-rust). Optional: a
+                          missing program is answered Unsupported. Resident like
+                          w-native
   --w-native-arg <arg>    extra argument for w-native (repeatable)
   --w-kuna-arg <arg>      extra argument for w-kuna (repeatable)
   --w-ghidra-arg <arg>    extra argument for w-ghidra (repeatable)
   --w-dex-arg <arg>       extra argument for w-dex (repeatable)
   --w-apple-arg <arg>     extra argument for w-apple (repeatable)
+  --w-sleigh-arg <arg>    extra argument for w-sleigh (repeatable)
 
 jail:
   --jail-bin <path>       start workers through lyse-jail
@@ -147,17 +151,20 @@ pub enum WorkerKind {
     Dex,
     /// `w-apple`: IPA containers.
     Apple,
+    /// `w-sleigh`: SLEIGH p-code transform solving and micro-emulation.
+    Sleigh,
 }
 
 impl WorkerKind {
     /// All kinds.
-    pub const ALL: [WorkerKind; 6] = [
+    pub const ALL: [WorkerKind; 7] = [
         WorkerKind::Native,
         WorkerKind::Kuna,
         WorkerKind::Ghidra,
         WorkerKind::Verify,
         WorkerKind::Dex,
         WorkerKind::Apple,
+        WorkerKind::Sleigh,
     ];
 
     /// The binary name.
@@ -169,6 +176,7 @@ impl WorkerKind {
             WorkerKind::Verify => "w-verify",
             WorkerKind::Dex => "w-dex",
             WorkerKind::Apple => "w-apple",
+            WorkerKind::Sleigh => "w-sleigh",
         }
     }
 
@@ -186,7 +194,7 @@ impl WorkerKind {
     ///   no unsafe code and no external crates.
     pub const fn profile(self) -> Option<JailProfile> {
         match self {
-            WorkerKind::Native | WorkerKind::Dex | WorkerKind::Apple => {
+            WorkerKind::Native | WorkerKind::Dex | WorkerKind::Apple | WorkerKind::Sleigh => {
                 Some(JailProfile::StrictRust)
             }
             WorkerKind::Ghidra => Some(JailProfile::JvmDecompiler),
@@ -209,23 +217,28 @@ impl WorkerKind {
     /// serves many requests over its framed stdin/stdout loop
     /// ([`crate::resident`]).
     ///
-    /// `w-native` and `w-kuna`: each reads and hashes the sample once at start
-    /// (and `w-native` caches its T0/T1 analysis for `MechCheck`), and Zone 2A
-    /// serves one immutable sample per VM (INV-2A-1), so that work is the same
-    /// for every request. `SliceScan` followed by `AnalyzeT0T1` then reads the
-    /// sample once instead of twice. Every other worker stays a fresh process
-    /// per request; `w-verify` must, because each Zone 2B VM serves exactly
-    /// one check (INV-2B-1).
+    /// `w-native`, `w-kuna`, and `w-sleigh`: each reads and hashes the sample
+    /// once at start (`w-native` also caches its T0/T1 analysis for
+    /// `MechCheck`, and `w-sleigh` its loaded SLEIGH specification and lifted
+    /// functions), and Zone 2A serves one immutable sample per VM (INV-2A-1),
+    /// so that work is the same for every request. `SliceScan` followed by
+    /// `AnalyzeT0T1` then reads the sample once instead of twice. Every other
+    /// worker stays a fresh process per request; `w-verify` must, because each
+    /// Zone 2B VM serves exactly one check (INV-2B-1).
     pub const fn is_resident(self) -> bool {
-        matches!(self, WorkerKind::Native | WorkerKind::Kuna)
+        matches!(
+            self,
+            WorkerKind::Native | WorkerKind::Kuna | WorkerKind::Sleigh
+        )
     }
 
     /// `true` for a worker a guest image may legitimately omit: `w-ghidra`
-    /// needs a JDK that slim images do not ship. A request for an optional
-    /// worker whose program is not installed is answered `Unsupported`, like
-    /// an unconfigured one, instead of as a failed spawn.
+    /// needs a JDK that slim images do not ship, and `w-sleigh` needs compiled
+    /// SLEIGH specifications. A request for an optional worker whose program
+    /// is not installed is answered `Unsupported`, like an unconfigured one,
+    /// instead of as a failed spawn.
     pub const fn is_optional(self) -> bool {
-        matches!(self, WorkerKind::Ghidra)
+        matches!(self, WorkerKind::Ghidra | WorkerKind::Sleigh)
     }
 
     /// The zone that may run this worker.
@@ -257,6 +270,7 @@ impl WorkerKind {
             }
             WorkerRequest::DecompileT3 { .. } => WorkerKind::Ghidra,
             WorkerRequest::VerifyCheck { .. } => WorkerKind::Verify,
+            WorkerRequest::SolveTransform(_) | WorkerRequest::EvalFn(_) => WorkerKind::Sleigh,
         }
     }
 
@@ -279,6 +293,8 @@ pub const fn request_tag(req: &WorkerRequest) -> u64 {
         WorkerRequest::InspectIpa { .. } => 8,
         WorkerRequest::ExtractContainerSlice { .. } => 9,
         WorkerRequest::DecompileT2Batch { .. } => 10,
+        WorkerRequest::SolveTransform(_) => 11,
+        WorkerRequest::EvalFn(_) => 12,
     }
 }
 
@@ -355,7 +371,7 @@ pub struct Config {
     pub zone: Zone,
     /// Worker programs, indexed by [`WorkerKind`]. `None` means the image does
     /// not carry that worker; its requests return `Unsupported`.
-    pub workers: [Option<WorkerCmd>; 6],
+    pub workers: [Option<WorkerCmd>; WorkerKind::ALL.len()],
     /// How workers are started.
     pub launch: Launch,
     /// Writable scratch directory passed to `lyse-jail --rw`.
@@ -527,8 +543,8 @@ where
     let mut vsock_cid = None;
     let mut socket_fd = None;
     let mut unix_sock = None;
-    let mut workers: [Option<PathBuf>; 6] = Default::default();
-    let mut worker_args: [Vec<OsString>; 6] = Default::default();
+    let mut workers: [Option<PathBuf>; WorkerKind::ALL.len()] = Default::default();
+    let mut worker_args: [Vec<OsString>; WorkerKind::ALL.len()] = Default::default();
     let mut jail_bin = None;
     let mut no_jail = false;
     let mut jail_ro = Vec::new();
@@ -583,11 +599,13 @@ where
             "--w-verify" => set_once(&mut workers[3], flag, path(flag, &value(flag)?)?)?,
             "--w-dex" => set_once(&mut workers[4], flag, path(flag, &value(flag)?)?)?,
             "--w-apple" => set_once(&mut workers[5], flag, path(flag, &value(flag)?)?)?,
+            "--w-sleigh" => set_once(&mut workers[6], flag, path(flag, &value(flag)?)?)?,
             "--w-native-arg" => worker_args[0].push(value(flag)?),
             "--w-kuna-arg" => worker_args[1].push(value(flag)?),
             "--w-ghidra-arg" => worker_args[2].push(value(flag)?),
             "--w-dex-arg" => worker_args[4].push(value(flag)?),
             "--w-apple-arg" => worker_args[5].push(value(flag)?),
+            "--w-sleigh-arg" => worker_args[6].push(value(flag)?),
             "--jail-bin" => set_once(&mut jail_bin, flag, path(flag, &value(flag)?)?)?,
             "--no-jail-for-test" => no_jail = true,
             "--jail-ro" => jail_ro.push(path(flag, &value(flag)?)?),
@@ -1007,6 +1025,56 @@ mod tests {
     }
 
     #[test]
+    fn w_sleigh_worker_is_zone_2a_only() {
+        let (c, _, _) = run(p(&[
+            "--zone",
+            "2a",
+            "--unix-sock",
+            "/s",
+            "--jail-bin",
+            "/bin/lyse-jail",
+            "--w-sleigh",
+            "/bin/w-sleigh",
+            "--w-sleigh-arg",
+            "--sleigh-dir",
+            "--w-sleigh-arg",
+            "/usr/share/sleigh",
+            "--w-sleigh-arg",
+            "--sample",
+            "--w-sleigh-arg",
+            "/dev/vdb",
+        ])
+        .unwrap());
+        let sleigh = c.worker(WorkerKind::Sleigh).unwrap();
+        assert_eq!(sleigh.program, PathBuf::from("/bin/w-sleigh"));
+        assert_eq!(
+            sleigh.args,
+            ["--sleigh-dir", "/usr/share/sleigh", "--sample", "/dev/vdb"]
+        );
+        assert!(c.worker(WorkerKind::Native).is_none());
+
+        let base = ["--unix-sock", "/s", "--no-jail-for-test"];
+        let with = |zone: &str, extra: &[&str]| {
+            let mut v: Vec<&str> = vec!["--zone", zone];
+            v.extend_from_slice(&base);
+            v.extend_from_slice(extra);
+            p(&v)
+        };
+        // Optional: a Zone 2A image may omit it.
+        let (c, _, _) = run(with("2a", &[]).unwrap());
+        assert!(c.worker(WorkerKind::Sleigh).is_none());
+        // INV-2B-1: Zone 2B never runs w-sleigh.
+        let e = with("2b", &["--w-sleigh", "/x"]).unwrap_err();
+        assert_eq!(e.0, "--w-sleigh: not served in zone 2b");
+        let e = with("2b", &["--w-verify", "/v", "--w-sleigh", "/x"]).unwrap_err();
+        assert_eq!(e.0, "--w-sleigh: not served in zone 2b");
+        let e = with("2a", &["--w-sleigh-arg", "--sample"]).unwrap_err();
+        assert_eq!(e.0, "--w-sleigh-arg needs --w-sleigh");
+        assert!(with("2a", &["--w-sleigh"]).is_err());
+        assert!(with("2a", &["--w-sleigh", "/a", "--w-sleigh", "/a"]).is_err());
+    }
+
+    #[test]
     fn args_file_is_expanded_in_place() {
         let dir = std::env::temp_dir().join(format!("lyse-guest-args-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1123,6 +1191,34 @@ mod tests {
         for (r, k) in reqs {
             assert_eq!(WorkerKind::for_request(&r), k);
         }
+        let solve = WorkerRequest::SolveTransform(lyse_proto::wire::SolveTransformRequest {
+            slice_sha256: s,
+            entry_va: 1,
+            mode: lyse_proto::wire::SolveMode::Summary,
+            inputs: Vec::new(),
+            goal: lyse_proto::wire::SolveGoal::Auto,
+            max_steps: 1,
+            timeout_ms: 1,
+        });
+        let eval = WorkerRequest::EvalFn(lyse_proto::wire::EvalFnRequest {
+            slice_sha256: s,
+            entry_va: 1,
+            mode: lyse_proto::wire::EvalMode::Call,
+            args: Vec::new(),
+            taps: Vec::new(),
+            captures: Vec::new(),
+            max_insns: 1,
+        });
+        for (r, tag) in [(solve, 11), (eval, 12)] {
+            assert_eq!(WorkerKind::for_request(&r), WorkerKind::Sleigh);
+            assert_eq!(request_tag(&r), tag);
+        }
+        assert_eq!(WorkerKind::Sleigh.name(), "w-sleigh");
+        assert_eq!(WorkerKind::Sleigh.profile(), Some(JailProfile::StrictRust));
+        assert_eq!(WorkerKind::Sleigh.child_profile(), None);
+        assert_eq!(WorkerKind::Sleigh.zone(), Zone::Analysis);
+        assert!(WorkerKind::Sleigh.is_resident());
+        assert!(WorkerKind::Sleigh.is_optional());
         // `parse` zips flags with `ALL`, so `ALL` must be in index order.
         for (i, k) in WorkerKind::ALL.into_iter().enumerate() {
             assert_eq!(k.index(), i);

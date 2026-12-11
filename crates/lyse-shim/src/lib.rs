@@ -9,7 +9,7 @@
 //!   batch `commands: string[]` (1..=8 entries; with 2+ entries, verbs are limited to
 //!   [`READ_ONLY_VERBS`], while a single entry may use any allowed verb, like `command`).
 //! - **Never invokes a shell** (`sh -c` is forbidden): tokenizes every command in Rust with strict
-//!   quoting rules, rejects shell metacharacters, enforces the closed 12-verb allowlist and per-verb
+//!   quoting rules, rejects shell metacharacters, enforces the closed 14-verb allowlist and per-verb
 //!   flag allowlist, and executes `lyse` directly via `Command::new(&lyse_bin).args(&argv)` with
 //!   bounded timeout and bounded output cap.
 //! - Supports both newline-delimited JSON-RPC and `Content-Length` stdio framing.
@@ -43,31 +43,34 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
 /// Description of the single `lyse` tool (kept short: it is sent on every `tools/list`).
 /// Mirrors the `tips:` lines of `lyse status`; at most 820 bytes (hard limit 850).
-pub const TOOL_DESCRIPTION: &str = "One lyse verb (open status view q query diff mem claim check run dossier calc) \
+pub const TOOL_DESCRIPTION: &str = "One lyse verb (open status view q query diff mem claim check run dossier calc solve eval) \
 as `command`; <=8 read-only as `commands: [...]`. \
-Redacted: sym@/str@/sub_<va>. \
-First `dossier 0xVA|--audit|--diff <ws>` (algo/vuln tags), \
-then `view 0xVA --c` before --asm (--depth 2 --rodata --deref-syms, --lines S:E, --outline, --t3); \
+First dossier 0xVA|--audit|--diff <ws> (algo/vuln tags), \
+then view 0xVA --c before --asm (--depth 2 --rodata --deref-syms --lines --outline --t3); \
 view --match <name>|--all --c; view idx/functions.tsv|idx/strings.tsv --match s; \
-query paths --to <import|0xA>|consts <hex|0xIMM|text>|suspicious, q '<sql>'; \
-mem 0xVA <len> --u8|--u32|--u64|--ascii (--be); \
+query paths --to <imp|0xA>|consts <hex|0xIMM|text>|suspicious, q '<sql>'; \
+mem 0xVA <len> --u8|--u32|--u64|--ascii; \
 diff [<ws_old>] (status: sibling_ws); open <bin> --preanalyze; \
 view/claim/check block (--no-wait: id). \
+solve 0xVA [--summary|--in buf0:16 --ascii]; \
 claim impl 0xA '<C>' --check equiv; \
 calc 'void calc(){out_hex(p,n);out_u64(v);}' [--ascii] (inv_sbox rotl/rotr bswap modinv gf2_* memcpy); \
-both take --data 0xVA:BYTES[:u8|u32|u64] as dat_<va>.";
+both: --data 0xVA:BYTES[:u8|u32|u64] as dat_<va>.";
 
-/// Exact 12 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1, plus `query`, `diff`, `dossier`
-/// and `calc`).
-pub const ALLOWED_VERBS: [&str; 12] = [
+/// Exact 14 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1, plus `query`, `diff`, `dossier`,
+/// `calc`, `solve` and `eval`).
+pub const ALLOWED_VERBS: [&str; 14] = [
     "open", "status", "view", "q", "query", "diff", "mem", "claim", "check", "run", "dossier",
-    "calc",
+    "calc", "solve", "eval",
 ];
 
 /// Verbs allowed inside a `commands` batch of 2+ entries: every allowed verb except the
-/// mutating `open`, `claim`, `check` and `run` and the code-executing `calc`, which must run
-/// alone (via `command`, or as the only entry of `commands`).
-pub const READ_ONLY_VERBS: [&str; 7] = ["status", "view", "q", "query", "mem", "diff", "dossier"];
+/// mutating `open`, `claim`, `check` and `run` and the code-executing `calc` and `eval`,
+/// which must run alone (via `command`, or as the only entry of `commands`). `solve` is
+/// pure-static: it lifts and solves without running target code.
+pub const READ_ONLY_VERBS: [&str; 8] = [
+    "status", "view", "q", "query", "mem", "diff", "dossier", "solve",
+];
 
 /// Maximum number of entries in one `commands` batch.
 pub const MAX_BATCH_COMMANDS: usize = 8;
@@ -138,7 +141,8 @@ impl fmt::Display for ParseCommandError {
             Self::InvalidEscape => f.write_str("E_INVALID_REQUEST: invalid escape sequence"),
             Self::DisallowedVerb(v) => write!(
                 f,
-                "E_INVALID_REQUEST: disallowed verb '{v}' (allowed: open|status|view|q|query|diff|mem|claim|check|run|dossier|calc)"
+                "E_INVALID_REQUEST: disallowed verb '{v}' (allowed: {})",
+                ALLOWED_VERBS.join("|")
             ),
             Self::DisallowedFlag(flag) => {
                 write!(f, "E_INVALID_REQUEST: disallowed flag '{flag}'")
@@ -157,10 +161,14 @@ impl fmt::Display for ParseCommandError {
             }
             Self::ExtraArgument(verb, arg) => {
                 let arg = arg.escape_debug();
+                let expected = if *verb == "calc" {
+                    "pass the whole C17 source as one quoted argument"
+                } else {
+                    "pass one function 0xVA"
+                };
                 write!(
                     f,
-                    "E_INVALID_REQUEST: unexpected extra argument '{arg}' for '{verb}' \
-                     (pass the whole C17 source as one quoted argument)"
+                    "E_INVALID_REQUEST: unexpected extra argument '{arg}' for '{verb}' ({expected})"
                 )
             }
         }
@@ -268,6 +276,17 @@ pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandErro
             positionals += 1;
             if verb == "calc" && positionals > 1 {
                 return Err(ParseCommandError::ExtraArgument("calc", tok.clone()));
+            }
+            // `solve` and `eval` take exactly one function VA.
+            let single: Option<&'static str> = match verb {
+                "solve" => Some("solve"),
+                "eval" => Some("eval"),
+                _ => None,
+            };
+            if let Some(verb) = single
+                && positionals > 1
+            {
+                return Err(ParseCommandError::ExtraArgument(verb, tok.clone()));
             }
             i += 1;
         }
@@ -459,6 +478,8 @@ fn verb_flag_is_bool(verb: &str, flag: &str) -> bool {
         "dossier" => matches!(flag, "--audit"),
         // `calc` accepts only `-h`/`--help` (handled above).
         "calc" => false,
+        "solve" => matches!(flag, "--summary" | "--ascii"),
+        "eval" => matches!(flag, "--probe" | "--ascii"),
         _ => false,
     }
 }
@@ -502,6 +523,11 @@ fn verb_flag_takes_value(verb: &str, flag: &str) -> bool {
         // No `--src <file|->`: the source must be the inline positional. `--data` (repeatable)
         // binds target bytes; its value is a flag value, never the C17 positional.
         "calc" => matches!(flag, "--data"),
+        "solve" => matches!(
+            flag,
+            "--in" | "--ret" | "--ret-ne" | "--out" | "--timeout-ms" | "--max-steps"
+        ),
+        "eval" => matches!(flag, "--in" | "--tap" | "--capture" | "--max-insns"),
         _ => false,
     }
 }
@@ -1541,8 +1567,9 @@ impl ShimServer {
                     id,
                     &usage_error(format!(
                         "E_INVALID_REQUEST: commands[{i}] uses non-batch verb '{verb}'; a batch of \
-                         2+ entries accepts only read-only verbs (status|view|q|query|mem|diff|dossier). \
-                         Run it alone: command: \"{verb} ...\""
+                         2+ entries accepts only read-only verbs ({}). \
+                         Run it alone: command: \"{verb} ...\"",
+                        READ_ONLY_VERBS.join("|")
                     )),
                 );
             }
@@ -2437,6 +2464,7 @@ mod tests {
             "inv_sbox rotl/rotr bswap modinv gf2_* memcpy",
             "--data 0xVA:BYTES[:u8|u32|u64]",
             "dat_<va>",
+            "solve 0xVA [--summary|--in buf0:16 --ascii]",
         ] {
             assert!(
                 TOOL_DESCRIPTION.contains(needle),
@@ -2981,6 +3009,134 @@ mod tests {
     }
 
     #[test]
+    fn solve_and_eval_are_allowlisted_with_their_flags() {
+        let ok = [
+            ("solve 0x401000", vec!["solve", "0x401000"]),
+            (
+                "solve 0x401000 --summary",
+                vec!["solve", "0x401000", "--summary"],
+            ),
+            (
+                "solve 0x401000 --in buf0:16 --in arg1:u64:3 --in arg2:hex:00ff --out buf1:dead --ascii --timeout-ms 60000 --max-steps 9",
+                vec![
+                    "solve",
+                    "0x401000",
+                    "--in",
+                    "buf0:16",
+                    "--in",
+                    "arg1:u64:3",
+                    "--in",
+                    "arg2:hex:00ff",
+                    "--out",
+                    "buf1:dead",
+                    "--ascii",
+                    "--timeout-ms",
+                    "60000",
+                    "--max-steps",
+                    "9",
+                ],
+            ),
+            (
+                "solve 0x401000 --ret 1",
+                vec!["solve", "0x401000", "--ret", "1"],
+            ),
+            (
+                "solve 0x401000 --ret-ne=0",
+                vec!["solve", "0x401000", "--ret-ne=0"],
+            ),
+            (
+                "eval 0x401000 --in buf:00ff --in buf:zero:16 --in u64:7 --tap 0x401020:0:16 --capture 0x404000:64 --max-insns 1000 --ascii",
+                vec![
+                    "eval",
+                    "0x401000",
+                    "--in",
+                    "buf:00ff",
+                    "--in",
+                    "buf:zero:16",
+                    "--in",
+                    "u64:7",
+                    "--tap",
+                    "0x401020:0:16",
+                    "--capture",
+                    "0x404000:64",
+                    "--max-insns",
+                    "1000",
+                    "--ascii",
+                ],
+            ),
+            ("eval 0x401000 --probe", vec!["eval", "0x401000", "--probe"]),
+        ];
+        for (cmd, want) in ok {
+            assert_eq!(parse_lyse_command(cmd).unwrap(), want, "{cmd}");
+        }
+        for (cmd, err) in [
+            (
+                "solve 0x401000 --probe",
+                ParseCommandError::DisallowedFlag("--probe".to_string()),
+            ),
+            (
+                "eval 0x401000 --summary",
+                ParseCommandError::DisallowedFlag("--summary".to_string()),
+            ),
+            (
+                "solve 0x401000 --data 0x1:16",
+                ParseCommandError::DisallowedFlag("--data".to_string()),
+            ),
+            (
+                "solve 0x401000 0x402000",
+                ParseCommandError::ExtraArgument("solve", "0x402000".to_string()),
+            ),
+            (
+                "eval 0x401000 extra",
+                ParseCommandError::ExtraArgument("eval", "extra".to_string()),
+            ),
+        ] {
+            assert_eq!(parse_lyse_command(cmd).unwrap_err(), err, "{cmd}");
+        }
+        assert!(
+            ParseCommandError::ExtraArgument("solve", "x".to_string())
+                .to_string()
+                .contains("pass one function 0xVA")
+        );
+        assert_eq!(ALLOWED_VERBS.len(), 14);
+        assert!(READ_ONLY_VERBS.contains(&"solve"));
+        assert!(!READ_ONLY_VERBS.contains(&"eval"));
+    }
+
+    #[test]
+    fn solve_batches_with_read_only_verbs_while_eval_runs_alone() {
+        let script = TempScript::new("batch-solve", RECORDING_MOCK);
+        let server = server_for(&script, DEFAULT_MAX_OUTPUT_BYTES);
+        let reply = call_batch_json(
+            &server,
+            &[
+                "dossier 0x401000",
+                "solve 0x401000 --summary",
+                "solve 0x401000 --in buf0:16 --ascii",
+            ],
+        );
+        assert_eq!(is_error(&reply), Some(false), "{reply:?}");
+        assert_eq!(
+            ran_log(&script),
+            "dossier 0x401000\nsolve 0x401000 --summary\nsolve 0x401000 --in buf0:16 --ascii\n"
+        );
+
+        // `eval` runs target code (emulated): never inside a 2+ entry batch.
+        let reply = call_batch_json(&server, &["solve 0x401000", "eval 0x401000"]);
+        assert_eq!(is_error(&reply), Some(true), "{reply:?}");
+        let text = content_text(&reply);
+        assert!(text.contains("non-batch verb 'eval'"), "{text}");
+        assert!(
+            text.contains("(status|view|q|query|mem|diff|dossier|solve)"),
+            "{text}"
+        );
+        // Alone it runs, as `command` or as the only `commands` entry.
+        let one = call_batch_json(&server, &["eval 0x401000 --probe"]);
+        assert_eq!(is_error(&one), Some(false), "{one:?}");
+        assert!(ran_log(&script).ends_with("eval 0x401000 --probe\n"));
+    }
+
+    #[test]
     fn batch_output_stays_inside_byte_cap() {
         let noisy = TempScript::new(
             "batch-noisy",
@@ -3130,6 +3286,7 @@ mod tests {
                 "calc",
             ),
             (vec!["calc --help", "claim --help"], "calc"),
+            (vec!["solve 0x401000", "eval 0x401000 --probe"], "eval"),
         ] {
             let reply = call_batch_json(&server, &batch);
             assert_eq!(is_error(&reply), Some(true), "{batch:?}");

@@ -92,7 +92,9 @@ impl NativeWorker {
             | WorkerRequest::VerifyCheck { .. }
             | WorkerRequest::InspectApk { .. }
             | WorkerRequest::InspectIpa { .. }
-            | WorkerRequest::ExtractContainerSlice { .. } => {
+            | WorkerRequest::ExtractContainerSlice { .. }
+            | WorkerRequest::SolveTransform(_)
+            | WorkerRequest::EvalFn(_) => {
                 WorkerResponse::Error(TypedError::new(ErrorCode::Unsupported, 0))
             }
         }

@@ -79,6 +79,13 @@ pub trait Zone2ATransport: Send + Sync {
         None
     }
 
+    /// Whether a `w-sleigh` worker answers `SolveTransform` and `EvalFn` in this
+    /// transport's sessions. `false` unless the transport knows it does, so the
+    /// `solve-transform` and `eval-fn` cells of `pub/caps.tsv` stay `unsupported`.
+    fn sleigh_provisioned(&self) -> bool {
+        false
+    }
+
     /// Evict any Zone 2A sessions idle longer than the configured idle timeout (§5.5).
     /// Returns the `BinarySha256` keys of evicted sessions.
     fn evict_idle(&self) -> Vec<BinarySha256> {
@@ -172,6 +179,9 @@ pub struct VmmZone2AConfig {
     pub idle_timeout: Duration,
     pub connect_timeout: Duration,
     pub rpc_timeout: Duration,
+    /// The guest image ships `w-sleigh` and its init arguments configure `--w-sleigh`
+    /// (`lysed --guest-has-w-sleigh`). Default `false`.
+    pub sleigh_provisioned: bool,
 }
 
 impl VmmZone2AConfig {
@@ -192,6 +202,7 @@ impl VmmZone2AConfig {
             idle_timeout: DEFAULT_VM_IDLE_TIMEOUT,
             connect_timeout: DEFAULT_VM_CONNECT_TIMEOUT,
             rpc_timeout: DEFAULT_WORKER_RPC_TIMEOUT,
+            sleigh_provisioned: false,
         }
     }
 }
@@ -354,6 +365,10 @@ impl Zone2ATransport for VmmZone2A {
         self.sandbox.tier()
     }
 
+    fn sleigh_provisioned(&self) -> bool {
+        self.config.sleigh_provisioned
+    }
+
     fn prove_capabilities(&self) -> CapabilityMatrix {
         match self.sandbox.prove() {
             Ok(proof) => match proof.tier {
@@ -449,12 +464,20 @@ pub struct LocalGuestConfig {
     pub w_ghidra_bin: Option<PathBuf>,
     pub w_dex_bin: Option<PathBuf>,
     pub w_apple_bin: Option<PathBuf>,
+    /// `w-sleigh` (`SolveTransform`, `EvalFn`). [`LocalGuestConfig::new`] finds an
+    /// executable `w-sleigh` next to `w_native_bin`; set `None` to run without it.
+    pub w_sleigh_bin: Option<PathBuf>,
+    /// Compiled SLEIGH specifications for `w-sleigh` (`--sleigh-dir`). Defaults to
+    /// `$LYSE_SLEIGH_DIR`; `None` leaves the choice to `w-sleigh`.
+    pub sleigh_dir: Option<PathBuf>,
     /// Extra `w-native` arguments, passed before `--sample <sample>` (`--w-native-arg`).
     pub w_native_args: Vec<OsString>,
     /// Extra `w-kuna` arguments, e.g. `--kuna-bin <path>` (`--w-kuna-arg`).
     pub w_kuna_args: Vec<OsString>,
     /// Extra `w-ghidra` arguments (`--w-ghidra-arg`).
     pub w_ghidra_args: Vec<OsString>,
+    /// Extra `w-sleigh` arguments (`--w-sleigh-arg`).
+    pub w_sleigh_args: Vec<OsString>,
     isolation_tier: IsolationTier,
     pub max_live_vms: usize,
     pub idle_timeout: Duration,
@@ -469,6 +492,7 @@ impl LocalGuestConfig {
     /// Defaults strictly to [`IsolationTier::ProcessJailedDegraded`] so local-guest
     /// never claims `microvm-strict` in `caps.tsv` or footers.
     pub fn new(sock_dir: PathBuf, lyse_guest_bin: PathBuf, w_native_bin: PathBuf) -> Self {
+        let w_sleigh_bin = sibling_executable(&w_native_bin, "w-sleigh");
         Self {
             sock_dir,
             lyse_guest_bin,
@@ -477,9 +501,14 @@ impl LocalGuestConfig {
             w_ghidra_bin: None,
             w_dex_bin: None,
             w_apple_bin: None,
+            w_sleigh_bin,
+            sleigh_dir: std::env::var_os("LYSE_SLEIGH_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
             w_native_args: Vec::new(),
             w_kuna_args: Vec::new(),
             w_ghidra_args: Vec::new(),
+            w_sleigh_args: Vec::new(),
             isolation_tier: IsolationTier::ProcessJailedDegraded,
             max_live_vms: DEFAULT_MAX_LIVE_VMS,
             idle_timeout: DEFAULT_VM_IDLE_TIMEOUT,
@@ -492,12 +521,33 @@ impl LocalGuestConfig {
         self.isolation_tier
     }
 
+    /// The extra `w-sleigh` arguments: `--w-sleigh-arg`s, then `--sleigh-dir <dir>` unless
+    /// those already name one (`w-sleigh` rejects `--sleigh-dir` given twice).
+    fn w_sleigh_extra_args(&self) -> Vec<OsString> {
+        let mut args = self.w_sleigh_args.clone();
+        if let Some(dir) = &self.sleigh_dir
+            && !args.iter().any(|a| a == "--sleigh-dir")
+        {
+            args.push("--sleigh-dir".into());
+            args.push(dir.clone().into_os_string());
+        }
+        args
+    }
+
     /// Override the declared isolation tier for unit-test harnesses ONLY.
     /// Never call outside test harnesses: `LocalGuestZone2A` provides no microVM boundary.
     pub fn with_isolation_tier_for_test_only(mut self, tier: IsolationTier) -> Self {
         self.isolation_tier = tier;
         self
     }
+}
+
+/// `name` in the directory of `bin`, when it is an executable regular file.
+#[cfg(any(test, debug_assertions, feature = "local-guest-test"))]
+fn sibling_executable(bin: &Path, name: &str) -> Option<PathBuf> {
+    let candidate = bin.parent()?.join(name);
+    let meta = fs::metadata(&candidate).ok()?;
+    (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(candidate)
 }
 
 #[cfg(any(test, debug_assertions, feature = "local-guest-test"))]
@@ -619,6 +669,15 @@ impl LocalGuestZone2A {
                 sample_path,
             );
         }
+        if let Some(ref w_sleigh) = self.config.w_sleigh_bin {
+            Self::push_worker(
+                &mut cmd,
+                "--w-sleigh",
+                w_sleigh,
+                &self.config.w_sleigh_extra_args(),
+                sample_path,
+            );
+        }
         if let Some(ref w_dex) = self.config.w_dex_bin {
             cmd.arg("--w-dex")
                 .arg(w_dex)
@@ -720,6 +779,10 @@ impl Zone2ATransport for LocalGuestZone2A {
 
     fn t3_provisioned(&self) -> Option<bool> {
         Some(self.config.w_ghidra_bin.is_some())
+    }
+
+    fn sleigh_provisioned(&self) -> bool {
+        self.config.w_sleigh_bin.is_some()
     }
 
     fn prove_capabilities(&self) -> CapabilityMatrix {
@@ -837,5 +900,80 @@ mod local_guest_tests {
         ];
         assert_eq!(args[..14], want.map(OsStr::new));
         assert_eq!(args[14..], [OsStr::new("--w-native-arg"), OsStr::new("/s")]);
+    }
+
+    fn make_file(path: &Path, mode: u32) {
+        fs::write(path, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn w_sleigh_is_discovered_next_to_w_native_and_gets_sample_and_sleigh_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "lyse-z2a-sleigh-{}-{}",
+            std::process::id(),
+            SOCK_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let native = dir.join("w-native");
+        make_file(&native, 0o755);
+        let new =
+            || LocalGuestConfig::new(dir.join("sock"), dir.join("lyse-guest"), native.clone());
+
+        // Absent, or present but not executable: not provisioned.
+        let cfg = new();
+        assert_eq!(cfg.w_sleigh_bin, None);
+        let sleigh = dir.join("w-sleigh");
+        make_file(&sleigh, 0o644);
+        assert_eq!(new().w_sleigh_bin, None);
+        fs::create_dir_all(dir.join("w-sleigh.d")).unwrap();
+        assert_eq!(sibling_executable(&native, "w-sleigh.d"), None);
+
+        // Executable next to w-native: discovered and reported to the daemon.
+        make_file(&sleigh, 0o755);
+        let mut cfg = new();
+        assert_eq!(cfg.w_sleigh_bin.as_deref(), Some(sleigh.as_path()));
+        cfg.sleigh_dir = Some(PathBuf::from("/opt/sleigh specs"));
+        cfg.w_sleigh_args = vec!["--lockdown".into()];
+        let z = LocalGuestZone2A::new(cfg.clone()).unwrap();
+        assert!(z.sleigh_provisioned());
+
+        let mut cmd = Command::new("/bin/lyse-guest");
+        LocalGuestZone2A::push_worker(
+            &mut cmd,
+            "--w-sleigh",
+            &sleigh,
+            &cfg.w_sleigh_extra_args(),
+            Path::new("/state/samples/s"),
+        );
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        let want = [
+            "--w-sleigh",
+            sleigh.to_str().unwrap(),
+            "--w-sleigh-arg",
+            "--lockdown",
+            "--w-sleigh-arg",
+            "--sleigh-dir",
+            "--w-sleigh-arg",
+            "/opt/sleigh specs",
+            "--w-sleigh-arg",
+            "--sample",
+            "--w-sleigh-arg",
+            "/state/samples/s",
+        ];
+        assert_eq!(args, want.map(OsStr::new));
+
+        // An explicit `--w-sleigh-arg --sleigh-dir` wins over the configured directory.
+        let mut explicit = cfg.clone();
+        explicit.w_sleigh_args = vec!["--sleigh-dir".into(), "/explicit".into()];
+        assert_eq!(
+            explicit.w_sleigh_extra_args(),
+            vec![OsString::from("--sleigh-dir"), OsString::from("/explicit")]
+        );
+
+        // An explicit `None` turns it off.
+        cfg.w_sleigh_bin = None;
+        assert!(!LocalGuestZone2A::new(cfg).unwrap().sleigh_provisioned());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

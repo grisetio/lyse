@@ -131,6 +131,9 @@ fn status_job(env: &LyseEnv, job_id: JobId) -> Result<ExitCode, CliError> {
         DaemonResponse::JobAccepted { .. } => Err(CliError::internal(
             "E_INTERNAL: unexpected JobAccepted response to JobStatus",
         )),
+        DaemonResponse::SolveTransform(_) | DaemonResponse::EvalFn(_) => Err(CliError::internal(
+            "E_INTERNAL: unexpected solver response to JobStatus",
+        )),
     }
 }
 
@@ -518,7 +521,7 @@ const SCHEMA_LINE: &str = "schema: fn(entry_va,size,name,lib,n_blocks,sym,flags)
 const HINT_LINES: [&str; 3] = [
     "tips: dossier 0xVA|--audit|--diff <ws> | view 0xVA --c --depth 2 --rodata --deref-syms | view --match <pat> --c | view --all --c | view 0xVA --c --outline | --t3",
     "tips: diff [<ws_old> [ws_new]] | query paths --to <import|0xVA> | query consts <hex|0xIMM|text> | query suspicious | q '<sql>' --header --hex | view idx/strings.tsv --match <s>",
-    "tips: claim impl 0xVA '<C>' [--data 0xVA:LEN[:u32]] --check equiv (blocks; verdict = exit code) | mem 0xVA <len> --u8|--u32|--u64 (C array) | calc 'void calc(){out_hex(p,n);out_u64(v);}' [--data 0xVA:BYTES[:u8|u32|u64] as dat_<va>] [--ascii] (sandboxed hex; --ascii adds framed text; CONCAT44/SUB84/ZEXT48, inv_sbox,rotl/rotr,bswap,modinv,gf2_solve_u64,gf2_inv_bytes,gf256_mul/inv,load_le/be,memcpy built in) | open <bin> --preanalyze | --no-wait queues",
+    "tips: claim impl 0xVA '<C>' [--data 0xVA:LEN[:u32]] --check equiv (blocks; verdict = exit code) | mem 0xVA <len> --u8|--u32|--u64 (C array) | calc 'void calc(){out_hex(p,n);out_u64(v);}' [--data 0xVA:BYTES[:u8|u32|u64] as dat_<va>] [--ascii] (sandboxed hex; --ascii adds framed text; CONCAT44/SUB84/ZEXT48, inv_sbox,rotl/rotr,bswap,modinv,gf2_solve_u64,gf2_inv_bytes,gf256_mul/inv,load_le/be,memcpy built in) | solve 0xVA [--summary|--in buf0:16 --ascii] | open <bin> --preanalyze | --no-wait queues",
 ];
 
 fn current_host_os_isa() -> Option<HostOsIsa> {
@@ -572,6 +575,11 @@ mod tests {
         ] {
             assert!(calc_line.contains(want), "missing {want:?} in {calc_line}");
         }
+        // The pure-static solver is advertised next to `calc`, after its tip.
+        let solve = calc_line
+            .find("solve 0xVA [--summary|--in buf0:16 --ascii]")
+            .expect("solve tip");
+        assert!(solve > calc_line.find("calc '").unwrap());
         // The tips stay a small share of the 3500-byte status budget.
         assert!(tips.len() < 1100, "{} bytes", tips.len());
     }

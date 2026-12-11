@@ -43,6 +43,8 @@ VERBS:
   run    [--bp 0xVA]... [--entry] [--mem 0xVA:LEN]... [--regs N] [--max-stops N] [--timeout-ms N] [--backend auto|firecracker|lume|cold-linux] [--wait]
   status [job_id] [--verify]
   calc   '<c17: void calc(void){out_hex(buf,n);} | uint64_t calc(void){...}>' | --src -  [--data [name=]0xVA:BYTES[:u32|...]]... [--ascii]   (sandboxed, hex-only stdout; --ascii adds framed text)
+  solve  <0xVA> [--summary] [--in buf<N>:<len>|arg<N>:u64:<v>|arg<N>:hex:<hex>]... [--ret <v>|--ret-ne <v>|--out buf<N>:<hex>] [--ascii] [--timeout-ms <ms>] [--max-steps <n>]   (pure-static SLEIGH transform solve)
+  eval   <0xVA> [--in buf:<hex>|buf:zero:<len>|u64:<v>]... [--probe] [--tap 0xVA:<arg>:<len>]... [--capture 0xVA:<len>]... [--max-insns <n>] [--ascii]   (Zone 2A micro-emulation; lysed --enable-eval)
 
   view, claim, and check block by default (view 15 s, --t3 120 s, claim/check 30 s);
   --no-wait queues and prints the job ID; --wait [--timeout <s>] blocks up to 300 s.
@@ -101,8 +103,10 @@ fn run() -> Result<ExitCode, CliError> {
                     "run" => cmds::run::execute(&mut parser, &mut ws_flag),
                     "status" => cmds::status::execute(&mut parser, &mut ws_flag),
                     "calc" => cmds::calc::execute(&mut parser, &mut ws_flag),
+                    "solve" => cmds::solve::execute(&mut parser, &mut ws_flag),
+                    "eval" => cmds::eval::execute(&mut parser, &mut ws_flag),
                     _ => Err(CliError::usage(format!(
-                        "E_INVALID_REQUEST: unknown verb '{verb}' (expected open|status|view|q|query|diff|dossier|mem|claim|check|run|calc)"
+                        "E_INVALID_REQUEST: unknown verb '{verb}' (expected open|status|view|q|query|diff|dossier|mem|claim|check|run|calc|solve|eval)"
                     ))),
                 };
             }

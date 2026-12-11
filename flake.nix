@@ -160,7 +160,7 @@
           ++ lib.optional (builtins.pathExists ./tests/corpus) ./tests/corpus
         );
       };
-      # SLEIGH processor specs (x86 and AARCH64) extracted from the nixpkgs
+      # SLEIGH processor specs (x86, AARCH64, and ARM) extracted from the nixpkgs
       # Ghidra source tarball so `w-verify` tests run hermetically in `nix develop`
       # on every host without needing `/tmp/lyse-sleigh-specs` or a Linux builder.
       sleighSpecsFor =
@@ -169,7 +169,7 @@
           ghidra = pkgsFor.${guestSystemFor system}.ghidra;
         in
         pkgs.runCommand "ghidra-sleigh-specs-${ghidra.version}" { } ''
-          for proc in x86 AARCH64; do
+          for proc in x86 AARCH64 ARM; do
             mkdir -p "$out/Ghidra/Processors/$proc/data"
             cp -R ${ghidra.src}/Ghidra/Processors/"$proc"/data/languages \
               "$out/Ghidra/Processors/$proc/data/"

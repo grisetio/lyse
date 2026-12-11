@@ -18,8 +18,11 @@ use lyse_proto::id::{BinarySha256, FnContentHash, FnHashAlg, FnId, Sha256, Slice
 use lyse_proto::manifest::RenderEngine;
 use lyse_proto::token::{Keyword, Token};
 use lyse_proto::wire::{
-    ContainerKind, ErrorCode, MAX_FRAME_LEN, MechCheckResult, MobileContainerFacts, SliceRecord,
-    T0T1Facts, TypedError, TypedVerdict, WireCodec, WorkerRequest, WorkerResponse, write_frame,
+    ContainerKind, ErrorCode, EvalArg, EvalFnRequest, EvalFnResult, EvalMode, EvalStatus,
+    MAX_FRAME_LEN, MechCheckResult, MobileContainerFacts, SliceRecord, SolveGoal, SolveInputSpec,
+    SolveMode, SolveStatus, SolveTransformRequest, SolveTransformResult, SolveUnknownReason,
+    SolvedArg, T0T1Facts, TypedError, TypedVerdict, WireCodec, WorkerRequest, WorkerResponse,
+    write_frame,
 };
 
 use super::*;
@@ -1301,11 +1304,14 @@ fn wait_gone(pid: i32) {
 }
 
 #[test]
-fn only_w_native_and_w_kuna_are_resident() {
+fn only_w_native_w_kuna_and_w_sleigh_are_resident() {
     for kind in WorkerKind::ALL {
         assert_eq!(
             kind.is_resident(),
-            matches!(kind, WorkerKind::Native | WorkerKind::Kuna),
+            matches!(
+                kind,
+                WorkerKind::Native | WorkerKind::Kuna | WorkerKind::Sleigh
+            ),
             "{kind:?}"
         );
     }
@@ -1855,4 +1861,189 @@ fn t2_batch_results_must_answer_every_requested_va_in_order() {
         Supervisor::new(cfg).handle(&req),
         err(ErrorCode::Unauthorized, 10)
     );
+}
+
+// ---------------------------------------------------------------- w-sleigh
+
+fn solve_req() -> WorkerRequest {
+    WorkerRequest::SolveTransform(SolveTransformRequest {
+        slice_sha256: sha(),
+        entry_va: 0x401000,
+        mode: SolveMode::Invert,
+        inputs: vec![SolveInputSpec::SymBuf { arg_idx: 0, len: 4 }],
+        goal: SolveGoal::Auto,
+        max_steps: 1000,
+        timeout_ms: 1000,
+    })
+}
+
+fn solved(bytes: &[u8]) -> WorkerResponse {
+    WorkerResponse::SolveTransform(Box::new(SolveTransformResult {
+        status: SolveStatus::Sat,
+        unknown_reason: SolveUnknownReason::None,
+        stages: Vec::new(),
+        solutions: vec![SolvedArg {
+            arg_idx: 0,
+            bytes: bytes.to_vec(),
+        }],
+        verified_forward: true,
+        insns_lifted: 3,
+        stages_inverted: 0,
+        elapsed_ms: 1,
+    }))
+}
+
+fn eval_req() -> WorkerRequest {
+    WorkerRequest::EvalFn(EvalFnRequest {
+        slice_sha256: sha(),
+        entry_va: 0x402000,
+        mode: EvalMode::Call,
+        args: vec![EvalArg::Buf(vec![0; 4])],
+        taps: Vec::new(),
+        captures: Vec::new(),
+        max_insns: 1000,
+    })
+}
+
+fn evaluated(out: &[u8]) -> WorkerResponse {
+    WorkerResponse::EvalFn(Box::new(EvalFnResult {
+        status: EvalStatus::Ok,
+        detail_va: 0,
+        ret: 1,
+        insns: 10,
+        out_bufs: vec![(0, out.to_vec())],
+        mem_diffs: Vec::new(),
+        tap_hits: Vec::new(),
+        probe: None,
+    }))
+}
+
+#[test]
+fn zone_2a_serves_solver_requests_on_one_resident_w_sleigh() {
+    let tmp = TempDir::new("sleigh-res");
+    let sleigh = Mock::new(tmp.path(), "sleigh", RESIDENT);
+    let kuna = Mock::new(tmp.path(), "kuna", RESIDENT);
+    sleigh.respond_nth(0, &solved(b"KEY!"));
+    sleigh.respond_nth(1, &evaluated(b"OUT!"));
+    sleigh.respond_nth(2, &solved(b"AGN!"));
+    kuna.respond_nth(0, &decompiled(7, RenderEngine::Kuna));
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.set_worker(WorkerKind::Sleigh, sleigh.cmd());
+    cfg.set_worker(WorkerKind::Kuna, kuna.cmd());
+    let mut host = Host::start(cfg);
+
+    assert!(sleigh.spawns().is_empty(), "started on the first request");
+    assert_eq!(host.call(&solve_req()), solved(b"KEY!"));
+    assert_eq!(host.call(&eval_req()), evaluated(b"OUT!"));
+    // Another resident kind in between does not disturb it.
+    assert_eq!(host.call(&t2(7)), decompiled(7, RenderEngine::Kuna));
+    assert_eq!(host.call(&solve_req()), solved(b"AGN!"));
+    assert_eq!(sleigh.nth_request(0), Some(solve_req()));
+    assert_eq!(sleigh.nth_request(1), Some(eval_req()));
+    assert_eq!(sleigh.nth_request(2), Some(solve_req()));
+    assert_eq!(kuna.nth_request(0), Some(t2(7)));
+    let spawns = sleigh.spawns();
+    assert_eq!(spawns.len(), 1, "one w-sleigh for every solver request");
+
+    let (end, seen) = host.finish();
+    assert_eq!(end, ServeEnd::HostClosed);
+    assert!(sleigh.dir.join("clean-exit").exists(), "clean shutdown");
+    wait_gone(spawns[0]);
+    assert_no_canary(&seen);
+}
+
+#[test]
+fn w_sleigh_is_optional_and_unsupported_when_absent() {
+    let tmp = TempDir::new("sleigh-miss");
+    let m = Mock::new(tmp.path(), "w", MARK_ECHO);
+    m.respond(&solved(b"KEY!"));
+    // A complete Zone 2A image without w-sleigh: no other worker stands in.
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.set_worker(WorkerKind::Native, m.cmd());
+    cfg.set_worker(WorkerKind::Kuna, m.cmd());
+    cfg.set_worker(WorkerKind::Ghidra, m.cmd());
+    cfg.set_worker(WorkerKind::Dex, m.cmd());
+    cfg.set_worker(WorkerKind::Apple, m.cmd());
+    let sup = Supervisor::new(cfg);
+    assert_eq!(sup.handle(&solve_req()), err(ErrorCode::Unsupported, 11));
+    assert_eq!(sup.handle(&eval_req()), err(ErrorCode::Unsupported, 12));
+    assert!(!m.dir.join("ran").exists(), "no worker was started");
+
+    // Configured but not installed (or not executable): `Unsupported`, never a
+    // spawn failure, and nothing is started.
+    let not_exec = tmp.path().join("w-sleigh-noexec");
+    std::fs::write(&not_exec, b"#!/bin/sh\n").unwrap();
+    for program in [PathBuf::from("/nonexistent/w-sleigh"), not_exec] {
+        let mut cfg = config(Zone::Analysis, tmp.path());
+        cfg.set_worker(WorkerKind::Sleigh, WorkerCmd::new(program));
+        let sup = Supervisor::new(cfg);
+        assert_eq!(sup.handle(&solve_req()), err(ErrorCode::Unsupported, 11));
+        assert_eq!(sup.handle(&eval_req()), err(ErrorCode::Unsupported, 12));
+        assert_eq!(sup.resident_pid(WorkerKind::Sleigh), None);
+    }
+}
+
+#[test]
+fn zone_2b_never_runs_w_sleigh() {
+    let tmp = TempDir::new("sleigh-2b");
+    let sleigh = Mock::new(tmp.path(), "sleigh", MARK_ECHO);
+    sleigh.respond(&solved(b"KEY!"));
+    for (req, tag) in [(solve_req(), 11), (eval_req(), 12)] {
+        let mut cfg = config(Zone::Verifier, tmp.path());
+        // Even a configured w-sleigh is never reached from Zone 2B (INV-2B-1).
+        cfg.set_worker(WorkerKind::Sleigh, sleigh.cmd());
+        let mut host = Host::start(cfg);
+        assert_eq!(host.call(&req), err(ErrorCode::Unauthorized, tag));
+        assert_eq!(host.finish().0, ServeEnd::SingleShotDone);
+        assert!(!sleigh.dir.join("ran").exists());
+    }
+    assert_eq!(WorkerKind::Sleigh.zone(), Zone::Analysis);
+}
+
+#[test]
+fn w_sleigh_results_must_answer_the_request() {
+    // A solution of the wrong length, or for an argument that is not symbolic.
+    assert_eq!(
+        check_response(&solve_req(), &solved(b"TOO LONG")),
+        Err(mismatch::SLEIGH_ANSWER)
+    );
+    assert_eq!(check_response(&solve_req(), &solved(b"KEY!")), Ok(()));
+    // An output buffer for an argument that is not a buffer.
+    let WorkerResponse::EvalFn(mut r) = evaluated(b"OUT!") else {
+        unreachable!()
+    };
+    r.out_bufs[0].0 = 1;
+    assert_eq!(
+        check_response(&eval_req(), &WorkerResponse::EvalFn(r)),
+        Err(mismatch::SLEIGH_ANSWER)
+    );
+    // Crossed kinds, and typed errors always pass.
+    assert_eq!(
+        check_response(&solve_req(), &evaluated(b"OUT!")),
+        Err(mismatch::KIND)
+    );
+    assert_eq!(
+        check_response(&eval_req(), &solved(b"KEY!")),
+        Err(mismatch::KIND)
+    );
+    assert_eq!(
+        check_response(&eval_req(), &err(ErrorCode::Timeout, 1)),
+        Ok(())
+    );
+
+    // A resident w-sleigh whose answer does not match is replaced.
+    let tmp = TempDir::new("sleigh-bad");
+    let sleigh = Mock::new(tmp.path(), "sleigh", RESIDENT);
+    sleigh.respond_nth(0, &solved(b"TOO LONG"));
+    sleigh.respond_nth(1, &solved(b"KEY!"));
+    let mut cfg = config(Zone::Analysis, tmp.path());
+    cfg.set_worker(WorkerKind::Sleigh, sleigh.cmd());
+    let sup = Supervisor::new(cfg);
+    assert_eq!(
+        sup.handle(&solve_req()),
+        wf(detail::MISMATCH, mismatch::SLEIGH_ANSWER)
+    );
+    assert_eq!(sup.resident_pid(WorkerKind::Sleigh), None);
+    assert_eq!(sup.handle(&solve_req()), solved(b"KEY!"));
+    assert_eq!(sleigh.spawns().len(), 2);
 }

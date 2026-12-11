@@ -384,7 +384,7 @@ pub fn execute(
             };
             let source = prepend_data_bindings(&env, &data_specs, source)?;
             let input_domain = match domain_spec {
-                Some(ref spec) => claim_spec::parse_domain_spec(spec)?,
+                Some(ref spec) => claim_spec::parse_domain_spec_with_source(spec, Some(&source))?,
                 None => claim_spec::infer_domain_from_c(&source)?,
             };
             let stub_spec = stub_specs
@@ -618,6 +618,9 @@ fn dispatch_claim_request(
         DaemonResponse::Error(err) => Err(CliError::from_typed_error(err)),
         DaemonResponse::JobStatus { .. } => Err(CliError::internal(
             "E_INTERNAL: unexpected JobStatus response to claim",
+        )),
+        DaemonResponse::SolveTransform(_) | DaemonResponse::EvalFn(_) => Err(CliError::internal(
+            "E_INTERNAL: unexpected solver response to claim",
         )),
     }
 }
