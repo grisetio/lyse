@@ -61,26 +61,32 @@ use crate::error::CliError;
 
 const USAGE: &str = "\
 usage: lyse calc '<c17 source>' | lyse calc --src -   (stdin, max 32 KiB)
-                 [--data [name=]0xVA:LEN[:u8|u16|u32|u64|u16be|u32be|u64be]]... [--ws <id>]
+                 [--data [name=]0xVA:BYTES[:u8|u16|u32|u64|u16be|u32be|u64be]]... [--ascii] [--ws <id>]
   Compiles and runs pure freestanding C17 in a sandbox; stdout is hex only.
   Define void calc(void) and print with out_hex(const void *buf, size_t len)
   (lowercase hex + newline) or out_u64(uint64_t v) (0x<16 hex> + newline), or
   define an integer-returning calc(void) whose value is printed with out_u64.
   Provided: stdint.h stddef.h stdbool.h limits.h, memcpy memset memmove memcmp strlen,
   and Ghidra intrinsics CONCATxy ZEXTxy SEXTxy SUBxy CARRYn SCARRYn SBORROWn.
-  Helpers: rotl32 rotr32 rotl64 rotr64 bswap16/32/64 modinv32/64 (odd a, else 0) inv_sbox(sbox,inv).
-  --data binds target bytes (rodata, initialized data, or non-function code; LEN is a
+  Helpers (emitted only when called): rotl/rotr 8/16/32/64, bswap16/32/64,
+  modinv32/64 (odd a, else 0), inv_sbox(sbox,inv), load_le/be16/32/64(p),
+  store_le/be16/32/64(p,v), gf256_mul(a,b,poly) gf256_inv(a,poly) (poly 0 = AES 0x11b),
+  aes_sbox_fill(out) aes_inv_sbox_fill(out), gf2_solve_u64(rows,rhs,n,&x) (n<=64),
+  gf2_inv_bytes(mat,inv,n) gf2_apply_bytes(mat,in,out,n) (n<=256, row = (n+7)/8 bytes,
+  bit j at row[j>>3]>>(j&7)); the GF(2) ones return 1 on success, 0 if singular.
+  --data binds target bytes (rodata, initialized data, or non-function code; BYTES is a
   decimal byte count, e.g. 0x402000:256:u8; default type u8, little-endian unless *be) as
-  const uintN_t <name>[LEN/width] plus const size_t <name>_len = LEN/width
-  (default name dat_<va>); at most 16 bindings, 16384 B each, 65536 B total.
-  Only --data opens the workspace.
+  const uintN_t <name>[BYTES/width] plus const size_t <name>_len = BYTES/width
+  (default name dat_<va>, e.g. dat_402000; not p); at most 16 bindings, 16384 B each,
+  65536 B total. Only --data opens the workspace.
+  --ascii: after each out_hex line, also print its bytes as text inside an untrusted
+  frame (non-printable bytes as \\xHH); without it stdout is hex only.
   No libc, I/O, extern, asm, attributes, or main; 2 s limit; output max 4096 B / 200 lines.
   example: lyse calc 'uint64_t calc(void){ uint64_t h=0xcbf29ce484222325; h^=0x61; return h*0x100000001b3; }'
   example: lyse calc --data 0x405000:1024:u32 'void calc(void){ out_u64(dat_405000[1]); }'";
 
 /// Flag summary printed after a parse error (one line).
-const FLAGS_HINT: &str =
-    "'<c17 source>' | --src -  [--data [name=]0xVA:LEN[:u8|u16|u32|u64|u16be|u32be|u64be]]...";
+const FLAGS_HINT: &str = "'<c17 source>' | --src -  [--data [name=]0xVA:BYTES[:u8|u16|u32|u64|u16be|u32be|u64be] (as dat_<va>)]... [--ascii]";
 
 /// One-line recovery example for a bad `--data` spec (LEN is a byte count).
 const DATA_HINT: &str =
@@ -196,12 +202,34 @@ size_t strlen(const char *s);
 ";
 
 /// Pure-arithmetic `static inline` helpers for recomputing ciphers and inverting
-/// their steps, by name. Shift counts are masked, so no input is undefined behavior.
-/// `modinvN(a)` is the inverse of odd `a` modulo 2^N by Newton iteration (an odd
-/// `a` is its own inverse to 3 bits, and each step doubles the correct bits), or 0
-/// for even `a`. `inv_sbox(sbox, inv)` writes the inverse of a byte permutation.
+/// their steps, by name. Shift counts are masked and every index is bounded, so no
+/// input is undefined behavior.
+///
+/// - `rotlN` / `rotrN` (N = 8, 16, 32, 64) rotate by `r mod N`; `bswapN` byte-swap.
+/// - `modinvN(a)` is the inverse of odd `a` modulo 2^N by Newton iteration (an odd
+///   `a` is its own inverse to 3 bits, and each step doubles the correct bits), or 0
+///   for even `a`. `inv_sbox(sbox, inv)` writes the inverse of a byte permutation.
+/// - `load_le16..64` / `load_be16..64` and `store_le16..64` / `store_be16..64` read
+///   and write through `const void *` / `void *` one byte at a time (no alignment or
+///   aliasing assumption).
+/// - `gf256_mul(a, b, poly)` multiplies in GF(2^8) modulo `poly` (the x^8 bit is
+///   implied, so `0x1b` and `0x11b` agree; 0 means AES `0x11b`) with a fixed 8-step
+///   shift-and-add; `gf256_inv(a, poly)` is `a^254` (0 for 0; the field inverse when
+///   `poly` is irreducible). `aes_sbox_fill` / `aes_inv_sbox_fill` derive the AES
+///   S-box and its inverse from `gf256_inv` and the affine map (no tables).
+/// - `gf2_solve_u64(rows, rhs, n, &x)` solves `A x = b` over GF(2) for `1 <= n <= 64`
+///   (bit `j` of `rows[i]` is `A[i][j]`, bit `i` of `rhs` is `b[i]`); 1 and `x` when
+///   the solution is unique, 0 (and `x = 0`) when `A` is singular or `n` is out of
+///   range.
+/// - `gf2_inv_bytes(mat, inv, n)` inverts an `n x n` GF(2) matrix, `1 <= n <= 256`,
+///   with row `i` packed in `(n + 7) / 8` bytes from `mat + i * stride` and bit `j` at
+///   `(row[j >> 3] >> (j & 7)) & 1`; 1 on success, 0 when singular or out of range.
+///   `gf2_apply_bytes(mat, in, out, n)` computes `out = mat * in` for an `n`-bit
+///   vector in the same packing. Both allow `inv == mat` / `out == in`.
+///
 /// [`candidate_unit`] emits only those the candidate calls and never defines, so a
-/// candidate keeping its own `rotl32` or an `inv_sbox` array still compiles.
+/// candidate keeping its own `rotl32` or an `inv_sbox` array still compiles; their
+/// internals come from [`PRIVATE_HELPERS`].
 pub(crate) const CRYPTO_HELPERS: &[(&str, &str)] = &[
     (
         "rotl32",
@@ -247,6 +275,232 @@ x *= 2ULL - a * x; x *= 2ULL - a * x; x *= 2ULL - a * x; x *= 2ULL - a * x; x *=
     (
         "inv_sbox",
         "static inline void inv_sbox(const uint8_t sbox[256], uint8_t inv[256]) { uint8_t tmp[256]; for (size_t i = 0; i < 256; i++) tmp[i] = sbox[i]; for (size_t i = 0; i < 256; i++) inv[tmp[i]] = (uint8_t)i; }\n",
+    ),
+    (
+        "rotl8",
+        "static inline uint8_t rotl8(uint8_t x, unsigned r) { return lyse_runner_rol8(x, r); }\n",
+    ),
+    (
+        "rotr8",
+        "static inline uint8_t rotr8(uint8_t x, unsigned r) { return lyse_runner_rol8(x, 8u - (r & 7u)); }\n",
+    ),
+    (
+        "rotl16",
+        "static inline uint16_t rotl16(uint16_t x, unsigned r) { unsigned v = x; r &= 15u; return (uint16_t)(r ? (v << r) | (v >> (16u - r)) : v); }\n",
+    ),
+    (
+        "rotr16",
+        "static inline uint16_t rotr16(uint16_t x, unsigned r) { unsigned v = x; r &= 15u; return (uint16_t)(r ? (v >> r) | (v << (16u - r)) : v); }\n",
+    ),
+    (
+        "load_le16",
+        "static inline uint16_t load_le16(const void *p) { return (uint16_t)lyse_runner_load(p, 2, 0); }\n",
+    ),
+    (
+        "load_le32",
+        "static inline uint32_t load_le32(const void *p) { return (uint32_t)lyse_runner_load(p, 4, 0); }\n",
+    ),
+    (
+        "load_le64",
+        "static inline uint64_t load_le64(const void *p) { return lyse_runner_load(p, 8, 0); }\n",
+    ),
+    (
+        "load_be16",
+        "static inline uint16_t load_be16(const void *p) { return (uint16_t)lyse_runner_load(p, 2, 1); }\n",
+    ),
+    (
+        "load_be32",
+        "static inline uint32_t load_be32(const void *p) { return (uint32_t)lyse_runner_load(p, 4, 1); }\n",
+    ),
+    (
+        "load_be64",
+        "static inline uint64_t load_be64(const void *p) { return lyse_runner_load(p, 8, 1); }\n",
+    ),
+    (
+        "store_le16",
+        "static inline void store_le16(void *p, uint16_t v) { lyse_runner_store(p, v, 2, 0); }\n",
+    ),
+    (
+        "store_le32",
+        "static inline void store_le32(void *p, uint32_t v) { lyse_runner_store(p, v, 4, 0); }\n",
+    ),
+    (
+        "store_le64",
+        "static inline void store_le64(void *p, uint64_t v) { lyse_runner_store(p, v, 8, 0); }\n",
+    ),
+    (
+        "store_be16",
+        "static inline void store_be16(void *p, uint16_t v) { lyse_runner_store(p, v, 2, 1); }\n",
+    ),
+    (
+        "store_be32",
+        "static inline void store_be32(void *p, uint32_t v) { lyse_runner_store(p, v, 4, 1); }\n",
+    ),
+    (
+        "store_be64",
+        "static inline void store_be64(void *p, uint64_t v) { lyse_runner_store(p, v, 8, 1); }\n",
+    ),
+    (
+        "gf256_mul",
+        "static inline uint8_t gf256_mul(uint8_t a, uint8_t b, uint16_t poly) { return lyse_runner_gf256_mul(a, b, poly); }\n",
+    ),
+    (
+        "gf256_inv",
+        "static inline uint8_t gf256_inv(uint8_t a, uint16_t poly) { return lyse_runner_gf256_inv(a, poly); }\n",
+    ),
+    (
+        "aes_sbox_fill",
+        "static inline void aes_sbox_fill(uint8_t out[256]) {
+    for (unsigned i = 0; i < 256u; i++) {
+        unsigned b = lyse_runner_gf256_inv((uint8_t)i, 0x11bu);
+        out[i] = (uint8_t)(b ^ lyse_runner_rol8(b, 1) ^ lyse_runner_rol8(b, 2) ^ lyse_runner_rol8(b, 3) ^ lyse_runner_rol8(b, 4) ^ 0x63u);
+    }
+}
+",
+    ),
+    (
+        "aes_inv_sbox_fill",
+        "static inline void aes_inv_sbox_fill(uint8_t out[256]) {
+    for (unsigned i = 0; i < 256u; i++) {
+        unsigned b = (unsigned)lyse_runner_rol8(i, 1) ^ lyse_runner_rol8(i, 3) ^ lyse_runner_rol8(i, 6) ^ 0x05u;
+        out[i] = lyse_runner_gf256_inv((uint8_t)b, 0x11bu);
+    }
+}
+",
+    ),
+    (
+        "gf2_solve_u64",
+        "static inline int gf2_solve_u64(const uint64_t *rows, uint64_t rhs, int n, uint64_t *out) {
+    if (out) *out = 0;
+    if (!rows || !out || n < 1 || n > 64) return 0;
+    uint64_t mask = n == 64 ? ~0ULL : (1ULL << n) - 1ULL, m[64];
+    uint8_t b[64];
+    for (int i = 0; i < n; i++) { m[i] = rows[i] & mask; b[i] = (uint8_t)((rhs >> i) & 1u); }
+    for (int c = 0; c < n; c++) {
+        int piv = -1;
+        for (int r = c; r < n && piv < 0; r++) if ((m[r] >> c) & 1u) piv = r;
+        if (piv < 0) return 0;
+        uint64_t t = m[piv]; m[piv] = m[c]; m[c] = t;
+        uint8_t tb = b[piv]; b[piv] = b[c]; b[c] = tb;
+        for (int r = 0; r < n; r++)
+            if (r != c && ((m[r] >> c) & 1u)) { m[r] ^= m[c]; b[r] = (uint8_t)(b[r] ^ b[c]); }
+    }
+    uint64_t x = 0;
+    for (int i = 0; i < n; i++) x |= (uint64_t)b[i] << i;
+    *out = x;
+    return 1;
+}
+",
+    ),
+    (
+        "gf2_inv_bytes",
+        "static inline int gf2_inv_bytes(const uint8_t *mat, uint8_t *inv, int n) {
+    if (!mat || !inv || n < 1 || n > 256) return 0;
+    int s = (n + 7) / 8;
+    uint8_t a[256][32], m[256][32], last = lyse_runner_gf2_last(n);
+    for (int i = 0; i < n; i++) {
+        for (int k = 0; k < s; k++) { a[i][k] = mat[i * s + k]; m[i][k] = 0; }
+        a[i][s - 1] = (uint8_t)(a[i][s - 1] & last);
+        m[i][i >> 3] = (uint8_t)(1u << (i & 7));
+    }
+    for (int c = 0; c < n; c++) {
+        int piv = -1;
+        for (int r = c; r < n && piv < 0; r++) if ((a[r][c >> 3] >> (c & 7)) & 1u) piv = r;
+        if (piv < 0) return 0;
+        for (int k = 0; piv != c && k < s; k++) {
+            uint8_t t = a[piv][k]; a[piv][k] = a[c][k]; a[c][k] = t;
+            t = m[piv][k]; m[piv][k] = m[c][k]; m[c][k] = t;
+        }
+        for (int r = 0; r < n; r++) {
+            if (r == c || !((a[r][c >> 3] >> (c & 7)) & 1u)) continue;
+            for (int k = 0; k < s; k++) {
+                a[r][k] = (uint8_t)(a[r][k] ^ a[c][k]);
+                m[r][k] = (uint8_t)(m[r][k] ^ m[c][k]);
+            }
+        }
+    }
+    for (int i = 0; i < n; i++) for (int k = 0; k < s; k++) inv[i * s + k] = m[i][k];
+    return 1;
+}
+",
+    ),
+    (
+        "gf2_apply_bytes",
+        "static inline int gf2_apply_bytes(const uint8_t *mat, const uint8_t *in, uint8_t *out, int n) {
+    if (!mat || !in || !out || n < 1 || n > 256) return 0;
+    int s = (n + 7) / 8;
+    uint8_t t[32], last = lyse_runner_gf2_last(n);
+    for (int k = 0; k < s; k++) t[k] = 0;
+    for (int i = 0; i < n; i++) {
+        unsigned acc = 0;
+        for (int k = 0; k < s; k++) acc ^= (unsigned)(mat[i * s + k] & in[k] & (k == s - 1 ? last : 0xffu));
+        acc ^= acc >> 4; acc ^= acc >> 2; acc ^= acc >> 1;
+        t[i >> 3] = (uint8_t)(t[i >> 3] | ((acc & 1u) << (i & 7)));
+    }
+    for (int k = 0; k < s; k++) out[k] = t[k];
+    return 1;
+}
+",
+    ),
+];
+
+/// Internals the [`CRYPTO_HELPERS`] build on, emitted before them when one of the
+/// emitted helpers (or an earlier-needed internal) mentions the name. The
+/// `lyse_runner_` prefix is reserved to the runner, so a candidate's own
+/// `gf256_mul` or `rotl8` never collides with what `aes_sbox_fill` needs. Listed in
+/// dependency order: an entry uses only entries above it.
+const PRIVATE_HELPERS: &[(&str, &str)] = &[
+    (
+        "lyse_runner_rol8",
+        "static inline uint8_t lyse_runner_rol8(unsigned x, unsigned r) { x &= 0xffu; r &= 7u; return (uint8_t)(r ? (x << r) | (x >> (8u - r)) : x); }\n",
+    ),
+    (
+        "lyse_runner_load",
+        "static inline uint64_t lyse_runner_load(const void *p, int n, int be) {
+    const uint8_t *b = (const uint8_t *)p;
+    uint64_t v = 0;
+    for (int i = 0; i < n; i++) v = (v << 8) | b[be ? i : n - 1 - i];
+    return v;
+}
+",
+    ),
+    (
+        "lyse_runner_store",
+        "static inline void lyse_runner_store(void *p, uint64_t v, int n, int be) {
+    uint8_t *b = (uint8_t *)p;
+    for (int i = 0; i < n; i++) b[be ? n - 1 - i : i] = (uint8_t)(v >> (8 * i));
+}
+",
+    ),
+    (
+        "lyse_runner_gf256_mul",
+        "static inline uint8_t lyse_runner_gf256_mul(uint8_t a, uint8_t b, uint16_t poly) {
+    unsigned p = poly ? 0x100u | ((unsigned)poly & 0xffu) : 0x11bu, x = a, y = b, r = 0u;
+    for (int i = 0; i < 8; i++) {
+        r ^= x & (0u - (y & 1u));
+        y >>= 1;
+        x <<= 1;
+        x ^= p & (0u - (x >> 8));
+    }
+    return (uint8_t)r;
+}
+",
+    ),
+    (
+        "lyse_runner_gf256_inv",
+        "static inline uint8_t lyse_runner_gf256_inv(uint8_t a, uint16_t poly) {
+    uint8_t r = 1u, b = a;
+    for (unsigned e = 254u; e; e >>= 1) {
+        if (e & 1u) r = lyse_runner_gf256_mul(r, b, poly);
+        b = lyse_runner_gf256_mul(b, b, poly);
+    }
+    return r;
+}
+",
+    ),
+    (
+        "lyse_runner_gf2_last",
+        "static inline uint8_t lyse_runner_gf2_last(int n) { return (uint8_t)(n % 8 ? (1u << (n % 8)) - 1u : 0xffu); }\n",
     ),
 ];
 
@@ -300,7 +554,23 @@ fn crypto_helpers_c(source: &str) -> String {
             out.push_str(def);
         }
     }
-    out
+    let mut needed = vec![false; PRIVATE_HELPERS.len()];
+    for (k, (name, _)) in PRIVATE_HELPERS.iter().enumerate().rev() {
+        needed[k] = out.contains(name)
+            || PRIVATE_HELPERS
+                .iter()
+                .zip(&needed)
+                .skip(k + 1)
+                .any(|((_, def), &n)| n && def.contains(name));
+    }
+    let mut private: String = PRIVATE_HELPERS
+        .iter()
+        .zip(&needed)
+        .filter(|(_, n)| **n)
+        .map(|((_, def), _)| *def)
+        .collect();
+    private.push_str(&out);
+    private
 }
 
 /// One significant C token: an identifier, or one punctuation byte. Literals and
@@ -806,6 +1076,7 @@ pub fn execute(
     let mut inline: Option<String> = None;
     let mut from_stdin = false;
     let mut data_specs: Vec<String> = Vec::new();
+    let mut ascii = false;
     while let Some(arg) = parser
         .next()
         .map_err(|e| crate::cmds::parse_err("calc", e, FLAGS_HINT))?
@@ -818,6 +1089,7 @@ pub fn execute(
                 *ws_flag = Some(crate::cmds::flag_value(parser)?);
             }
             Long("data") => data_specs.push(crate::cmds::flag_value(parser)?),
+            Long("ascii") => ascii = true,
             Long("src") => {
                 let v = crate::cmds::flag_value(parser)?;
                 if v != "-" {
@@ -855,11 +1127,12 @@ pub fn execute(
     data_bind::parse_data_specs(&data_specs)
         .map_err(|e| data_bind::with_data_hint(e, DATA_HINT))?;
     gate(&source)?;
+    // Reads only environment variables; the workspace is opened for `--data` alone.
+    let env = LyseEnv::from_process(ws_flag.clone());
     let bindings = if data_specs.is_empty() {
         Vec::new()
     } else {
-        let resolved =
-            data_bind::resolve_data_bindings(&LyseEnv::from_process(ws_flag.clone()), &data_specs)?;
+        let resolved = data_bind::resolve_data_bindings(&env, &data_specs)?;
         let _ = writeln!(
             io::stderr(),
             "{}",
@@ -867,12 +1140,23 @@ pub fn execute(
         );
         resolved
     };
-    let result = run_calc_with(&std::env::temp_dir(), &source, &bindings)?;
+    let cache = CacheLocation {
+        state_dir: Some(env.state_dir),
+        temp_dir: std::env::temp_dir(),
+    };
+    let result = run_calc_with(&std::env::temp_dir(), &source, &bindings, Some(&cache))?;
     let mut out = io::stdout().lock();
-    out.write_all(&result.stdout).map_err(io_err)?;
+    let mut ascii_truncated = false;
+    if ascii {
+        let (rendered, trunc) = ascii_view(&result.stdout);
+        ascii_truncated = trunc;
+        out.write_all(&rendered).map_err(io_err)?;
+    } else {
+        out.write_all(&result.stdout).map_err(io_err)?;
+    }
     out.flush().map_err(io_err)?;
     let mut err = io::stderr().lock();
-    if result.truncated {
+    if result.truncated || ascii_truncated {
         let _ = writeln!(
             err,
             "# note: output full ({MAX_OUTPUT_BYTES} bytes or {MAX_OUTPUT_LINES} lines); later out_hex/out_u64 lines were dropped"
@@ -918,20 +1202,91 @@ pub struct CalcOutput {
     pub stdout: Vec<u8>,
     /// The runner's buffer filled up and later lines were dropped.
     pub truncated: bool,
+    /// The trusted runner objects came from the object cache, not a fresh compile
+    /// (read by the tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub runner_cached: bool,
 }
 
-/// [`run_calc_with`] without `--data` bindings.
+/// Hard byte cap for `--ascii` output (INV-OUT-1: 32 KiB, 200 lines).
+const MAX_ASCII_OUTPUT_BYTES: usize = 32 * 1024;
+
+/// `--ascii`: `stdout` (already checked to be `[0-9a-fx\n]`) with each `out_hex`
+/// line (nonempty, even length, digits `0-9a-f` only, so never an `out_u64` `0x...`
+/// line) followed by its bytes in a `mem-ascii` untrusted frame (INV-RED-6). The
+/// frame escapes every byte outside printable ASCII, plus `\`, `<`, and `>`, as
+/// `\xHH`, so decoded target bytes can never forge or close a frame. A line holds at
+/// most 2047 bytes, under the frame's 4096-byte hard cap.
+///
+/// Enforces `INV-OUT-1` (`MAX_OUTPUT_LINES` lines and `MAX_ASCII_OUTPUT_BYTES`
+/// bytes) on complete hex-line-plus-frame groups so a frame is never split; the
+/// returned `bool` is `true` when any trailing group was omitted.
+fn ascii_view(stdout: &[u8]) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(stdout.len().saturating_mul(2).min(MAX_ASCII_OUTPUT_BYTES));
+    let mut emitted_lines: usize = 0;
+    let mut truncated = false;
+    for line in stdout.split_inclusive(|&b| b == b'\n') {
+        let mut group = Vec::with_capacity(line.len() + 128);
+        group.extend_from_slice(line);
+        let digits = line.strip_suffix(b"\n").unwrap_or(line);
+        if !digits.is_empty()
+            && digits.len() % 2 == 0
+            && digits
+                .iter()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            let bytes: Vec<u8> = digits
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[hi, lo]| (hex_val(hi) << 4) | hex_val(lo))
+                .collect();
+            if let Ok(framed) = lyse_frame::frame(
+                lyse_frame::FrameKind::MemAscii,
+                &bytes,
+                lyse_frame::HARD_MAX_BYTES,
+            ) {
+                if !line.ends_with(b"\n") {
+                    group.push(b'\n');
+                }
+                group.extend_from_slice(framed.rendered.as_bytes());
+                group.push(b'\n');
+            }
+        }
+        let group_lines = group.iter().filter(|&&b| b == b'\n').count().max(1);
+        if emitted_lines + group_lines > MAX_OUTPUT_LINES
+            || out.len() + group.len() > MAX_ASCII_OUTPUT_BYTES
+        {
+            truncated = true;
+            break;
+        }
+        out.extend_from_slice(&group);
+        emitted_lines += group_lines;
+    }
+    (out, truncated)
+}
+
+fn hex_val(d: u8) -> u8 {
+    match d {
+        b'0'..=b'9' => d - b'0',
+        _ => d - b'a' + 10,
+    }
+}
+
+/// [`run_calc_with`] without `--data` bindings or the runner object cache.
 #[cfg(test)]
 fn run_calc_in(temp_root: &Path, source: &str) -> Result<CalcOutput, CliError> {
-    run_calc_with(temp_root, source, &[])
+    run_calc_with(temp_root, source, &[], None)
 }
 
 /// Gate, build, and run `source` with its resolved `--data` bindings in a fresh
-/// private directory under `temp_root`.
+/// private directory under `temp_root`, taking the runner objects from `cache` when
+/// it holds a valid entry.
 fn run_calc_with(
     temp_root: &Path,
     source: &str,
     bindings: &[ResolvedBinding],
+    cache: Option<&CacheLocation>,
 ) -> Result<CalcOutput, CliError> {
     // Layer 1 runs before anything touches the filesystem.
     gate(source)?;
@@ -946,7 +1301,8 @@ fn run_calc_with(
             e.kind()
         ))
     })?;
-    build(&clang, tmp.path(), source, bindings)?;
+    let cache = cache.and_then(|loc| RunnerCache::open(loc, &clang, tmp.path()));
+    let runner_cached = build(&clang, tmp.path(), source, bindings, cache.as_ref())?;
     let exe = tmp.path().join("calc_bin");
     let cmd = sandboxed_command(tmp.path(), &exe)?;
     let run = run_bounded(cmd, None, RUN_TIMEOUT, MAX_OUTPUT_BYTES + 1, 0)
@@ -992,6 +1348,7 @@ fn run_calc_with(
     Ok(CalcOutput {
         stdout: run.stdout,
         truncated,
+        runner_cached,
     })
 }
 
@@ -1229,24 +1586,84 @@ fn runner_main_compile_command(clang: &Path, dir: &Path, object: &str) -> Comman
     cmd
 }
 
-/// Compile the candidate, the runner, and any `--data` unit, prove the candidate
-/// closed-world, and link `calc_bin`. Compile and link failures become a framed
-/// `E_COMPILE_ERROR`.
+/// Compile the candidate and any `--data` unit (and the runner objects unless `cache`
+/// restored them), prove the candidate closed-world, and link `calc_bin`. Compile and
+/// link failures become a framed `E_COMPILE_ERROR`. Returns whether the runner
+/// objects came from the cache. A link that fails with cached runner objects is
+/// retried once with freshly compiled ones, so a stale or damaged cache entry can
+/// never break `calc`; the fresh objects then replace the entry.
 fn build(
     clang: &Path,
     dir: &Path,
     source: &str,
     bindings: &[ResolvedBinding],
-) -> Result<(), CliError> {
+    cache: Option<&RunnerCache>,
+) -> Result<bool, CliError> {
     let candidate = candidate_unit(source, bindings);
     let data_unit = (!bindings.is_empty()).then(|| data_bind::render_calc_data_unit(bindings));
-    let (cand, helpers, main, data) = thread::scope(|s| {
+    let cached = cache.is_some_and(|c| c.restore(dir));
+    let (cand, runner, data) = thread::scope(|s| {
         let cand = s.spawn(|| {
             run_step(
                 compile_command(clang, dir, "cand.o"),
                 Some(candidate.into_bytes()),
             )
         });
+        let runner = (!cached).then(|| s.spawn(|| compile_runner(clang, dir)));
+        let data = data_unit.map(|unit| {
+            s.spawn(|| {
+                run_step(
+                    compile_command(clang, dir, DATA_OBJECT),
+                    Some(unit.into_bytes()),
+                )
+            })
+        });
+        (
+            cand.join().unwrap_or_else(|_| Err(step_panicked())),
+            runner.map(|r| r.join().unwrap_or_else(|_| Err(step_panicked()))),
+            data.map(|d| d.join().unwrap_or_else(|_| Err(step_panicked()))),
+        )
+    });
+    let cand = cand?;
+    if !cand.status.success() {
+        return Err(compile_error(
+            "candidate failed to compile",
+            compile_error_lines(&cand.stderr),
+            &cand.status,
+        ));
+    }
+    if let Some(runner) = runner {
+        runner?;
+    }
+    // The data unit is generated hex literals only; its diagnostics carry no target text.
+    let data_objects: &[&str] = match data {
+        Some(step) => {
+            runner_step_ok("--data unit", step?)?;
+            &[DATA_OBJECT]
+        }
+        None => &[],
+    };
+    match link(clang, dir, data_objects) {
+        Ok(()) => {}
+        Err(_) if cached => {
+            compile_runner(clang, dir)?;
+            link(clang, dir, data_objects)?;
+            if let Some(cache) = cache {
+                cache.store(dir);
+            }
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    }
+    if !cached && let Some(cache) = cache {
+        cache.store(dir);
+    }
+    Ok(cached)
+}
+
+/// Compile the trusted runner objects (`helpers.o`, `main.o`) in `dir`, in parallel.
+fn compile_runner(clang: &Path, dir: &Path) -> Result<(), CliError> {
+    let (helpers, main) = thread::scope(|s| {
         let helpers = s.spawn(|| {
             run_step(
                 compile_command(clang, dir, "helpers.o"),
@@ -1259,40 +1676,18 @@ fn build(
                 Some(RUNNER_MAIN_C.as_bytes().to_vec()),
             )
         });
-        let data = data_unit.map(|unit| {
-            s.spawn(|| {
-                run_step(
-                    compile_command(clang, dir, DATA_OBJECT),
-                    Some(unit.into_bytes()),
-                )
-            })
-        });
         (
-            cand.join().unwrap_or_else(|_| Err(step_panicked())),
             helpers.join().unwrap_or_else(|_| Err(step_panicked())),
             main.join().unwrap_or_else(|_| Err(step_panicked())),
-            data.map(|d| d.join().unwrap_or_else(|_| Err(step_panicked()))),
         )
     });
-    let cand = cand?;
-    if !cand.status.success() {
-        return Err(compile_error(
-            "candidate failed to compile",
-            compile_error_lines(&cand.stderr),
-            &cand.status,
-        ));
-    }
     runner_step_ok("runner helpers", helpers?)?;
-    runner_step_ok("runner main", main?)?;
-    // The data unit is generated hex literals only; its diagnostics carry no target text.
-    let data_objects: &[&str] = match data {
-        Some(step) => {
-            runner_step_ok("--data unit", step?)?;
-            &[DATA_OBJECT]
-        }
-        None => &[],
-    };
+    runner_step_ok("runner main", main?)
+}
 
+/// The closed-world probe link of `cand.o` with the helpers alone, then the link of
+/// `calc_bin`.
+fn link(clang: &Path, dir: &Path, data_objects: &[&str]) -> Result<(), CliError> {
     // The candidate plus the libc-free helpers must link on their own, statically,
     // with no library: any other symbol it references is an undefined-symbol error.
     let mut probe = clang_command(clang, dir);
@@ -1335,6 +1730,227 @@ fn build(
         ));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Runner object cache
+// ---------------------------------------------------------------------------
+
+/// Where `calc` may cache its trusted runner objects: `<state_dir>/cache/calc`
+/// when the state dir exists and `cache` and `cache/calc` can be made private there,
+/// else `<temp_dir>/lyse-calc-cache-<uid>`. The state dir itself is never created.
+pub(crate) struct CacheLocation {
+    pub(crate) state_dir: Option<PathBuf>,
+    pub(crate) temp_dir: PathBuf,
+}
+
+/// The runner objects as compiled in the private build dir, and their names in a
+/// cache entry.
+const RUNNER_OBJECTS: [(&str, &str); 2] = [
+    ("helpers.o", "runner_helpers.o"),
+    ("main.o", "runner_main.o"),
+];
+
+/// Largest cached runner object accepted (each is a few KiB).
+const MAX_CACHED_OBJECT_BYTES: u64 = 1 << 20;
+
+/// One cache entry, `<root>/<key>/`, for the current clang and runner sources. Only
+/// trusted runner code is ever cached, never candidate text or `--data` bytes. The
+/// root and entry dirs must be real directories owned by the current user and not
+/// group- or world-writable, as must every object read back, so another local user
+/// cannot plant code that is linked into the runner (on Linux `main.o` is what
+/// enters seccomp).
+struct RunnerCache {
+    dir: PathBuf,
+    uid: u32,
+}
+
+impl RunnerCache {
+    /// The cache entry for `clang`, created if needed, or `None` when no root is
+    /// usable. `private_dir` (just created by this process) tells the current uid.
+    fn open(loc: &CacheLocation, clang: &Path, private_dir: &Path) -> Option<Self> {
+        let uid = owner_uid(private_dir)?;
+        let key = runner_cache_key(clang)?;
+        let state = loc
+            .state_dir
+            .as_deref()
+            .filter(|d| is_owned_dir(d, uid))
+            .map(|d| d.join("cache"))
+            .filter(|cache| ensure_private_dir(cache, uid))
+            .map(|cache| cache.join("calc"));
+        let temp = loc.temp_dir.join(format!("lyse-calc-cache-{uid}"));
+        state.into_iter().chain([temp]).find_map(|root| {
+            let dir = root.join(&key);
+            (ensure_private_dir(&root, uid) && ensure_private_dir(&dir, uid))
+                .then_some(Self { dir, uid })
+        })
+    }
+
+    /// Copy the cached objects into `dest` under their build names. `false` (a miss)
+    /// unless both are present, owned by this user, and look like object files.
+    fn restore(&self, dest: &Path) -> bool {
+        RUNNER_OBJECTS.iter().all(|(local, cached)| {
+            read_private_file(&self.dir.join(cached), self.uid)
+                .filter(|b| is_object_file(b))
+                .is_some_and(|b| fs::write(dest.join(local), b).is_ok())
+        })
+    }
+
+    /// Best effort: publish the objects freshly built in `src`, each atomically.
+    fn store(&self, src: &Path) {
+        for (local, cached) in RUNNER_OBJECTS {
+            if let Ok(bytes) = fs::read(src.join(local)) {
+                let _ = write_atomic(&self.dir.join(cached), &bytes);
+            }
+        }
+    }
+}
+
+/// SHA-256 (first 128 bits, hex) over the clang path as given and canonicalized, the
+/// compiler file's size and mtime, the OS and arch, both flag sets, and both runner
+/// sources, each field length-prefixed. A clang upgrade changes the size, mtime, or
+/// (under Nix) the path; an edit to the runner or its flags changes the text.
+fn runner_cache_key(clang: &Path) -> Option<String> {
+    fn put(h: &mut lyse_frame::Sha256Hasher, field: &[u8]) {
+        h.update(&(field.len() as u64).to_le_bytes());
+        h.update(field);
+    }
+    let canon = fs::canonicalize(clang).ok()?;
+    let meta = fs::metadata(&canon).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let mut h = lyse_frame::Sha256Hasher::new();
+    put(&mut h, b"lyse-calc-runner-objects-v1");
+    put(&mut h, std::env::consts::OS.as_bytes());
+    put(&mut h, std::env::consts::ARCH.as_bytes());
+    put(&mut h, clang.as_os_str().as_encoded_bytes());
+    put(&mut h, canon.as_os_str().as_encoded_bytes());
+    put(&mut h, &meta.len().to_le_bytes());
+    put(&mut h, &mtime.as_secs().to_le_bytes());
+    put(&mut h, &mtime.subsec_nanos().to_le_bytes());
+    for args in [&COMPILE_ARGS[..], &RUNNER_MAIN_COMPILE_ARGS[..]] {
+        put(&mut h, &(args.len() as u64).to_le_bytes());
+        for arg in args {
+            put(&mut h, arg.as_bytes());
+        }
+    }
+    put(&mut h, RUNNER_HELPERS_C.as_bytes());
+    put(&mut h, RUNNER_MAIN_C.as_bytes());
+    Some(lyse_frame::hex_lower(&h.finalize()[..16]))
+}
+
+#[cfg(unix)]
+fn owner_uid(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::symlink_metadata(path).ok().map(|m| m.uid())
+}
+
+/// No ownership check exists here, so nothing is cached.
+#[cfg(not(unix))]
+fn owner_uid(_path: &Path) -> Option<u32> {
+    None
+}
+
+/// Create `dir` (mode `0700`; its parent must exist) unless present, then require
+/// a real directory owned by `uid` with no group or other write bit.
+#[cfg(unix)]
+fn ensure_private_dir(dir: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    let _ = fs::DirBuilder::new().mode(0o700).create(dir);
+    fs::symlink_metadata(dir)
+        .is_ok_and(|m| m.file_type().is_dir() && m.uid() == uid && m.mode() & 0o022 == 0)
+}
+
+#[cfg(not(unix))]
+fn ensure_private_dir(_dir: &Path, _uid: u32) -> bool {
+    false
+}
+
+/// True when `dir` is an existing real directory (not a symlink) owned by `uid`.
+#[cfg(unix)]
+fn is_owned_dir(dir: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir() && m.uid() == uid)
+}
+
+#[cfg(not(unix))]
+fn is_owned_dir(_dir: &Path, _uid: u32) -> bool {
+    false
+}
+
+/// The bytes of `path` when it is a regular file (not a symlink) owned by `uid`, not
+/// group- or other-writable, nonempty, and at most [`MAX_CACHED_OBJECT_BYTES`].
+#[cfg(unix)]
+fn read_private_file(path: &Path, uid: u32) -> Option<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt as _;
+    let lmeta = fs::symlink_metadata(path).ok()?;
+    if !lmeta.file_type().is_file() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let ok = meta.file_type().is_file()
+        && meta.dev() == lmeta.dev()
+        && meta.ino() == lmeta.ino()
+        && meta.uid() == uid
+        && meta.mode() & 0o022 == 0
+        && (1..=MAX_CACHED_OBJECT_BYTES).contains(&meta.len());
+    if !ok {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).ok()?);
+    file.take(MAX_CACHED_OBJECT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 == meta.len()).then_some(bytes)
+}
+
+#[cfg(not(unix))]
+fn read_private_file(_path: &Path, _uid: u32) -> Option<Vec<u8>> {
+    None
+}
+
+/// ELF, or 64-bit Mach-O in either byte order: a torn or foreign file is a miss.
+fn is_object_file(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x7fELF")
+        || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+        || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+}
+
+/// Write `bytes` to `<path>.<pid>.<tid>.tmp` (mode `0600`, created fresh) and rename
+/// it over `path`, so a concurrent reader (parallel `--jobs N` workers) sees either
+/// the old file or the complete new one, never a partial write.
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let tid: String = format!("{:?}", thread::current().id())
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    let mut tmp_name = name.to_os_string();
+    tmp_name.push(format!(".{}.{tid}.tmp", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    // A leftover of this pid and thread can only be from a dead process.
+    let _ = fs::remove_file(&tmp);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let res = opts
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|()| fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn step_panicked() -> CliError {
@@ -2449,8 +3065,13 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
         ];
         let root = Root::new("data");
         // A compile error names the binding, never its bytes.
-        let err = run_calc_with(&root.0, "void calc(void) { dat_405000[0] = 1; }", &bindings)
-            .unwrap_err();
+        let err = run_calc_with(
+            &root.0,
+            "void calc(void) { dat_405000[0] = 1; }",
+            &bindings,
+            None,
+        )
+        .unwrap_err();
         assert!(
             err.message.starts_with("E_COMPILE_ERROR: "),
             "{}",
@@ -2475,6 +3096,7 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
              out_u64(q[1]); out_u64(CONCAT44(tbe[1], tbe[2]) == q[0] ? 0 : 1);\n\
              }",
             &bindings,
+            None,
         )
         .unwrap();
         let w = |i: usize| &table[i * 4..i * 4 + 4];
@@ -2509,8 +3131,13 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
         let root = Root::new("line");
         let bindings = [binding("0x1000:4:u32", &[1, 2, 3, 4])];
         for b in [&bindings[..], &[]] {
-            let err =
-                run_calc_with(&root.0, "\nvoid calc(void) { undeclared_thing(); }", b).unwrap_err();
+            let err = run_calc_with(
+                &root.0,
+                "\nvoid calc(void) { undeclared_thing(); }",
+                b,
+                None,
+            )
+            .unwrap_err();
             assert!(
                 err.message
                     .contains("2:19: error: call to undeclared function 'undeclared_thing'"),
@@ -2522,6 +3149,7 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
                 &root.0,
                 "\n\nvoid calc(void) { out_u64(rotl32(1u, 3) ^ modinv64(3) ^ bswap64(1));\n  undeclared_thing(); }",
                 b,
+                None,
             )
             .unwrap_err();
             assert!(
@@ -2557,5 +3185,742 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
         assert_eq!(link_error_lines(lld), ["undefined symbol: getuid"]);
         let bfd = b"/usr/bin/ld: cand.o: in function `calc':\n<stdin>:(.text+0x5): undefined reference to `getpid'\n";
         assert_eq!(link_error_lines(bfd), ["undefined symbol: getpid"]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Runner object cache
+    // -----------------------------------------------------------------------
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The first run compiles and publishes the runner objects under
+    /// `<state>/cache/calc/<key>/`; the next reuses them. A torn entry, an entry that
+    /// fails to link, and an entry dir others can write are each a transparent miss,
+    /// and a missing state dir falls back to the per-user temp cache.
+    #[cfg(unix)]
+    #[test]
+    fn runner_objects_are_cached_reused_and_repaired() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !have_clang() || !have_sandbox() {
+            return;
+        }
+        let root = Root::new("cache");
+        let (run_dir, state, tmp) = (root.0.join("run"), root.0.join("state"), root.0.join("tmp"));
+        for d in [&run_dir, &state, &tmp] {
+            fs::create_dir(d).unwrap();
+        }
+        let loc = CacheLocation {
+            state_dir: Some(state.clone()),
+            temp_dir: tmp.clone(),
+        };
+        let run = |loc: &CacheLocation| {
+            let out = run_calc_with(
+                &run_dir,
+                "uint64_t calc(void){ return rotl32(1u, 4); }",
+                &[],
+                Some(loc),
+            )
+            .unwrap_or_else(|e| panic!("{}", e.message));
+            assert_eq!(out.stdout, b"0x0000000000000010\n");
+            assert!(file_names(&run_dir).is_empty(), "build dir left behind");
+            out.runner_cached
+        };
+        assert!(!run(&loc), "a cold cache compiles the runner");
+        let key = runner_cache_key(&calc_clang().unwrap()).unwrap();
+        assert_eq!(key.len(), 32);
+        let entry = state.join("cache").join("calc").join(&key);
+        assert_eq!(file_names(&entry), ["runner_helpers.o", "runner_main.o"]);
+        assert_eq!(
+            fs::metadata(&entry).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(run(&loc), "a warm cache is reused");
+        assert!(file_names(&tmp).is_empty(), "the state dir is preferred");
+
+        // A torn object (no object-file magic) is a miss and is rewritten.
+        fs::write(entry.join("runner_helpers.o"), b"torn").unwrap();
+        assert!(!run(&loc));
+        assert!(run(&loc));
+
+        // Object magic over garbage: the link fails, is retried with fresh objects,
+        // and the entry is repaired.
+        let mut junk = fs::read(entry.join("runner_main.o")).unwrap();
+        junk.truncate(4);
+        junk.resize(256, 0);
+        fs::write(entry.join("runner_main.o"), &junk).unwrap();
+        assert!(!run(&loc));
+        assert_ne!(fs::read(entry.join("runner_main.o")).unwrap(), junk);
+        assert!(run(&loc));
+
+        // An entry others could write is never trusted: the temp cache takes over.
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(!run(&loc));
+        assert!(run(&loc));
+        let uid = owner_uid(&root.0).unwrap();
+        let temp_entry = tmp.join(format!("lyse-calc-cache-{uid}")).join(&key);
+        assert_eq!(
+            file_names(&temp_entry),
+            ["runner_helpers.o", "runner_main.o"]
+        );
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // A missing state dir is never created; the temp cache serves.
+        let missing = root.0.join("no-state");
+        let loc2 = CacheLocation {
+            state_dir: Some(missing.clone()),
+            temp_dir: tmp.clone(),
+        };
+        assert!(run(&loc2));
+        assert!(!missing.exists());
+    }
+
+    /// Concurrent writers of one cache file each publish whole contents: a reader
+    /// only ever sees a complete version, and no temp file is left behind.
+    #[test]
+    fn atomic_writes_never_expose_partial_objects() {
+        let root = Root::new("atomic");
+        let target = root.0.join("runner_helpers.o");
+        let versions: Vec<Vec<u8>> = (0..4u8)
+            .map(|v| vec![v; 64 * 1024 * (usize::from(v) + 1)])
+            .collect();
+        write_atomic(&target, &versions[0]).unwrap();
+        let target = &target;
+        let versions = &versions;
+        thread::scope(|s| {
+            for v in versions {
+                s.spawn(move || {
+                    for _ in 0..40 {
+                        write_atomic(target, v).unwrap();
+                    }
+                });
+            }
+            s.spawn(move || {
+                for _ in 0..400 {
+                    let got = fs::read(target).unwrap();
+                    assert!(
+                        versions.contains(&got),
+                        "partial read of {} bytes",
+                        got.len()
+                    );
+                }
+            });
+        });
+        assert_eq!(file_names(&root.0), ["runner_helpers.o"]);
+        // A stale temp file of this pid and thread is replaced, not an error.
+        let tid: String = format!("{:?}", thread::current().id())
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
+        let stale = root
+            .0
+            .join(format!("runner_helpers.o.{}.{tid}.tmp", std::process::id()));
+        fs::write(&stale, b"stale").unwrap();
+        write_atomic(target, b"fresh").unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"fresh");
+        assert_eq!(file_names(&root.0), ["runner_helpers.o"]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Byte, GF(2^8), and GF(2) helpers
+    // -----------------------------------------------------------------------
+
+    /// Internals are emitted for exactly the public helpers that need them, and a
+    /// candidate's own `gf256_mul` never collides with what `aes_sbox_fill` uses.
+    #[test]
+    fn private_helpers_follow_their_users() {
+        let privates = |src: &str| -> Vec<&str> {
+            let c = crypto_helpers_c(src);
+            PRIVATE_HELPERS
+                .iter()
+                .filter(|(n, _)| c.contains(&format!(" {n}(")))
+                .map(|(n, _)| *n)
+                .collect()
+        };
+        assert!(privates("uint64_t calc(void) { return rotl16(1, 2); }").is_empty());
+        assert_eq!(
+            privates("void calc(void) { uint8_t s[256]; aes_sbox_fill(s); }"),
+            [
+                "lyse_runner_rol8",
+                "lyse_runner_gf256_mul",
+                "lyse_runner_gf256_inv"
+            ]
+        );
+        assert_eq!(
+            privates("uint64_t calc(void) { uint8_t b[8] = {0}; return load_be32(b); }"),
+            ["lyse_runner_load"]
+        );
+        assert_eq!(
+            privates("uint64_t calc(void) { return gf256_mul(3, 7, 0); }"),
+            ["lyse_runner_gf256_mul"]
+        );
+        // Internals precede the helpers that call them.
+        let c = crypto_helpers_c("void calc(void) { uint8_t s[256]; aes_inv_sbox_fill(s); }");
+        let at = |n: &str| c.find(&format!(" {n}(")).unwrap();
+        assert!(at("lyse_runner_gf256_mul") < at("lyse_runner_gf256_inv"));
+        assert!(at("lyse_runner_gf256_inv") < at("aes_inv_sbox_fill"));
+    }
+
+    #[test]
+    fn candidate_gf256_mul_does_not_break_aes_sbox_fill() {
+        if !have_clang() || !have_sandbox() {
+            return;
+        }
+        let src = r#"
+static unsigned gf256_mul(unsigned a, unsigned b) { return a + b; }
+uint64_t calc(void) { uint8_t s[256]; aes_sbox_fill(s); return s[0x53] + gf256_mul(1, 2); }
+"#;
+        assert_eq!(calc_ok(src), "0x00000000000000f0\n");
+    }
+
+    #[test]
+    fn byte_rotate_and_endian_helpers_match_rust() {
+        if !have_clang() || !have_sandbox() {
+            return;
+        }
+        let src = r#"
+void calc(void) {
+    uint8_t r8[40], r16[80];
+    for (unsigned r = 0; r < 20; r++) {
+        r8[2 * r] = rotl8(0x81, r);
+        r8[2 * r + 1] = rotr8(0x96, r);
+        store_le16(r16 + 4 * r, rotl16(0x8001, r));
+        store_le16(r16 + 4 * r + 2, rotr16(0x1234, r));
+    }
+    out_hex(r8, 40);
+    out_hex(r16, 80);
+    const uint8_t b[9] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10};
+    out_u64(load_le16(b + 1)); out_u64(load_le32(b + 1)); out_u64(load_le64(b + 1));
+    out_u64(load_be16(b + 1)); out_u64(load_be32(b + 1)); out_u64(load_be64(b + 1));
+    uint8_t o[29] = {0};
+    store_le16(o, 0x1234); store_le32(o + 2, 0x89abcdefu); store_le64(o + 6, 0x0123456789abcdefULL);
+    store_be16(o + 14, 0x1234); store_be32(o + 16, 0x89abcdefu); store_be64(o + 20, 0x0123456789abcdefULL);
+    out_hex(o, 29);
+}
+"#;
+        let mut r8 = Vec::new();
+        let mut r16 = Vec::new();
+        for r in 0..20u32 {
+            r8.push(0x81u8.rotate_left(r));
+            r8.push(0x96u8.rotate_right(r));
+            r16.extend(0x8001u16.rotate_left(r).to_le_bytes());
+            r16.extend(0x1234u16.rotate_right(r).to_le_bytes());
+        }
+        let b = [0x01u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10];
+        let loads = [
+            u64::from(u16::from_le_bytes(b[1..3].try_into().unwrap())),
+            u64::from(u32::from_le_bytes(b[1..5].try_into().unwrap())),
+            u64::from_le_bytes(b[1..9].try_into().unwrap()),
+            u64::from(u16::from_be_bytes(b[1..3].try_into().unwrap())),
+            u64::from(u32::from_be_bytes(b[1..5].try_into().unwrap())),
+            u64::from_be_bytes(b[1..9].try_into().unwrap()),
+        ];
+        let mut o = Vec::new();
+        o.extend(0x1234u16.to_le_bytes());
+        o.extend(0x89ab_cdefu32.to_le_bytes());
+        o.extend(0x0123_4567_89ab_cdefu64.to_le_bytes());
+        o.extend(0x1234u16.to_be_bytes());
+        o.extend(0x89ab_cdefu32.to_be_bytes());
+        o.extend(0x0123_4567_89ab_cdefu64.to_be_bytes());
+        o.push(0);
+        let mut want = format!("{}\n{}\n", hex(&r8), hex(&r16));
+        for v in loads {
+            want.push_str(&format!("0x{v:016x}\n"));
+        }
+        want.push_str(&format!("{}\n", hex(&o)));
+        assert_eq!(calc_ok(src), want);
+    }
+
+    /// GF(2^8) product by carry-less multiplication and long division, independent
+    /// of the shift-and-add loop under test.
+    fn gf256_mul_ref(a: u8, b: u8, poly: u16) -> u8 {
+        let p = if poly == 0 {
+            0x11b
+        } else {
+            0x100 | u32::from(poly & 0xff)
+        };
+        let mut prod = 0u32;
+        for i in 0..8 {
+            if (b >> i) & 1 == 1 {
+                prod ^= u32::from(a) << i;
+            }
+        }
+        for bit in (8..16).rev() {
+            if (prod >> bit) & 1 == 1 {
+                prod ^= p << (bit - 8);
+            }
+        }
+        prod as u8
+    }
+
+    fn gf256_inv_ref(a: u8, poly: u16) -> u8 {
+        (1..=255u8)
+            .find(|&b| gf256_mul_ref(a, b, poly) == 1)
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn gf256_and_aes_sbox_helpers_match_rust() {
+        if !have_clang() || !have_sandbox() {
+            return;
+        }
+        let src = r#"
+void calc(void) {
+    static const uint16_t polys[4] = {0, 0x1b, 0x11d, 0x12b};
+    for (int k = 0; k < 4; k++) {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        for (unsigned a = 0; a < 256; a++)
+            for (unsigned b = 0; b < 256; b++) {
+                h ^= gf256_mul((uint8_t)a, (uint8_t)b, polys[k]);
+                h *= 0x100000001b3ULL;
+            }
+        out_u64(h);
+    }
+    uint8_t inv[256], inv2[256], s[256], si[256];
+    for (unsigned a = 0; a < 256; a++) {
+        inv[a] = gf256_inv((uint8_t)a, 0);
+        inv2[a] = gf256_inv((uint8_t)a, 0x11d);
+    }
+    out_hex(inv, 256);
+    out_hex(inv2, 256);
+    aes_sbox_fill(s);
+    aes_inv_sbox_fill(si);
+    out_hex(s, 256);
+    out_hex(si, 256);
+}
+"#;
+        let mut want = String::new();
+        for poly in [0u16, 0x1b, 0x11d, 0x12b] {
+            let prods: Vec<u8> = (0..=255u8)
+                .flat_map(|a| (0..=255u8).map(move |b| gf256_mul_ref(a, b, poly)))
+                .collect();
+            want.push_str(&format!("0x{:016x}\n", fnv1a64(&prods)));
+        }
+        let inv: Vec<u8> = (0..=255u8).map(|a| gf256_inv_ref(a, 0x11b)).collect();
+        let inv2: Vec<u8> = (0..=255u8).map(|a| gf256_inv_ref(a, 0x11d)).collect();
+        let sbox: Vec<u8> = inv
+            .iter()
+            .map(|&b| {
+                b ^ b.rotate_left(1) ^ b.rotate_left(2) ^ b.rotate_left(3) ^ b.rotate_left(4) ^ 0x63
+            })
+            .collect();
+        assert_eq!(sbox[0], 0x63);
+        assert_eq!(hex(&sbox[..16]), "637c777bf26b6fc53001672bfed7ab76");
+        let mut inv_sbox = [0u8; 256];
+        for (x, &y) in sbox.iter().enumerate() {
+            inv_sbox[usize::from(y)] = x as u8;
+        }
+        assert_eq!(hex(&inv_sbox[..8]), "52096ad53036a538");
+        for v in [&inv[..], &inv2[..], &sbox[..], &inv_sbox[..]] {
+            want.push_str(&hex(v));
+            want.push('\n');
+        }
+        assert_eq!(calc_ok(src), want);
+    }
+
+    /// Deterministic xorshift64* for test matrices.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// A random invertible `n x n` GF(2) matrix (row `i`, bit `j` = `A[i][j]`):
+    /// identity rows mixed by row additions, then shuffled.
+    fn random_invertible(rng: &mut Rng, n: usize) -> Vec<u128> {
+        let mut rows: Vec<u128> = (0..n).map(|i| 1u128 << i).collect();
+        for _ in 0..n * 40 {
+            let (i, j) = (rng.below(n), rng.below(n));
+            if i != j {
+                rows[i] ^= rows[j];
+            }
+        }
+        for i in (1..n).rev() {
+            let j = rng.below(i + 1);
+            rows.swap(i, j);
+        }
+        rows
+    }
+
+    /// Gauss-Jordan inverse over GF(2), the reference for `gf2_inv_bytes`.
+    fn gf2_inverse_ref(rows: &[u128]) -> Option<Vec<u128>> {
+        let n = rows.len();
+        let mut a = rows.to_vec();
+        let mut m: Vec<u128> = (0..n).map(|i| 1u128 << i).collect();
+        for c in 0..n {
+            let p = (c..n).find(|&r| (a[r] >> c) & 1 == 1)?;
+            a.swap(p, c);
+            m.swap(p, c);
+            for r in 0..n {
+                if r != c && (a[r] >> c) & 1 == 1 {
+                    a[r] ^= a[c];
+                    m[r] ^= m[c];
+                }
+            }
+        }
+        Some(m)
+    }
+
+    /// `A x` over GF(2): bit `i` is the parity of `rows[i] & x`.
+    fn gf2_mul_vec(rows: &[u128], x: u128) -> u128 {
+        rows.iter()
+            .enumerate()
+            .map(|(i, r)| u128::from((r & x).count_ones() & 1) << i)
+            .fold(0, |a, b| a | b)
+    }
+
+    /// Rows packed as `gf2_inv_bytes` expects: `(n + 7) / 8` little-endian bytes each.
+    fn gf2_pack(rows: &[u128]) -> Vec<u8> {
+        let stride = rows.len().div_ceil(8);
+        rows.iter()
+            .flat_map(|r| r.to_le_bytes()[..stride].to_vec())
+            .collect()
+    }
+
+    fn c_array(ty: &str, name: &str, vals: impl Iterator<Item = String>) -> String {
+        let vals: Vec<String> = vals.collect();
+        format!(
+            "static const {ty} {name}[{}] = {{{}}};\n",
+            vals.len(),
+            vals.join(",")
+        )
+    }
+
+    #[test]
+    fn gf2_helpers_solve_and_invert() {
+        if !have_clang() || !have_sandbox() {
+            return;
+        }
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        // 64 x 64 system.
+        let a64 = random_invertible(&mut rng, 64);
+        let x64 = u128::from(rng.next());
+        let rhs64 = gf2_mul_vec(&a64, x64) as u64;
+        // 5 x 5 system with junk above bit 5 in the rows and the right-hand side.
+        let a5 = random_invertible(&mut rng, 5);
+        let x5 = u128::from(rng.next() & 31);
+        let rhs5 = (gf2_mul_vec(&a5, x5) as u64) | (rng.next() << 5);
+        let a5_junk: Vec<u64> = a5.iter().map(|&r| r as u64 | (rng.next() << 5)).collect();
+        // 128 x 128 matrix, its inverse, and one vector through both.
+        let m128 = random_invertible(&mut rng, 128);
+        let inv128 = gf2_inverse_ref(&m128).unwrap();
+        let v = u128::from(rng.next()) << 64 | u128::from(rng.next());
+        let y = gf2_mul_vec(&m128, v);
+        assert_eq!(gf2_mul_vec(&inv128, y), v);
+        // 13 x 13 with junk in the padding bits 13..15 of every row.
+        let m13 = random_invertible(&mut rng, 13);
+        let inv13 = gf2_inverse_ref(&m13).unwrap();
+        let mut m13_bytes = gf2_pack(&m13);
+        for row in m13_bytes.chunks_mut(2) {
+            row[1] |= 0xe0;
+        }
+
+        let mut src = String::new();
+        src.push_str(&c_array(
+            "uint64_t",
+            "a64",
+            a64.iter().map(|r| format!("0x{:x}ULL", *r as u64)),
+        ));
+        src.push_str(&c_array(
+            "uint64_t",
+            "a5",
+            a5_junk.iter().map(|r| format!("0x{r:x}ULL")),
+        ));
+        src.push_str(&c_array(
+            "uint8_t",
+            "m128",
+            gf2_pack(&m128).iter().map(|b| format!("{b}")),
+        ));
+        src.push_str(&c_array(
+            "uint8_t",
+            "m13",
+            m13_bytes.iter().map(|b| format!("{b}")),
+        ));
+        src.push_str(&c_array(
+            "uint8_t",
+            "vin",
+            v.to_le_bytes().iter().map(|b| format!("{b}")),
+        ));
+        src.push_str(&format!(
+            r#"
+static uint64_t fnv(const uint8_t *p, size_t n) {{
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < n; i++) {{ h ^= p[i]; h *= 0x100000001b3ULL; }}
+    return h;
+}}
+void calc(void) {{
+    uint64_t x = 0;
+    out_u64(gf2_solve_u64(a64, 0x{rhs64:x}ULL, 64, &x)); out_u64(x);
+    out_u64(gf2_solve_u64(a5, 0x{rhs5:x}ULL, 5, &x)); out_u64(x);
+    const uint64_t sing[3] = {{5, 3, 6}};
+    x = 7;
+    out_u64(gf2_solve_u64(sing, 1, 3, &x)); out_u64(x);
+    out_u64(gf2_solve_u64(a64, 0, 0, &x) + gf2_solve_u64(a64, 0, 65, &x) + gf2_solve_u64(a64, 0, -1, &x));
+    static uint8_t inv[2048], m[2048];
+    out_u64(gf2_inv_bytes(m128, inv, 128)); out_u64(fnv(inv, 2048)); out_hex(inv, 32);
+    uint8_t y[16], z[16];
+    out_u64(gf2_apply_bytes(m128, vin, y, 128)); out_hex(y, 16);
+    gf2_apply_bytes(inv, y, z, 128); out_hex(z, 16);
+    memcpy(z, y, 16); gf2_apply_bytes(inv, z, z, 128); out_u64(memcmp(z, vin, 16) == 0);
+    memcpy(m, m128, 2048); out_u64(gf2_inv_bytes(m, m, 128)); out_u64(memcmp(m, inv, 2048) == 0);
+    uint8_t i13[26];
+    out_u64(gf2_inv_bytes(m13, i13, 13)); out_hex(i13, 26);
+    memcpy(m, m128, 2048); memcpy(m + 16, m128, 16);
+    out_u64(gf2_inv_bytes(m, inv, 128));
+    out_u64(gf2_inv_bytes(m128, inv, 0) + gf2_inv_bytes(m128, inv, 257) + gf2_apply_bytes(m128, vin, y, 0));
+    static uint8_t id[8192], idinv[8192];
+    for (int i = 0; i < 256; i++) id[i * 32 + i / 8] = (uint8_t)(1u << (i % 8));
+    out_u64(gf2_inv_bytes(id, idinv, 256)); out_u64(memcmp(id, idinv, 8192) == 0);
+}}
+"#
+        ));
+        let inv_bytes = gf2_pack(&inv128);
+        let u = |v: u64| format!("0x{v:016x}\n");
+        let mut want = String::new();
+        want.push_str(&u(1));
+        want.push_str(&u(x64 as u64));
+        want.push_str(&u(1));
+        want.push_str(&u(x5 as u64));
+        want.push_str(&u(0));
+        want.push_str(&u(0));
+        want.push_str(&u(0));
+        want.push_str(&u(1));
+        want.push_str(&u(fnv1a64(&inv_bytes)));
+        want.push_str(&format!("{}\n", hex(&inv_bytes[..32])));
+        want.push_str(&u(1));
+        want.push_str(&format!("{}\n", hex(&y.to_le_bytes())));
+        want.push_str(&format!("{}\n", hex(&v.to_le_bytes())));
+        want.push_str(&u(1));
+        want.push_str(&u(1));
+        want.push_str(&u(1));
+        want.push_str(&u(1));
+        want.push_str(&format!("{}\n", hex(&gf2_pack(&inv13))));
+        want.push_str(&u(0));
+        want.push_str(&u(0));
+        want.push_str(&u(1));
+        want.push_str(&u(1));
+        assert!(src.len() <= MAX_SOURCE_BYTES, "{} bytes", src.len());
+        assert_eq!(calc_ok(&src), want);
+    }
+
+    /// Every helper and internal compiles under `-Wall -Wextra -Wshadow -Wpedantic
+    /// -Werror`, and an edge-case driver (shift counts past the width, out-of-range
+    /// and boundary `n`, in-place calls, non-field polynomials) runs clean under
+    /// trapping UBSan.
+    #[test]
+    fn prelude_helpers_are_warning_free_and_ub_free() {
+        if !have_clang() {
+            return;
+        }
+        let root = Root::new("ubsan");
+        let clang = calc_clang().unwrap();
+        let helpers: String = PRIVATE_HELPERS
+            .iter()
+            .chain(CRYPTO_HELPERS)
+            .map(|(_, def)| *def)
+            .collect();
+        let unit = format!("{PRELUDE}{helpers}{UB_DRIVER}");
+        let mut cc = clang_command(&clang, &root.0);
+        cc.args([
+            "-ffreestanding",
+            "-nostdlibinc",
+            "-std=c17",
+            "-O1",
+            "-fno-builtin",
+            "-fno-color-diagnostics",
+            "-Wall",
+            "-Wextra",
+            "-Wshadow",
+            "-Wpedantic",
+            "-Werror",
+            "-fsanitize=undefined",
+            "-fsanitize-trap=undefined",
+            "-c",
+            "-x",
+            "c",
+            "-",
+            "-o",
+            "drv.o",
+        ]);
+        let step = run_step(cc, Some(unit.into_bytes())).unwrap();
+        assert!(
+            step.status.success(),
+            "{}",
+            String::from_utf8_lossy(&step.stderr)
+        );
+        let mut ld = clang_command(&clang, &root.0);
+        ld.args([
+            "-fsanitize=undefined",
+            "-fsanitize-trap=undefined",
+            "-o",
+            "drv",
+            "drv.o",
+        ]);
+        if !run_step(ld, None).unwrap().status.success() {
+            eprintln!("skipped UBSan run: host clang cannot link a hosted executable");
+            return;
+        }
+        let status = Command::new(root.0.join("drv")).status().unwrap();
+        assert_eq!(status.code(), Some(0), "driver failed or trapped: {status}");
+    }
+
+    /// Edge-case driver for [`prelude_helpers_are_warning_free_and_ub_free`]: exit
+    /// status 0 when every round trip holds (UBSan traps on undefined behavior).
+    const UB_DRIVER: &str = r#"
+int main(void) {
+    int bad = 0;
+    for (unsigned r = 0; r < 300; r++) {
+        uint8_t x8 = (uint8_t)(r * 37u + 1u);
+        uint16_t x16 = (uint16_t)(r * 4099u + 7u);
+        uint32_t x32 = r * 2654435761u;
+        uint64_t x64 = (uint64_t)r * 0x9e3779b97f4a7c15ULL;
+        bad |= rotr8(rotl8(x8, r), r) != x8;
+        bad |= rotr16(rotl16(x16, r), r) != x16;
+        bad |= rotr32(rotl32(x32, r), r) != x32;
+        bad |= rotr64(rotl64(x64, r), r) != x64;
+        bad |= bswap16(bswap16(x16)) != x16 || bswap32(bswap32(x32)) != x32 || bswap64(bswap64(x64)) != x64;
+        bad |= (uint32_t)(modinv32(x32 | 1u) * (x32 | 1u)) != 1u || modinv64(x64 | 1u) * (x64 | 1u) != 1u;
+        bad |= modinv32(x32 & ~1u) != 0u || modinv64(x64 & ~1ULL) != 0u;
+        uint8_t b[9];
+        store_le16(b + 1, x16); bad |= load_le16(b + 1) != x16;
+        store_be16(b + 1, x16); bad |= load_be16(b + 1) != x16;
+        store_le32(b + 1, x32); bad |= load_le32(b + 1) != x32;
+        store_be32(b + 1, x32); bad |= load_be32(b + 1) != x32;
+        store_le64(b + 1, x64); bad |= load_le64(b + 1) != x64;
+        store_be64(b + 1, x64); bad |= load_be64(b + 1) != x64 || load_le64(b + 1) != bswap64(x64);
+    }
+    static const uint16_t polys[6] = {0, 0x1b, 0x11b, 0x11d, 0xffff, 0x100};
+    for (unsigned k = 0; k < 6; k++)
+        for (unsigned a = 0; a < 256; a++) {
+            uint8_t ia = gf256_inv((uint8_t)a, polys[k]);
+            if (k < 4 && a) bad |= gf256_mul((uint8_t)a, ia, polys[k]) != 1;
+            if (!a) bad |= ia != 0;
+            for (unsigned c = 0; c < 256; c++)
+                bad |= gf256_mul((uint8_t)a, (uint8_t)c, polys[k]) != gf256_mul((uint8_t)c, (uint8_t)a, polys[k]);
+        }
+    uint8_t s[256], si[256], t[256];
+    aes_sbox_fill(s);
+    aes_inv_sbox_fill(si);
+    inv_sbox(s, t);
+    for (unsigned a = 0; a < 256; a++) bad |= si[a] != t[a];
+    static uint64_t rows[64];
+    uint64_t x = 1;
+    for (int i = 0; i < 64; i++) rows[i] = ~0ULL << i;
+    for (int n = -2; n <= 66; n++) bad |= gf2_solve_u64(rows, ~0ULL, n, &x) != (n >= 1 && n <= 64);
+    bad |= gf2_solve_u64(rows, 0, 3, 0) != 0 || gf2_solve_u64(0, 0, 3, &x) != 0 || x != 0;
+    static uint8_t m[256 * 32], mi[256 * 32];
+    static const int ns[18] = {-1, 0, 1, 2, 7, 8, 9, 13, 63, 64, 65, 127, 128, 129, 200, 255, 256, 257};
+    for (int q = 0; q < 18; q++) {
+        int n = ns[q], st = n > 0 ? (n + 7) / 8 : 1;
+        for (int i = 0; i < 256 * 32; i++) m[i] = 0;
+        for (int i = 0; i < n && n <= 256; i++) {
+            for (int j = i; j < n; j++)
+                if (i == j || (i * 7 + j) % 3 == 0) m[i * st + j / 8] = (uint8_t)(m[i * st + j / 8] | (1u << (j % 8)));
+            if (n % 8) m[i * st + st - 1] = (uint8_t)(m[i * st + st - 1] | (0xffu << (n % 8)));
+        }
+        int ok = gf2_inv_bytes(m, mi, n);
+        bad |= ok != (n >= 1 && n <= 256);
+        if (!ok) continue;
+        uint8_t v[32], w[32];
+        for (int k = 0; k < 32; k++) v[k] = (uint8_t)(k * 29 + n);
+        bad |= gf2_apply_bytes(m, v, w, n) != 1;
+        gf2_apply_bytes(mi, w, w, n);
+        for (int j = 0; j < n; j++) bad |= ((w[j >> 3] ^ v[j >> 3]) >> (j & 7)) & 1;
+        bad |= gf2_inv_bytes(m, m, n) != 1 || memcmp(m, mi, (size_t)(n * st)) != 0;
+    }
+    return bad;
+}
+"#;
+
+    // -----------------------------------------------------------------------
+    // --ascii
+    // -----------------------------------------------------------------------
+
+    /// Only `out_hex` lines gain a `mem-ascii` frame; `0x...`, odd-length, and empty
+    /// lines pass through untouched, and bytes outside printable ASCII (plus `<`,
+    /// `>`, `\`) appear only as `\xHH` inside the frame.
+    #[test]
+    fn ascii_view_frames_only_out_hex_lines() {
+        let fr = |b: &[u8]| {
+            lyse_frame::frame(
+                lyse_frame::FrameKind::MemAscii,
+                b,
+                lyse_frame::HARD_MAX_BYTES,
+            )
+            .unwrap()
+            .rendered
+        };
+        let stdout = b"48693c015c7f3e\n0x0000000000000007\nabc\n\n0123\n";
+        let (rendered, trunc) = ascii_view(stdout);
+        assert!(!trunc);
+        let view = String::from_utf8(rendered).unwrap();
+        let f1 = fr(b"Hi<\x01\\\x7f>");
+        let f2 = fr(b"\x01\x23");
+        assert_eq!(
+            view,
+            format!("48693c015c7f3e\n{f1}\n0x0000000000000007\nabc\n\n0123\n{f2}\n")
+        );
+        assert!(f1.starts_with("<<lyse:untrusted kind=mem-ascii len=7 sha="));
+        assert!(f1.contains("\nHi\\x3c\\x01\\x5c\\x7f\\x3e\n<<lyse:end "));
+        assert!(f2.contains("\n\\x01#\n"));
+        assert_eq!(view.matches("<<lyse:untrusted ").count(), 2);
+        assert_eq!(view.matches("<<lyse:end ").count(), 2);
+        assert_eq!(ascii_view(b""), (Vec::new(), false));
+        assert_eq!(
+            ascii_view(b"0x00000000000000ff\n"),
+            (b"0x00000000000000ff\n".to_vec(), false)
+        );
+    }
+
+    /// S3: `--ascii` enforces `INV-OUT-1` (`<= 200` lines, `<= 32 KiB`) without
+    /// ever splitting an untrusted frame.
+    #[test]
+    fn ascii_view_enforces_inv_out_1_without_splitting_frames() {
+        let mut stdout = Vec::new();
+        for _ in 0..60 {
+            stdout.extend_from_slice(b"41424344\n");
+        }
+        let (rendered, trunc) = ascii_view(&stdout);
+        assert!(trunc);
+        let text = String::from_utf8(rendered).unwrap();
+        let line_count = text.lines().count();
+        assert!(line_count <= MAX_OUTPUT_LINES, "lines={line_count}");
+        assert!(text.len() <= MAX_ASCII_OUTPUT_BYTES, "bytes={}", text.len());
+        // 50 complete groups * 4 lines = 200 lines exactly.
+        assert_eq!(line_count, 200);
+        assert_eq!(text.matches("<<lyse:untrusted ").count(), 50);
+        assert_eq!(text.matches("<<lyse:end ").count(), 50);
+    }
+
+    /// Default stdout stays hex-only; `--ascii` adds the decoded frame after it.
+    #[test]
+    fn default_output_is_hex_only_and_ascii_adds_a_frame() {
+        if !have_clang() || !have_sandbox() {
+            return;
+        }
+        let out = calc_ok(r#"void calc(void){ out_hex("Hi\x01<", 4); out_u64(7); }"#);
+        assert_eq!(out, "486901".to_string() + "3c\n0x0000000000000007\n");
+        assert!(out.bytes().all(is_output_byte));
+        let (rendered, trunc) = ascii_view(out.as_bytes());
+        assert!(!trunc);
+        let view = String::from_utf8(rendered).unwrap();
+        assert!(view.starts_with("4869013c\n<<lyse:untrusted kind=mem-ascii len=4 sha="));
+        assert!(view.contains("\nHi\\x01\\x3c\n<<lyse:end "));
+        assert!(view.ends_with(">>\n0x0000000000000007\n"));
     }
 }

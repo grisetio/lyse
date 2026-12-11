@@ -44,18 +44,18 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 /// Description of the single `lyse` tool (kept short: it is sent on every `tools/list`).
 /// Mirrors the `tips:` lines of `lyse status`; at most 820 bytes (hard limit 850).
 pub const TOOL_DESCRIPTION: &str = "One lyse verb (open status view q query diff mem claim check run dossier calc) \
-as `command`; up to 8 read-only as `commands: [...]`. \
-Redacted: sym@/str@, fn.name=sub_<va>. \
-view/claim/check block (--no-wait: job ID). \
-`dossier 0xVA|--audit|--diff <ws>` (closure/consts/algo/vuln tags). \
-`view --match <name> --c`, `view --all --c`, \
-`view 0xA --depth 2 --c --rodata --deref-syms`, --lines S:E, big fn --outline, deep --t3; \
-`view idx/functions.tsv --match s`, `idx/strings.tsv --match s`; \
-`query paths --to <import|0xA>`, `query consts <hex|0xIMM|text>`, query suspicious, q '<sql>'; \
-`mem 0xVA <len> --u8|--u32|--u64` (--be); \
-`diff [<ws_old>]` (status: sibling_ws); open <bin> --preanalyze; \
-`claim impl 0xA '<C>' --check equiv`; \
-`calc 'void calc(){out_hex(p,n);out_u64(v);}'`; both take `--data 0xVA:LEN[:u32]` as dat_<va>.";
+as `command`; <=8 read-only as `commands: [...]`. \
+Redacted: sym@/str@/sub_<va>. \
+First `dossier 0xVA|--audit|--diff <ws>` (algo/vuln tags), \
+then `view 0xVA --c` before --asm (--depth 2 --rodata --deref-syms, --lines S:E, --outline, --t3); \
+view --match <name>|--all --c; view idx/functions.tsv|idx/strings.tsv --match s; \
+query paths --to <import|0xA>|consts <hex|0xIMM|text>|suspicious, q '<sql>'; \
+mem 0xVA <len> --u8|--u32|--u64|--ascii (--be); \
+diff [<ws_old>] (status: sibling_ws); open <bin> --preanalyze; \
+view/claim/check block (--no-wait: id). \
+claim impl 0xA '<C>' --check equiv; \
+calc 'void calc(){out_hex(p,n);out_u64(v);}' [--ascii] (inv_sbox rotl/rotr bswap modinv gf2_* memcpy); \
+both take --data 0xVA:BYTES[:u8|u32|u64] as dat_<va>.";
 
 /// Exact 12 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1, plus `query`, `diff`, `dossier`
 /// and `calc`).
@@ -1443,39 +1443,68 @@ impl ShimServer {
             );
             return jsonrpc_error(id, -32602, &msg);
         }
-        let arguments = params.get("arguments");
-        let command = arguments.and_then(|a| a.get("command"));
-        let commands = arguments.and_then(|a| a.get("commands"));
-        match (command, commands) {
-            (Some(cmd), None) => {
-                let Some(cmd_str) = cmd.as_str() else {
+        // `null`, a blank `command` and an empty `commands` count as absent, so a client
+        // that fills both keys (the prompt names `command`, the schema also lists
+        // `commands`) still runs instead of failing on its first call.
+        let command = match params.get("arguments").and_then(|a| a.get("command")) {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => match v.as_str() {
+                Some(cmd) => Some(cmd).filter(|c| !c.trim().is_empty()),
+                None => {
                     return jsonrpc_error(id, -32602, "Invalid params: 'command' must be a string");
-                };
-                self.call_single(id, cmd_str)
-            }
-            (None, Some(batch)) => {
-                let items = batch.as_array().unwrap_or_default();
-                let strs: Option<Vec<&str>> = items.iter().map(JsonValue::as_str).collect();
+                }
+            },
+        };
+        let commands = match params.get("arguments").and_then(|a| a.get("commands")) {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => {
+                let strs: Option<Vec<&str>> = v
+                    .as_array()
+                    .and_then(|items| items.iter().map(JsonValue::as_str).collect());
                 match strs {
-                    Some(strs) if (1..=MAX_BATCH_COMMANDS).contains(&strs.len()) => {
-                        self.call_batch(id, &strs)
+                    Some(strs) => Some(strs).filter(|s| !s.is_empty()),
+                    None => {
+                        return jsonrpc_error(
+                            id,
+                            -32602,
+                            "Invalid params: 'commands' must be an array of 1..=8 strings",
+                        );
                     }
-                    _ => jsonrpc_error(
-                        id,
-                        -32602,
-                        "Invalid params: 'commands' must be an array of 1..=8 strings",
-                    ),
                 }
             }
-            (Some(_), Some(_)) => jsonrpc_error(
+        };
+        match (command, commands) {
+            (Some(cmd), None) => self.call_single(id, cmd),
+            (None, Some(batch)) if batch.len() <= MAX_BATCH_COMMANDS => self.call_batch(id, &batch),
+            (None, Some(_)) => jsonrpc_error(
                 id,
                 -32602,
-                "Invalid params: pass either 'command' or 'commands', not both",
+                "Invalid params: 'commands' must be an array of 1..=8 strings",
             ),
+            (Some(cmd), Some(mut batch)) => {
+                // Both given: `commands` already holding `command` means the same request
+                // twice, so run `commands` once; otherwise `command` runs first.
+                if !batch.iter().any(|c| c.trim() == cmd.trim()) {
+                    batch.insert(0, cmd);
+                }
+                match batch.as_slice() {
+                    [one] => self.call_single(id, one),
+                    _ if batch.len() <= MAX_BATCH_COMMANDS => self.call_batch(id, &batch),
+                    _ => {
+                        let msg = format!(
+                            "Invalid params: 'command' plus 'commands' gives {} entries; at most \
+                             {MAX_BATCH_COMMANDS} per call",
+                            batch.len()
+                        );
+                        jsonrpc_error(id, -32602, &msg)
+                    }
+                }
+            }
             (None, None) => jsonrpc_error(
                 id,
                 -32602,
-                "Invalid params: missing 'command' (string) or 'commands' (array of strings)",
+                "Invalid params: missing 'command' (non-empty string) or 'commands' (array of \
+                 1..=8 strings)",
             ),
         }
     }
@@ -2387,25 +2416,26 @@ mod tests {
             "--no-wait",
             "--lines",
             "idx/strings.tsv --match",
-            "idx/functions.tsv --match",
-            "view --match <name> --c",
-            "view --all --c",
-            "--depth 2 --c --rodata --deref-syms",
+            "view idx/functions.tsv|",
+            "view --match <name>|--all --c",
+            "--depth 2 --rodata --deref-syms",
             "--outline",
             "--t3",
             "query paths --to",
-            "query consts",
-            "query suspicious",
+            "|consts <hex|0xIMM|text>",
+            "|suspicious",
             "diff [<ws_old>]",
             "sibling_ws",
             "--preanalyze",
             "--check equiv",
-            "mem 0xVA <len> --u8|--u32|--u64",
+            "mem 0xVA <len> --u8|--u32|--u64|--ascii",
             "dossier 0xVA|--audit|--diff <ws>",
+            "`command`",
             "commands: [...]",
             "algo/vuln tags",
             "calc 'void calc(){out_hex(p,n);out_u64(v);}'",
-            "--data 0xVA:LEN[:u32]",
+            "inv_sbox rotl/rotr bswap modinv gf2_* memcpy",
+            "--data 0xVA:BYTES[:u8|u32|u64]",
             "dat_<va>",
         ] {
             assert!(
@@ -2413,6 +2443,14 @@ mod tests {
                 "description lacks {needle}"
             );
         }
+        // Recommended order: dossier, then decompiled C, then assembly.
+        let pos = |n: &str| TOOL_DESCRIPTION.find(n).unwrap();
+        assert!(pos("dossier 0xVA") < pos("view 0xVA --c"));
+        assert!(pos("view 0xVA --c") < pos("--asm"));
+        // The first `calc '...'` is the compilable tip `scripts/surface-check.py` runs.
+        let tip = TOOL_DESCRIPTION.split_once("calc '").unwrap().1;
+        assert!(tip.starts_with("void calc(){out_hex(p,n);out_u64(v);}'"));
+        assert!(TOOL_DESCRIPTION.is_ascii());
         assert_eq!(DEFAULT_TIMEOUT, Duration::from_secs(180));
         // The description lists exactly the allowed verbs.
         let listed = TOOL_DESCRIPTION
@@ -3056,13 +3094,6 @@ mod tests {
         for reply in [
             call_batch_json(&server, &[]),
             call_batch_json(&server, &nine),
-            call_args(
-                &server,
-                vec![
-                    ("command", s("status")),
-                    ("commands", JsonValue::Array(vec![s("status")])),
-                ],
-            ),
             call_args(&server, vec![]),
             call_args(&server, vec![("commands", s("status"))]),
             call_args(
@@ -3219,5 +3250,129 @@ mod tests {
         // A single read-only entry keeps the batch framing.
         let one = call_batch_json(&server, &["status"]);
         assert!(content_text(&one).starts_with("=== [1/1] status ===\nout:status\n"));
+    }
+
+    #[test]
+    fn both_command_keys_merge_dedup_and_treat_empty_as_absent() {
+        let script = TempScript::new("dual-key", RECORDING_MOCK);
+        let server = server_for(&script, DEFAULT_MAX_OUTPUT_BYTES);
+        let s = |v: &str| JsonValue::String(v.to_string());
+        let arr = |v: &[&str]| JsonValue::Array(v.iter().map(|c| s(c)).collect());
+        let both = |cmd: JsonValue, cmds: JsonValue| {
+            call_args(&server, vec![("command", cmd), ("commands", cmds)])
+        };
+        let take_log = || {
+            let log = ran_log(&script);
+            let _ = fs::remove_file(script.dir.join("ran"));
+            log
+        };
+        let single = |cmd: &str| format!("out:{cmd}\n# exit_code=0 (success)");
+
+        // An empty or null second key is ignored: the other one runs exactly as if alone.
+        for cmds in [arr(&[]), JsonValue::Null] {
+            let reply = both(s("status"), cmds);
+            assert_eq!(is_error(&reply), Some(false), "{reply:?}");
+            assert_eq!(content_text(&reply), single("status"));
+            assert_eq!(take_log(), "status\n");
+        }
+        let batch = ["status", "view 0x401000 --c"];
+        let alone = call_batch_json(&server, &batch);
+        assert_eq!(take_log(), "status\nview 0x401000 --c\n");
+        for cmd in [s(""), s("  \n"), JsonValue::Null] {
+            assert_eq!(both(cmd, arr(&batch)), alone);
+            assert_eq!(take_log(), "status\nview 0x401000 --c\n");
+        }
+        let reply = both(JsonValue::Null, arr(&["status"]));
+        assert!(content_text(&reply).starts_with("=== [1/1] status ===\n"));
+        assert_eq!(take_log(), "status\n");
+
+        // The same command in both keys runs once, as a plain `command`.
+        for (cmd, cmds) in [("status", "status"), (" status ", "status\t")] {
+            let reply = both(s(cmd), arr(&[cmds]));
+            assert_eq!(content_text(&reply), single("status"), "{cmd:?}");
+            assert_eq!(take_log(), "status\n");
+        }
+        let claim = "claim name 0x401000 foo";
+        for cmds in [arr(&[claim]), arr(&[])] {
+            let reply = both(s(claim), cmds);
+            assert_eq!(content_text(&reply), single(claim));
+            assert_eq!(take_log(), format!("{claim}\n"));
+        }
+
+        // `commands` already holding `command` runs `commands` once, in its order.
+        for cmd in ["status", "view 0x401000 --c ", " view 0x401000 --c"] {
+            let reply = both(s(cmd), arr(&batch));
+            assert_eq!(reply, alone, "{cmd:?}");
+            assert_eq!(take_log(), "status\nview 0x401000 --c\n");
+        }
+
+        // A distinct `command` runs first, then `commands`.
+        let reply = both(s("dossier 0x401000"), arr(&batch));
+        assert_eq!(is_error(&reply), Some(false), "{reply:?}");
+        let text = content_text(&reply);
+        assert!(
+            text.starts_with("=== [1/3] dossier 0x401000 ===\n"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("# batch: 3 command(s), 3 ok, 0 failed"),
+            "{text}"
+        );
+        assert_eq!(take_log(), "dossier 0x401000\nstatus\nview 0x401000 --c\n");
+        let eight = vec!["view 0x401000"; MAX_BATCH_COMMANDS - 1];
+        let reply = both(s("status"), arr(&eight));
+        assert!(content_text(&reply).ends_with("# batch: 8 command(s), 8 ok, 0 failed"));
+        assert_eq!(take_log().lines().count(), MAX_BATCH_COMMANDS);
+
+        // The merged list keeps every batch rule; nothing runs when it is rejected.
+        let reply = both(s("status"), arr(&["view 0x401000"; MAX_BATCH_COMMANDS]));
+        assert_eq!(rpc_error_code(&reply), Some(-32602), "{reply:?}");
+        let msg = reply.get("error").and_then(|e| e.get("message")).unwrap();
+        assert!(
+            msg.as_str().unwrap().contains("gives 9 entries; at most 8"),
+            "{msg:?}"
+        );
+        for (cmd, cmds, verb) in [
+            (claim, vec!["status"], "claim"),
+            ("status", vec![claim], "claim"),
+            (
+                "status",
+                vec!["calc 'void calc(void){out_u64(1);}'"],
+                "calc",
+            ),
+            ("open /tmp/x.bin", vec!["status", "view 0x1"], "open"),
+        ] {
+            let reply = both(s(cmd), arr(&cmds));
+            assert_eq!(is_error(&reply), Some(true), "{cmd} + {cmds:?}");
+            let text = content_text(&reply);
+            assert!(text.contains(&format!("non-batch verb '{verb}'")), "{text}");
+        }
+        let reply = both(s("status"), arr(&["status; id", "view 0x1"]));
+        assert!(content_text(&reply).starts_with("E_"), "{reply:?}");
+
+        // Wrong JSON types are invalid params even when the other key is usable.
+        for (cmd, cmds) in [
+            (JsonValue::int(1), arr(&["status"])),
+            (arr(&["status"]), arr(&["status"])),
+            (JsonValue::Bool(true), arr(&[])),
+            (s("status"), s("status")),
+            (
+                s("status"),
+                JsonValue::Array(vec![s("status"), JsonValue::int(1)]),
+            ),
+            (s("status"), JsonValue::Object(Vec::new())),
+            (s(""), JsonValue::int(0)),
+            // Both keys empty or null is the same as passing neither.
+            (s(""), arr(&[])),
+            (JsonValue::Null, JsonValue::Null),
+            (s("   "), JsonValue::Null),
+        ] {
+            let reply = both(cmd.clone(), cmds.clone());
+            assert_eq!(rpc_error_code(&reply), Some(-32602), "{cmd:?} + {cmds:?}");
+        }
+        for args in [vec![("command", s(""))], vec![("commands", arr(&[]))]] {
+            assert_eq!(rpc_error_code(&call_args(&server, args)), Some(-32602));
+        }
+        assert_eq!(take_log(), "", "no rejected call may run anything");
     }
 }

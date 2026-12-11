@@ -1435,6 +1435,14 @@ pub const SAFE_TOKENS: &[&str] = &[
     "rotr32",
     "rotl64",
     "rotr64",
+    // Closed narrow-rotate and byte-swap intrinsics emitted by Kuna idiom folding (V11 Wave 1)
+    "rotl8",
+    "rotr8",
+    "rotl16",
+    "rotr16",
+    "bswap16",
+    "bswap32",
+    "bswap64",
 ];
 
 /// Host-owned mnemonic table covering x86-64 and ARM64 Wave 1 disassembly.
@@ -2978,18 +2986,32 @@ mod tests {
     /// V10 Wave 2: the closed rotate intrinsics are appended after every earlier
     /// entry, so no previously persisted index moves.
     #[test]
-    fn v10_rotate_intrinsics_are_appended_last() {
-        let n = SAFE_TOKENS.len();
-        assert_eq!(
-            &SAFE_TOKENS[n - 4..],
-            &["rotl32", "rotr32", "rotl64", "rotr64"]
-        );
+    fn v10_rotate_intrinsics_follow_false() {
         let false_idx = lookup_safe_token("false").unwrap();
         for (i, name) in ["rotl32", "rotr32", "rotl64", "rotr64"].iter().enumerate() {
             let idx = lookup_safe_token(name).unwrap_or_else(|| panic!("missing {name}"));
             assert_eq!(usize::from(idx), usize::from(false_idx) + 1 + i);
             assert!(Token::SafeToken(idx).validate().is_ok());
         }
+    }
+
+    /// V11 Wave 1: the closed narrow-rotate and byte-swap intrinsics are appended
+    /// after the V10 rotates and are the trailing entries of the table.
+    #[test]
+    fn v11_rotate_and_bswap_intrinsics_are_appended_last() {
+        const V11: [&str; 7] = [
+            "rotl8", "rotr8", "rotl16", "rotr16", "bswap16", "bswap32", "bswap64",
+        ];
+        let n = SAFE_TOKENS.len();
+        assert_eq!(&SAFE_TOKENS[n - V11.len()..], &V11);
+        let rotr64_idx = lookup_safe_token("rotr64").unwrap();
+        for (i, name) in V11.iter().enumerate() {
+            let idx = lookup_safe_token(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(usize::from(idx), usize::from(rotr64_idx) + 1 + i);
+            assert!(Token::SafeToken(idx).validate().is_ok());
+        }
+        // `memcmp` (SIMD equality folding) predates the frozen prefix.
+        assert_eq!(lookup_safe_token("memcmp"), Some(7));
     }
 
     /// V4-1A: SIMD mnemonics, decompiler intrinsics and types, and AArch32 / vector

@@ -46,7 +46,9 @@ const MAX_CLOSURE_FNS: usize = 8;
 const SHORT_C_LINES: usize = 30;
 const MAX_ROOT_C_WITH_CLOSURE: usize = 72;
 const MAX_ASM_SUMMARY_LINES: usize = 24;
-const MAX_CALLEE_BODY_LINES: usize = 24;
+/// Most body lines of one closure callee; within the packet budget, shorter callees pass
+/// their unused lines on to longer ones ([`plan_callee_lines`]).
+const MAX_CALLEE_BODY_LINES: usize = 72;
 const MAX_AUDIT_SECTION: usize = 12;
 const MAX_ENTRY_POINTS: usize = 12;
 /// Most `## algo_outliers` functions in `lyse dossier --audit`.
@@ -58,6 +60,13 @@ const DOSSIER_WAIT_SECS: u32 = 15;
 const DOSSIER_RODATA_RESERVE: Budget = Budget {
     lines: 44,
     bytes: 6 * 1024,
+};
+/// Whole-output cap of `lyse dossier <0xVA>`, footer included (the `surface-check.py`
+/// context gate): closure callees share what the header, root body, and the reserved
+/// `## rodata` / `// bind:` trailer leave.
+const DOSSIER_FN_CAP: Budget = Budget {
+    lines: 150,
+    bytes: 10 * 1024,
 };
 
 pub fn execute(
@@ -299,55 +308,51 @@ fn run_fn_dossier(
         }
     }
 
-    // Internal closure (depth > 0).
-    if !callees.is_empty() {
-        let va_list: Vec<String> = callees.iter().map(|v| format!("0x{v:x}")).collect();
-        doc.push(format!(
-            "## closure (depth={depth}, {} internal callee(s)): {}",
-            callees.len(),
-            va_list.join(" ")
-        ));
-        for &cva in &callees {
-            let c_sem = callee_sems.get(&cva);
-            let mut hdr = format!("// callee 0x{cva:x}");
-            if let Some(ctx) = callee_ctxs.get(&cva) {
-                hdr.push_str(&format!(" sz={}", ctx.size));
-                if let Some(b) = ctx.n_blocks {
-                    hdr.push_str(&format!(" blk={b}"));
-                }
-            }
-            if let Some(s) = c_sem {
-                if !s.algos.is_empty() {
-                    hdr.push_str(&format!(" algo={}", s.algo_csv()));
-                }
-                if !s.audits.is_empty() {
-                    hdr.push_str(&format!(" audit={}", s.audit_csv()));
-                }
-            }
-            doc.push(hdr);
-            let rendered = fresh_body(&snap, cva, FnRenderKind::C)
-                .map(|body| (body, true))
-                .or_else(|| fresh_body(&snap, cva, FnRenderKind::Asm).map(|body| (body, false)));
-            if let Some((body, is_c)) = rendered {
-                rendered_vas.extend(rodata::dat_vas_in(&body));
-                let mut ann = resolver.annotate_content(&body);
-                if is_c {
-                    ann = annotate_c_lines(&ann);
-                }
-                let body_lines: Vec<&str> = ann.lines().skip(1).collect();
-                for l in body_lines.iter().take(MAX_CALLEE_BODY_LINES) {
-                    doc.push((*l).to_string());
-                }
-                if body_lines.len() > MAX_CALLEE_BODY_LINES {
-                    doc.push(format!(
-                        "// ... {} more lines (lyse view 0x{cva:x} --c)",
-                        body_lines.len() - MAX_CALLEE_BODY_LINES
-                    ));
-                }
-            } else {
-                doc.push(format!("// not cached; lyse view 0x{cva:x} --c"));
+    // Internal closure (depth > 0): render every callee first, so the `// bind:` line
+    // sees their `dat_<hex>` VAs and the trailer cost is known before callees share the
+    // remaining budget.
+    let mut sections: Vec<CalleeSection> = Vec::with_capacity(callees.len());
+    for &cva in &callees {
+        let c_sem = callee_sems.get(&cva);
+        let mut header = format!("// callee 0x{cva:x}");
+        if let Some(ctx) = callee_ctxs.get(&cva) {
+            header.push_str(&format!(" sz={}", ctx.size));
+            if let Some(b) = ctx.n_blocks {
+                header.push_str(&format!(" blk={b}"));
             }
         }
+        if let Some(s) = c_sem {
+            if !s.algos.is_empty() {
+                header.push_str(&format!(" algo={}", s.algo_csv()));
+            }
+            if !s.audits.is_empty() {
+                header.push_str(&format!(" audit={}", s.audit_csv()));
+            }
+        }
+        let rendered = fresh_body(&snap, cva, FnRenderKind::C)
+            .map(|body| (body, true))
+            .or_else(|| fresh_body(&snap, cva, FnRenderKind::Asm).map(|body| (body, false)));
+        let section = if let Some((body, is_c)) = rendered {
+            rendered_vas.extend(rodata::dat_vas_in(&body));
+            let mut ann = resolver.annotate_content(&body);
+            if is_c {
+                ann = annotate_c_lines(&ann);
+            }
+            CalleeSection {
+                header,
+                body: ann.lines().skip(1).map(str::to_string).collect(),
+                view_flag: if is_c { "--c" } else { "--asm" },
+                va: cva,
+            }
+        } else {
+            CalleeSection {
+                header,
+                body: vec![format!("// not cached; lyse view 0x{cva:x} --c")],
+                view_flag: "--c",
+                va: cva,
+            }
+        };
+        sections.push(section);
     }
 
     // Referenced `.rodata` tables (placed at the end of the doc, or promoted inside the
@@ -364,10 +369,116 @@ fn run_fn_dossier(
     rodata_block.extend(bind_line);
 
     let footer = snap.manifest.format_footer();
+    if !sections.is_empty() {
+        let va_list: Vec<String> = callees.iter().map(|v| format!("0x{v:x}")).collect();
+        let closure_header = format!(
+            "## closure (depth={depth}, {} internal callee(s)): {}",
+            callees.len(),
+            va_list.join(" ")
+        );
+        push_closure(
+            &mut doc,
+            closure_header,
+            &sections,
+            range.is_some(),
+            &footer,
+            &rodata_block,
+        );
+    }
+
     let next_cmd = format!("lyse dossier 0x{va:x} --depth {depth}");
     let mut out = io::stdout().lock();
-    emit_packet_bounded(&doc, &rodata_block, range, &next_cmd, &footer, &mut out)?;
+    emit_packet_bounded(
+        DOSSIER_FN_CAP,
+        &doc,
+        &rodata_block,
+        range,
+        &next_cmd,
+        &footer,
+        &mut out,
+    )?;
     Ok(ExitCode::Success)
+}
+
+/// Append the `## closure` header and every callee section to `doc`. A `--lines` window
+/// (`paged`) pages through the full document, each callee up to
+/// [`MAX_CALLEE_BODY_LINES`]; otherwise callees share the body room [`DOSSIER_FN_CAP`]
+/// leaves after `doc`, `footer`, and the reserved `tail` ([`plan_callee_lines`]).
+fn push_closure(
+    doc: &mut Vec<String>,
+    closure_header: String,
+    sections: &[CalleeSection],
+    paged: bool,
+    footer: &str,
+    tail: &[String],
+) {
+    doc.push(closure_header);
+    let allot: Vec<usize> = if paged {
+        sections
+            .iter()
+            .map(|s| s.body.len().min(MAX_CALLEE_BODY_LINES))
+            .collect()
+    } else {
+        let (body_budget, _) = body_capacity(DOSSIER_FN_CAP, footer, tail);
+        let room = body_lines_room(body_budget).saturating_sub(Budget::of_lines(doc));
+        plan_callee_lines(sections, room)
+    };
+    for (section, &k) in sections.iter().zip(&allot) {
+        doc.extend(section.lines(k));
+    }
+}
+
+/// One closure callee of a function dossier: its `// callee` header and annotated body.
+struct CalleeSection {
+    header: String,
+    body: Vec<String>,
+    /// `lyse view` flag of the full body (`--c` or `--asm`).
+    view_flag: &'static str,
+    va: u64,
+}
+
+impl CalleeSection {
+    /// Printed lines with the first `k` body lines: header, body, then a note naming the
+    /// rest when `k` is short.
+    fn lines(&self, k: usize) -> Vec<String> {
+        let k = k.min(self.body.len());
+        let mut out = Vec::with_capacity(k + 2);
+        out.push(self.header.clone());
+        out.extend(self.body[..k].iter().cloned());
+        if k < self.body.len() {
+            out.push(format!(
+                "// ... {} more lines (lyse view 0x{:x} {})",
+                self.body.len() - k,
+                self.va,
+                self.view_flag
+            ));
+        }
+        out
+    }
+}
+
+/// Body lines to print of each callee in `sections` within `room`, by max-min fair
+/// sharing: callees are served shortest first, each taking at most an equal share of
+/// what is left (lines and bytes, header and truncation note included) and at most
+/// [`MAX_CALLEE_BODY_LINES`], so the lines a short callee leaves pass on to longer ones.
+fn plan_callee_lines(sections: &[CalleeSection], room: Budget) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..sections.len()).collect();
+    order.sort_by_key(|&i| (sections[i].body.len(), i));
+    let mut allot = vec![0usize; sections.len()];
+    let mut left = room;
+    for (served, &i) in order.iter().enumerate() {
+        let share = left.share(sections.len() - served);
+        let section = &sections[i];
+        let mut k = section.body.len().min(MAX_CALLEE_BODY_LINES);
+        let mut cost = Budget::of_lines(&section.lines(k));
+        while k > 0 && (cost.lines > share.lines || cost.bytes > share.bytes) {
+            k -= 1;
+            cost = Budget::of_lines(&section.lines(k));
+        }
+        allot[i] = k;
+        left = left.saturating_sub(cost);
+    }
+    allot
 }
 
 fn load_root_ctx(snap: &WorkspaceSnapshot, va: u64) -> Result<FnContext, CliError> {
@@ -469,7 +580,8 @@ fn printed_bind_ranges(rodata_lines: &[String]) -> Vec<(u64, u64)> {
 
 /// At most one `// bind: --data ...` line for the tables of the root and its closure
 /// (`xref` data references, then `dat_<hex>` VAs of the rendered bodies) not covered by
-/// a `--data` spec already printed in the `.rodata` previews. Specs and closed tags only.
+/// a `--data` spec already printed in the `.rodata` previews. Specs, closed tags, and
+/// hex previews of small objects whose bytes no `// rodata 0xVA (` line already shows.
 fn closure_bind_line(
     resolver: &InlineRodataResolver,
     snap: &WorkspaceSnapshot,
@@ -485,7 +597,11 @@ fn closure_bind_line(
         .copied()
         .filter(|&va| !covered(va))
         .collect();
-    resolver.compact_bind_line_for_vas(snap, &refs, &vas)
+    let previewed = |va: u64| {
+        let head = format!("// rodata 0x{va:x} (");
+        !rodata_lines.iter().any(|l| l.starts_with(&head))
+    };
+    resolver.compact_bind_line_previewing(snap, &refs, &vas, previewed)
 }
 
 fn format_fn_header(ctx: &FnContext, sem: &FnSemantics) -> String {
@@ -698,7 +814,15 @@ fn run_audit_dossier(env: &LyseEnv, range: Option<LineRange>) -> Result<ExitCode
 
     let footer = snap.manifest.format_footer();
     let mut out = io::stdout().lock();
-    emit_packet_bounded(&doc, &[], range, "lyse dossier --audit", &footer, &mut out)?;
+    emit_packet_bounded(
+        Budget::FULL,
+        &doc,
+        &[],
+        range,
+        "lyse dossier --audit",
+        &footer,
+        &mut out,
+    )?;
     Ok(ExitCode::Success)
 }
 
@@ -706,7 +830,33 @@ fn run_audit_dossier(env: &LyseEnv, range: Option<LineRange>) -> Result<ExitCode
 // Bounded packet writer (strict INV-OUT-1: <= 200 lines & <= 32 KiB + footer)
 // ---------------------------------------------------------------------------
 
+/// Body budget of a packet within `cap`, after `footer` and, when it fits with room to
+/// spare, the reserved tail (`.rodata` tables): `(body_budget, keep_tail)`.
+fn body_capacity(cap: Budget, footer: &str, reserved_tail: &[String]) -> (Budget, bool) {
+    let avail = cap.saturating_sub(Budget::of_lines(std::slice::from_ref(&footer)));
+    let tail_cost = Budget::of_lines(reserved_tail);
+    let keep_tail = !reserved_tail.is_empty()
+        && tail_cost.lines + 16 <= avail.lines
+        && tail_cost.bytes + 1024 <= avail.bytes;
+    let body_budget = if keep_tail {
+        avail.saturating_sub(tail_cost)
+    } else {
+        avail
+    };
+    (body_budget, keep_tail)
+}
+
+/// Body lines of `body_budget` once one line and 256 bytes are held back for the
+/// truncation note.
+fn body_lines_room(body_budget: Budget) -> Budget {
+    Budget {
+        lines: body_budget.lines.saturating_sub(1),
+        bytes: body_budget.bytes.saturating_sub(256),
+    }
+}
+
 fn emit_packet_bounded<W: Write>(
+    cap: Budget,
     body: &[String],
     reserved_tail: &[String],
     range: Option<LineRange>,
@@ -717,7 +867,7 @@ fn emit_packet_bounded<W: Write>(
     // Combine body + reserved_tail when a `--lines` window is requested; otherwise reserve
     // room for `reserved_tail` (e.g. `.rodata` tables) so long code never starves them.
     let footer_cost = Budget::of_lines(std::slice::from_ref(&footer));
-    let avail = Budget::FULL.saturating_sub(footer_cost);
+    let avail = cap.saturating_sub(footer_cost);
 
     let mut emitted: Vec<String> = Vec::new();
     let mut used = Budget { lines: 0, bytes: 0 };
@@ -767,19 +917,8 @@ fn emit_packet_bounded<W: Write>(
             }
         }
     } else {
-        let tail_cost = Budget::of_lines(reserved_tail);
-        let keep_tail = !reserved_tail.is_empty()
-            && tail_cost.lines + 16 <= avail.lines
-            && tail_cost.bytes + 1024 <= avail.bytes;
-        let body_budget = if keep_tail {
-            avail.saturating_sub(tail_cost)
-        } else {
-            avail
-        };
-        let inner = Budget {
-            lines: body_budget.lines.saturating_sub(1),
-            bytes: body_budget.bytes.saturating_sub(256),
-        };
+        let (body_budget, keep_tail) = body_capacity(cap, footer, reserved_tail);
+        let inner = body_lines_room(body_budget);
         let mut shown_body = 0usize;
         for line in body {
             if !inner.fits(line, used) {
@@ -846,6 +985,171 @@ mod tests {
             !ranges
                 .iter()
                 .any(|&(lo, hi)| 0x404140 >= lo && 0x404140 < hi)
+        );
+    }
+
+    /// `n` distinct lines of `width` bytes each, prefixed by `tag`.
+    fn filler(tag: &str, n: usize, width: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                let mut l = format!("{tag} line {i};");
+                while l.len() < width {
+                    l.push(' ');
+                }
+                l
+            })
+            .collect()
+    }
+
+    fn callee(va: u64, body_lines: usize) -> CalleeSection {
+        CalleeSection {
+            header: format!("// callee 0x{va:x} sz=512 blk=12"),
+            body: filler(&format!("    v_{va:x}"), body_lines, 48),
+            view_flag: "--c",
+            va,
+        }
+    }
+
+    /// The function dossier as `run_fn_dossier` assembles and prints it: header and root
+    /// lines, the closure, then the `## rodata` / `// bind:` trailer and the footer.
+    fn render_fn_dossier(
+        root: &[String],
+        sections: &[CalleeSection],
+        tail: &[String],
+    ) -> (Vec<String>, String) {
+        let footer = "# lyse gen=2 tier=microvm-strict coverage: pseudocode 9/9 app functions; 0 library filtered; asm 9/9";
+        let mut doc = vec!["# dossier 0x401000 sz=900 blk=40 algo=aes".to_string()];
+        doc.extend(root.iter().cloned());
+        push_closure(
+            &mut doc,
+            "## closure (depth=2, N internal callee(s))".to_string(),
+            sections,
+            false,
+            footer,
+            tail,
+        );
+        let mut out = Vec::new();
+        emit_packet_bounded(
+            DOSSIER_FN_CAP,
+            &doc,
+            tail,
+            None,
+            "lyse dossier 0x401000 --depth 2",
+            footer,
+            &mut out,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        (doc, text)
+    }
+
+    fn rodata_tail(lines: usize) -> Vec<String> {
+        let mut tail = vec![format!("## rodata ({lines} line(s))")];
+        tail.extend(filler(
+            "// rodata 0x402000 (16B): 00112233445566778899aabbccddeeff",
+            lines,
+            64,
+        ));
+        tail.push("// bind: --data 0x402020:256:u8 # 0x402020=sbox-256,bijective".to_string());
+        tail
+    }
+
+    #[test]
+    fn single_short_callee_prints_whole_within_the_cap() {
+        let root = filler("    root", 40, 40);
+        let sections = vec![callee(0x401100, 60)];
+        let tail = rodata_tail(6);
+        let (_, text) = render_fn_dossier(&root, &sections, &tail);
+        let lines: Vec<&str> = text.lines().collect();
+        // The 60-line callee prints whole: no `// ... more lines` note, no truncation.
+        assert!(!text.contains("more lines (lyse view"), "{text}");
+        assert!(!text.contains("# truncated"), "{text}");
+        assert!(text.contains("    v_401100 line 59;"), "{text}");
+        assert!(text.contains("// bind: --data 0x402020:256:u8"), "{text}");
+        assert!(lines.len() <= DOSSIER_FN_CAP.lines, "{}", lines.len());
+        assert!(text.len() <= DOSSIER_FN_CAP.bytes, "{}", text.len());
+
+        // A callee longer than the per-callee maximum stops there with a note.
+        let (_, text) = render_fn_dossier(&root, &[callee(0x401100, 90)], &tail);
+        assert!(text.contains(&format!("    v_401100 line {};", MAX_CALLEE_BODY_LINES - 1)));
+        assert!(text.contains(&format!(
+            "// ... {} more lines (lyse view 0x401100 --c)",
+            90 - MAX_CALLEE_BODY_LINES
+        )));
+    }
+
+    #[test]
+    fn large_closures_share_the_cap_fairly_and_keep_the_trailer() {
+        let root = filler("    root", MAX_ROOT_C_WITH_CLOSURE + 1, 60);
+        let sections: Vec<CalleeSection> = (0..8u64)
+            .map(|i| callee(0x401100 + i * 0x100, 100))
+            .collect();
+        let tail = rodata_tail(30);
+        let (_, text) = render_fn_dossier(&root, &sections, &tail);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.len() <= DOSSIER_FN_CAP.lines, "{}", lines.len());
+        assert!(text.len() <= DOSSIER_FN_CAP.bytes, "{}", text.len());
+        // Callees fit the body room, so nothing is cut and the trailer stays whole.
+        assert!(!text.contains("# truncated"), "{text}");
+        for s in &sections {
+            assert!(text.contains(&s.header), "{text}");
+        }
+        for l in &tail {
+            assert!(text.contains(l.as_str()), "{l}");
+        }
+        assert!(lines.last().unwrap().starts_with("# lyse gen=2 "));
+
+        // Equal bodies get equal shares (within one line).
+        let (body_budget, keep_tail) = body_capacity(DOSSIER_FN_CAP, "# footer", &tail);
+        assert!(keep_tail);
+        let room = body_lines_room(body_budget).saturating_sub(Budget {
+            lines: 80,
+            bytes: 80 * 61,
+        });
+        let allot = plan_callee_lines(&sections, room);
+        let (lo, hi) = (allot.iter().min().unwrap(), allot.iter().max().unwrap());
+        assert!(hi - lo <= 1, "{allot:?}");
+        let used: Budget = sections
+            .iter()
+            .zip(&allot)
+            .map(|(s, &k)| Budget::of_lines(&s.lines(k)))
+            .fold(Budget { lines: 0, bytes: 0 }, |a, b| Budget {
+                lines: a.lines + b.lines,
+                bytes: a.bytes + b.bytes,
+            });
+        assert!(
+            used.lines <= room.lines && used.bytes <= room.bytes,
+            "{used:?} {room:?}"
+        );
+    }
+
+    #[test]
+    fn short_callees_pass_unused_lines_to_longer_ones() {
+        let sections = vec![
+            callee(0x401100, 100),
+            callee(0x401200, 5),
+            callee(0x401300, 100),
+        ];
+        let room = Budget {
+            lines: 90,
+            bytes: 64 * 1024,
+        };
+        let allot = plan_callee_lines(&sections, room);
+        // The short callee prints whole (header + 5 lines); the long ones split the rest
+        // (each with header and note): (90 - 6) / 2 = 42 lines, 40 of them body.
+        assert_eq!(allot, vec![40, 5, 40]);
+        // Byte room binds too: header, 12 body lines, and the note fill it exactly.
+        let s = &sections[0];
+        let exact = Budget::of_lines(&s.lines(12));
+        let tight = Budget {
+            lines: 200,
+            bytes: exact.bytes,
+        };
+        assert_eq!(plan_callee_lines(&sections[..1], tight), vec![12]);
+        // No room at all: headers and notes only.
+        assert_eq!(
+            plan_callee_lines(&sections, Budget { lines: 0, bytes: 0 }),
+            vec![0, 0, 0]
         );
     }
 

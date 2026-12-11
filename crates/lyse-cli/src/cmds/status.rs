@@ -518,7 +518,7 @@ const SCHEMA_LINE: &str = "schema: fn(entry_va,size,name,lib,n_blocks,sym,flags)
 const HINT_LINES: [&str; 3] = [
     "tips: dossier 0xVA|--audit|--diff <ws> | view 0xVA --c --depth 2 --rodata --deref-syms | view --match <pat> --c | view --all --c | view 0xVA --c --outline | --t3",
     "tips: diff [<ws_old> [ws_new]] | query paths --to <import|0xVA> | query consts <hex|0xIMM|text> | query suspicious | q '<sql>' --header --hex | view idx/strings.tsv --match <s>",
-    "tips: claim impl 0xVA '<C>' [--data 0xVA:LEN[:u32]] --check equiv (blocks; verdict = exit code) | mem 0xVA <len> --u8|--u32|--u64 (C array) | calc 'void calc(){out_hex(p,n);out_u64(v);}' [--data 0xVA:LEN[:u32]] (sandboxed hex; CONCAT44/SUB84/ZEXT48 ok) | open <bin> --preanalyze | --no-wait queues",
+    "tips: claim impl 0xVA '<C>' [--data 0xVA:LEN[:u32]] --check equiv (blocks; verdict = exit code) | mem 0xVA <len> --u8|--u32|--u64 (C array) | calc 'void calc(){out_hex(p,n);out_u64(v);}' [--data 0xVA:BYTES[:u8|u32|u64] as dat_<va>] [--ascii] (sandboxed hex; --ascii adds framed text; CONCAT44/SUB84/ZEXT48, inv_sbox,rotl/rotr,bswap,modinv,gf2_solve_u64,gf2_inv_bytes,gf256_mul/inv,load_le/be,memcpy built in) | open <bin> --preanalyze | --no-wait queues",
 ];
 
 fn current_host_os_isa() -> Option<HostOsIsa> {
@@ -546,4 +546,33 @@ fn current_host_os_isa() -> Option<HostOsIsa> {
 
 fn io_err(e: io::Error) -> CliError {
     CliError::internal(format!("E_INTERNAL: stdout write failed: {}", e.kind()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `scripts/surface-check.py` compiles the first `calc '...'` tip after injecting
+    /// declarations for `p`, `n`, and `v`, so that snippet must stay exactly this.
+    #[test]
+    fn calc_tip_stays_compilable_and_teaches_data_names() {
+        let tips = HINT_LINES.join("\n");
+        let first = tips.find("calc '").expect("calc tip");
+        assert!(
+            tips[first..].starts_with("calc 'void calc(){out_hex(p,n);out_u64(v);}'"),
+            "{tips}"
+        );
+        let snippet = "void calc(){out_hex(p,n);out_u64(v);}";
+        assert!(!["<", ">", "C17", "c17"].iter().any(|w| snippet.contains(w)));
+        let calc_line = HINT_LINES[2];
+        for want in [
+            "--data 0xVA:BYTES[:u8|u32|u64] as dat_<va>",
+            "[--ascii]",
+            "inv_sbox,rotl/rotr,bswap,modinv,gf2_solve_u64,gf2_inv_bytes,gf256_mul/inv,load_le/be,memcpy",
+        ] {
+            assert!(calc_line.contains(want), "missing {want:?} in {calc_line}");
+        }
+        // The tips stay a small share of the 3500-byte status budget.
+        assert!(tips.len() < 1100, "{} bytes", tips.len());
+    }
 }

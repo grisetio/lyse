@@ -5933,7 +5933,7 @@ fn test_status_tips_advertise_calc_and_omit_empty_audit_hints() {
     assert!(
         tips.iter().any(|l| l
             .contains("claim impl 0xVA '<C>' [--data 0xVA:LEN[:u32]] --check equiv")
-            && l.contains("out_u64(v);}' [--data 0xVA:LEN[:u32]]")),
+            && l.contains("out_u64(v);}' [--data 0xVA:BYTES[:u8|u32|u64] as dat_<va>] [--ascii]")),
         "{st}"
     );
     assert_no_leak("clean status", &st);

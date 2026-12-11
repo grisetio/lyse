@@ -42,7 +42,7 @@ VERBS:
   check  <claim_id|j-JOB> --mode bytes|equiv
   run    [--bp 0xVA]... [--entry] [--mem 0xVA:LEN]... [--regs N] [--max-stops N] [--timeout-ms N] [--backend auto|firecracker|lume|cold-linux] [--wait]
   status [job_id] [--verify]
-  calc   '<c17: void calc(void){out_hex(buf,n);} | uint64_t calc(void){...}>' | --src -  [--data [name=]0xVA:LEN[:u32|...]]...   (sandboxed, hex-only stdout)
+  calc   '<c17: void calc(void){out_hex(buf,n);} | uint64_t calc(void){...}>' | --src -  [--data [name=]0xVA:BYTES[:u32|...]]... [--ascii]   (sandboxed, hex-only stdout; --ascii adds framed text)
 
   view, claim, and check block by default (view 15 s, --t3 120 s, claim/check 30 s);
   --no-wait queues and prints the job ID; --wait [--timeout <s>] blocks up to 300 s.

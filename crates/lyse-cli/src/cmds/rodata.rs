@@ -172,13 +172,13 @@ const PATTERNS: &[Pattern] = &[
     ),
     pat(
         "crc32c-table",
-        &[0x00, 0x00, 0x00, 0x00, 0x0c, 0x83, 0x6b, 0xf2],
+        &[0x00, 0x00, 0x00, 0x00, 0x03, 0x83, 0x6b, 0xf2],
         4,
         Endian::Le,
     ),
     pat(
         "crc32c-table",
-        &[0x00, 0x00, 0x00, 0x00, 0xf2, 0x6b, 0x83, 0x0c],
+        &[0x00, 0x00, 0x00, 0x00, 0xf2, 0x6b, 0x83, 0x03],
         4,
         Endian::Be,
     ),
@@ -203,12 +203,28 @@ pub fn crypto_tags(bytes: &[u8]) -> Vec<Tag> {
 }
 
 /// Closed tag of a 256-byte table holding every byte value exactly once (a bijective
-/// substitution box) that no standard constant above names.
+/// substitution box) that no standard constant above names. [`bind_shape`] follows it
+/// with [`INVOLUTION`] when the box is its own inverse, else with [`BIJECTIVE`].
 const SBOX_256: Tag = Tag {
     label: "sbox-256",
     width: 1,
     endian: Endian::Le,
 };
+/// Second label of a [`SBOX_256`] permutation `S` that is not its own inverse.
+const BIJECTIVE: Tag = Tag {
+    label: "bijective",
+    width: 1,
+    endian: Endian::Le,
+};
+/// Second label of a [`SBOX_256`] permutation with `S[S[i]] == i` for every `i`.
+const INVOLUTION: Tag = Tag {
+    label: "involution",
+    width: 1,
+    endian: Endian::Le,
+};
+/// Label of a 256-entry `u32`/`u64` table that is the byte-at-a-time table of some CRC
+/// polynomial (see [`crc_table_tag`]); no polynomial constant is involved.
+const GF2_CRC_TABLE: &str = "gf2-crc-table";
 
 /// `true` when `b` is 256 bytes holding every value `0..=255` once.
 fn is_byte_permutation(b: &[u8]) -> bool {
@@ -226,10 +242,97 @@ fn is_byte_permutation(b: &[u8]) -> bool {
     true
 }
 
+/// `true` when the 256-byte permutation `s` is its own inverse (`S[S[i]] == i`).
+fn is_involution(s: &[u8]) -> bool {
+    s.len() == 256
+        && s.iter()
+            .enumerate()
+            .all(|(i, &x)| usize::from(s[usize::from(x)]) == i)
+}
+
+/// `true` when the 256 entries `t` (each `bits` wide) form the byte-at-a-time table of a
+/// CRC over GF(2): `T[0] == 0`, every entry is the XOR of the basis entries
+/// `T[1], T[2], ..., T[128]` named by its set bits (equivalent to `T[i ^ j] == T[i] ^ T[j]`
+/// for all `i, j`, checked in O(256)), and the basis follows the shift-register recurrence
+/// of one polynomial `P`, either reflected (`P = T[128]`, `T[k] = T[2k] >> 1 ^ (T[2k] & 1) * P`)
+/// or normal (`P = T[1]`, `T[2k] = T[k] << 1 ^ msb(T[k]) * P`). `P` must carry at least
+/// three set bits, which rules out index-like tables such as `T[i] = i << s`.
+fn is_crc_table(t: &[u64], bits: u32) -> bool {
+    if t.len() != 256 || t[0] != 0 || !(8..=64).contains(&bits) {
+        return false;
+    }
+    let mask = u64::MAX >> (64 - bits);
+    let top = 1u64 << (bits - 1);
+    let basis: [u64; 8] = std::array::from_fn(|k| t[1 << k]);
+    let linear = (0..256usize).all(|i| {
+        let x = (0..8)
+            .filter(|k| i & (1 << k) != 0)
+            .fold(0u64, |acc, k| acc ^ basis[k]);
+        t[i] == x
+    });
+    if !linear || t.iter().any(|&v| v & !mask != 0) {
+        return false;
+    }
+    let reflected = {
+        let p = basis[7];
+        p & top != 0
+            && p.count_ones() >= 3
+            && (0..7).all(|k| {
+                let hi = basis[k + 1];
+                basis[k] == (hi >> 1) ^ if hi & 1 != 0 { p } else { 0 }
+            })
+    };
+    let normal = {
+        let p = basis[0];
+        p & 1 != 0
+            && p.count_ones() >= 3
+            && (0..7).all(|k| {
+                let lo = basis[k];
+                basis[k + 1] == ((lo << 1) & mask) ^ if lo & top != 0 { p } else { 0 }
+            })
+    };
+    reflected || normal
+}
+
+/// [`GF2_CRC_TABLE`] tag when `bytes` starts with a 256-entry CRC table of `u32` or `u64`
+/// words in either byte order ([`is_crc_table`]), else `None`.
+fn crc_table_tag(bytes: &[u8]) -> Option<Tag> {
+    for (width, endian) in [
+        (4usize, Endian::Le),
+        (4, Endian::Be),
+        (8, Endian::Le),
+        (8, Endian::Be),
+    ] {
+        let Some(table) = bytes.get(..256 * width) else {
+            continue;
+        };
+        let words: Vec<u64> = table
+            .chunks_exact(width)
+            .map(|c| {
+                let fold = |acc: u64, &b: &u8| (acc << 8) | u64::from(b);
+                match endian {
+                    Endian::Le => c.iter().rev().fold(0, fold),
+                    Endian::Be => c.iter().fold(0, fold),
+                }
+            })
+            .collect();
+        if is_crc_table(&words, 8 * width as u32) {
+            return Some(Tag {
+                label: GF2_CRC_TABLE,
+                width: width as u8,
+                endian,
+            });
+        }
+    }
+    None
+}
+
 /// Suggested `--data` length and closed tags for the `bytes` a binding at a table start
 /// may cover (at most [`DATA_BIND_MAX_BYTES`]). A leading 256-byte permutation is tagged
-/// `sbox-256` (unless a standard S-box tag already names it), and the length snaps to
-/// 256 when only zero padding follows it. Only the length and closed labels leave here.
+/// `sbox-256` plus `involution` or `bijective` (unless a standard S-box tag already names
+/// it), and the length snaps to 256 when only zero padding follows it. A leading CRC
+/// table that no standard `crc*-table` tag names is tagged `gf2-crc-table`. Only the
+/// length and closed labels leave here.
 pub fn bind_shape(bytes: &[u8]) -> (u64, Vec<Tag>) {
     let mut len = bytes.len();
     let sbox = bytes.len() >= 256 && is_byte_permutation(&bytes[..256]);
@@ -243,6 +346,18 @@ pub fn bind_shape(bytes: &[u8]) -> (u64, Vec<Tag>) {
             .any(|t| t.label.starts_with("aes-") && t.width == 1)
     {
         tags.push(SBOX_256);
+        tags.push(if is_involution(&bytes[..256]) {
+            INVOLUTION
+        } else {
+            BIJECTIVE
+        });
+    }
+    if !tags
+        .iter()
+        .any(|t| t.label.starts_with("crc") && t.label.ends_with("-table"))
+        && let Some(t) = crc_table_tag(&bytes[..len])
+    {
+        tags.push(t);
     }
     (len as u64, tags)
 }
@@ -601,12 +716,18 @@ pub fn table_summary(env: &LyseEnv, snap: &WorkspaceSnapshot, ctx: &FnContext) -
 
 /// Most tables named by [`InlineRodataResolver::compact_bind_line_for_vas`].
 const COMPACT_BIND_MAX_REFS: usize = 4;
-/// Byte cap of the [`InlineRodataResolver::compact_bind_line_for_vas`] line.
+/// Byte cap of the specs and tags of the [`InlineRodataResolver::compact_bind_line_for_vas`] line.
 const COMPACT_BIND_MAX_LEN: usize = 160;
+/// Largest bound object whose bytes the `// bind:` line previews as `0xVA=hex:...`.
+const BIND_PREVIEW_MAX_BYTES: u64 = 32;
+/// Byte cap of the `// bind:` line once small-object hex previews are appended.
+const COMPACT_BIND_PREVIEW_MAX_LEN: usize = 224;
 
 /// `// bind: SPEC...` within [`COMPACT_BIND_MAX_LEN`] bytes, then ` # 0xVA=tags` for
-/// each shown table while they fit. `None` when no spec fits.
-fn format_bind_line(specs: &[String], tags: &[String]) -> Option<String> {
+/// each shown table while they fit, then each `0xVA=hex:...` preview of a shown object
+/// while the line stays within [`COMPACT_BIND_PREVIEW_MAX_LEN`] bytes. Items are dropped
+/// whole, never cut. `None` when no spec fits.
+fn format_bind_line(specs: &[String], tags: &[String], previews: &[String]) -> Option<String> {
     let mut line = String::from("// bind:");
     for spec in specs {
         if line.len() + 1 + spec.len() <= COMPACT_BIND_MAX_LEN {
@@ -626,6 +747,17 @@ fn format_bind_line(specs: &[String], tags: &[String]) -> Option<String> {
             line.push_str(sep);
             line.push(' ');
             line.push_str(tag);
+            sep = "";
+        }
+    }
+    for preview in previews {
+        let addr = preview.split('=').next().unwrap_or_default();
+        if line.contains(&format!("--data {addr}:"))
+            && line.len() + sep.len() + 1 + preview.len() <= COMPACT_BIND_PREVIEW_MAX_LEN
+        {
+            line.push_str(sep);
+            line.push(' ');
+            line.push_str(preview);
             sep = "";
         }
     }
@@ -867,13 +999,29 @@ impl InlineRodataResolver {
     /// next `data_refs` VA in the same segment (so scalar byte accesses like `dat_402011`
     /// inside an already-referenced 16-byte object never clamp it down to 1 byte); a
     /// leading 256-byte permutation followed by zero padding snaps to 256 bytes.
-    /// Emits only `--data 0xVA:LEN:TY` specs and closed `# 0xVA=tag` labels, never
-    /// target bytes, within [`COMPACT_BIND_MAX_LEN`] bytes.
+    /// Emits `--data 0xVA:LEN:TY` specs and closed `# 0xVA=tag` labels within
+    /// [`COMPACT_BIND_MAX_LEN`] bytes, then a lowercase `0xVA=hex:...` byte preview of
+    /// each bound object of at most [`BIND_PREVIEW_MAX_BYTES`] (a round key, IV, or
+    /// compare target) whose bytes overlap no `str`/`sym`/`imp` range, within
+    /// [`COMPACT_BIND_PREVIEW_MAX_LEN`] bytes. Bytes are hex only, never text (INV-RED-7).
     pub fn compact_bind_line_for_vas(
         &self,
         snap: &WorkspaceSnapshot,
         data_refs: &[DataRef],
         extra_vas: &[u64],
+    ) -> Option<String> {
+        self.compact_bind_line_previewing(snap, data_refs, extra_vas, |_| true)
+    }
+
+    /// [`Self::compact_bind_line_for_vas`], previewing the bytes of a small object at
+    /// `va` only when `preview(va)` holds (for example, when no other line of the same
+    /// output already prints them).
+    pub fn compact_bind_line_previewing(
+        &self,
+        snap: &WorkspaceSnapshot,
+        data_refs: &[DataRef],
+        extra_vas: &[u64],
+        preview: impl Fn(u64) -> bool,
     ) -> Option<String> {
         if data_refs.is_empty() && extra_vas.is_empty() {
             return None;
@@ -883,22 +1031,27 @@ impl InlineRodataResolver {
         let ref_vas: BTreeSet<u64> = data_refs.iter().map(|d| d.va).collect();
         let mut specs: Vec<String> = Vec::new();
         let mut tags: Vec<String> = Vec::new();
+        let mut previews: Vec<String> = Vec::new();
         let mut covered: Vec<(u64, u64)> = Vec::new();
 
         // The binding at `d` stops at its `bind_extent` and the next of `starts`; it must
-        // then pass the fail-closed `--data` checks. Returns `(spec, tag, len)`.
-        let resolve_entry =
-            |d: &DataRef, starts: &BTreeSet<u64>| -> Option<(String, Option<String>, u64)> {
-                let file_off = self.bindable_off(d, 1)?;
-                let (len, t) = bind_for_ref(snap, &schema, sample, d, file_off, starts)?;
-                if self.bindable_off(d, len)? != file_off || self.starts_in_c_string(d, file_off) {
-                    return None;
-                }
-                let bl = bind_layout(len, &t);
-                let spec = format!("--data 0x{:x}:{len}:{}", d.va, bl.bind_ty);
-                let tag = (!t.is_empty()).then(|| format!("0x{:x}={}", d.va, tag_list(&t)));
-                Some((spec, tag, len))
-            };
+        // then pass the fail-closed `--data` checks. Returns `(spec, tag, preview, len)`.
+        type Entry = (String, Option<String>, Option<String>, u64);
+        let resolve_entry = |d: &DataRef, starts: &BTreeSet<u64>| -> Option<Entry> {
+            let file_off = self.bindable_off(d, 1)?;
+            let (len, t) = bind_for_ref(snap, &schema, sample, d, file_off, starts)?;
+            if self.bindable_off(d, len)? != file_off || self.starts_in_c_string(d, file_off) {
+                return None;
+            }
+            let bl = bind_layout(len, &t);
+            let spec = format!("--data 0x{:x}:{len}:{}", d.va, bl.bind_ty);
+            let tag = (!t.is_empty()).then(|| format!("0x{:x}={}", d.va, tag_list(&t)));
+            let hex = (len <= BIND_PREVIEW_MAX_BYTES && preview(d.va))
+                .then(|| self.small_object_hex(d.va, file_off, len))
+                .flatten()
+                .map(|h| format!("0x{:x}=hex:{h}", d.va));
+            Some((spec, tag, hex, len))
+        };
 
         // Coalesce element-by-element accesses (`dat_402010`, `dat_402011`, ...) into one
         // start VA: only a gap of >= 8 bytes begins a separate candidate table, and an
@@ -937,11 +1090,10 @@ impl InlineRodataResolver {
             if specs.len() == COMPACT_BIND_MAX_REFS {
                 break;
             }
-            if let Some((spec, tag, len)) = resolve_entry(d, &ref_vas) {
+            if let Some((spec, tag, hex, len)) = resolve_entry(d, &ref_vas) {
                 specs.push(spec);
-                if let Some(t) = tag {
-                    tags.push(t);
-                }
+                tags.extend(tag);
+                previews.extend(hex);
                 if let Some(end) = d.va.checked_add(len) {
                     covered.push((d.va, end));
                 }
@@ -959,18 +1111,32 @@ impl InlineRodataResolver {
             let Some(d) = self.data_ref_at(va) else {
                 continue;
             };
-            if let Some((spec, tag, len)) = resolve_entry(&d, &all_starts) {
+            if let Some((spec, tag, hex, len)) = resolve_entry(&d, &all_starts) {
                 specs.push(spec);
-                if let Some(t) = tag {
-                    tags.push(t);
-                }
+                tags.extend(tag);
+                previews.extend(hex);
                 if let Some(end) = d.va.checked_add(len) {
                     covered.push((d.va, end));
                 }
             }
         }
 
-        format_bind_line(&specs, &tags)
+        format_bind_line(&specs, &tags, &previews)
+    }
+
+    /// Lowercase hex of the `len` (`1..=`[`BIND_PREVIEW_MAX_BYTES`]) bytes at `va` /
+    /// `file_off`, or `None` when they overlap any `str`/`sym`/`imp` range or are
+    /// unreadable (INV-RED-7: bytes leave only as hex, never as text).
+    fn small_object_hex(&self, va: u64, file_off: u64, len: u64) -> Option<String> {
+        if !(1..=BIND_PREVIEW_MAX_BYTES).contains(&len)
+            || self.overlaps_protected(va, file_off, len)
+        {
+            return None;
+        }
+        let mut raw = [0u8; BIND_PREVIEW_MAX_BYTES as usize];
+        let raw = &mut raw[..usize::try_from(len).ok()?];
+        read_exact_at(self.sample.as_ref()?, raw, file_off).ok()?;
+        Some(hex_encode(raw))
     }
 
     /// A [`DataRef`] for `va` inside one of the read-only segments, or `None`.
@@ -1066,11 +1232,14 @@ impl InlineRodataResolver {
             })
     }
 
-    /// Resolve one `dat_<hex>` VA into a closed hex-only comment annotation.
+    /// Resolve one `dat_<hex>` VA, read as `access`, into a closed hex-only comment
+    /// annotation: four `u32` lanes for a vector load, `u8:`/`u16:`/`u32:` alone for a
+    /// known 1/2/4-byte access, else `u32:` and `u64:` (8-byte or unknown width).
     ///
-    /// Returns `None` if `va` is not in an immutable non-`.bss` segment, overlaps any
-    /// `str`/`sym`/`imp` bytes, overflows range arithmetic, or cannot be read from the sample file.
-    pub fn lookup_annotation(&self, va: u64, is_vector: bool) -> Option<String> {
+    /// Returns `None` if `va` is not in an immutable non-`.bss` segment, the bytes read
+    /// overlap any `str`/`sym`/`imp` bytes, range arithmetic overflows, or the sample file
+    /// cannot be read.
+    pub fn lookup_annotation(&self, va: u64, access: Access) -> Option<String> {
         let sample = self.sample.as_ref()?;
         let seg = self.ro_segs.iter().find(|s| {
             s.va.checked_add(s.file_size)
@@ -1082,48 +1251,68 @@ impl InlineRodataResolver {
         let delta = va.checked_sub(seg.va)?;
         let file_off = seg.file_off.checked_add(delta)?;
         let avail = seg.file_size.checked_sub(delta)?;
-
-        if is_vector {
-            if avail < 16 || self.overlaps_protected(va, file_off, 16) {
+        let read = |n: u64| -> Option<[u8; 16]> {
+            if avail < n || self.overlaps_protected(va, file_off, n) {
                 return None;
             }
             let mut raw = [0u8; 16];
-            read_exact_at(sample, &mut raw, file_off).ok()?;
-            let w0 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-            let w1 = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-            let w2 = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-            let w3 = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
-            if w0 == w1 && w1 == w2 && w2 == w3 {
-                return Some(format!(" /* [0x{va:x}] = {{0x{w0:08x} x4}} */"));
-            }
-            return Some(format!(
-                " /* [0x{va:x}] = {{0x{w0:08x}, 0x{w1:08x}, 0x{w2:08x}, 0x{w3:08x}}} */"
-            ));
-        }
+            read_exact_at(sample, &mut raw[..n as usize], file_off).ok()?;
+            Some(raw)
+        };
 
-        if avail >= 8 && !self.overlaps_protected(va, file_off, 8) {
-            let mut raw = [0u8; 8];
-            read_exact_at(sample, &mut raw, file_off).ok()?;
-            let u32v = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-            let u64v = u64::from_le_bytes(raw);
-            return Some(format!(
-                " /* [0x{va:x}] = u32:0x{u32v:08x} u64:0x{u64v:016x} */"
-            ));
+        match access {
+            Access::Vector => {
+                let raw = read(16)?;
+                let lane = |i: usize| {
+                    u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]])
+                };
+                let (w0, w1, w2, w3) = (lane(0), lane(1), lane(2), lane(3));
+                if w0 == w1 && w1 == w2 && w2 == w3 {
+                    return Some(format!(" /* [0x{va:x}] = {{0x{w0:08x} x4}} */"));
+                }
+                Some(format!(
+                    " /* [0x{va:x}] = {{0x{w0:08x}, 0x{w1:08x}, 0x{w2:08x}, 0x{w3:08x}}} */"
+                ))
+            }
+            Access::Scalar(1) => {
+                let raw = read(1)?;
+                Some(format!(" /* [0x{va:x}] = u8:0x{:02x} */", raw[0]))
+            }
+            Access::Scalar(2) => {
+                let raw = read(2)?;
+                let v = u16::from_le_bytes([raw[0], raw[1]]);
+                Some(format!(" /* [0x{va:x}] = u16:0x{v:04x} */"))
+            }
+            Access::Scalar(4) => {
+                let raw = read(4)?;
+                let v = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                Some(format!(" /* [0x{va:x}] = u32:0x{v:08x} */"))
+            }
+            Access::Scalar(_) | Access::Unknown => {
+                if let Some(raw) = read(8) {
+                    let u32v = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    let mut w = [0u8; 8];
+                    w.copy_from_slice(&raw[..8]);
+                    let u64v = u64::from_le_bytes(w);
+                    return Some(format!(
+                        " /* [0x{va:x}] = u32:0x{u32v:08x} u64:0x{u64v:016x} */"
+                    ));
+                }
+                let raw = read(4)?;
+                let v = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                Some(format!(" /* [0x{va:x}] = u32:0x{v:08x} */"))
+            }
         }
-        if avail >= 4 && !self.overlaps_protected(va, file_off, 4) {
-            let mut raw = [0u8; 4];
-            read_exact_at(sample, &mut raw, file_off).ok()?;
-            let u32v = u32::from_le_bytes(raw);
-            return Some(format!(" /* [0x{va:x}] = u32:0x{u32v:08x} */"));
-        }
-        None
     }
 
     /// Annotate `dat_<hex>` / `DAT_<hex>` references in rendered `asm` or `c` content.
     ///
     /// Line count and line numbers are preserved verbatim; each unique `dat_<hex>` is
     /// annotated on its first occurrence (and on repeated vector loads while the line
-    /// stays `<= 160` chars).
+    /// stays `<= 160` chars). The scalar width comes from a C cast right before the
+    /// reference, else from the one width all hints of the line agree on
+    /// ([`line_access_width`]), so a byte compare `((char *)&v)[1] == dat_402011` prints
+    /// `u8:` alone instead of overlapping `u32:`/`u64:` dumps.
     pub fn annotate_content(&self, content: &str) -> String {
         if !has_dat_ref(content) {
             return content.to_string();
@@ -1139,8 +1328,9 @@ impl InlineRodataResolver {
                 (idx == 0 && trimmed.starts_with("// lyse gen=")) || trimmed.starts_with("//");
             if !skip && has_dat_ref(line) {
                 let is_vec = is_vector_load_line(line);
+                let line_hint = line_access_width(line);
                 let mut line_seen: HashSet<u64> = HashSet::new();
-                for va in extract_dat_vas(line) {
+                for (pos, va) in dat_refs_in_line(line) {
                     if !line_seen.insert(va) {
                         continue;
                     }
@@ -1148,7 +1338,14 @@ impl InlineRodataResolver {
                     if !first && !is_vec {
                         continue;
                     }
-                    if let Some(ann) = self.lookup_annotation(va, is_vec) {
+                    let access = if is_vec {
+                        Access::Vector
+                    } else {
+                        direct_cast_width(&line[..pos])
+                            .or(line_hint)
+                            .map_or(Access::Unknown, Access::Scalar)
+                    };
+                    if let Some(ann) = self.lookup_annotation(va, access) {
                         let cap = if first {
                             INLINE_ANNOT_MAX_LEN
                         } else {
@@ -1177,6 +1374,14 @@ pub fn has_dat_ref(s: &str) -> bool {
 
 /// Extract all `dat_<hex>` / `DAT_<hex>` virtual addresses from one line, in order.
 pub fn extract_dat_vas(line: &str) -> Vec<u64> {
+    dat_refs_in_line(line)
+        .into_iter()
+        .map(|(_, va)| va)
+        .collect()
+}
+
+/// Every `dat_<hex>` / `DAT_<hex>` reference of one line as `(byte offset, va)`, in order.
+fn dat_refs_in_line(line: &str) -> Vec<(usize, u64)> {
     let b = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -1198,7 +1403,7 @@ pub fn extract_dat_vas(line: &str) -> Vec<u64> {
                 && (1..=16).contains(&len)
                 && let Ok(va) = u64::from_str_radix(&line[start..j], 16)
             {
-                out.push(va);
+                out.push((i, va));
                 i = j;
                 continue;
             }
@@ -1206,6 +1411,124 @@ pub fn extract_dat_vas(line: &str) -> Vec<u64> {
         i += 1;
     }
     out
+}
+
+/// How one `dat_<hex>` reference reads memory, for [`InlineRodataResolver::lookup_annotation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// A 128-bit vector load ([`is_vector_load_line`]).
+    Vector,
+    /// A scalar access of this many bytes (1, 2, 4, or 8).
+    Scalar(u8),
+    /// A scalar access of unknown width.
+    Unknown,
+}
+
+/// Width in bytes of the C type spelled `inner` inside a cast `(inner)`, for example
+/// `char`, `unsigned short`, `const uint32_t *` (a pointer cast names its element type).
+/// `sized_only` drops `int`, `long`, `unsigned` and pointer-sized names, which index
+/// casts like `[(int)i]` use without saying anything about the data width.
+fn c_cast_width(inner: &str, sized_only: bool) -> Option<u8> {
+    if inner.is_empty()
+        || !inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b' ' || b == b'*')
+    {
+        return None;
+    }
+    let toks: Vec<&str> = inner
+        .split([' ', '*'])
+        .filter(|t| !t.is_empty() && !matches!(*t, "const" | "volatile"))
+        .collect();
+    let (width, sized) = match toks.as_slice() {
+        [t] => match *t {
+            "char" | "uchar" | "uint8_t" | "int8_t" | "byte" | "BYTE" | "u8" | "i8"
+            | "undefined1" => (1, true),
+            "short" | "ushort" | "uint16_t" | "int16_t" | "word" | "WORD" | "u16" | "i16"
+            | "undefined2" => (2, true),
+            "uint32_t" | "int32_t" | "uint" | "dword" | "DWORD" | "u32" | "i32" | "float"
+            | "undefined4" => (4, true),
+            "uint64_t" | "int64_t" | "ulonglong" | "longlong" | "qword" | "QWORD" | "u64"
+            | "i64" | "double" | "undefined8" => (8, true),
+            "int" | "unsigned" | "signed" => (4, false),
+            "long" | "ulong" | "size_t" | "ssize_t" | "uintptr_t" | "intptr_t" => (8, false),
+            _ => return None,
+        },
+        ["unsigned" | "signed", "char"] => (1, true),
+        ["unsigned" | "signed", "short"] | ["unsigned" | "signed", "short", "int"] => (2, true),
+        ["short", "int"] => (2, true),
+        ["unsigned" | "signed", "int"] => (4, false),
+        ["unsigned" | "signed", "long", "long"]
+        | ["unsigned" | "signed", "long", "long", "int"]
+        | ["long", "long"]
+        | ["long", "long", "int"] => (8, true),
+        ["unsigned" | "signed", "long"] | ["long", "int"] => (8, false),
+        _ => return None,
+    };
+    (sized || !sized_only).then_some(width)
+}
+
+/// Width named by a C cast written right before a `dat_<hex>` reference whose line
+/// prefix is `before`, as in `(uint8_t)dat_402010` or `*(uint16_t *)&dat_402010`.
+fn direct_cast_width(before: &str) -> Option<u8> {
+    let s = before.trim_end_matches(|c: char| c == '&' || c.is_ascii_whitespace());
+    let body = s.strip_suffix(')')?;
+    let open = body.rfind('(')?;
+    c_cast_width(&body[open + 1..], false)
+}
+
+/// Access width every width hint of `line` agrees on, or `None` when the line has no
+/// hint or conflicting ones. Hints are sized C casts (`(char)`, `(char *)`, `(uint16_t)`,
+/// `(unsigned short)`, `(uint32_t)`, ...), Intel `byte`/`word`/`dword`/`qword ptr`
+/// operands, x86 `movzx`/`movsx` AT&T forms (`movzbl`, `movswl`, ...), and AArch64/ARM
+/// `ldrb`/`ldrsb`/`ldrh`/`ldrsh`/`ldrsw` or `ldr`/`str` with a `w`/`x` register.
+fn line_access_width(line: &str) -> Option<u8> {
+    let mut widths: Vec<u8> = Vec::new();
+    let mut rest = line;
+    while let Some(open) = rest.find('(') {
+        let after = &rest[open + 1..];
+        match after.find([')', '(']) {
+            Some(close) if after.as_bytes()[close] == b')' => {
+                if let Some(w) = c_cast_width(&after[..close], true) {
+                    widths.push(w);
+                }
+                rest = &after[close + 1..];
+            }
+            Some(close) => rest = &after[close..],
+            None => break,
+        }
+    }
+    let lower = line.to_ascii_lowercase();
+    let toks: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let is_reg = |t: &str, p: char| {
+        t.strip_prefix(p)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            || (p == 'w' && t == "wzr")
+            || (p == 'x' && t == "xzr")
+    };
+    for (i, tok) in toks.iter().enumerate() {
+        let next = toks.get(i + 1).copied().unwrap_or_default();
+        let w = match *tok {
+            "byte" if next == "ptr" => 1,
+            "word" if next == "ptr" => 2,
+            "dword" if next == "ptr" => 4,
+            "qword" if next == "ptr" => 8,
+            "ldrb" | "ldrsb" | "ldurb" | "ldursb" | "strb" | "sturb" | "ldarb" | "stlrb"
+            | "movzbl" | "movzbw" | "movzbq" | "movsbl" | "movsbw" | "movsbq" => 1,
+            "ldrh" | "ldrsh" | "ldurh" | "ldursh" | "strh" | "sturh" | "ldarh" | "stlrh"
+            | "movzwl" | "movzwq" | "movswl" | "movswq" => 2,
+            "ldrsw" | "ldursw" => 4,
+            "ldr" | "ldur" | "str" | "stur" | "ldar" | "stlr" if is_reg(next, 'w') => 4,
+            "ldr" | "ldur" | "str" | "stur" | "ldar" | "stlr" if is_reg(next, 'x') => 8,
+            _ => continue,
+        };
+        widths.push(w);
+    }
+    let first = *widths.first()?;
+    widths.iter().all(|&w| w == first).then_some(first)
 }
 
 /// Most `dat_<hex>` VAs [`dat_vas_in`] collects from one rendered body.
@@ -1487,7 +1810,7 @@ mod tests {
             Some(File::open(&sample_path).unwrap()),
         );
         assert!(r.sample.is_none());
-        assert_eq!(r.lookup_annotation(0x404020, false), None);
+        assert_eq!(r.lookup_annotation(0x404020, Access::Unknown), None);
 
         // 2. Corrupt `str` row (non-integer `file_off`) -> row mapping fails -> fails closed.
         let conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -1504,7 +1827,7 @@ mod tests {
             Some(File::open(&sample_path).unwrap()),
         );
         assert!(r.sample.is_none());
-        assert_eq!(r.lookup_annotation(0x404020, false), None);
+        assert_eq!(r.lookup_annotation(0x404020, Access::Unknown), None);
 
         // 3. Corrupt `imp` row when `byte_len > 0` -> fails closed.
         let conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -1572,7 +1895,7 @@ mod tests {
         assert!(overflow_resolver.overlaps_protected(u64::MAX - 2, 0, 8));
         assert!(overflow_resolver.overlaps_protected(0x404020, u64::MAX - 2, 8));
         assert_eq!(
-            overflow_resolver.lookup_annotation(u64::MAX - 4, false),
+            overflow_resolver.lookup_annotation(u64::MAX - 4, Access::Unknown),
             None
         );
 
@@ -1831,12 +2154,12 @@ mod tests {
         let tags: Vec<String> = (0..4)
             .map(|i| format!("0x{:x}=crc32-table,crc32-poly", 0x1_0000_0000_0000u64 + i))
             .collect();
-        let line = format_bind_line(&specs, &tags).unwrap();
+        let line = format_bind_line(&specs, &tags, &[]).unwrap();
         assert!(line.len() <= COMPACT_BIND_MAX_LEN, "{line}");
         assert_eq!(line.matches("--data ").count(), 4, "{line}");
         // No room left for tags after four long specs: they are dropped, never cut.
         assert!(!line.contains('#'), "{line}");
-        let line = format_bind_line(&specs[..2], &tags).unwrap();
+        let line = format_bind_line(&specs[..2], &tags, &[]).unwrap();
         assert_eq!(
             line,
             "// bind: --data 0x1000000000000:16384:u32be --data 0x1000000000001:16384:u32be \
@@ -1844,9 +2167,9 @@ mod tests {
         );
         assert!(line.len() <= COMPACT_BIND_MAX_LEN, "{line}");
         // Tags only name tables shown on the line.
-        let line = format_bind_line(&specs[..1], &tags[1..2]).unwrap();
+        let line = format_bind_line(&specs[..1], &tags[1..2], &[]).unwrap();
         assert!(!line.contains('#'), "{line}");
-        assert_eq!(format_bind_line(&[], &[]), None);
+        assert_eq!(format_bind_line(&[], &[], &[]), None);
     }
 
     /// A bijective 256-byte S-box whose only `L`,`E`,`A`,`K` bytes sit at `+87..+91`.
@@ -1960,7 +2283,7 @@ mod tests {
         );
         assert_eq!(
             groups[0].last().unwrap(),
-            "// bind: --data 0x402020:256:u8 # 0x402020=sbox-256"
+            "// bind: --data 0x402020:256:u8 # 0x402020=sbox-256,bijective"
         );
         assert!(!leaked(&text), "{text}");
 
@@ -1981,7 +2304,7 @@ mod tests {
         );
         assert!(
             line.ends_with(
-                " [sbox-256] (rest: lyse mem 0x402020 256 --u8 | bind: --data 0x402020:256:u8)"
+                " [sbox-256,bijective] (rest: lyse mem 0x402020 256 --u8 | bind: --data 0x402020:256:u8)"
             ),
             "{line}"
         );
@@ -1992,7 +2315,10 @@ mod tests {
         let line = resolver
             .compact_bind_line_for_vas(&snap, &ctx.data_refs, &[])
             .unwrap();
-        assert_eq!(line, "// bind: --data 0x402020:256:u8 # 0x402020=sbox-256");
+        assert_eq!(
+            line,
+            "// bind: --data 0x402020:256:u8 # 0x402020=sbox-256,bijective"
+        );
         assert_eq!(
             resolver.compact_bind_line_for_vas(&snap, &[], &[0x402020]),
             Some(line)
@@ -2026,7 +2352,10 @@ mod tests {
         let line = InlineRodataResolver::load(&env, &snap)
             .compact_bind_line_for_vas(&snap, &ctx.data_refs, &[])
             .unwrap();
-        assert_eq!(line, "// bind: --data 0x402020:256:u8 # 0x402020=sbox-256");
+        assert_eq!(
+            line,
+            "// bind: --data 0x402020:256:u8 # 0x402020=sbox-256,bijective"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2036,16 +2365,16 @@ mod tests {
         let label = |tags: &[Tag]| tags.iter().map(|t| t.label).collect::<Vec<_>>();
         // Exactly 256 bytes.
         let (len, tags) = bind_shape(&sbox);
-        assert_eq!((len, label(&tags)), (256, vec!["sbox-256"]));
+        assert_eq!((len, label(&tags)), (256, vec!["sbox-256", "bijective"]));
         // Zero padding after the table snaps to 256.
         let mut padded = sbox.clone();
         padded.resize(992, 0);
         let (len, tags) = bind_shape(&padded);
-        assert_eq!((len, label(&tags)), (256, vec!["sbox-256"]));
+        assert_eq!((len, label(&tags)), (256, vec!["sbox-256", "bijective"]));
         // Non-zero data after byte 256 keeps the full binding.
         padded[300] = 0x11;
         let (len, tags) = bind_shape(&padded);
-        assert_eq!((len, label(&tags)), (992, vec!["sbox-256"]));
+        assert_eq!((len, label(&tags)), (992, vec!["sbox-256", "bijective"]));
         // A standard AES S-box keeps its own tag.
         let mut aes = sbox.clone();
         for (k, &b) in AES_SBOX_HEAD[..8].iter().enumerate() {
@@ -2060,5 +2389,390 @@ mod tests {
         dup[1] = dup[0];
         assert_eq!(bind_shape(&dup), (256, Vec::new()));
         assert_eq!(bind_shape(&sbox[..255]), (255, Vec::new()));
+    }
+
+    /// Resolver over one 0x100-byte `rodata` segment at 0x402000 backed by `raw`, with a
+    /// `str` row at 0x4020c0..0x4020d0.
+    fn width_resolver(tag: &str, raw: &[u8]) -> (std::path::PathBuf, InlineRodataResolver) {
+        let dir = std::env::temp_dir().join(format!("lyse-rodata-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample_path = dir.join("sample.bin");
+        std::fs::write(&sample_path, raw).unwrap();
+        let resolver = InlineRodataResolver {
+            ro_segs: vec![SegInfo {
+                va: 0x402000,
+                file_off: 0,
+                file_size: 0x100,
+                perm: "r--".to_string(),
+                kind: "rodata".to_string(),
+            }],
+            fn_ranges: Vec::new(),
+            str_va_ranges: vec![(0x4020c0, 0x4020d0)],
+            protected_off_ranges: vec![(0xc0, 0xd0)],
+            sym_imp_off_ranges: Vec::new(),
+            sample: Some(File::open(&sample_path).unwrap()),
+        };
+        (dir, resolver)
+    }
+
+    #[test]
+    fn inline_rodata_byte_compares_print_one_byte_each() {
+        let raw: Vec<u8> = (0..0x100u32).map(|i| (i * 37 + 11) as u8).collect();
+        let (dir, resolver) = width_resolver("u8-loop", &raw);
+        // The SSE byte compare of a 16-byte target, as kuna renders it.
+        let mut c = String::from("// lyse gen=1 fn=0x401000 kind=c engine=kuna\n");
+        for i in 0..16u64 {
+            let lhs = match i {
+                0 => "(char)v1".to_string(),
+                8 => "(char)v2".to_string(),
+                _ => format!("((char *)&v{})[{}]", 1 + i / 8, i % 8),
+            };
+            c.push_str(&format!(
+                "    v6[{i}] = -({lhs} == dat_4020{:02x});\n",
+                0x10 + i
+            ));
+        }
+        let out = resolver.annotate_content(&c);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 17);
+        assert!(!out.contains("u32:") && !out.contains("u64:"), "{out}");
+        for i in 0..16usize {
+            let va = 0x402010 + i;
+            assert!(
+                lines[1 + i].ends_with(&format!(
+                    "== dat_{va:x}); /* [0x{va:x}] = u8:0x{:02x} */",
+                    raw[0x10 + i]
+                )),
+                "{}",
+                lines[1 + i]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_rodata_annotation_width_follows_casts_and_operand_sizes() {
+        let mut raw = vec![0u8; 0x100];
+        for chunk in 0..0x20usize {
+            let v = 0x1122_3344_5566_7700u64 | chunk as u64;
+            raw[chunk * 8..chunk * 8 + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let (dir, resolver) = width_resolver("widths", &raw);
+        let ann = |line: &str| {
+            let out = resolver.annotate_content(line);
+            out[line.len()..].to_string()
+        };
+        let u8a = |va: u64| {
+            format!(
+                " /* [0x{va:x}] = u8:0x{:02x} */",
+                raw[(va - 0x402000) as usize]
+            )
+        };
+        let u16a = |va: u64| format!(" /* [0x{va:x}] = u16:0x77{:02x} */", (va - 0x402000) / 8);
+        let u32a = |va: u64| {
+            format!(
+                " /* [0x{va:x}] = u32:0x556677{:02x} */",
+                (va - 0x402000) / 8
+            )
+        };
+        let wide = |va: u64| {
+            let k = (va - 0x402000) / 8;
+            format!(" /* [0x{va:x}] = u32:0x556677{k:02x} u64:0x11223344556677{k:02x} */")
+        };
+
+        // C: a cast right before the reference wins over the rest of the line.
+        assert_eq!(ann("x = *(uint16_t *)&dat_402040;"), u16a(0x402040));
+        assert_eq!(
+            ann("y = (unsigned short)dat_402048 + (char)c;"),
+            u16a(0x402048)
+        );
+        assert_eq!(ann("if ((uint32_t)dat_402050 == k) {"), u32a(0x402050));
+        assert_eq!(ann("k = (unsigned int)dat_402058;"), u32a(0x402058));
+        assert_eq!(ann("b = (uint8_t)dat_402060;"), u8a(0x402060));
+        // Explicit or unknown 64-bit reads keep both views.
+        assert_eq!(ann("z = (uint64_t)dat_402068;"), wide(0x402068));
+        assert_eq!(ann("uint64_t k = dat_402070;"), wide(0x402070));
+        // Index casts say nothing about the data width; conflicting hints neither.
+        assert_eq!(ann("w = dat_402078 + (int)i;"), wide(0x402078));
+        assert_eq!(
+            ann("t = (uint8_t)a + (uint16_t)b + dat_402080;"),
+            wide(0x402080)
+        );
+        // Line-wide sized casts: the byte compare's partner names the width.
+        assert_eq!(ann("ok = (short)s == dat_402088;"), u16a(0x402088));
+
+        // Intel operand sizes and x86/ARM mnemonics.
+        assert_eq!(
+            ann("0x401000: movzx eax, byte ptr [dat_402090]"),
+            u8a(0x402090)
+        );
+        assert_eq!(
+            ann("0x401004: mov ax, word ptr [dat_402098]"),
+            u16a(0x402098)
+        );
+        assert_eq!(
+            ann("0x401008: mov eax, dword ptr [dat_4020a0]"),
+            u32a(0x4020a0)
+        );
+        assert_eq!(
+            ann("0x40100c: mov rax, qword ptr [dat_4020a8]"),
+            wide(0x4020a8)
+        );
+        assert_eq!(ann("0x401010: ldrb w0, [x1, dat_4020b0]"), u8a(0x4020b0));
+        assert_eq!(ann("0x401014: ldrh w0, [x1, dat_4020b8]"), u16a(0x4020b8));
+        assert_eq!(ann("0x401018: ldr w2, dat_4020e0"), u32a(0x4020e0));
+        assert_eq!(ann("0x40101c: ldr x3, dat_4020e8"), wide(0x4020e8));
+        assert_eq!(ann("0x401020: movzbl dat_4020f0, %eax"), u8a(0x4020f0));
+        assert_eq!(ann("0x401024: mov eax, [dat_4020f8]"), wide(0x4020f8));
+
+        // A one-byte read needs one readable, unprotected byte: the byte right before a
+        // string and the last byte of the segment annotate; the string itself never does.
+        assert_eq!(ann("c = (char)x == dat_4020bf;"), u8a(0x4020bf));
+        assert_eq!(ann("c = (char)x == dat_4020ff;"), u8a(0x4020ff));
+        assert_eq!(ann("c = (char)x == dat_4020c0;"), "");
+        assert_eq!(ann("c = (uint32_t)dat_4020bd;"), "");
+        assert_eq!(ann("v = dat_4020bf;"), "");
+        assert_eq!(
+            resolver.lookup_annotation(0x4020ff, Access::Scalar(2)),
+            None,
+            "a 2-byte read past the segment end"
+        );
+
+        assert_eq!(line_access_width("((char *)&v1)[6] == dat_402016"), Some(1));
+        assert_eq!(line_access_width("f(sizeof(int), dat_402016)"), None);
+        assert_eq!(line_access_width("call(a, (b), dat_402016)"), None);
+        assert_eq!(direct_cast_width("x = *(const uint16_t *)&"), Some(2));
+        assert_eq!(direct_cast_width("if (c) "), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn reflected_crc_table(poly: u64, bits: u32) -> Vec<u64> {
+        (0..256u64)
+            .map(|n| {
+                let mut c = n;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { (c >> 1) ^ poly } else { c >> 1 };
+                }
+                c
+            })
+            .map(|c| c & (u64::MAX >> (64 - bits)))
+            .collect()
+    }
+
+    fn normal_crc_table(poly: u64, bits: u32) -> Vec<u64> {
+        let mask = u64::MAX >> (64 - bits);
+        let top = 1u64 << (bits - 1);
+        (0..256u64)
+            .map(|n| {
+                let mut c = n << (bits - 8);
+                for _ in 0..8 {
+                    c = if c & top != 0 {
+                        ((c << 1) & mask) ^ poly
+                    } else {
+                        (c << 1) & mask
+                    };
+                }
+                c
+            })
+            .collect()
+    }
+
+    fn table_bytes(t: &[u64], width: usize, endian: Endian) -> Vec<u8> {
+        t.iter()
+            .flat_map(|&v| {
+                let le = v.to_le_bytes();
+                let mut w = le[..width].to_vec();
+                if endian == Endian::Be {
+                    w.reverse();
+                }
+                w
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bind_shape_tags_sbox_algebra_and_custom_crc_tables() {
+        let label = |tags: &[Tag]| tags.iter().map(|t| t.label).collect::<Vec<_>>();
+        // Permutations: an involution (`S[S[i]] == i`) versus a plain bijection.
+        let invol: Vec<u8> = (0..=255u8).map(|i| i ^ 0x5a).collect();
+        assert_eq!(label(&bind_shape(&invol).1), vec!["sbox-256", "involution"]);
+        let bij: Vec<u8> = (0..=255u8)
+            .map(|i| i.wrapping_mul(167).wrapping_add(13))
+            .collect();
+        assert_eq!(label(&bind_shape(&bij).1), vec!["sbox-256", "bijective"]);
+        let inverse = {
+            let mut inv = [0u8; 256];
+            for (i, &x) in bij.iter().enumerate() {
+                inv[usize::from(x)] = i as u8;
+            }
+            inv
+        };
+        assert!(!is_involution(&bij) && is_involution(&invol));
+        assert_eq!(
+            label(&bind_shape(&inverse).1),
+            vec!["sbox-256", "bijective"]
+        );
+
+        // Custom CRC32 (Koopman, reflected, little-endian words).
+        let koopman = table_bytes(&reflected_crc_table(0xeb31_d82e, 32), 4, Endian::Le);
+        let (len, tags) = bind_shape(&koopman);
+        assert_eq!((len, label(&tags)), (1024, vec!["gf2-crc-table"]));
+        assert_eq!((tags[0].width, tags[0].endian), (4, Endian::Le));
+        assert_eq!(bind_layout(len, &tags).bind_ty, "u32");
+        // MSB-first CRC32 (BZIP2 polynomial) stored as big-endian words.
+        let bzip2 = table_bytes(&normal_crc_table(0x04c1_1db7, 32), 4, Endian::Be);
+        let tags = bind_shape(&bzip2).1;
+        assert_eq!(label(&tags), vec!["gf2-crc-table"]);
+        assert_eq!((tags[0].width, tags[0].endian), (4, Endian::Be));
+        // CRC64 (ECMA-182, reflected) followed by unrelated data.
+        let mut ecma = table_bytes(
+            &reflected_crc_table(0xc96c_5795_d787_0f42, 64),
+            8,
+            Endian::Le,
+        );
+        ecma.extend_from_slice(&[0x5a; 40]);
+        let (len, tags) = bind_shape(&ecma);
+        assert_eq!((len, label(&tags)), (2088, vec!["gf2-crc-table"]));
+        assert_eq!((tags[0].width, tags[0].endian), (8, Endian::Le));
+        // CRC64 stored big-endian, MSB-first (ECMA normal form).
+        let ecma_be = table_bytes(&normal_crc_table(0x42f0_e1eb_a9ea_3693, 64), 8, Endian::Be);
+        let tags = bind_shape(&ecma_be).1;
+        assert_eq!(
+            (label(&tags), tags[0].width, tags[0].endian),
+            (vec!["gf2-crc-table"], 8, Endian::Be)
+        );
+
+        // Standard tables keep their own tag only.
+        assert_eq!(
+            label(&bind_shape(&crc32_table()).1),
+            vec!["crc32-table", "crc32-poly"]
+        );
+        let crc32c = table_bytes(&reflected_crc_table(0x82f6_3b78, 32), 4, Endian::Le);
+        assert_eq!(label(&bind_shape(&crc32c).1), vec!["crc32c-table"]);
+
+        // Linear index tables, a broken entry, and short tables are no CRC tables.
+        let identity = table_bytes(&(0..256u64).collect::<Vec<_>>(), 4, Endian::Le);
+        assert!(bind_shape(&identity).1.is_empty());
+        let shifted = table_bytes(
+            &(0..256u64).map(|i| i << 24).collect::<Vec<_>>(),
+            4,
+            Endian::Le,
+        );
+        assert!(bind_shape(&shifted).1.is_empty());
+        let mut broken = koopman.clone();
+        broken[4 * 77] ^= 1;
+        assert!(bind_shape(&broken).1.is_empty());
+        assert!(bind_shape(&koopman[..1020]).1.is_empty());
+    }
+
+    #[test]
+    fn compact_bind_line_previews_small_objects_as_hex() {
+        let sbox: Vec<u8> = (0..=255u8)
+            .map(|i| i.wrapping_mul(167).wrapping_add(13))
+            .collect();
+        let key: Vec<u8> = (0..16u8)
+            .map(|i| i.wrapping_mul(29).wrapping_add(0xa1))
+            .collect();
+        let target: Vec<u8> = (0..16u8).map(|i| 0xf0 ^ i.wrapping_mul(11)).collect();
+        let mut raw = vec![0u8; 0x400];
+        raw[0x00..0x10].copy_from_slice(&key);
+        raw[0x10..0x20].copy_from_slice(&target);
+        raw[0x20..0x120].copy_from_slice(&sbox);
+        let (dir, snap, env) = sbox_workspace(
+            "small-hex",
+            &raw,
+            "INSERT INTO xref VALUES (4198400, 4202496), (4198400, 4202512), (4198400, 4202528);",
+        );
+        let dref = |va: u64| DataRef {
+            va,
+            perm: "r--".to_string(),
+            file_off: va - 0x402000,
+            max_avail: 0x402400 - va,
+            str_byte_len: None,
+        };
+        let refs = vec![dref(0x402000), dref(0x402010), dref(0x402020)];
+        let resolver = InlineRodataResolver::load(&env, &snap);
+        let line = resolver
+            .compact_bind_line_for_vas(&snap, &refs, &[])
+            .unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "// bind: --data 0x402000:16:u8 --data 0x402010:16:u8 --data 0x402020:256:u8 \
+                 # 0x402020=sbox-256,bijective 0x402000=hex:{} 0x402010=hex:{}",
+                hex_encode(&key),
+                hex_encode(&target)
+            )
+        );
+        assert!(line.len() <= COMPACT_BIND_PREVIEW_MAX_LEN, "{}", line.len());
+        // The same objects reached only through rendered `dat_<hex>` VAs.
+        assert_eq!(
+            resolver.compact_bind_line_for_vas(&snap, &[], &[0x402000, 0x402010, 0x402020]),
+            Some(line.clone())
+        );
+        // A caller that already prints the bytes suppresses their preview.
+        let quiet = resolver
+            .compact_bind_line_previewing(&snap, &refs, &[], |va| va != 0x402010)
+            .unwrap();
+        assert!(
+            quiet.contains(&format!("0x402000=hex:{}", hex_encode(&key))),
+            "{quiet}"
+        );
+        assert!(!quiet.contains("0x402010=hex:"), "{quiet}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // An unreferenced `str` row inside a small object: still bound, never previewed.
+        let mut raw2 = raw.clone();
+        raw2[0x04..0x08].copy_from_slice(b"KEY!");
+        let (dir, snap, env) = sbox_workspace(
+            "small-hex-str",
+            &raw2,
+            "INSERT INTO str VALUES (4202500, 4, 4, NULL);
+             INSERT INTO xref VALUES (4198400, 4202496), (4198400, 4202512), (4198400, 4202528);",
+        );
+        let resolver = InlineRodataResolver::load(&env, &snap);
+        let line = resolver
+            .compact_bind_line_for_vas(&snap, &refs, &[])
+            .unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "// bind: --data 0x402000:16:u8 --data 0x402010:16:u8 --data 0x402020:256:u8 \
+                 # 0x402020=sbox-256,bijective 0x402010=hex:{}",
+                hex_encode(&target)
+            )
+        );
+        assert!(
+            !line.contains("4b455921") && !line.contains("KEY"),
+            "{line}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_line_previews_fit_their_byte_cap_and_need_a_shown_spec() {
+        let specs = vec!["--data 0x402000:16:u8".to_string()];
+        let previews = vec![
+            format!("0x402000=hex:{}", "ab".repeat(32)),
+            format!("0x402010=hex:{}", "cd".repeat(16)),
+        ];
+        let line = format_bind_line(&specs, &[], &previews).unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "// bind: --data 0x402000:16:u8 # 0x402000=hex:{}",
+                "ab".repeat(32)
+            )
+        );
+        let long_specs: Vec<String> = (0..4)
+            .map(|i| format!("--data 0x{:x}:16:u32be", 0x1_0000_0000_0000u64 + i))
+            .collect();
+        let long_previews: Vec<String> = (0..4)
+            .map(|i| format!("0x{:x}=hex:{}", 0x1_0000_0000_0000u64 + i, "ef".repeat(16)))
+            .collect();
+        let line = format_bind_line(&long_specs, &[], &long_previews).unwrap();
+        assert!(line.len() <= COMPACT_BIND_PREVIEW_MAX_LEN, "{line}");
+        assert_eq!(line.matches("=hex:").count(), 1, "{line}");
     }
 }
