@@ -45,6 +45,7 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 /// Mirrors the `tips:` lines of `lyse status`; at most 820 bytes (hard limit 850).
 pub const TOOL_DESCRIPTION: &str = "One lyse verb (open status view q query diff mem claim check run dossier calc solve eval) \
 as `command`; <=8 read-only as `commands: [...]`. \
+Redacted: sym@/str@, fn.name=sub_<va>. \
 First dossier 0xVA|--audit|--diff <ws> (algo/vuln tags), \
 then view 0xVA --c before --asm (--depth 2 --rodata --deref-syms --lines --outline --t3); \
 view --match <name>|--all --c; view idx/functions.tsv|idx/strings.tsv --match s; \
@@ -54,7 +55,7 @@ diff [<ws_old>] (status: sibling_ws); open <bin> --preanalyze; \
 view/claim/check block (--no-wait: id). \
 solve 0xVA [--summary|--in buf0:16 --ascii]; \
 claim impl 0xA '<C>' --check equiv; \
-calc 'void calc(){out_hex(p,n);out_u64(v);}' [--ascii] (inv_sbox rotl/rotr bswap modinv gf2_* memcpy); \
+calc 'void calc(){out_hex(p,n);out_u64(v);}' [--ascii]; \
 both: --data 0xVA:BYTES[:u8|u32|u64] as dat_<va>.";
 
 /// Exact 14 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1, plus `query`, `diff`, `dossier`,
@@ -2461,7 +2462,8 @@ mod tests {
             "commands: [...]",
             "algo/vuln tags",
             "calc 'void calc(){out_hex(p,n);out_u64(v);}'",
-            "inv_sbox rotl/rotr bswap modinv gf2_* memcpy",
+            "calc 'void calc(){out_hex(p,n);out_u64(v);}' [--ascii];",
+            "Redacted: sym@/str@, fn.name=sub_<va>.",
             "--data 0xVA:BYTES[:u8|u32|u64]",
             "dat_<va>",
             "solve 0xVA [--summary|--in buf0:16 --ascii]",

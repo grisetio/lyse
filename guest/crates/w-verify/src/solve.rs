@@ -3236,8 +3236,462 @@ impl<'a> SymVm<'a> {
             "pclmulqdq" | "vpclmulqdq_vpclmulqdq" | "NEON_pmull" | "NEON_pmull2" => {
                 self.exec_symbolic_clmul(name, dst, args)
             }
+            // x86 SSE2 / SSSE3 / SSE4.1 integer SIMD
+            "psllw" | "psraw" => self.exec_symbolic_x86_pshiftw(name, dst, args),
+            "pshufb" => self.exec_symbolic_x86_pshufb(dst, args),
+            "pmovzxbw" | "pmovzxbd" | "pmovzxbq" | "pmovzxwd" | "pmovzxwq" | "pmovzxdq"
+            | "pmovsxbw" | "pmovsxbd" | "pmovsxbq" | "pmovsxwd" | "pmovsxwq" | "pmovsxdq" => {
+                self.exec_symbolic_x86_pmov_ext(name, dst, args)
+            }
+            "pmulld" | "pmuldq" | "pmulhw" | "pmulhuw" => {
+                self.exec_symbolic_x86_pmul(name, dst, args)
+            }
+            "packsswb" | "packssdw" | "packusdw" => self.exec_symbolic_x86_pack(name, dst, args),
+            "pblendw" | "pblendvb" => self.exec_symbolic_x86_pblend(name, dst, args),
             _ => Err(SymError::UnsupportedOp),
         }
+    }
+
+    fn exec_symbolic_x86_pshiftw(
+        &mut self,
+        name: &str,
+        dst: VarNode,
+        args: [Value; 2],
+    ) -> Result<(), SymError> {
+        if !matches!(dst.size, 8 | 16) || args[0].size() != dst.size {
+            return Err(SymError::UnsupportedOp);
+        }
+        let nlanes = usize::from(dst.size / 2);
+        let cnt64 = if args[1].size() > 8 {
+            self.regs.read_val(&mut self.arena, args[1].slice(0, 8))
+        } else {
+            let raw = self.regs.read_val(&mut self.arena, args[1]);
+            self.arena.zext(raw, 64)
+        };
+        let mut lanes = [SymVal::konst(0, 16); 8];
+        for (i, slot) in lanes.iter_mut().enumerate().take(nlanes) {
+            *slot = self
+                .regs
+                .read_val(&mut self.arena, args[0].slice((i * 2) as u8, 2));
+        }
+
+        let is_arith = name == "psraw";
+        if let Some(c) = cnt64.as_const() {
+            if !is_arith && c >= 16 {
+                self.regs
+                    .write_var(&mut self.arena, dst, SymVal::konst(0, dst.size * 8));
+                return Ok(());
+            }
+            let sh = if is_arith { c.min(15) } else { c };
+            let sh_val = SymVal::konst(sh, 16);
+            for (i, &lane) in lanes.iter().enumerate().take(nlanes) {
+                let out = if sh == 0 {
+                    lane
+                } else if is_arith {
+                    self.arena.ashr(lane, sh_val)
+                } else {
+                    self.arena.shl(lane, sh_val)
+                };
+                self.regs
+                    .write_var(&mut self.arena, dst.slice((i * 2) as u8, 2), out);
+            }
+        } else if is_arith {
+            let lt15 = self.arena.ult(cnt64, SymVal::konst(15, 64));
+            let cnt16_lo = self.arena.extract(cnt64, 0, 16);
+            let clamped = self.arena.ite(lt15, cnt16_lo, SymVal::konst(15, 16));
+            for (i, &lane) in lanes.iter().enumerate().take(nlanes) {
+                let out = self.arena.ashr(lane, clamped);
+                self.regs
+                    .write_var(&mut self.arena, dst.slice((i * 2) as u8, 2), out);
+            }
+        } else {
+            let lt16 = self.arena.ult(cnt64, SymVal::konst(16, 64));
+            let cnt16 = self.arena.extract(cnt64, 0, 16);
+            let zero16 = SymVal::konst(0, 16);
+            for (i, &lane) in lanes.iter().enumerate().take(nlanes) {
+                let shifted = self.arena.shl(lane, cnt16);
+                let out = self.arena.ite(lt16, shifted, zero16);
+                self.regs
+                    .write_var(&mut self.arena, dst.slice((i * 2) as u8, 2), out);
+            }
+        }
+        if self.arena.overflowed {
+            return Err(SymError::DagLimit);
+        }
+        Ok(())
+    }
+
+    fn exec_symbolic_x86_pshufb(&mut self, dst: VarNode, args: [Value; 2]) -> Result<(), SymError> {
+        if !matches!(dst.size, 8 | 16) || args[0].size() != dst.size || args[1].size() != dst.size {
+            return Err(SymError::UnsupportedOp);
+        }
+        let n = usize::from(dst.size);
+        let index_bits: u8 = if n == 8 { 3 } else { 4 };
+        let index_mask = n - 1;
+        let mut src_bytes = [SymVal::konst(0, 8); 16];
+        let mut ctrl_bytes = [SymVal::konst(0, 8); 16];
+        for i in 0..n {
+            src_bytes[i] = self
+                .regs
+                .read_val(&mut self.arena, args[0].slice(i as u8, 1));
+            ctrl_bytes[i] = self
+                .regs
+                .read_val(&mut self.arena, args[1].slice(i as u8, 1));
+        }
+
+        let zero8 = SymVal::konst(0, 8);
+        let mut out_bytes = [zero8; 16];
+        for i in 0..n {
+            if let Some(c) = ctrl_bytes[i].as_const() {
+                out_bytes[i] = if (c & 0x80) != 0 {
+                    zero8
+                } else {
+                    src_bytes[(c as usize) & index_mask]
+                };
+            } else {
+                // Exact balanced binary ITE mux tree over bits `0..index_bits`, then bit-7 zeroing.
+                let mut cur = [zero8; 16];
+                cur[..n].copy_from_slice(&src_bytes[..n]);
+                let mut len = n;
+                for bit_idx in 0..index_bits {
+                    let sel = self.arena.extract(ctrl_bytes[i], bit_idx, 1);
+                    let half = len / 2;
+                    for k in 0..half {
+                        cur[k] = self.arena.ite(sel, cur[2 * k + 1], cur[2 * k]);
+                    }
+                    len = half;
+                }
+                let hi_bit = self.arena.extract(ctrl_bytes[i], 7, 1);
+                out_bytes[i] = self.arena.ite(hi_bit, zero8, cur[0]);
+            }
+            if self.arena.overflowed {
+                return Err(SymError::DagLimit);
+            }
+        }
+
+        for (i, &b) in out_bytes.iter().enumerate().take(n) {
+            self.regs
+                .write_var(&mut self.arena, dst.slice(i as u8, 1), b);
+        }
+        Ok(())
+    }
+
+    fn exec_symbolic_x86_pmov_ext(
+        &mut self,
+        name: &str,
+        dst: VarNode,
+        args: [Value; 2],
+    ) -> Result<(), SymError> {
+        if dst.size != 16 {
+            return Err(SymError::UnsupportedOp);
+        }
+        let (src_lane_bytes, dst_lane_bytes, signed): (u8, u8, bool) = match name {
+            "pmovzxbw" => (1, 2, false),
+            "pmovzxbd" => (1, 4, false),
+            "pmovzxbq" => (1, 8, false),
+            "pmovzxwd" => (2, 4, false),
+            "pmovzxwq" => (2, 8, false),
+            "pmovzxdq" => (4, 8, false),
+            "pmovsxbw" => (1, 2, true),
+            "pmovsxbd" => (1, 4, true),
+            "pmovsxbq" => (1, 8, true),
+            "pmovsxwd" => (2, 4, true),
+            "pmovsxwq" => (2, 8, true),
+            "pmovsxdq" => (4, 8, true),
+            _ => return Err(SymError::UnsupportedOp),
+        };
+        let nlanes = 16 / dst_lane_bytes;
+        let needed_bytes = nlanes * src_lane_bytes;
+        // Ghidra `ia.sinc` lifts `XmmReg = pmov{z,s}x*(XmmReg, src)` with source in `args[1]`.
+        let src_sz = args[1].size();
+        if src_sz != needed_bytes && src_sz != 16 {
+            return Err(SymError::UnsupportedOp);
+        }
+        let src_val = if src_sz > needed_bytes {
+            self.regs
+                .read_val(&mut self.arena, args[1].slice(0, needed_bytes))
+        } else {
+            self.regs.read_val(&mut self.arena, args[1])
+        };
+        let src_bits = src_lane_bytes * 8;
+        let dst_bits = dst_lane_bytes * 8;
+        let mut out_lanes = [SymVal::konst(0, dst_bits); 8];
+        for i in 0..nlanes {
+            let lane = self.arena.extract(src_val, i * src_bits, src_bits);
+            out_lanes[usize::from(i)] = if signed {
+                self.arena.sext(lane, dst_bits)
+            } else {
+                self.arena.zext(lane, dst_bits)
+            };
+        }
+        for i in 0..nlanes {
+            self.regs.write_var(
+                &mut self.arena,
+                dst.slice(i * dst_lane_bytes, dst_lane_bytes),
+                out_lanes[usize::from(i)],
+            );
+        }
+        if self.arena.overflowed {
+            return Err(SymError::DagLimit);
+        }
+        Ok(())
+    }
+
+    fn exec_symbolic_x86_pmul(
+        &mut self,
+        name: &str,
+        dst: VarNode,
+        args: [Value; 2],
+    ) -> Result<(), SymError> {
+        if args[0].size() != dst.size || args[1].size() != dst.size {
+            return Err(SymError::UnsupportedOp);
+        }
+        match name {
+            "pmulld" => {
+                if dst.size != 16 {
+                    return Err(SymError::UnsupportedOp);
+                }
+                let mut out = [SymVal::konst(0, 32); 4];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let off = (i * 4) as u8;
+                    let la = self.regs.read_val(&mut self.arena, args[0].slice(off, 4));
+                    let lb = self.regs.read_val(&mut self.arena, args[1].slice(off, 4));
+                    *slot = self.arena.mul(la, lb);
+                }
+                for (i, &w) in out.iter().enumerate() {
+                    self.regs
+                        .write_var(&mut self.arena, dst.slice((i * 4) as u8, 4), w);
+                }
+            }
+            "pmuldq" => {
+                if dst.size != 16 {
+                    return Err(SymError::UnsupportedOp);
+                }
+                // Even 32-bit lanes (dword 0 at byte 0, dword 2 at byte 8), sign-extended to 64.
+                let a0 = self.regs.read_val(&mut self.arena, args[0].slice(0, 4));
+                let b0 = self.regs.read_val(&mut self.arena, args[1].slice(0, 4));
+                let a2 = self.regs.read_val(&mut self.arena, args[0].slice(8, 4));
+                let b2 = self.regs.read_val(&mut self.arena, args[1].slice(8, 4));
+                let sa0 = self.arena.sext(a0, 64);
+                let sb0 = self.arena.sext(b0, 64);
+                let sa2 = self.arena.sext(a2, 64);
+                let sb2 = self.arena.sext(b2, 64);
+                let p0 = self.arena.mul(sa0, sb0);
+                let p1 = self.arena.mul(sa2, sb2);
+                self.regs.write_var(&mut self.arena, dst.slice(0, 8), p0);
+                self.regs.write_var(&mut self.arena, dst.slice(8, 8), p1);
+            }
+            "pmulhw" | "pmulhuw" => {
+                if !matches!(dst.size, 8 | 16) {
+                    return Err(SymError::UnsupportedOp);
+                }
+                let signed = name == "pmulhw";
+                let nlanes = usize::from(dst.size / 2);
+                let mut out = [SymVal::konst(0, 16); 8];
+                for (i, slot) in out.iter_mut().enumerate().take(nlanes) {
+                    let off = (i * 2) as u8;
+                    let la = self.regs.read_val(&mut self.arena, args[0].slice(off, 2));
+                    let lb = self.regs.read_val(&mut self.arena, args[1].slice(off, 2));
+                    let (a32, b32) = if signed {
+                        (self.arena.sext(la, 32), self.arena.sext(lb, 32))
+                    } else {
+                        (self.arena.zext(la, 32), self.arena.zext(lb, 32))
+                    };
+                    let prod = self.arena.mul(a32, b32);
+                    *slot = self.arena.extract(prod, 16, 16);
+                }
+                for (i, &w) in out.iter().enumerate().take(nlanes) {
+                    self.regs
+                        .write_var(&mut self.arena, dst.slice((i * 2) as u8, 2), w);
+                }
+            }
+            _ => return Err(SymError::UnsupportedOp),
+        }
+        if self.arena.overflowed {
+            return Err(SymError::DagLimit);
+        }
+        Ok(())
+    }
+
+    fn exec_symbolic_x86_pack(
+        &mut self,
+        name: &str,
+        dst: VarNode,
+        args: [Value; 2],
+    ) -> Result<(), SymError> {
+        if args[0].size() != dst.size || args[1].size() != dst.size {
+            return Err(SymError::UnsupportedOp);
+        }
+        match name {
+            "packsswb" => {
+                if !matches!(dst.size, 8 | 16) {
+                    return Err(SymError::UnsupportedOp);
+                }
+                let half = usize::from(dst.size / 2);
+                let mut src = [SymVal::konst(0, 16); 16];
+                for i in 0..half {
+                    let off = (i * 2) as u8;
+                    src[i] = self.regs.read_val(&mut self.arena, args[0].slice(off, 2));
+                    src[half + i] = self.regs.read_val(&mut self.arena, args[1].slice(off, 2));
+                }
+                let min_v = SymVal::konst(u128::from((-128i16) as u16), 16);
+                let max_v = SymVal::konst(127, 16);
+                let sat_lo = SymVal::konst(0x80, 8);
+                let sat_hi = SymVal::konst(0x7f, 8);
+                for (i, &lane) in src.iter().enumerate().take(half * 2) {
+                    let res = if let Some(nid) = lane.as_node()
+                        && let BvNode::Sext { src: inner, .. } = self.arena.node(nid)
+                        && self.arena.node_width(inner) <= 8
+                    {
+                        let sw = self.arena.node_width(inner);
+                        self.arena.sext(
+                            SymVal::Node {
+                                id: inner,
+                                width: sw,
+                            },
+                            8,
+                        )
+                    } else {
+                        let lt_min = self.arena.slt(lane, min_v);
+                        let gt_max = self.arena.slt(max_v, lane);
+                        let trunc = self.arena.extract(lane, 0, 8);
+                        let clamped_hi = self.arena.ite(gt_max, sat_hi, trunc);
+                        self.arena.ite(lt_min, sat_lo, clamped_hi)
+                    };
+                    self.regs
+                        .write_var(&mut self.arena, dst.slice(i as u8, 1), res);
+                }
+            }
+            "packssdw" => {
+                if !matches!(dst.size, 8 | 16) {
+                    return Err(SymError::UnsupportedOp);
+                }
+                let half = usize::from(dst.size / 4);
+                let mut src = [SymVal::konst(0, 32); 8];
+                for i in 0..half {
+                    let off = (i * 4) as u8;
+                    src[i] = self.regs.read_val(&mut self.arena, args[0].slice(off, 4));
+                    src[half + i] = self.regs.read_val(&mut self.arena, args[1].slice(off, 4));
+                }
+                let min_v = SymVal::konst(u128::from((-32_768i32) as u32), 32);
+                let max_v = SymVal::konst(32_767, 32);
+                let sat_lo = SymVal::konst(0x8000, 16);
+                let sat_hi = SymVal::konst(0x7fff, 16);
+                for (i, &lane) in src.iter().enumerate().take(half * 2) {
+                    let res = if let Some(nid) = lane.as_node()
+                        && let BvNode::Sext { src: inner, .. } = self.arena.node(nid)
+                        && self.arena.node_width(inner) <= 16
+                    {
+                        let sw = self.arena.node_width(inner);
+                        self.arena.sext(
+                            SymVal::Node {
+                                id: inner,
+                                width: sw,
+                            },
+                            16,
+                        )
+                    } else {
+                        let lt_min = self.arena.slt(lane, min_v);
+                        let gt_max = self.arena.slt(max_v, lane);
+                        let trunc = self.arena.extract(lane, 0, 16);
+                        let clamped_hi = self.arena.ite(gt_max, sat_hi, trunc);
+                        self.arena.ite(lt_min, sat_lo, clamped_hi)
+                    };
+                    self.regs
+                        .write_var(&mut self.arena, dst.slice((i * 2) as u8, 2), res);
+                }
+            }
+            "packusdw" => {
+                if dst.size != 16 {
+                    return Err(SymError::UnsupportedOp);
+                }
+                let mut src = [SymVal::konst(0, 32); 8];
+                for i in 0..4 {
+                    let off = (i * 4) as u8;
+                    src[i] = self.regs.read_val(&mut self.arena, args[0].slice(off, 4));
+                    src[4 + i] = self.regs.read_val(&mut self.arena, args[1].slice(off, 4));
+                }
+                let zero32 = SymVal::konst(0, 32);
+                let max32 = SymVal::konst(0xffff, 32);
+                let sat_lo = SymVal::konst(0, 16);
+                let sat_hi = SymVal::konst(0xffff, 16);
+                for (i, &lane) in src.iter().enumerate() {
+                    let res = if let Some(nid) = lane.as_node()
+                        && let BvNode::Zext { src: inner, .. } = self.arena.node(nid)
+                        && self.arena.node_width(inner) <= 16
+                    {
+                        let sw = self.arena.node_width(inner);
+                        self.arena.zext(
+                            SymVal::Node {
+                                id: inner,
+                                width: sw,
+                            },
+                            16,
+                        )
+                    } else {
+                        let lt_zero = self.arena.slt(lane, zero32);
+                        let gt_max = self.arena.slt(max32, lane);
+                        let trunc = self.arena.extract(lane, 0, 16);
+                        let clamped_hi = self.arena.ite(gt_max, sat_hi, trunc);
+                        self.arena.ite(lt_zero, sat_lo, clamped_hi)
+                    };
+                    self.regs
+                        .write_var(&mut self.arena, dst.slice((i * 2) as u8, 2), res);
+                }
+            }
+            _ => return Err(SymError::UnsupportedOp),
+        }
+        if self.arena.overflowed {
+            return Err(SymError::DagLimit);
+        }
+        Ok(())
+    }
+
+    fn exec_symbolic_x86_pblend(
+        &mut self,
+        name: &str,
+        dst: VarNode,
+        args: [Value; 2],
+    ) -> Result<(), SymError> {
+        if dst.size != 16 || args[0].size() != 16 || args[1].size() != 16 {
+            return Err(SymError::UnsupportedOp);
+        }
+        let ctrl = self.regs.args[0];
+        match name {
+            "pblendw" => {
+                let mut out = [SymVal::konst(0, 16); 8];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let off = (i * 2) as u8;
+                    let wa = self.regs.read_val(&mut self.arena, args[0].slice(off, 2));
+                    let wb = self.regs.read_val(&mut self.arena, args[1].slice(off, 2));
+                    let sel = self.arena.extract(ctrl, i as u8, 1);
+                    *slot = self.arena.ite(sel, wb, wa);
+                }
+                for (i, &w) in out.iter().enumerate() {
+                    self.regs
+                        .write_var(&mut self.arena, dst.slice((i * 2) as u8, 2), w);
+                }
+            }
+            "pblendvb" => {
+                let mut out = [SymVal::konst(0, 8); 16];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let off = i as u8;
+                    let ba = self.regs.read_val(&mut self.arena, args[0].slice(off, 1));
+                    let bb = self.regs.read_val(&mut self.arena, args[1].slice(off, 1));
+                    let sel = self.arena.extract(ctrl, off * 8 + 7, 1);
+                    *slot = self.arena.ite(sel, bb, ba);
+                }
+                for (i, &b) in out.iter().enumerate() {
+                    self.regs
+                        .write_var(&mut self.arena, dst.slice(i as u8, 1), b);
+                }
+            }
+            _ => return Err(SymError::UnsupportedOp),
+        }
+        if self.arena.overflowed {
+            return Err(SymError::DagLimit);
+        }
+        Ok(())
     }
 
     fn exec_symbolic_aes_binary(
@@ -8263,10 +8717,32 @@ mod tests {
             .unwrap_or_else(|| panic!("missing symbol `{name}` in compiled fixture"))
     }
 
+    fn read_optional_eval_fixture(path: &Path) -> Option<Vec<u8>> {
+        match fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!(
+                    "skipping: {} not built (python3 -I tests/eval/fast_canary/build.py build)",
+                    path.display()
+                );
+                None
+            }
+            Err(e) => panic!("read {}: {e}", path.display()),
+        }
+    }
+
+    #[test]
+    fn missing_eval_fixture_skips_cleanly() {
+        let missing = workspace_root().join("target/eval/fast-canary/__nonexistent_fixture__");
+        assert!(read_optional_eval_fixture(&missing).is_none());
+    }
+
     #[test]
     fn canary_crypto_flag_summary_and_invert() {
         let bin_path = workspace_root().join("target/eval/fast-canary/canary-crypto-flag");
-        let raw = fs::read(&bin_path).expect("read canary-crypto-flag");
+        let Some(raw) = read_optional_eval_fixture(&bin_path) else {
+            return;
+        };
         let target = parse_target_slice(&raw, SliceId::Thin).expect("parse canary-crypto-flag");
         let sleigh_dir = default_sleigh_processors_dir();
 
@@ -9890,6 +10366,476 @@ int main(void) {
             );
             assert_eq!(res.status, SolveStatus::Unknown);
             assert_eq!(res.unknown_reason, SolveUnknownReason::SymbolicBranch);
+        }
+    }
+
+    #[test]
+    fn x86_64_sse2_vectorized_check_secret_with_psllw_inverts_and_verifies() {
+        use lyse_proto::caps::TargetFormatIsa;
+
+        let expected_plain: [u8; 16] = *b"EARLY_EXIT_OK_42";
+        let mut add_vec = [0u8; 16];
+        let mut xor_vec = [0u8; 16];
+        let mut target_bytes = [0u8; 16];
+        for i in 0..16 {
+            add_vec[i] = 0x11u8.wrapping_add((i as u8).wrapping_mul(5));
+            xor_vec[i] = 0xa5u8 ^ ((i as u8).wrapping_mul(13));
+            let x = expected_plain[i].wrapping_mul(37).wrapping_add(add_vec[i]);
+            target_bytes[i] = x.rotate_left(3) ^ xor_vec[i];
+        }
+
+        // .rodata at 0x40_2000 (16-byte aligned tables):
+        //   +0x00: MUL37_W   ([37u16; 8])
+        //   +0x10: MASK_00FF ([0x00ffu16; 8])
+        //   +0x20: ADD_VEC
+        //   +0x30: MASK_F8   ([0xf8u8; 16])
+        //   +0x40: MASK_07   ([0x07u8; 16])
+        //   +0x50: XOR_VEC
+        //   +0x60: TARGET
+        let rodata_va = 0x40_2000u64;
+        let mut rodata = Vec::with_capacity(0x70);
+        for _ in 0..8 {
+            rodata.extend_from_slice(&37u16.to_le_bytes());
+        }
+        for _ in 0..8 {
+            rodata.extend_from_slice(&0x00ffu16.to_le_bytes());
+        }
+        rodata.extend_from_slice(&add_vec);
+        rodata.extend_from_slice(&[0xf8u8; 16]);
+        rodata.extend_from_slice(&[0x07u8; 16]);
+        rodata.extend_from_slice(&xor_vec);
+        rodata.extend_from_slice(&target_bytes);
+
+        // Exact GCC -O2 SSE2 vectorized `check_secret(const uint8_t *in)` sequence:
+        //   movabs rsi, 0x402000
+        //   movdqu xmm0, [rdi]
+        //   pxor   xmm5, xmm5
+        //   movdqa xmm1, xmm0
+        //   punpcklbw xmm0, xmm5
+        //   punpckhbw xmm1, xmm5
+        //   movdqu xmm2, [rsi]
+        //   pmullw xmm0, xmm2
+        //   pmullw xmm1, xmm2
+        //   movdqu xmm2, [rsi + 0x10]
+        //   pand   xmm0, xmm2
+        //   pand   xmm1, xmm2
+        //   packuswb xmm0, xmm1
+        //   paddb  xmm0, [rsi + 0x20]
+        //   movdqa xmm1, xmm0
+        //   psrlw  xmm0, 5
+        //   psllw  xmm1, 3
+        //   pand   xmm0, [rsi + 0x40]
+        //   pand   xmm1, [rsi + 0x30]
+        //   por    xmm0, xmm1
+        //   pxor   xmm0, [rsi + 0x50]
+        //   pcmpeqb xmm0, [rsi + 0x60]
+        //   pmovmskb eax, xmm0
+        //   cmp    eax, 0xffff
+        //   sete   al
+        //   movzx  eax, al
+        //   ret
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0xbe]);
+        code.extend_from_slice(&rodata_va.to_le_bytes());
+        code.extend_from_slice(&[
+            0xf3, 0x0f, 0x6f, 0x07, // movdqu xmm0, [rdi]
+            0x66, 0x0f, 0xef, 0xed, // pxor xmm5, xmm5
+            0x66, 0x0f, 0x6f, 0xc8, // movdqa xmm1, xmm0
+            0x66, 0x0f, 0x60, 0xc5, // punpcklbw xmm0, xmm5
+            0x66, 0x0f, 0x68, 0xcd, // punpckhbw xmm1, xmm5
+            0xf3, 0x0f, 0x6f, 0x16, // movdqu xmm2, [rsi]
+            0x66, 0x0f, 0xd5, 0xc2, // pmullw xmm0, xmm2
+            0x66, 0x0f, 0xd5, 0xca, // pmullw xmm1, xmm2
+            0xf3, 0x0f, 0x6f, 0x56, 0x10, // movdqu xmm2, [rsi + 0x10]
+            0x66, 0x0f, 0xdb, 0xc2, // pand xmm0, xmm2
+            0x66, 0x0f, 0xdb, 0xca, // pand xmm1, xmm2
+            0x66, 0x0f, 0x67, 0xc1, // packuswb xmm0, xmm1
+            0x66, 0x0f, 0xfc, 0x46, 0x20, // paddb xmm0, [rsi + 0x20]
+            0x66, 0x0f, 0x6f, 0xc8, // movdqa xmm1, xmm0
+            0x66, 0x0f, 0x71, 0xd0, 0x05, // psrlw xmm0, 5
+            0x66, 0x0f, 0x71, 0xf1, 0x03, // psllw xmm1, 3
+            0x66, 0x0f, 0xdb, 0x46, 0x40, // pand xmm0, [rsi + 0x40]
+            0x66, 0x0f, 0xdb, 0x4e, 0x30, // pand xmm1, [rsi + 0x30]
+            0x66, 0x0f, 0xeb, 0xc1, // por xmm0, xmm1
+            0x66, 0x0f, 0xef, 0x46, 0x50, // pxor xmm0, [rsi + 0x50]
+            0x66, 0x0f, 0x74, 0x46, 0x60, // pcmpeqb xmm0, [rsi + 0x60]
+            0x66, 0x0f, 0xd7, 0xc0, // pmovmskb eax, xmm0
+            0x3d, 0xff, 0xff, 0x00, 0x00, // cmp eax, 0xffff
+            0x0f, 0x94, 0xc0, // sete al
+            0x0f, 0xb6, 0xc0, // movzx eax, al
+            0xc3, // ret
+        ]);
+
+        let target = make_synthetic_target(
+            TargetFormatIsa::ElfX86_64,
+            0x40_1000,
+            code,
+            Some((rodata_va, rodata)),
+            Vec::new(),
+            HashMap::new(),
+        );
+        let sleigh_dir = default_sleigh_processors_dir();
+        let req = SolveTransformRequest {
+            slice_sha256: target.slice_sha256,
+            entry_va: 0x40_1000,
+            mode: SolveMode::Invert,
+            inputs: vec![SolveInputSpec::SymBuf {
+                arg_idx: 0,
+                len: 16,
+            }],
+            goal: SolveGoal::Auto,
+            max_steps: 200_000,
+            timeout_ms: 5_000,
+        };
+        let res = solve_transform(&target, &sleigh_dir, &req);
+        assert!(res.validate().is_ok(), "x86_64 sse2 validate: {res:?}");
+        assert!(res.answers(&req), "x86_64 sse2 answers");
+        assert_eq!(res.status, SolveStatus::Sat, "x86_64 sse2 status: {res:?}");
+        assert!(res.verified_forward);
+        assert_eq!(res.solutions[0].bytes.as_slice(), &expected_plain);
+    }
+
+    #[test]
+    fn x86_64_ssse3_pshufb_permutation_and_xor_inverts_and_verifies() {
+        use lyse_proto::caps::TargetFormatIsa;
+
+        let expected_plain: [u8; 16] = *b"PSHUFB_X86_64_OK";
+        let perm_mask: [u8; 16] = [15, 10, 5, 0, 14, 9, 4, 1, 13, 8, 3, 2, 12, 7, 6, 11];
+        let xor_key: [u8; 16] = [
+            0x31, 0x41, 0x59, 0x26, 0x53, 0x58, 0x97, 0x93, 0x23, 0x84, 0x62, 0x64, 0x33, 0x83,
+            0x27, 0x95,
+        ];
+        let shuffled = crypto_isa::x86_pshufb_128(expected_plain, perm_mask);
+        let mut target_bytes = [0u8; 16];
+        for i in 0..16 {
+            target_bytes[i] = shuffled[i] ^ xor_key[i];
+        }
+
+        let rodata_va = 0x40_2000u64;
+        let mut rodata = Vec::with_capacity(0x30);
+        rodata.extend_from_slice(&perm_mask);
+        rodata.extend_from_slice(&xor_key);
+        rodata.extend_from_slice(&target_bytes);
+
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0xbe]);
+        code.extend_from_slice(&rodata_va.to_le_bytes());
+        code.extend_from_slice(&[
+            0xf3, 0x0f, 0x6f, 0x07, // movdqu xmm0, [rdi]
+            0x66, 0x0f, 0x38, 0x00, 0x06, // pshufb xmm0, [rsi]
+            0x66, 0x0f, 0xef, 0x46, 0x10, // pxor xmm0, [rsi + 0x10]
+            0x66, 0x0f, 0x74, 0x46, 0x20, // pcmpeqb xmm0, [rsi + 0x20]
+            0x66, 0x0f, 0xd7, 0xc0, // pmovmskb eax, xmm0
+            0x3d, 0xff, 0xff, 0x00, 0x00, // cmp eax, 0xffff
+            0x0f, 0x94, 0xc0, // sete al
+            0x0f, 0xb6, 0xc0, // movzx eax, al
+            0xc3, // ret
+        ]);
+
+        let target = make_synthetic_target(
+            TargetFormatIsa::ElfX86_64,
+            0x40_1000,
+            code,
+            Some((rodata_va, rodata)),
+            Vec::new(),
+            HashMap::new(),
+        );
+        let sleigh_dir = default_sleigh_processors_dir();
+        let req = SolveTransformRequest {
+            slice_sha256: target.slice_sha256,
+            entry_va: 0x40_1000,
+            mode: SolveMode::Invert,
+            inputs: vec![SolveInputSpec::SymBuf {
+                arg_idx: 0,
+                len: 16,
+            }],
+            goal: SolveGoal::Auto,
+            max_steps: 100_000,
+            timeout_ms: 5_000,
+        };
+        let res = solve_transform(&target, &sleigh_dir, &req);
+        assert!(res.validate().is_ok(), "pshufb validate: {res:?}");
+        assert!(res.answers(&req), "pshufb answers");
+        assert_eq!(res.status, SolveStatus::Sat, "pshufb status: {res:?}");
+        assert!(res.verified_forward);
+        assert_eq!(res.solutions[0].bytes.as_slice(), &expected_plain);
+    }
+
+    #[test]
+    fn x86_64_symbolic_sse_simd_ops_match_concrete_execution() {
+        use lyse_proto::caps::TargetFormatIsa;
+
+        // Exercise symbolic lowering for: psllw, psraw, pshufb (symbolic control mask!),
+        // pmovzxbw, pmovsxbw, pmulld, pmuldq, pmulhw, pmulhuw, packsswb, packssdw, packusdw,
+        // pblendw, pblendvb — and assert symbolic evaluation matches `crypto_isa` bit-for-bit.
+        // Inputs:
+        //   arg0 (`rdi`): 16-byte symbolic buffer `a`
+        //   arg1 (`rsi`): 16-byte symbolic buffer `b`
+        //   arg2 (`rdx`): 16-byte symbolic buffer `mask` (also used for `pblendvb` via `xmm0`)
+        // Writes result back to `[rdi]`.
+        let sleigh_dir = default_sleigh_processors_dir();
+        let sample_a: [u8; 16] = [
+            0x81, 0x00, 0xfe, 0x02, 0xff, 0x01, 0x80, 0x7f, 0x12, 0x34, 0xab, 0xcd, 0xef, 0x05,
+            0x7e, 0x82,
+        ];
+        let sample_b: [u8; 16] = [
+            0x0f, 0x80, 0x13, 0x00, 0xff, 0x07, 0x08, 0x7f, 0x03, 0x00, 0x00, 0x00, 0xfe, 0xff,
+            0xff, 0xff,
+        ];
+        let sample_m: [u8; 16] = [
+            0x80, 0x00, 0xff, 0x7f, 0x00, 0x80, 0x00, 0x00, 0x81, 0x01, 0x80, 0x7e, 0x00, 0x00,
+            0xff, 0x80,
+        ];
+        let a_u128 = u128::from_le_bytes(sample_a);
+        let b_u128 = u128::from_le_bytes(sample_b);
+        let m_u128 = u128::from_le_bytes(sample_m);
+
+        let cases: &[(&str, Vec<u8>, u128)] = &[
+            (
+                "psllw_imm",
+                vec![0x66, 0x0f, 0x71, 0xf1, 0x03], // psllw xmm1, 3
+                crypto_isa::x86_psllw_128(a_u128, 3),
+            ),
+            (
+                "psllw_sym_cnt",
+                vec![0x66, 0x0f, 0xf1, 0xca], // psllw xmm1, xmm2 (count >= 16 -> 0)
+                crypto_isa::x86_psllw_128(a_u128, b_u128 as u64),
+            ),
+            (
+                "psraw_imm",
+                vec![0x66, 0x0f, 0x71, 0xe1, 0x05], // psraw xmm1, 5
+                crypto_isa::x86_psraw_128(a_u128, 5),
+            ),
+            (
+                "psraw_sym_cnt",
+                vec![0x66, 0x0f, 0xe1, 0xca], // psraw xmm1, xmm2 (count >= 15 -> sign fill)
+                crypto_isa::x86_psraw_128(a_u128, b_u128 as u64),
+            ),
+            (
+                "pshufb_sym_ctrl",
+                vec![0x66, 0x0f, 0x38, 0x00, 0xca], // pshufb xmm1, xmm2
+                u128::from_le_bytes(crypto_isa::x86_pshufb_128(sample_a, sample_b)),
+            ),
+            (
+                "pmovzxbw",
+                vec![0x66, 0x0f, 0x38, 0x30, 0xca], // pmovzxbw xmm1, xmm2
+                crypto_isa::x86_pmovzxbw(b_u128 as u64),
+            ),
+            (
+                "pmovsxbw",
+                vec![0x66, 0x0f, 0x38, 0x20, 0xca], // pmovsxbw xmm1, xmm2
+                crypto_isa::x86_pmovsxbw(b_u128 as u64),
+            ),
+            (
+                "pmovzxbd",
+                vec![0x66, 0x0f, 0x38, 0x31, 0xca], // pmovzxbd xmm1, xmm2
+                crypto_isa::x86_pmovzxbd(b_u128 as u32),
+            ),
+            (
+                "pmovsxbd",
+                vec![0x66, 0x0f, 0x38, 0x21, 0xca], // pmovsxbd xmm1, xmm2
+                crypto_isa::x86_pmovsxbd(b_u128 as u32),
+            ),
+            (
+                "pmovzxbq",
+                vec![0x66, 0x0f, 0x38, 0x32, 0xca], // pmovzxbq xmm1, xmm2
+                crypto_isa::x86_pmovzxbq(b_u128 as u16),
+            ),
+            (
+                "pmovsxbq",
+                vec![0x66, 0x0f, 0x38, 0x22, 0xca], // pmovsxbq xmm1, xmm2
+                crypto_isa::x86_pmovsxbq(b_u128 as u16),
+            ),
+            (
+                "pmovzxwd",
+                vec![0x66, 0x0f, 0x38, 0x33, 0xca], // pmovzxwd xmm1, xmm2
+                crypto_isa::x86_pmovzxwd(b_u128 as u64),
+            ),
+            (
+                "pmovsxwd",
+                vec![0x66, 0x0f, 0x38, 0x23, 0xca], // pmovsxwd xmm1, xmm2
+                crypto_isa::x86_pmovsxwd(b_u128 as u64),
+            ),
+            (
+                "pmovzxwq",
+                vec![0x66, 0x0f, 0x38, 0x34, 0xca], // pmovzxwq xmm1, xmm2
+                crypto_isa::x86_pmovzxwq(b_u128 as u32),
+            ),
+            (
+                "pmovsxwq",
+                vec![0x66, 0x0f, 0x38, 0x24, 0xca], // pmovsxwq xmm1, xmm2
+                crypto_isa::x86_pmovsxwq(b_u128 as u32),
+            ),
+            (
+                "pmovzxdq",
+                vec![0x66, 0x0f, 0x38, 0x35, 0xca], // pmovzxdq xmm1, xmm2
+                crypto_isa::x86_pmovzxdq(b_u128 as u64),
+            ),
+            (
+                "pmovsxdq",
+                vec![0x66, 0x0f, 0x38, 0x25, 0xca], // pmovsxdq xmm1, xmm2
+                crypto_isa::x86_pmovsxdq(b_u128 as u64),
+            ),
+            (
+                "pmulld",
+                vec![0x66, 0x0f, 0x38, 0x40, 0xca], // pmulld xmm1, xmm2
+                crypto_isa::x86_pmulld(a_u128, b_u128),
+            ),
+            (
+                "pmuldq",
+                vec![0x66, 0x0f, 0x38, 0x28, 0xca], // pmuldq xmm1, xmm2
+                crypto_isa::x86_pmuldq(a_u128, b_u128),
+            ),
+            (
+                "pmulhw",
+                vec![0x66, 0x0f, 0xe5, 0xca], // pmulhw xmm1, xmm2
+                crypto_isa::x86_pmulhw_128(a_u128, b_u128),
+            ),
+            (
+                "pmulhuw",
+                vec![0x66, 0x0f, 0xe4, 0xca], // pmulhuw xmm1, xmm2
+                crypto_isa::x86_pmulhuw_128(a_u128, b_u128),
+            ),
+            (
+                "packsswb",
+                vec![0x66, 0x0f, 0x63, 0xca], // packsswb xmm1, xmm2
+                crypto_isa::x86_packsswb_128(a_u128, b_u128),
+            ),
+            (
+                "packssdw",
+                vec![0x66, 0x0f, 0x6b, 0xca], // packssdw xmm1, xmm2
+                crypto_isa::x86_packssdw_128(a_u128, b_u128),
+            ),
+            (
+                "packusdw",
+                vec![0x66, 0x0f, 0x38, 0x2b, 0xca], // packusdw xmm1, xmm2
+                crypto_isa::x86_packusdw(a_u128, b_u128),
+            ),
+            (
+                "pblendw",
+                vec![0x66, 0x0f, 0x3a, 0x0e, 0xca, 0xa5], // pblendw xmm1, xmm2, 0xa5
+                crypto_isa::x86_pblendw(a_u128, b_u128, 0xa5),
+            ),
+            (
+                "pblendvb",
+                vec![0x66, 0x0f, 0x38, 0x10, 0xca], // pblendvb xmm1, xmm2 (<xmm0>)
+                crypto_isa::x86_pblendvb(a_u128, b_u128, m_u128),
+            ),
+        ];
+
+        let mut all_sym = Vec::with_capacity(48);
+        all_sym.extend_from_slice(&sample_a);
+        all_sym.extend_from_slice(&sample_b);
+        all_sym.extend_from_slice(&sample_m);
+
+        for (label, op_bytes, expected) in cases {
+            let mut code = Vec::new();
+            code.extend_from_slice(&[
+                0xf3, 0x0f, 0x6f, 0x0f, // movdqu xmm1, [rdi]
+                0xf3, 0x0f, 0x6f, 0x16, // movdqu xmm2, [rsi]
+                0xf3, 0x0f, 0x6f, 0x02, // movdqu xmm0, [rdx]
+            ]);
+            code.extend_from_slice(op_bytes);
+            code.extend_from_slice(&[
+                0xf3, 0x0f, 0x7f, 0x0f, // movdqu [rdi], xmm1
+                0xc3, // ret
+            ]);
+            let target = make_synthetic_target(
+                TargetFormatIsa::ElfX86_64,
+                0x40_1000,
+                code,
+                None,
+                Vec::new(),
+                HashMap::new(),
+            );
+            let req = SolveTransformRequest {
+                slice_sha256: target.slice_sha256,
+                entry_va: 0x40_1000,
+                mode: SolveMode::Summary,
+                inputs: vec![
+                    SolveInputSpec::SymBuf {
+                        arg_idx: 0,
+                        len: 16,
+                    },
+                    SolveInputSpec::SymBuf {
+                        arg_idx: 1,
+                        len: 16,
+                    },
+                    SolveInputSpec::SymBuf {
+                        arg_idx: 2,
+                        len: 16,
+                    },
+                ],
+                goal: SolveGoal::OutBufEq {
+                    arg_idx: 0,
+                    bytes: expected.to_le_bytes().to_vec(),
+                },
+                max_steps: 50_000,
+                timeout_ms: 5_000,
+            };
+
+            let abi_kind = target.abi_kind().unwrap();
+            let mut vm = acquire_lifter_vm(&target, &sleigh_dir, abi_kind).unwrap();
+            let abi_regs = AbiRegs::resolve(&vm.cpu, abi_kind).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut sym_vm = SymVm::new(
+                &target,
+                &mut vm,
+                abi_kind,
+                abi_regs.clone(),
+                &req,
+                50_000,
+                deadline,
+            );
+            let exec_out = sym_vm
+                .run()
+                .unwrap_or_else(|e| panic!("symbolic run failed for {label}: {e:?}"));
+            let out_bytes = &exec_out.final_buf_bytes[&0];
+            let mut memo = HashMap::new();
+            let overrides = HashMap::new();
+            let mut got = [0u8; 16];
+            for i in 0..16 {
+                got[i] = sym_vm
+                    .arena
+                    .eval_concrete(out_bytes[i], &all_sym, &overrides, &mut memo)
+                    .unwrap_or_else(|| panic!("eval_concrete failed for {label} byte {i}"))
+                    as u8;
+            }
+            drop(sym_vm);
+            assert_eq!(
+                u128::from_le_bytes(got),
+                *expected,
+                "symbolic mismatch for {label}"
+            );
+
+            // Concrete forward verification agrees with symbolic output.
+            let sols = vec![
+                SolvedArg {
+                    arg_idx: 0,
+                    bytes: sample_a.to_vec(),
+                },
+                SolvedArg {
+                    arg_idx: 1,
+                    bytes: sample_b.to_vec(),
+                },
+                SolvedArg {
+                    arg_idx: 2,
+                    bytes: sample_m.to_vec(),
+                },
+            ];
+            let verified = verify_forward(
+                &mut vm,
+                &abi_regs,
+                abi_kind,
+                &req,
+                &sols,
+                None,
+                None,
+                HashMap::new(),
+                deadline,
+            );
+            release_lifter_vm(vm, &sleigh_dir, abi_kind, true);
+            assert!(verified, "concrete verify_forward failed for {label}");
         }
     }
 }

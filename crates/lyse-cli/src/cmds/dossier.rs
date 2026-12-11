@@ -367,14 +367,7 @@ fn run_fn_dossier(
         v
     };
     rodata_block.extend(bind_line);
-    let indexed_algo = has_specific_indexed_algo(&snap, va);
-    rodata_block.extend(solve_hint_line(
-        va,
-        &root_ctx,
-        &root_sem,
-        indexed_algo,
-        &rodata_block,
-    ));
+    rodata_block.extend(solve_hint(va, root_ctx.flags, &rodata_block));
 
     let footer = snap.manifest.format_footer();
     if !sections.is_empty() {
@@ -612,54 +605,36 @@ fn closure_bind_line(
     resolver.compact_bind_line_previewing(snap, &refs, &vas, previewed)
 }
 
-/// `.rodata` tags of crypto, CRC, and substitution tables (`// rodata` previews and the
-/// `// bind:` line).
-const SOLVE_TABLE_TAGS: [&str; 4] = ["sbox-256", "gf2-crc-table", "crc32-table", "crc32c-table"];
+/// `.rodata` tags of invertible byte-substitution tables (`// rodata` previews and the
+/// `// bind:` line). Hash, CRC, and stream-cipher constants (`sha256-k`, `crc32-table`,
+/// `chacha-const`, ...) and the non-bijective `des-sbox` are deliberately absent: those
+/// functions are rarely solvable for an input, and the hint distracted `locate`,
+/// `classify`, and `hostile` tasks into running `solve`.
+const SOLVE_TABLE_TAGS: [&str; 4] = [
+    "sbox-256,bijective",
+    "sbox-256,involution",
+    "aes-sbox",
+    "aes-inv-sbox",
+];
 
-/// `fn.flags` bits that mark a transform worth solving.
-const SOLVE_FN_FLAGS: u32 =
-    lyse_proto::FN_FLAG_BITMIX | lyse_proto::FN_FLAG_CRYPTO_CONST | lyse_proto::FN_FLAG_CRYPTO_ISA;
-
-/// True when `fn_algo` records at least one specific (non-generic) algorithm tag for `va`.
-pub(crate) fn has_specific_indexed_algo(snap: &WorkspaceSnapshot, va: u64) -> bool {
-    snap.load_fn_algo_tags(va)
-        .iter()
-        .any(|t| !crate::db::is_generic_algo(t.tag))
-}
-
-/// One `// solve:` line naming `lyse solve` for a function with crypto, table, or
-/// transform indicators: a crypto table tag in `tail` (its `## rodata`, `// rodata`, and
-/// `// bind:` lines), a `.rodata` object of at least 16 bytes bound there, a bit-mixing
-/// or crypto `fn.flags` bit, or `has_algo` (a specific `algo=` or indexed `fn_algo` hit).
-/// The suggested symbolic buffer is a 16- or 32-byte bound object's size (a block or
-/// compare target), else 16.
-pub(crate) fn solve_hint(va: u64, flags: u32, has_algo: bool, tail: &[String]) -> Option<String> {
+/// One `// solve:` line naming `lyse solve` for a function that looks like an invertible
+/// cipher: a bijective substitution table tagged in `tail` (its `## rodata`, `// rodata`,
+/// and `// bind:` lines) or hardware AES instructions (`FN_FLAG_CRYPTO_ISA`). Bit mixing,
+/// crypto constants, hash `algo=` hits, and untagged `.rodata` blobs never count. The
+/// suggested symbolic buffer is a 16- or 32-byte bound object's size (a block or compare
+/// target), else 16.
+fn solve_hint(va: u64, flags: u32, tail: &[String]) -> Option<String> {
     let tagged = tail
         .iter()
         .any(|l| SOLVE_TABLE_TAGS.iter().any(|t| l.contains(t)));
-    let table = printed_bind_ranges(tail)
-        .iter()
-        .any(|&(lo, hi)| hi - lo >= 16);
-    let flagged = flags & SOLVE_FN_FLAGS != 0;
-    if !(tagged || table || flagged || has_algo) {
+    let crypto_isa = flags & lyse_proto::FN_FLAG_CRYPTO_ISA != 0;
+    if !(tagged || crypto_isa) {
         return None;
     }
     let len = crate::cmds::solve::block_object(tail, &[16, 32]).map_or(16, |(_, len)| len);
     Some(format!(
         "// solve: lyse solve 0x{va:x} --summary | lyse solve 0x{va:x} --in buf0:{len} --ascii"
     ))
-}
-
-/// Dossier wrapper around [`solve_hint`] combining `sem.algos` and indexed `fn_algo` hits.
-fn solve_hint_line(
-    va: u64,
-    ctx: &FnContext,
-    sem: &FnSemantics,
-    indexed_algo: bool,
-    tail: &[String],
-) -> Option<String> {
-    let has_algo = sem.algos.iter().any(|t| !t.is_generic()) || indexed_algo;
-    solve_hint(va, ctx.flags, has_algo, tail)
 }
 
 fn format_fn_header(ctx: &FnContext, sem: &FnSemantics) -> String {
@@ -1112,98 +1087,71 @@ mod tests {
         tail
     }
 
-    fn ctx(flags: u32) -> FnContext {
-        FnContext {
-            va: 0x401000,
-            size: 64,
-            n_blocks: None,
-            lib: false,
-            name: None,
-            sym: None,
-            fn_hash_short: None,
-            callers: Vec::new(),
-            callers_total: 0,
-            callees: Vec::new(),
-            callees_total: 0,
-            strs: Vec::new(),
-            strs_total: 0,
-            flags,
-            data_refs: Vec::new(),
-        }
+    fn hint(flags: u32, tail: &[&str]) -> Option<String> {
+        let tail: Vec<String> = tail.iter().map(|l| (*l).to_string()).collect();
+        solve_hint(0x401000, flags, &tail)
     }
 
-    fn sem(algos: Vec<semantics::AlgoTag>) -> FnSemantics {
-        FnSemantics {
-            va: 0x401000,
-            algos,
-            audits: Vec::new(),
-            apis: Vec::new(),
-            guard_count: 0,
-        }
-    }
+    const WANT16: &str =
+        "// solve: lyse solve 0x401000 --summary | lyse solve 0x401000 --in buf0:16 --ascii";
 
     #[test]
-    fn solve_hint_needs_a_crypto_table_or_transform_indicator() {
-        let plain = ctx(0);
-        let none = sem(Vec::new());
-        let hint = |c: &FnContext, s: &FnSemantics, idx: bool, tail: &[&str]| {
-            let tail: Vec<String> = tail.iter().map(|l| (*l).to_string()).collect();
-            solve_hint_line(0x401000, c, s, idx, &tail)
-        };
-        // Nothing crypto-like: no line.
-        assert_eq!(hint(&plain, &none, false, &[]), None);
+    fn solve_hint_fires_on_invertible_cipher_indicators() {
+        // Bijective substitution tables, in a `// bind:` line or a `// rodata` preview.
+        for tail in [
+            "// bind: --data 0x402020:256:u8 # 0x402020=sbox-256,bijective",
+            "// bind: --data 0x402020:256:u8 # 0x402020=sbox-256,involution",
+            "// bind: --data 0x404040:256:u8 # 0x404040=aes-sbox",
+            "// bind: --data 0x404040:256:u8 # 0x404040=aes-inv-sbox",
+            "// rodata 0x402020 (32B of 87B): 0d b4 [sbox-256,bijective] (rest: lyse mem 0x402020 256 --u8 | bind: --data 0x402020:256:u8)",
+            "// rodata 0x404040 (256B) [aes-sbox] u8[256] = {",
+        ] {
+            assert_eq!(hint(0, &[tail]).as_deref(), Some(WANT16), "{tail}");
+        }
+        // Hardware AES (AES-NI / ARMv8 AES) alone suffices.
         assert_eq!(
-            hint(&plain, &none, false, &["// bind: --data 0x402000:8:u64"]),
-            None,
-            "an 8-byte constant alone is not a table"
-        );
-        assert_eq!(
-            hint(
-                &plain,
-                &sem(vec![semantics::AlgoTag::JumpTable]),
-                false,
-                &[]
-            ),
-            None,
-            "generic algo tags do not count"
-        );
-        let want16 = Some(
-            "// solve: lyse solve 0x401000 --summary | lyse solve 0x401000 --in buf0:16 --ascii"
-                .to_string(),
-        );
-        // A tagged table: buffer size defaults to 16.
-        assert_eq!(
-            hint(
-                &plain,
-                &none,
-                false,
-                &["// bind: --data 0x402020:256:u8 # 0x402020=sbox-256,bijective"]
-            ),
-            want16
+            hint(lyse_proto::FN_FLAG_CRYPTO_ISA, &[]).as_deref(),
+            Some(WANT16)
         );
         // A 32-byte compare target sizes the buffer.
         assert_eq!(
             hint(
-                &plain,
-                &none,
-                false,
-                &["// bind: --data 0x402020:256:u8 --data 0x402000:32:u8 # 0x402000=hex:00"]
+                0,
+                &["// bind: --data 0x402020:256:u8 --data 0x402000:32:u8 # 0x402020=sbox-256,bijective 0x402000=hex:00"]
             ),
             Some(
                 "// solve: lyse solve 0x401000 --summary | lyse solve 0x401000 --in buf0:32 --ascii"
                     .to_string()
             )
         );
-        // Flags, specific algo tags, and indexed `fn_algo` hits each suffice.
-        assert_eq!(
-            hint(&ctx(lyse_proto::FN_FLAG_BITMIX), &none, false, &[]),
-            want16
-        );
-        assert_eq!(
-            hint(&plain, &sem(vec![semantics::AlgoTag::Tea]), false, &[]),
-            want16
-        );
-        assert_eq!(hint(&plain, &none, true, &[]), want16);
+    }
+
+    #[test]
+    fn solve_hint_ignores_hash_crc_mixing_and_plain_tables() {
+        assert_eq!(hint(0, &[]), None);
+        // Bit mixing and crypto constants are hashes as often as ciphers.
+        for flags in [
+            lyse_proto::FN_FLAG_BITMIX,
+            lyse_proto::FN_FLAG_CRYPTO_CONST,
+            lyse_proto::FN_FLAG_BITMIX | lyse_proto::FN_FLAG_CRYPTO_CONST,
+        ] {
+            assert_eq!(hint(flags, &[]), None, "{flags:#x}");
+        }
+        // Hash, CRC, stream-cipher, and non-bijective tables, and untagged blobs.
+        for tail in [
+            "// bind: --data 0x402000:8:u64",
+            "// bind: --data 0x402000:16:u8 --data 0x402020:256:u8 # 0x402000=hex:00",
+            "// rodata 0x402000 (16B): 00112233445566778899aabbccddeeff",
+            "// bind: --data 0x404000:1024:u32 # 0x404000=crc32-table",
+            "// bind: --data 0x404000:1024:u32 # 0x404000=crc32c-table",
+            "// bind: --data 0x404000:1024:u32 # 0x404000=gf2-crc-table",
+            "// bind: --data 0x404000:256:u32 # 0x404000=sha256-k",
+            "// bind: --data 0x404000:16:u8 # 0x404000=chacha-const",
+            "// bind: --data 0x404000:512:u8 # 0x404000=des-sbox",
+            "// bind: --data 0x404000:256:u8 # 0x404000=sbox-256",
+        ] {
+            assert_eq!(hint(0, &[tail]), None, "{tail}");
+        }
     }
 
     #[test]
@@ -1213,7 +1161,7 @@ mod tests {
             .map(|i| callee(0x401100 + i * 0x100, 100))
             .collect();
         let mut tail = rodata_tail(DOSSIER_RODATA_RESERVE.lines - 2);
-        let line = solve_hint_line(0x401000, &ctx(0), &sem(Vec::new()), false, &tail).unwrap();
+        let line = solve_hint(0x401000, 0, &tail).unwrap();
         tail.push(line.clone());
         let (_, text) = render_fn_dossier(&root, &sections, &tail);
         assert!(

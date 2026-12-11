@@ -6409,37 +6409,16 @@ fn test_v9_view_match_hex_hint_and_dat_bind_fallback() {
     assert!(binds[0].contains("--data 0x404080:"), "{v}");
     assert!(!binds[0].contains("0x404000"), "{v}");
     assert!(binds[0].len() <= 160, "{v}");
-    assert_eq!(
-        v.lines()
-            .filter(|l| l.starts_with("// solve: "))
-            .collect::<Vec<_>>(),
-        ["// solve: lyse solve 0x401000 --summary | lyse solve 0x401000 --in buf0:16 --ascii"],
-        "{v}"
-    );
+    // `view` never suggests `solve`, in any mode.
+    assert!(!v.contains("// solve:"), "{v}");
     assert_no_leak("view bind", &v);
-
-    // `--rodata` also passes its preview lines into `solve_hint`; `--no-ctx` and `--outline` omit it.
-    let vr = ok_stdout(
-        "view rodata solve",
-        &fx.run_ws(&["view", "0x401000", "--c", "--rodata"]),
-    );
-    assert_eq!(
-        vr.lines()
-            .filter(|l| l.starts_with("// solve: "))
-            .collect::<Vec<_>>(),
-        ["// solve: lyse solve 0x401000 --summary | lyse solve 0x401000 --in buf0:16 --ascii"],
-        "{vr}"
-    );
-    let v_no_ctx = ok_stdout(
-        "view no-ctx",
-        &fx.run_ws(&["view", "0x401000", "--c", "--no-ctx"]),
-    );
-    assert!(!v_no_ctx.contains("// solve:"), "{v_no_ctx}");
-    let v_outline = ok_stdout(
-        "view outline",
-        &fx.run_ws(&["view", "0x401000", "--c", "--outline"]),
-    );
-    assert!(!v_outline.contains("// solve:"), "{v_outline}");
+    for extra in ["--rodata", "--no-ctx", "--outline"] {
+        let vx = ok_stdout(
+            "view no solve",
+            &fx.run_ws(&["view", "0x401000", "--c", extra]),
+        );
+        assert!(!vx.contains("// solve:"), "{extra}: {vx}");
+    }
 
     // `dossier` on the caller: one closure-level `// bind:` line names the callee's table.
     let d = ok_stdout("dossier bind", &fx.run_ws(&["dossier", "0x402000"]));
@@ -6451,18 +6430,12 @@ fn test_v9_view_match_hex_hint_and_dat_bind_fallback() {
         d.lines().last().unwrap().starts_with("# lyse gen=42"),
         "{d}"
     );
-    // The bound `.rodata` table makes the caller worth solving: one `// solve:` line.
-    assert_eq!(
-        d.lines()
-            .filter(|l| l.starts_with("// solve: "))
-            .collect::<Vec<_>>(),
-        ["// solve: lyse solve 0x402000 --summary | lyse solve 0x402000 --in buf0:16 --ascii"],
-        "{d}"
-    );
+    // A plain (untagged) 128-byte `.rodata` blob is no cipher table: no `// solve:` line.
+    assert!(!d.contains("// solve:"), "{d}");
     assert_no_leak("dossier bind", &d);
     assert_out_cap("dossier bind", &d);
 
-    // Its 128-byte binding is no block size, so the hint keeps the default 16. Once the body also names `dat_404090`, 0x404080 binds as a 16-byte object, and
+    // Once the body also names `dat_404090`, 0x404080 binds as a 16-byte object, and
     // `lyse solve 0x401000` sizes its default symbolic buffer from it.
     write_fresh_c(
         &fx,
@@ -6492,6 +6465,65 @@ fn test_v9_view_match_hex_hint_and_dat_bind_fallback() {
         DaemonRequest::SolveTransform(r) => assert_eq!(r.sym_buf_len(0), Some(16)),
         other => panic!("expected SolveTransform, got {other:?}"),
     }
+}
+
+/// `// solve:` lines of one output.
+fn solve_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|l| l.starts_with("// solve: "))
+        .collect()
+}
+
+#[test]
+fn test_v11_solve_hint_only_in_dossier_and_only_for_invertible_ciphers() {
+    let fx = TestFixture::new("v11-solve-hint");
+    install_daemon_facts(&fx);
+    install_wave2_facts(&fx);
+    let want =
+        ["// solve: lyse solve 0x401000 --summary | lyse solve 0x401000 --in buf0:16 --ascii"];
+
+    // 0x401000 binds the `aes-sbox` table at 0x404040: `dossier` suggests `solve`, but
+    // `view` never does, with or without `--rodata`.
+    let d = ok_stdout("dossier aes-sbox", &fx.run_ws(&["dossier", "0x401000"]));
+    assert!(d.contains("0x404040=aes-sbox"), "{d}");
+    assert_eq!(solve_lines(&d), want, "{d}");
+    assert_out_cap("dossier aes-sbox", &d);
+    for extra in ["--ctx", "--rodata"] {
+        let v = ok_stdout(
+            "view aes-sbox",
+            &fx.run_ws(&["view", "0x401000", "--c", extra]),
+        );
+        assert!(v.contains("aes-sbox"), "{extra}: {v}");
+        assert!(!v.contains("// solve:"), "{extra}: {v}");
+    }
+
+    // Without the table, bit mixing, crypto constants, and hash `fn_algo` hits are not
+    // cipher indicators.
+    let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
+    c.execute_batch(SEM_TABLES_DDL).unwrap();
+    c.execute_batch(&format!(
+        "DELETE FROM xref WHERE to_va = 4210752;
+         UPDATE fn SET flags = {} WHERE entry_va = 4198400;
+         INSERT INTO fn_algo VALUES
+            (4198400, 'xxhash64', 5, 5), (4198400, 'crc32', 2, 3), (4198400, 'sha256', 1, 1);",
+        lyse_proto::FN_FLAG_BITMIX | lyse_proto::FN_FLAG_CRYPTO_CONST | lyse_proto::FN_FLAG_LOOP
+    ))
+    .unwrap();
+    let d = ok_stdout("dossier hash", &fx.run_ws(&["dossier", "0x401000"]));
+    assert!(!d.contains("aes-sbox"), "{d}");
+    assert!(!d.contains("// solve:"), "{d}");
+
+    // Hardware AES alone suffices.
+    c.execute(
+        "UPDATE fn SET flags = flags | ?1 WHERE entry_va = 4198400",
+        [lyse_proto::FN_FLAG_CRYPTO_ISA],
+    )
+    .unwrap();
+    drop(c);
+    let d = ok_stdout("dossier aes-isa", &fx.run_ws(&["dossier", "0x401000"]));
+    assert_eq!(solve_lines(&d), want, "{d}");
+    let v = ok_stdout("view aes-isa", &fx.run_ws(&["view", "0x401000", "--c"]));
+    assert!(!v.contains("// solve:"), "{v}");
 }
 
 // ---------------------------------------------------------------------------

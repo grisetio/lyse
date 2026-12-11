@@ -9,6 +9,9 @@
 //! - x86 / x86-64 carry-less multiply (`pclmulqdq`, `vpclmulqdq_vpclmulqdq`)
 //! - x86 / x86-64 SSE4.2 CRC32C (`crc32` 8/16/32/64-bit Castagnoli)
 //! - x86 / x86-64 SHA-NI (`sha256rnds2_sha`, `sha256msg1_sha`, `sha256msg2_sha`)
+//! - x86 / x86-64 SSE2/SSSE3/SSE4.1 integer SIMD (`psllw`, `psraw`, `pshufb`,
+//!   `pmovzx{bw,bd,bq,wd,wq,dq}`, `pmovsx{bw,bd,bq,wd,wq,dq}`, `pmulld`, `pmuldq`,
+//!   `pmulhw`, `pmulhuw`, `packsswb`, `packssdw`, `packusdw`, `pblendw`, `pblendvb`)
 //! - AArch64-only Crypto AES (`NEON_aese`, `NEON_aesd`, `NEON_aesmc`, `NEON_aesimc`)
 //! - AArch64-only Polynomial multiply (`NEON_pmull`, `NEON_pmull2`)
 //! - AArch64-only CRC32 & CRC32C (`crc32b`, `crc32h`, `crc32w`, `crc32x`)
@@ -632,6 +635,556 @@ pub const fn arm_sha256su1(tw0_3: [u32; 4], w8_11: [u32; 4], w12_15: [u32; 4]) -
 }
 
 // ---------------------------------------------------------------------------
+// x86 SSE2 / SSSE3 / SSE4.1 integer SIMD primitives
+// ---------------------------------------------------------------------------
+
+/// x86 MMX `PSLLW`: 4 packed 16-bit logical left shifts; count >= 16 yields 0.
+pub const fn x86_psllw_64(src: u64, count: u64) -> u64 {
+    if count >= 16 {
+        return 0;
+    }
+    let sh = count as u32;
+    let b = src.to_le_bytes();
+    let mut out = [0u8; 8];
+    let mut i = 0;
+    while i < 4 {
+        let w = u16::from_le_bytes([b[2 * i], b[2 * i + 1]]) << sh;
+        let wb = w.to_le_bytes();
+        out[2 * i] = wb[0];
+        out[2 * i + 1] = wb[1];
+        i += 1;
+    }
+    u64::from_le_bytes(out)
+}
+
+/// x86 SSE2 `PSLLW`: 8 packed 16-bit logical left shifts; count >= 16 yields 0.
+pub const fn x86_psllw_128(src: u128, count: u64) -> u128 {
+    if count >= 16 {
+        return 0;
+    }
+    let sh = count as u32;
+    let b = src.to_le_bytes();
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 8 {
+        let w = u16::from_le_bytes([b[2 * i], b[2 * i + 1]]) << sh;
+        let wb = w.to_le_bytes();
+        out[2 * i] = wb[0];
+        out[2 * i + 1] = wb[1];
+        i += 1;
+    }
+    u128::from_le_bytes(out)
+}
+
+/// x86 MMX `PSRAW`: 4 packed 16-bit arithmetic right shifts; count >= 15 saturates to sign fill.
+pub const fn x86_psraw_64(src: u64, count: u64) -> u64 {
+    let sh = if count > 15 { 15 } else { count as u32 };
+    let b = src.to_le_bytes();
+    let mut out = [0u8; 8];
+    let mut i = 0;
+    while i < 4 {
+        let w = ((u16::from_le_bytes([b[2 * i], b[2 * i + 1]]) as i16) >> sh) as u16;
+        let wb = w.to_le_bytes();
+        out[2 * i] = wb[0];
+        out[2 * i + 1] = wb[1];
+        i += 1;
+    }
+    u64::from_le_bytes(out)
+}
+
+/// x86 SSE2 `PSRAW`: 8 packed 16-bit arithmetic right shifts; count >= 15 saturates to sign fill.
+pub const fn x86_psraw_128(src: u128, count: u64) -> u128 {
+    let sh = if count > 15 { 15 } else { count as u32 };
+    let b = src.to_le_bytes();
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 8 {
+        let w = ((u16::from_le_bytes([b[2 * i], b[2 * i + 1]]) as i16) >> sh) as u16;
+        let wb = w.to_le_bytes();
+        out[2 * i] = wb[0];
+        out[2 * i + 1] = wb[1];
+        i += 1;
+    }
+    u128::from_le_bytes(out)
+}
+
+/// x86 SSSE3 MMX `PSHUFB`: 8-byte shuffle (`ctrl & 7`, bit 7 set -> 0).
+pub const fn x86_pshufb_64(src: [u8; 8], ctrl: [u8; 8]) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    let mut i = 0;
+    while i < 8 {
+        let c = ctrl[i];
+        out[i] = if (c & 0x80) != 0 {
+            0
+        } else {
+            src[(c & 0x07) as usize]
+        };
+        i += 1;
+    }
+    out
+}
+
+/// x86 SSSE3 XMM `PSHUFB`: 16-byte shuffle (`ctrl & 15`, bit 7 set -> 0).
+pub const fn x86_pshufb_128(src: [u8; 16], ctrl: [u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        let c = ctrl[i];
+        out[i] = if (c & 0x80) != 0 {
+            0
+        } else {
+            src[(c & 0x0f) as usize]
+        };
+        i += 1;
+    }
+    out
+}
+
+/// x86 SSE4.1 `PMOVZXBW`: zero-extend 8 packed 8-bit lanes to 16-bit lanes.
+pub const fn x86_pmovzxbw(src_lo64: u64) -> u128 {
+    let b = src_lo64.to_le_bytes();
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 8 {
+        out[2 * i] = b[i];
+        out[2 * i + 1] = 0;
+        i += 1;
+    }
+    u128::from_le_bytes(out)
+}
+
+/// x86 SSE4.1 `PMOVZXBD`: zero-extend 4 packed 8-bit lanes to 32-bit lanes.
+pub const fn x86_pmovzxbd(src_lo32: u32) -> u128 {
+    let b = src_lo32.to_le_bytes();
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 4 {
+        out[4 * i] = b[i];
+        i += 1;
+    }
+    u128::from_le_bytes(out)
+}
+
+/// x86 SSE4.1 `PMOVZXBQ`: zero-extend 2 packed 8-bit lanes to 64-bit lanes.
+pub const fn x86_pmovzxbq(src_lo16: u16) -> u128 {
+    let b = src_lo16.to_le_bytes();
+    let mut out = [0u8; 16];
+    out[0] = b[0];
+    out[8] = b[1];
+    u128::from_le_bytes(out)
+}
+
+/// x86 SSE4.1 `PMOVZXWD`: zero-extend 4 packed 16-bit lanes to 32-bit lanes.
+pub const fn x86_pmovzxwd(src_lo64: u64) -> u128 {
+    let b = src_lo64.to_le_bytes();
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 4 {
+        out[4 * i] = b[2 * i];
+        out[4 * i + 1] = b[2 * i + 1];
+        i += 1;
+    }
+    u128::from_le_bytes(out)
+}
+
+/// x86 SSE4.1 `PMOVZXWQ`: zero-extend 2 packed 16-bit lanes to 64-bit lanes.
+pub const fn x86_pmovzxwq(src_lo32: u32) -> u128 {
+    let b = src_lo32.to_le_bytes();
+    let mut out = [0u8; 16];
+    out[0] = b[0];
+    out[1] = b[1];
+    out[8] = b[2];
+    out[9] = b[3];
+    u128::from_le_bytes(out)
+}
+
+/// x86 SSE4.1 `PMOVZXDQ`: zero-extend 2 packed 32-bit lanes to 64-bit lanes.
+pub const fn x86_pmovzxdq(src_lo64: u64) -> u128 {
+    let b = src_lo64.to_le_bytes();
+    let mut out = [0u8; 16];
+    out[0] = b[0];
+    out[1] = b[1];
+    out[2] = b[2];
+    out[3] = b[3];
+    out[8] = b[4];
+    out[9] = b[5];
+    out[10] = b[6];
+    out[11] = b[7];
+    u128::from_le_bytes(out)
+}
+
+/// x86 SSE4.1 `PMOVSXBW`: sign-extend 8 packed 8-bit lanes to 16-bit lanes.
+pub const fn x86_pmovsxbw(src_lo64: u64) -> u128 {
+    let b = src_lo64.to_le_bytes();
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 8 {
+        let w = ((b[i] as i8) as i16).to_le_bytes();
+        out[2 * i] = w[0];
+        out[2 * i + 1] = w[1];
+        i += 1;
+    }
+    u128::from_le_bytes(out)
+}
+
+/// x86 SSE4.1 `PMOVSXBD`: sign-extend 4 packed 8-bit lanes to 32-bit lanes.
+pub const fn x86_pmovsxbd(src_lo32: u32) -> u128 {
+    let b = src_lo32.to_le_bytes();
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 4 {
+        let d = ((b[i] as i8) as i32).to_le_bytes();
+        out[4 * i] = d[0];
+        out[4 * i + 1] = d[1];
+        out[4 * i + 2] = d[2];
+        out[4 * i + 3] = d[3];
+        i += 1;
+    }
+    u128::from_le_bytes(out)
+}
+
+/// x86 SSE4.1 `PMOVSXBQ`: sign-extend 2 packed 8-bit lanes to 64-bit lanes.
+pub const fn x86_pmovsxbq(src_lo16: u16) -> u128 {
+    let b = src_lo16.to_le_bytes();
+    let q0 = ((b[0] as i8) as i64).to_le_bytes();
+    let q1 = ((b[1] as i8) as i64).to_le_bytes();
+    u128::from_le_bytes([
+        q0[0], q0[1], q0[2], q0[3], q0[4], q0[5], q0[6], q0[7], q1[0], q1[1], q1[2], q1[3], q1[4],
+        q1[5], q1[6], q1[7],
+    ])
+}
+
+/// x86 SSE4.1 `PMOVSXWD`: sign-extend 4 packed 16-bit lanes to 32-bit lanes.
+pub const fn x86_pmovsxwd(src_lo64: u64) -> u128 {
+    let b = src_lo64.to_le_bytes();
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 4 {
+        let w = i16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
+        let d = (w as i32).to_le_bytes();
+        out[4 * i] = d[0];
+        out[4 * i + 1] = d[1];
+        out[4 * i + 2] = d[2];
+        out[4 * i + 3] = d[3];
+        i += 1;
+    }
+    u128::from_le_bytes(out)
+}
+
+/// x86 SSE4.1 `PMOVSXWQ`: sign-extend 2 packed 16-bit lanes to 64-bit lanes.
+pub const fn x86_pmovsxwq(src_lo32: u32) -> u128 {
+    let b = src_lo32.to_le_bytes();
+    let q0 = (i16::from_le_bytes([b[0], b[1]]) as i64).to_le_bytes();
+    let q1 = (i16::from_le_bytes([b[2], b[3]]) as i64).to_le_bytes();
+    u128::from_le_bytes([
+        q0[0], q0[1], q0[2], q0[3], q0[4], q0[5], q0[6], q0[7], q1[0], q1[1], q1[2], q1[3], q1[4],
+        q1[5], q1[6], q1[7],
+    ])
+}
+
+/// x86 SSE4.1 `PMOVSXDQ`: sign-extend 2 packed 32-bit lanes to 64-bit lanes.
+pub const fn x86_pmovsxdq(src_lo64: u64) -> u128 {
+    let b = src_lo64.to_le_bytes();
+    let q0 = (i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64).to_le_bytes();
+    let q1 = (i32::from_le_bytes([b[4], b[5], b[6], b[7]]) as i64).to_le_bytes();
+    u128::from_le_bytes([
+        q0[0], q0[1], q0[2], q0[3], q0[4], q0[5], q0[6], q0[7], q1[0], q1[1], q1[2], q1[3], q1[4],
+        q1[5], q1[6], q1[7],
+    ])
+}
+
+/// x86 SSE4.1 `PMULLD`: 4 packed 32-bit low multiplies.
+pub const fn x86_pmulld(a: u128, b: u128) -> u128 {
+    let ab = a.to_le_bytes();
+    let bb = b.to_le_bytes();
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 4 {
+        let la = u32::from_le_bytes([ab[4 * i], ab[4 * i + 1], ab[4 * i + 2], ab[4 * i + 3]]);
+        let lb = u32::from_le_bytes([bb[4 * i], bb[4 * i + 1], bb[4 * i + 2], bb[4 * i + 3]]);
+        let p = la.wrapping_mul(lb).to_le_bytes();
+        out[4 * i] = p[0];
+        out[4 * i + 1] = p[1];
+        out[4 * i + 2] = p[2];
+        out[4 * i + 3] = p[3];
+        i += 1;
+    }
+    u128::from_le_bytes(out)
+}
+
+/// x86 SSE4.1 `PMULDQ`: signed 32x32->64 multiply on even dwords (lanes 0 and 2).
+pub const fn x86_pmuldq(a: u128, b: u128) -> u128 {
+    let ab = a.to_le_bytes();
+    let bb = b.to_le_bytes();
+    let a0 = i32::from_le_bytes([ab[0], ab[1], ab[2], ab[3]]) as i64;
+    let b0 = i32::from_le_bytes([bb[0], bb[1], bb[2], bb[3]]) as i64;
+    let a2 = i32::from_le_bytes([ab[8], ab[9], ab[10], ab[11]]) as i64;
+    let b2 = i32::from_le_bytes([bb[8], bb[9], bb[10], bb[11]]) as i64;
+    let p0 = a0.wrapping_mul(b0).to_le_bytes();
+    let p1 = a2.wrapping_mul(b2).to_le_bytes();
+    u128::from_le_bytes([
+        p0[0], p0[1], p0[2], p0[3], p0[4], p0[5], p0[6], p0[7], p1[0], p1[1], p1[2], p1[3], p1[4],
+        p1[5], p1[6], p1[7],
+    ])
+}
+
+/// x86 MMX `PMULHW`: 4 packed signed 16-bit high multiplies.
+pub const fn x86_pmulhw_64(a: u64, b: u64) -> u64 {
+    let ab = a.to_le_bytes();
+    let bb = b.to_le_bytes();
+    let mut out = [0u8; 8];
+    let mut i = 0;
+    while i < 4 {
+        let la = i16::from_le_bytes([ab[2 * i], ab[2 * i + 1]]) as i32;
+        let lb = i16::from_le_bytes([bb[2 * i], bb[2 * i + 1]]) as i32;
+        let hi = ((la * lb) >> 16) as u16;
+        let wb = hi.to_le_bytes();
+        out[2 * i] = wb[0];
+        out[2 * i + 1] = wb[1];
+        i += 1;
+    }
+    u64::from_le_bytes(out)
+}
+
+/// x86 SSE2 `PMULHW`: 8 packed signed 16-bit high multiplies.
+pub const fn x86_pmulhw_128(a: u128, b: u128) -> u128 {
+    let ab = a.to_le_bytes();
+    let bb = b.to_le_bytes();
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 8 {
+        let la = i16::from_le_bytes([ab[2 * i], ab[2 * i + 1]]) as i32;
+        let lb = i16::from_le_bytes([bb[2 * i], bb[2 * i + 1]]) as i32;
+        let hi = ((la * lb) >> 16) as u16;
+        let wb = hi.to_le_bytes();
+        out[2 * i] = wb[0];
+        out[2 * i + 1] = wb[1];
+        i += 1;
+    }
+    u128::from_le_bytes(out)
+}
+
+/// x86 MMX `PMULHUW`: 4 packed unsigned 16-bit high multiplies.
+pub const fn x86_pmulhuw_64(a: u64, b: u64) -> u64 {
+    let ab = a.to_le_bytes();
+    let bb = b.to_le_bytes();
+    let mut out = [0u8; 8];
+    let mut i = 0;
+    while i < 4 {
+        let la = u16::from_le_bytes([ab[2 * i], ab[2 * i + 1]]) as u32;
+        let lb = u16::from_le_bytes([bb[2 * i], bb[2 * i + 1]]) as u32;
+        let hi = ((la * lb) >> 16) as u16;
+        let wb = hi.to_le_bytes();
+        out[2 * i] = wb[0];
+        out[2 * i + 1] = wb[1];
+        i += 1;
+    }
+    u64::from_le_bytes(out)
+}
+
+/// x86 SSE2 `PMULHUW`: 8 packed unsigned 16-bit high multiplies.
+pub const fn x86_pmulhuw_128(a: u128, b: u128) -> u128 {
+    let ab = a.to_le_bytes();
+    let bb = b.to_le_bytes();
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 8 {
+        let la = u16::from_le_bytes([ab[2 * i], ab[2 * i + 1]]) as u32;
+        let lb = u16::from_le_bytes([bb[2 * i], bb[2 * i + 1]]) as u32;
+        let hi = ((la * lb) >> 16) as u16;
+        let wb = hi.to_le_bytes();
+        out[2 * i] = wb[0];
+        out[2 * i + 1] = wb[1];
+        i += 1;
+    }
+    u128::from_le_bytes(out)
+}
+
+#[inline]
+const fn sat_i16_to_i8(v: i16) -> u8 {
+    if v < -128 {
+        (-128i8) as u8
+    } else if v > 127 {
+        127u8
+    } else {
+        (v as i8) as u8
+    }
+}
+
+#[inline]
+const fn sat_i32_to_i16(v: i32) -> u16 {
+    if v < -32768 {
+        (-32768i16) as u16
+    } else if v > 32767 {
+        32767u16
+    } else {
+        (v as i16) as u16
+    }
+}
+
+#[inline]
+const fn sat_i32_to_u16(v: i32) -> u16 {
+    if v < 0 {
+        0
+    } else if v > 65535 {
+        65535
+    } else {
+        v as u16
+    }
+}
+
+/// x86 MMX `PACKSSWB`: pack 4+4 signed 16-bit lanes into 8 signed 8-bit lanes with saturation.
+pub const fn x86_packsswb_64(a: u64, b: u64) -> u64 {
+    let ab = a.to_le_bytes();
+    let bb = b.to_le_bytes();
+    let mut out = [0u8; 8];
+    let mut i = 0;
+    while i < 4 {
+        out[i] = sat_i16_to_i8(i16::from_le_bytes([ab[2 * i], ab[2 * i + 1]]));
+        out[4 + i] = sat_i16_to_i8(i16::from_le_bytes([bb[2 * i], bb[2 * i + 1]]));
+        i += 1;
+    }
+    u64::from_le_bytes(out)
+}
+
+/// x86 SSE2 `PACKSSWB`: pack 8+8 signed 16-bit lanes into 16 signed 8-bit lanes with saturation.
+pub const fn x86_packsswb_128(a: u128, b: u128) -> u128 {
+    let ab = a.to_le_bytes();
+    let bb = b.to_le_bytes();
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 8 {
+        out[i] = sat_i16_to_i8(i16::from_le_bytes([ab[2 * i], ab[2 * i + 1]]));
+        out[8 + i] = sat_i16_to_i8(i16::from_le_bytes([bb[2 * i], bb[2 * i + 1]]));
+        i += 1;
+    }
+    u128::from_le_bytes(out)
+}
+
+/// x86 MMX `PACKSSDW`: pack 2+2 signed 32-bit lanes into 4 signed 16-bit lanes with saturation.
+pub const fn x86_packssdw_64(a: u64, b: u64) -> u64 {
+    let ab = a.to_le_bytes();
+    let bb = b.to_le_bytes();
+    let mut out = [0u8; 8];
+    let mut i = 0;
+    while i < 2 {
+        let wa = sat_i32_to_i16(i32::from_le_bytes([
+            ab[4 * i],
+            ab[4 * i + 1],
+            ab[4 * i + 2],
+            ab[4 * i + 3],
+        ]))
+        .to_le_bytes();
+        let wb = sat_i32_to_i16(i32::from_le_bytes([
+            bb[4 * i],
+            bb[4 * i + 1],
+            bb[4 * i + 2],
+            bb[4 * i + 3],
+        ]))
+        .to_le_bytes();
+        out[2 * i] = wa[0];
+        out[2 * i + 1] = wa[1];
+        out[4 + 2 * i] = wb[0];
+        out[4 + 2 * i + 1] = wb[1];
+        i += 1;
+    }
+    u64::from_le_bytes(out)
+}
+
+/// x86 SSE2 `PACKSSDW`: pack 4+4 signed 32-bit lanes into 8 signed 16-bit lanes with saturation.
+pub const fn x86_packssdw_128(a: u128, b: u128) -> u128 {
+    let ab = a.to_le_bytes();
+    let bb = b.to_le_bytes();
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 4 {
+        let wa = sat_i32_to_i16(i32::from_le_bytes([
+            ab[4 * i],
+            ab[4 * i + 1],
+            ab[4 * i + 2],
+            ab[4 * i + 3],
+        ]))
+        .to_le_bytes();
+        let wb = sat_i32_to_i16(i32::from_le_bytes([
+            bb[4 * i],
+            bb[4 * i + 1],
+            bb[4 * i + 2],
+            bb[4 * i + 3],
+        ]))
+        .to_le_bytes();
+        out[2 * i] = wa[0];
+        out[2 * i + 1] = wa[1];
+        out[8 + 2 * i] = wb[0];
+        out[8 + 2 * i + 1] = wb[1];
+        i += 1;
+    }
+    u128::from_le_bytes(out)
+}
+
+/// x86 SSE4.1 `PACKUSDW`: pack 4+4 signed 32-bit lanes into 8 unsigned 16-bit lanes with saturation.
+pub const fn x86_packusdw(a: u128, b: u128) -> u128 {
+    let ab = a.to_le_bytes();
+    let bb = b.to_le_bytes();
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 4 {
+        let wa = sat_i32_to_u16(i32::from_le_bytes([
+            ab[4 * i],
+            ab[4 * i + 1],
+            ab[4 * i + 2],
+            ab[4 * i + 3],
+        ]))
+        .to_le_bytes();
+        let wb = sat_i32_to_u16(i32::from_le_bytes([
+            bb[4 * i],
+            bb[4 * i + 1],
+            bb[4 * i + 2],
+            bb[4 * i + 3],
+        ]))
+        .to_le_bytes();
+        out[2 * i] = wa[0];
+        out[2 * i + 1] = wa[1];
+        out[8 + 2 * i] = wb[0];
+        out[8 + 2 * i + 1] = wb[1];
+        i += 1;
+    }
+    u128::from_le_bytes(out)
+}
+
+/// x86 SSE4.1 `PBLENDW`: select 8 packed 16-bit words from `a` (bit=0) or `b` (bit=1) via `imm8`.
+pub const fn x86_pblendw(a: u128, b: u128, imm8: u8) -> u128 {
+    let ab = a.to_le_bytes();
+    let bb = b.to_le_bytes();
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 8 {
+        if ((imm8 >> i) & 1) != 0 {
+            out[2 * i] = bb[2 * i];
+            out[2 * i + 1] = bb[2 * i + 1];
+        } else {
+            out[2 * i] = ab[2 * i];
+            out[2 * i + 1] = ab[2 * i + 1];
+        }
+        i += 1;
+    }
+    u128::from_le_bytes(out)
+}
+
+/// x86 SSE4.1 `PBLENDVB`: select 16 packed bytes from `a` (mask MSB=0) or `b` (mask MSB=1).
+pub const fn x86_pblendvb(a: u128, b: u128, mask: u128) -> u128 {
+    let ab = a.to_le_bytes();
+    let bb = b.to_le_bytes();
+    let mb = mask.to_le_bytes();
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        out[i] = if (mb[i] & 0x80) != 0 { bb[i] } else { ab[i] };
+        i += 1;
+    }
+    u128::from_le_bytes(out)
+}
+
+// ---------------------------------------------------------------------------
 // `icicle-vm` SLEIGH `CALLOTHER` (`PcodeOpHelper`) adapters
 // ---------------------------------------------------------------------------
 
@@ -795,6 +1348,297 @@ fn op_x86_sha256msg2(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
     let src1 = u128_to_u32x4(cpu.read::<u128>(args[0]));
     let src2 = u128_to_u32x4(cpu.read::<u128>(args[1]));
     cpu.write_var(dst, u32x4_to_u128(sha256msg2(src1, src2)));
+}
+
+// --- x86 SSE2 / SSSE3 / SSE4.1 integer SIMD SLEIGH userop handlers ---
+
+#[inline]
+fn read_low_u64(cpu: &Cpu, val: Value) -> u64 {
+    match val.size() {
+        8 => cpu.read::<u64>(val),
+        sz if sz > 8 => cpu.read::<u64>(val.slice(0, 8)),
+        _ => cpu.read_dynamic(val).zxt(),
+    }
+}
+
+fn op_x86_psllw(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if args[0].size() != dst.size {
+        invalid_op_size(cpu, dst.size);
+        return;
+    }
+    let count = read_low_u64(cpu, args[1]);
+    match dst.size {
+        8 => cpu.write_var(dst, x86_psllw_64(cpu.read::<u64>(args[0]), count)),
+        16 => cpu.write_var(dst, x86_psllw_128(cpu.read::<u128>(args[0]), count)),
+        sz => invalid_op_size(cpu, sz),
+    }
+}
+
+fn op_x86_psraw(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if args[0].size() != dst.size {
+        invalid_op_size(cpu, dst.size);
+        return;
+    }
+    let count = read_low_u64(cpu, args[1]);
+    match dst.size {
+        8 => cpu.write_var(dst, x86_psraw_64(cpu.read::<u64>(args[0]), count)),
+        16 => cpu.write_var(dst, x86_psraw_128(cpu.read::<u128>(args[0]), count)),
+        sz => invalid_op_size(cpu, sz),
+    }
+}
+
+fn op_x86_pshufb(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if args[0].size() != dst.size || args[1].size() != dst.size {
+        invalid_op_size(cpu, dst.size);
+        return;
+    }
+    match dst.size {
+        8 => {
+            let a = cpu.read::<u64>(args[0]).to_le_bytes();
+            let b = cpu.read::<u64>(args[1]).to_le_bytes();
+            cpu.write_var(dst, u64::from_le_bytes(x86_pshufb_64(a, b)));
+        }
+        16 => {
+            let a = read_bytes16(cpu, args[0]);
+            let b = read_bytes16(cpu, args[1]);
+            write_bytes16(cpu, dst, x86_pshufb_128(a, b));
+        }
+        sz => invalid_op_size(cpu, sz),
+    }
+}
+
+/// Ghidra `ia.sinc` lifts all `PMOVZX*`/`PMOVSX*` as `XmmReg = op(XmmReg, src)` where `args[1]`
+/// is the memory (`m16`/`m32`/`m64`) or register (`XmmReg2`, 16 bytes) source operand.
+fn read_pmov_src_u16(cpu: &mut Cpu, dst: VarNode, src: Value) -> Option<u16> {
+    if dst.size != 16 || (src.size() != 2 && src.size() != 16) {
+        invalid_op_size(cpu, dst.size);
+        return None;
+    }
+    Some(if src.size() == 2 {
+        cpu.read::<u16>(src)
+    } else {
+        cpu.read::<u16>(src.slice(0, 2))
+    })
+}
+
+fn read_pmov_src_u32(cpu: &mut Cpu, dst: VarNode, src: Value) -> Option<u32> {
+    if dst.size != 16 || (src.size() != 4 && src.size() != 16) {
+        invalid_op_size(cpu, dst.size);
+        return None;
+    }
+    Some(if src.size() == 4 {
+        cpu.read::<u32>(src)
+    } else {
+        cpu.read::<u32>(src.slice(0, 4))
+    })
+}
+
+fn read_pmov_src_u64(cpu: &mut Cpu, dst: VarNode, src: Value) -> Option<u64> {
+    if dst.size != 16 || (src.size() != 8 && src.size() != 16) {
+        invalid_op_size(cpu, dst.size);
+        return None;
+    }
+    Some(if src.size() == 8 {
+        cpu.read::<u64>(src)
+    } else {
+        cpu.read::<u64>(src.slice(0, 8))
+    })
+}
+
+fn op_x86_pmovzxbw(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if let Some(src) = read_pmov_src_u64(cpu, dst, args[1]) {
+        cpu.write_var(dst, x86_pmovzxbw(src));
+    }
+}
+
+fn op_x86_pmovzxbd(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if let Some(src) = read_pmov_src_u32(cpu, dst, args[1]) {
+        cpu.write_var(dst, x86_pmovzxbd(src));
+    }
+}
+
+fn op_x86_pmovzxbq(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if let Some(src) = read_pmov_src_u16(cpu, dst, args[1]) {
+        cpu.write_var(dst, x86_pmovzxbq(src));
+    }
+}
+
+fn op_x86_pmovzxwd(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if let Some(src) = read_pmov_src_u64(cpu, dst, args[1]) {
+        cpu.write_var(dst, x86_pmovzxwd(src));
+    }
+}
+
+fn op_x86_pmovzxwq(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if let Some(src) = read_pmov_src_u32(cpu, dst, args[1]) {
+        cpu.write_var(dst, x86_pmovzxwq(src));
+    }
+}
+
+fn op_x86_pmovzxdq(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if let Some(src) = read_pmov_src_u64(cpu, dst, args[1]) {
+        cpu.write_var(dst, x86_pmovzxdq(src));
+    }
+}
+
+fn op_x86_pmovsxbw(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if let Some(src) = read_pmov_src_u64(cpu, dst, args[1]) {
+        cpu.write_var(dst, x86_pmovsxbw(src));
+    }
+}
+
+fn op_x86_pmovsxbd(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if let Some(src) = read_pmov_src_u32(cpu, dst, args[1]) {
+        cpu.write_var(dst, x86_pmovsxbd(src));
+    }
+}
+
+fn op_x86_pmovsxbq(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if let Some(src) = read_pmov_src_u16(cpu, dst, args[1]) {
+        cpu.write_var(dst, x86_pmovsxbq(src));
+    }
+}
+
+fn op_x86_pmovsxwd(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if let Some(src) = read_pmov_src_u64(cpu, dst, args[1]) {
+        cpu.write_var(dst, x86_pmovsxwd(src));
+    }
+}
+
+fn op_x86_pmovsxwq(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if let Some(src) = read_pmov_src_u32(cpu, dst, args[1]) {
+        cpu.write_var(dst, x86_pmovsxwq(src));
+    }
+}
+
+fn op_x86_pmovsxdq(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if let Some(src) = read_pmov_src_u64(cpu, dst, args[1]) {
+        cpu.write_var(dst, x86_pmovsxdq(src));
+    }
+}
+
+fn op_x86_pmulld(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if dst.size != 16 || args[0].size() != 16 || args[1].size() != 16 {
+        invalid_op_size(cpu, dst.size);
+        return;
+    }
+    let a = cpu.read::<u128>(args[0]);
+    let b = cpu.read::<u128>(args[1]);
+    cpu.write_var(dst, x86_pmulld(a, b));
+}
+
+fn op_x86_pmuldq(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if dst.size != 16 || args[0].size() != 16 || args[1].size() != 16 {
+        invalid_op_size(cpu, dst.size);
+        return;
+    }
+    let a = cpu.read::<u128>(args[0]);
+    let b = cpu.read::<u128>(args[1]);
+    cpu.write_var(dst, x86_pmuldq(a, b));
+}
+
+fn op_x86_pmulhw(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if args[0].size() != dst.size || args[1].size() != dst.size {
+        invalid_op_size(cpu, dst.size);
+        return;
+    }
+    match dst.size {
+        8 => cpu.write_var(
+            dst,
+            x86_pmulhw_64(cpu.read::<u64>(args[0]), cpu.read::<u64>(args[1])),
+        ),
+        16 => cpu.write_var(
+            dst,
+            x86_pmulhw_128(cpu.read::<u128>(args[0]), cpu.read::<u128>(args[1])),
+        ),
+        sz => invalid_op_size(cpu, sz),
+    }
+}
+
+fn op_x86_pmulhuw(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if args[0].size() != dst.size || args[1].size() != dst.size {
+        invalid_op_size(cpu, dst.size);
+        return;
+    }
+    match dst.size {
+        8 => cpu.write_var(
+            dst,
+            x86_pmulhuw_64(cpu.read::<u64>(args[0]), cpu.read::<u64>(args[1])),
+        ),
+        16 => cpu.write_var(
+            dst,
+            x86_pmulhuw_128(cpu.read::<u128>(args[0]), cpu.read::<u128>(args[1])),
+        ),
+        sz => invalid_op_size(cpu, sz),
+    }
+}
+
+fn op_x86_packsswb(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if args[0].size() != dst.size || args[1].size() != dst.size {
+        invalid_op_size(cpu, dst.size);
+        return;
+    }
+    match dst.size {
+        8 => cpu.write_var(
+            dst,
+            x86_packsswb_64(cpu.read::<u64>(args[0]), cpu.read::<u64>(args[1])),
+        ),
+        16 => cpu.write_var(
+            dst,
+            x86_packsswb_128(cpu.read::<u128>(args[0]), cpu.read::<u128>(args[1])),
+        ),
+        sz => invalid_op_size(cpu, sz),
+    }
+}
+
+fn op_x86_packssdw(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if args[0].size() != dst.size || args[1].size() != dst.size {
+        invalid_op_size(cpu, dst.size);
+        return;
+    }
+    match dst.size {
+        8 => cpu.write_var(
+            dst,
+            x86_packssdw_64(cpu.read::<u64>(args[0]), cpu.read::<u64>(args[1])),
+        ),
+        16 => cpu.write_var(
+            dst,
+            x86_packssdw_128(cpu.read::<u128>(args[0]), cpu.read::<u128>(args[1])),
+        ),
+        sz => invalid_op_size(cpu, sz),
+    }
+}
+
+fn op_x86_packusdw(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if dst.size != 16 || args[0].size() != 16 || args[1].size() != 16 {
+        invalid_op_size(cpu, dst.size);
+        return;
+    }
+    let a = cpu.read::<u128>(args[0]);
+    let b = cpu.read::<u128>(args[1]);
+    cpu.write_var(dst, x86_packusdw(a, b));
+}
+
+fn op_x86_pblendw(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if dst.size != 16 || args[0].size() != 16 || args[1].size() != 16 {
+        invalid_op_size(cpu, dst.size);
+        return;
+    }
+    let a = cpu.read::<u128>(args[0]);
+    let b = cpu.read::<u128>(args[1]);
+    let imm8 = cpu.args[0] as u8;
+    cpu.write_var(dst, x86_pblendw(a, b, imm8));
+}
+
+fn op_x86_pblendvb(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
+    if dst.size != 16 || args[0].size() != 16 || args[1].size() != 16 {
+        invalid_op_size(cpu, dst.size);
+        return;
+    }
+    let a = cpu.read::<u128>(args[0]);
+    let b = cpu.read::<u128>(args[1]);
+    let mask = cpu.args[0];
+    cpu.write_var(dst, x86_pblendvb(a, b, mask));
 }
 
 // --- AArch64 SLEIGH userop handlers ---
@@ -969,6 +1813,31 @@ const CRYPTO_HELPERS: &[(&str, PcodeOpHelper)] = &[
     ("sha256rnds2_sha", op_x86_sha256rnds2),
     ("sha256msg1_sha", op_x86_sha256msg1),
     ("sha256msg2_sha", op_x86_sha256msg2),
+    // x86 / x86-64 SSE2 / SSSE3 / SSE4.1 integer SIMD
+    ("psllw", op_x86_psllw),
+    ("psraw", op_x86_psraw),
+    ("pshufb", op_x86_pshufb),
+    ("pmovzxbw", op_x86_pmovzxbw),
+    ("pmovzxbd", op_x86_pmovzxbd),
+    ("pmovzxbq", op_x86_pmovzxbq),
+    ("pmovzxwd", op_x86_pmovzxwd),
+    ("pmovzxwq", op_x86_pmovzxwq),
+    ("pmovzxdq", op_x86_pmovzxdq),
+    ("pmovsxbw", op_x86_pmovsxbw),
+    ("pmovsxbd", op_x86_pmovsxbd),
+    ("pmovsxbq", op_x86_pmovsxbq),
+    ("pmovsxwd", op_x86_pmovsxwd),
+    ("pmovsxwq", op_x86_pmovsxwq),
+    ("pmovsxdq", op_x86_pmovsxdq),
+    ("pmulld", op_x86_pmulld),
+    ("pmuldq", op_x86_pmuldq),
+    ("pmulhw", op_x86_pmulhw),
+    ("pmulhuw", op_x86_pmulhuw),
+    ("packsswb", op_x86_packsswb),
+    ("packssdw", op_x86_packssdw),
+    ("packusdw", op_x86_packusdw),
+    ("pblendw", op_x86_pblendw),
+    ("pblendvb", op_x86_pblendvb),
     // AArch64-only Crypto AES
     ("NEON_aese", op_arm_aese),
     ("NEON_aesd", op_arm_aesd),
@@ -1693,6 +2562,347 @@ mod tests {
         assert_eq!(
             u128_to_u32x4(vm.cpu.read_var::<u128>(q(&vm, "q8"))),
             expected_su
+        );
+    }
+
+    #[test]
+    fn x86_sse_integer_simd_reference_vectors() {
+        // psllw: normal shifts and count >= 16 -> 0
+        let v_w: u128 = 0x8001_ffff_0123_4567_89ab_cdef_00ff_1234;
+        assert_eq!(
+            x86_psllw_128(v_w, 3),
+            0x0008_fff8_0918_2b38_4d58_6f78_07f8_91a0
+        );
+        assert_eq!(x86_psllw_128(v_w, 16), 0);
+        assert_eq!(x86_psllw_128(v_w, 64), 0);
+        assert_eq!(
+            x86_psllw_64(0x8001_00ff_1234_ffff, 4),
+            0x0010_0ff0_2340_fff0
+        );
+        assert_eq!(x86_psllw_64(0x8001_00ff_1234_ffff, 16), 0);
+
+        // psraw: sign-extending right shift and saturation at count >= 15
+        assert_eq!(
+            x86_psraw_128(0x8000_7fff_fffe_0004_c000_4000_ffff_0001, 2),
+            0xe000_1fff_ffff_0001_f000_1000_ffff_0000
+        );
+        assert_eq!(
+            x86_psraw_128(0x8000_7fff_fffe_0004_c000_4000_ffff_0001, 15),
+            0xffff_0000_ffff_0000_ffff_0000_ffff_0000
+        );
+        assert_eq!(
+            x86_psraw_128(0x8000_7fff_fffe_0004_c000_4000_ffff_0001, 99),
+            0xffff_0000_ffff_0000_ffff_0000_ffff_0000
+        );
+        assert_eq!(
+            x86_psraw_64(0x8000_7fff_fffe_0004, 16),
+            0xffff_0000_ffff_0000
+        );
+
+        // pshufb: permutation, modulo masking, and bit-7 zeroing (128-bit & 64-bit)
+        let src16: [u8; 16] = [
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+            0x1e, 0x1f,
+        ];
+        let ctrl16: [u8; 16] = [
+            0x0f, 0x80, 0x13, 0x00, 0xff, 0x07, 0x08, 0x7f, 0x01, 0x02, 0x81, 0x0e, 0x05, 0x04,
+            0x0c, 0x0d,
+        ];
+        assert_eq!(
+            x86_pshufb_128(src16, ctrl16),
+            [
+                0x1f, 0x00, 0x13, 0x10, 0x00, 0x17, 0x18, 0x1f, 0x11, 0x12, 0x00, 0x1e, 0x15, 0x14,
+                0x1c, 0x1d,
+            ]
+        );
+        assert_eq!(
+            x86_pshufb_64(
+                [0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7],
+                [0x07, 0x80, 0x0f, 0x00, 0xfe, 0x03, 0x09, 0x05]
+            ),
+            [0xa7, 0x00, 0xa7, 0xa0, 0x00, 0xa3, 0xa1, 0xa5]
+        );
+
+        // pmovzxbw / pmovsxbw and siblings
+        assert_eq!(
+            x86_pmovzxbw(0x807f_ff01_fe02_8100),
+            0x0080_007f_00ff_0001_00fe_0002_0081_0000
+        );
+        assert_eq!(
+            x86_pmovsxbw(0x807f_ff01_fe02_8100),
+            0xff80_007f_ffff_0001_fffe_0002_ff81_0000
+        );
+        assert_eq!(
+            x86_pmovzxbd(0x807f_ff01),
+            0x0000_0080_0000_007f_0000_00ff_0000_0001
+        );
+        assert_eq!(
+            x86_pmovsxbd(0x807f_ff01),
+            0xffff_ff80_0000_007f_ffff_ffff_0000_0001
+        );
+        assert_eq!(
+            x86_pmovzxbq(0x807f),
+            0x0000_0000_0000_0080_0000_0000_0000_007f
+        );
+        assert_eq!(
+            x86_pmovsxbq(0x807f),
+            0xffff_ffff_ffff_ff80_0000_0000_0000_007f
+        );
+        assert_eq!(
+            x86_pmovzxwd(0x8000_7fff_ffff_0001),
+            0x0000_8000_0000_7fff_0000_ffff_0000_0001
+        );
+        assert_eq!(
+            x86_pmovsxwd(0x8000_7fff_ffff_0001),
+            0xffff_8000_0000_7fff_ffff_ffff_0000_0001
+        );
+        assert_eq!(
+            x86_pmovzxwq(0x8000_7fff),
+            0x0000_0000_0000_8000_0000_0000_0000_7fff
+        );
+        assert_eq!(
+            x86_pmovsxwq(0x8000_7fff),
+            0xffff_ffff_ffff_8000_0000_0000_0000_7fff
+        );
+        assert_eq!(
+            x86_pmovzxdq(0x8000_0000_7fff_ffff),
+            0x0000_0000_8000_0000_0000_0000_7fff_ffff
+        );
+        assert_eq!(
+            x86_pmovsxdq(0x8000_0000_7fff_ffff),
+            0xffff_ffff_8000_0000_0000_0000_7fff_ffff
+        );
+
+        // pmulld / pmuldq / pmulhw / pmulhuw
+        let ma = u32x4_to_u128([3, 0xffff_fffe, 0x1_0001, 0x8000_0000]);
+        let mb = u32x4_to_u128([7, 5, 0x1_0001, 3]);
+        assert_eq!(
+            u128_to_u32x4(x86_pmulld(ma, mb)),
+            [21, (-10i32) as u32, 0x0002_0001, 0x8000_0000]
+        );
+        // pmuldq uses EVEN dwords 0 and 2 (signed): 3*7=21, (-2)*(-5)=10
+        let dq_a = u32x4_to_u128([3, 0xdead_beef, (-2i32) as u32, 0xcafe_babe]);
+        let dq_b = u32x4_to_u128([7, 0x1111_2222, (-5i32) as u32, 0x3333_4444]);
+        let dq_out = x86_pmuldq(dq_a, dq_b);
+        assert_eq!(dq_out as u64, 21);
+        assert_eq!((dq_out >> 64) as u64, 10);
+
+        // pmulhuw / pmulhw
+        let hw_a: u128 = 0x8000_ffff_4000_0002_0000_0000_0000_0000;
+        let hw_b: u128 = 0x8000_ffff_4000_0003_0000_0000_0000_0000;
+        // lane 7: unsigned 0x8000*0x8000 = 0x4000_0000 -> 0x4000; signed (-32768)*(-32768) = +0x4000_0000 -> 0x4000
+        // lane 6: unsigned 0xffff*0xffff = 0xfffe_0001 -> 0xfffe; signed (-1)*(-1) = 1 -> 0x0000
+        // lane 5: 0x4000*0x4000 = 0x1000_0000 -> 0x1000
+        // lane 4: 2*3 = 6 -> 0x0000
+        assert_eq!(
+            x86_pmulhuw_128(hw_a, hw_b),
+            0x4000_fffe_1000_0000_0000_0000_0000_0000
+        );
+        assert_eq!(
+            x86_pmulhw_128(hw_a, hw_b),
+            0x4000_0000_1000_0000_0000_0000_0000_0000
+        );
+
+        // packsswb / packssdw / packusdw
+        let p_a = u32x4_to_u128([(-10i32) as u32, 0, 70_000, 1234]);
+        let p_b = u32x4_to_u128([65_535, (-100_000i32) as u32, 32_768, 42]);
+        assert_eq!(
+            x86_packusdw(p_a, p_b),
+            u128::from_le_bytes([
+                0x00, 0x00, // -10 -> 0
+                0x00, 0x00, // 0 -> 0
+                0xff, 0xff, // 70000 -> 0xffff
+                0xd2, 0x04, // 1234 -> 0x04d2
+                0xff, 0xff, // 65535 -> 0xffff
+                0x00, 0x00, // -100000 -> 0
+                0x00, 0x80, // 32768 -> 0x8000
+                0x2a, 0x00, // 42 -> 0x002a
+            ])
+        );
+        assert_eq!(
+            x86_packssdw_128(p_a, p_b),
+            u128::from_le_bytes([
+                0xf6, 0xff, // -10
+                0x00, 0x00, // 0
+                0xff, 0x7f, // 70000 -> 32767
+                0xd2, 0x04, // 1234
+                0xff, 0x7f, // 65535 -> 32767
+                0x00, 0x80, // -100000 -> -32768
+                0xff, 0x7f, // 32768 -> 32767
+                0x2a, 0x00, // 42
+            ])
+        );
+        assert_eq!(
+            x86_packsswb_64(0x0080_ff7f_007f_ff80, 0x0000_0001_ffff_7fff),
+            u64::from_le_bytes([
+                0x80, // -128 -> -128
+                0x7f, // +127 -> +127
+                0x80, // -129 -> -128
+                0x7f, // +128 -> +127
+                0x7f, // +32767 -> +127
+                0xff, // -1 -> -1
+                0x01, // +1 -> +1
+                0x00, // 0 -> 0
+            ])
+        );
+
+        // pblendw / pblendvb
+        let ba: u128 = 0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa;
+        let bb: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+        assert_eq!(
+            x86_pblendw(ba, bb, 0b1010_0101),
+            0x1111_aaaa_3333_aaaa_aaaa_6666_aaaa_8888
+        );
+        let bmask = u128::from_le_bytes([
+            0x80, 0x00, 0xff, 0x7f, 0x00, 0x80, 0x00, 0x00, 0x81, 0x01, 0x80, 0x7e, 0x00, 0x00,
+            0xff, 0x80,
+        ]);
+        assert_eq!(
+            x86_pblendvb(ba, bb, bmask),
+            u128::from_le_bytes([
+                0x88, 0xaa, 0x77, 0xaa, 0xaa, 0x66, 0xaa, 0xaa, 0x44, 0xaa, 0x33, 0xaa, 0xaa, 0xaa,
+                0x11, 0x11,
+            ])
+        );
+    }
+
+    #[test]
+    fn icicle_vm_executes_x86_64_sse_integer_simd_machine_code() {
+        let sleigh_dir = default_sleigh_processors_dir();
+        let mut config = Config::from_target_triple("x86_64-none");
+        config.enable_jit = false;
+        let mut vm = icicle_vm::build_with_path(&config, &sleigh_dir).expect("build x86_64 vm");
+        vm.enable_jit = false;
+        install_crypto_userops(&mut vm);
+
+        let code_va = 0x10_0000u64;
+        // Machine bytes for x86-64 SSE2/SSSE3/SSE4.1:
+        //   66 0f 71 f1 03       psllw    xmm1, 3
+        //   66 0f 71 f2 10       psllw    xmm2, 16        (count >= 16 -> 0)
+        //   66 0f 71 e3 02       psraw    xmm3, 2
+        //   66 0f 38 00 e5       pshufb   xmm4, xmm5
+        //   66 0f 38 30 f7       pmovzxbw xmm6, xmm7      (xmm6 poisoned before!)
+        //   66 0f 38 20 ff       pmovsxbw xmm7, xmm7      (in-place dst == src!)
+        //   66 45 0f 38 40 c1    pmulld   xmm8, xmm9
+        //   66 45 0f e4 d3       pmulhuw  xmm10, xmm11
+        //   66 45 0f 38 2b e5    packusdw xmm12, xmm13
+        //   66 45 0f 3a 0e f7 a5 pblendw  xmm14, xmm15, 0xa5
+        //   66 45 0f 38 10 fd    pblendvb xmm15, xmm13    (implicit XMM0 mask)
+        //   f4                   hlt
+        let code: &[u8] = &[
+            0x66, 0x0f, 0x71, 0xf1, 0x03, // psllw xmm1, 3
+            0x66, 0x0f, 0x71, 0xf2, 0x10, // psllw xmm2, 16
+            0x66, 0x0f, 0x71, 0xe3, 0x02, // psraw xmm3, 2
+            0x66, 0x0f, 0x38, 0x00, 0xe5, // pshufb xmm4, xmm5
+            0x66, 0x0f, 0x38, 0x30, 0xf7, // pmovzxbw xmm6, xmm7
+            0x66, 0x0f, 0x38, 0x20, 0xff, // pmovsxbw xmm7, xmm7
+            0x66, 0x45, 0x0f, 0x38, 0x40, 0xc1, // pmulld xmm8, xmm9
+            0x66, 0x45, 0x0f, 0xe4, 0xd3, // pmulhuw xmm10, xmm11
+            0x66, 0x45, 0x0f, 0x38, 0x2b, 0xe5, // packusdw xmm12, xmm13
+            0x66, 0x45, 0x0f, 0x3a, 0x0e, 0xf7, 0xa5, // pblendw xmm14, xmm15, 0xa5
+            0x66, 0x45, 0x0f, 0x38, 0x10, 0xfd, // pblendvb xmm15, xmm13 (<xmm0>)
+            0xf4, // hlt
+        ];
+        assert!(vm.cpu.mem.map_memory_len(
+            code_va,
+            0x1000,
+            Mapping {
+                perm: perm::READ | perm::EXEC | perm::INIT,
+                value: 0,
+            },
+        ));
+        vm.cpu.mem.write_bytes(code_va, code, perm::NONE).unwrap();
+        vm.add_breakpoint(code_va + (code.len() as u64) - 1);
+
+        let xmm = |vm: &Vm, name: &str| vm.cpu.arch.sleigh.get_varnode(name).unwrap();
+
+        let v0_mask = u128::from_le_bytes([
+            0x80, 0x00, 0xff, 0x7f, 0x00, 0x80, 0x00, 0x00, 0x81, 0x01, 0x80, 0x7e, 0x00, 0x00,
+            0xff, 0x80,
+        ]);
+        let v1: u128 = 0x8001_ffff_0123_4567_89ab_cdef_00ff_1234;
+        let v2: u128 = 0xdead_beef_cafe_babe_0123_4567_89ab_cdef;
+        let v3: u128 = 0x8000_7fff_fffe_0004_c000_4000_ffff_0001;
+        let v4: [u8; 16] = [
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+            0x1e, 0x1f,
+        ];
+        let v5: [u8; 16] = [
+            0x0f, 0x80, 0x13, 0x00, 0xff, 0x07, 0x08, 0x7f, 0x01, 0x02, 0x81, 0x0e, 0x05, 0x04,
+            0x0c, 0x0d,
+        ];
+        let v6_poison: u128 = 0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa;
+        let v7: u128 = 0x1122_3344_5566_7788_807f_ff01_fe02_8100;
+        let v8 = u32x4_to_u128([3, 0xffff_fffe, 0x1_0001, 0x8000_0000]);
+        let v9 = u32x4_to_u128([7, 5, 0x1_0001, 3]);
+        let v10: u128 = 0x8000_ffff_4000_0002_0000_0000_0000_0000;
+        let v11: u128 = 0x8000_ffff_4000_0003_0000_0000_0000_0000;
+        let v12 = u32x4_to_u128([(-10i32) as u32, 0, 70_000, 1234]);
+        let v13 = u32x4_to_u128([65_535, (-100_000i32) as u32, 32_768, 42]);
+        let v14: u128 = 0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa;
+        let v15: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+
+        vm.cpu.write_var(xmm(&vm, "XMM0"), v0_mask);
+        vm.cpu.write_var(xmm(&vm, "XMM1"), v1);
+        vm.cpu.write_var(xmm(&vm, "XMM2"), v2);
+        vm.cpu.write_var(xmm(&vm, "XMM3"), v3);
+        vm.cpu.write_var(xmm(&vm, "XMM4"), u128::from_le_bytes(v4));
+        vm.cpu.write_var(xmm(&vm, "XMM5"), u128::from_le_bytes(v5));
+        vm.cpu.write_var(xmm(&vm, "XMM6"), v6_poison);
+        vm.cpu.write_var(xmm(&vm, "XMM7"), v7);
+        vm.cpu.write_var(xmm(&vm, "XMM8"), v8);
+        vm.cpu.write_var(xmm(&vm, "XMM9"), v9);
+        vm.cpu.write_var(xmm(&vm, "XMM10"), v10);
+        vm.cpu.write_var(xmm(&vm, "XMM11"), v11);
+        vm.cpu.write_var(xmm(&vm, "XMM12"), v12);
+        vm.cpu.write_var(xmm(&vm, "XMM13"), v13);
+        vm.cpu.write_var(xmm(&vm, "XMM14"), v14);
+        vm.cpu.write_var(xmm(&vm, "XMM15"), v15);
+        vm.cpu.write_pc(code_va);
+
+        let exit = vm.step(200);
+        assert_eq!(exit, VmExit::Breakpoint);
+
+        assert_eq!(
+            vm.cpu.read_var::<u128>(xmm(&vm, "XMM1")),
+            x86_psllw_128(v1, 3)
+        );
+        assert_eq!(vm.cpu.read_var::<u128>(xmm(&vm, "XMM2")), 0);
+        assert_eq!(
+            vm.cpu.read_var::<u128>(xmm(&vm, "XMM3")),
+            x86_psraw_128(v3, 2)
+        );
+        assert_eq!(
+            vm.cpu.read_var::<u128>(xmm(&vm, "XMM4")).to_le_bytes(),
+            x86_pshufb_128(v4, v5)
+        );
+        assert_eq!(
+            vm.cpu.read_var::<u128>(xmm(&vm, "XMM6")),
+            x86_pmovzxbw(v7 as u64)
+        );
+        assert_eq!(
+            vm.cpu.read_var::<u128>(xmm(&vm, "XMM7")),
+            x86_pmovsxbw(v7 as u64)
+        );
+        assert_eq!(
+            vm.cpu.read_var::<u128>(xmm(&vm, "XMM8")),
+            x86_pmulld(v8, v9)
+        );
+        assert_eq!(
+            vm.cpu.read_var::<u128>(xmm(&vm, "XMM10")),
+            x86_pmulhuw_128(v10, v11)
+        );
+        assert_eq!(
+            vm.cpu.read_var::<u128>(xmm(&vm, "XMM12")),
+            x86_packusdw(v12, v13)
+        );
+        assert_eq!(
+            vm.cpu.read_var::<u128>(xmm(&vm, "XMM14")),
+            x86_pblendw(v14, v15, 0xa5)
+        );
+        assert_eq!(
+            vm.cpu.read_var::<u128>(xmm(&vm, "XMM15")),
+            x86_pblendvb(v15, v13, v0_mask)
         );
     }
 }
