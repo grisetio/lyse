@@ -106,6 +106,7 @@ let
   sleighProcessors = [
     "x86"
     "AARCH64"
+    "ARM"
   ];
   ghidra-sleigh-specs = pkgs.runCommand "ghidra-sleigh-specs-${pkgs.ghidra.version}" { } ''
     for proc in ${lib.escapeShellArgs sleighProcessors}; do

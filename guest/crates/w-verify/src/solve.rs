@@ -8646,6 +8646,7 @@ mod tests {
     use lyse_proto::id::SliceId;
 
     use crate::binary::parse_target_slice;
+    use crate::compile::{resolve_clang_path, resolve_lld_path};
     use crate::coordinator::default_sleigh_processors_dir;
 
     fn workspace_root() -> PathBuf {
@@ -8655,28 +8656,66 @@ mod tests {
             .expect("workspace root")
     }
 
-    fn compile_c_fixture(name: &str, c_src: &str) -> (tempfile_dir::TempDir, ParsedTarget) {
+    fn compile_c_fixture_for(
+        triple: &str,
+        name: &str,
+        c_src: &str,
+    ) -> (tempfile_dir::TempDir, ParsedTarget) {
         let dir = tempfile_dir::TempDir::new(name);
         let c_path = dir.path.join(format!("{name}.c"));
-        let bin_path = dir.path.join(name);
+        let obj_path = dir.path.join(format!("{name}.o"));
+        let bin_path = dir.path.join(format!("{name}.elf"));
         fs::write(&c_path, c_src).expect("write C source");
 
-        let status = Command::new("cc")
+        // Use the freestanding `clang` + `ld.lld` toolchain so tests run identically inside
+        // Nix static-musl check sandboxes (`lyse-guest-bins`), where bare `cc` and libc are absent.
+        let status = Command::new(resolve_clang_path(None))
+            .env_remove("NIX_CFLAGS_COMPILE")
+            .env_remove("NIX_LDFLAGS")
             .args([
+                &format!("--target={triple}"),
                 "-O2",
+                "-ffreestanding",
                 "-fno-builtin",
                 "-fno-stack-protector",
-                "-o",
-                bin_path.to_str().unwrap(),
-                c_path.to_str().unwrap(),
+                "-fno-asynchronous-unwind-tables",
+                "-fcf-protection=none",
+                "-fno-pic",
+                "-c",
             ])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&obj_path)
             .status()
-            .expect("invoke cc");
-        assert!(status.success(), "cc failed for fixture {name}");
+            .expect("invoke clang");
+        assert!(
+            status.success(),
+            "clang failed for fixture {name} ({triple})"
+        );
+
+        let link = Command::new(resolve_lld_path(None))
+            .args(["-static", "-e", "main", "--image-base=0x400000"])
+            .arg(&obj_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .status()
+            .expect("invoke ld.lld");
+        assert!(
+            link.success(),
+            "ld.lld failed for fixture {name} ({triple})"
+        );
 
         let bytes = fs::read(&bin_path).expect("read compiled binary");
         let parsed = parse_target_slice(&bytes, SliceId::Thin).expect("parse compiled binary");
         (dir, parsed)
+    }
+
+    fn compile_c_fixture(name: &str, c_src: &str) -> (tempfile_dir::TempDir, ParsedTarget) {
+        #[cfg(target_arch = "x86_64")]
+        let triple = "x86_64-unknown-linux-gnu";
+        #[cfg(not(target_arch = "x86_64"))]
+        let triple = "aarch64-unknown-linux-gnu";
+        compile_c_fixture_for(triple, name, c_src)
     }
 
     mod tempfile_dir {
