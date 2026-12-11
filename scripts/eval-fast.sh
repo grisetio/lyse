@@ -24,9 +24,11 @@ usage: scripts/eval-fast.sh [options]      (or: just eval-fast [options])
   --skip-surface     skip scripts/surface-check.py
   -h, --help         show this help
 
-Environment: ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN, when set, override the spark-a2
-endpoint and the key in ~/.config/sops-nix/secrets/DSGB10_API_KEY. LYSE_EVAL_MODEL overrides
-the model.
+Environment: without ANTHROPIC_AUTH_TOKEN, the run requests a latch lease on sparks.dsgb10
+just before `lyse-bench eval` and reaches spark-a2 through the latch reverse proxy
+(http://127.0.0.1:18851/sparks-dsgb10); the lease lasts 15 minutes. ANTHROPIC_AUTH_TOKEN, with
+ANTHROPIC_BASE_URL (default https://spark-a2.tail5d2fd9.ts.net:8443), overrides that.
+LYSE_EVAL_MODEL overrides the model.
 EOF
 }
 
@@ -83,18 +85,29 @@ out=${out:-.work/eval-fast/$(date +%Y%m%d-%H%M%S)}
 [[ ! -e "$out" ]] || die "output $out already exists"
 export PYTHONPATH="$LYSE_REPO/scripts/eval-benchmarks${PYTHONPATH:+:$PYTHONPATH}"
 
-# spark-a2 endpoint (dsfront, Anthropic API) unless the caller points elsewhere.
+# spark-a2 endpoint (dsfront, Anthropic API): through latch, unless the caller brings a token.
 model=${LYSE_EVAL_MODEL:-deepseek-v4.1-flash-heretic}
-if [[ -z "${ANTHROPIC_BASE_URL:-}" ]]; then
-    export ANTHROPIC_BASE_URL=https://spark-a2.tail5d2fd9.ts.net:8443
+latch_route=http://127.0.0.1:18851/sparks-dsgb10
+use_latch=0
+if [[ -n "${ANTHROPIC_AUTH_TOKEN:-}" ]]; then
+    export ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL:-https://spark-a2.tail5d2fd9.ts.net:8443}
+else
+    use_latch=1
+    command -v latch >/dev/null || die "no ANTHROPIC_AUTH_TOKEN and no latch on PATH to lease sparks.dsgb10"
+    command -v jq >/dev/null || die "no ANTHROPIC_AUTH_TOKEN and no jq on PATH to read the latch lease"
+    if [[ -n "${ANTHROPIC_BASE_URL:-}" && "$ANTHROPIC_BASE_URL" != "$latch_route" ]]; then
+        echo "eval-fast: ANTHROPIC_BASE_URL=$ANTHROPIC_BASE_URL ignored without ANTHROPIC_AUTH_TOKEN; using $latch_route" >&2
+    fi
 fi
-if [[ -z "${ANTHROPIC_AUTH_TOKEN:-}" ]]; then
-    keyfile="$HOME/.config/sops-nix/secrets/DSGB10_API_KEY"
-    [[ -r "$keyfile" ]] || die "no ANTHROPIC_AUTH_TOKEN and $keyfile is not readable"
-    ANTHROPIC_AUTH_TOKEN=$(<"$keyfile")
-    export ANTHROPIC_AUTH_TOKEN
+lease_sparks() {
+    local reply tok
+    reply=$(latch request sparks.dsgb10 --why "lyse eval-fast" --json) \
+        || die "latch request sparks.dsgb10 failed; is latchd running? (latch catalog)"
+    tok=$(jq -er '.payload.lease_token // empty' <<<"$reply") \
+        || die "latch granted no lease token for sparks.dsgb10: $(jq -c 'del(.payload.lease_token)' <<<"$reply" 2>/dev/null || echo "$reply")"
+    export ANTHROPIC_BASE_URL=$latch_route ANTHROPIC_AUTH_TOKEN=$tok
     unset ANTHROPIC_API_KEY
-fi
+}
 # Background and subagent calls use the same model; 262144 is the spark context size.
 export ANTHROPIC_MODEL="$model" ANTHROPIC_DEFAULT_OPUS_MODEL="$model" \
     ANTHROPIC_DEFAULT_SONNET_MODEL="$model" ANTHROPIC_DEFAULT_HAIKU_MODEL="$model" \
@@ -145,6 +158,10 @@ task_args=()
 for t in ${tasks[@]+"${tasks[@]}"}; do task_args+=(--task "$t"); done
 
 mkdir -p "$(dirname "$out")"
+if [[ $use_latch -eq 1 ]]; then
+    step "latch lease sparks.dsgb10"
+    lease_sparks
+fi
 step "lyse-bench eval: ${#tasks[@]} task filter(s), arm $arm, $seeds seed(s), $jobs job(s) -> $out"
 status=0
 ./target/eval/release/lyse-bench eval --driver claude --model "$model" --split dev --suite "$suite" \
