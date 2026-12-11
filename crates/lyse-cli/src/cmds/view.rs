@@ -860,6 +860,7 @@ fn view_functions(
         // Keep every trailer unit atomic so framed untrusted blocks (`--deref-strings`,
         // `--deref-syms`) are never split mid-frame (INV-RED-6).
         let mut trailer: Vec<Vec<String>> = Vec::new();
+        let mut deferred_solve_hint: Option<String> = None;
         if (opts.ctx || opts.deref_strings || opts.deref_syms || opts.rodata || opts.outline)
             && let Some(mut ctx) = snap.load_fn_context(row.entry_va)?
         {
@@ -899,19 +900,26 @@ fn view_functions(
             // Without `--rodata`, one `// bind:` line names the `--data` flags for the
             // referenced tables (no bytes), so `calc`/`claim` need no extra lookup. Tables
             // the render names as `dat_<hex>` but `xref` missed are bound too.
-            if opts.ctx && !opts.rodata && !opts.outline {
-                let rendered_vas: Vec<u64> = kinds
+            let mut solve_tail: Vec<String> = Vec::new();
+            let rendered_vas: Vec<u64> = if opts.ctx && !opts.outline {
+                kinds
                     .iter()
                     .filter_map(|&k| files.get(&(row.entry_va, k)))
                     .flat_map(|(_, content)| rodata::dat_vas_in(content))
-                    .collect();
-                if (!ctx.data_refs.is_empty() || !rendered_vas.is_empty())
-                    && let Some(line) = inline_rodata
-                        .get_or_insert_with(|| rodata::InlineRodataResolver::load(env, &snap))
-                        .compact_bind_line_for_vas(&snap, &ctx.data_refs, &rendered_vas)
-                {
-                    trailer.push(vec![line]);
-                }
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if opts.ctx
+                && !opts.rodata
+                && !opts.outline
+                && (!ctx.data_refs.is_empty() || !rendered_vas.is_empty())
+                && let Some(line) = inline_rodata
+                    .get_or_insert_with(|| rodata::InlineRodataResolver::load(env, &snap))
+                    .compact_bind_line_for_vas(&snap, &ctx.data_refs, &rendered_vas)
+            {
+                solve_tail.push(line.clone());
+                trailer.push(vec![line]);
             }
             if opts.outline
                 && !opts.rodata
@@ -928,7 +936,41 @@ fn view_functions(
                 trailer.extend(groups);
             }
             if opts.rodata && rows.len() == 1 {
-                trailer.extend(rodata::previews(env, &snap, &ctx, disclose));
+                let groups = rodata::previews(env, &snap, &ctx, disclose);
+                for g in &groups {
+                    solve_tail.extend(g.iter().cloned());
+                }
+                trailer.extend(groups);
+            } else if opts.rodata
+                && let Some(groups) = reserved_rodata.get(&row.entry_va)
+            {
+                for g in groups {
+                    solve_tail.extend(g.iter().cloned());
+                }
+            }
+            // In `--rodata` mode, also bind `ctx.data_refs` and the rendered `dat_<hex>` VAs
+            // (previews may be trimmed by the disclosure budget), so `solve_hint` sees them too.
+            if opts.ctx
+                && opts.rodata
+                && !opts.outline
+                && !rendered_vas.is_empty()
+                && let Some(line) = inline_rodata
+                    .get_or_insert_with(|| rodata::InlineRodataResolver::load(env, &snap))
+                    .compact_bind_line_for_vas(&snap, &ctx.data_refs, &rendered_vas)
+            {
+                solve_tail.push(line);
+            }
+            // Optional `// solve:` hint uses indexed `fn_algo` + `fn.flags` + bind/rodata
+            // tail (skips live semantics scan to keep `view` latency minimal) and is pushed
+            // after claims below so it never crowds out requested disclosures.
+            if opts.ctx && !opts.outline {
+                let has_algo = crate::cmds::dossier::has_specific_indexed_algo(&snap, row.entry_va);
+                deferred_solve_hint = crate::cmds::dossier::solve_hint(
+                    row.entry_va,
+                    ctx.flags,
+                    has_algo,
+                    &solve_tail,
+                );
             }
         }
         let mut claims_buf: Vec<u8> = Vec::new();
@@ -938,6 +980,9 @@ fn view_functions(
                 .lines()
                 .map(|l| vec![l.to_string()]),
         );
+        if let Some(hint) = deferred_solve_hint {
+            trailer.push(vec![hint]);
+        }
 
         // Enforce INV-OUT-1 strictly across code + atomic trailer groups together. Keep
         // room for `MIN_CODE_LINES` of code, or for all of it when the function is shorter.

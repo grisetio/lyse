@@ -6409,7 +6409,37 @@ fn test_v9_view_match_hex_hint_and_dat_bind_fallback() {
     assert!(binds[0].contains("--data 0x404080:"), "{v}");
     assert!(!binds[0].contains("0x404000"), "{v}");
     assert!(binds[0].len() <= 160, "{v}");
+    assert_eq!(
+        v.lines()
+            .filter(|l| l.starts_with("// solve: "))
+            .collect::<Vec<_>>(),
+        ["// solve: lyse solve 0x401000 --summary | lyse solve 0x401000 --in buf0:16 --ascii"],
+        "{v}"
+    );
     assert_no_leak("view bind", &v);
+
+    // `--rodata` also passes its preview lines into `solve_hint`; `--no-ctx` and `--outline` omit it.
+    let vr = ok_stdout(
+        "view rodata solve",
+        &fx.run_ws(&["view", "0x401000", "--c", "--rodata"]),
+    );
+    assert_eq!(
+        vr.lines()
+            .filter(|l| l.starts_with("// solve: "))
+            .collect::<Vec<_>>(),
+        ["// solve: lyse solve 0x401000 --summary | lyse solve 0x401000 --in buf0:16 --ascii"],
+        "{vr}"
+    );
+    let v_no_ctx = ok_stdout(
+        "view no-ctx",
+        &fx.run_ws(&["view", "0x401000", "--c", "--no-ctx"]),
+    );
+    assert!(!v_no_ctx.contains("// solve:"), "{v_no_ctx}");
+    let v_outline = ok_stdout(
+        "view outline",
+        &fx.run_ws(&["view", "0x401000", "--c", "--outline"]),
+    );
+    assert!(!v_outline.contains("// solve:"), "{v_outline}");
 
     // `dossier` on the caller: one closure-level `// bind:` line names the callee's table.
     let d = ok_stdout("dossier bind", &fx.run_ws(&["dossier", "0x402000"]));
@@ -6941,7 +6971,10 @@ fn test_solve_and_eval_send_closed_requests_and_print_hex_only() {
     ));
     let r1 = solve_req(1);
     assert_eq!(r1.mode, SolveMode::Summary);
-    assert!(r1.inputs.is_empty());
+    assert!(matches!(
+        r1.inputs.as_slice(),
+        [SolveInputSpec::SymBuf { arg_idx: 0, len }] if [8, 16, 32].contains(len)
+    ));
     let r2 = solve_req(2);
     assert_eq!(
         r2.inputs,

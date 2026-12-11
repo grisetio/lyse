@@ -85,13 +85,14 @@ pub struct SolveArgs {
 }
 
 impl SolveArgs {
-    /// `true` when `invert` mode needs the default symbolic buffer.
+    /// `true` when no symbolic buffer was given, so [`SolveArgs::request`] attaches one
+    /// (in both `invert` and `summary` modes, so pointer-taking functions do not hit a
+    /// `NULL` early return on `arg0 == 0`).
     pub fn needs_default_input(&self) -> bool {
-        self.mode == SolveMode::Invert
-            && !self
-                .inputs
-                .iter()
-                .any(|i| matches!(i, SolveInputSpec::SymBuf { .. }))
+        !self
+            .inputs
+            .iter()
+            .any(|i| matches!(i, SolveInputSpec::SymBuf { .. }))
     }
 
     /// Length of the default symbolic buffer: the `--out` goal's length (same-size
@@ -598,11 +599,16 @@ mod tests {
         let req = a.request(slice(), Some(32)).unwrap();
         assert_eq!(req.sym_buf_len(0), Some(32));
 
-        // `--summary` needs no symbolic buffer and adds none.
+        // `--summary` also attaches the default symbolic buffer so pointer-taking
+        // functions do not exit early on `arg0 == NULL`.
         let s = parsed(&["--summary", "0x401000"]);
         assert_eq!(s.mode, SolveMode::Summary);
-        assert!(!s.needs_default_input());
-        assert!(s.request(slice(), None).unwrap().inputs.is_empty());
+        assert!(s.needs_default_input());
+        assert_eq!(s.request(slice(), None).unwrap().sym_buf_len(0), Some(16));
+        assert_eq!(
+            s.request(slice(), Some(32)).unwrap().sym_buf_len(0),
+            Some(32)
+        );
     }
 
     #[test]

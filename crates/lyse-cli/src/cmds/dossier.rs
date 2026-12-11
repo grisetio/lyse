@@ -13,7 +13,6 @@ use lexopt::prelude::*;
 use lyse_proto::exit_code::ExitCode;
 use lyse_proto::manifest::FnRenderKind;
 use lyse_proto::token::is_safe_token;
-use lyse_proto::wire::AlgoTag;
 
 use crate::cmds::alg_annotate::annotate_c_lines;
 use crate::cmds::rodata::{self, InlineRodataResolver};
@@ -368,10 +367,7 @@ fn run_fn_dossier(
         v
     };
     rodata_block.extend(bind_line);
-    let indexed_algo = snap
-        .load_fn_algo_tags(va)
-        .iter()
-        .any(|t| !matches!(t.tag, AlgoTag::SimdVector | AlgoTag::JumpTable));
+    let indexed_algo = has_specific_indexed_algo(&snap, va);
     rodata_block.extend(solve_hint_line(
         va,
         &root_ctx,
@@ -624,12 +620,37 @@ const SOLVE_TABLE_TAGS: [&str; 4] = ["sbox-256", "gf2-crc-table", "crc32-table",
 const SOLVE_FN_FLAGS: u32 =
     lyse_proto::FN_FLAG_BITMIX | lyse_proto::FN_FLAG_CRYPTO_CONST | lyse_proto::FN_FLAG_CRYPTO_ISA;
 
+/// True when `fn_algo` records at least one specific (non-generic) algorithm tag for `va`.
+pub(crate) fn has_specific_indexed_algo(snap: &WorkspaceSnapshot, va: u64) -> bool {
+    snap.load_fn_algo_tags(va)
+        .iter()
+        .any(|t| !crate::db::is_generic_algo(t.tag))
+}
+
 /// One `// solve:` line naming `lyse solve` for a function with crypto, table, or
-/// transform indicators: a crypto table tag in `tail` (its `## rodata` and `// bind:`
-/// lines), a `.rodata` object of at least 16 bytes bound there, a bit-mixing or crypto
-/// `fn.flags` bit, a specific `algo=` tag, or an indexed `fn_algo` hit. The suggested
-/// symbolic buffer is a 16- or 32-byte bound object's size (a block or compare target),
-/// else 16.
+/// transform indicators: a crypto table tag in `tail` (its `## rodata`, `// rodata`, and
+/// `// bind:` lines), a `.rodata` object of at least 16 bytes bound there, a bit-mixing
+/// or crypto `fn.flags` bit, or `has_algo` (a specific `algo=` or indexed `fn_algo` hit).
+/// The suggested symbolic buffer is a 16- or 32-byte bound object's size (a block or
+/// compare target), else 16.
+pub(crate) fn solve_hint(va: u64, flags: u32, has_algo: bool, tail: &[String]) -> Option<String> {
+    let tagged = tail
+        .iter()
+        .any(|l| SOLVE_TABLE_TAGS.iter().any(|t| l.contains(t)));
+    let table = printed_bind_ranges(tail)
+        .iter()
+        .any(|&(lo, hi)| hi - lo >= 16);
+    let flagged = flags & SOLVE_FN_FLAGS != 0;
+    if !(tagged || table || flagged || has_algo) {
+        return None;
+    }
+    let len = crate::cmds::solve::block_object(tail, &[16, 32]).map_or(16, |(_, len)| len);
+    Some(format!(
+        "// solve: lyse solve 0x{va:x} --summary | lyse solve 0x{va:x} --in buf0:{len} --ascii"
+    ))
+}
+
+/// Dossier wrapper around [`solve_hint`] combining `sem.algos` and indexed `fn_algo` hits.
 fn solve_hint_line(
     va: u64,
     ctx: &FnContext,
@@ -637,21 +658,8 @@ fn solve_hint_line(
     indexed_algo: bool,
     tail: &[String],
 ) -> Option<String> {
-    let tagged = tail
-        .iter()
-        .any(|l| SOLVE_TABLE_TAGS.iter().any(|t| l.contains(t)));
-    let table = printed_bind_ranges(tail)
-        .iter()
-        .any(|&(lo, hi)| hi - lo >= 16);
-    let flagged = ctx.flags & SOLVE_FN_FLAGS != 0;
-    let algo = sem.algos.iter().any(|t| !t.is_generic());
-    if !(tagged || table || flagged || algo || indexed_algo) {
-        return None;
-    }
-    let len = crate::cmds::solve::block_object(tail, &[16, 32]).map_or(16, |(_, len)| len);
-    Some(format!(
-        "// solve: lyse solve 0x{va:x} --summary | lyse solve 0x{va:x} --in buf0:{len} --ascii"
-    ))
+    let has_algo = sem.algos.iter().any(|t| !t.is_generic()) || indexed_algo;
+    solve_hint(va, ctx.flags, has_algo, tail)
 }
 
 fn format_fn_header(ctx: &FnContext, sem: &FnSemantics) -> String {
