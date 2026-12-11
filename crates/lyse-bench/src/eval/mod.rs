@@ -15,6 +15,7 @@
 
 pub mod anon;
 pub mod arms;
+mod checkpoint;
 pub mod driver;
 pub mod json;
 pub mod oracle;
@@ -111,7 +112,11 @@ USAGE:
                             (default project) select the Claude CLI, for example a local
                             model wrapper; LYSE_CLAUDE_EFFORT (low, medium, high, max;
                             default unset) passes --effort; all are recorded in
-                            receipt.json
+                            receipt.json. LYSE_LATCH_CAP (for example sparks.dsgb10)
+                            routes every Claude call through the latch reverse proxy
+                            ($ANTHROPIC_BASE_URL, else the proxy of `latch status`) with a
+                            lease from `latch request`, renewed and retried once when the
+                            proxy reports it revoked or expired
 
   Arms & Stack:
     --arm <NAME>=<SCRIPT>   arm script (repeatable: lyse, lyse-shim, zword-cli, zword-mcp,
@@ -140,6 +145,14 @@ USAGE:
   Output & Backwards Compatibility:
     --out <DIR|JSON>        output bundle directory (or legacy .json path in --mode dry-run/live)
     --export <FORMAT>       export submission bundle: agentre-bench | decbench | binaryaudit
+    --resume                continue the interrupted run in --out <DIR>. Every attempt is
+                            checkpointed to <DIR>/attempts.checkpoint.jsonl as it ends, with
+                            the run fingerprint and calibration in <DIR>/checkpoint.meta.json;
+                            --resume checks that the commit, suite, slice, seeds, driver,
+                            model, budget, arms and jobs all match, reuses the run id and
+                            calibration, and runs only the missing and driver_crash
+                            attempts. A finished bundle is left as is. Needs --out <DIR>;
+                            not with --driver print or a legacy .json report
     --mode <dry-run|live>   legacy Step 7 mode (dry-run maps to built-in replay; live runs arms)
     --keep                  keep temporary scratch directory
 ";
@@ -338,6 +351,8 @@ struct Opts {
     self_test_oracles: bool,
     /// Attempts run concurrently (`--jobs`, `1..=MAX_JOBS`).
     jobs: usize,
+    /// `--resume`: continue the checkpointed run in `--out`.
+    resume: bool,
 }
 
 /// Upper bound of `--jobs`.
@@ -417,6 +432,7 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
         eager: false,
         self_test_oracles: false,
         jobs: 1,
+        resume: false,
     };
 
     let val = |p: &mut lexopt::Parser| -> Result<String> {
@@ -518,6 +534,7 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
             Long("protocol") => o.protocol = Protocol::parse(&val(args)?)?,
             Long("eager") => o.eager = true,
             Long("self-test-oracles") => o.self_test_oracles = true,
+            Long("resume") => o.resume = true,
             Long("jobs") | Short('j') => {
                 let v = val(args)?;
                 o.jobs = v
@@ -548,6 +565,11 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
     if !o.clang.exists() {
         return Err(err(format!("clang not found at {}", o.clang.display())));
     }
+    if o.resume && o.out.is_none() {
+        return Err(err(
+            "--resume requires --out <DIR>, the bundle directory to resume",
+        ));
+    }
     if o.slice_seed.is_some() && o.slice_count.is_none() {
         return Err(err("--slice-seed requires --slice-count"));
     }
@@ -562,6 +584,11 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
         if o.jobs > 1 {
             return Err(err(
                 "--jobs applies to the paired pipeline; legacy --mode live runs one attempt at a time",
+            ));
+        }
+        if o.resume {
+            return Err(err(
+                "--resume applies to the paired pipeline; legacy --mode live keeps no checkpoint",
             ));
         }
         return run_legacy_live(o);
@@ -639,7 +666,24 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         ));
     }
     let legacy_dry_run = o.driver.is_none() && o.suite.is_none() && suite.split == Split::Dev;
-    let split_audit = enforce_split_rules(&suite, o.split, o.seeds, o.allow_dirty, &repo)?;
+
+    // Optional output directory (never write raw private transcripts inside repo!).
+    let legacy_json_out = o
+        .out
+        .as_ref()
+        .is_some_and(|p| legacy_dry_run && p.extension().is_some_and(|e| e == "json"));
+    let bundle_dir: Option<PathBuf> = if legacy_json_out { None } else { o.out.clone() };
+    // Every bundle run checkpoints its attempts; print mode scores nothing to keep.
+    let checkpoint_dir: Option<PathBuf> = bundle_dir.clone().filter(|_| driver != Driver::Print);
+    if o.resume && checkpoint_dir.is_none() {
+        return Err(err(if driver == Driver::Print {
+            "--resume cannot be used with --driver print, which keeps no checkpoint"
+        } else {
+            "--resume needs --out <DIR>, a bundle directory, not a legacy .json report"
+        }));
+    }
+
+    let mut split_audit = enforce_split_rules(&suite, o.split, o.seeds, o.allow_dirty, &repo)?;
 
     // A pinned slice is chosen from the whole suite before any environment-dependent
     // skip, so the same (suite, count, seed) always names the same tasks.
@@ -741,11 +785,6 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         def.is_dir().then_some(def)
     });
 
-    let mut tmp = TempDir::new("eval")?;
-    if o.keep {
-        tmp.keep();
-    }
-
     let budget = Budget {
         model: o.model.clone(),
         max_turns: o.max_turns,
@@ -753,6 +792,49 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         wall_ms: o.wall_ms,
         setup_ms_max: o.setup_ms_max,
     };
+    let driver_version = detect_driver_version(driver);
+    let model_label = budget.model.clone().unwrap_or_else(|| {
+        if driver == Driver::Replay {
+            "replay-recorded".into()
+        } else {
+            "default".into()
+        }
+    });
+    let schedule = latin_square_schedule(o.seeds, suite.tasks.len(), o.arms.len(), o.rng_seed);
+
+    // A bundle run's fingerprint; `--resume` continues only a checkpoint that matches it.
+    let fingerprint = checkpoint_dir.as_ref().map(|_| {
+        checkpoint::run_fingerprint(
+            &o,
+            &suite,
+            &split_audit,
+            slice.as_ref(),
+            driver,
+            &driver_version,
+            &model_label,
+            schedule.len(),
+        )
+    });
+    // `--resume` of a finished bundle succeeds without work only when that bundle was
+    // written by this exact invocation.
+    if o.resume
+        && let (Some(dir), Some(fp)) = (&checkpoint_dir, &fingerprint)
+        && checkpoint::bundle_completed(dir)
+    {
+        checkpoint::verify_completed_bundle(
+            dir,
+            fp,
+            suite.split,
+            &schedule_slots(&suite, &o.arms, &schedule),
+        )?;
+        println!("eval: already completed at {}", dir.display());
+        return Ok(0);
+    }
+
+    let mut tmp = TempDir::new("eval")?;
+    if o.keep {
+        tmp.keep();
+    }
 
     o.toolchain = resolve_verify_toolchain(&o, &mut notes);
     let verify_scorer = build_verify_scorer(&o, &mut notes);
@@ -766,19 +848,39 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
     } else {
         None
     };
-    let driver_version = detect_driver_version(driver);
-    let run_id = format!(
-        "eval-{}-{}",
-        now_ms(),
-        hex(&random_bytes(3).unwrap_or_else(|_| vec![0, 0, 0]))
-    );
-    let model_label = budget.model.clone().unwrap_or_else(|| {
-        if driver == Driver::Replay {
-            "replay-recorded".into()
-        } else {
-            "default".into()
+    let resumed: Option<checkpoint::CheckpointMeta> = match (&checkpoint_dir, &fingerprint) {
+        (Some(dir), Some(fp)) if checkpoint::meta_path(dir).exists() => {
+            if !o.resume {
+                return Err(err(format!(
+                    "{} holds the checkpoint of an unfinished run; pass --resume to continue it, or remove {} to start over",
+                    dir.display(),
+                    checkpoint::meta_path(dir).display()
+                )));
+            }
+            Some(checkpoint::load_meta(dir, fp)?)
         }
-    });
+        (Some(dir), _) if o.resume => {
+            println!(
+                "eval: no checkpoint in {}; starting the run from the beginning",
+                dir.display()
+            );
+            None
+        }
+        _ => None,
+    };
+    let run_id = match &resumed {
+        Some(r) => r.run_id.clone(),
+        None => format!(
+            "eval-{}-{}",
+            now_ms(),
+            hex(&random_bytes(3).unwrap_or_else(|_| vec![0, 0, 0]))
+        ),
+    };
+    if let Some(r) = &resumed {
+        // The holdout log now holds this run's own `pending` row; keep the first view.
+        split_audit.holdout_runs_to_date = r.holdout_runs_to_date;
+        split_audit.last_holdout_prompt_hash = r.last_holdout_prompt_hash.clone();
+    }
 
     println!(
         "eval: suite={} split={} driver={} ({}) arms={} tasks={} seeds={} protocol={}{}{}",
@@ -798,13 +900,6 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         }
     );
 
-    // Optional output directory (never write raw private transcripts inside repo!).
-    let legacy_json_out = o
-        .out
-        .as_ref()
-        .is_some_and(|p| legacy_dry_run && p.extension().is_some_and(|e| e == "json"));
-    let bundle_dir: Option<PathBuf> = if legacy_json_out { None } else { o.out.clone() };
-
     let mut binary_sha256s: BTreeMap<String, String> = BTreeMap::new();
     if let Some(vs) = &verify_scorer {
         for (name, path) in [("verify-clang", &vs.clang), ("verify-lld", &vs.lld)] {
@@ -817,14 +912,30 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
     let mut prompt_template_sha256s: BTreeMap<String, String> = BTreeMap::new();
     let mut calibrations: Vec<CalibrationRecord> = Vec::new();
     let mut catalog_by_arm: BTreeMap<String, u64> = BTreeMap::new();
+    let mut calibration_notes: Vec<String> = Vec::new();
 
-    // Calibration pass once per (arm, driver, model) for live Claude/Codex runs.
-    if !o.no_calibrate && matches!(driver, Driver::Claude | Driver::Codex) {
+    // With LYSE_LATCH_CAP set, a fresh Claude run gets its lease before calibration, the
+    // holdout log row and the checkpoint, so a refused lease fails here instead of once
+    // per calibration call and never persists an empty calibration. A resumed run gets it
+    // below, once it knows attempts remain.
+    if driver == Driver::Claude && resumed.is_none() {
+        driver::ensure_latch_lease()?;
+    }
+
+    // Calibration pass once per (arm, driver, model) for live Claude/Codex runs; a resumed
+    // run takes the first invocation's calibration from its checkpoint.
+    if let Some(r) = &resumed {
+        calibrations = r.calibrations.clone();
+        catalog_by_arm = r.catalog_by_arm.clone();
+        binary_sha256s = r.binary_sha256s.clone();
+        prompt_template_sha256s = r.prompt_template_sha256s.clone();
+        calibration_notes = r.calibration_notes.clone();
+    } else if !o.no_calibrate && matches!(driver, Driver::Claude | Driver::Codex) {
         let cal_root = tmp.path().join("calibration");
         fs::create_dir_all(&cal_root)?;
         let control_tokens = calibrate_zero_tool_control(driver, &budget, &cal_root)
             .unwrap_or_else(|e| {
-                notes.push(format!("zero-tool control calibration failed: {e}"));
+                calibration_notes.push(format!("zero-tool control calibration failed: {e}"));
                 0
             });
         if let Some(first_task) = suite.tasks.first() {
@@ -891,11 +1002,14 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         }
     }
 
+    notes.extend(calibration_notes.iter().cloned());
+
     // S1: Append the holdout run log row BEFORE the first attempt runs with
     // receipt_sha256 = "pending", so even aborted/killed runs leave an indelible trace.
     // A second completion row with the same run_id is appended after receipt.json is written;
     // `read_holdout_log_stats` deduplicates by run_id while keeping the log append-only.
-    if suite.split == Split::PublicHoldout && driver != Driver::Print {
+    // A resumed run already wrote its row.
+    if suite.split == Split::PublicHoldout && driver != Driver::Print && resumed.is_none() {
         let pre_prompt_sha =
             pre_run_prompt_bundle_sha256(&o.arms, &suite, &prompt_template_sha256s, &repo);
         let log_path = repo.join("tests/eval/holdout-runs.log");
@@ -911,9 +1025,70 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         )?;
     }
 
-    // Main paired Latin-square execution loop: one attempt at a time in schedule order,
-    // or `--jobs` workers whose results are put back into schedule order.
-    let schedule = latin_square_schedule(o.seeds, suite.tasks.len(), o.arms.len(), o.rng_seed);
+    // Checkpoint: a fresh run writes its fingerprint and calibration, then starts an empty
+    // attempt log; a resumed run loads the attempts already finished.
+    let mut done: BTreeMap<usize, (AttemptRecord, AttemptMeta)> = BTreeMap::new();
+    let writer: Option<Mutex<checkpoint::CheckpointWriter>> = match (&checkpoint_dir, &fingerprint)
+    {
+        (Some(dir), Some(fp)) => Some(Mutex::new(if resumed.is_some() {
+            let expected = schedule_slots(&suite, &o.arms, &schedule);
+            let loaded = checkpoint::load_attempts(dir, suite.split, &run_id, &expected)?;
+            println!(
+                "eval: resumed {}/{} completed attempts from {}{}",
+                loaded.done.len(),
+                schedule.len(),
+                checkpoint::attempts_path(dir).display(),
+                match (loaded.driver_crashes, loaded.dropped_torn_tail) {
+                    (0, false) => String::new(),
+                    (0, true) => " (torn last line dropped)".to_string(),
+                    (n, torn) => format!(
+                        " ({n} driver_crash attempt(s) run again{})",
+                        if torn { ", torn last line dropped" } else { "" }
+                    ),
+                }
+            );
+            done = loaded.done;
+            checkpoint::CheckpointWriter::append(dir)?
+        } else {
+            checkpoint::write_meta(
+                dir,
+                fp,
+                &checkpoint::CheckpointMeta {
+                    run_id: run_id.clone(),
+                    calibrations: calibrations.clone(),
+                    catalog_by_arm: catalog_by_arm.clone(),
+                    binary_sha256s: binary_sha256s.clone(),
+                    prompt_template_sha256s: prompt_template_sha256s.clone(),
+                    calibration_notes,
+                    holdout_runs_to_date: split_audit.holdout_runs_to_date,
+                    last_holdout_prompt_hash: split_audit.last_holdout_prompt_hash.clone(),
+                },
+            )?;
+            checkpoint::CheckpointWriter::create(dir)?
+        })),
+        _ => None,
+    };
+    let persist = |idx: usize, rec: &AttemptRecord, meta: &AttemptMeta| -> Result<()> {
+        match &writer {
+            Some(w) => w
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .record(idx, rec, meta),
+            None => Ok(()),
+        }
+    };
+
+    // Main paired Latin-square execution loop over the attempts not yet done: one at a
+    // time in schedule order, or `--jobs` workers. Every attempt fills its own
+    // `AttemptMeta`; they fold in schedule order below.
+    let pending: Vec<ScheduledAttempt> = schedule
+        .iter()
+        .filter(|sa| !done.contains_key(&sa.schedule_idx))
+        .copied()
+        .collect();
+    if driver == Driver::Claude && resumed.is_some() && !pending.is_empty() {
+        driver::ensure_latch_lease()?;
+    }
     let ctx = AttemptCtx {
         o: &o,
         suite: &suite,
@@ -929,29 +1104,53 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         catalog_by_arm: &catalog_by_arm,
         repo: &repo,
     };
+    if o.jobs == 1 {
+        // The pin a live stack reports carries over to the attempts after it.
+        let mut pin = done
+            .values()
+            .fold(o.pin_cpu, |p, (_, m)| m.effective_pinned_cpu.or(p));
+        for sa in &pending {
+            let mut meta = AttemptMeta {
+                effective_pinned_cpu: pin,
+                ..AttemptMeta::default()
+            };
+            let rec = ctx.run(sa, &mut meta)?;
+            // Keep only a change of pin, so the fold does not depend on resume order.
+            if meta.effective_pinned_cpu == pin {
+                meta.effective_pinned_cpu = None;
+            } else {
+                pin = meta.effective_pinned_cpu;
+            }
+            println!("  {}", attempt_line(suite.split, &rec));
+            persist(sa.schedule_idx, &rec, &meta)?;
+            done.insert(sa.schedule_idx, (rec, meta));
+        }
+    } else {
+        for (idx, rec, meta) in run_attempts_parallel(&ctx, &pending, o.jobs, &persist)? {
+            done.insert(idx, (rec, meta));
+        }
+    }
+    drop(writer);
+    if !done.keys().copied().eq(0..schedule.len()) {
+        return Err(err(format!(
+            "internal error: {} of {} attempts finished",
+            done.len(),
+            schedule.len()
+        )));
+    }
     let mut run_meta = AttemptMeta {
         binary_sha256s,
         prompt_template_sha256s,
         arm_versions: BTreeMap::new(),
         effective_pinned_cpu: o.pin_cpu,
     };
-    let records: Vec<AttemptRecord> = if o.jobs == 1 {
-        let mut records = Vec::with_capacity(schedule.len());
-        for sa in &schedule {
-            let rec = ctx.run(sa, &mut run_meta)?;
-            println!("  {}", attempt_line(suite.split, &rec));
-            records.push(rec);
-        }
-        records
-    } else {
-        run_attempts_parallel(&ctx, &schedule, o.jobs)?
-            .into_iter()
-            .map(|(rec, meta)| {
-                run_meta.merge(meta);
-                rec
-            })
-            .collect()
-    };
+    let records: Vec<AttemptRecord> = done
+        .into_values()
+        .map(|(rec, meta)| {
+            run_meta.merge(meta);
+            rec
+        })
+        .collect();
     let AttemptMeta {
         binary_sha256s,
         prompt_template_sha256s,
@@ -1091,6 +1290,9 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
                 &prompt_bundle_sha,
             )?;
         }
+        if checkpoint_dir.is_some() {
+            checkpoint::remove(out_dir)?;
+        }
     }
 
     println!("eval: {}", if pass { "PASS" } else { "FAIL" });
@@ -1111,6 +1313,24 @@ struct ScheduledAttempt {
 
 /// The exact order the sequential loop runs: seeds, then tasks, then each task's
 /// Latin-square arm order.
+/// The `(task_id, arm, seed)` of every attempt of `schedule`, by schedule index.
+fn schedule_slots<'a>(
+    suite: &'a Suite,
+    arms: &'a [ArmSpec],
+    schedule: &[ScheduledAttempt],
+) -> Vec<(&'a str, &'a str, u32)> {
+    schedule
+        .iter()
+        .map(|sa| {
+            (
+                suite.tasks[sa.task_idx].id.as_str(),
+                arms[sa.arm_idx].arm.as_str(),
+                sa.seed,
+            )
+        })
+        .collect()
+}
+
 fn latin_square_schedule(
     seeds: u32,
     n_tasks: usize,
@@ -1238,14 +1458,17 @@ fn attempt_line(split: Split, rec: &AttemptRecord) -> String {
     )
 }
 
-/// Run `schedule` on `jobs` scoped worker threads pulling from a shared cursor. Returns
-/// each attempt's record and metadata in schedule order. The first error stops new
+/// Run `schedule` on `jobs` scoped worker threads pulling from a shared cursor; `persist`
+/// checkpoints each finished attempt. Returns each attempt's schedule index, record and
+/// metadata in schedule order. The first error (of an attempt or of `persist`) stops new
 /// attempts from starting; attempts already running finish, then that error returns.
+#[allow(clippy::type_complexity)]
 fn run_attempts_parallel(
     ctx: &AttemptCtx<'_>,
     schedule: &[ScheduledAttempt],
     jobs: usize,
-) -> Result<Vec<(AttemptRecord, AttemptMeta)>> {
+    persist: &(dyn Fn(usize, &AttemptRecord, &AttemptMeta) -> Result<()> + Sync),
+) -> Result<Vec<(usize, AttemptRecord, AttemptMeta)>> {
     let cursor = AtomicUsize::new(0);
     let finished = AtomicUsize::new(0);
     let abort = AtomicBool::new(false);
@@ -1262,7 +1485,10 @@ fn run_attempts_parallel(
                 effective_pinned_cpu: ctx.o.pin_cpu,
                 ..AttemptMeta::default()
             };
-            match ctx.run(sa, &mut meta) {
+            match ctx
+                .run(sa, &mut meta)
+                .and_then(|rec| persist(sa.schedule_idx, &rec, &meta).map(|()| rec))
+            {
                 Ok(rec) => {
                     let n = finished.fetch_add(1, Ordering::Relaxed) + 1;
                     let line = attempt_line(ctx.suite.split, &rec);
@@ -1298,11 +1524,13 @@ fn run_attempts_parallel(
         return Err(e);
     }
     results.sort_unstable_by_key(|r| r.0);
-    debug_assert!(results.iter().map(|r| r.0).eq(0..total));
-    Ok(results
-        .into_iter()
-        .map(|(_, rec, meta)| (rec, meta))
-        .collect())
+    debug_assert!(
+        results
+            .iter()
+            .map(|r| r.0)
+            .eq(schedule.iter().map(|sa| sa.schedule_idx))
+    );
+    Ok(results)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3936,5 +4164,381 @@ fi
             header.contains(",solved,within_budget,"),
             "attempts.csv header must include within_budget: {header}"
         );
+    }
+
+    /// A replay bundle run for the `--resume` tests: 2 tasks x 6 arms x 2 seeds = 24
+    /// attempts, sequential, replaying from `replay` into `out`.
+    fn resume_run(clang: &Path, replay: &Path, out: &Path, extra: &[&str]) -> Result<i32> {
+        let args = [
+            "--driver", "replay", "--seeds", "2", "--task", "add-xor", "--task", "gcd", "--clang",
+        ]
+        .map(String::from)
+        .into_iter()
+        .chain([
+            clang.display().to_string(),
+            "--replay-dir".into(),
+            replay.display().to_string(),
+            "--out".into(),
+            out.display().to_string(),
+        ])
+        .chain(extra.iter().map(|s| s.to_string()));
+        cmd_eval(&mut lexopt::Parser::from_args(args))
+    }
+
+    /// Run into `out` until the attempt of `gcd/plain-cli` seed 1, whose recording is
+    /// unreadable, aborts the run, leaving a partial checkpoint. `None` when the
+    /// fixture cannot be made unreadable (root) or no clang is present.
+    fn interrupted_run(dir: &Path, out: &Path, extra: &[&str]) -> Option<(PathBuf, PathBuf)> {
+        use std::os::unix::fs::PermissionsExt;
+        let clang = host_clang()?;
+        let replay = dir.join("replay-bad");
+        fs::create_dir_all(replay.join("gcd/plain-cli")).unwrap();
+        let fixture = replay.join("gcd/plain-cli/1.jsonl");
+        fs::write(&fixture, b"{}").unwrap();
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&fixture).is_ok() {
+            return None; // running as root
+        }
+        assert!(resume_run(&clang, &replay, out, extra).is_err());
+        assert!(!out.join("receipt.json").exists());
+        assert!(checkpoint::meta_path(out).is_file());
+        assert!(checkpoint::attempts_path(out).is_file());
+        Some((clang, fixture))
+    }
+
+    /// Every file under `dir` with its bytes and modification time.
+    fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    let m = fs::metadata(&p).unwrap().modified().unwrap();
+                    out.insert(p.clone(), (fs::read(&p).unwrap(), m));
+                }
+            }
+        }
+        out
+    }
+
+    fn receipt_run_id(out: &Path) -> String {
+        let r = parse_json(&fs::read_to_string(out.join("receipt.json")).unwrap()).unwrap();
+        r.get("run_id")
+            .and_then(json::JsonValue::as_str)
+            .unwrap()
+            .to_string()
+    }
+
+    /// A partial checkpoint (with a torn last line and a `driver_crash` line) resumes by
+    /// running only the missing and crashed attempts, then writes a bundle identical to an
+    /// uninterrupted run up to the run id and receipt timestamp, and removes the
+    /// checkpoint. A second `--resume` of the finished bundle changes nothing.
+    #[test]
+    fn resume_runs_only_missing_and_crashed_attempts_and_matches_a_clean_run() {
+        let dir = TempDir::new("eval-resume").unwrap();
+        let out = dir.path().join("resumed");
+        let Some((clang, fixture)) = interrupted_run(dir.path(), &out, &[]) else {
+            return;
+        };
+        let clean = dir.path().join("clean");
+        let empty_replay = dir.path().join("replay-empty");
+        fs::create_dir_all(&empty_replay).unwrap();
+        assert_eq!(resume_run(&clang, &empty_replay, &clean, &[]).unwrap(), 0);
+        assert!(!checkpoint::meta_path(&clean).exists());
+        assert!(!checkpoint::attempts_path(&clean).exists());
+
+        // The interrupted run checkpointed every attempt before the failing one.
+        let ckpt = fs::read_to_string(checkpoint::attempts_path(&out)).unwrap();
+        let mut lines: Vec<String> = ckpt.lines().map(str::to_string).collect();
+        let k = lines.len();
+        assert!(k > 0 && k < 24, "{k} checkpointed attempts");
+        // Mark attempt 0 as a driver crash and leave a torn line behind it.
+        let mut first = parse_json(&lines[0]).unwrap();
+        let json::JsonValue::Object(top) = &mut first else {
+            panic!("checkpoint line is not an object");
+        };
+        let Some(json::JsonValue::Object(rec)) = top.get_mut("record") else {
+            panic!("checkpoint line has no record");
+        };
+        rec.insert("outcome".into(), json::JsonValue::from("driver_crash"));
+        lines[0] = first.to_compact_string();
+        fs::write(
+            checkpoint::attempts_path(&out),
+            format!("{}\n{{\"schedule_idx\":{k},\"run_", lines.join("\n")),
+        )
+        .unwrap();
+        // Transcripts show which attempts run again.
+        fs::remove_dir_all(out.join("transcripts")).unwrap();
+        fs::remove_file(&fixture).unwrap();
+        let replay = fixture
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+
+        assert_eq!(resume_run(&clang, replay, &out, &["--resume"]).unwrap(), 0);
+
+        let clean_rows: Vec<json::JsonValue> = fs::read_to_string(clean.join("attempts.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| parse_json(l).unwrap())
+            .collect();
+        assert_eq!(clean_rows.len(), 24);
+        let rerun: std::collections::BTreeSet<PathBuf> = clean_rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i == 0 || *i >= k)
+            .map(|(_, r)| {
+                out.join(
+                    r.get("transcript_path")
+                        .and_then(json::JsonValue::as_str)
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let written: std::collections::BTreeSet<PathBuf> =
+            snapshot(&out.join("transcripts")).into_keys().collect();
+        assert_eq!(
+            written, rerun,
+            "only attempt 0 and attempts {k}.. ran again"
+        );
+
+        let (clean_id, resumed_id) = (receipt_run_id(&clean), receipt_run_id(&out));
+        for file in [
+            "attempts.jsonl",
+            "attempts.csv",
+            "calibration.json",
+            "summary.json",
+            "scorecard.md",
+            "receipt.json",
+        ] {
+            let norm = |dir: &Path, id: &str| {
+                fs::read_to_string(dir.join(file))
+                    .unwrap()
+                    .replace(id, "RUN")
+                    .lines()
+                    .filter(|l| {
+                        !l.contains("\"timestamp_ms\"") && !l.contains("\"attempts_jsonl_sha256\"")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            assert_eq!(
+                norm(&out, &resumed_id),
+                norm(&clean, &clean_id),
+                "{file} differs from the uninterrupted run"
+            );
+        }
+        // The receipt's attempts hash covers the run id; with it substituted, the clean
+        // run's attempts.jsonl hashes to exactly the resumed receipt's value.
+        let resumed_receipt =
+            parse_json(&fs::read_to_string(out.join("receipt.json")).unwrap()).unwrap();
+        let clean_jsonl = fs::read_to_string(clean.join("attempts.jsonl"))
+            .unwrap()
+            .replace(&clean_id, &resumed_id);
+        assert_eq!(
+            resumed_receipt
+                .get("attempts_jsonl_sha256")
+                .and_then(json::JsonValue::as_str),
+            Some(Sha256::digest(clean_jsonl.as_bytes()).to_hex().as_str())
+        );
+        assert!(!checkpoint::meta_path(&out).exists());
+        assert!(!checkpoint::attempts_path(&out).exists());
+
+        let before = snapshot(&out);
+        assert_eq!(resume_run(&clang, replay, &out, &["--resume"]).unwrap(), 0);
+        assert!(
+            before == snapshot(&out),
+            "a finished bundle is left untouched"
+        );
+    }
+
+    /// `--resume` refuses a checkpoint whose fingerprint differs from this invocation and
+    /// names the field; a run without `--resume` never overwrites a checkpoint.
+    #[test]
+    fn resume_rejects_a_checkpoint_of_a_different_run() {
+        let dir = TempDir::new("eval-resume-fp").unwrap();
+        let out = dir.path().join("out");
+        let Some((clang, fixture)) = interrupted_run(dir.path(), &out, &[]) else {
+            return;
+        };
+        let replay = fixture
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let before = snapshot(&out);
+        let fails = |extra: &[&str], field: &str| {
+            let e = resume_run(&clang, replay, &out, extra)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(field), "{extra:?}: {e}");
+        };
+        fails(&["--resume", "--rng-seed", "7"], "rng_seed: checkpoint has");
+        fails(&["--resume", "--model", "other"], "model: checkpoint has");
+        fails(
+            &["--resume", "--protocol", "v2"],
+            "protocol: checkpoint has",
+        );
+        fails(&["--resume", "--max-turns", "3"], "budget: checkpoint has");
+        fails(&[], "pass --resume to continue it");
+        assert!(before == snapshot(&out), "a refused resume changes nothing");
+
+        let meta = checkpoint::meta_path(&out);
+        let text = fs::read_to_string(&meta).unwrap();
+        let mut v = parse_json(&text).unwrap();
+        if let json::JsonValue::Object(m) = &mut v {
+            m.insert("git_commit".into(), json::JsonValue::from("0000000"));
+        }
+        fs::write(&meta, v.to_pretty_string()).unwrap();
+        fails(&["--resume"], "git_commit: checkpoint has \"0000000\"");
+    }
+
+    /// `--resume` of a finished bundle exits 0 only for the invocation that wrote it; a
+    /// different fingerprint, a corrupt receipt or a tampered `attempts.jsonl` fails
+    /// closed and changes nothing.
+    #[test]
+    fn resume_of_a_completed_bundle_fails_closed_for_a_different_run() {
+        let Some(clang) = host_clang() else {
+            return;
+        };
+        let dir = TempDir::new("eval-resume-done").unwrap();
+        let out = dir.path().join("out");
+        let replay = dir.path().join("replay-empty");
+        fs::create_dir_all(&replay).unwrap();
+        assert_eq!(resume_run(&clang, &replay, &out, &[]).unwrap(), 0);
+        assert!(checkpoint::bundle_completed(&out));
+
+        let before = snapshot(&out);
+        let fails = |extra: &[&str], what: &str| {
+            let e = resume_run(&clang, &replay, &out, extra)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("--resume refused") && e.contains(what),
+                "{extra:?}: {e}"
+            );
+        };
+        fails(&["--resume", "--rng-seed", "7"], "rng_seed: receipt has");
+        fails(&["--resume", "--model", "other"], "model: receipt has");
+        fails(&["--resume", "--seeds", "1"], "seeds: receipt has");
+        fails(&["--resume", "--max-turns", "3"], "budget: receipt has");
+        assert!(before == snapshot(&out), "a refused resume changes nothing");
+        assert_eq!(resume_run(&clang, &replay, &out, &["--resume"]).unwrap(), 0);
+
+        let receipt = out.join("receipt.json");
+        let text = fs::read_to_string(&receipt).unwrap();
+        fs::write(&receipt, &text[..text.len() / 2]).unwrap();
+        fails(&["--resume"], "is not JSON");
+        fs::write(
+            &receipt,
+            text.replace("lyse-bench-receipt-v1", "lyse-bench-receipt-v0"),
+        )
+        .unwrap();
+        fails(&["--resume"], "has schema \"lyse-bench-receipt-v0\"");
+        fs::write(&receipt, &text).unwrap();
+
+        let jsonl = out.join("attempts.jsonl");
+        let rows = fs::read_to_string(&jsonl).unwrap();
+        fs::write(&jsonl, rows.replacen("\"seed\":0", "\"seed\":5", 1)).unwrap();
+        fails(&["--resume"], "attempts_jsonl_sha256");
+        fs::write(&jsonl, &rows).unwrap();
+        assert_eq!(resume_run(&clang, &replay, &out, &["--resume"]).unwrap(), 0);
+    }
+
+    #[test]
+    fn resume_needs_a_bundle_directory_and_a_scoring_driver() {
+        let Some(clang) = host_clang() else {
+            return;
+        };
+        let dir = TempDir::new("eval-resume-args").unwrap();
+        let run = |extra: &[&str]| {
+            let args = ["--task", "add-xor", "--resume", "--clang"]
+                .map(String::from)
+                .into_iter()
+                .chain([clang.display().to_string()])
+                .chain(extra.iter().map(|s| s.to_string()));
+            cmd_eval(&mut lexopt::Parser::from_args(args))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(run(&["--driver", "replay"]).contains("--resume requires --out"));
+        let out = dir.path().join("out").display().to_string();
+        let msg = run(&[
+            "--driver",
+            "print",
+            "--arm",
+            "lyse=/bin/true",
+            "--out",
+            &out,
+        ]);
+        assert!(msg.contains("--driver print"), "{msg}");
+        let legacy = dir.path().join("report.json").display().to_string();
+        let msg = run(&["--out", &legacy]);
+        assert!(msg.contains("legacy .json report"), "{msg}");
+    }
+
+    /// Under `--jobs 3` the checkpoint holds whichever attempts finished before the
+    /// failure, not a prefix; the resumed bundle still equals an uninterrupted `--jobs 3`
+    /// run up to the run id.
+    #[test]
+    fn resume_under_jobs_fills_the_gaps_in_schedule_order() {
+        let dir = TempDir::new("eval-resume-jobs").unwrap();
+        let out = dir.path().join("resumed");
+        let Some((clang, fixture)) = interrupted_run(dir.path(), &out, &["--jobs", "3"]) else {
+            return;
+        };
+        let k = fs::read_to_string(checkpoint::attempts_path(&out))
+            .unwrap()
+            .lines()
+            .count();
+        assert!(k < 24, "{k} checkpointed attempts");
+        fs::remove_file(&fixture).unwrap();
+        let replay = fixture
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        assert_eq!(
+            resume_run(&clang, replay, &out, &["--jobs", "3", "--resume"]).unwrap(),
+            0
+        );
+        let clean = dir.path().join("clean");
+        assert_eq!(
+            resume_run(&clang, replay, &clean, &["--jobs", "3"]).unwrap(),
+            0
+        );
+        let (clean_id, resumed_id) = (receipt_run_id(&clean), receipt_run_id(&out));
+        for file in ["attempts.jsonl", "summary.json", "scorecard.md"] {
+            let read =
+                |d: &Path, id: &str| fs::read_to_string(d.join(file)).unwrap().replace(id, "RUN");
+            assert_eq!(read(&out, &resumed_id), read(&clean, &clean_id), "{file}");
+        }
+        assert!(!checkpoint::meta_path(&out).exists());
+        // A jobs mismatch is refused like any other fingerprint field.
+        let again = dir.path().join("again");
+        let Some((_, fixture)) = interrupted_run(dir.path(), &again, &["--jobs", "3"]) else {
+            return;
+        };
+        let replay = fixture
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let e = resume_run(&clang, replay, &again, &["--resume"])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("jobs: checkpoint has 3, this run has 1"), "{e}");
     }
 }

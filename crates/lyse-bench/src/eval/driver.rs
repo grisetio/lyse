@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::anon::gzip_decompress;
@@ -18,7 +19,7 @@ use super::stats::SplitMix64;
 use super::usage::{
     ParsedTranscript, Usage, is_codex_stream, is_refusal, parse_claude_stream, parse_codex_stream,
 };
-use crate::util::{Result, err, run_capture};
+use crate::util::{Captured, Result, err, run_capture};
 
 /// Execution driver for evaluation attempts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -444,6 +445,279 @@ fn claude_command_with_effort(
     cmd
 }
 
+/// Capability whose lease routes every Claude invocation through the latch reverse
+/// proxy: `$LYSE_LATCH_CAP` (for example `sparks.dsgb10`), else `None`, and Claude runs
+/// exactly as configured.
+pub fn latch_cap() -> Option<String> {
+    env_value(env::var("LYSE_LATCH_CAP").ok())
+}
+
+/// Lifetime asked of every lease (`latch request --ttl`); latch caps it at the
+/// capability's default.
+const LATCH_LEASE_TTL_SECS: u64 = 10_800;
+
+/// Proxy variables removed from a Claude invocation that talks to a loopback reverse
+/// proxy, so an inherited proxy never intercepts `127.0.0.1`.
+const PROXY_ENV_VARS: [&str; 6] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+/// The process-wide lease of [`latch_cap`]: the proxy base URL and the current lease
+/// token. One lock serializes `latch request`, so concurrent attempts share one lease and
+/// a revoked lease is replaced once. The token is never logged or serialized.
+struct LatchLease {
+    base_url: Option<String>,
+    token: Option<String>,
+}
+
+static LATCH_LEASE: Mutex<LatchLease> = Mutex::new(LatchLease {
+    base_url: None,
+    token: None,
+});
+
+/// The base URL and a lease token for `cap`. `stale` is the token a rejected call used:
+/// when it is still the held one, it is dropped and a fresh lease is requested; when
+/// another attempt already replaced it, the replacement is returned.
+fn latch_lease(cap: &str, stale: Option<&str>) -> Result<(String, String)> {
+    let mut held = LATCH_LEASE.lock().unwrap_or_else(PoisonError::into_inner);
+    if held.base_url.is_none() {
+        held.base_url = Some(latch_base_url(cap)?);
+    }
+    if stale.is_some() && held.token.as_deref() == stale {
+        held.token = None;
+    }
+    if held.token.is_none() {
+        held.token = Some(request_latch_lease(cap)?);
+    }
+    match (&held.base_url, &held.token) {
+        (Some(base), Some(token)) => Ok((base.clone(), token.clone())),
+        _ => Err(err("latch lease state is incomplete")),
+    }
+}
+
+/// With [`latch_cap`] set, resolve the reverse proxy and obtain the first lease now, so a
+/// missing proxy or a refused lease fails the run before calibration or any checkpoint
+/// is written; later calls share this lease. Without it, a no-op.
+pub(super) fn ensure_latch_lease() -> Result<()> {
+    match latch_cap() {
+        Some(cap) => latch_lease(&cap, None).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+/// `$ANTHROPIC_BASE_URL` when set, else the reverse proxy path of `cap` from
+/// `latch status --json`.
+fn latch_base_url(cap: &str) -> Result<String> {
+    if let Some(url) = env_value(env::var("ANTHROPIC_BASE_URL").ok()) {
+        return Ok(url);
+    }
+    let out = run_capture(
+        Command::new("latch").args(["status", "--json"]),
+        None,
+        Duration::from_secs(30),
+    )
+    .map_err(|e| {
+        err(format!(
+            "LYSE_LATCH_CAP={cap}: cannot run `latch status`: {e}"
+        ))
+    })?;
+    latch_reverse_proxy_url(&String::from_utf8_lossy(&out.stdout), cap)
+}
+
+/// `http://<reverse_proxy_addr>/<cap with dots as dashes>` from `latch status --json`.
+pub fn latch_reverse_proxy_url(status_json: &str, cap: &str) -> Result<String> {
+    let v = parse_json(status_json.trim())
+        .map_err(|e| err(format!("`latch status --json` is not JSON: {e}")))?;
+    if let Some(code) = v.get("code").and_then(JsonValue::as_str)
+        && code != "ok"
+    {
+        return Err(latch_error("status", &v, code));
+    }
+    let addr = v
+        .get_path(&["payload", "reverse_proxy_addr"])
+        .and_then(JsonValue::as_str)
+        .filter(|a| !a.trim().is_empty())
+        .ok_or_else(|| err("`latch status --json` reports no reverse_proxy_addr"))?;
+    Ok(format!("http://{}/{}", addr.trim(), cap.replace('.', "-")))
+}
+
+/// Run `latch request <cap> --json` and return the granted lease token. Fails on every
+/// other answer (`denied`, `broker_down`, `needs_approval`, ...) with latch's own code
+/// and message; the output is never echoed, so a token cannot leak into an error.
+fn request_latch_lease(cap: &str) -> Result<String> {
+    let ttl = LATCH_LEASE_TTL_SECS.to_string();
+    let out = run_capture(
+        Command::new("latch").args([
+            "request",
+            cap,
+            "--ttl",
+            &ttl,
+            "--why",
+            "lyse-bench eval",
+            "--json",
+        ]),
+        None,
+        Duration::from_secs(60),
+    )
+    .map_err(|e| {
+        err(format!(
+            "LYSE_LATCH_CAP={cap}: cannot run `latch request`: {e}"
+        ))
+    })?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if stdout.trim().is_empty() {
+        let stderr = out.stderr_lossy();
+        let line = stderr.lines().map(str::trim).find(|l| !l.is_empty());
+        return Err(err(format!(
+            "LYSE_LATCH_CAP={cap}: `latch request` printed no lease ({})",
+            line.unwrap_or("no output")
+        )));
+    }
+    parse_latch_lease(&stdout).map_err(|e| err(format!("LYSE_LATCH_CAP={cap}: {e}")))
+}
+
+/// The `payload.lease_token` of a `lease_granted` answer of `latch request --json`.
+pub fn parse_latch_lease(json: &str) -> Result<String> {
+    let v = parse_json(json.trim()).map_err(|e| err(format!("latch answer is not JSON: {e}")))?;
+    let code = v.get("code").and_then(JsonValue::as_str).unwrap_or("");
+    if code != "ok" {
+        return Err(latch_error("request", &v, code));
+    }
+    let kind = v
+        .get_path(&["payload", "kind"])
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    if kind != "lease_granted" {
+        return Err(err(format!(
+            "latch request answered {kind:?}, not lease_granted"
+        )));
+    }
+    v.get_path(&["payload", "lease_token"])
+        .and_then(JsonValue::as_str)
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| t.trim().to_string())
+        .ok_or_else(|| err("latch lease_granted answer has no lease_token"))
+}
+
+/// A failed latch answer as an error: its code, message and, for `needs_approval`, the
+/// request to wait on.
+fn latch_error(what: &str, v: &JsonValue, code: &str) -> crate::util::BenchError {
+    let message = v.get("message").and_then(JsonValue::as_str).unwrap_or("");
+    let request_id = v
+        .get("request_id")
+        .or_else(|| v.get_path(&["payload", "request_id"]))
+        .and_then(JsonValue::as_str);
+    let mut text = format!(
+        "latch {what} failed: {}",
+        if code.is_empty() { "no code" } else { code }
+    );
+    if !message.is_empty() {
+        text.push_str(": ");
+        text.push_str(message);
+    }
+    if let Some(id) = request_id {
+        text.push_str(&format!(
+            " (approve with `latch wait {id}`, then rerun with --resume)"
+        ));
+    }
+    err(text)
+}
+
+/// True when `text` reports that the latch proxy refused a lease that is revoked or
+/// expired (`lease_revoked`, `lease_expired`, `latch: expired`). Other refusals such as
+/// `path_denied` or `denied` are not stale leases, and a fresh lease would not help.
+pub fn is_latch_lease_revoked_error(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("lease_revoked") || t.contains("lease_expired") || t.contains("latch: expired")
+}
+
+/// True when a finished Claude invocation failed because the proxy refused its lease.
+fn claude_lease_rejected(cap: &Captured) -> bool {
+    if cap.timed_out {
+        return false;
+    }
+    let parsed = parse_claude_stream(&String::from_utf8_lossy(&cap.stdout));
+    let failed = parsed.driver_failed || parsed.is_error || cap.code() != 0;
+    failed
+        && (is_latch_lease_revoked_error(&cap.stderr_lossy())
+            || parsed
+                .failure_reason
+                .as_deref()
+                .is_some_and(is_latch_lease_revoked_error)
+            || is_latch_lease_revoked_error(&parsed.final_text))
+}
+
+/// Point `cmd` at the latch reverse proxy with `token` in `X-Latch-Lease`. Toward a
+/// loopback proxy, inherited proxy variables are removed.
+fn apply_latch_env(cmd: &mut Command, base_url: &str, token: &str) {
+    cmd.env("ANTHROPIC_BASE_URL", base_url)
+        .env("ANTHROPIC_AUTH_TOKEN", "latch-proxied")
+        .env(
+            "ANTHROPIC_CUSTOM_HEADERS",
+            format!("X-Latch-Lease: {token}"),
+        )
+        .env_remove("ANTHROPIC_API_KEY");
+    if is_loopback_url(base_url) {
+        for var in PROXY_ENV_VARS {
+            cmd.env_remove(var);
+        }
+    }
+}
+
+/// True when the host of `url` is a loopback address (`127.x.x.x`, `localhost`, `::1`).
+fn is_loopback_url(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Run one Claude CLI invocation built by `build` under a hard process-group timeout;
+/// returns the capture and its wall time in ms. With [`latch_cap`] set, the invocation
+/// goes through the latch reverse proxy, and one that fails on a revoked or expired lease
+/// is run once more with a fresh lease. Without it, this is exactly `run_capture_pg`.
+fn capture_claude(
+    build: impl Fn() -> Command,
+    timeout: Duration,
+    on_spawn: Option<&(dyn Fn(u32) + Sync)>,
+) -> Result<(Captured, u64)> {
+    let run = |cmd: &mut Command| -> Result<(Captured, u64)> {
+        let t0 = Instant::now();
+        let cap = run_capture_pg(cmd, None, timeout, on_spawn)?;
+        Ok((cap, t0.elapsed().as_millis() as u64))
+    };
+    let Some(latch) = latch_cap() else {
+        return run(&mut build());
+    };
+    let (base_url, token) = latch_lease(&latch, None)?;
+    let mut cmd = build();
+    apply_latch_env(&mut cmd, &base_url, &token);
+    let first = run(&mut cmd)?;
+    if !claude_lease_rejected(&first.0) {
+        return Ok(first);
+    }
+    eprintln!(
+        "eval: the latch lease of {latch} was revoked or expired; retrying once with a fresh lease"
+    );
+    let (base_url, fresh) = latch_lease(&latch, Some(&token))?;
+    let mut cmd = build();
+    apply_latch_env(&mut cmd, &base_url, &fresh);
+    run(&mut cmd)
+}
+
 /// Build the exact Codex CLI command (verified on Codex 0.172.0 by Track 1D).
 /// Prompt is sent via stdin (`-`).
 pub fn build_codex_command(
@@ -632,9 +906,20 @@ pub fn calibrate_zero_tool_control(driver: Driver, budget: &Budget, run_dir: &Pa
     let empty_manifest = ArmManifest::synthetic(&Arm::PlainCli, probe.into());
     match driver {
         Driver::Claude => {
-            let mut cmd =
-                build_claude_command(&empty_manifest, budget, run_dir, Some(probe), Some(1), true);
-            let cap = run_capture_pg(&mut cmd, None, Duration::from_secs(90), None)?;
+            let (cap, _) = capture_claude(
+                || {
+                    build_claude_command(
+                        &empty_manifest,
+                        budget,
+                        run_dir,
+                        Some(probe),
+                        Some(1),
+                        true,
+                    )
+                },
+                Duration::from_secs(90),
+                None,
+            )?;
             let parsed = parse_claude_stream(&String::from_utf8_lossy(&cap.stdout));
             Ok(parsed
                 .first_turn_input_total
@@ -681,9 +966,11 @@ pub fn calibrate_arm(
 
     match driver {
         Driver::Claude => {
-            let mut cmd =
-                build_claude_command(manifest, budget, run_dir, Some(probe), Some(1), false);
-            let cap = run_capture_pg(&mut cmd, None, Duration::from_secs(120), None)?;
+            let (cap, _) = capture_claude(
+                || build_claude_command(manifest, budget, run_dir, Some(probe), Some(1), false),
+                Duration::from_secs(120),
+                None,
+            )?;
             let parsed = parse_claude_stream(&String::from_utf8_lossy(&cap.stdout));
             let arm_input = parsed
                 .first_turn_input_total
@@ -762,10 +1049,11 @@ pub fn run_driver(
     let wall = Duration::from_millis(budget.wall_ms.max(100));
     match driver {
         Driver::Claude => {
-            let mut cmd = build_claude_command(manifest, budget, run_dir, None, None, false);
-            let t0 = Instant::now();
-            let cap = run_capture_pg(&mut cmd, None, wall, on_spawn)?;
-            let task_ms = t0.elapsed().as_millis() as u64;
+            let (cap, task_ms) = capture_claude(
+                || build_claude_command(manifest, budget, run_dir, None, None, false),
+                wall,
+                on_spawn,
+            )?;
             let raw_stream = String::from_utf8_lossy(&cap.stdout).into_owned();
             let parsed = parse_claude_stream(&raw_stream);
             Ok(DriverRun {
@@ -910,11 +1198,11 @@ pub fn run_forced_final_answer(
     let wall = Duration::from_millis(budget.wall_ms.max(100));
     let (cap, parsed, task_ms) = match driver {
         Driver::Claude => {
-            let mut cmd =
-                build_claude_command(manifest, budget, run_dir, Some(&prompt), Some(1), true);
-            let t0 = Instant::now();
-            let cap = run_capture_pg(&mut cmd, None, wall, on_spawn)?;
-            let ms = t0.elapsed().as_millis() as u64;
+            let (cap, ms) = capture_claude(
+                || build_claude_command(manifest, budget, run_dir, Some(&prompt), Some(1), true),
+                wall,
+                on_spawn,
+            )?;
             let parsed = parse_claude_stream(&String::from_utf8_lossy(&cap.stdout));
             (cap, parsed, ms)
         }
@@ -1681,5 +1969,130 @@ mod tests {
             classify_pre_oracle_outcome(&no_answer_cap, &budget, true),
             Some(Outcome::TokenBudgetExceeded)
         );
+    }
+
+    #[test]
+    fn latch_lease_answer_parses_to_its_token_and_failures_name_their_code() {
+        let granted = r#"{"v":1,"id":"cli-1","code":"ok","payload":{"kind":"lease_granted","lease":{"lease_id":"lease_000012","cap_id":"sparks.dsgb10","verb":"http_proxy","remaining_ttl_secs":10800},"lease_token":"tok-abc123"}}"#;
+        assert_eq!(parse_latch_lease(granted).unwrap(), "tok-abc123");
+
+        let denied = r#"{"v":1,"id":"cli-1","code":"denied","message":"policy refused"}"#;
+        let e = parse_latch_lease(denied).unwrap_err().to_string();
+        assert!(e.contains("denied") && e.contains("policy refused"), "{e}");
+        let down = r#"{"v":1,"id":"cli-1","code":"broker_down","message":"latchd is locked"}"#;
+        assert!(
+            parse_latch_lease(down)
+                .unwrap_err()
+                .to_string()
+                .contains("broker_down")
+        );
+        let approval = r#"{"v":1,"code":"needs_approval","payload":{"request_id":"req_7"}}"#;
+        let e = parse_latch_lease(approval).unwrap_err().to_string();
+        assert!(
+            e.contains("needs_approval") && e.contains("latch wait req_7"),
+            "{e}"
+        );
+        let tokenless = r#"{"code":"ok","payload":{"kind":"lease_granted","lease_token":""}}"#;
+        assert!(parse_latch_lease(tokenless).is_err());
+        let other = r#"{"code":"ok","payload":{"kind":"status"}}"#;
+        assert!(parse_latch_lease(other).is_err());
+        assert!(parse_latch_lease("not json").is_err());
+
+        let status = r#"{"v":1,"code":"ok","payload":{"kind":"status","locked":false,"reverse_proxy_addr":"127.0.0.1:18851"}}"#;
+        assert_eq!(
+            latch_reverse_proxy_url(status, "sparks.dsgb10").unwrap(),
+            "http://127.0.0.1:18851/sparks-dsgb10"
+        );
+        assert!(latch_reverse_proxy_url(r#"{"code":"ok","payload":{}}"#, "x").is_err());
+        assert!(latch_reverse_proxy_url(down, "x").is_err());
+    }
+
+    #[test]
+    fn latch_revocation_is_detected_only_in_a_failed_claude_run() {
+        assert!(is_latch_lease_revoked_error(
+            "API Error: 403 latch: lease_revoked: lease lease_000012 was revoked"
+        ));
+        assert!(is_latch_lease_revoked_error(
+            "latch: expired: lease expired"
+        ));
+        assert!(is_latch_lease_revoked_error("403 latch: lease_expired"));
+        // A refusal that is not about the lease's lifetime is not retried.
+        assert!(!is_latch_lease_revoked_error("403 latch: path_denied"));
+        assert!(!is_latch_lease_revoked_error(
+            "API Error: 403 latch: denied"
+        ));
+        assert!(!is_latch_lease_revoked_error("API Error: 529 overloaded"));
+        assert!(!is_latch_lease_revoked_error("latch: denied"));
+
+        let capture = |stdout: &str, stderr: &str| Captured {
+            status: None,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+            timed_out: false,
+            elapsed: Duration::ZERO,
+        };
+        let revoked = r#"{"type":"result","subtype":"success","is_error":true,"result":"API Error: 403 {\"error\":\"latch: lease_revoked\"}","num_turns":1}"#;
+        assert!(claude_lease_rejected(&capture(revoked, "")));
+        assert!(claude_lease_rejected(&capture(
+            "",
+            "Error: 403 latch: expired"
+        )));
+        // A run that succeeded is never retried, even when its answer quotes the error.
+        let ok = r#"{"type":"result","subtype":"success","is_error":false,"result":"the log said latch: lease_revoked","num_turns":1,"usage":{"input_tokens":5,"output_tokens":5}}"#;
+        let mut ok_cap = capture(ok, "");
+        ok_cap.status = Some(std::process::ExitStatus::default());
+        assert!(!claude_lease_rejected(&ok_cap));
+        // Other failures and timeouts are not lease failures.
+        let overloaded = r#"{"type":"result","subtype":"success","is_error":true,"result":"API Error: 529 overloaded","num_turns":1}"#;
+        assert!(!claude_lease_rejected(&capture(overloaded, "")));
+        assert!(!claude_lease_rejected(&capture(
+            "",
+            "Error: 403 latch: path_denied"
+        )));
+        let mut timed_out = capture(revoked, "");
+        timed_out.timed_out = true;
+        assert!(!claude_lease_rejected(&timed_out));
+    }
+
+    #[test]
+    fn latch_env_routes_claude_to_the_proxy_and_drops_loopback_proxies() {
+        let env_of = |cmd: &Command, key: &str| -> Option<Option<String>> {
+            cmd.get_envs()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        let mut cmd = Command::new("claude");
+        apply_latch_env(&mut cmd, "http://127.0.0.1:18851/sparks-dsgb10", "tok");
+        assert_eq!(
+            env_of(&cmd, "ANTHROPIC_BASE_URL"),
+            Some(Some("http://127.0.0.1:18851/sparks-dsgb10".into()))
+        );
+        assert_eq!(
+            env_of(&cmd, "ANTHROPIC_CUSTOM_HEADERS"),
+            Some(Some("X-Latch-Lease: tok".into()))
+        );
+        assert_eq!(
+            env_of(&cmd, "ANTHROPIC_AUTH_TOKEN"),
+            Some(Some("latch-proxied".into()))
+        );
+        assert_eq!(env_of(&cmd, "ANTHROPIC_API_KEY"), Some(None));
+        for var in PROXY_ENV_VARS {
+            assert_eq!(env_of(&cmd, var), Some(None), "{var}");
+        }
+
+        let mut remote = Command::new("claude");
+        apply_latch_env(
+            &mut remote,
+            "https://proxy.example.com/sparks-dsgb10",
+            "tok",
+        );
+        assert_eq!(env_of(&remote, "ANTHROPIC_API_KEY"), Some(None));
+        assert_eq!(env_of(&remote, "HTTPS_PROXY"), None);
+
+        assert!(is_loopback_url("http://localhost:8080/x"));
+        assert!(is_loopback_url("http://127.0.0.1:18851/sparks-dsgb10"));
+        assert!(is_loopback_url("http://[::1]:9/x"));
+        assert!(!is_loopback_url("https://api.anthropic.com"));
+        assert!(!is_loopback_url("http://127.evil.example/x"));
     }
 }

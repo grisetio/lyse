@@ -1,8 +1,9 @@
 //! Transcript anonymization, redaction, SHA-256 digesting, and gzip storage.
 //!
 //! Removes `$RUN_DIR`, `$HOME`, username/hostname leakage, API keys (`sk-...`,
-//! `ANTHROPIC_*`, `OPENAI_*`, `Bearer ...`), email addresses, and driver
-//! session/request IDs before persisting transcripts as `.jsonl.gz`.
+//! `ANTHROPIC_*`, `OPENAI_*`, `Bearer ...`), latch lease tokens (`X-Latch-Lease: ...`,
+//! `ANTHROPIC_CUSTOM_HEADERS`), email addresses, and driver session/request IDs before
+//! persisting transcripts as `.jsonl.gz`.
 
 use std::env;
 use std::fs;
@@ -77,8 +78,14 @@ pub fn scrub_transcript(raw: &str, run_dir: &Path) -> String {
     s = redact_prefixed_tokens(&s, "ghp_", 16, "<REDACTED_KEY>");
     s = redact_prefixed_tokens(&s, "hf_", 16, "<REDACTED_KEY>");
     s = redact_bearer_tokens(&s);
+    // Before the env assignments: `ANTHROPIC_CUSTOM_HEADERS=X-Latch-Lease: <token>` has a
+    // space before the token, where an env value ends.
+    s = redact_latch_lease_headers(&s);
+    s = redact_json_string_field(&s, "ANTHROPIC_CUSTOM_HEADERS", "<REDACTED>");
     for env_key in [
         "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_CUSTOM_HEADERS",
         "OPENAI_API_KEY",
         "GEMINI_API_KEY",
         "GITHUB_TOKEN",
@@ -157,6 +164,61 @@ fn redact_bearer_tokens(input: &str) -> String {
                 out.push_str("Bearer <REDACTED_KEY>");
                 i = end;
                 continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Header carrying a latch lease token to the latch reverse proxy, matched without case.
+const LATCH_LEASE_HEADER: &str = "x-latch-lease";
+
+/// Replace the token of every `X-Latch-Lease: <token>` (header name in any case, spaces
+/// or tabs around `:`, a `"` or `\"` around the name or the value as in a JSON header map)
+/// with `<REDACTED_KEY>`. The token is `[A-Za-z0-9._~+/-]+=*`.
+fn redact_latch_lease_headers(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let skip_ws = |mut j: usize| {
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+            j += 1;
+        }
+        j
+    };
+    let skip_quote = |j: usize| {
+        if bytes[j..].starts_with(b"\\\"") {
+            j + 2
+        } else if bytes.get(j) == Some(&b'"') {
+            j + 1
+        } else {
+            j
+        }
+    };
+    let is_lease_char =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'-');
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if lower[i..].starts_with(LATCH_LEASE_HEADER) {
+            let mut j = skip_ws(skip_quote(i + LATCH_LEASE_HEADER.len()));
+            if bytes.get(j) == Some(&b':') {
+                j = skip_quote(skip_ws(j + 1));
+                let start = j;
+                while j < bytes.len() && is_lease_char(bytes[j]) {
+                    j += 1;
+                }
+                if j > start {
+                    while j < bytes.len() && bytes[j] == b'=' {
+                        j += 1;
+                    }
+                    out.push_str(&input[i..start]);
+                    out.push_str("<REDACTED_KEY>");
+                    i = j;
+                    continue;
+                }
             }
         }
         let ch = input[i..].chars().next().unwrap();
@@ -410,6 +472,69 @@ mod tests {
             crate::eval::json::parse_json(&scrubbed).is_ok(),
             "{scrubbed}"
         );
+    }
+
+    #[test]
+    fn scrubs_latch_lease_headers_in_any_case() {
+        let run_dir = Path::new("/tmp/eval-run-latch");
+        for (raw, token) in [
+            (
+                "X-Latch-Lease: lt_AbC.123~x+y/z-9==",
+                "lt_AbC.123~x+y/z-9==",
+            ),
+            ("x-latch-lease:tok-lower_1", "tok-lower_1"),
+            ("curl -H 'X-LATCH-LEASE \t:  Tok.UPPER' ...", "Tok.UPPER"),
+            (
+                r#"{"headers":{"X-Latch-Lease":"tok-json-map"}}"#,
+                "tok-json-map",
+            ),
+            (
+                r#"{"text":"{\"x-Latch-lease\": \"tok-escaped\"}"}"#,
+                "tok-escaped",
+            ),
+        ] {
+            let scrubbed = scrub_transcript(raw, run_dir);
+            assert!(!scrubbed.contains(token), "{raw} -> {scrubbed}");
+            assert!(scrubbed.contains("<REDACTED_KEY>"), "{raw} -> {scrubbed}");
+        }
+        let json = r#"{"text":"sent X-Latch-Lease: lt_secret.token+1= to the proxy"}"#;
+        let scrubbed = scrub_transcript(json, run_dir);
+        assert_eq!(
+            scrubbed,
+            r#"{"text":"sent X-Latch-Lease: <REDACTED_KEY> to the proxy"}"#
+        );
+        assert!(crate::eval::json::parse_json(&scrubbed).is_ok());
+        // A mention without a value is left alone.
+        let mention = "the X-Latch-Lease header";
+        assert_eq!(scrub_transcript(mention, run_dir), mention);
+    }
+
+    #[test]
+    fn scrubs_anthropic_custom_headers_values() {
+        let run_dir = Path::new("/tmp/eval-run-latch");
+        let env_line = "env ANTHROPIC_CUSTOM_HEADERS=X-Latch-Lease: lt_env.secret/42== claude -p";
+        let scrubbed = scrub_transcript(env_line, run_dir);
+        assert!(!scrubbed.contains("lt_env.secret"), "{scrubbed}");
+        assert!(
+            scrubbed.contains("ANTHROPIC_CUSTOM_HEADERS=<REDACTED>"),
+            "{scrubbed}"
+        );
+        assert!(scrubbed.ends_with(" claude -p"), "{scrubbed}");
+
+        let other =
+            "ANTHROPIC_CUSTOM_HEADERS=X-Other:opaque-value-1 ANTHROPIC_AUTH_TOKEN=latch-proxied";
+        let scrubbed = scrub_transcript(other, run_dir);
+        assert!(!scrubbed.contains("opaque-value-1"), "{scrubbed}");
+        assert!(!scrubbed.contains("latch-proxied"), "{scrubbed}");
+
+        let json = r#"{"env":{"ANTHROPIC_CUSTOM_HEADERS":"X-Other: opaque value 2","ok":1}}"#;
+        let scrubbed = scrub_transcript(json, run_dir);
+        assert!(!scrubbed.contains("opaque value 2"), "{scrubbed}");
+        assert!(
+            scrubbed.contains(r#""ANTHROPIC_CUSTOM_HEADERS":"<REDACTED>""#),
+            "{scrubbed}"
+        );
+        assert!(crate::eval::json::parse_json(&scrubbed).is_ok());
     }
 
     #[test]
