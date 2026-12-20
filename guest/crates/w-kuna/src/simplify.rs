@@ -1,65 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Deterministic cleanup of a translated C token stream (closed Token IR only).
-//!
-//! Optimized and SIMD code decompiles to pseudocode full of noise that carries no meaning: dozens
-//! of declarations for stack slots the body never touches, `x + 0` identities, and stacked
-//! identical casts. Optimized integer code also comes out in idioms that hide what it computes:
-//! rotates spelled as two shifts, range checks spelled as unsigned wrap-around, and 64-bit
-//! constants spelled as negated hex. [`simplify_tokens`] removes the noise and rewrites those
-//! idioms in place.
-//!
-//! Every token it emits is a closed variant: a token copied from the input, a structural keyword,
-//! operator, punctuation, or space, a [`Token::Number`] with a width in `1..=64`, or a
-//! [`Token::SafeToken`] found by exact lookup in the host allowlist (`rotl64` and friends). The
-//! output therefore passes [`Token::validate`] whenever the input does (INV-RED-1..4).
-//!
-//! Every rewrite preserves the meaning of the C program under C17 on LP64. When the token stream
-//! does not prove a rewrite safe (an ambiguous cast or call, a line that may not be a declaration,
-//! a local whose type is not proven), the tokens stay.
-//!
-//! The rewrites, applied until none fires, then followed by declaration pruning:
-//!
-//! 1. Identical adjacent casts collapse: `(unsigned int)(unsigned int)v1` becomes
-//!    `(unsigned int)v1`. Distinct casts such as `(unsigned int)(int)v1` stay.
-//! 2. Trivial identities fold: `E + 0`, `E - 0`, `E ^ 0`, and `E | 0` become `E` when the `0` is the
-//!    whole right operand. `<< 0`, `>> 0`, `& 0`, `* 0`, comparisons, and compound assignments
-//!    are never touched.
-//! 3. Parentheses around a single local or number go when the context cannot read them as a call,
-//!    a cast, or a control-statement header: `x = (v1);` becomes `x = v1;`.
-//! 4. Negated hex constants in proven unsigned contexts become the unsigned value they convert
-//!    to: with `uint64_t v0`, `v0 * -0x61c8864e7a143579` becomes `v0 * 0x9e3779b185ebca87`.
-//! 5. Unsigned wrap-around range checks become plain comparisons: with `uint64_t v30`,
-//!    `v30 - 0x41 <= 0xffffffffffffffbf` becomes `(v30 == 0 || v30 > 0x40)`.
-//! 6. Byte swaps become `calc` built-ins: with `uint32_t v1`,
-//!    `v1 >> 24 | (v1 >> 8 & 0xff00) | (v1 << 8 & 0xff0000) | v1 << 24` becomes `bswap32(v1)`
-//!    (and `bswap16`, `bswap64`).
-//! 7. Rotates become calls to the `calc` built-ins: with `uint64_t v3`, `v3 * 0x80000 | v3 >> 0x2d`
-//!    becomes `rotl64(v3, 19)`. With `uint8_t v1`, `(uint8_t)(v1 << 3 | v1 >> 5)` becomes
-//!    `rotl8(v1, 3)` (and `rotl16`), but only where a cast, a mask, or an assignment truncates the
-//!    bits that `int` promotion keeps.
-//! 8. Strength-reduced unsigned division and remainder fold back: with `uint32_t v1`,
-//!    `(uint32_t)((uint64_t)v1 * 0xcccccccd >> 0x23)` becomes `(v1 / 10)`, and
-//!    `v1 - (v1 / 10) * 10` becomes `(v1 % 10)`.
-//! 9. SSE/AVX byte-equality checks (`pcmpeqb` lanes into a byte array, then a `pmovmskb` mask
-//!    compared with all ones) become `memcmp(&v1, &dat_402010, 8) == 0 && ...`.
-//! 10. Unused declarations in the function's leading declaration block go: `char v57 [16];` is
-//!     removed when `v57` appears nowhere else. Declarations with an initializer, parameters, and
-//!     any line that is not plainly a declaration stay.
-//!
-//! Rewrites 6 to 8 evaluate the expression bit by bit under C17 promotion: every
-//! result bit must be zero or a copy of one operand bit, and anything undefined or
-//! implementation-defined fails the rewrite. Rewrite 9 holds under every plain-`char` signedness
-//! and both plausible right shifts of a negative value.
-//!
-//! Rewrites 4 to 8 rely on proven integer types. A local's type is proven only when the stream
-//! holds exactly one declaration of it (a parameter or a declaration statement) whose shape is
-//! `<specifiers> v<N>` with no pointer, array, or typedef. Only `uint32_t`/`unsigned int` and
-//! `uint64_t`/`unsigned long`/`size_t`/`uintptr_t` qualify: narrower unsigned types promote to
-//! signed `int`, and signed types overflow instead of wrapping. The narrow-rotate and byte-swap
-//! proofs also accept `uint8_t`/`unsigned char` and `uint16_t`/`unsigned short` operands, because
-//! they model the promotion exactly.
-
 use std::cell::Cell;
 use std::collections::HashMap;
 
@@ -67,12 +7,8 @@ use lyse_proto::token::{
     DiagCode, Keyword, Layout, Operator, Punct, Radix, Token, lookup_safe_token, safe_token_name,
 };
 
-/// Upper bound on rewrite rounds. Each round either removes tokens or rewrites an idiom into a form
-/// no rewrite matches again, so the loop settles quickly; the bound only caps the work on
-/// adversarial input.
 const MAX_ROUNDS: usize = 16;
 
-/// Simplify a translated C token stream in place.
 pub fn simplify_tokens(tokens: &mut Vec<Token>) {
     for _ in 0..MAX_ROUNDS {
         let mut changed = collapse_identical_casts(tokens);
@@ -92,13 +28,8 @@ pub fn simplify_tokens(tokens: &mut Vec<Token>) {
     prune_unused_declarations(tokens);
 }
 
-// ===========================================================================
-// Token classes
-// ===========================================================================
-
 const SP: Token = Token::Layout(Layout::Space);
 
-/// Keywords that can spell a type in a cast or a declaration.
 fn is_type_keyword(k: Keyword) -> bool {
     use Keyword::*;
     matches!(
@@ -133,7 +64,6 @@ fn is_type_keyword(k: Keyword) -> bool {
     )
 }
 
-/// A token that may appear inside a type name: type keywords, type and symbol names, and `*`.
 fn is_typeish(t: &Token) -> bool {
     match *t {
         Token::Keyword(k) => is_type_keyword(k),
@@ -144,7 +74,6 @@ fn is_typeish(t: &Token) -> bool {
     }
 }
 
-/// A token that only a type name can hold: a type keyword or a type handle.
 fn is_type_anchor(t: &Token) -> bool {
     match *t {
         Token::Keyword(k) => is_type_keyword(k),
@@ -153,7 +82,6 @@ fn is_type_anchor(t: &Token) -> bool {
     }
 }
 
-/// Binary precedence of an operator, higher binds tighter; `None` for non-binary operators.
 fn binary_precedence(op: Operator) -> Option<u8> {
     use Operator::*;
     Some(match op {
@@ -172,22 +100,14 @@ fn binary_precedence(op: Operator) -> Option<u8> {
     })
 }
 
-// ===========================================================================
-// Stream navigation
-// ===========================================================================
-
-/// Index of the nearest token before `i` that is not a space.
 fn prev_sig(t: &[Token], i: usize) -> Option<usize> {
     (0..i).rev().find(|&j| t[j] != SP)
 }
 
-/// Index of the nearest token after `i` that is not a space.
 fn next_sig(t: &[Token], i: usize) -> Option<usize> {
     (i + 1..t.len()).find(|&j| t[j] != SP)
 }
 
-/// Paren structure of one stream: the partner of every matched `(` and `)`, and whether each
-/// token lies inside a `sizeof ( ... )` operand.
 struct Parens {
     partner: Vec<Option<usize>>,
     in_sizeof: Vec<bool>,
@@ -197,7 +117,6 @@ impl Parens {
     fn new(t: &[Token]) -> Self {
         let mut partner = vec![None; t.len()];
         let mut in_sizeof = vec![false; t.len()];
-        // (index of `(`, opened by `sizeof`)
         let mut stack: Vec<(usize, bool)> = Vec::new();
         let mut sizeof_depth = 0usize;
         for (i, tok) in t.iter().enumerate() {
@@ -228,8 +147,6 @@ impl Parens {
         Self { partner, in_sizeof }
     }
 
-    /// The `( ... )` group at `open..=close` holds a type name: only type tokens, at least one
-    /// of which is a type keyword or handle, or a trailing `*` (`(T *)` cannot be an expression).
     fn cast_content(t: &[Token], open: usize, close: usize) -> bool {
         let inner = &t[open + 1..close];
         if inner.iter().all(|x| *x == SP) || !inner.iter().all(is_typeish) {
@@ -242,9 +159,6 @@ impl Parens {
             )
     }
 
-    /// The token at `i` ends an operand: a name, a literal, `]`, or the `)` of a call or a
-    /// parenthesized expression. A `)` that closes a type-like group or a control-statement
-    /// header does not.
     fn is_operand_end(&self, t: &[Token], i: usize) -> bool {
         match t[i] {
             Token::Local(_)
@@ -275,8 +189,6 @@ impl Parens {
         }
     }
 
-    /// The `(` at `open` starts a cast: its group holds a type name, and the token before it
-    /// neither ends an operand (a call) nor is `sizeof` (`sizeof (T)`).
     fn cast_close(&self, t: &[Token], open: usize) -> Option<usize> {
         if t[open] != Token::Punct(Punct::LParen) {
             return None;
@@ -293,15 +205,10 @@ impl Parens {
     }
 }
 
-/// Removing tokens would leave the number at `kept` directly against the operator at `next`.
-///
-/// Tokens render by concatenation, and C reads `0x1e` followed by `-1` as one malformed
-/// preprocessing number (`0x1e-1`), so a number never becomes adjacent to an operator.
 fn number_meets_operator(t: &[Token], kept: usize, next: usize) -> bool {
     matches!(t[kept], Token::Number { .. }) && matches!(t.get(next), Some(Token::Operator(_)))
 }
 
-/// Drop every token whose `remove` flag is set. Returns true when any was dropped.
 fn compact(tokens: &mut Vec<Token>, remove: &[bool]) -> bool {
     if !remove.iter().any(|&r| r) {
         return false;
@@ -311,11 +218,6 @@ fn compact(tokens: &mut Vec<Token>, remove: &[bool]) -> bool {
     true
 }
 
-// ===========================================================================
-// Rewrites
-// ===========================================================================
-
-/// `(T)(T)x` -> `(T)x` for two adjacent casts with identical token sequences.
 fn collapse_identical_casts(tokens: &mut Vec<Token>) -> bool {
     let t: &[Token] = tokens;
     let parens = Parens::new(t);
@@ -336,8 +238,6 @@ fn collapse_identical_casts(tokens: &mut Vec<Token>) -> bool {
         if t[open + 1..close] != t[open2 + 1..close2] {
             continue;
         }
-        // The second group is a type name too, so it casts whatever follows; a brace would make
-        // it a compound literal instead.
         match next_sig(t, close2).map(|n| t[n]) {
             None | Some(Token::Punct(Punct::LBrace)) => continue,
             Some(_) => {}
@@ -347,7 +247,6 @@ fn collapse_identical_casts(tokens: &mut Vec<Token>) -> bool {
     compact(tokens, &remove)
 }
 
-/// The stream may hold floating-point values, where `x + 0` is not `x` (`-0.0 + 0 == +0.0`).
 fn may_hold_floats(t: &[Token]) -> bool {
     t.iter().any(|x| {
         matches!(
@@ -358,13 +257,6 @@ fn may_hold_floats(t: &[Token]) -> bool {
     })
 }
 
-/// `E + 0`, `E - 0`, `E ^ 0`, `E | 0` -> `E`, where the literal `0` is the operator's whole right
-/// operand.
-///
-/// The token after the `0` must close the expression or be a binary operator of the same or
-/// lower precedence. All four operators are left-associative, so `E op 0` is then a complete
-/// node of the parse tree and replacing it with `E` changes no other node. Only `sizeof` can
-/// observe the integer promotion the identity performs, so operands of `sizeof` are skipped.
 fn fold_trivial_identities(tokens: &mut Vec<Token>) -> bool {
     let t: &[Token] = tokens;
     let parens = Parens::new(t);
@@ -386,8 +278,6 @@ fn fold_trivial_identities(tokens: &mut Vec<Token>) -> bool {
         if !parens.is_operand_end(t, p) {
             continue;
         }
-        // Guard unary `+0` / `-0` after non-keyword typedef casts like `(int128_t)-0`
-        // or `(typedef_sym)+0`, whose inner tokens are all typeish (`SafeToken` / `SymRef`).
         if after_typedef_cast(t, &parens, op, p) {
             continue;
         }
@@ -414,13 +304,6 @@ fn fold_trivial_identities(tokens: &mut Vec<Token>) -> bool {
     compact(tokens, &remove)
 }
 
-/// `(v1)` -> `v1` and `(5)` -> `5` where the parentheses group a lone primary expression.
-///
-/// The token before the `(` must be an operator, `(`, `[`, `,`, `return ` (with its space), or
-/// the `)` of a cast, so the group cannot be a call, a cast, or a statement header. The token
-/// after the `)` must close the expression or be a binary or assignment operator, so no postfix
-/// operator changes meaning. Tokens render by concatenation; an operator next to a name or a
-/// number always reads back as the same tokens.
 fn drop_redundant_parens(tokens: &mut Vec<Token>) -> bool {
     let t: &[Token] = tokens;
     let parens = Parens::new(t);
@@ -481,27 +364,19 @@ fn drop_redundant_parens(tokens: &mut Vec<Token>) -> bool {
     compact(tokens, &remove)
 }
 
-// ===========================================================================
-// Proven integer types
-// ===========================================================================
-
-/// An integer type as C17 on LP64 lays it out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct IntType {
     width: u8,
     unsigned: bool,
 }
 
-/// The type one declaration gives its local.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VarType {
     Int(IntType),
-    /// A pointer, array, struct, typedef, floating-point, or ambiguous declaration.
     Unknown,
 }
 
 impl VarType {
-    /// The width of an unsigned type whose arithmetic wraps without promotion to `int`.
     fn wrapping_width(self) -> Option<u8> {
         match self {
             Self::Int(IntType {
@@ -513,7 +388,6 @@ impl VarType {
     }
 }
 
-/// What one declaration site says about one local.
 #[derive(Clone, Copy, Debug)]
 struct DeclSite {
     id: u32,
@@ -521,7 +395,6 @@ struct DeclSite {
     volatile: bool,
 }
 
-/// What the whole stream proves about one local.
 #[derive(Clone, Copy, Debug, Default)]
 struct VarInfo {
     decls: usize,
@@ -529,8 +402,6 @@ struct VarInfo {
     ty: Option<VarType>,
 }
 
-/// The type a run of declaration specifiers (or the inside of a cast) spells, and whether it is
-/// `volatile`. Anything that is not plainly an integer type is [`VarType::Unknown`].
 fn specifier_type<'a>(specs: impl IntoIterator<Item = &'a Token>) -> (VarType, bool) {
     let mut fixed: Option<IntType> = None;
     let mut fixed_count = 0usize;
@@ -599,7 +470,6 @@ fn specifier_type<'a>(specs: impl IntoIterator<Item = &'a Token>) -> (VarType, b
     } else {
         let is_unsigned = unsigned == 1;
         let width = match (chr, short, int, long) {
-            // Plain `char` has implementation-defined signedness: never call it unsigned.
             (1, 0, 0, 0) => Some(8),
             (0, 1, 0 | 1, 0) => Some(16),
             (0, 0, 0 | 1, 1 | 2) => Some(64),
@@ -615,7 +485,6 @@ fn specifier_type<'a>(specs: impl IntoIterator<Item = &'a Token>) -> (VarType, b
     (ty.map_or(VarType::Unknown, VarType::Int), volatile)
 }
 
-/// A token that can start or continue the specifiers of a declaration.
 fn is_spec_word(t: &Token) -> bool {
     is_decl_spec(t)
         || matches!(
@@ -624,7 +493,6 @@ fn is_spec_word(t: &Token) -> bool {
         )
 }
 
-/// Index of the function body's `{`: the first `{` outside parentheses.
 fn body_open(t: &[Token]) -> Option<usize> {
     let mut depth = 0usize;
     t.iter().position(|x| match x {
@@ -641,11 +509,6 @@ fn body_open(t: &[Token]) -> Option<usize> {
     })
 }
 
-/// Record the declarators of one declaration spanning `t[a..b]` (without its `;`).
-///
-/// Every local outside an initializer counts as declared here (array bounds included, which only
-/// makes the proof more conservative). The declaration gives a type only in the shape
-/// `<specifiers> v<N> [= <init>]`; every other shape records [`VarType::Unknown`].
 fn record_declaration(t: &[Token], a: usize, b: usize, sites: &mut HashMap<usize, DeclSite>) {
     let idxs: Vec<usize> = (a..b)
         .filter(|&j| !matches!(t[j], Token::Layout(_) | Token::Diag(_)))
@@ -686,7 +549,6 @@ fn record_declaration(t: &[Token], a: usize, b: usize, sites: &mut HashMap<usize
     }
 }
 
-/// A statement starting at `i` declares something.
 fn starts_declaration(t: &[Token], i: usize) -> bool {
     match t[i] {
         Token::Keyword(k) => {
@@ -697,7 +559,6 @@ fn starts_declaration(t: &[Token], i: usize) -> bool {
                 )
         }
         Token::TypeRef { .. } => true,
-        // A typedef name, but not a call or an assignment to a global.
         Token::SymRef(_) | Token::SafeToken(_) => {
             let mut j = i + 1;
             while j < t.len()
@@ -714,8 +575,6 @@ fn starts_declaration(t: &[Token], i: usize) -> bool {
     }
 }
 
-/// The token that ends the declaration starting at `s`: its `;`, the `)` closing a `for` header,
-/// or a `{`/`}` at its own level.
 fn declaration_end(t: &[Token], s: usize) -> usize {
     let mut depth = 0usize;
     for (j, tok) in t.iter().enumerate().skip(s) {
@@ -736,20 +595,15 @@ fn declaration_end(t: &[Token], s: usize) -> usize {
     t.len()
 }
 
-/// What the stream proves about the type of every local.
 struct Types {
     vars: HashMap<u32, VarInfo>,
 }
 
 impl Types {
-    /// Collect every declaration site: the parameters in the function header, every declaration
-    /// statement in the body, and, as a safety net, any local that directly follows a type word.
-    /// A local declared more than once (shadowed or redeclared) gets no proven type.
     fn new(t: &[Token], parens: &Parens) -> Self {
         let mut sites: HashMap<usize, DeclSite> = HashMap::new();
         let body = body_open(t);
 
-        // Parameters: the `( ... )` group right before the body.
         if let Some(lb) = body
             && let Some(close) = prev_code(t, lb)
             && t[close] == Token::Punct(Punct::RParen)
@@ -773,9 +627,7 @@ impl Types {
             record_declaration(t, start, close, &mut sites);
         }
 
-        // Declaration statements in the body (or the whole stream when there is no body).
         let mut at_start = true;
-        // End of the last recorded declaration, and how far its locals were already tainted.
         let (mut covered, mut tainted) = (0usize, 0usize);
         for i in body.map_or(0, |b| b + 1)..t.len() {
             if matches!(t[i], Token::Layout(_) | Token::Diag(_)) {
@@ -783,9 +635,6 @@ impl Types {
             }
             if at_start && starts_declaration(t, i) {
                 if i < covered {
-                    // A declaration inside another one's initializer (a GNU statement
-                    // expression). Every local up to the outer end counts as declared with no
-                    // proven type, so each token is visited once and the scan stays linear.
                     for (j, tok) in t.iter().enumerate().take(covered).skip(i.max(tainted)) {
                         if let Token::Local(id) = *tok {
                             sites.entry(j).or_insert(DeclSite {
@@ -811,7 +660,6 @@ impl Types {
             };
         }
 
-        // Safety net: `<type word> [*]* v<N>` anywhere is a declaration site.
         for (j, tok) in t.iter().enumerate() {
             let Token::Local(id) = *tok else { continue };
             let mut p = j;
@@ -856,15 +704,12 @@ impl Types {
         Self { vars }
     }
 
-    /// The local is declared exactly once and is not `volatile`, so reading it twice in one
-    /// side-effect-free expression yields the same value both times.
     fn pure_local(&self, id: u32) -> bool {
         self.vars
             .get(&id)
             .is_some_and(|v| v.decls == 1 && !v.volatile)
     }
 
-    /// The integer type of a pure local whose single declaration spells a plain integer type.
     fn int_type(&self, id: u32) -> Option<IntType> {
         if !self.pure_local(id) {
             return None;
@@ -875,7 +720,6 @@ impl Types {
         }
     }
 
-    /// The width (32 or 64) of a local proven to be a wrapping unsigned integer.
     fn wrapping_width(&self, id: u32) -> Option<u8> {
         if !self.pure_local(id) {
             return None;
@@ -884,16 +728,8 @@ impl Types {
     }
 }
 
-// ===========================================================================
-// Expression boundaries
-// ===========================================================================
-
-/// Binary precedence of a comparison (`<`, `<=`, `>`, `>=`).
 const PREC_RELATIONAL: u8 = 10;
-/// Precedence below every binary operator and `?:`: the operand of an assignment.
 const PREC_ASSIGN: u8 = 2;
-/// How many redundant parenthesis levels an idiom operand may sit in. Bounds the recursion on
-/// adversarial input.
 const MAX_GROUP_DEPTH: u8 = 8;
 
 fn is_assign_op(o: Operator) -> bool {
@@ -914,17 +750,14 @@ fn is_assign_op(o: Operator) -> bool {
     )
 }
 
-/// Index of the nearest token before `i` that is not layout.
 fn prev_code(t: &[Token], i: usize) -> Option<usize> {
     (0..i).rev().find(|&j| !matches!(t[j], Token::Layout(_)))
 }
 
-/// Index of the nearest token after `i` that is not layout.
 fn next_code(t: &[Token], i: usize) -> Option<usize> {
     (i + 1..t.len()).find(|&j| !matches!(t[j], Token::Layout(_)))
 }
 
-/// The `(` at `open` begins the header of `if`, `while`, `for`, or `switch`.
 fn is_control_header(t: &[Token], open: usize) -> bool {
     matches!(
         prev_sig(t, open).map(|p| t[p]),
@@ -934,9 +767,6 @@ fn is_control_header(t: &[Token], open: usize) -> bool {
     )
 }
 
-/// An expression that starts right after the token at `p` is a whole operand of a binary
-/// operator of precedence `prec`: nothing before it binds tighter or equally (left associativity)
-/// and no unary operator or cast applies to it.
 fn opens_operand(t: &[Token], parens: &Parens, p: Option<usize>, prec: u8) -> bool {
     let Some(p) = p else { return true };
     match t[p] {
@@ -952,7 +782,6 @@ fn opens_operand(t: &[Token], parens: &Parens, p: Option<usize>, prec: u8) -> bo
         Token::Punct(Punct::RParen) => parens.partner[p].is_some_and(|o| is_control_header(t, o)),
         Token::Keyword(Keyword::Return | Keyword::Else | Keyword::Do) => true,
         Token::Operator(o) if is_assign_op(o) => true,
-        // A binary operator follows an operand; the same token after an operator is unary.
         Token::Operator(o) => {
             binary_precedence(o).is_some_and(|q| q < prec)
                 && prev_code(t, p).is_some_and(|pp| {
@@ -963,9 +792,6 @@ fn opens_operand(t: &[Token], parens: &Parens, p: Option<usize>, prec: u8) -> bo
     }
 }
 
-/// The operator `o` follows the `)` at `pp` of a non-keyword typedef cast such as `(int128_t)`
-/// or `(typedef_sym)`, whose inner tokens are all typeish (`SafeToken` / `SymRef`). Such a group
-/// may be a cast, which makes `+`, `-`, `*`, and `&` unary rather than binary.
 fn after_typedef_cast(t: &[Token], parens: &Parens, o: Operator, pp: usize) -> bool {
     if !matches!(
         o,
@@ -981,8 +807,6 @@ fn after_typedef_cast(t: &[Token], parens: &Parens, o: Operator, pp: usize) -> b
     !inner.iter().all(|x| *x == SP) && inner.iter().all(is_typeish)
 }
 
-/// An expression that ends right before the token at `n` is a whole operand of a binary operator
-/// of precedence `prec`: nothing after it binds tighter, and no postfix operator applies to it.
 fn closes_operand(t: &[Token], n: Option<usize>, prec: u8) -> bool {
     let Some(n) = n else { return true };
     match t[n] {
@@ -999,12 +823,6 @@ fn closes_operand(t: &[Token], n: Option<usize>, prec: u8) -> bool {
     }
 }
 
-// ===========================================================================
-// Integer constants
-// ===========================================================================
-
-/// An integer constant as it renders: the renderer masks the value to the token's width and
-/// prints no suffix, so the rendered value and radix decide its C type.
 #[derive(Clone, Copy, Debug)]
 struct Lit {
     value: u64,
@@ -1039,14 +857,6 @@ fn mask(width: u8) -> u64 {
     }
 }
 
-/// The constant converts to its exact value in arithmetic with a `width`-bit unsigned operand,
-/// and does not widen that arithmetic past `width` bits.
-///
-/// With a 64-bit unsigned operand every non-negative constant qualifies except an unsuffixed
-/// decimal above `LONG_MAX`, which has no standard type. With a 32-bit one the constant must be
-/// `int` or `unsigned int`: a hex value up to `UINT_MAX` or a decimal value up to `INT_MAX`. The
-/// token must also be at most 32 bits wide, because a 64-bit token may come from an `l`-suffixed
-/// literal, which is `long`.
 fn converts_exactly(l: Lit, width: u8) -> bool {
     match width {
         64 => l.radix != Radix::Dec || l.value <= i64::MAX as u64,
@@ -1067,11 +877,6 @@ fn number(value: u64, radix: Radix) -> Token {
     }
 }
 
-// ===========================================================================
-// Splicing
-// ===========================================================================
-
-/// A token that renders as an identifier-like word, so it cannot touch another word.
 fn is_word(t: &Token) -> bool {
     !matches!(
         t,
@@ -1079,8 +884,6 @@ fn is_word(t: &Token) -> bool {
     )
 }
 
-/// Replace each `t[start..=end]` with its new tokens. Replacements must not overlap; an overlapping
-/// one is skipped. A space goes in where the new tokens would otherwise fuse with a neighbor.
 fn apply_replacements(tokens: &mut Vec<Token>, mut reps: Vec<(usize, usize, Vec<Token>)>) -> bool {
     if reps.is_empty() {
         return false;
@@ -1114,12 +917,6 @@ fn apply_replacements(tokens: &mut Vec<Token>, mut reps: Vec<(usize, usize, Vec<
     true
 }
 
-// ===========================================================================
-// Pure atoms
-// ===========================================================================
-
-/// A side-effect-free operand of proven wrapping unsigned type: a local declared as one, or a
-/// cast of a non-`volatile` local to one (`(uint64_t)v3`).
 #[derive(Clone, Copy, Debug)]
 struct Atom {
     start: usize,
@@ -1153,7 +950,6 @@ fn atom_at(t: &[Token], parens: &Parens, types: &Types, s: usize) -> Option<Atom
     }
 }
 
-/// The atom's tokens without spaces, for comparing two atoms.
 fn atom_key(t: &[Token], a: Atom) -> Vec<Token> {
     t[a.start..=a.end]
         .iter()
@@ -1162,22 +958,6 @@ fn atom_key(t: &[Token], a: Atom) -> Vec<Token> {
         .collect()
 }
 
-// ===========================================================================
-// Negative hex constants
-// ===========================================================================
-
-/// `v0 OP -0xC` -> `v0 OP 0xC'` where `v0` is a proven `W`-bit unsigned local and `C'` is the
-/// value `-0xC` converts to: `(2^W - C) mod 2^W`.
-///
-/// `OP` is `=`, `^`, `|`, `&`, `*`, `+`, or one of their compound assignments, and `v0` is that
-/// operator's whole left operand. The `-0xC` must be the operator's whole right operand, so the
-/// constant only ever meets `v0`'s type. The `-` is unary because it follows an operator.
-///
-/// The conversion follows the literal's own type. A hex literal in `INT_MAX+1..=UINT_MAX` is
-/// `unsigned int`, so in 64-bit context its negation is zero-extended, not sign-extended; that
-/// case stays. In 32-bit binary context the literal must be 32-bit too, or the operation would
-/// happen in `long`. Assignments and compound assignments keep only the low 32 bits of the
-/// result, and `^ | & * +` compute low bits from low bits, so any literal works there.
 fn normalize_negative_hex(tokens: &mut Vec<Token>) -> bool {
     let t: &[Token] = tokens;
     let parens = Parens::new(t);
@@ -1234,10 +1014,6 @@ fn negative_hex_at(t: &[Token], parens: &Parens, types: &Types, i: usize) -> Opt
     ok.then(|| (n, 0u64.wrapping_sub(l.value) & mask(width)))
 }
 
-// ===========================================================================
-// Unsigned wrap-around range checks
-// ===========================================================================
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CmpOp {
     Lt,
@@ -1246,22 +1022,14 @@ enum CmpOp {
     Ge,
 }
 
-/// A predicate on `x` in `0..=MAX` that reads directly as comparisons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RangePred {
-    /// `x == v`
     Eq(u64),
-    /// `x != v`
     Ne(u64),
-    /// `x <= v`
     Le(u64),
-    /// `x >= v`
     Ge(u64),
-    /// `x >= lo && x <= hi`
     Between(u64, u64),
-    /// `x == 0 || x > hi`
     ZeroOrAbove(u64),
-    /// `x < lo || x > hi`
     Outside(u64, u64),
 }
 
@@ -1280,12 +1048,6 @@ impl RangePred {
     }
 }
 
-/// The exact truth set of `((x + d) mod 2^W) OP b` over `x` in `0..=max`, with `max = 2^W - 1`.
-///
-/// The set of `y = (x + d) mod 2^W` that satisfy `y OP b` is one interval `[ylo, yhi]`. Its
-/// preimage is the interval shifted by `-d` modulo `2^W`: either one interval `[lo, hi]` or, when
-/// the shift wraps past `max`, the complement of the gap `[hi + 1, lo - 1]`. `None` when the
-/// predicate is constant, which needs no comparison at all.
 fn range_pred(max: u64, d: u64, op: CmpOp, b: u64) -> Option<RangePred> {
     if b > max {
         return None;
@@ -1312,7 +1074,6 @@ fn range_pred(max: u64, d: u64, op: CmpOp, b: u64) -> Option<RangePred> {
             RangePred::Between(lo, hi)
         }
     } else {
-        // The set is not full, so the gap holds at least one value.
         let (g0, g1) = (hi + 1, lo - 1);
         if g0 == g1 {
             RangePred::Ne(g0)
@@ -1324,7 +1085,6 @@ fn range_pred(max: u64, d: u64, op: CmpOp, b: u64) -> Option<RangePred> {
     })
 }
 
-/// `X - A` or `X + C` over a pure atom, optionally parenthesized, as `x + d` modulo `2^W`.
 struct Offset {
     atom: Atom,
     d: u64,
@@ -1351,11 +1111,9 @@ fn offset_at(t: &[Token], parens: &Parens, types: &Types, s: usize, depth: u8) -
     }
     let half = 1u64 << (w - 1);
     let d = match t[o] {
-        // A small subtraction: `X - A` with `0 < A <= 2^(W-1)`.
         Token::Operator(Operator::Sub) if (1..=half).contains(&l.value) => {
             0u64.wrapping_sub(l.value) & mask(w)
         }
-        // An addition that wraps to a small subtraction: `X + C` with `C >= 2^(W-1)`.
         Token::Operator(Operator::Add) if l.value >= half && l.value <= mask(w) => l.value,
         _ => return None,
     };
@@ -1367,14 +1125,6 @@ fn offset_at(t: &[Token], parens: &Parens, types: &Types, s: usize, depth: u8) -
     })
 }
 
-/// `X - A OP B` (or `X + C OP B`) -> the comparisons on `X` that hold exactly when it does.
-///
-/// `X` is a pure atom of proven `W`-bit unsigned type and `A`, `B` (`C`) convert exactly to that
-/// type, so C17 evaluates the left side modulo `2^W` and compares unsigned; [`range_pred`] gives
-/// the exact truth set. The comparison must be a whole node of the parse tree (checked against
-/// the operators on both sides). Its replacement is parenthesized unless it is a single relational
-/// comparison or fills a parenthesized group alone, so precedence never changes. Both forms yield
-/// an `int` that is 0 or 1.
 fn simplify_wrap_range_checks(tokens: &mut Vec<Token>) -> bool {
     let t: &[Token] = tokens;
     let parens = Parens::new(t);
@@ -1419,8 +1169,6 @@ fn range_check_at(
     let pred = range_pred(mask(w), off.d, op, b.value)?;
 
     let hex = off.hex || b.radix == Radix::Hex;
-    // An unsuffixed decimal must keep the operand's type: above `INT_MAX` it becomes `long` next
-    // to a 32-bit operand, and above `LONG_MAX` it has no standard type, so those go out in hex.
     let num = |v: u64| {
         number(
             v,
@@ -1473,25 +1221,17 @@ fn range_check_at(
     Some((bn, body))
 }
 
-// ===========================================================================
-// Rotates
-// ===========================================================================
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shift {
-    /// `X << k` or `X * 2^k`
     Left(u32),
-    /// `X >> r`
     Right(u32),
 }
 
-/// One half of a rotate: a shift of a pure atom.
 #[derive(Clone, Copy, Debug)]
 struct Half {
     atom: Atom,
     shift: Shift,
     end: usize,
-    /// Precedence of the half's top operator: 16 for a parenthesized half.
     prec: u8,
 }
 
@@ -1534,14 +1274,11 @@ fn half_at(t: &[Token], parens: &Parens, types: &Types, s: usize, depth: u8) -> 
         }
         Operator::Mul => {
             let (k, end) = if let Some(l) = lit(&t[n]) {
-                // `X * 0x80000`: a power-of-two constant that keeps the product `W`-bit unsigned.
                 if !l.value.is_power_of_two() || !converts_exactly(l, w) {
                     return None;
                 }
                 (small(u64::from(l.value.trailing_zeros()))?, n)
             } else {
-                // `X * (1 << k)`: the `int` shift is defined only up to `k = 30`, and the `1`
-                // must not widen the product past `W` bits (`1L` is `long`).
                 if t[n] != Token::Punct(Punct::LParen) {
                     return None;
                 }
@@ -1574,18 +1311,6 @@ fn half_at(t: &[Token], parens: &Parens, types: &Types, s: usize, depth: u8) -> 
     }
 }
 
-/// `(X << k) | (X >> r)` and its variants -> `rotl64(X, k)` / `rotr64(X, r)` (or the 32-bit pair).
-///
-/// `X` is a pure atom of proven `W`-bit unsigned type, so both shifts are modulo `2^W` with no
-/// promotion, `X * 2^k` equals `X << k`, and with `k + r == W` the two halves have disjoint bits,
-/// which makes `|` and `+` both the rotate. The halves may come in either order, each optionally
-/// parenthesized; an unparenthesized half must bind tighter than the joining operator, and the
-/// whole expression must be a complete node (checked against the operators on both sides). The
-/// call that replaces it is a primary expression, so no surrounding binding changes.
-///
-/// Naming: `rotl(X, k)` and `rotr(X, W - k)` are the same value. The output reads `rotl(X, k)`
-/// (the `rol reg, k` the compiler emitted) unless the right shift comes first and is the shorter
-/// distance, in which case it reads `rotr(X, r)`.
 fn recognize_rotates(tokens: &mut Vec<Token>) -> bool {
     let t: &[Token] = tokens;
     let parens = Parens::new(t);
@@ -1655,20 +1380,9 @@ fn rotate_at(t: &[Token], parens: &Parens, types: &Types, s: usize) -> Option<(u
     Some((second.end, new))
 }
 
-// ===========================================================================
-// Expression trees
-// ===========================================================================
-
-/// How many operands one expression parse may visit. Bounds the work per start position.
 const PARSE_BUDGET: usize = 1024;
-/// How deeply one expression parse may nest groups, casts, calls, and subscripts.
 const PARSE_DEPTH: u8 = 32;
 
-/// An operand expression parsed from `t[start..=end]`.
-///
-/// Only the shapes the idiom rewrites below inspect are parsed: numbers, locals, data references,
-/// casts, groups, the arithmetic and bitwise binary operators, subscripts, unary `*` and `&`, and
-/// calls to host safe-token names. Every other token ends the parse.
 #[derive(Clone, Debug)]
 struct Node {
     start: usize,
@@ -1681,7 +1395,6 @@ enum Kind {
     Num(Lit),
     Local(u32),
     Data(u64),
-    /// `( type ) operand`; the type tokens are `t[start + 1..close]`.
     Cast {
         close: usize,
         inner: Box<Node>,
@@ -1705,7 +1418,6 @@ enum Kind {
 }
 
 impl Node {
-    /// Precedence of the node's top operator: 14 for a cast or prefix operator, 16 for a primary.
     fn prec(&self) -> u8 {
         match &self.kind {
             Kind::Bin { op, .. } => binary_precedence(*op).unwrap_or(0),
@@ -1714,7 +1426,6 @@ impl Node {
         }
     }
 
-    /// The node without its enclosing groups.
     fn bare(&self) -> &Node {
         let mut n = self;
         while let Kind::Group(inner) = &n.kind {
@@ -1730,8 +1441,6 @@ impl Node {
         }
     }
 
-    /// The node and the left operands of its binary chain, outermost first. Each one is a
-    /// complete operand to its right, because the parse is left-associative.
     fn left_spine(&self) -> Vec<&Node> {
         let mut out = vec![self];
         let mut n = self;
@@ -1743,7 +1452,6 @@ impl Node {
     }
 }
 
-/// The binary operators an expression tree may hold.
 fn is_tree_op(op: Operator) -> bool {
     use Operator::*;
     matches!(
@@ -1752,8 +1460,6 @@ fn is_tree_op(op: Operator) -> bool {
     )
 }
 
-/// Parse the longest expression starting at `s` whose binary operators bind at least as tightly
-/// as `min_prec`. The caller decides from the surrounding tokens whether it is a whole operand.
 fn parse_expr(t: &[Token], parens: &Parens, s: usize, min_prec: u8) -> Option<Node> {
     Parser {
         t,
@@ -1772,8 +1478,6 @@ struct Parser<'a> {
 impl Parser<'_> {
     fn expr(&mut self, s: usize, min_prec: u8, depth: u8) -> Option<Node> {
         let mut lhs = self.unary(s, depth)?;
-        // Left-associative precedence climbing. A right operand that does not parse ends the
-        // chain; the caller then sees the operator after `lhs` and rejects a partial operand.
         while let Some(o) = next_sig(self.t, lhs.end)
             && let Token::Operator(op) = self.t[o]
             && is_tree_op(op)
@@ -1823,8 +1527,6 @@ impl Parser<'_> {
                     kind: Kind::Group(Box::new(inner)),
                 }
             }
-            // The lexer reads `&` and `*` after a cast's `)` as binary operators; in operand
-            // position they can only be unary.
             Token::Operator(
                 op @ (Operator::Deref | Operator::AddrOf | Operator::Mul | Operator::BitAnd),
             ) => {
@@ -1905,16 +1607,10 @@ impl Parser<'_> {
     }
 }
 
-/// The tokens of `t[a..=b]` without spaces, for comparing two operands.
 fn span_key(t: &[Token], a: usize, b: usize) -> Vec<Token> {
     t[a..=b].iter().copied().filter(|x| *x != SP).collect()
 }
 
-// ===========================================================================
-// Symbolic bit evaluation
-// ===========================================================================
-
-/// An integer type as C17 on LP64 lays it out, up to the GNU 128-bit extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CTy {
     width: u8,
@@ -1942,8 +1638,6 @@ fn promote(ty: CTy) -> CTy {
     if ty.width < 32 { INT } else { ty }
 }
 
-/// The usual arithmetic conversions of two integer types. On LP64 `long` holds every
-/// `unsigned int`, so a wider signed type wins over a narrower unsigned one.
 fn common_type(a: CTy, b: CTy) -> CTy {
     let (a, b) = (promote(a), promote(b));
     if a.signed == b.signed {
@@ -1953,13 +1647,6 @@ fn common_type(a: CTy, b: CTy) -> CTy {
     if u.width >= s.width { u } else { s }
 }
 
-/// The type of an integer constant, and whether it may instead be the unsigned type of the same
-/// width.
-///
-/// The stream keeps no suffix. A 32-bit token may carry `u`, so a value up to `INT_MAX` is `int`
-/// or `unsigned int`; an unsuffixed decimal above `INT_MAX` is `long` but `unsigned int` with `u`,
-/// so it has no single type. A 64-bit token may carry `l` or `ul`; it reads as `long` when it fits,
-/// which is the stricter reading for every check below.
 fn lit_type(l: Lit) -> Option<(CTy, bool)> {
     let dec = l.radix == Radix::Dec;
     if l.width > 32 {
@@ -1980,8 +1667,6 @@ fn lit_type(l: Lit) -> Option<(CTy, bool)> {
     }
 }
 
-/// How an integer type is spelled: its width, its signedness (`None` for plain `char`, whose
-/// signedness the implementation picks), and whether the spelling is a pointer to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Spelled {
     width: u8,
@@ -1998,7 +1683,6 @@ impl Spelled {
     }
 }
 
-/// The integer type (or pointer to one) that a cast or a run of declaration specifiers names.
 fn spelled_int(ty: &[Token]) -> Option<Spelled> {
     let sig: Vec<Token> = ty.iter().copied().filter(|x| *x != SP).collect();
     let (base, ptr) = match sig.split_last()? {
@@ -2039,23 +1723,15 @@ fn spelled_int(ty: &[Token]) -> Option<Spelled> {
     })
 }
 
-/// One bit of a value: always zero, or a copy of bit `j` of the source operand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Bit {
     Zero,
     Src(u16),
 }
 
-/// A value whose every bit is zero or a copy of one source bit.
-///
-/// The operations below follow C17 on LP64 exactly. Whatever is undefined (a signed overflow,
-/// a shift by the width or more) or implementation-defined without a model (an out-of-range
-/// conversion to a signed type) fails, so a value that evaluates holds for every conforming
-/// compiler.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Sym {
     ty: CTy,
-    /// The type may be `unsigned int` instead of `int`, because a constant may carry `u`.
     fuzzy: bool,
     bits: Vec<Bit>,
 }
@@ -2076,7 +1752,6 @@ impl Sym {
         self.bits.len()
     }
 
-    /// The bit that extends the value: its sign bit when signed, zero otherwise.
     fn fill(&self) -> Bit {
         if self.ty.signed {
             self.bits.last().copied().unwrap_or(Bit::Zero)
@@ -2085,9 +1760,6 @@ impl Sym {
         }
     }
 
-    /// Convert to `ty`. Into an unsigned type the result is the value modulo `2^width`; into a
-    /// signed type the value must be representable, which holds when every bit at or above the
-    /// new sign position copies the old extension bit.
     fn convert(&self, ty: CTy) -> Option<Self> {
         let fill = self.fill();
         let w = usize::from(ty.width);
@@ -2112,8 +1784,6 @@ impl Sym {
         Some(v)
     }
 
-    /// `self << k` in the (already promoted) type. A signed left operand must stay
-    /// non-negative and representable, or the shift is undefined.
     fn shift_left(mut self, k: u64) -> Option<Self> {
         let w = self.width();
         let k = usize::try_from(k).ok().filter(|&k| k < w)?;
@@ -2130,8 +1800,6 @@ impl Sym {
         self.promoted()?.shift_left(k)
     }
 
-    /// `self >> k`. A negative signed left operand gives an implementation-defined result, which
-    /// `neg` models or rejects.
     fn shr(&self, k: u64, neg: ShrNeg) -> Option<Self> {
         let mut v = self.promoted()?;
         let w = v.width();
@@ -2152,7 +1820,6 @@ impl Sym {
         Some(v)
     }
 
-    /// The value converted to the common type it shares with the constant `c`.
     fn widen_for(&self, c: Lit) -> Option<Self> {
         let (lt, lit_fuzzy) = lit_type(c)?;
         let v = self.promoted()?;
@@ -2180,8 +1847,6 @@ impl Sym {
             .shift_left(u64::from(c.value.trailing_zeros()))
     }
 
-    /// `self | o`, `self ^ o`, or `self + o`. The operands may share no copied bit position
-    /// (no carry, and `^` equals `|`); `|` may also repeat the same source bit.
     fn merge(&self, o: &Self, or: bool) -> Option<Self> {
         let (a, b) = (self.promoted()?, o.promoted()?);
         let ty = common_type(a.ty, b.ty);
@@ -2204,7 +1869,6 @@ impl Sym {
     }
 }
 
-/// How `>>` treats a negative signed operand (implementation-defined in C17).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShrNeg {
     Reject,
@@ -2212,30 +1876,22 @@ enum ShrNeg {
     Logical,
 }
 
-/// The implementation choices one evaluation assumes.
 #[derive(Clone, Copy, Debug)]
 struct Model {
     char_signed: bool,
     shr_negative: ShrNeg,
 }
 
-/// No implementation-defined choice: plain `char` never appears in a result and negative values
-/// never shift right.
 const STRICT: Model = Model {
     char_signed: true,
     shr_negative: ShrNeg::Reject,
 };
 
-/// What the operands of an evaluated expression may be.
 enum Leaves<'a> {
-    /// One pure unsigned integer operand, the same tokens everywhere: a proven local, or a cast
-    /// of a pure local to an unsigned type. Records its span and width.
     Atom {
         types: &'a Types,
         atom: Cell<Option<(usize, usize, u8)>>,
     },
-    /// The bytes of the byte array `v<k>` of `len` bytes, whose element signedness is `elem`
-    /// (`None` for plain `char`). Byte `i` holds source bits `8i..8i+8`.
     Lanes {
         k: u32,
         len: u64,
@@ -2293,7 +1949,6 @@ impl Eval<'_> {
         }
     }
 
-    /// The span and width of the atom, once evaluation has met it.
     fn atom(&self) -> Option<(usize, usize, u8)> {
         match &self.leaves {
             Leaves::Atom { atom, .. } => atom.get(),
@@ -2301,7 +1956,6 @@ impl Eval<'_> {
         }
     }
 
-    /// Record `t[a..=b]` as the atom, or check that it spells the atom already recorded.
     fn take_atom(&self, a: usize, b: usize, width: u8) -> Option<Sym> {
         let Leaves::Atom { atom, .. } = &self.leaves else {
             return None;
@@ -2323,8 +1977,6 @@ impl Eval<'_> {
         )
     }
 
-    /// A cast that is itself the atom: `(uint16_t)v3` of a pure local that is not proven
-    /// unsigned, or that the cast narrows. `None` when the cast is an ordinary conversion.
     fn cast_leaf(&self, n: &Node, close: usize, inner: &Node) -> Option<Option<Sym>> {
         let Leaves::Atom { types, .. } = &self.leaves else {
             return None;
@@ -2366,7 +2018,6 @@ impl Eval<'_> {
 
     fn lane_leaf(&self, n: &Node, k: u32, len: u64, elem: Option<bool>) -> Option<Sym> {
         match &n.kind {
-            // `vK[c]`
             Kind::Index { base, idx } => {
                 let c = idx.num()?.value;
                 if !matches!(base.kind, Kind::Local(b) if b == k) || c >= len {
@@ -2378,7 +2029,6 @@ impl Eval<'_> {
                 };
                 Sym::source(ty, u16::try_from(c * 8).ok()?)
             }
-            // `*(T *)vK` or `*(T *)(vK + c)`
             Kind::Deref(p) => {
                 let Kind::Cast { close, inner } = &p.kind else {
                     return None;
@@ -2405,7 +2055,6 @@ impl Eval<'_> {
                 }
                 Sym::source(ty, u16::try_from(off * 8).ok()?)
             }
-            // `SUBnm(e, off)`: the `m` bytes of the `n`-byte value `e` starting at byte `off`.
             Kind::Call { name, args } => {
                 let (from, to) = sub_piece(*name)?;
                 let [e, o] = args.as_slice() else {
@@ -2435,7 +2084,6 @@ impl Eval<'_> {
     }
 }
 
-/// `SUBnm` (the `m`-byte piece of an `n`-byte value) as `(n, m)`.
 fn sub_piece(name: u16) -> Option<(u8, u8)> {
     let rest = safe_token_name(name)?.strip_prefix("SUB")?;
     let (from, to) = rest.split_at(rest.len().checked_sub(1)?);
@@ -2445,17 +2093,11 @@ fn sub_piece(name: u16) -> Option<(u8, u8)> {
         .then_some((from, to))
 }
 
-/// The operand starting at `s` is a candidate idiom root: not inside `sizeof`, and not the
-/// argument list of a call or the header of a control statement.
 fn may_start_operand(t: &[Token], parens: &Parens, s: usize) -> bool {
     !parens.in_sizeof[s]
         && matches!(t[s], Token::Local(_) | Token::Punct(Punct::LParen))
         && !prev_code(t, s).is_some_and(|p| parens.is_operand_end(t, p))
 }
-
-// ===========================================================================
-// Byte swaps and narrow rotates
-// ===========================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Want {
@@ -2463,10 +2105,6 @@ enum Want {
     Rotate,
 }
 
-/// Shift-mask-OR byte swaps -> `bswap16(X)`, `bswap32(X)`, `bswap64(X)`.
-///
-/// See [`permutation`] for the proof. Runs before [`recognize_rotates`], because the 16-bit
-/// byte swap is also a rotate by 8.
 fn recognize_byte_swaps(tokens: &mut Vec<Token>) -> bool {
     rewrite_permutations(tokens, Want::ByteSwap)
 }
@@ -2515,16 +2153,6 @@ fn permute_at(
     None
 }
 
-/// The call that computes the whole operand `n`, when `n` permutes the bits of one pure unsigned
-/// operand `X` of width `W` as a byte swap or (for `W` of 8 or 16) a rotate.
-///
-/// [`Sym`] evaluation proves that every result bit below `W` copies one bit of `X` and every bit
-/// above is zero, under C17 promotion: `uint16_t` operands shift as `int`, so their high bits
-/// survive unless a cast to the operand type, a mask, or an assignment to a proven unsigned
-/// local of width `W` truncates them. The truncation is part of `n` (or, for the assignment,
-/// applied after it). The call returns the operand's type, so for `W >= 32` the operand's type
-/// must be `n`'s type exactly, and for narrower `W` it must be `int` or the operand type. A value
-/// that is the whole right side of `=` or `return` only needs the same value.
 fn permutation(
     t: &[Token],
     types: &Types,
@@ -2617,7 +2245,6 @@ fn permutation(
     Some(new)
 }
 
-/// Whether the first shift in reading order shifts left (`<<` or a power-of-two `*`).
 fn first_shift_left(n: &Node) -> Option<bool> {
     match &n.kind {
         Kind::Bin {
@@ -2633,17 +2260,11 @@ fn first_shift_left(n: &Node) -> Option<bool> {
     }
 }
 
-// ===========================================================================
-// Magic-constant unsigned division and modulo
-// ===========================================================================
-
-/// `floor(x * m / 2^shift)` of a 32-bit unsigned `x`, computed in a `ty` value.
 #[derive(Clone, Copy, Debug)]
 struct Magic {
     m: u128,
     shift: u32,
     ty: CTy,
-    /// The `v<N>` holding `x`, and the span of its `(uint64_t)v<N>` widening cast.
     x: usize,
     wide: (usize, usize),
 }
@@ -2668,8 +2289,6 @@ fn magic_of(t: &[Token], types: &Types, n: &Node) -> Option<Magic> {
             let Kind::Local(id) = inner.kind else {
                 return None;
             };
-            // `(uint64_t)x` of a proven `uint32_t`, times a constant that keeps the product in
-            // `uint64_t` and below `2^64` for every `x`.
             if sp.ptr
                 || sp.cty(false) != ULONG
                 || types.wrapping_width(id)? != 32
@@ -2712,7 +2331,6 @@ fn magic_of(t: &[Token], types: &Types, n: &Node) -> Option<Magic> {
                 return None;
             }
             let mut q = magic_of(t, types, inner)?;
-            // The cast must keep every quotient: the largest is at `x = UINT_MAX`.
             let max = (u128::from(u32::MAX) * q.m).checked_shr(q.shift)?;
             if ty == UINT && max > u128::from(u32::MAX) {
                 return None;
@@ -2724,15 +2342,6 @@ fn magic_of(t: &[Token], types: &Types, n: &Node) -> Option<Magic> {
     }
 }
 
-/// The divisor `d` with `floor(x * m / 2^s) == floor(x / d)` for every `x` in `0..=UINT_MAX`, if
-/// one exists in `2..=65536`.
-///
-/// `d` is unique: `x = d` must give 1, so `m * d >= 2^s`, and `x = d - 1` must give 0, so
-/// `(d - 1) * m < 2^s`, which makes `d = ceil(2^s / m)`. With `e = m * d - 2^s >= 0` and
-/// `x = q * d + r`, `x * m / 2^s = q + (r * 2^s + x * e) / (d * 2^s)`, so the quotient is exact
-/// iff `r * 2^s + x * e < d * 2^s` for every `x`. Both terms grow within a block of `d`
-/// consecutive values, so the worst cases are `x = UINT_MAX` and the last `x` with
-/// `r = d - 1`. The edge values are evaluated directly as well.
 fn exact_divisor(m: u128, s: u32) -> Option<u64> {
     if m == 0 || s > 96 {
         return None;
@@ -2755,14 +2364,6 @@ fn exact_divisor(m: u128, s: u32) -> Option<u64> {
     (exact && direct).then(|| u64::try_from(d).ok()).flatten()
 }
 
-/// Compiler strength-reduced unsigned division -> `(x / d)`.
-///
-/// With `x` a proven `uint32_t`, `(uint32_t)((uint64_t)x * M >> S)` and its variants
-/// (`((uint64_t)x * M) >> S`, `(uint32_t)((uint64_t)x * M >> 32) >> S2`) compute
-/// `floor(x * M / 2^S)`; [`exact_divisor`] proves that equals `floor(x / d)` for every `x`. The
-/// result keeps the original type: `(x / d)` when it is `uint32_t`, `((uint64_t)x / d)` when it is
-/// `uint64_t`. The parenthesized replacement is a primary expression, and the original must be a
-/// whole operand.
 fn fold_magic_division(tokens: &mut Vec<Token>) -> bool {
     let t: &[Token] = tokens;
     let parens = Parens::new(t);
@@ -2825,8 +2426,6 @@ fn division_at(
     None
 }
 
-/// Drop the outer parentheses of a parenthesized replacement for `t[s..=end]` when that span
-/// already fills a group on its own.
 fn ungroup_if_filled(
     t: &[Token],
     parens: &Parens,
@@ -2849,11 +2448,6 @@ fn ungroup_if_filled(
     }
 }
 
-/// `X - (X / d) * d` (or `X - d * (X / d)`) -> `(X % d)`.
-///
-/// `X` is a pure atom of proven `W`-bit unsigned type and `d` a nonzero constant that converts
-/// exactly to it, so `(X / d) * d <= X` and the subtraction never wraps: the result is the
-/// remainder. The subtraction must be a whole operand; the replacement is a primary expression.
 fn fold_magic_modulo(tokens: &mut Vec<Token>) -> bool {
     let t: &[Token] = tokens;
     let parens = Parens::new(t);
@@ -2941,23 +2535,13 @@ fn modulo_at(t: &[Token], parens: &Parens, types: &Types, s: usize) -> Option<(u
     None
 }
 
-// ===========================================================================
-// SIMD byte-equality masks
-// ===========================================================================
-
-/// Where one compared byte lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Base {
-    /// A local of proven integer type, read through its object representation.
     Scalar(u32),
-    /// A local byte array.
     Array(u32),
-    /// Program data; offsets are addresses.
     Data,
 }
 
-/// One byte operand of a lane compare: byte `off` of `base`, read as a byte type of signedness
-/// `sign` (`Some(None)` for plain `char`, `None` for an untyped data reference).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ByteRef {
     base: Base,
@@ -2965,7 +2549,6 @@ struct ByteRef {
     sign: Option<Option<bool>>,
 }
 
-/// One lane statement `vK[c] = -(A == B);`.
 #[derive(Clone, Copy, Debug)]
 struct LaneStmt {
     start: usize,
@@ -2976,8 +2559,6 @@ struct LaneStmt {
     b: ByteRef,
 }
 
-/// Byte arrays declared as `<byte type> v<N>[<len>];`, with their length and element
-/// signedness, for locals declared exactly once.
 fn byte_arrays(t: &[Token], types: &Types) -> HashMap<u32, (u64, Option<bool>)> {
     let mut out = HashMap::new();
     for (i, tok) in t.iter().enumerate() {
@@ -3057,7 +2638,6 @@ fn byte_ref(
         }
     };
     match &n.kind {
-        // `(char)v1` (the low byte, which is byte 0 on a little-endian target) or `(char)dat`.
         Kind::Cast { close, inner } => {
             let sign = byte_sign(n.start, *close, false)?;
             match inner.kind {
@@ -3076,7 +2656,6 @@ fn byte_ref(
         Kind::Index { base, idx } => {
             let c = idx.num()?.value;
             match &base.kind {
-                // `v6[c]` of a byte array.
                 Kind::Local(id) => {
                     let &(len, sign) = arrays.get(id)?;
                     (c < len).then_some(ByteRef {
@@ -3085,7 +2664,6 @@ fn byte_ref(
                         sign: Some(sign),
                     })
                 }
-                // `((char *)&v1)[c]`
                 Kind::Group(g) => {
                     let Kind::Cast { close, inner } = &g.kind else {
                         return None;
@@ -3155,7 +2733,6 @@ fn lane_at(
     }
     let ra = byte_ref(t, types, arrays, &a)?;
     let rb = byte_ref(t, types, arrays, &b)?;
-    // Two typed bytes must convert the same way, or `==` would not be byte equality.
     if let (Some(x), Some(y)) = (ra.sign, rb.sign)
         && x != y
     {
@@ -3175,7 +2752,6 @@ fn lane_at(
     })
 }
 
-/// Only spaces and line breaks lie in `t[a..b]`: the statements around it share one block.
 fn plain_gap(t: &[Token], a: usize, b: usize) -> bool {
     t[a..b].iter().all(|x| {
         matches!(
@@ -3185,8 +2761,6 @@ fn plain_gap(t: &[Token], a: usize, b: usize) -> bool {
     })
 }
 
-/// The models a SIMD mask must hold under: plain `char` either signedness, and both plausible
-/// results of shifting a negative value right.
 const SIMD_MODELS: [Model; 4] = [
     Model {
         char_signed: false,
@@ -3206,9 +2780,6 @@ const SIMD_MODELS: [Model; 4] = [
     },
 ];
 
-/// The mask holds one bit of each of the `n` lanes, each lane exactly once, in bits `0..n`, and
-/// nothing else: it equals `2^n - 1` exactly when every lane is all ones. A signed mask must also
-/// keep its sign bit clear, so it compares by value.
 fn lane_bijection(v: &Sym, n: usize) -> bool {
     let w = v.width();
     if w < n || (v.ty.signed && w == n) || v.bits[n..].iter().any(|&b| b != Bit::Zero) {
@@ -3226,30 +2797,6 @@ fn lane_bijection(v: &Sym, n: usize) -> bool {
     true
 }
 
-/// SSE/AVX byte-equality checks -> `memcmp(...) == 0` (or `!= 0`).
-///
-/// A `pcmpeqb` + `pmovmskb` compare decompiles to `N` (16 or 32) statements
-/// `vK[c] = -(A_c == B_c);`, which leave each byte of the array `vK` all ones or all zeros,
-/// followed by a statement that builds a bit mask from `vK` and compares it with `2^N - 1`. The
-/// rewrite holds when:
-///
-/// - the lane statements are consecutive in one block and assign every lane `0..N` exactly
-///   once, `vK` is a byte array of exactly `N` bytes declared once, and `vK` appears nowhere but
-///   its declaration, the lane statements, and the mask;
-/// - every `A_c` and `B_c` reads one byte (`(char)v1`, `((char *)&v1)[c]`, `v6[c]`, or a data
-///   reference) of a pure local or of program data, never `vK`, and two typed operands read the
-///   same byte type, so `==` is byte equality. A data reference carries no type in the stream;
-///   it is taken to read the same byte type as the lane's other operand, which is how Kuna
-///   prints both sides of one lifted `pcmpeqb` lane;
-/// - the next statement is `return M OP C;`, `if (M OP C)`, or `v = M OP C;` with `OP` `==` or
-///   `!=`, `C = 2^N - 1` (or `(M ^ C) OP 0`), so nothing between the lanes and the compare runs;
-/// - [`Sym`] evaluation of `M` under every model in [`SIMD_MODELS`] shows each of its bits
-///   `0..N` copies a bit of a distinct lane and every other bit is zero ([`lane_bijection`]).
-///
-/// Then `M == C` holds iff `A_c == B_c` for every lane, which is `memcmp` of the byte runs. The
-/// lanes split into runs that are contiguous on both sides within one object; each run becomes
-/// one `memcmp`, joined by `&&` (or, for `!=`, `!= 0` joined by `||`). At most four runs fold.
-/// The lane statements go, and with them every use of `vK`, so its declaration is pruned.
 fn fold_simd_equality_masks(tokens: &mut Vec<Token>) -> bool {
     let t: &[Token] = tokens;
     if !t.contains(&Token::Operator(Operator::Eq)) {
@@ -3310,7 +2857,6 @@ fn simd_mask_at(
         return None;
     }
 
-    // The compare statement.
     let (node_start, terminator) = match t[stmt] {
         Token::Keyword(Keyword::Return) => (next_sig(t, stmt)?, None),
         Token::Keyword(Keyword::If) => {
@@ -3361,7 +2907,6 @@ fn simd_mask_at(
         return None;
     }
 
-    // `vK` is dead once the mask is read.
     let uses = |a: usize, b: usize| t[a..b].iter().filter(|x| **x == Token::Local(k)).count();
     if uses(0, t.len()) != 1 + n + uses(m.start, m.end + 1) {
         return None;
@@ -3377,7 +2922,6 @@ fn simd_mask_at(
         }
     }
 
-    // Byte runs, contiguous on both sides.
     let mut runs: Vec<(ByteRef, ByteRef, u64)> = Vec::new();
     for l in &lanes {
         if let Some(last) = runs.last_mut()
@@ -3434,7 +2978,6 @@ fn lanes_start(lanes: &[LaneStmt]) -> usize {
     lanes.iter().map(|l| l.start).min().unwrap_or(0)
 }
 
-/// The address of a byte run's first byte.
 fn byte_address(r: ByteRef) -> Vec<Token> {
     let plus = |mut v: Vec<Token>| {
         if r.off != 0 {
@@ -3463,18 +3006,10 @@ fn byte_address(r: ByteRef) -> Vec<Token> {
     }
 }
 
-// ===========================================================================
-// Unused declaration pruning
-// ===========================================================================
-
-/// What one line of the leading declaration block is.
 #[derive(Debug, PartialEq, Eq)]
 enum LineKind {
-    /// `<type> [*]* v<N> ([<number>])* ;`: removable when `v<N>` is used nowhere else.
     BareDecl(u32),
-    /// `<type> [*]* v<N> ([<number>])* = ... ;`: always kept.
     InitDecl,
-    /// Anything else ends the block.
     Other,
 }
 
@@ -3522,14 +3057,6 @@ fn classify_line(line: &[Token]) -> LineKind {
     }
 }
 
-/// Remove declarations of never-used locals from the leading declaration block of the function
-/// body.
-///
-/// The block is the run of declaration lines that starts on the line after the body's `{` (only
-/// line-structured bodies qualify). A bare declaration goes when its local appears exactly once
-/// in the whole stream (that is, only in the declaration). The line's leading `Indent`/`Dedent`
-/// stays, so indentation stays balanced. When the whole block goes, the blank lines that
-/// separated it from the statements go too.
 fn prune_unused_declarations(tokens: &mut Vec<Token>) {
     let t: &[Token] = tokens;
     let Some(lbrace) = body_open(t) else {
@@ -3549,7 +3076,6 @@ fn prune_unused_declarations(tokens: &mut Vec<Token>) {
     let mut remove = vec![false; t.len()];
     let mut decls = 0usize;
     let mut pruned = 0usize;
-    // Blank-line terminators seen since the last declaration line.
     let mut trailing_blanks: Vec<usize> = Vec::new();
     let mut seen_content = false;
     let mut i = lbrace + 2;
@@ -3634,7 +3160,6 @@ mod tests {
         toks
     }
 
-    /// A readable spelling of a token stream, for exact comparisons.
     fn show(toks: &[Token]) -> String {
         let mut s = String::new();
         let mut indent = 0usize;
@@ -3698,10 +3223,6 @@ mod tests {
         assert_eq!(count(Punct::LBracket), count(Punct::RBracket));
     }
 
-    // -----------------------------------------------------------------------
-    // Unused declaration pruning
-    // -----------------------------------------------------------------------
-
     #[test]
     fn prunes_unused_bare_declarations_and_keeps_used_and_initialized_ones() {
         let code = concat!(
@@ -3754,7 +3275,6 @@ mod tests {
         let toks = simplified(code);
         assert_balanced(&toks);
         assert_eq!(show(&toks), "int fn_401000(int v0)\n{\n  return v0;\n}\n");
-        // The first kept line carries the body's indent.
         let lbrace = toks
             .iter()
             .position(|t| *t == Token::Punct(Punct::LBrace))
@@ -3767,7 +3287,6 @@ mod tests {
 
     #[test]
     fn declaration_used_anywhere_else_is_kept() {
-        // v2 is only used inside another declaration's initializer; v3 is declared twice.
         let code = concat!(
             "void f(void)\n",
             "{\n",
@@ -3786,7 +3305,6 @@ mod tests {
 
     #[test]
     fn block_stops_at_first_statement_and_skips_single_line_bodies() {
-        // `char v9[4];` after a statement is outside the leading block and stays.
         let code = concat!(
             "void f(void)\n",
             "{\n",
@@ -3823,7 +3341,6 @@ mod tests {
 
     #[test]
     fn ast_form_declarations_are_pruned_too() {
-        // The structured `ast` emitter lays out locals as `{ NL Indent decl... NL`.
         let mut toks = vec![
             Token::Keyword(Keyword::Void),
             SP,
@@ -3863,10 +3380,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // Cast collapsing
-    // -----------------------------------------------------------------------
-
     #[test]
     fn identical_nested_casts_collapse() {
         assert_eq!(
@@ -3886,23 +3399,15 @@ mod tests {
     #[test]
     fn distinct_casts_and_lookalikes_stay() {
         for code in [
-            // Narrowing then widening differs from one cast.
             "v2 = (unsigned int)(int)v1;\n",
             "v2 = (long)(char)v1;\n",
-            // A call through a parenthesized expression, not two casts.
             "v2 = (v3)(v3);\n",
-            // `sizeof (int)` is not a cast.
             "v2 = sizeof(int)(int)v1;\n",
-            // A compound literal.
             "v2 = (int)(int){5};\n",
         ] {
             assert_eq!(simplified(code), lex(code), "{code}");
         }
     }
-
-    // -----------------------------------------------------------------------
-    // Identity folding
-    // -----------------------------------------------------------------------
 
     #[test]
     fn trivial_identities_fold() {
@@ -3913,10 +3418,8 @@ mod tests {
         assert!(simplify_show("f(v2 + 0, v3);\n").contains("(v0, v1)"));
         assert_eq!(simplify_show("v1 = v2[v3 + 0];\n"), "v0 = v1[v2];\n");
         assert_eq!(simplify_show("v1 = v2 * v3 + 0;\n"), "v0 = v1 * v2;\n");
-        // Same-precedence continuation: `(v2 + 0) - v3`.
         assert_eq!(simplify_show("v1 = v2 + 0 - v3;\n"), "v0 = v1 - v2;\n");
         assert_eq!(simplify_show("v1 = v2 + 0 + 0;\n"), "v0 = v1;\n");
-        // Lower-precedence continuation.
         assert_eq!(simplify_show("v1 = v2 + 0 == v3;\n"), "v0 = v1 == v2;\n");
         assert_eq!(simplify_show("v1 = v2 ^ 0 | v3;\n"), "v0 = v1 | v2;\n");
         assert!(simplify_show("v1 = f(v2) + 0;\n").ends_with("(v1);\n"));
@@ -3938,23 +3441,16 @@ mod tests {
             "v1 += 0;\n",
             "v1 -= 0;\n",
             "v1 |= 0;\n",
-            // `0` is not the whole right operand.
             "v1 = v2 + 0 * v3;\n",
             "v1 = v2 - 0[v3];\n",
-            // `^ 0` followed by a tighter operator.
             "v1 = v2 ^ 0 & v3;\n",
-            // Unary minus after a cast, not a subtraction.
             "v1 = (int)-0;\n",
             "v1 = (unsigned int)+0;\n",
-            // Unary operators.
             "v1 = -0;\n",
             "return -0;\n",
             "f(-0, +0);\n",
-            // `sizeof` sees the promoted type.
             "v1 = sizeof(v2 + 0);\n",
-            // Control headers are not operands.
             "if (v1) -0;\n",
-            // The number would touch the operator: `0x1e-1` is one malformed C number.
             "v1 = 0x1e + 0-1;\n",
         ] {
             assert_eq!(simplified(code), lex(code), "{code}");
@@ -3963,21 +3459,15 @@ mod tests {
 
     #[test]
     fn add_zero_stays_where_floats_may_appear() {
-        // `-0.0 + 0` is `+0.0`, so `+ 0` stays in a function with floating-point values.
         let code = "void FUN_00401000(float a1) { v1 = a1 + 0; }";
         assert_eq!(simplified(code), lex(code));
         let code = "int FUN_00401000(int a1) { v1 = a1 + 0; v2 = 1.5; }";
         assert_eq!(simplified(code), lex(code));
-        // `- 0` is an identity for floats too.
         assert_eq!(
             simplify_show("void FUN_00401000(float a1) { v1 = a1 - 0; }"),
             "void fn_401000(float v0) { v1 = v0; }\n"
         );
     }
-
-    // -----------------------------------------------------------------------
-    // Redundant parentheses
-    // -----------------------------------------------------------------------
 
     #[test]
     fn parens_around_single_primaries_drop_where_safe() {
@@ -3995,31 +3485,21 @@ mod tests {
     #[test]
     fn parens_that_carry_meaning_stay() {
         for code in [
-            // Calls.
             "f(v1);\n",
             "v1 = (*v2)(v3);\n",
-            // Statement headers.
             "if (v1) v2 = 1;\n",
             "while (v1) v2 = 1;\n",
             "switch (v1) { }\n",
-            // `sizeof` and `return(` without a space.
             "v1 = sizeof(v2);\n",
             "return(v1);\n",
-            // Postfix use after the group.
             "v1 = (v2)[3];\n",
             "v1 = (v2)->x;\n",
-            // Statement start.
             "(v1);\n",
-            // The number would touch the operator: `0x1e+1` is one malformed C number.
             "v1 = (0x1e)+1;\n",
         ] {
             assert_eq!(simplified(code), lex(code), "{code}");
         }
     }
-
-    // -----------------------------------------------------------------------
-    // Whole-function behavior
-    // -----------------------------------------------------------------------
 
     #[test]
     fn simd_style_function_shrinks_and_stays_valid() {
@@ -4066,7 +3546,6 @@ mod tests {
         let mut twice = once.clone();
         simplify_tokens(&mut twice);
         assert_eq!(once, twice);
-        // Every output token is an input token, in order.
         let mut it = before.iter();
         for t in &once {
             assert!(it.any(|b| b == t), "{t:?} is not from the input");
@@ -4115,17 +3594,10 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Idiom rewrites: shared helpers
-    // -----------------------------------------------------------------------
-
-    /// A function whose parameter `a1` becomes `v0` and whose locals keep their numbers when
-    /// declared in order (`v1`, `v2`, ...).
     fn func(decls: &str, body: &str) -> String {
         format!("void FUN_00401000(uint64_t a1)\n{{\n{decls}\n\n  {body}\n}}\n")
     }
 
-    /// The body line of [`func`] after simplification.
     fn body_of(decls: &str, body: &str) -> String {
         let toks = simplified(&func(decls, body));
         assert!(toks.iter().all(|t| t.validate().is_ok()));
@@ -4138,7 +3610,6 @@ mod tests {
     fn unchanged(decls: &str, body: &str) {
         let code = func(decls, body);
         let mut want = lex(&code);
-        // Only the passes that existed before idiom rewriting may touch the stream.
         for _ in 0..MAX_ROUNDS {
             let mut c = collapse_identical_casts(&mut want);
             c |= fold_trivial_identities(&mut want);
@@ -4155,10 +3626,6 @@ mod tests {
 
     const U64: &str = "  uint64_t v1;\n  uint64_t v2;";
     const U32: &str = "  uint32_t v1;\n  uint32_t v2;";
-
-    // -----------------------------------------------------------------------
-    // Proven types
-    // -----------------------------------------------------------------------
 
     #[test]
     fn types_come_from_parameters_and_single_declarations() {
@@ -4210,7 +3677,6 @@ mod tests {
         assert_eq!(w(18), Some(32));
         assert_eq!(w(19), Some(64));
         assert_eq!(w(20), Some(32), "for-loop declaration");
-        // Undeclared locals have no type.
         let toks = lex("v1 = v2;");
         let types = Types::new(&toks, &Parens::new(&toks));
         assert_eq!(types.wrapping_width(0), None);
@@ -4218,10 +3684,8 @@ mod tests {
 
     #[test]
     fn nested_declarations_and_deep_parens_are_conservative() {
-        // `v1, v2` declared again inside a statement expression in an initializer.
         let decls = "  uint64_t v1;\n  uint64_t v2;\n  uint64_t v3 = ({ int v2, v1; v1; });";
         unchanged(decls, "v2 = (v1 << 19) | (v1 >> 45);");
-        // Parenthesis nesting deeper than the cap stays, and never recurses without bound.
         let deep = format!(
             "v2 = {}v1 << 19{} | (v1 >> 45);",
             "(".repeat(20),
@@ -4234,7 +3698,6 @@ mod tests {
 
     #[test]
     fn declaration_after_a_diag_or_label_still_counts() {
-        // A second declaration anywhere removes the proof, whatever precedes it.
         let mut toks = lex(&func(U64, "v2 = (v1 << 19) | (v1 >> 45);"));
         let at = toks
             .iter()
@@ -4254,10 +3717,6 @@ mod tests {
         simplify_tokens(&mut toks);
         assert_eq!(show(&toks), show(&before));
     }
-
-    // -----------------------------------------------------------------------
-    // Rotates
-    // -----------------------------------------------------------------------
 
     #[test]
     fn rotates_lift_to_calc_builtins() {
@@ -4315,7 +3774,6 @@ mod tests {
         ] {
             assert_eq!(body_of(U32, body), want, "{body}");
         }
-        // A cast of any local to a wrapping unsigned type is a pure atom of that type.
         let decls = "  int v1;\n  uint64_t v2;";
         assert_eq!(
             body_of(decls, "v2 = (uint32_t)v1 << 7 | (uint32_t)v1 >> 25;"),
@@ -4330,33 +3788,24 @@ mod tests {
     #[test]
     fn non_rotates_and_unsafe_rotate_contexts_stay() {
         for body in [
-            // Shift amounts that do not sum to the width.
             "v2 = (v1 << 19) | (v1 >> 44);",
             "v2 = v1 * 0x80000 | v1 >> 0x2c;",
             "v2 = (v1 << 0) | (v1 >> 64);",
             "v2 = (v1 << 64) | (v1 >> 0);",
-            // Not a power of two, or two left shifts.
             "v2 = v1 * 0x80001 | v1 >> 0x2d;",
             "v2 = (v1 << 19) | (v1 << 45);",
-            // Different operands.
             "v2 = (v1 << 19) | (v2 >> 45);",
-            // A tighter operator steals the first operand: `(v2 * v1) << 19`.
             "v2 = v2 * v1 << 19 | v1 >> 45;",
             "v2 = v2 ^ v1 << 19 | v1 >> 45;",
             "v2 = v2 | v1 << 19 | v1 >> 45;",
             "v2 = -v1 << 19 | v1 >> 45;",
             "v2 = ~v1 << 19 | v1 >> 45;",
-            // A tighter operator steals the last operand.
             "v2 = v1 << 19 | v1 >> 45 << 1;",
             "v2 = v1 << 19 | v1 >> 45 ^ v2;",
             "v2 = (v1 << 19) | (v1 >> 45)[0];",
-            // `+` binds tighter than the shifts: `v1 << (19 + v1) >> 45`.
             "v2 = v1 << 19 + v1 >> 45;",
-            // A cast applies to the first half only.
             "v2 = (uint64_t)(v1 << 19) | (v1 >> 45);",
-            // `(1 << 31)` overflows `int`.
             "v2 = v1 * (1 << 31) | v1 >> 33;",
-            // A `sizeof` operand.
             "v2 = sizeof((v1 << 19) | (v1 >> 45));",
         ] {
             unchanged(U64, body);
@@ -4374,13 +3823,9 @@ mod tests {
                 "  volatile uint64_t v1;\n  int v2;",
                 "v2 = (v1 << 19) | (v1 >> 45);",
             ),
-            // A 32-bit operand shifted as if it were 64-bit.
             (U32, "v2 = (v1 << 19) | (v1 >> 45);"),
-            // `2147483648` is `long`, which widens the product.
             (U32, "v2 = v1 * 2147483648 | v1 >> 1;"),
-            // `1L` is `long`, which widens the product.
             (U32, "v2 = v1 * (1L << 3) | v1 >> 29;"),
-            // A cast to a promoting type.
             (
                 "  int v1;\n  int v2;",
                 "v2 = (uint16_t)v1 << 3 | (uint16_t)v1 >> 13;",
@@ -4388,13 +3833,8 @@ mod tests {
         ] {
             unchanged(decls, body);
         }
-        // A local redeclared in a nested block has no proven type.
         unchanged(U64, "v2 = (v1 << 19) | (v1 >> 45);\n  { int v1; }");
     }
-
-    // -----------------------------------------------------------------------
-    // Wrap-around range checks
-    // -----------------------------------------------------------------------
 
     #[test]
     fn wrap_range_checks_become_plain_comparisons() {
@@ -4453,12 +3893,10 @@ mod tests {
                 "v2 = (v1 - 1 < 5) ? v1 : v2;",
                 "v2 = (v1 >= 1 && v1 <= 5) ? v1 : v2;",
             ),
-            // `+ -0x1` normalizes to `+ 0xffffffffffffffff` first.
             (
                 "if (v1 + -0x1 < 0x40) v2 = 1;",
                 "if (v1 >= 1 && v1 <= 0x40) v2 = 1;",
             ),
-            // A decimal bound above `LONG_MAX` has no standard type, so it goes out in hex.
             (
                 "v2 = v1 - 10 <= 9223372036854775807;",
                 "v2 = (v1 >= 10 && v1 <= 0x8000000000000009);",
@@ -4483,7 +3921,6 @@ mod tests {
                 "if (v1 - 0x41 <= 0xffffffbe) v2 = 1;",
                 "if (v1 >= 0x41) v2 = 1;",
             ),
-            // A decimal bound above `INT_MAX` is `long`, so it goes out in hex.
             (
                 "v2 = v1 - 10 <= 2147483647;",
                 "v2 = (v1 >= 10 && v1 <= 0x80000009);",
@@ -4501,34 +3938,26 @@ mod tests {
     #[test]
     fn unproven_or_unsafe_range_checks_stay() {
         for body in [
-            // Constant predicates.
             "if (v1 - 1 < 0) v2 = 1;",
             "if (v1 - 1 >= 0) v2 = 1;",
             "if (v1 - 1 <= 0xffffffffffffffff) v2 = 1;",
-            // A large subtraction or a small addition is not a wrap-around check.
             "if (v1 + 5 < 10) v2 = 1;",
             "if (v1 - 0x8000000000000001 < 10) v2 = 1;",
-            // Equality is left alone.
             "if (v1 - 1 == 5) v2 = 1;",
-            // A tighter operator on either side.
             "if (v2 * v1 - 1 < 5) v2 = 1;",
             "if (v2 - v1 - 1 < 5) v2 = 1;",
             "if (-v1 - 1 < 5) v2 = 1;",
             "if (v1 - 1 < 5 * v2) v2 = 1;",
             "if (v1 - 1 < 5 + v2) v2 = 1;",
             "if (v2 < v1 - 1 < 5) v2 = 1;",
-            // A non-constant bound.
             "if (v1 - 1 < v2) v2 = 1;",
-            // An unsuffixed decimal above `LONG_MAX` has no standard type.
             "if (v1 - 1 < 18446744073709551615) v2 = 1;",
             "v2 = sizeof(v1 - 1 < 5);",
         ] {
             unchanged(U64, body);
         }
         for body in [
-            // A `long` bound makes the comparison signed 64-bit.
             "if (v1 - 1 < 0x100000000) v2 = 1;",
-            // A decimal above `INT_MAX` is `long`.
             "if (v1 - 1 < 3000000000) v2 = 1;",
             "if (v1 + 4294967295 < 5) v2 = 1;",
         ] {
@@ -4547,15 +3976,12 @@ mod tests {
             unchanged(decls, "if (v1 - 0x30 < 10) v2 = 1;");
             unchanged(decls, "if (v1 + 0xffffffff < 0x40) v2 = 1;");
         }
-        // Undeclared operands.
         let code = "if (v30 - 0x30 < 10) v1 = 1;";
         assert_eq!(simplified(code), lex(code));
     }
 
     #[test]
     fn operators_after_typedef_casts_stay_unary() {
-        // `(int128_t)` may be a cast, so the `-`, `&`, or `*` after it may be unary and the
-        // operand that follows is not a whole operand of a binary operator.
         for body in [
             "v2 = (int128_t)-a1 * -0x1;",
             "v2 = (int128_t)&a1 - 1 < 5;",
@@ -4587,7 +4013,6 @@ mod tests {
                             for x in 0..=max {
                                 assert_eq!(pred.eval(x), direct(x), "{d} {op:?} {b} {pred:?} {x}");
                             }
-                            // Each form keeps its own invariants.
                             match pred {
                                 RangePred::Between(lo, hi) => {
                                     assert!(0 < lo && lo < hi && hi < max)
@@ -4701,10 +4126,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // Negative hex constants
-    // -----------------------------------------------------------------------
-
     #[test]
     fn negative_hex_becomes_its_unsigned_value() {
         for (body, want) in [
@@ -4738,7 +4159,6 @@ mod tests {
             ("v1 = v1 * -0x61c88647;", "v1 = v1 * 0x9e3779b9;"),
             ("v1 ^= -0x7a143589;", "v1 ^= 0x85ebca77;"),
             ("v1 = v1 + -0x80000000;", "v1 = v1 + 0x80000000;"),
-            // An assignment keeps the low 32 bits, whatever the literal's type.
             ("v1 += -0xffffffff;", "v1 += 0x1;"),
         ] {
             assert_eq!(body_of(U32, body), want, "{body}");
@@ -4748,39 +4168,29 @@ mod tests {
     #[test]
     fn negative_hex_stays_outside_proven_unsigned_contexts() {
         for body in [
-            // Binary subtraction, not a negative literal.
             "v1 = v1 - 0x10;",
             "v1 = v2 * v1 - 0x10;",
-            // Decimal literals and zero.
             "v1 = -16;",
             "v1 = -0x0;",
-            // The literal is not the whole right operand.
             "v1 = -0x10 >> 2;",
             "v1 = -0x10 + v2;",
             "v1 = v1 ^ -0x10 * v2;",
             "v1 = v1 + -0x10 * v2;",
-            // The local is not the whole left operand.
             "v1 = v2 * v1 ^ -0x10;",
             "v1 = v2 ^ v1 ^ -0x10;",
             "*v1 = -0x10;",
-            // Operators outside the list.
             "v1 = v1 - -0x10;",
             "v1 = v1 / -0x10;",
             "v1 = v1 >> -0x10;",
             "v1 -= -0x10;",
             "if (v1 < -0x10) v2 = 1;",
-            // `-0x80000000` is `unsigned int`: its negation zero-extends to 64 bits.
             "v1 = v1 ^ -0x80000000;",
             "v1 = -0xffffffff;",
             "v1 = sizeof(v1 ^ -0x10);",
         ] {
             unchanged(U64, body);
         }
-        for body in [
-            // A 64-bit literal makes the operation `long`.
-            "v1 = v1 ^ -0x100000000;",
-            "v1 = v1 * -0x61c8864e7a143579;",
-        ] {
+        for body in ["v1 = v1 ^ -0x100000000;", "v1 = v1 * -0x61c8864e7a143579;"] {
             unchanged(U32, body);
         }
         for decls in [
@@ -4794,10 +4204,6 @@ mod tests {
             unchanged(decls, "v1 = -0x61c88647;");
         }
     }
-
-    // -----------------------------------------------------------------------
-    // Idiom rewrites: whole-stream properties
-    // -----------------------------------------------------------------------
 
     #[test]
     fn idiom_rewrites_are_idempotent_and_valid() {
@@ -4848,8 +4254,6 @@ mod tests {
 
     #[test]
     fn typedef_cast_before_unary_zero_is_preserved() {
-        // Non-keyword typedefs (`int128_t` -> SafeToken `__int128`, user typedef -> SymRef)
-        // followed by unary `-0` or `+0` must never lose the `0` operand.
         let int128_neg = "void main(int v1, int v2) { v1 = (int128_t)-0; v1 = (int128_t)-0 + v2; }";
         let out = show(&simplified(int128_neg));
         assert!(
@@ -4869,11 +4273,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // SIMD byte-equality masks
-    // -----------------------------------------------------------------------
-
-    /// The exact `pmovmskb` mask Kuna printed for `canary-crypto-flag` `sub_401000`.
     const CANARY_MASK: &str = "(unsigned short)((unsigned short)(SUB161(*(unsigned __int128 *)v6 >> 7,0) & 1) | (unsigned short)(SUB161(*(unsigned __int128 *)v6 >> 0xf,0) & 1) << 1 | (unsigned short)(SUB161(*(unsigned __int128 *)v6 >> 0x17,0) & 1) << 2 | (unsigned short)(SUB161(*(unsigned __int128 *)v6 >> 0x1f,0) & 1) << 3 | (unsigned short)(SUB161(*(unsigned __int128 *)v6 >> 0x27,0) & 1) << 4 | (unsigned short)(SUB161(*(unsigned __int128 *)v6 >> 0x2f,0) & 1) << 5 | (unsigned short)(SUB161(*(unsigned __int128 *)v6 >> 0x37,0) & 1) << 6 | (unsigned short)(SUB161(*(unsigned __int128 *)v6 >> 0x3f,0) & 1) << 7 | (unsigned short)(SUB161(*(unsigned __int128 *)v6 >> 0x47,0) & 1) << 8 | (unsigned short)(SUB161(*(unsigned __int128 *)v6 >> 0x4f,0) & 1) << 9 | (unsigned short)(SUB161(*(unsigned __int128 *)v6 >> 0x57,0) & 1) << 10 | (unsigned short)(SUB161(*(unsigned __int128 *)v6 >> 0x5f,0) & 1) << 0xb | (unsigned short)(SUB161(*(unsigned __int128 *)v6 >> 0x67,0) & 1) << 0xc | (unsigned short)(SUB161(*(unsigned __int128 *)v6 >> 0x6f,0) & 1) << 0xd | (unsigned short)(SUB161(*(unsigned __int128 *)v6 >> 0x77,0) & 1) << 0xe | (unsigned short)(v6[0xf] >> 7) << 0xf)";
 
     fn idx(i: usize) -> String {
@@ -4884,8 +4283,6 @@ mod tests {
         }
     }
 
-    /// The lane statement Kuna printed for lane `i` of `sub_401000`: bytes of `v1` then `v2`
-    /// against consecutive data bytes.
     fn canary_lane(i: usize) -> String {
         let (var, byte) = if i < 8 { ("v1", i) } else { ("v2", i - 8) };
         let lhs = if byte == 0 {
@@ -4901,7 +4298,6 @@ mod tests {
         )
     }
 
-    /// `sub_401000` with the lane statements and the compare statement given.
     fn canary_fn(lanes: &[String], tail: &str) -> String {
         let mut code = String::from(concat!(
             "bool FUN_00401000(ulong *a1)\n{\n",
@@ -4942,7 +4338,6 @@ mod tests {
                 "}\n",
             )
         );
-        // The same through the Kuna document path, which also validates every token.
         let doc = format!(
             r#"{{"functions": [{{"name": "sub_401000", "address": 4198400, "code": {}}}]}}"#,
             json_str(&code)
@@ -5001,7 +4396,6 @@ mod tests {
         }
     }
 
-    /// A generic `pmovmskb` mask over `n` lanes of `v3`: `(T)(v3[i] >> 7 & 1) << i` terms.
     fn index_mask(n: usize, ty: &str, skip: Option<usize>) -> String {
         let terms: Vec<String> = (0..n)
             .filter(|&i| Some(i) != skip)
@@ -5010,7 +4404,6 @@ mod tests {
         format!("({ty})({})", terms.join(" | "))
     }
 
-    /// Two byte arrays `v1`, `v2` and the lane array `v3`, all of `n` bytes.
     fn array_fn(n: usize, lanes: &[String], tail: &str) -> String {
         let mut code = format!(
             "int FUN_00401000(void)\n{{\n  char v1[{n}];\n  char v2[{n}];\n  char v3[{n}];\n\n  f(v1, v2);\n"
@@ -5051,7 +4444,6 @@ mod tests {
         ));
         assert!(out.contains("  return memcmp(v0, v1, 32) == 0;\n"), "{out}");
 
-        // The 32-byte form through two 128-bit halves, and lanes in any statement order.
         let mut terms = Vec::new();
         for i in 0..32 {
             let (half, bit) = if i < 16 {
@@ -5085,13 +4477,10 @@ mod tests {
             assert!(!out.contains("memcmp"), "{code}\n{out}");
             assert!(out.contains("v2[0]"), "{out}");
         };
-        // A missing lane.
         stays(canary_fn(&lanes[..15], &ok));
-        // A duplicated lane.
         let mut dup = lanes.clone();
         dup[5] = canary_lane(4);
         stays(canary_fn(&dup, &ok));
-        // A lane that reads the wrong byte breaks the runs into more than four pieces.
         let mut shuffled = lanes.clone();
         for (i, l) in shuffled.iter_mut().enumerate() {
             let j = i ^ 1;
@@ -5103,41 +4492,32 @@ mod tests {
             );
         }
         stays(canary_fn(&shuffled, &ok));
-        // A partial constant, or a compare against zero.
         stays(canary_fn(
             &lanes,
             &format!("return {CANARY_MASK} == 0x7fff;"),
         ));
         stays(canary_fn(&lanes, &format!("return {CANARY_MASK} == 0;")));
-        // A mask term without `& 1` reads two lanes.
         let two = CANARY_MASK.replacen("0x27,0) & 1)", "0x27,0))", 1);
         stays(canary_fn(&lanes, &format!("return {two} == 0xffff;")));
-        // The top-lane term `(v6[i] >> 7) << i` is only one bit for the top lane.
         let low = CANARY_MASK.replace("(v6[0xf] >> 7) << 0xf", "(v6[0xf] >> 7) << 0xe");
         stays(canary_fn(&lanes, &format!("return {low} == 0xffff;")));
-        // The lane array is read again after the compare.
         let live = canary_fn(
             &lanes,
             &format!("v1 = {CANARY_MASK} == 0xffff;\n    v2 = v6[3];"),
         );
         let out = simplify_show(&live);
         assert!(!out.contains("memcmp"), "{out}");
-        // A statement between the lanes and the compare.
         let mut gap = lanes.clone();
         gap.push("v1 = 0;".into());
         stays(canary_fn(&gap, &ok));
-        // Bytes of different declared signedness do not compare as bytes.
         let mut mixed = lanes.clone();
         mixed[3] = "v6[3] = -(((unsigned char *)&v1)[3] == ((char *)&v2)[3]);".into();
         stays(canary_fn(&mixed, &ok));
-        // A byte read past the end of an 8-byte local.
         let mut past = lanes.clone();
         past[7] = "v6[7] = -(((char *)&v1)[8] == DAT_00402017);".into();
         stays(canary_fn(&past, &ok));
-        // A `while` re-reads the operands on every iteration.
         let code = canary_fn(&lanes, &format!("while ({CANARY_MASK} == 0xffff) v1 = 1;"));
         stays(code);
-        // A mask that leaves out lane 9, or covers 16 lanes of a 32-byte array.
         let out = simplify_show(&array_fn(
             16,
             &array_lanes(16),
@@ -5157,10 +4537,6 @@ mod tests {
         ));
         assert!(!out.contains("memcmp"), "{out}");
     }
-
-    // -----------------------------------------------------------------------
-    // Narrow rotates
-    // -----------------------------------------------------------------------
 
     #[test]
     fn narrow_rotates_need_a_truncation() {
@@ -5208,7 +4584,6 @@ mod tests {
     #[test]
     fn narrow_rotates_fail_closed() {
         for (decls, body) in [
-            // `int` promotion keeps the bits shifted past the width.
             ("  uint8_t v1;\n  int v2;", "v2 = v1 << 3 | v1 >> 5;"),
             ("  uint8_t v1;\n  uint16_t v2;", "v2 = v1 << 3 | v1 >> 5;"),
             (
@@ -5219,12 +4594,10 @@ mod tests {
                 "  uint16_t v1;\n  int v2;",
                 "v2 = (v1 << 3 | v1 >> 13) & 0x7fff;",
             ),
-            // `0xffff` may be `0xffffu`, which would make the masked value `unsigned int`.
             (
                 "  uint16_t v1;\n  int v2;",
                 "v2 = ((v1 << 3 | v1 >> 13) & 0xffff) < -v2;",
             ),
-            // Signed or plain-`char` operands.
             (
                 "  int8_t v1;\n  int8_t v2;",
                 "v2 = (int8_t)(v1 << 3 | v1 >> 5);",
@@ -5234,7 +4607,6 @@ mod tests {
                 "  short v1;\n  short v2;",
                 "v2 = (short)(v1 << 3 | v1 >> 13);",
             ),
-            // Amounts that do not sum to the width, or different operands.
             (
                 "  uint8_t v1;\n  uint8_t v2;",
                 "v2 = (uint8_t)(v1 << 3 | v1 >> 4);",
@@ -5247,10 +4619,6 @@ mod tests {
             unchanged(decls, body);
         }
     }
-
-    // -----------------------------------------------------------------------
-    // Byte swaps
-    // -----------------------------------------------------------------------
 
     fn bswap64_expr(x: &str, order: &[usize]) -> String {
         let terms: Vec<String> = order
@@ -5329,7 +4697,6 @@ mod tests {
         ] {
             assert_eq!(body_of(decls, body), want, "{body}");
         }
-        // The calc built-in's own spelling of `bswap16` folds too.
         assert_eq!(
             body_of(
                 u16s,
@@ -5343,33 +4710,20 @@ mod tests {
     fn byte_swaps_fail_closed() {
         let c32 = "((v1 & 0xff) << 24) | ((v1 & 0xff00) << 8) | ((v1 >> 8) & 0xff00) | (v1 >> 24)";
         for (decls, body) in [
-            // A missing mask leaves extra bits.
             (U32, "v2 = (v1 << 24) | (v1 << 8) | ((v1 >> 8) & 0xff00) | (v1 >> 24);".to_string()),
-            // An overlapping mask.
             (U32, "v2 = (v1 << 24) | ((v1 & 0xffff00) << 8) | ((v1 >> 8) & 0xff00) | (v1 >> 24);".to_string()),
-            // A missing lane.
             (U32, "v2 = ((v1 & 0xff) << 24) | ((v1 & 0xff00) << 8) | (v1 >> 24);".to_string()),
-            // Two lanes exchanged.
             (U32, "v2 = ((v1 & 0xff) << 16) | ((v1 & 0xff00) << 16) | ((v1 >> 8) & 0xff00) | (v1 >> 24);".to_string()),
-            // Signed operands.
             ("  int v1;\n  int v2;", format!("v2 = {c32};")),
             ("  long v1;\n  long v2;", format!("v2 = {};", bswap64_expr("v1", &[0, 1, 2, 3, 4, 5, 6, 7]))),
-            // The 16-bit swap of `int`-promoted bits without a truncation.
             ("  uint16_t v1;\n  int v2;", "v2 = v1 << 8 | v1 >> 8;".to_string()),
-            // A 64-bit swap missing one lane.
             (U64, format!("v2 = {};", bswap64_expr("v1", &[0, 1, 2, 3, 4, 5, 6]))),
-            // A 32-bit operand mixed with a `long` constant changes the type.
             (U32, "v2 = f(((v1 & 0xffL) << 24) | ((v1 & 0xff00) << 8) | ((v1 >> 8) & 0xff00) | (v1 >> 24));".to_string()),
-            // Different operands.
             (U32, "v2 = ((v1 & 0xff) << 24) | ((v2 & 0xff00) << 8) | ((v1 >> 8) & 0xff00) | (v1 >> 24);".to_string()),
         ] {
             unchanged(decls, &body);
         }
     }
-
-    // -----------------------------------------------------------------------
-    // Magic-constant division and modulo
-    // -----------------------------------------------------------------------
 
     #[test]
     fn magic_division_and_modulo_fold() {
@@ -5383,7 +4737,6 @@ mod tests {
                 "v2 = (uint)((ulong)v1 * 0xaaaaaaab >> 0x21);",
                 "v2 = (v1 / 3);",
             ),
-            // `5 * 0xcccccccd == 2^34 + 1`: the same multiplier is exact for 5 as well.
             (
                 "v2 = (uint32_t)((uint64_t)v1 * 0xcccccccd >> 0x22);",
                 "v2 = (v1 / 5);",
@@ -5419,22 +4772,16 @@ mod tests {
     fn magic_division_fails_closed() {
         let u = "  uint32_t v1;\n  uint32_t v2;\n  uint64_t v3;";
         for body in [
-            // Not exact: off by one in the multiplier or the shift.
             "v2 = (uint32_t)((uint64_t)v1 * 0xcccccccc >> 0x23);",
             "v2 = (uint32_t)((uint64_t)v1 * 0xcccccccd >> 0x21);",
             "v2 = (uint32_t)((uint64_t)v1 * 0xaaaaaaaa >> 0x21);",
-            // The 33-bit magic for 7 wraps the 64-bit product.
             "v2 = (uint32_t)((uint64_t)v1 * 0x124924925 >> 0x23);",
-            // A 64-bit operand is not bounded by `UINT_MAX`.
             "v3 = v3 * 0xcccccccd >> 0x23;",
-            // A quotient that does not fit the cast.
             "v2 = (uint32_t)((uint64_t)v1 * 0xcccccccd >> 0x1f);",
-            // No shift, or a remainder against a different divisor or operand.
             "v3 = (uint64_t)v1 * 0xcccccccd;",
             "v2 = v1 - (v1 / 7) * 6;",
             "v2 = v2 - (v1 / 7) * 7;",
             "v2 = v3 - (v1 / 7) * 7;",
-            // `-` would bind to the product of a tighter left operand.
             "v2 = v2 * v1 - (v1 / 7) * 7;",
         ] {
             unchanged(u, body);
@@ -5449,16 +4796,12 @@ mod tests {
                 "v2 = (uint32_t)((uint64_t)v1 * 0xcccccccd >> 0x23);",
             ),
             ("  int v1;\n  int v2;", "v2 = v1 - (v1 / 7) * 7;"),
-            // Above the 65536 divisor bound.
             (u, "v2 = (uint32_t)((uint64_t)v1 * 0x7fff8 >> 0x24);"),
         ] {
             unchanged(decls, body);
         }
     }
 
-    /// The closed-form check agrees with direct evaluation at every point where an inexact
-    /// multiplier first goes wrong: the error grows with `x`, and both worst cases lie within
-    /// the last `d` values below `2^32`, so checking the top `2^17` values decides exactness.
     #[test]
     fn exact_divisor_matches_direct_evaluation() {
         let n = u128::from(u32::MAX);
@@ -5487,7 +4830,6 @@ mod tests {
             }
         }
         assert!(found > 500, "{found}");
-        // Well-known compiler constants.
         assert_eq!(exact_divisor(0xcccccccd, 35), Some(10));
         assert_eq!(exact_divisor(0xaaaaaaab, 33), Some(3));
         assert_eq!(exact_divisor(0x51eb851f, 37), Some(100));
@@ -5525,8 +4867,6 @@ mod tests {
 
     #[test]
     fn overflow_and_extern_edge_cases_fail_closed() {
-        // S1: huge SUBnm offset inside a 16-lane mask compare must reach lane_leaf and
-        // fail closed without panicking.
         let mut s1_body = String::new();
         for i in 0..16 {
             s1_body.push_str(&format!(
@@ -5551,7 +4891,6 @@ mod tests {
         assert!(out.contains("0xffffffffffffffff"), "{out}");
         assert!(!out.contains("memcmp"), "{out}");
 
-        // S2: chained right shifts accumulating > 96 must fail closed without shift overflow.
         let shift_overflow = func(
             "  uint32_t v1;\n  uint32_t v2;",
             "v2 = (uint32_t)((((uint64_t)v1 * 0xcccccccd >> 63) >> 63) >> 2);",
@@ -5559,7 +4898,6 @@ mod tests {
         let out = show(&simplified(&shift_overflow));
         assert!(out.contains("0xcccccccd"), "{out}");
 
-        // S4: `extern char v1[16];` is not a dead local array and must not be removed.
         let mut body = String::new();
         for i in 0..16 {
             body.push_str(&format!(

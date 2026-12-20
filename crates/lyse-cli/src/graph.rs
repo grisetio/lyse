@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Whole-graph `facts.db` reads for `lyse diff`, `lyse query paths|consts|suspicious`,
-//! and `--rodata` table extents.
-//!
-//! Every value returned here is a VA, a number, a closed label, a hex hash, an
-//! allowlisted safe token, a `sub_<va>` name, or a canonical `str@`/`sym@` handle;
-//! no target text is ever read (INV-RED-1..7).
-
 use std::collections::HashMap;
 
 use rusqlite::{OptionalExtension, params};
@@ -17,8 +10,6 @@ use crate::db::{
 };
 use crate::error::CliError;
 
-/// The 12 hex digits after `#` of a canonical handle: SHA-256 of the raw bytes, so two
-/// workspaces agree on it whenever the underlying string or symbol is identical.
 pub fn handle_hash12(h: &str) -> Option<&str> {
     if !is_canonical_handle(h) {
         return None;
@@ -26,35 +17,29 @@ pub fn handle_hash12(h: &str) -> Option<&str> {
     h.rsplit_once('#').map(|(_, hash)| hash)
 }
 
-/// `true` for an allowlisted safe token or a host-derived `sub_<hex>` name.
 pub fn is_printable_name(s: &str) -> bool {
     lyse_proto::token::is_safe_token(s)
         || s.strip_prefix("sub_")
             .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// One function row for cross-workspace diffing.
 #[derive(Debug, Clone)]
 pub struct DiffFn {
     pub va: u64,
     pub size: u64,
     pub lib: bool,
     pub blocks: Option<u64>,
-    /// Safe token or `sub_<va>` name only.
     pub name: Option<String>,
-    /// Canonical `fn.sym` handle.
     pub sym: Option<String>,
     pub hash: Option<String>,
     pub flags: u32,
 }
 
 impl DiffFn {
-    /// VA-independent symbol identity: the hash part of `fn.sym`.
     pub fn sym_key(&self) -> Option<&str> {
         self.sym.as_deref().and_then(handle_hash12)
     }
 
-    /// Printable name: a safe token (never `sub_<va>`, which differs across builds).
     pub fn token(&self) -> Option<&str> {
         self.name
             .as_deref()
@@ -62,15 +47,12 @@ impl DiffFn {
     }
 }
 
-/// One file-backed segment.
 #[derive(Debug, Clone)]
 pub struct SegInfo {
     pub va: u64,
     pub file_off: u64,
     pub file_size: u64,
-    /// Closed `seg.perm` label (`r-x`, `r--`, ...).
     pub perm: String,
-    /// Closed `seg.kind` label (`text`, `rodata`, ...).
     pub kind: String,
 }
 
@@ -84,19 +66,15 @@ impl SegInfo {
     }
 }
 
-/// One import with its printable name and a VA-independent identity.
 #[derive(Debug, Clone)]
 pub struct ImportRow {
     pub slot_va: u64,
     pub stub_va: Option<u64>,
-    /// Allowlisted safe token.
     pub token: Option<String>,
-    /// Canonical `imp.handle`.
     pub handle: Option<String>,
 }
 
 impl ImportRow {
-    /// `tok:<safe_token>` or `imp:<hash12>`; identical names agree across workspaces.
     pub fn key(&self) -> Option<String> {
         if let Some(t) = self.token.as_deref() {
             return Some(format!("tok:{t}"));
@@ -107,48 +85,30 @@ impl ImportRow {
             .map(|h| format!("imp:{h}"))
     }
 
-    /// Safe token, else canonical handle.
     pub fn label(&self) -> Option<&str> {
         self.token.as_deref().or(self.handle.as_deref())
     }
 }
 
-/// Every fact `lyse diff` compares, for one workspace.
 #[derive(Debug, Default)]
 pub struct DiffFacts {
-    /// Sorted by VA.
     pub fns: Vec<DiffFn>,
-    /// `(caller_va, callee_va)` in caller, then call-site order.
     pub calls: Vec<(u64, u64)>,
     pub imports: Vec<ImportRow>,
-    /// Function VA to the hash12 of every string it references (sorted, deduplicated).
     pub fn_strs: HashMap<u64, Vec<String>>,
-    /// `(hash12, canonical handle)` of every string, ordered by VA.
     pub strs: Vec<(String, String)>,
     pub segs: Vec<SegInfo>,
 }
 
 impl WorkspaceSnapshot {
-    /// Bytes from `va` to the next referenced object (an `xref` target, string,
-    /// symbol, or function entry), capped at `max_avail`: the likely extent of a data
-    /// table at `va`. The extent also stops at the next sample-backed string, symbol, or
-    /// import-name bytes after `file_off`, so a table preview never includes the bytes
-    /// behind a handle (INV-RED-7). VA probes are indexed `MIN` lookups.
     pub fn data_extent(&self, schema: &FactsSchema, va: u64, file_off: u64, max_avail: u64) -> u64 {
         self.extent_until(schema, va, file_off, max_avail, true)
     }
 
-    /// Bytes from `va` to the next `xref` target, symbol, function entry, or sample-backed
-    /// `sym`/`imp` name bytes, capped at `max_avail`: the length a `--data` binding of the
-    /// table at `va` may cover. Unlike [`Self::data_extent`] it does not stop at `str`
-    /// rows that nothing references, which T0's blind scanner finds inside binary tables
-    /// (any 4 printable bytes of an S-box); a referenced string is an `xref` target and
-    /// still stops it. Only for lengths in `--data` specs, never for printed bytes.
     pub fn bind_extent(&self, schema: &FactsSchema, va: u64, file_off: u64, max_avail: u64) -> u64 {
         self.extent_until(schema, va, file_off, max_avail, false)
     }
 
-    /// Shared body of [`Self::data_extent`] (`stop_at_str`) and [`Self::bind_extent`].
     fn extent_until(
         &self,
         schema: &FactsSchema,
@@ -217,7 +177,6 @@ impl WorkspaceSnapshot {
         extent
     }
 
-    /// File-backed segments ordered by VA.
     pub fn segments(&self, schema: &FactsSchema) -> Result<Vec<SegInfo>, CliError> {
         let seg = &schema.seg_cols;
         if !has(seg, "va") || !has(seg, "file_off") || !has(seg, "file_size") {
@@ -243,7 +202,6 @@ impl WorkspaceSnapshot {
         collect(rows, "seg")
     }
 
-    /// Every import with its safe token and handle.
     pub fn imports(&self, schema: &FactsSchema) -> Result<Vec<ImportRow>, CliError> {
         let imp = &schema.imp_cols;
         if !has(imp, "slot_va") {
@@ -273,7 +231,6 @@ impl WorkspaceSnapshot {
         collect(rows, "imp")
     }
 
-    /// Load every fact `lyse diff` compares.
     pub fn load_diff_facts(&self) -> Result<DiffFacts, CliError> {
         let schema = FactsSchema::load(&self.facts);
         let mut facts = DiffFacts::default();
@@ -370,7 +327,6 @@ impl WorkspaceSnapshot {
         Ok(facts)
     }
 
-    /// Distinct direct callers of `va` (indexed by `call(callee_va, site_va)`).
     pub fn callers_of(&self, va: u64) -> Result<Vec<u64>, CliError> {
         let mut stmt = self
             .facts
@@ -387,7 +343,6 @@ impl WorkspaceSnapshot {
             .collect())
     }
 
-    /// `(entry_va, size)` of the function whose body contains `va`.
     pub fn fn_containing(&self, va: u64) -> Result<Option<(u64, u64)>, CliError> {
         let row = self
             .facts
@@ -406,7 +361,6 @@ impl WorkspaceSnapshot {
         Ok(row.filter(|(entry, size)| va - entry < (*size).max(1)))
     }
 
-    /// Printable name of the function at `va` (safe token or `sub_<va>`).
     pub fn fn_label(&self, va: u64) -> Option<String> {
         self.facts
             .prepare("SELECT name FROM fn WHERE entry_va = ?1")
@@ -419,8 +373,6 @@ impl WorkspaceSnapshot {
             .filter(|n| is_printable_name(n))
     }
 
-    /// The highest `xref` target at or below `va` within `window` bytes: the start of
-    /// the referenced object that contains `va`.
     pub fn object_start(&self, va: u64, window: u64) -> Result<Option<u64>, CliError> {
         let lo = va.saturating_sub(window) as i64;
         self.facts
@@ -431,7 +383,6 @@ impl WorkspaceSnapshot {
             .map_err(|e| ctx_err("object start", e))
     }
 
-    /// Distinct functions with a data `xref` to exactly `va`.
     pub fn fns_referencing(&self, va: u64, limit: usize) -> Result<Vec<u64>, CliError> {
         let mut stmt = self
             .facts
@@ -448,7 +399,6 @@ impl WorkspaceSnapshot {
             .collect())
     }
 
-    /// Canonical handle of the string whose bytes contain `va`.
     pub fn str_containing(&self, va: u64) -> Option<String> {
         self.facts
             .prepare("SELECT va, byte_len, handle FROM str WHERE va <= ?1 ORDER BY va DESC LIMIT 1")
@@ -467,9 +417,6 @@ impl WorkspaceSnapshot {
             .map(|(_, _, h)| h)
     }
 
-    /// VAs named `needle` (case-insensitive, leading `_` ignored): imports by safe token
-    /// (both slot and stub), symbols by safe token, functions by safe-token name, or the
-    /// exact canonical handle `needle`. Returns `(va, label)` pairs.
     pub fn resolve_named_targets(
         &self,
         schema: &FactsSchema,
@@ -551,7 +498,6 @@ impl WorkspaceSnapshot {
     }
 }
 
-/// Closed segment labels only: short lowercase ASCII, else `-`.
 fn closed_label(s: Option<String>) -> String {
     s.filter(|v| {
         !v.is_empty()
@@ -609,14 +555,12 @@ mod tests {
         }
     }
 
-    // Segment 0x402000 at file offset 0, a table at 0x402020 (off 0x20) referenced by code.
     const TABLE_VA: u64 = 0x402020;
     const TABLE_OFF: u64 = 0x20;
     const AVAIL: u64 = 0x3e0;
 
     #[test]
     fn bind_extent_spans_unreferenced_strings_that_data_extent_stops_at() {
-        // A 4-byte printable run T0 indexed at +87 inside the table; nothing references it.
         let snap = snapshot(
             "INSERT INTO str VALUES (4202615, 119, 4, NULL);
              INSERT INTO xref VALUES (4198400, 4202528), (4198400, 4202784);",
@@ -632,7 +576,6 @@ mod tests {
 
     #[test]
     fn bind_extent_stops_at_referenced_strings_symbols_imports_and_functions() {
-        // A referenced string right after the 256-byte table.
         let snap = snapshot(
             "INSERT INTO str VALUES (4202784, 288, 8, NULL);
              INSERT INTO xref VALUES (4198400, 4202528), (4198400, 4202784);",
@@ -640,12 +583,10 @@ mod tests {
         let schema = FactsSchema::load(&snap.facts);
         assert_eq!(snap.bind_extent(&schema, TABLE_VA, TABLE_OFF, AVAIL), 256);
 
-        // Sample-backed `sym` name bytes (by file offset only) at +100.
         let snap = snapshot("INSERT INTO sym VALUES ('sym@x', NULL, 132, 6);");
         let schema = FactsSchema::load(&snap.facts);
         assert_eq!(snap.bind_extent(&schema, TABLE_VA, TABLE_OFF, AVAIL), 100);
 
-        // Import name bytes at +64 (offset 96); the zero-length row at +32 is ignored.
         let snap = snapshot(
             "INSERT INTO imp VALUES (1, NULL, 64, 0);
              INSERT INTO imp VALUES (2, NULL, 96, 5);",
@@ -653,7 +594,6 @@ mod tests {
         let schema = FactsSchema::load(&snap.facts);
         assert_eq!(snap.bind_extent(&schema, TABLE_VA, TABLE_OFF, AVAIL), 64);
 
-        // A function entry at +32, a symbol VA at +16.
         let snap = snapshot("INSERT INTO fn VALUES (4202560, 16);");
         let schema = FactsSchema::load(&snap.facts);
         assert_eq!(snap.bind_extent(&schema, TABLE_VA, TABLE_OFF, AVAIL), 32);
@@ -661,7 +601,6 @@ mod tests {
         let schema = FactsSchema::load(&snap.facts);
         assert_eq!(snap.bind_extent(&schema, TABLE_VA, TABLE_OFF, AVAIL), 16);
 
-        // Nothing after the table: the segment's file-backed end.
         let snap = snapshot("");
         let schema = FactsSchema::load(&snap.facts);
         assert_eq!(snap.bind_extent(&schema, TABLE_VA, TABLE_OFF, AVAIL), AVAIL);

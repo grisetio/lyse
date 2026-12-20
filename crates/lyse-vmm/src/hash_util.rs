@@ -1,12 +1,3 @@
-//! Host-side SHA-256 verification for read-only guest images and samples
-//! (`INV-VMM-3`, `INV-OPEN-2`, `INV-2B-3`).
-//!
-//! Uses hardware-accelerated CommonCrypto (`CC_SHA256_*` in `libSystem`) on
-//! macOS and `lyse_proto::hash::Sha256Hasher` elsewhere with zero extra
-//! dependencies, hashing inherited file descriptors via `pread(2)` so the
-//! underlying open file description offset stays at 0 when handed to `libkrun`
-//! via `/dev/fd/<N>` or `/proc/self/fd/<N>`.
-
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::RawFd;
@@ -19,9 +10,6 @@ use crate::sandbox::{FileSource, LaunchError};
 
 const HASH_BUF_LEN: usize = 256 * 1024;
 
-/// Platform-accelerated SHA-256 hasher with zero extra Cargo dependencies:
-/// uses CommonCrypto (`CC_SHA256_*` in `libSystem`) on macOS for ARMv8 SHA-2
-/// hardware acceleration, and `lyse_proto::hash::Sha256Hasher` elsewhere.
 #[cfg(target_os = "macos")]
 struct FastSha256 {
     ctx: CcSha256Ctx,
@@ -50,7 +38,6 @@ impl FastSha256 {
             hash: [0; 8],
             wbuf: [0; 16],
         };
-        // SAFETY: `ctx` is a valid, properly aligned `CC_SHA256_CTX`.
         unsafe {
             CC_SHA256_Init(&mut ctx);
         }
@@ -60,7 +47,6 @@ impl FastSha256 {
     fn update(&mut self, mut data: &[u8]) {
         while !data.is_empty() {
             let chunk_len = data.len().min(u32::MAX as usize);
-            // SAFETY: `self.ctx` is initialized and `data[..chunk_len]` is valid readable memory.
             unsafe {
                 CC_SHA256_Update(
                     &mut self.ctx,
@@ -74,7 +60,6 @@ impl FastSha256 {
 
     fn finalize(mut self) -> [u8; 32] {
         let mut out = [0u8; 32];
-        // SAFETY: `out` is 32 bytes (`CC_SHA256_DIGEST_LENGTH`) and `self.ctx` is initialized.
         unsafe {
             CC_SHA256_Final(out.as_mut_ptr(), &mut self.ctx);
         }
@@ -100,9 +85,7 @@ impl FastSha256 {
     }
 }
 
-/// Verify that an inherited file descriptor is open and strictly `O_RDONLY` (`INV-OPEN-2`).
 pub fn assert_fd_readonly(fd: RawFd, label: &'static str) -> Result<(), LaunchError> {
-    // SAFETY: `fcntl(F_GETFL)` does not take ownership of `fd` and returns -1 on invalid FD.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
         return Err(LaunchError::Io(io::Error::last_os_error()));
@@ -114,7 +97,6 @@ pub fn assert_fd_readonly(fd: RawFd, label: &'static str) -> Result<(), LaunchEr
     Ok(())
 }
 
-/// Compute SHA-256 of a host file by opening it `O_RDONLY`.
 pub fn sha256_path(path: &Path) -> io::Result<Sha256> {
     let mut file = File::open(path)?;
     let mut hasher = FastSha256::new();
@@ -129,16 +111,12 @@ pub fn sha256_path(path: &Path) -> io::Result<Sha256> {
     Ok(Sha256::from_bytes(hasher.finalize()))
 }
 
-/// Compute SHA-256 of a borrowed raw FD using `pread(2)` so the FD's file offset
-/// is not mutated.
 pub fn sha256_borrowed_fd(fd: RawFd) -> io::Result<Sha256> {
     let mut hasher = FastSha256::new();
     let mut buf = vec![0u8; HASH_BUF_LEN];
     let mut offset: libc::off_t = 0;
 
     loop {
-        // SAFETY: `buf` is valid for writes of `buf.len()` bytes; `pread` does not close `fd`
-        // or modify its seek offset.
         let rc =
             unsafe { libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), offset) };
         if rc < 0 {
@@ -164,7 +142,6 @@ pub fn sha256_borrowed_fd(fd: RawFd) -> io::Result<Sha256> {
     Ok(Sha256::from_bytes(hasher.finalize()))
 }
 
-/// Compute SHA-256 of a [`FileSource`], verifying `O_RDONLY` on inherited FDs.
 pub fn sha256_source(source: &FileSource, label: &'static str) -> Result<Sha256, LaunchError> {
     match source {
         FileSource::Path(path) => Ok(sha256_path(path)?),
@@ -175,8 +152,6 @@ pub fn sha256_source(source: &FileSource, label: &'static str) -> Result<Sha256,
     }
 }
 
-/// Verify that a [`FileSource`] is readable (and `O_RDONLY` if inherited) and,
-/// when `expected` is provided, matches the expected SHA-256 digest.
 pub fn verify_source_hash(
     source: &FileSource,
     label: &'static str,
@@ -195,7 +170,6 @@ pub fn verify_source_hash(
     Ok(actual)
 }
 
-/// Helper to read a small slice from a `File` at offset 0 without mutating cursor.
 #[allow(dead_code)]
 pub(crate) fn pread_exact_prefix(file: &File, buf: &mut [u8]) -> io::Result<usize> {
     file.read_at(buf, 0)
@@ -225,13 +199,11 @@ mod tests {
             verify_source_hash(&FileSource::InheritedFd(fd), "rootfs", Some(expected)).unwrap();
         assert_eq!(actual, expected);
 
-        // Offset must remain at 0 after pread hashing.
         assert_eq!(ro_file.stream_position().unwrap(), 0);
         let mut read_back = Vec::new();
         ro_file.read_to_end(&mut read_back).unwrap();
         assert_eq!(read_back, payload);
 
-        // Writable FD must be rejected (INV-OPEN-2).
         let mut rw_file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -281,7 +253,6 @@ mod tests {
             assert_eq!(got, expected, "mismatch at len={len}");
         }
 
-        // Verify multi-call streaming matches across varied chunk sizes (1, 63, 65, HASH_BUF_LEN).
         let big: Vec<u8> = (0..(HASH_BUF_LEN * 2 + 19))
             .map(|i| (i.wrapping_mul(17) ^ 0xa3) as u8)
             .collect();

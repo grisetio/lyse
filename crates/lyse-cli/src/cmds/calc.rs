@@ -1,48 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse calc '<c17>' | --src -`: sandboxed, pure-compute freestanding C17 evaluator.
-//!
-//! An agent recomputing a hash, cipher tag, or bit-twiddling result writes
-//! `void calc(void)` (printing with `out_hex` / `out_u64`) or an integer-returning
-//! `calc(void)` (its value is printed with `out_u64`). The source never meets the
-//! workspace, the state dir, or the target binary (INV-CLM-1), and stdout carries only
-//! `[0-9a-fx\n]` (INV-RED-7). Four layers keep a hostile or prompt-injected candidate
-//! contained:
-//!
-//! 1. **Lexical gate.** `validate_impl` (the four freestanding headers only, no asm,
-//!    `#pragma`, `__has_include`, ...) plus a ban on I/O, process, and linkage
-//!    identifiers ([`FORBIDDEN_IDENTS`]).
-//! 2. **Closed-world build.** The candidate compiles freestanding (`-nostdlibinc
-//!    -fno-builtin`) in a fresh private temp dir, then links statically with *only*
-//!    the libc-free helpers (`out_hex`, `out_u64`, `mem*`, `strlen`). Any reference to a symbol
-//!    outside them (a libc call declared without `extern`, a `weakref`, a data symbol
-//!    such as `environ`) fails that link, so the candidate's code can reach nothing
-//!    but its own and the helpers'.
-//! 3. **Sandboxed run.** The binary runs with an empty environment, `/dev/null` stdin,
-//!    and a 2 s bound. On macOS it runs under `sandbox-exec` with a deny-default
-//!    profile (no writes, no network, no fork, reads limited to the OS libraries and
-//!    the binary). On Linux the trusted runner enters strict seccomp (only `read`,
-//!    `write`, `exit`, `sigreturn`) before calling `calc`.
-//! 4. **Output check.** Every stdout byte must be `[0-9a-fx\n]`, at most 4096 bytes
-//!    and 200 lines (INV-OUT-1).
-//!
-//! Compiler and linker errors can echo candidate text, so they are only ever shown
-//! inside a `claim-impl` frame on stderr (INV-RED-6).
-//!
-//! `--data [name=]0xVA:LEN[:type]` is the one exception to "never meets the
-//! workspace": it binds a static table of the target (an S-box, a CRC table) as
-//! `const <type> name[N]` (see [`crate::cmds::data_bind`]). Only then does `calc` open
-//! the workspace, read-only and fail-closed. The bytes live in a separate trusted
-//! translation unit (`lyse_data.c`, hex literals only) that the prelude declares
-//! `extern const`, so a candidate compile error can never echo them and the
-//! candidate's source cap is unchanged. Without `--data`, nothing is opened.
-//!
-//! The prelude also defines Ghidra / Kuna decompiler intrinsics (`CONCAT44`,
-//! `SUB84`, `ZEXT48`, `SEXT48`, `CARRY4`, `SCARRY4`, `SBORROW4`, ...) as `static
-//! inline` helpers, so decompiled expressions paste in and compile, and the crypto /
-//! inversion helpers of [`CRYPTO_HELPERS`] (`rotl32`, `bswap64`, `modinv64`,
-//! `inv_sbox`, ...) for each one the candidate calls without defining it itself.
-
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -85,36 +42,23 @@ usage: lyse calc '<c17 source>' | lyse calc --src -   (stdin, max 32 KiB)
   example: lyse calc 'uint64_t calc(void){ uint64_t h=0xcbf29ce484222325; h^=0x61; return h*0x100000001b3; }'
   example: lyse calc --data 0x405000:1024:u32 'void calc(void){ out_u64(dat_405000[1]); }'";
 
-/// Flag summary printed after a parse error (one line).
 const FLAGS_HINT: &str = "'<c17 source>' | --src -  [--data [name=]0xVA:BYTES[:u8|u16|u32|u64|u16be|u32be|u64be] (as dat_<va>)]... [--ascii]";
 
-/// One-line recovery example for a bad `--data` spec (LEN is a byte count).
 const DATA_HINT: &str =
     "# hint: lyse calc --data 0x402000:256:u32 'void calc(void){ out_u64(dat_402000[0]); }'";
 
-/// Largest accepted candidate source (inline or stdin).
 pub const MAX_SOURCE_BYTES: usize = 32 * 1024;
-/// Hard bound on one run of the compiled candidate.
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(2);
-/// Hard bound on each compile or link step.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(10);
-/// Most stdout bytes accepted from the candidate (the runner's buffer size).
 pub const MAX_OUTPUT_BYTES: usize = 4096;
-/// Most stdout lines accepted from the candidate (INV-OUT-1; the runner's line cap).
 pub const MAX_OUTPUT_LINES: usize = 200;
-/// Most stderr bytes kept from one compiler or linker run.
 const MAX_DIAG_STDERR_BYTES: usize = 64 * 1024;
-/// Most diagnostic lines shown, and their total bytes.
 const MAX_ERROR_LINES: usize = 6;
 const MAX_ERROR_BYTES: usize = 900;
 
-/// Runner exit codes (see [`RUNNER_MAIN_C`]).
 const RUNNER_EXIT_TRUNCATED: i32 = 3;
 const RUNNER_EXIT_NO_SANDBOX: i32 = 4;
 
-/// Identifier tokens rejected anywhere in the candidate (outside comments and
-/// literals), on top of `validate_impl`'s asm / pragma / include checks. Any name
-/// starting with `lyse_runner_` is rejected too: those belong to the runner.
 pub(crate) const FORBIDDEN_IDENTS: &[&str] = &[
     "extern",
     "syscall",
@@ -184,9 +128,6 @@ pub(crate) const FORBIDDEN_IDENTS: &[&str] = &[
 ];
 pub(crate) const RUNNER_PREFIX: &str = "lyse_runner_";
 
-/// Prepended to the candidate, before the intrinsics and any `--data` declarations;
-/// [`candidate_unit`] ends the prelude with `#line 1` so diagnostics stay relative to
-/// the candidate's own text.
 const PRELUDE: &str = "\
 #include <stdint.h>
 #include <stddef.h>
@@ -201,35 +142,6 @@ int memcmp(const void *a, const void *b, size_t n);
 size_t strlen(const char *s);
 ";
 
-/// Pure-arithmetic `static inline` helpers for recomputing ciphers and inverting
-/// their steps, by name. Shift counts are masked and every index is bounded, so no
-/// input is undefined behavior.
-///
-/// - `rotlN` / `rotrN` (N = 8, 16, 32, 64) rotate by `r mod N`; `bswapN` byte-swap.
-/// - `modinvN(a)` is the inverse of odd `a` modulo 2^N by Newton iteration (an odd
-///   `a` is its own inverse to 3 bits, and each step doubles the correct bits), or 0
-///   for even `a`. `inv_sbox(sbox, inv)` writes the inverse of a byte permutation.
-/// - `load_le16..64` / `load_be16..64` and `store_le16..64` / `store_be16..64` read
-///   and write through `const void *` / `void *` one byte at a time (no alignment or
-///   aliasing assumption).
-/// - `gf256_mul(a, b, poly)` multiplies in GF(2^8) modulo `poly` (the x^8 bit is
-///   implied, so `0x1b` and `0x11b` agree; 0 means AES `0x11b`) with a fixed 8-step
-///   shift-and-add; `gf256_inv(a, poly)` is `a^254` (0 for 0; the field inverse when
-///   `poly` is irreducible). `aes_sbox_fill` / `aes_inv_sbox_fill` derive the AES
-///   S-box and its inverse from `gf256_inv` and the affine map (no tables).
-/// - `gf2_solve_u64(rows, rhs, n, &x)` solves `A x = b` over GF(2) for `1 <= n <= 64`
-///   (bit `j` of `rows[i]` is `A[i][j]`, bit `i` of `rhs` is `b[i]`); 1 and `x` when
-///   the solution is unique, 0 (and `x = 0`) when `A` is singular or `n` is out of
-///   range.
-/// - `gf2_inv_bytes(mat, inv, n)` inverts an `n x n` GF(2) matrix, `1 <= n <= 256`,
-///   with row `i` packed in `(n + 7) / 8` bytes from `mat + i * stride` and bit `j` at
-///   `(row[j >> 3] >> (j & 7)) & 1`; 1 on success, 0 when singular or out of range.
-///   `gf2_apply_bytes(mat, in, out, n)` computes `out = mat * in` for an `n`-bit
-///   vector in the same packing. Both allow `inv == mat` / `out == in`.
-///
-/// [`candidate_unit`] emits only those the candidate calls and never defines, so a
-/// candidate keeping its own `rotl32` or an `inv_sbox` array still compiles; their
-/// internals come from [`PRIVATE_HELPERS`].
 pub(crate) const CRYPTO_HELPERS: &[(&str, &str)] = &[
     (
         "rotl32",
@@ -444,11 +356,6 @@ x *= 2ULL - a * x; x *= 2ULL - a * x; x *= 2ULL - a * x; x *= 2ULL - a * x; x *=
     ),
 ];
 
-/// Internals the [`CRYPTO_HELPERS`] build on, emitted before them when one of the
-/// emitted helpers (or an earlier-needed internal) mentions the name. The
-/// `lyse_runner_` prefix is reserved to the runner, so a candidate's own
-/// `gf256_mul` or `rotl8` never collides with what `aes_sbox_fill` needs. Listed in
-/// dependency order: an entry uses only entries above it.
 const PRIVATE_HELPERS: &[(&str, &str)] = &[
     (
         "lyse_runner_rol8",
@@ -504,11 +411,6 @@ const PRIVATE_HELPERS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The [`CRYPTO_HELPERS`] definitions `source` needs: a helper is emitted when every
-/// mention of its name (outside comments and literals) is a call: `name(...)` not
-/// followed by `{` nor preceded by a type name. A definition or prototype of its own,
-/// an array, a variable, or a function pointer use of the name leaves the helper out,
-/// so the candidate never meets a redefinition it did not write.
 fn crypto_helpers_c(source: &str) -> String {
     let buf = splice_lines(source.as_bytes());
     let toks = c_tokens(&buf);
@@ -573,16 +475,12 @@ fn crypto_helpers_c(source: &str) -> String {
     private
 }
 
-/// One significant C token: an identifier, or one punctuation byte. Literals and
-/// pp-numbers become `Punct(b'"')` / `Punct(b'0')`; comments and whitespace vanish.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CTok<'a> {
     Ident(&'a [u8]),
     Punct(u8),
 }
 
-/// The significant tokens of spliced source `buf`, lexed as [`forbidden_identifier`]
-/// lexes it.
 fn c_tokens(buf: &[u8]) -> Vec<CTok<'_>> {
     let n = buf.len();
     let mut toks = Vec::new();
@@ -637,7 +535,6 @@ fn c_tokens(buf: &[u8]) -> Vec<CTok<'_>> {
     toks
 }
 
-/// Smallest unsigned C type holding `bytes` bytes (1..=16).
 fn uint_type(bytes: u32) -> &'static str {
     match bytes {
         1 => "uint8_t",
@@ -648,7 +545,6 @@ fn uint_type(bytes: u32) -> &'static str {
     }
 }
 
-/// Signed C type of exactly `bytes` bytes (1, 2, 4, 8, or 16).
 fn int_type(bytes: u32) -> &'static str {
     match bytes {
         1 => "int8_t",
@@ -659,7 +555,6 @@ fn int_type(bytes: u32) -> &'static str {
     }
 }
 
-/// `var` reduced to its low `bytes` bytes, typed as [`uint_type`]`(bytes)`.
 fn low_bytes(var: &str, bytes: u32) -> String {
     match bytes {
         1 | 2 | 4 | 8 | 16 => var.to_string(),
@@ -671,11 +566,6 @@ fn low_bytes(var: &str, bytes: u32) -> String {
     }
 }
 
-/// Ghidra / Kuna p-code intrinsics as `static inline` C (sizes are in bytes):
-/// `CONCATxy(hi, lo)` joins an x-byte high part and a y-byte low part; `ZEXTxy` /
-/// `SEXTxy` zero- / sign-extend x bytes to y; `SUBxy(v, off)` takes y bytes of the
-/// x-byte `v` starting at byte `off`; `CARRYn` is unsigned add overflow, `SCARRYn`
-/// signed add overflow, and `SBORROWn` signed subtract overflow, all on n bytes.
 fn intrinsics_c() -> String {
     let mut out = String::new();
     for x in 1..=8u32 {
@@ -727,9 +617,6 @@ fn intrinsics_c() -> String {
     out
 }
 
-/// The candidate translation unit: prelude, intrinsics, the crypto helpers the
-/// candidate calls, `--data` declarations, `#line 1`, the candidate, and the entry
-/// trailer.
 fn candidate_unit(source: &str, bindings: &[ResolvedBinding]) -> String {
     format!(
         "{PRELUDE}{}{}{}#line 1\n{source}\n{ENTRY_TRAILER}",
@@ -739,9 +626,6 @@ fn candidate_unit(source: &str, bindings: &[ResolvedBinding]) -> String {
     )
 }
 
-/// Appended to the candidate: `lyse_runner_entry` calls `calc` by its declared type,
-/// so `void calc(void)` and any integer-returning `calc(void)` both work without a
-/// textual guess. Another signature fails with clang's `_Generic` type message.
 const ENTRY_TRAILER: &str = "
 #line 1 \"lyse-calc-entry\"
 typedef void (*lyse_runner_fn)(void);
@@ -776,9 +660,6 @@ void lyse_runner_entry(void) {
 }
 ";
 
-/// Libc-free helpers linked with the candidate, both in the closed-world probe and in
-/// the final binary. `out_*` append whole lines only, so a full buffer never splits
-/// one; the `mem*` and `strlen` are weak so a candidate may still define its own.
 const RUNNER_HELPERS_C: &str = r#"#include <stdint.h>
 #include <stddef.h>
 unsigned char lyse_runner_buf[4096] = {0};
@@ -849,13 +730,6 @@ __attribute__((weak)) size_t strlen(const char *s) {
 }
 "#;
 
-/// The trusted entry object. On Linux it has no CRT and no libc at all: the final
-/// binary links `-nostdlib -static -no-pie -Wl,-e,lyse_runner_start` and invokes
-/// `prctl`, `write`, and `exit` via raw syscalls, so a candidate defining CRT hooks
-/// such as `__libc_start_main` or `__gmon_start__` cannot execute before strict
-/// seccomp is active (and no dynamic loader or lazy PLT exists). On macOS,
-/// `sandbox-exec` already confines the process before `execve`, so `main` calls
-/// `write` and `_exit`.
 const RUNNER_MAIN_C: &str = r#"#include <stdint.h>
 #include <stddef.h>
 extern unsigned char lyse_runner_buf[4096];
@@ -1000,7 +874,6 @@ int main(void) {
 #endif
 "#;
 
-/// Compile flags for untrusted candidate code and helpers (inline asm disabled).
 const COMPILE_ARGS: [&str; 18] = [
     "-ffreestanding",
     "-nostdlibinc",
@@ -1022,8 +895,6 @@ const COMPILE_ARGS: [&str; 18] = [
     "-",
 ];
 
-/// Compile flags for trusted `RUNNER_MAIN_C` (permits GNU inline asm for Linux raw
-/// syscalls while keeping the exact same freestanding environment).
 const RUNNER_MAIN_COMPILE_ARGS: [&str; 17] = [
     "-ffreestanding",
     "-nostdlibinc",
@@ -1044,7 +915,6 @@ const RUNNER_MAIN_COMPILE_ARGS: [&str; 17] = [
     "-",
 ];
 
-/// Environment variables that could add include paths, flags, or libraries to clang.
 const AMBIENT_COMPILER_ENV: [&str; 12] = [
     "NIX_CFLAGS_COMPILE",
     "NIX_CFLAGS_COMPILE_BEFORE",
@@ -1060,10 +930,8 @@ const AMBIENT_COMPILER_ENV: [&str; 12] = [
     "CCC_OVERRIDE_OPTIONS",
 ];
 
-/// Object file of the generated `--data` translation unit.
 const DATA_OBJECT: &str = "lyse_data.o";
 
-/// Entry symbol of the closed-world probe link (Mach-O prefixes C symbols with `_`).
 #[cfg(target_os = "macos")]
 const PROBE_ENTRY: &str = "-Wl,-e,_lyse_runner_entry";
 #[cfg(not(target_os = "macos"))]
@@ -1084,8 +952,6 @@ pub fn execute(
         match arg {
             Short('h') | Long("help") => return crate::cmds::print_verb_help(USAGE),
             Long("ws") => {
-                // Used only to resolve `--data`; without it `calc` never opens or
-                // touches any workspace (INV-CLM-1).
                 *ws_flag = Some(crate::cmds::flag_value(parser)?);
             }
             Long("data") => data_specs.push(crate::cmds::flag_value(parser)?),
@@ -1123,11 +989,9 @@ pub fn execute(
         }
     };
 
-    // Specs and the lexical gate are checked before any workspace is opened.
     data_bind::parse_data_specs(&data_specs)
         .map_err(|e| data_bind::with_data_hint(e, DATA_HINT))?;
     gate(&source)?;
-    // Reads only environment variables; the workspace is opened for `--data` alone.
     let env = LyseEnv::from_process(ws_flag.clone());
     let bindings = if data_specs.is_empty() {
         Vec::new()
@@ -1170,7 +1034,6 @@ pub fn execute(
     Ok(ExitCode::Success)
 }
 
-/// Read the candidate from stdin, at most [`MAX_SOURCE_BYTES`].
 fn read_stdin_source() -> Result<String, CliError> {
     let mut buf = Vec::new();
     io::stdin()
@@ -1195,32 +1058,16 @@ fn too_long() -> CliError {
     ))
 }
 
-/// What a successful run printed.
 #[derive(Debug)]
 pub struct CalcOutput {
-    /// Validated stdout: `[0-9a-fx\n]` only, at most [`MAX_OUTPUT_BYTES`].
     pub stdout: Vec<u8>,
-    /// The runner's buffer filled up and later lines were dropped.
     pub truncated: bool,
-    /// The trusted runner objects came from the object cache, not a fresh compile
-    /// (read by the tests).
     #[cfg_attr(not(test), allow(dead_code))]
     pub runner_cached: bool,
 }
 
-/// Hard byte cap for `--ascii` output (INV-OUT-1: 32 KiB, 200 lines).
 const MAX_ASCII_OUTPUT_BYTES: usize = 32 * 1024;
 
-/// `--ascii`: `stdout` (already checked to be `[0-9a-fx\n]`) with each `out_hex`
-/// line (nonempty, even length, digits `0-9a-f` only, so never an `out_u64` `0x...`
-/// line) followed by its bytes in a `mem-ascii` untrusted frame (INV-RED-6). The
-/// frame escapes every byte outside printable ASCII, plus `\`, `<`, and `>`, as
-/// `\xHH`, so decoded target bytes can never forge or close a frame. A line holds at
-/// most 2047 bytes, under the frame's 4096-byte hard cap.
-///
-/// Enforces `INV-OUT-1` (`MAX_OUTPUT_LINES` lines and `MAX_ASCII_OUTPUT_BYTES`
-/// bytes) on complete hex-line-plus-frame groups so a frame is never split; the
-/// returned `bool` is `true` when any trailing group was omitted.
 fn ascii_view(stdout: &[u8]) -> (Vec<u8>, bool) {
     let mut out = Vec::with_capacity(stdout.len().saturating_mul(2).min(MAX_ASCII_OUTPUT_BYTES));
     let mut emitted_lines: usize = 0;
@@ -1273,22 +1120,17 @@ fn hex_val(d: u8) -> u8 {
     }
 }
 
-/// [`run_calc_with`] without `--data` bindings or the runner object cache.
 #[cfg(test)]
 fn run_calc_in(temp_root: &Path, source: &str) -> Result<CalcOutput, CliError> {
     run_calc_with(temp_root, source, &[], None)
 }
 
-/// Gate, build, and run `source` with its resolved `--data` bindings in a fresh
-/// private directory under `temp_root`, taking the runner objects from `cache` when
-/// it holds a valid entry.
 fn run_calc_with(
     temp_root: &Path,
     source: &str,
     bindings: &[ResolvedBinding],
     cache: Option<&CacheLocation>,
 ) -> Result<CalcOutput, CliError> {
-    // Layer 1 runs before anything touches the filesystem.
     gate(source)?;
     let clang = calc_clang().ok_or_else(|| {
         CliError::unsupported(
@@ -1333,7 +1175,6 @@ fn run_calc_with(
             )));
         }
     };
-    // Layer 4 (INV-RED-7): hex digits, `x`, and newlines only.
     let lines = run.stdout.iter().filter(|&&b| b == b'\n').count();
     if run.stdout.len() > MAX_OUTPUT_BYTES || lines > MAX_OUTPUT_LINES {
         return Err(CliError::job_failed(format!(
@@ -1370,11 +1211,6 @@ fn signal_text(_status: &ExitStatus) -> String {
     "no exit code".to_string()
 }
 
-// ---------------------------------------------------------------------------
-// Layer 1: lexical gate
-// ---------------------------------------------------------------------------
-
-/// Reject the candidate unless it passes `validate_impl` and uses no forbidden name.
 fn gate(source: &str) -> Result<(), CliError> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(too_long());
@@ -1397,9 +1233,6 @@ fn gate(source: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-/// The first forbidden identifier or C23 attribute token in `source` (comments and
-/// literals skipped). Returns a static name from [`FORBIDDEN_IDENTS`], the runner
-/// prefix, or `"[["`, never candidate text.
 fn forbidden_identifier(source: &str) -> Option<&'static str> {
     let buf = splice_lines(source.as_bytes());
     let n = buf.len();
@@ -1427,7 +1260,6 @@ fn forbidden_identifier(source: &str) -> Option<&'static str> {
             }
             i += 1;
         } else if c == b'[' || (c == b'<' && next == Some(b':')) {
-            // Reject C23 `[[...]]` attribute syntax even across spaces, comments, or `<:` digraphs.
             if prev_lbracket {
                 return Some("[[");
             }
@@ -1435,7 +1267,6 @@ fn forbidden_identifier(source: &str) -> Option<&'static str> {
             i += if c == b'[' { 1 } else { 2 };
         } else if c.is_ascii_digit() || (c == b'.' && next.is_some_and(|d| d.is_ascii_digit())) {
             prev_lbracket = false;
-            // pp-number: digits, identifier characters, `.`, and signed exponents.
             i += 1;
             while i < n {
                 let d = buf[i];
@@ -1478,8 +1309,6 @@ fn is_ident_continue(c: u8) -> bool {
     is_ident_start(c) || c.is_ascii_digit()
 }
 
-/// Translation phase 2 (backslash-newline splices, horizontal whitespace allowed
-/// between them as in clang), so `ex\<newline>it` is seen as `exit`.
 fn splice_lines(src: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len());
     let mut i = 0;
@@ -1503,11 +1332,6 @@ fn splice_lines(src: &[u8]) -> Vec<u8> {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Layer 2: closed-world build in a private temp dir
-// ---------------------------------------------------------------------------
-
-/// A fresh `0700` directory removed (with everything in it) on drop.
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -1544,9 +1368,6 @@ impl Drop for TempDir {
     }
 }
 
-/// `$LYSE_CALC_CLANG`, else `clang` on `PATH`, else `/usr/bin/clang`. This is the host
-/// compiler on purpose: `LYSE_VERIFY_CLANG` may be a cross or SDK-less clang that
-/// cannot link a host executable.
 fn calc_clang() -> Option<PathBuf> {
     if let Some(v) = std::env::var_os("LYSE_CALC_CLANG").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(v));
@@ -1563,8 +1384,6 @@ fn calc_clang() -> Option<PathBuf> {
     usr.is_file().then_some(usr)
 }
 
-/// A clang invocation in `dir` with the ambient compiler environment removed. Only
-/// fixed flags and names relative to `dir` are ever passed.
 fn clang_command(clang: &Path, dir: &Path) -> Command {
     let mut cmd = Command::new(clang);
     for var in AMBIENT_COMPILER_ENV {
@@ -1586,12 +1405,6 @@ fn runner_main_compile_command(clang: &Path, dir: &Path, object: &str) -> Comman
     cmd
 }
 
-/// Compile the candidate and any `--data` unit (and the runner objects unless `cache`
-/// restored them), prove the candidate closed-world, and link `calc_bin`. Compile and
-/// link failures become a framed `E_COMPILE_ERROR`. Returns whether the runner
-/// objects came from the cache. A link that fails with cached runner objects is
-/// retried once with freshly compiled ones, so a stale or damaged cache entry can
-/// never break `calc`; the fresh objects then replace the entry.
 fn build(
     clang: &Path,
     dir: &Path,
@@ -1635,7 +1448,6 @@ fn build(
     if let Some(runner) = runner {
         runner?;
     }
-    // The data unit is generated hex literals only; its diagnostics carry no target text.
     let data_objects: &[&str] = match data {
         Some(step) => {
             runner_step_ok("--data unit", step?)?;
@@ -1661,7 +1473,6 @@ fn build(
     Ok(cached)
 }
 
-/// Compile the trusted runner objects (`helpers.o`, `main.o`) in `dir`, in parallel.
 fn compile_runner(clang: &Path, dir: &Path) -> Result<(), CliError> {
     let (helpers, main) = thread::scope(|s| {
         let helpers = s.spawn(|| {
@@ -1685,11 +1496,7 @@ fn compile_runner(clang: &Path, dir: &Path) -> Result<(), CliError> {
     runner_step_ok("runner main", main?)
 }
 
-/// The closed-world probe link of `cand.o` with the helpers alone, then the link of
-/// `calc_bin`.
 fn link(clang: &Path, dir: &Path, data_objects: &[&str]) -> Result<(), CliError> {
-    // The candidate plus the libc-free helpers must link on their own, statically,
-    // with no library: any other symbol it references is an undefined-symbol error.
     let mut probe = clang_command(clang, dir);
     probe.args(["-nostdlib", "-static"]);
     #[cfg(target_os = "linux")]
@@ -1732,42 +1539,24 @@ fn link(clang: &Path, dir: &Path, data_objects: &[&str]) -> Result<(), CliError>
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Runner object cache
-// ---------------------------------------------------------------------------
-
-/// Where `calc` may cache its trusted runner objects: `<state_dir>/cache/calc`
-/// when the state dir exists and `cache` and `cache/calc` can be made private there,
-/// else `<temp_dir>/lyse-calc-cache-<uid>`. The state dir itself is never created.
 pub(crate) struct CacheLocation {
     pub(crate) state_dir: Option<PathBuf>,
     pub(crate) temp_dir: PathBuf,
 }
 
-/// The runner objects as compiled in the private build dir, and their names in a
-/// cache entry.
 const RUNNER_OBJECTS: [(&str, &str); 2] = [
     ("helpers.o", "runner_helpers.o"),
     ("main.o", "runner_main.o"),
 ];
 
-/// Largest cached runner object accepted (each is a few KiB).
 const MAX_CACHED_OBJECT_BYTES: u64 = 1 << 20;
 
-/// One cache entry, `<root>/<key>/`, for the current clang and runner sources. Only
-/// trusted runner code is ever cached, never candidate text or `--data` bytes. The
-/// root and entry dirs must be real directories owned by the current user and not
-/// group- or world-writable, as must every object read back, so another local user
-/// cannot plant code that is linked into the runner (on Linux `main.o` is what
-/// enters seccomp).
 struct RunnerCache {
     dir: PathBuf,
     uid: u32,
 }
 
 impl RunnerCache {
-    /// The cache entry for `clang`, created if needed, or `None` when no root is
-    /// usable. `private_dir` (just created by this process) tells the current uid.
     fn open(loc: &CacheLocation, clang: &Path, private_dir: &Path) -> Option<Self> {
         let uid = owner_uid(private_dir)?;
         let key = runner_cache_key(clang)?;
@@ -1786,8 +1575,6 @@ impl RunnerCache {
         })
     }
 
-    /// Copy the cached objects into `dest` under their build names. `false` (a miss)
-    /// unless both are present, owned by this user, and look like object files.
     fn restore(&self, dest: &Path) -> bool {
         RUNNER_OBJECTS.iter().all(|(local, cached)| {
             read_private_file(&self.dir.join(cached), self.uid)
@@ -1796,7 +1583,6 @@ impl RunnerCache {
         })
     }
 
-    /// Best effort: publish the objects freshly built in `src`, each atomically.
     fn store(&self, src: &Path) {
         for (local, cached) in RUNNER_OBJECTS {
             if let Ok(bytes) = fs::read(src.join(local)) {
@@ -1806,10 +1592,6 @@ impl RunnerCache {
     }
 }
 
-/// SHA-256 (first 128 bits, hex) over the clang path as given and canonicalized, the
-/// compiler file's size and mtime, the OS and arch, both flag sets, and both runner
-/// sources, each field length-prefixed. A clang upgrade changes the size, mtime, or
-/// (under Nix) the path; an edit to the runner or its flags changes the text.
 fn runner_cache_key(clang: &Path) -> Option<String> {
     fn put(h: &mut lyse_frame::Sha256Hasher, field: &[u8]) {
         h.update(&(field.len() as u64).to_le_bytes());
@@ -1848,14 +1630,11 @@ fn owner_uid(path: &Path) -> Option<u32> {
     fs::symlink_metadata(path).ok().map(|m| m.uid())
 }
 
-/// No ownership check exists here, so nothing is cached.
 #[cfg(not(unix))]
 fn owner_uid(_path: &Path) -> Option<u32> {
     None
 }
 
-/// Create `dir` (mode `0700`; its parent must exist) unless present, then require
-/// a real directory owned by `uid` with no group or other write bit.
 #[cfg(unix)]
 fn ensure_private_dir(dir: &Path, uid: u32) -> bool {
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
@@ -1869,7 +1648,6 @@ fn ensure_private_dir(_dir: &Path, _uid: u32) -> bool {
     false
 }
 
-/// True when `dir` is an existing real directory (not a symlink) owned by `uid`.
 #[cfg(unix)]
 fn is_owned_dir(dir: &Path, uid: u32) -> bool {
     use std::os::unix::fs::MetadataExt as _;
@@ -1881,8 +1659,6 @@ fn is_owned_dir(_dir: &Path, _uid: u32) -> bool {
     false
 }
 
-/// The bytes of `path` when it is a regular file (not a symlink) owned by `uid`, not
-/// group- or other-writable, nonempty, and at most [`MAX_CACHED_OBJECT_BYTES`].
 #[cfg(unix)]
 fn read_private_file(path: &Path, uid: u32) -> Option<Vec<u8>> {
     use std::os::unix::fs::MetadataExt as _;
@@ -1913,16 +1689,12 @@ fn read_private_file(_path: &Path, _uid: u32) -> Option<Vec<u8>> {
     None
 }
 
-/// ELF, or 64-bit Mach-O in either byte order: a torn or foreign file is a miss.
 fn is_object_file(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x7fELF")
         || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
         || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
 }
 
-/// Write `bytes` to `<path>.<pid>.<tid>.tmp` (mode `0600`, created fresh) and rename
-/// it over `path`, so a concurrent reader (parallel `--jobs N` workers) sees either
-/// the old file or the complete new one, never a partial write.
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let name = path
         .file_name()
@@ -1934,7 +1706,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut tmp_name = name.to_os_string();
     tmp_name.push(format!(".{}.{tid}.tmp", std::process::id()));
     let tmp = path.with_file_name(tmp_name);
-    // A leftover of this pid and thread can only be from a dead process.
     let _ = fs::remove_file(&tmp);
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -1957,7 +1728,6 @@ fn step_panicked() -> CliError {
     CliError::internal("E_INTERNAL: calc build thread panicked")
 }
 
-/// A runner object failing to compile is a toolchain problem, not the candidate's.
 fn runner_step_ok(what: &str, step: Finished) -> Result<(), CliError> {
     if step.status.success() {
         return Ok(());
@@ -1971,7 +1741,6 @@ fn runner_step_ok(what: &str, step: Finished) -> Result<(), CliError> {
     )))
 }
 
-/// One bounded compile or link step: clang's stderr is captured, stdout discarded.
 fn run_step(mut cmd: Command, stdin: Option<Vec<u8>>) -> Result<Finished, CliError> {
     cmd.stdout(Stdio::null());
     match run_bounded(cmd, stdin, BUILD_TIMEOUT, 0, MAX_DIAG_STDERR_BYTES) {
@@ -1990,8 +1759,6 @@ fn run_step(mut cmd: Command, stdin: Option<Vec<u8>>) -> Result<Finished, CliErr
     }
 }
 
-/// `E_COMPILE_ERROR` (usage exit): a fixed summary on the first line and the
-/// diagnostics, which may echo candidate text, inside a `claim-impl` frame.
 fn compile_error(summary: &str, lines: Vec<String>, status: &ExitStatus) -> CliError {
     let body = if lines.is_empty() {
         match status.code() {
@@ -2013,15 +1780,11 @@ fn compile_error(summary: &str, lines: Vec<String>, status: &ExitStatus) -> CliE
     CliError::usage(msg)
 }
 
-/// Compiler `error:` lines with locations shortened like `compile_diag` does:
-/// `L:C: error: ...` on the candidate, `<file>:L:C: error: ...` elsewhere (base name).
 fn compile_error_lines(stderr: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(stderr);
     cap_lines(text.lines().filter_map(scrub_error_line))
 }
 
-/// Linker diagnostics: undefined symbols by name (Mach-O `_` prefix removed),
-/// duplicate symbols, and any other error line with paths reduced to base names.
 fn link_error_lines(stderr: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(stderr);
     let mut lines: Vec<String> = Vec::new();
@@ -2032,20 +1795,17 @@ fn link_error_lines(stderr: &[u8]) -> Vec<String> {
     };
     for line in text.lines() {
         let line = line.trim();
-        // Mach-O ld64: `  "_symlink", referenced from:`
         if let Some(sym) = line
             .strip_suffix("\", referenced from:")
             .and_then(|s| s.strip_prefix('"'))
         {
             push(format!("undefined symbol: {}", c_symbol(sym)));
         } else if let Some(pos) = line.find("undefined symbol: ") {
-            // lld: `ld.lld: error: undefined symbol: symlink`
             push(format!(
                 "undefined symbol: {}",
                 line[pos + "undefined symbol: ".len()..].trim()
             ));
         } else if let Some(pos) = line.find("undefined reference to ") {
-            // GNU ld: "cand.o: in function `calc': ... undefined reference to `symlink'"
             let sym = line[pos + "undefined reference to ".len()..]
                 .trim_matches(|c| matches!(c, '`' | '\'' | '"'));
             push(format!("undefined symbol: {sym}"));
@@ -2063,7 +1823,6 @@ fn link_error_lines(stderr: &[u8]) -> Vec<String> {
     cap_lines(lines.into_iter())
 }
 
-/// A Mach-O symbol name as the C identifier the candidate wrote.
 fn c_symbol(sym: &str) -> &str {
     if cfg!(target_os = "macos") {
         sym.strip_prefix('_').unwrap_or(sym)
@@ -2087,9 +1846,6 @@ fn cap_lines(lines: impl Iterator<Item = String>) -> Vec<String> {
     out
 }
 
-/// `L:C: error: msg` for a candidate error (`<stdin>:L:C: ...`), `<file>:L:C: error:
-/// msg` for one elsewhere (base name only), `error: msg` without a location; any other
-/// line (warnings, notes, snippets, summaries) is `None`.
 fn scrub_error_line(line: &str) -> Option<String> {
     let line = line.trim_end();
     for kind in ["error: ", "fatal error: "] {
@@ -2120,7 +1876,6 @@ fn scrub_error_line(line: &str) -> Option<String> {
     Some(format!("{prefix}{pos}: {kind}{}", scrub_paths(msg)))
 }
 
-/// Replace absolute paths inside a message by their base name.
 fn scrub_paths(msg: &str) -> String {
     msg.split(' ')
         .map(|word| {
@@ -2147,13 +1902,6 @@ fn truncate_chars(s: &str, max: usize) -> String {
     format!("{}..", &s[..end])
 }
 
-// ---------------------------------------------------------------------------
-// Layer 3: sandboxed, bounded execution
-// ---------------------------------------------------------------------------
-
-/// The run command: `sandbox-exec` with a deny-default profile on macOS (fail closed
-/// when it is missing), the binary itself on Linux (the runner enters strict seccomp).
-/// Either way: empty environment, cwd = the private dir, `/dev/null` stdin and stderr.
 fn sandboxed_command(dir: &Path, exe: &Path) -> Result<Command, CliError> {
     let mut cmd = platform_command(exe)?;
     cmd.env_clear()
@@ -2196,9 +1944,6 @@ fn platform_command(_exe: &Path) -> Result<Command, CliError> {
     ))
 }
 
-/// Deny-default Seatbelt profile: exec of the binary only; reads of `/` (dyld needs
-/// the root directory), the OS libraries, and the binary itself; nothing else (no
-/// writes, network, fork, sysctl, `$HOME`, workspace, or samples).
 #[cfg(target_os = "macos")]
 fn sandbox_profile(exe: &Path) -> Result<String, CliError> {
     let exe = exe
@@ -2220,10 +1965,6 @@ struct Finished {
     stderr: Vec<u8>,
 }
 
-/// Spawn `cmd`, feed `stdin` (if any), keep at most `stdout_cap` / `stderr_cap` bytes
-/// of the piped streams (a cap of 0 means that stream is not piped), and kill the
-/// child after `timeout`. `Ok(None)` is a timeout. The exit status is checked before
-/// the reader threads are joined, so a hung child can never block the CLI.
 fn run_bounded(
     mut cmd: Command,
     stdin: Option<Vec<u8>>,
@@ -2304,7 +2045,6 @@ fn io_err(e: io::Error) -> CliError {
 mod tests {
     use super::*;
 
-    /// A private parent dir for one test's builds, removed afterwards.
     struct Root(PathBuf);
 
     impl Root {
@@ -2345,10 +2085,6 @@ mod tests {
         ok
     }
 
-    /// On macOS, `nix build` runs inside a Seatbelt sandbox and the kernel forbids
-    /// nested `sandbox_apply` calls (`EX_OSERR = 71`). Probe with a real deny-default
-    /// profile before live execution tests while keeping production `lyse calc`
-    /// strictly fail-closed.
     fn have_sandbox() -> bool {
         #[cfg(target_os = "macos")]
         {
@@ -2379,14 +2115,12 @@ mod tests {
         String::from_utf8(out.stdout).unwrap()
     }
 
-    /// FNV-1a 64 over `bytes`, the reference for the hash test below.
     fn fnv1a64(bytes: &[u8]) -> u64 {
         bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
             (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
         })
     }
 
-    /// The RC4 keystream bytes XORed over `data`: the reference for the cipher test.
     fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
         let mut s: Vec<u8> = (0..=255).collect();
         let mut j = 0u8;
@@ -2440,7 +2174,6 @@ void calc(void) {
 }
 "#;
         let ct = rc4(b"Key", b"Plaintext");
-        // RFC 6229-style known answer for RC4("Key", "Plaintext").
         assert_eq!(hex(&ct), "bbf316e8d940af0ad3");
         let want = format!("{}\n0x{:016x}\n", hex(&ct), fnv1a64(&ct));
         assert_eq!(calc_ok(src), want);
@@ -2472,14 +2205,12 @@ void calc(void) {
             calc_ok("int calc(void) { return -1; }"),
             "0xffffffffffffffff\n"
         );
-        // `out_*` calls inside an integer calc come first, then the return value.
         assert_eq!(
             calc_ok(
                 "uint32_t calc(void) { uint8_t b[2] = {0xab, 0xcd}; out_hex(b, 2); return 7; }"
             ),
             "abcd\n0x0000000000000007\n"
         );
-        // `out_hex` accepts `const void *` (`char[]`, `uint32_t[]`, etc.) and `strlen` works.
         assert_eq!(
             calc_ok(
                 "uint64_t calc(void) { const char s[] = \"AB\"; out_hex(s, strlen(s)); return strlen(s); }"
@@ -2562,7 +2293,6 @@ void calc(void) {
             assert!(err.message.contains(needle), "{src}: {}", err.message);
             assert!(root.is_empty(), "{src}: a file was created");
         }
-        // Names in comments, strings, and longer identifiers are fine.
         assert_eq!(
             forbidden_identifier(
                 "// exit\n/* system */ const char *s = \"open\"; int reader, exit2, my_write;"
@@ -2572,7 +2302,6 @@ void calc(void) {
         assert_eq!(forbidden_identifier("int read;"), Some("read"));
     }
 
-    /// Layer 2: a libc function declared without `extern` still cannot be reached.
     #[test]
     fn undeclared_libc_symbols_fail_the_closed_world_link() {
         if !have_clang() {
@@ -2639,8 +2368,6 @@ void calc(void) {
         assert!(!msg.contains('\x1b'), "{msg}");
     }
 
-    /// INV-RED-6: a candidate echoing a fake frame end and an ANSI escape through a
-    /// compile error yields exactly one well-formed frame with both escaped.
     #[test]
     fn hostile_static_assert_stays_in_one_frame() {
         if !have_clang() {
@@ -2682,7 +2409,6 @@ void calc(void) {
         assert!(root.is_empty());
     }
 
-    /// A crash (here a trap) is reported, never printed as output.
     #[test]
     fn crash_is_a_job_failure() {
         if !have_clang() || !have_sandbox() {
@@ -2695,8 +2421,6 @@ void calc(void) {
         assert!(root.is_empty());
     }
 
-    /// Layer 3 on macOS: the profile lets a trusted probe program run but blocks it
-    /// from creating files or reading the user's files.
     #[cfg(target_os = "macos")]
     #[test]
     fn sandbox_blocks_writes_and_reads_outside_the_os() {
@@ -2732,7 +2456,6 @@ void calc(void) {
         );
         let exe = tmp.path().join("calc_bin");
 
-        // Unsandboxed, the same program can do both (so the check below is meaningful).
         let mut plain = Command::new(&exe);
         plain.stdout(Stdio::piped());
         let free = run_bounded(plain, None, RUN_TIMEOUT, 16, 0)
@@ -2750,16 +2473,12 @@ void calc(void) {
         assert!(root.is_empty());
     }
 
-    /// Layer 3 on Linux: CRT-hook symbols defined by a candidate never run before
-    /// `lyse_runner_start` enters strict seccomp, and `SECCOMP_MODE_STRICT` kills a
-    /// forbidden syscall (`getpid`).
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_seccomp_kills_forbidden_syscall_and_crt_hooks_never_run() {
         if !have_clang() {
             return;
         }
-        // CRT hooks defined by candidate are dead code under `-nostdlib -Wl,-e,lyse_runner_start`.
         let crt_src = "\
 int __libc_start_main(void) { out_u64(0xbad1); return 0; }
 void __gmon_start__(void) { out_u64(0xbad2); }
@@ -2769,8 +2488,6 @@ uint64_t calc(void) { return 0x42; }
 ";
         assert_eq!(calc_ok(crt_src), "0x0000000000000042\n");
 
-        // Trusted probe binary using RUNNER_MAIN_C whose entry executes raw `getpid`
-        // (forbidden under SECCOMP_MODE_STRICT) must be killed by SIGKILL.
         let root = Root::new("seccomp");
         let tmp = TempDir::create(&root.0).unwrap();
         let clang = calc_clang().unwrap();
@@ -2831,7 +2548,6 @@ void lyse_runner_entry(void) {
         assert!(root.is_empty());
     }
 
-    /// Ghidra p-code semantics of the prelude intrinsics, checked against Rust.
     #[test]
     fn ghidra_intrinsics_match_pcode_semantics() {
         if !have_clang() || !have_sandbox() {
@@ -2899,7 +2615,6 @@ void calc(void) {
         assert_eq!(calc_ok(src), want);
     }
 
-    /// The crypto helpers against Rust's rotate, byte swap, and wrapping arithmetic.
     #[test]
     fn crypto_helpers_match_rust() {
         if !have_clang() || !have_sandbox() {
@@ -2974,8 +2689,6 @@ void calc(void) {
         assert_eq!(calc_ok(src), want);
     }
 
-    /// Inverse of odd `a` modulo 2^bits by exhaustive bit-by-bit lifting (Hensel),
-    /// independent of the Newton iteration under test.
     fn modinv_ref(a: u64, bits: u32) -> u64 {
         let mask = if bits == 64 {
             u64::MAX
@@ -2991,7 +2704,6 @@ void calc(void) {
         x & mask
     }
 
-    /// Helpers are emitted only for names the candidate calls and never declares.
     #[test]
     fn crypto_helpers_follow_candidate_use() {
         let emitted = |src: &str| -> Vec<&str> {
@@ -3007,11 +2719,9 @@ void calc(void) {
             emitted("uint64_t calc(void) { return rotl32(1u, 3) + modinv64(3) + bswap16(1); }"),
             ["rotl32", "bswap16", "modinv64"]
         );
-        // Comments and literals are not mentions.
         assert!(
             emitted("/* rotl32(1,2) */ void calc(void) { out_hex(\"rotr64(\", 1); }").is_empty()
         );
-        // The candidate's own definition, prototype, array, or pointer use wins.
         for src in [
             "static uint32_t rotl32(uint32_t v, int c) { return v; } uint64_t calc(void) { return rotl32(1, 2); }",
             "uint32_t rotl32(uint32_t, int); uint64_t calc(void) { return rotl32(1, 2); }",
@@ -3021,14 +2731,12 @@ void calc(void) {
         ] {
             assert!(emitted(src).is_empty(), "{src}");
         }
-        // A macro wrapping a helper still gets it.
         assert_eq!(
             emitted("#define R(x) rotl32((x), 7)\nuint64_t calc(void) { return R(1u); }"),
             ["rotl32"]
         );
     }
 
-    /// A candidate that keeps its own `rotl32` and an `inv_sbox` table still compiles.
     #[test]
     fn candidate_definitions_shadow_crypto_helpers() {
         if !have_clang() || !have_sandbox() {
@@ -3049,8 +2757,6 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
         }
     }
 
-    /// `--data` tables link from their own object, decode exactly, and never show up
-    /// in a candidate compile error.
     #[test]
     fn data_bindings_link_from_a_separate_unit() {
         if !have_clang() {
@@ -3064,7 +2770,6 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
             binding("q=0x405000:16:u64be", &table),
         ];
         let root = Root::new("data");
-        // A compile error names the binding, never its bytes.
         let err = run_calc_with(
             &root.0,
             "void calc(void) { dat_405000[0] = 1; }",
@@ -3104,7 +2809,6 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
         let be = |i: usize| u64::from(u32::from_be_bytes(w(i).try_into().unwrap()));
         let q1 = u64::from_be_bytes(table[8..16].try_into().unwrap());
         let q0 = u64::from_be_bytes(table[0..8].try_into().unwrap());
-        // CONCAT44(tbe[1], tbe[2]) is the big-endian u64 at bytes 4..12, not q[0].
         let mid = (be(1) << 32) | be(2);
         let raw: String = table.iter().map(|b| format!("{b:02x}")).collect();
         let want = format!(
@@ -3121,8 +2825,6 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
         assert!(root.is_empty());
     }
 
-    /// The prelude and `--data` declarations end with `#line 1`, so candidate
-    /// diagnostics keep their own line and column.
     #[test]
     fn diagnostics_keep_candidate_line_numbers_with_data() {
         if !have_clang() {
@@ -3144,7 +2846,6 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
                 "{}",
                 err.message
             );
-            // Emitted crypto helpers sit before `#line 1` too.
             let err = run_calc_with(
                 &root.0,
                 "\n\nvoid calc(void) { out_u64(rotl32(1u, 3) ^ modinv64(3) ^ bswap64(1));\n  undeclared_thing(); }",
@@ -3187,10 +2888,6 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
         assert_eq!(link_error_lines(bfd), ["undefined symbol: getpid"]);
     }
 
-    // -----------------------------------------------------------------------
-    // Runner object cache
-    // -----------------------------------------------------------------------
-
     fn file_names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .unwrap()
@@ -3200,10 +2897,6 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
         names
     }
 
-    /// The first run compiles and publishes the runner objects under
-    /// `<state>/cache/calc/<key>/`; the next reuses them. A torn entry, an entry that
-    /// fails to link, and an entry dir others can write are each a transparent miss,
-    /// and a missing state dir falls back to the per-user temp cache.
     #[cfg(unix)]
     #[test]
     fn runner_objects_are_cached_reused_and_repaired() {
@@ -3244,13 +2937,10 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
         assert!(run(&loc), "a warm cache is reused");
         assert!(file_names(&tmp).is_empty(), "the state dir is preferred");
 
-        // A torn object (no object-file magic) is a miss and is rewritten.
         fs::write(entry.join("runner_helpers.o"), b"torn").unwrap();
         assert!(!run(&loc));
         assert!(run(&loc));
 
-        // Object magic over garbage: the link fails, is retried with fresh objects,
-        // and the entry is repaired.
         let mut junk = fs::read(entry.join("runner_main.o")).unwrap();
         junk.truncate(4);
         junk.resize(256, 0);
@@ -3259,7 +2949,6 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
         assert_ne!(fs::read(entry.join("runner_main.o")).unwrap(), junk);
         assert!(run(&loc));
 
-        // An entry others could write is never trusted: the temp cache takes over.
         fs::set_permissions(&entry, fs::Permissions::from_mode(0o770)).unwrap();
         assert!(!run(&loc));
         assert!(run(&loc));
@@ -3271,7 +2960,6 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
         );
         fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
 
-        // A missing state dir is never created; the temp cache serves.
         let missing = root.0.join("no-state");
         let loc2 = CacheLocation {
             state_dir: Some(missing.clone()),
@@ -3281,8 +2969,6 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
         assert!(!missing.exists());
     }
 
-    /// Concurrent writers of one cache file each publish whole contents: a reader
-    /// only ever sees a complete version, and no temp file is left behind.
     #[test]
     fn atomic_writes_never_expose_partial_objects() {
         let root = Root::new("atomic");
@@ -3313,7 +2999,6 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
             });
         });
         assert_eq!(file_names(&root.0), ["runner_helpers.o"]);
-        // A stale temp file of this pid and thread is replaced, not an error.
         let tid: String = format!("{:?}", thread::current().id())
             .chars()
             .filter(char::is_ascii_digit)
@@ -3327,12 +3012,6 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
         assert_eq!(file_names(&root.0), ["runner_helpers.o"]);
     }
 
-    // -----------------------------------------------------------------------
-    // Byte, GF(2^8), and GF(2) helpers
-    // -----------------------------------------------------------------------
-
-    /// Internals are emitted for exactly the public helpers that need them, and a
-    /// candidate's own `gf256_mul` never collides with what `aes_sbox_fill` uses.
     #[test]
     fn private_helpers_follow_their_users() {
         let privates = |src: &str| -> Vec<&str> {
@@ -3360,7 +3039,6 @@ uint64_t calc(void) { return rotl32(1u, 4) + inv_sbox[0] + bswap32(0x01000000u);
             privates("uint64_t calc(void) { return gf256_mul(3, 7, 0); }"),
             ["lyse_runner_gf256_mul"]
         );
-        // Internals precede the helpers that call them.
         let c = crypto_helpers_c("void calc(void) { uint8_t s[256]; aes_inv_sbox_fill(s); }");
         let at = |n: &str| c.find(&format!(" {n}(")).unwrap();
         assert!(at("lyse_runner_gf256_mul") < at("lyse_runner_gf256_inv"));
@@ -3437,8 +3115,6 @@ void calc(void) {
         assert_eq!(calc_ok(src), want);
     }
 
-    /// GF(2^8) product by carry-less multiplication and long division, independent
-    /// of the shift-and-add loop under test.
     fn gf256_mul_ref(a: u8, b: u8, poly: u16) -> u8 {
         let p = if poly == 0 {
             0x11b
@@ -3524,7 +3200,6 @@ void calc(void) {
         assert_eq!(calc_ok(src), want);
     }
 
-    /// Deterministic xorshift64* for test matrices.
     struct Rng(u64);
 
     impl Rng {
@@ -3540,8 +3215,6 @@ void calc(void) {
         }
     }
 
-    /// A random invertible `n x n` GF(2) matrix (row `i`, bit `j` = `A[i][j]`):
-    /// identity rows mixed by row additions, then shuffled.
     fn random_invertible(rng: &mut Rng, n: usize) -> Vec<u128> {
         let mut rows: Vec<u128> = (0..n).map(|i| 1u128 << i).collect();
         for _ in 0..n * 40 {
@@ -3557,7 +3230,6 @@ void calc(void) {
         rows
     }
 
-    /// Gauss-Jordan inverse over GF(2), the reference for `gf2_inv_bytes`.
     fn gf2_inverse_ref(rows: &[u128]) -> Option<Vec<u128>> {
         let n = rows.len();
         let mut a = rows.to_vec();
@@ -3576,7 +3248,6 @@ void calc(void) {
         Some(m)
     }
 
-    /// `A x` over GF(2): bit `i` is the parity of `rows[i] & x`.
     fn gf2_mul_vec(rows: &[u128], x: u128) -> u128 {
         rows.iter()
             .enumerate()
@@ -3584,7 +3255,6 @@ void calc(void) {
             .fold(0, |a, b| a | b)
     }
 
-    /// Rows packed as `gf2_inv_bytes` expects: `(n + 7) / 8` little-endian bytes each.
     fn gf2_pack(rows: &[u128]) -> Vec<u8> {
         let stride = rows.len().div_ceil(8);
         rows.iter()
@@ -3607,22 +3277,18 @@ void calc(void) {
             return;
         }
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        // 64 x 64 system.
         let a64 = random_invertible(&mut rng, 64);
         let x64 = u128::from(rng.next());
         let rhs64 = gf2_mul_vec(&a64, x64) as u64;
-        // 5 x 5 system with junk above bit 5 in the rows and the right-hand side.
         let a5 = random_invertible(&mut rng, 5);
         let x5 = u128::from(rng.next() & 31);
         let rhs5 = (gf2_mul_vec(&a5, x5) as u64) | (rng.next() << 5);
         let a5_junk: Vec<u64> = a5.iter().map(|&r| r as u64 | (rng.next() << 5)).collect();
-        // 128 x 128 matrix, its inverse, and one vector through both.
         let m128 = random_invertible(&mut rng, 128);
         let inv128 = gf2_inverse_ref(&m128).unwrap();
         let v = u128::from(rng.next()) << 64 | u128::from(rng.next());
         let y = gf2_mul_vec(&m128, v);
         assert_eq!(gf2_mul_vec(&inv128, y), v);
-        // 13 x 13 with junk in the padding bits 13..15 of every row.
         let m13 = random_invertible(&mut rng, 13);
         let inv13 = gf2_inverse_ref(&m13).unwrap();
         let mut m13_bytes = gf2_pack(&m13);
@@ -3718,10 +3384,6 @@ void calc(void) {{
         assert_eq!(calc_ok(&src), want);
     }
 
-    /// Every helper and internal compiles under `-Wall -Wextra -Wshadow -Wpedantic
-    /// -Werror`, and an edge-case driver (shift counts past the width, out-of-range
-    /// and boundary `n`, in-place calls, non-field polynomials) runs clean under
-    /// trapping UBSan.
     #[test]
     fn prelude_helpers_are_warning_free_and_ub_free() {
         if !have_clang() {
@@ -3779,8 +3441,6 @@ void calc(void) {{
         assert_eq!(status.code(), Some(0), "driver failed or trapped: {status}");
     }
 
-    /// Edge-case driver for [`prelude_helpers_are_warning_free_and_ub_free`]: exit
-    /// status 0 when every round trip holds (UBSan traps on undefined behavior).
     const UB_DRIVER: &str = r#"
 int main(void) {
     int bad = 0;
@@ -3847,13 +3507,6 @@ int main(void) {
 }
 "#;
 
-    // -----------------------------------------------------------------------
-    // --ascii
-    // -----------------------------------------------------------------------
-
-    /// Only `out_hex` lines gain a `mem-ascii` frame; `0x...`, odd-length, and empty
-    /// lines pass through untouched, and bytes outside printable ASCII (plus `<`,
-    /// `>`, `\`) appear only as `\xHH` inside the frame.
     #[test]
     fn ascii_view_frames_only_out_hex_lines() {
         let fr = |b: &[u8]| {
@@ -3887,8 +3540,6 @@ int main(void) {
         );
     }
 
-    /// S3: `--ascii` enforces `INV-OUT-1` (`<= 200` lines, `<= 32 KiB`) without
-    /// ever splitting an untrusted frame.
     #[test]
     fn ascii_view_enforces_inv_out_1_without_splitting_frames() {
         let mut stdout = Vec::new();
@@ -3901,13 +3552,11 @@ int main(void) {
         let line_count = text.lines().count();
         assert!(line_count <= MAX_OUTPUT_LINES, "lines={line_count}");
         assert!(text.len() <= MAX_ASCII_OUTPUT_BYTES, "bytes={}", text.len());
-        // 50 complete groups * 4 lines = 200 lines exactly.
         assert_eq!(line_count, 200);
         assert_eq!(text.matches("<<lyse:untrusted ").count(), 50);
         assert_eq!(text.matches("<<lyse:end ").count(), 50);
     }
 
-    /// Default stdout stays hex-only; `--ascii` adds the decoded frame after it.
     #[test]
     fn default_output_is_hex_only_and_ascii_adds_a_frame() {
         if !have_clang() || !have_sandbox() {

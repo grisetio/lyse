@@ -1,18 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Swift 5 reflection metadata from Mach-O sections.
-//!
-//! - `__swift5_types`: 32-bit relative pointers (low two bits: reference
-//!   kind) to type context descriptors (`flags`, `parent`, `name`,
-//!   `accessFunction`, `fields`).
-//! - `__swift5_fieldmd`: field descriptors whose records point at field names
-//!   in `__swift5_reflstr`.
-//! - `__swift5_proto`: relative pointers to protocol conformance descriptors.
-//! - `__swift5_reflstr`: field name strings.
-//!
-//! Type, module, protocol, and field names become `sym@fo:` handles. Mangled
-//! type references are only counted.
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 
 use crate::macho::Image;
@@ -120,7 +107,6 @@ pub struct TypeDesc {
 pub struct Conformance {
     pub protocol: Option<Handle>,
     pub protocol_indirect: bool,
-    /// Index into [`SwiftInfo::types`] when the conforming type is listed there.
     pub type_index: Option<usize>,
     pub flags: u32,
 }
@@ -149,7 +135,6 @@ fn name_handle(img: &Image<'_>, va: u64) -> Option<Handle> {
     ))
 }
 
-/// Follow a relative pointer whose low bit marks one level of indirection.
 fn rel_maybe_indirect(img: &Image<'_>, field: u64) -> Option<(u64, bool)> {
     let d = img.i32_va(field)?;
     if d == 0 {
@@ -171,7 +156,6 @@ fn type_desc(img: &Image<'_>, entry: u64) -> Option<TypeDesc> {
     let va = match ref_kind {
         RefKind::Direct => target,
         RefKind::Indirect => img.resolve_ptr(img.ptr_va(target)?)?,
-        // Objective-C class references carry no Swift descriptor.
         RefKind::ObjcName | RefKind::IndirectObjc => target,
     };
     let flags = img.u32_va(va)?;
@@ -187,7 +171,6 @@ fn type_desc(img: &Image<'_>, entry: u64) -> Option<TypeDesc> {
     } else {
         None
     };
-    // Walk the parent chain to the module.
     let mut parent_kind = None;
     let mut module = None;
     let mut cur = va;
@@ -272,7 +255,6 @@ pub fn analyze(img: &Image<'_>) -> Option<SwiftInfo> {
                 None => (None, false),
             };
             let flags = img.u32_va(cd + 12).unwrap_or(0);
-            // Type reference kind lives in flags bits 3..5.
             let type_index = if (flags >> 3) & 7 == 0 {
                 img.rel_va(cd + 4)
                     .and_then(|t| info.types.iter().position(|d| d.va == t))
@@ -383,18 +365,15 @@ impl SwiftInfo {
     }
 }
 
-/// Build a Mach-O with one Swift struct, its module, two fields, and one
-/// conformance (fixture for tests and the leak suite).
 pub fn fixture(module: &[u8], ty: &[u8], fields: [&[u8]; 2], protocol: &[u8]) -> Vec<u8> {
     use crate::fixture::{Sect, macho64};
-    const CONST: u64 = 0x1_0000_2000; // descriptors and names
+    const CONST: u64 = 0x1_0000_2000;
     const TYPES: u64 = 0x1_0000_3000;
     const FIELDMD: u64 = 0x1_0000_3100;
     const REFLSTR: u64 = 0x1_0000_3200;
     const PROTO: u64 = 0x1_0000_3300;
     const GOT: u64 = 0x1_0000_6000;
     let rel = |from: u64, to: u64| ((to as i64 - from as i64) as i32).to_le_bytes();
-    // __TEXT,__const layout.
     let module_d = CONST;
     let type_d = CONST + 0x20;
     let proto_d = CONST + 0x40;
@@ -415,23 +394,18 @@ pub fn fixture(module: &[u8], ty: &[u8], fields: [&[u8]; 2], protocol: &[u8]) ->
         let o = (va - CONST) as usize;
         c[o..o + bytes.len()].copy_from_slice(bytes);
     };
-    // Module: flags 0, parent 0, name.
     w(module_d + 8, &rel(module_d + 8, module_name));
-    // Struct (kind 17), parent -> module, name, access fn 0, fields -> fieldmd.
     w(type_d, &(17u32 | 0x40).to_le_bytes());
     w(type_d + 4, &rel(type_d + 4, module_d));
     w(type_d + 8, &rel(type_d + 8, type_name));
     w(type_d + 16, &rel(type_d + 16, FIELDMD));
-    // Protocol (kind 3), parent -> module, name.
     w(proto_d, &3u32.to_le_bytes());
     w(proto_d + 4, &rel(proto_d + 4, module_d));
     w(proto_d + 8, &rel(proto_d + 8, proto_name));
-    // Conformance: protocol through an indirect GOT slot, type -> struct.
     let ind = i32::from_le_bytes(rel(conf_d, GOT)) | 1;
     w(conf_d, &ind.to_le_bytes());
     w(conf_d + 4, &rel(conf_d + 4, type_d));
     c.extend_from_slice(&strs);
-    // Field descriptor: 2 records of 12 bytes.
     let mut fd = vec![0u8; 16];
     fd[8..12].copy_from_slice(&(12u32 << 16).to_le_bytes());
     fd[12..16].copy_from_slice(&2u32.to_le_bytes());

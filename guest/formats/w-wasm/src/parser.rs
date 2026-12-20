@@ -1,15 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Static WebAssembly module reader built on `wasmparser` (no execution).
-//!
-//! Every module, field, export, custom-section, and debug name becomes a
-//! `sym@ro:<off>#<hash>` handle, and every data segment and printable string
-//! inside it becomes a `str@ro:<off>#<hash>` handle, where `<off>` is the byte
-//! offset in the module. Instructions are summarized as closed categories and
-//! numeric `(opcode, sub-opcode)` histograms. Parser and validator errors are
-//! reported only by byte offset, because their messages can quote names from
-//! the module (INV-RED-5).
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::hash::sha256;
 use wasmparser::{
@@ -19,7 +9,6 @@ use wasmparser::{
 
 use crate::out::JsonOut;
 
-/// Listing caps; counts stay exact past them.
 pub const MAX_LISTED: usize = 100_000;
 pub const MAX_DATA_STRINGS: usize = 4096;
 pub const MIN_STRING: usize = 4;
@@ -55,7 +44,6 @@ impl Kind {
     }
 }
 
-/// Closed value-type classes.
 pub const VALTYPES: [&str; 6] = ["i32", "i64", "f32", "f64", "v128", "ref"];
 
 fn valtype_index(v: ValType) -> usize {
@@ -69,7 +57,6 @@ fn valtype_index(v: ValType) -> usize {
     }
 }
 
-/// Closed instruction categories, by leading opcode byte.
 pub const CATEGORIES: [&str; 15] = [
     "control",
     "call",
@@ -108,7 +95,6 @@ pub fn category(op: u8) -> usize {
     }
 }
 
-/// Closed classes of well-known custom sections.
 pub fn custom_class(name: &str) -> &'static str {
     match name {
         "name" => "name",
@@ -204,7 +190,6 @@ pub struct Module {
     pub valid: bool,
     pub validation_error_offset: Option<u64>,
     pub parse_error_offset: Option<u64>,
-    /// `(section id, offset, size)`.
     pub sections: Vec<(u8, u64, u64)>,
     pub rec_groups: u64,
     pub func_types: u64,
@@ -233,13 +218,11 @@ pub struct Module {
     pub bodies: Vec<FuncBody>,
     pub bodies_total: u64,
     pub categories: [u64; CATEGORIES.len()],
-    /// `(opcode, sub-opcode or 0, count)`, sorted.
     pub opcodes: Vec<(u8, u32, u64)>,
     pub customs: Vec<Custom>,
     pub names: Option<Names>,
 }
 
-/// Offset of `s` inside `data`, when `s` borrows from it.
 fn offset_in(data: &[u8], s: &[u8]) -> Option<u64> {
     let base = data.as_ptr() as usize;
     let p = s.as_ptr() as usize;
@@ -268,7 +251,6 @@ fn const_value(expr: &wasmparser::ConstExpr<'_>) -> Option<i64> {
     }
 }
 
-/// Printable ASCII runs of at least [`MIN_STRING`] bytes.
 pub fn printable_runs(b: &[u8]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut start = None;
@@ -629,7 +611,6 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// Parse and validate one module. Never fails: errors become offsets.
 pub fn analyze(data: &[u8]) -> Module {
     let mut ctx = Ctx {
         data,

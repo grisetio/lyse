@@ -28,7 +28,6 @@ from .schema import (
 
 MAX_CHILD_OUTPUT_BYTES = 8 * 1024 * 1024
 
-# Executed strictly in an isolated child process only when `angr` is installed.
 _ANGR_CHILD_SCRIPT = r"""
 import json
 import sys
@@ -214,7 +213,6 @@ class AngrWorker:
         except subprocess.TimeoutExpired:
             return make_error_response("E_TIMEOUT", 2)
         except Exception:
-            # Never leak raw exception text (INV-RED-5).
             return make_error_response("E_WORKER_FAILED", 99)
 
     def handle_request_bytes(self, data: bytes) -> bytes:
@@ -266,7 +264,6 @@ class AngrWorker:
             if not line:
                 return 0
             if len(line) > MAX_FRAME_BYTES:
-                # Drain remainder of oversized line safely before replying.
                 while not line.endswith(b"\n"):
                     chunk = stdin.readline(65536)
                     if not chunk:

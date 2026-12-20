@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-dotnet` CLI binary: extracts strictly redacted ECMA-335 PE/CLI facts
-//! to stdout with typed error codes only on stderr.
-
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;

@@ -1,16 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Closed Token IR and trusted host tables (§6.2, §6.3, INV-RED-2, INV-RED-3).
-//!
-//! Workers never emit free text for display. Every token carries either a closed
-//! enum, a numeric index into a host-owned static table, a number/slot/address,
-//! or a canonical [`Handle`].
-
 use core::fmt;
 
 use crate::handle::Handle;
 
-/// Errors when validating a [`Token`] against host tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenError {
     InvalidMnemonicIndex(u16),
@@ -34,7 +27,6 @@ impl fmt::Display for TokenError {
 
 impl std::error::Error for TokenError {}
 
-/// Closed set of pseudocode / C keywords.
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Keyword {
@@ -198,7 +190,6 @@ impl Keyword {
     }
 }
 
-/// Closed set of operators.
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Operator {
@@ -335,7 +326,6 @@ impl Operator {
     }
 }
 
-/// Closed set of punctuation tokens.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Punct {
@@ -394,7 +384,6 @@ impl Punct {
     }
 }
 
-/// Closed set of formatting layout tokens.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Layout {
@@ -424,7 +413,6 @@ impl Layout {
     }
 }
 
-/// Display radix for numeric immediate tokens.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Radix {
@@ -450,7 +438,6 @@ impl Radix {
     }
 }
 
-/// Closed set of engine diagnostic warning codes (INV-RED-5).
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiagCode {
@@ -518,10 +505,6 @@ impl DiagCode {
     }
 }
 
-/// Closed Token IR (§6.2, INV-RED-2).
-///
-/// By construction, `Token` is `Copy + 'static` and contains ZERO string literal
-/// or free-byte variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Token {
     Keyword(Keyword),
@@ -544,7 +527,6 @@ pub enum Token {
 }
 
 impl Token {
-    /// Validate table indices and numeric width against host tables (INV-RED-3).
     pub fn validate(&self) -> Result<(), TokenError> {
         match *self {
             Self::Mnemonic(idx) => {
@@ -585,11 +567,7 @@ impl Token {
     }
 }
 
-/// Trusted host-owned library-signature allowlist (INV-RED-3, INV-DB-5).
-///
-/// Workers select entries strictly by `u16` index and never transmit name bytes.
 pub const SAFE_TOKENS: &[&str] = &[
-    // Memory allocation and manipulation
     "malloc",
     "calloc",
     "realloc",
@@ -601,7 +579,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "memchr",
     "bzero",
     "bcmp",
-    // C strings
     "strlen",
     "strnlen",
     "strcmp",
@@ -621,7 +598,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "strtoull",
     "atoi",
     "atol",
-    // Stdio
     "printf",
     "fprintf",
     "sprintf",
@@ -642,7 +618,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "fseek",
     "ftell",
     "fflush",
-    // POSIX file & memory syscalls
     "open",
     "openat",
     "read",
@@ -668,7 +643,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "kill",
     "signal",
     "sigaction",
-    // Process & environment
     "exit",
     "_exit",
     "abort",
@@ -681,7 +655,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "getgid",
     "getegid",
     "syscall",
-    // Networking
     "socket",
     "connect",
     "bind",
@@ -701,7 +674,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "epoll_wait",
     "kqueue",
     "kevent",
-    // Threads
     "pthread_create",
     "pthread_join",
     "pthread_detach",
@@ -714,7 +686,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "pthread_cond_signal",
     "pthread_cond_broadcast",
     "pthread_once",
-    // Dynamic linking & runtime support
     "dlopen",
     "dlsym",
     "dlclose",
@@ -730,7 +701,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "__cxa_begin_catch",
     "__cxa_end_catch",
     "_Unwind_Resume",
-    // Objective-C & Swift runtime
     "objc_msgSend",
     "objc_retain",
     "objc_release",
@@ -749,7 +719,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "swift_release",
     "swift_allocObject",
     "swift_deallocObject",
-    // Rust & CRT entry / utilities
     "rust_eh_personality",
     "__rust_alloc",
     "__rust_dealloc",
@@ -765,7 +734,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "nanosleep",
     "usleep",
     "sleep",
-    // Process, exec, signals, identity, environment (appended; indices above are frozen)
     "system",
     "popen",
     "pclose",
@@ -804,7 +772,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "dlerror",
     "on_exit",
     "_Exit",
-    // String, format, memory, ctype, conversion
     "sscanf",
     "vsscanf",
     "scanf",
@@ -853,7 +820,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "strerror",
     "strerror_r",
     "perror",
-    // Files, directories, stdio streams, mmap, logging
     "creat",
     "readv",
     "writev",
@@ -913,7 +879,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "openlog",
     "closelog",
     "setlogmask",
-    // Sockets, multiplexing, DNS, interfaces
     "socketpair",
     "accept4",
     "sendmsg",
@@ -943,7 +908,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "freeifaddrs",
     "if_nametoindex",
     "if_indextoname",
-    // Time, randomness, threads, libm
     "time",
     "clock",
     "gmtime",
@@ -984,7 +948,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "fmod",
     "ldexp",
     "frexp",
-    // OpenSSL / libcrypto, zlib
     "EVP_DigestInit",
     "EVP_DigestInit_ex",
     "EVP_DigestUpdate",
@@ -1036,7 +999,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "compress",
     "uncompress",
     "crc32",
-    // Win32 / PE core APIs
     "CreateFileA",
     "CreateFileW",
     "ReadFile",
@@ -1136,7 +1098,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "GetEnvironmentVariableW",
     "MultiByteToWideChar",
     "WideCharToMultiByte",
-    // C/C++ runtime support, fortify wrappers, Objective-C, Swift, Rust runtime
     "__libc_start_main",
     "__cxa_allocate_exception",
     "__cxa_free_exception",
@@ -1188,7 +1149,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "__rust_alloc_zeroed",
     "__rust_alloc_error_handler",
     "__rust_start_panic",
-    // Ghidra/kuna decompiler built-in intrinsics (V4-1A)
     "SUB21",
     "SUB31",
     "SUB32",
@@ -1407,7 +1367,6 @@ pub const SAFE_TOKENS: &[&str] = &[
     "INSERT",
     "SHUFFLE",
     "BROADCAST",
-    // Decompiler type names (V4-1A)
     "__int128",
     "__uint128_t",
     "uint128_t",
@@ -1430,12 +1389,10 @@ pub const SAFE_TOKENS: &[&str] = &[
     "bool",
     "true",
     "false",
-    // Closed rotate intrinsics emitted by native lifters (V10 Wave 2)
     "rotl32",
     "rotr32",
     "rotl64",
     "rotr64",
-    // Closed narrow-rotate and byte-swap intrinsics emitted by Kuna idiom folding (V11 Wave 1)
     "rotl8",
     "rotr8",
     "rotl16",
@@ -1445,9 +1402,7 @@ pub const SAFE_TOKENS: &[&str] = &[
     "bswap64",
 ];
 
-/// Host-owned mnemonic table covering x86-64 and ARM64 Wave 1 disassembly.
 pub const MNEMONICS: &[&str] = &[
-    // Shared / x86-64 core
     "mov",
     "movzx",
     "movsx",
@@ -1551,7 +1506,6 @@ pub const MNEMONICS: &[&str] = &[
     "xadd",
     "lock",
     "endbr64",
-    // x86-64 SSE / FP
     "movaps",
     "movups",
     "movdqa",
@@ -1575,7 +1529,6 @@ pub const MNEMONICS: &[&str] = &[
     "cvtsi2ss",
     "cvttsd2si",
     "cvttss2si",
-    // ARM64 core
     "movz",
     "movk",
     "movn",
@@ -1684,7 +1637,6 @@ pub const MNEMONICS: &[&str] = &[
     "casa",
     "casal",
     "ldadd",
-    // ARM64 PAC / BTI
     "paciasp",
     "pacibsp",
     "autiasp",
@@ -1698,7 +1650,6 @@ pub const MNEMONICS: &[&str] = &[
     "xpacd",
     "xpaci",
     "bti",
-    // ARM64 FP / NEON
     "fmov",
     "fadd",
     "fsub",
@@ -1713,7 +1664,6 @@ pub const MNEMONICS: &[&str] = &[
     "dup",
     "ld1",
     "st1",
-    // x86-64 SSE..SSE4.2, AVX/AVX2, FMA, AES-NI, PCLMUL, SHA
     "addps",
     "addpd",
     "subps",
@@ -2318,7 +2268,6 @@ pub const MNEMONICS: &[&str] = &[
     "vfmsubadd213pd",
     "vfmsubadd231ps",
     "vfmsubadd231pd",
-    // x86-64 BMI1/BMI2, ADX, bit-test, atomics, sign extension, CET
     "andn",
     "bextr",
     "blsi",
@@ -2349,7 +2298,6 @@ pub const MNEMONICS: &[&str] = &[
     "cwd",
     "endbr32",
     "notrack",
-    // ARM64 NEON, crypto, CRC32, FP (V4-1A)
     "ld2",
     "st2",
     "ld3",
@@ -2568,7 +2516,6 @@ pub const MNEMONICS: &[&str] = &[
     "fcmge",
     "fcmle",
     "fcmlt",
-    // AArch32 / Thumb core, VFP/NEON, IT blocks, conditional branches
     "ldm",
     "ldmia",
     "ldmib",
@@ -2733,56 +2680,45 @@ pub const MNEMONICS: &[&str] = &[
     "ble",
 ];
 
-/// Host-owned register table covering x86-64 and ARM64 Wave 1 disassembly.
 pub const REGISTERS: &[&str] = &[
-    // x86-64 64-bit GPRs
     "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13",
-    "r14", "r15", // x86-64 32-bit GPRs
-    "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "r8d", "r9d", "r10d", "r11d", "r12d",
-    "r13d", "r14d", "r15d", // x86-64 16-bit GPRs
-    "ax", "bx", "cx", "dx", "si", "di", "bp", "sp", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w",
-    "r14w", "r15w", // x86-64 8-bit GPRs
-    "al", "bl", "cl", "dl", "sil", "dil", "bpl", "spl", "r8b", "r9b", "r10b", "r11b", "r12b",
-    "r13b", "r14b", "r15b", "ah", "bh", "ch", "dh", // x86-64 special & segment
-    "rip", "eip", "rflags", "eflags", "cs", "ds", "es", "fs", "gs", "ss",
-    // x86-64 SIMD
-    "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10",
-    "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5",
-    "ymm6", "ymm7", "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15",
-    // ARM64 64-bit GPRs
-    "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
-    "x15", "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27",
-    "x28", "x29", "x30", // ARM64 32-bit GPRs
+    "r14", "r15", "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "r8d", "r9d", "r10d",
+    "r11d", "r12d", "r13d", "r14d", "r15d", "ax", "bx", "cx", "dx", "si", "di", "bp", "sp", "r8w",
+    "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w", "al", "bl", "cl", "dl", "sil", "dil",
+    "bpl", "spl", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b", "ah", "bh", "ch",
+    "dh", "rip", "eip", "rflags", "eflags", "cs", "ds", "es", "fs", "gs", "ss", "xmm0", "xmm1",
+    "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12",
+    "xmm13", "xmm14", "xmm15", "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7",
+    "ymm8", "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15", "x0", "x1", "x2", "x3",
+    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17",
+    "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30",
     "w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9", "w10", "w11", "w12", "w13", "w14",
     "w15", "w16", "w17", "w18", "w19", "w20", "w21", "w22", "w23", "w24", "w25", "w26", "w27",
-    "w28", "w29", "w30", // ARM64 special (note "sp" is already present above)
-    "wsp", "xzr", "wzr", "pc", "lr", "fp", "nzcv", // ARM64 SIMD/FP
-    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
-    "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
-    "v28", "v29", "v30", "v31", "q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9", "q10",
-    "q11", "q12", "q13", "q14", "q15", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9",
-    "d10", "d11", "d12", "d13", "d14", "d15", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8",
-    "s9", "s10", "s11", "s12", "s13", "s14", "s15", "h0", "h1", "h2", "h3", "h4", "h5", "h6", "h7",
-    "b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7",
-    // V4-1A: AVX-512, MMX, x87, control/debug, full ARM64 SIMD/FP, AArch32
-    "xmm16", "xmm17", "xmm18", "xmm19", "xmm20", "xmm21", "xmm22", "xmm23", "xmm24", "xmm25",
-    "xmm26", "xmm27", "xmm28", "xmm29", "xmm30", "xmm31", "ymm16", "ymm17", "ymm18", "ymm19",
-    "ymm20", "ymm21", "ymm22", "ymm23", "ymm24", "ymm25", "ymm26", "ymm27", "ymm28", "ymm29",
-    "ymm30", "ymm31", "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7", "zmm8",
-    "zmm9", "zmm10", "zmm11", "zmm12", "zmm13", "zmm14", "zmm15", "zmm16", "zmm17", "zmm18",
-    "zmm19", "zmm20", "zmm21", "zmm22", "zmm23", "zmm24", "zmm25", "zmm26", "zmm27", "zmm28",
-    "zmm29", "zmm30", "zmm31", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "mm0", "mm1", "mm2",
-    "mm3", "mm4", "mm5", "mm6", "mm7", "st0", "st1", "st2", "st3", "st4", "st5", "st6", "st7",
-    "cr0", "cr1", "cr2", "cr3", "cr4", "cr8", "dr0", "dr1", "dr2", "dr3", "dr4", "dr5", "dr6",
-    "dr7", "q16", "q17", "q18", "q19", "q20", "q21", "q22", "q23", "q24", "q25", "q26", "q27",
-    "q28", "q29", "q30", "q31", "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23", "d24",
-    "d25", "d26", "d27", "d28", "d29", "d30", "d31", "s16", "s17", "s18", "s19", "s20", "s21",
-    "s22", "s23", "s24", "s25", "s26", "s27", "s28", "s29", "s30", "s31", "h8", "h9", "h10", "h11",
-    "h12", "h13", "h14", "h15", "h16", "h17", "h18", "h19", "h20", "h21", "h22", "h23", "h24",
-    "h25", "h26", "h27", "h28", "h29", "h30", "h31", "b8", "b9", "b10", "b11", "b12", "b13", "b14",
-    "b15", "b16", "b17", "b18", "b19", "b20", "b21", "b22", "b23", "b24", "b25", "b26", "b27",
-    "b28", "b29", "b30", "b31", "fpcr", "fpsr", "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7",
-    "ip", "cpsr", "apsr", "spsr", "fpscr",
+    "w28", "w29", "w30", "wsp", "xzr", "wzr", "pc", "lr", "fp", "nzcv", "v0", "v1", "v2", "v3",
+    "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17",
+    "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30",
+    "v31", "q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9", "q10", "q11", "q12", "q13",
+    "q14", "q15", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12",
+    "d13", "d14", "d15", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
+    "s12", "s13", "s14", "s15", "h0", "h1", "h2", "h3", "h4", "h5", "h6", "h7", "b0", "b1", "b2",
+    "b3", "b4", "b5", "b6", "b7", "xmm16", "xmm17", "xmm18", "xmm19", "xmm20", "xmm21", "xmm22",
+    "xmm23", "xmm24", "xmm25", "xmm26", "xmm27", "xmm28", "xmm29", "xmm30", "xmm31", "ymm16",
+    "ymm17", "ymm18", "ymm19", "ymm20", "ymm21", "ymm22", "ymm23", "ymm24", "ymm25", "ymm26",
+    "ymm27", "ymm28", "ymm29", "ymm30", "ymm31", "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5",
+    "zmm6", "zmm7", "zmm8", "zmm9", "zmm10", "zmm11", "zmm12", "zmm13", "zmm14", "zmm15", "zmm16",
+    "zmm17", "zmm18", "zmm19", "zmm20", "zmm21", "zmm22", "zmm23", "zmm24", "zmm25", "zmm26",
+    "zmm27", "zmm28", "zmm29", "zmm30", "zmm31", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7",
+    "mm0", "mm1", "mm2", "mm3", "mm4", "mm5", "mm6", "mm7", "st0", "st1", "st2", "st3", "st4",
+    "st5", "st6", "st7", "cr0", "cr1", "cr2", "cr3", "cr4", "cr8", "dr0", "dr1", "dr2", "dr3",
+    "dr4", "dr5", "dr6", "dr7", "q16", "q17", "q18", "q19", "q20", "q21", "q22", "q23", "q24",
+    "q25", "q26", "q27", "q28", "q29", "q30", "q31", "d16", "d17", "d18", "d19", "d20", "d21",
+    "d22", "d23", "d24", "d25", "d26", "d27", "d28", "d29", "d30", "d31", "s16", "s17", "s18",
+    "s19", "s20", "s21", "s22", "s23", "s24", "s25", "s26", "s27", "s28", "s29", "s30", "s31",
+    "h8", "h9", "h10", "h11", "h12", "h13", "h14", "h15", "h16", "h17", "h18", "h19", "h20", "h21",
+    "h22", "h23", "h24", "h25", "h26", "h27", "h28", "h29", "h30", "h31", "b8", "b9", "b10", "b11",
+    "b12", "b13", "b14", "b15", "b16", "b17", "b18", "b19", "b20", "b21", "b22", "b23", "b24",
+    "b25", "b26", "b27", "b28", "b29", "b30", "b31", "fpcr", "fpsr", "r0", "r1", "r2", "r3", "r4",
+    "r5", "r6", "r7", "ip", "cpsr", "apsr", "spsr", "fpscr",
 ];
 
 pub fn safe_token_name(idx: u16) -> Option<&'static str> {
@@ -2830,9 +2766,6 @@ mod tests {
 
     fn assert_copy_static<T: Copy + 'static>(_: T) {}
 
-    /// INV-RED-2 compile-time exhaustiveness proof:
-    /// lists every variant of `Token` without wildcards and asserts that every
-    /// payload is a closed `Copy + 'static` type (never `String`, `Vec<u8>`, or `&str`).
     #[test]
     fn inv_red_2_token_exhaustiveness_no_free_bytes() {
         assert_copy_static(Token::Keyword(Keyword::Return));
@@ -2939,10 +2872,7 @@ mod tests {
         assert_eq!(check_variant(Token::StrRef(h)), 14);
     }
 
-    /// Number of `SAFE_TOKENS` entries shipped before the Wave 1 W1-B expansion.
-    /// Their indices are persisted in `facts.db` and on the wire and must never move.
     const FROZEN_SAFE_TOKEN_PREFIX_LEN: usize = 166;
-    /// SHA-256 over the frozen prefix, each entry followed by a NUL byte.
     const FROZEN_SAFE_TOKEN_PREFIX_SHA256: &str =
         "c2d98a5fe713148cc488f4c256b88df4e8303e41c79364a570d8fd67b07aa25c";
 
@@ -2960,10 +2890,8 @@ mod tests {
             FROZEN_SAFE_TOKEN_PREFIX_SHA256,
             "an existing SAFE_TOKENS entry was moved, renamed, or removed; only append"
         );
-        // Spot-check indices that other crates and stored facts already depend on.
         assert_eq!(lookup_safe_token("malloc"), Some(0));
         assert_eq!(lookup_safe_token("sleep"), Some(165));
-        // Spot-check the appended range.
         for name in [
             "system",
             "posix_spawn",
@@ -2983,8 +2911,6 @@ mod tests {
         }
     }
 
-    /// V10 Wave 2: the closed rotate intrinsics are appended after every earlier
-    /// entry, so no previously persisted index moves.
     #[test]
     fn v10_rotate_intrinsics_follow_false() {
         let false_idx = lookup_safe_token("false").unwrap();
@@ -2995,8 +2921,6 @@ mod tests {
         }
     }
 
-    /// V11 Wave 1: the closed narrow-rotate and byte-swap intrinsics are appended
-    /// after the V10 rotates and are the trailing entries of the table.
     #[test]
     fn v11_rotate_and_bswap_intrinsics_are_appended_last() {
         const V11: [&str; 7] = [
@@ -3010,12 +2934,9 @@ mod tests {
             assert_eq!(usize::from(idx), usize::from(rotr64_idx) + 1 + i);
             assert!(Token::SafeToken(idx).validate().is_ok());
         }
-        // `memcmp` (SIMD equality folding) predates the frozen prefix.
         assert_eq!(lookup_safe_token("memcmp"), Some(7));
     }
 
-    /// V4-1A: SIMD mnemonics, decompiler intrinsics and types, and AArch32 / vector
-    /// registers resolve to host-table indices instead of diagnostics or redacted handles.
     #[test]
     fn v4_1a_simd_intrinsic_and_register_coverage() {
         for m in [
@@ -3069,7 +2990,6 @@ mod tests {
         let mut seen = HashSet::new();
         for &s in SAFE_TOKENS {
             assert!(seen.insert(s), "duplicate SAFE_TOKEN: {s}");
-            // Valid C / linker symbol identifier: [A-Za-z_][A-Za-z0-9_]*
             let first = s.as_bytes().first().copied();
             assert!(
                 matches!(first, Some(b) if b.is_ascii_alphabetic() || b == b'_'),

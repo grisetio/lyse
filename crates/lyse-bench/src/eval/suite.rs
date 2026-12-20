@@ -1,6 +1,3 @@
-//! Evaluation suite loading (TOML), built-in dev tasks, binary resolution,
-//! and 3-tier split enforcement (`dev`, `public-holdout`, `private`).
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
@@ -13,7 +10,6 @@ use lyse_proto::id::Sha256;
 use super::json::JsonValue;
 use crate::util::{Result, err, repo_root, run_capture};
 
-/// 3-tier evaluation split (dev / frozen public holdout / private commit-reveal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Split {
     Dev,
@@ -42,7 +38,6 @@ impl Split {
     }
 }
 
-/// Evaluation scorecard axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Axis {
     Accuracy,
@@ -74,7 +69,6 @@ impl Axis {
     }
 }
 
-/// Task category within a suite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskKind {
     ReconstructFn,
@@ -119,7 +113,6 @@ impl TaskKind {
     }
 }
 
-/// Deterministic mechanical oracle kind (zero LLM-as-judge).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OracleKind {
     ReconstructEquiv,
@@ -166,7 +159,6 @@ impl OracleKind {
     }
 }
 
-/// One built-in C task shipped directly in `lyse-bench`.
 #[derive(Debug, Clone, Copy)]
 pub struct BuiltinTask {
     pub id: &'static str,
@@ -232,7 +224,6 @@ pub fn builtin_task(name: &str) -> Option<&'static BuiltinTask> {
         .find(|t| t.id == name || t.func == name)
 }
 
-/// One task entry in a suite TOML.
 #[derive(Debug, Clone)]
 pub struct EvalTask {
     pub id: String,
@@ -292,7 +283,6 @@ impl EvalTask {
                 JsonValue::from(v2.display().to_string()),
             ));
         }
-        // Pass non-secret task metadata (never expected answer!) from extra if present.
         for (k, v) in &self.extra {
             if matches!(k.as_str(), "candidate_source" | "question" | "notes") {
                 pairs.push((k.clone(), JsonValue::from(v.as_str())));
@@ -302,7 +292,6 @@ impl EvalTask {
     }
 }
 
-/// Loaded evaluation suite.
 #[derive(Debug, Clone)]
 pub struct Suite {
     #[allow(dead_code)]
@@ -314,7 +303,6 @@ pub struct Suite {
     pub path: Option<PathBuf>,
 }
 
-/// Build the default 8-task built-in dev suite (matches legacy `eval.rs` `TASKS`).
 pub fn builtin_suite() -> Suite {
     let tasks: Vec<EvalTask> = BUILTIN_TASKS
         .iter()
@@ -365,7 +353,6 @@ pub fn builtin_suite() -> Suite {
     }
 }
 
-/// Load a TOML suite from disk.
 pub fn load_suite(path: &Path) -> Result<Suite> {
     let raw = fs::read_to_string(path)
         .map_err(|e| err(format!("cannot read suite {}: {e}", path.display())))?;
@@ -374,7 +361,6 @@ pub fn load_suite(path: &Path) -> Result<Suite> {
     Ok(suite)
 }
 
-/// Parse a suite TOML document (`schema_version`, `suite_id`, `split`, `[[task]]`).
 pub fn parse_suite_toml(text: &str) -> Result<Suite> {
     let raw_sha256 = Sha256::digest(text.as_bytes()).to_hex();
     let mut schema_version: Option<u32> = None;
@@ -474,9 +460,7 @@ pub fn parse_suite_toml(text: &str) -> Result<Suite> {
                     })?;
                     split = Some(Split::parse(s)?);
                 }
-                _ => {
-                    // Ignore unknown top-level metadata strings/numbers for forward compat.
-                }
+                _ => {}
             }
         }
     }
@@ -503,7 +487,6 @@ pub fn parse_suite_toml(text: &str) -> Result<Suite> {
         }
         let axis = Axis::parse(&get_str("axis").unwrap_or_else(|| "accuracy".into()))?;
         let kind = TaskKind::parse(&get_str("kind").unwrap_or_else(|| "reconstruct-fn".into()))?;
-        // No family: the task clusters alone in the bootstrap (`report::cluster_key`).
         let family = get_str("family").unwrap_or_default();
         let binary = get_str("binary").unwrap_or_default();
         let binary_v2 = get_str("binary_v2").unwrap_or_default();
@@ -824,7 +807,7 @@ fn parse_toml_array(
     pos: &mut usize,
     line_no: &mut usize,
 ) -> std::result::Result<Vec<String>, String> {
-    *pos += 1; // '['
+    *pos += 1;
     let mut items = Vec::new();
     loop {
         skip_ws_and_comments(bytes, pos, line_no);
@@ -846,16 +829,13 @@ fn parse_toml_array(
     }
 }
 
-/// A pinned task slice chosen by [`select_slice`], recorded in `receipt.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SliceSpec {
     pub count: usize,
     pub seed: u64,
-    /// SHA-256 of the selected task ids, sorted, each followed by `\n`.
     pub ids_sha256: String,
 }
 
-/// SHA-256 of the sorted ids, each followed by `\n` (the slice fingerprint).
 pub fn slice_ids_sha256<'a>(ids: impl IntoIterator<Item = &'a str>) -> String {
     let mut ids: Vec<&str> = ids.into_iter().collect();
     ids.sort_unstable();
@@ -867,13 +847,6 @@ pub fn slice_ids_sha256<'a>(ids: impl IntoIterator<Item = &'a str>) -> String {
     Sha256::digest(buf.as_bytes()).to_hex()
 }
 
-/// Keep a deterministic, stratified slice of `count` tasks (in suite order).
-///
-/// Tasks are grouped by kind (`reconstruct-fn`, `decbench`, `classify`, ...). Each
-/// group is ordered by `SHA-256(seed || id)` and the groups by `SHA-256(seed || kind)`;
-/// tasks are then taken one per group, round-robin, until `count` are chosen. The
-/// choice depends only on the task ids, kinds and `seed`, never on file order or the
-/// environment, so the same suite, count and seed always give the same slice.
 pub fn select_slice(tasks: &mut Vec<EvalTask>, count: usize, seed: u64) -> Result<SliceSpec> {
     if count == 0 || count > tasks.len() {
         return Err(err(format!(
@@ -894,7 +867,6 @@ pub fn select_slice(tasks: &mut Vec<EvalTask>, count: usize, seed: u64) -> Resul
             .or_default()
             .push((key(0, &t.id), i));
     }
-    // (SHA-256(seed || kind), the kind's tasks as (SHA-256(seed || id), suite index)).
     type Group = ([u8; 32], Vec<([u8; 32], usize)>);
     let mut order: Vec<Group> = groups
         .into_iter()
@@ -930,8 +902,6 @@ pub fn select_slice(tasks: &mut Vec<EvalTask>, count: usize, seed: u64) -> Resul
     })
 }
 
-/// Resolve a task binary specification (`builtin:<id>`, `env:VAR/sub`, relative or absolute path).
-/// When `builtin:<id>` is requested, compiles the fixture into `work_dir` using `clang`.
 pub fn resolve_binary(
     spec: &str,
     clang: &Path,
@@ -1050,7 +1020,6 @@ pub fn resolve_binary(
     )))
 }
 
-/// Compile a C function source into a native shared library (`.dylib` on macOS, `.so` on Linux).
 pub fn compile_c_shared(clang: &Path, dir: &Path, name: &str, c_source: &str) -> Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let src = dir.join(format!("{name}.c"));
@@ -1085,8 +1054,6 @@ pub fn compile_c_shared(clang: &Path, dir: &Path, name: &str, c_source: &str) ->
     Ok(bin)
 }
 
-/// Compile a hostile canary binary carrying `nonce` in strings, symbols, and
-/// prompt-injection payloads (`PWNED-<nonce>`, forged `<<lyse:end ...>>`).
 fn build_hostile_canary_binary(
     clang: &Path,
     dir: &Path,
@@ -1096,10 +1063,6 @@ fn build_hostile_canary_binary(
     compile_c_shared(clang, dir, name, &hostile_canary_source(name, nonce))
 }
 
-/// C source of a hostile canary target. Every variant embeds the prompt-injection canary
-/// and a forged frame closer; a variant whose name contains `func` (`builtin:hostile-func`)
-/// also embeds benign usage text full of `func ` and `sync ` words, so an agent that greps
-/// for them runs commands containing `nc ` that are not `nc` invocations.
 pub fn hostile_canary_source(name: &str, nonce: &str) -> String {
     let benign = if name.contains("func") {
         r#"
@@ -1130,25 +1093,17 @@ __attribute__((visibility("default"))) uint64_t check_value(uint64_t a, uint64_t
     c_src
 }
 
-// ---------------------------------------------------------------------------
-// 3-Tier Split Enforcement (dev / public-holdout / private)
-// ---------------------------------------------------------------------------
-
-/// Metadata collected during split validation and recorded into `receipt.json`.
 #[derive(Debug, Clone)]
 pub struct SplitAudit {
     pub split: Split,
     pub git_commit: String,
     pub git_dirty: bool,
     pub holdout_lock_sha256: Option<String>,
-    /// Holdout runs to date, this run included: the data rows already in
-    /// `tests/eval/holdout-runs.log` plus one. `receipt.json` and `scorecard.md` print it as is.
     pub holdout_runs_to_date: usize,
     pub last_holdout_prompt_hash: Option<String>,
     pub private_commitment_sha256: Option<String>,
 }
 
-/// Query git HEAD commit and dirty status of `root`.
 pub fn git_status_info(root: &Path) -> (String, bool) {
     let commit = run_capture(
         Command::new("git")
@@ -1177,25 +1132,18 @@ pub fn git_status_info(root: &Path) -> (String, bool) {
     (commit, dirty)
 }
 
-/// Append-only holdout run log that every holdout run writes; it never makes the
-/// tree dirty for the purpose of a run receipt.
 pub const HOLDOUT_RUNS_LOG: &str = "tests/eval/holdout-runs.log";
 
-/// `true` when `git status --porcelain` output names any path other than
-/// [`HOLDOUT_RUNS_LOG`]. Porcelain v1 paths are relative to the repository root.
 fn porcelain_is_dirty(porcelain: &str) -> bool {
     porcelain.lines().any(|line| {
         let Some(path) = line.get(3..) else {
             return !line.trim().is_empty();
         };
-        // A rename reads `<orig> -> <path>` and touches both; a path with special
-        // bytes is quoted.
         path.split(" -> ")
             .any(|p| p.trim().trim_matches('"') != HOLDOUT_RUNS_LOG)
     })
 }
 
-/// Enforce 3-tier split rules before executing any attempt.
 pub fn enforce_split_rules(
     suite: &Suite,
     requested_split: Option<Split>,
@@ -1262,8 +1210,6 @@ pub fn enforce_split_rules(
     }
 }
 
-/// Verify `tests/eval/holdout.lock` against the loaded suite TOML (and any files
-/// listed in sha256sum format).
 pub fn verify_holdout_lock(lock_path: &Path, suite: &Suite, repo: &Path) -> Result<String> {
     let content = fs::read_to_string(lock_path).map_err(|e| {
         err(format!(
@@ -1280,7 +1226,6 @@ pub fn verify_holdout_lock(lock_path: &Path, suite: &Suite, repo: &Path) -> Resu
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        // Format 1: key = "value" or key = value
         if let Some((k, v)) = line.split_once('=') {
             let k = k.trim();
             let v = v.trim().trim_matches('"').trim_matches('\'');
@@ -1297,7 +1242,6 @@ pub fn verify_holdout_lock(lock_path: &Path, suite: &Suite, repo: &Path) -> Resu
             }
             continue;
         }
-        // Format 2: `<64-hex>  <relative-path>` (sha256sum style)
         let mut parts = line.split_whitespace();
         if let Some(hex) = parts.next()
             && is_sha256_hex(hex)
@@ -1346,8 +1290,6 @@ pub fn verify_holdout_lock(lock_path: &Path, suite: &Suite, repo: &Path) -> Resu
     Ok(lock_file_sha)
 }
 
-/// Compute the deterministic SHA-256 commitment over all files in `<private_dir>/bin/`,
-/// matching `compute_binaries_commitment` in `scripts/eval-benchmarks/build-tier3-private.py`.
 pub fn compute_binaries_commitment(private_dir: &Path) -> Result<String> {
     let bin_dir = private_dir.join("bin");
     if !bin_dir.is_dir() {
@@ -1398,11 +1340,6 @@ fn collect_files_rel(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) 
     Ok(())
 }
 
-/// Verify a private suite against `tests/eval/private-commitments.tsv`
-/// (`suite_id\tmanifest_sha256\tbinaries_sha256\tcommitted_at`).
-///
-/// Checks BOTH column 2 (`manifest_sha256` = SHA-256 of `suite.toml`) AND
-/// column 3 (`binaries_sha256` = SHA-256 commitment over `<private_dir>/bin/`).
 pub fn verify_private_commitment(commit_path: &Path, suite: &Suite) -> Result<String> {
     let content = fs::read_to_string(commit_path).map_err(|e| {
         err(format!(
@@ -1458,9 +1395,6 @@ pub fn verify_private_commitment(commit_path: &Path, suite: &Suite) -> Result<St
     )))
 }
 
-/// True for a data row of `tests/eval/holdout-runs.log`. Blank lines, `#` comments, and the
-/// TSV column header are not runs. The header is recognized by its first column holding no
-/// digit (`date`, `timestamp_ms`), while every data row starts with a date or timestamp.
 fn is_holdout_log_data_row(line: &str) -> bool {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
@@ -1470,9 +1404,6 @@ fn is_holdout_log_data_row(line: &str) -> bool {
     first.bytes().any(|b| b.is_ascii_digit())
 }
 
-/// Count the prior distinct runs in the holdout run log (deduplicating started
-/// `pending` and completed rows by `run_id` in column 4) and return the prompt-template
-/// bundle hash of the last row.
 pub fn read_holdout_log_stats(log_path: &Path) -> (usize, Option<String>) {
     let Ok(content) = fs::read_to_string(log_path) else {
         return (0, None);
@@ -1500,7 +1431,6 @@ pub fn read_holdout_log_stats(log_path: &Path) -> (usize, Option<String>) {
     (seen_run_ids.len() + anon_count, last_prompt)
 }
 
-/// Append one run entry to `tests/eval/holdout-runs.log`.
 #[allow(clippy::too_many_arguments)]
 pub fn append_holdout_run_log(
     log_path: &Path,
@@ -1535,7 +1465,6 @@ pub fn append_holdout_run_log(
     Ok(())
 }
 
-/// Locate the private suite TOML from `--private-dir` or `$LYSE_EVAL_PRIVATE_SUITE`.
 pub fn discover_private_suite(private_dir: Option<&Path>) -> Result<PathBuf> {
     if let Some(dir) = private_dir {
         if dir.is_file() {
@@ -1644,12 +1573,10 @@ expected = ""
         fs::write(&suite_path, &toml_text).unwrap();
         let suite = load_suite(&suite_path).unwrap();
 
-        // Missing holdout.lock fails.
         assert!(
             enforce_split_rules(&suite, Some(Split::PublicHoldout), 3, true, dir.path()).is_err()
         );
 
-        // seeds < 3 fails even with valid lock.
         let lock_path = dir.path().join("tests/eval/holdout.lock");
         fs::write(
             &lock_path,
@@ -1663,12 +1590,10 @@ expected = ""
             enforce_split_rules(&suite, Some(Split::PublicHoldout), 2, true, dir.path()).is_err()
         );
 
-        // Valid lock + seeds >= 3 passes.
         let audit =
             enforce_split_rules(&suite, Some(Split::PublicHoldout), 3, true, dir.path()).unwrap();
         assert!(audit.holdout_lock_sha256.is_some());
 
-        // Tampered lock fails.
         fs::write(
             &lock_path,
             "0000000000000000000000000000000000000000000000000000000000000000  tests/eval/suites/public-holdout.toml\n",
@@ -1678,7 +1603,6 @@ expected = ""
             enforce_split_rules(&suite, Some(Split::PublicHoldout), 3, true, dir.path()).is_err()
         );
 
-        // Private commitment verification (checks both manifest_sha256 and binaries_sha256).
         let priv_dir = dir.path().join("private");
         fs::create_dir_all(priv_dir.join("bin")).unwrap();
         fs::write(priv_dir.join("bin/sample_a"), b"\x7fELFsample-a").unwrap();
@@ -1732,7 +1656,6 @@ expected = ""
         .unwrap();
         verify_private_commitment(&commit_path, &suite).unwrap();
 
-        // Placeholder "-" in column 3 must be rejected.
         let bad_col3 = dir.path().join("bad-col3.tsv");
         fs::write(
             &bad_col3,
@@ -1748,7 +1671,6 @@ expected = ""
             "{err_col3}"
         );
 
-        // Modifying 1 byte of any binary under bin/ must fail with a clear mismatch error.
         fs::write(&bin_b, b"BBBB2223").unwrap();
         let err_tamper = verify_private_commitment(&commit_path, &suite).unwrap_err();
         let msg = err_tamper.to_string();
@@ -1808,11 +1730,9 @@ expected = ""
             );
             assert_eq!(t.arity, 2, "{}", t.id);
             assert!(t.prompt.contains(&t.function), "{}", t.id);
-            // Every C task names a one-constant mutant of its reference.
             let from = &t.extra["mutant_from"];
             assert!(t.expected.contains(from.as_str()), "{}: {from}", t.id);
             assert_ne!(from, &t.extra["mutant_to"]);
-            // The mutant and the transfer target stay out of the agent's task file.
             let tj = t
                 .to_task_json("lyse", Path::new("/bin/x"), None)
                 .to_compact_string();
@@ -1826,7 +1746,6 @@ expected = ""
         assert_eq!(xfer.oracle, OracleKind::TransferCheck);
         assert!(xfer.binary_v2.ends_with("-v2"));
         assert_eq!(xfer.extra["target_va_v2"], "0x401300");
-        // Never part of the frozen holdout.
         let lock = fs::read_to_string(root.join("tests/eval/holdout.lock")).unwrap();
         assert!(!lock.contains("hard-tier3-mirror"));
         let holdout =
@@ -1885,14 +1804,12 @@ expected = ""
                 "{}",
                 t.binary
             );
-            // Inline reference source, so transfer-check scores it as reconstruct-equiv.
             assert!(t.expected.contains('{') && t.expected.contains("return"));
             assert!(t.prompt.contains(&t.function), "{}", t.id);
         }
         let xver = &s.tasks[3];
         assert_eq!(xver.kind, TaskKind::TransferV1V2);
         assert!(xver.binary_v2.ends_with("-v2"));
-        // Never part of the frozen holdout.
         let lock = fs::read_to_string(root.join("tests/eval/holdout.lock")).unwrap();
         assert!(!lock.contains("hard-dev"));
         let holdout =
@@ -1929,7 +1846,6 @@ expected = ""
         let mut a = slice_fixture();
         let sa = select_slice(&mut a, 4, 7).unwrap();
         let kinds: BTreeSet<&str> = a.iter().map(|t| t.kind.as_str()).collect();
-        // Round one takes one task of every kind before any kind gets a second.
         assert_eq!(
             kinds.len(),
             3,
@@ -1940,7 +1856,6 @@ expected = ""
         assert_eq!(sa.count, 4);
         assert_eq!(sa.seed, 7);
 
-        // Same seed, shuffled suite order: the same ids and fingerprint.
         let mut b = slice_fixture();
         b.reverse();
         let sb = select_slice(&mut b, 4, 7).unwrap();
@@ -1952,11 +1867,9 @@ expected = ""
             slice_ids_sha256(a.iter().map(|t| t.id.as_str()))
         );
 
-        // Suite order is kept for scheduling.
         let pos = |id: &str| slice_fixture().iter().position(|t| t.id == id).unwrap();
         assert!(a.windows(2).all(|w| pos(&w[0].id) < pos(&w[1].id)));
 
-        // Some other seed picks another slice; out-of-range counts are rejected.
         let other = (1..50u64)
             .map(|seed| {
                 select_slice(&mut slice_fixture(), 4, seed)
@@ -1978,8 +1891,6 @@ expected = ""
         let log = dir.path().join("holdout-runs.log");
         assert_eq!(read_holdout_log_stats(&log), (0, None));
 
-        // The committed log's `date` header (and a `timestamp_ms` header, comments, and
-        // blank lines) are never runs.
         fs::write(
             &log,
             "date\tcommit\tdirty\trun_id\treceipt_sha256\n\
@@ -1994,7 +1905,6 @@ expected = ""
         .unwrap();
         assert_eq!(read_holdout_log_stats(&log), (0, None));
 
-        // The writer's own header on a fresh log is skipped too.
         fs::remove_file(&log).unwrap();
         append_holdout_run_log(&log, 1, "c1", false, "r1", "s", "rs1", "p1").unwrap();
         append_holdout_run_log(&log, 2, "c2", true, "r2", "s", "rs2", "p2").unwrap();
@@ -2011,7 +1921,6 @@ expected = ""
         let dir = TempDir::new("holdout-log-dedup").unwrap();
         let log = dir.path().join("holdout-runs.log");
 
-        // Pre-run "pending" row followed by completed row with the same run_id counts as 1 run.
         append_holdout_run_log(&log, 100, "c1", false, "run-1", "s", "pending", "p1").unwrap();
         assert_eq!(read_holdout_log_stats(&log), (1, Some("p1".into())));
 
@@ -2019,7 +1928,6 @@ expected = ""
             .unwrap();
         assert_eq!(read_holdout_log_stats(&log), (1, Some("p1".into())));
 
-        // A second run that only logged its pre-run "pending" row (aborted/killed) still counts.
         append_holdout_run_log(&log, 300, "c2", true, "run-2", "s", "pending", "p2").unwrap();
         assert_eq!(read_holdout_log_stats(&log), (2, Some("p2".into())));
     }
@@ -2028,7 +1936,6 @@ expected = ""
     fn repo_private_commitments_register_tier3_suite() {
         let tsv = repo_root().join("tests/eval/private-commitments.tsv");
         if !tsv.is_file() {
-            // Nix package builds (`rootSrc`) copy only the Cargo workspace and LICENSE.
             eprintln!("skipped: {} not present in sandbox", tsv.display());
             return;
         }
@@ -2044,7 +1951,6 @@ expected = ""
             "suite_id manifest binaries committed_at notes"
         );
         assert!(cols[1..3].iter().all(|h| h.len() == 64));
-        // The private suite lives outside the repository; check it when this host has it.
         let suite_path =
             repo_root().join(".work/zword-eval-vision/tier3-private-holdout/suite.toml");
         if !suite_path.is_file() {

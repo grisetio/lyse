@@ -1,24 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Static JS/TS lexer and shallow syntax summary, emitted as closed tokens.
-//!
-//! This module never evaluates target code. It splits source text into
-//! lexemes, then maps them onto the `lyse-proto` Token IR:
-//!
-//! - identifiers and private names become `SymRef(sym@ro:<off>#<hash>)`;
-//! - string, template, and regex literals become `StrRef(str@ro:<off>#...)`;
-//! - comments and hashbangs are dropped (INV-RED-2);
-//! - keywords map to `Keyword`, to an allowlisted `SafeToken`, or else to a
-//!   `SymRef` handle, and their exact counts go to the closed [`JsKeyword`]
-//!   histogram;
-//! - operators and punctuation map to the closest `Operator` or `Punct`; the
-//!   exact JS operator is kept in the closed [`JsOp`] histogram.
-//!
-//! The lexer handles template nesting, the regex-or-divide ambiguity, numeric
-//! separators, BigInt suffixes, and `sourceMappingURL` comments. Malformed
-//! input never fails: an unterminated literal ends at end of input and bumps a
-//! diagnostic counter.
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::token::{
     DiagCode, Keyword, Layout, Operator, Punct, Radix, Token, lookup_safe_token,
@@ -26,9 +7,7 @@ use lyse_proto::token::{
 
 use crate::out::JsonOut;
 
-/// Maximum source size the lexer accepts.
 pub const MAX_SOURCE: usize = 64 << 20;
-/// Maximum number of tokens kept in a token stream.
 pub const MAX_TOKENS: usize = 4_000_000;
 
 macro_rules! closed_enum {
@@ -50,7 +29,6 @@ macro_rules! closed_enum {
 }
 
 closed_enum!(
-    /// Reserved words and contextual keywords of JS and TS.
     JsKeyword {
         Await => "await", Break => "break", Case => "case", Catch => "catch", Class => "class",
         Const => "const", Continue => "continue", Debugger => "debugger", Default => "default",
@@ -70,7 +48,6 @@ closed_enum!(
 );
 
 closed_enum!(
-    /// Every JS operator and punctuator.
     JsOp {
         Shr3Assign => ">>>=", Ellipsis => "...", StrictEq => "===", StrictNe => "!==",
         PowAssign => "**=", ShlAssign => "<<=", ShrAssign => ">>=", Shr3 => ">>>",
@@ -88,14 +65,12 @@ closed_enum!(
     }
 );
 
-/// Lexeme kinds. Spans are byte offsets into the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lex {
     Ident,
     PrivateName,
     Keyword(JsKeyword),
     Str,
-    /// One chunk of a template literal (between backtick, `${`, and `}`).
     Template,
     Regex,
     Number {
@@ -115,7 +90,6 @@ pub struct Lexeme {
     pub end: u32,
 }
 
-/// Lexer diagnostics, all numeric.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LexDiag {
     pub unterminated_string: u32,
@@ -135,7 +109,6 @@ fn is_id_part(c: u8) -> bool {
     is_id_start(c) || c.is_ascii_digit()
 }
 
-/// Tokenize `src` into lexemes.
 pub fn lex(src: &[u8]) -> (Vec<Lexeme>, LexDiag) {
     let src = &src[..src.len().min(MAX_SOURCE)];
     let mut l = Lexer {
@@ -154,7 +127,6 @@ struct Lexer<'a> {
     pos: usize,
     out: Vec<Lexeme>,
     diag: LexDiag,
-    /// Open braces; `true` marks a template substitution `${`.
     braces: Vec<bool>,
 }
 
@@ -175,7 +147,6 @@ impl Lexer<'_> {
         });
     }
 
-    /// Whether a `/` here starts a regex rather than a division.
     fn regex_allowed(&self) -> bool {
         let prev = self
             .out
@@ -285,7 +256,6 @@ impl Lexer<'_> {
     fn ident_tail(&mut self) {
         while let Some(c) = self.at(0) {
             if c == b'\\' {
-                // `\uXXXX` or `\u{...}` escape inside an identifier.
                 self.pos += 1;
                 if self.at(0) == Some(b'u') {
                     self.pos += 1;
@@ -318,7 +288,6 @@ impl Lexer<'_> {
         self.push(Lex::Str, start);
     }
 
-    /// Scan a template chunk after a backtick or a closing substitution brace.
     fn template(&mut self, start: usize) {
         loop {
             match self.at(0) {
@@ -409,7 +378,6 @@ impl Lexer<'_> {
         if bigint {
             self.pos += 1;
         }
-        // An identifier glued to a number (`3in`) is a syntax error; consume it.
         while self.at(0).is_some_and(is_id_part) {
             self.pos += 1;
             self.diag.stray_bytes += 1;
@@ -431,7 +399,6 @@ impl Lexer<'_> {
                 continue;
             };
             if let Some(op) = JsOp::from_bytes(text) {
-                // `?.5` is a conditional followed by a number, not optional chaining.
                 if op == JsOp::OptChain && self.at(2).is_some_and(|d| d.is_ascii_digit()) {
                     continue;
                 }
@@ -447,14 +414,11 @@ impl Lexer<'_> {
                 return;
             }
         }
-        // Unknown byte (for example a stray backslash or control byte).
         self.pos += 1;
         self.diag.stray_bytes += 1;
     }
 }
 
-/// Map a JS operator to the closest closed Token IR element. Decorator `@`
-/// has no Token IR element and is kept only in the histogram.
 fn map_op(op: JsOp) -> Option<Token> {
     use Operator as O;
     use Punct as P;
@@ -537,8 +501,6 @@ fn map_keyword(k: JsKeyword) -> Option<Token> {
     Some(Token::Keyword(kw))
 }
 
-/// Map lexemes to the closed Token IR. `base` is added to every `ro:` offset,
-/// so tokens of an embedded script point into the enclosing file.
 pub fn to_tokens(src: &[u8], lexemes: &[Lexeme], base: u64) -> Vec<Token> {
     let handle = |kind, l: &Lexeme| {
         Handle::from_raw_bytes(
@@ -577,7 +539,6 @@ pub fn to_tokens(src: &[u8], lexemes: &[Lexeme], base: u64) -> Vec<Token> {
     out
 }
 
-/// Shallow syntax summary. Every field is a count or a flag.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Summary {
     pub bytes: u64,
@@ -611,7 +572,6 @@ pub struct Summary {
     pub diag: LexDiag,
 }
 
-/// Locations of `sourceMappingURL` comments: `(payload offset, payload len, inline base64)`.
 pub fn source_mapping_urls(src: &[u8], lexemes: &[Lexeme]) -> Vec<(usize, usize, bool)> {
     let mut out = Vec::new();
     for l in lexemes.iter().filter(|l| l.kind == Lex::Comment) {

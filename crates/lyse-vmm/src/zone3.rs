@@ -1,22 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Zone 3 detonation backends (`docs/ARCHITECTURE.md` §5.4, §5.7, §8.2 T4, INV-3-1).
-//!
-//! Zone 3 executes the target in a disposable VM that is reverted after every run:
-//!
-//! | Target | Backend |
-//! |---|---|
-//! | Linux ELF | [`FirecrackerZone3`] (`v1.18.0`, snapshot load and discard) on Linux, or [`ColdLinuxZone3`] (cold `libkrun`, or Apple `container` `1.7.1` detected at runtime) |
-//! | macOS Mach-O | [`LumeZone3`] (`0.20.0`, telemetry off, user-provisioned image cloned and deleted per run) |
-//!
-//! A backend only starts the VM and hands back a [`DetonationVm`] with the endpoint of
-//! the guest's `lldb-dap`. `lysed` drives the trace with `lyse-trace-dap`. Dropping
-//! the [`DetonationVm`] kills the VM and runs every revert step.
-//!
-//! **INV-3-1.** [`Zone3Evidence`] is the only evidence token this module mints. Its
-//! tier is fixed at `Evidenced` by a compile-time assertion, and
-//! [`Zone3Evidence::check_attestation_tier`] refuses `Verified` and `Human`.
-
 use core::fmt;
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -43,23 +26,14 @@ use crate::sandbox::{
     DiskAttachment, FileSource, KernelFormat, Sandbox, VmSpec, VmZone, VsockEndpoint,
 };
 
-/// Pinned Firecracker release (`docs/SOTA-STACK.md`).
 pub const FIRECRACKER_VERSION: &str = "v1.18.0";
-/// Pinned Lume release (`docs/SOTA-STACK.md`).
 pub const LUME_VERSION: &str = "0.20.0";
-/// Apple `container` release lyse is tested against. Detected at runtime, never a Nix input.
 pub const APPLE_CONTAINER_VERSION: &str = "1.7.1";
-/// Default guest vsock port on which the guest agent bridges `lldb-dap`.
 pub const DEFAULT_DAP_VSOCK_PORT: u32 = 4711;
-/// Default path of the materialized target inside a Linux guest.
 pub const DEFAULT_LINUX_GUEST_PROGRAM: &str = "/run/lyse/target";
-/// Default path of the target inside a Lume macOS guest (Lume shared-directory mount).
 pub const DEFAULT_MACOS_GUEST_PROGRAM: &str = "/Volumes/My Shared Files/lyse/target";
-/// Default path of the target inside an iOS guest or device.
 pub const DEFAULT_IOS_GUEST_PROGRAM: &str = "/var/mobile/lyse/target";
-/// Default path of the target inside an Android emulator or device.
 pub const DEFAULT_ANDROID_GUEST_PROGRAM: &str = "/data/local/tmp/lyse/target";
-/// Timeout for one backend tool invocation (clone, stop, delete, probe).
 pub const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub use crate::zone3_mobile::{
@@ -67,20 +41,13 @@ pub use crate::zone3_mobile::{
     AndroidEmulatorZone3, IosDeviceConfig, IosDeviceZone3, VphoneConfig, VphoneZone3,
 };
 
-// ===========================================================================
-// INV-3-1 evidence token
-// ===========================================================================
-
-/// Proof-of-origin for Zone 3 evidence. It can support a claim up to `Evidenced`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Zone3Evidence {
     _sealed: (),
 }
 
 impl Zone3Evidence {
-    /// The zone that produced the evidence.
     pub const ZONE: u8 = 3;
-    /// The highest tier Zone 3 evidence can support (INV-3-1).
     pub const MAX_TIER: ClaimTier = ClaimTier::Evidenced;
 
     pub const fn new() -> Self {
@@ -95,12 +62,10 @@ impl Zone3Evidence {
         Self::MAX_TIER
     }
 
-    /// The tier as the wire type that has no `Verified` or `Human` variant.
     pub const fn submittable_tier(&self) -> SubmittableClaimTier {
         ZONE3_MAX_TIER
     }
 
-    /// Clamp a requested tier to what Zone 3 evidence can support.
     pub fn cap(&self, requested: ClaimTier) -> ClaimTier {
         if requested.as_u8() > Self::MAX_TIER.as_u8() {
             Self::MAX_TIER
@@ -109,7 +74,6 @@ impl Zone3Evidence {
         }
     }
 
-    /// Runtime guard: Zone 3 can never back a `Verified` attestation or a `Human` claim.
     pub fn check_attestation_tier(
         &self,
         tier: ClaimTier,
@@ -128,7 +92,6 @@ impl Default for Zone3Evidence {
     }
 }
 
-// Compile-time INV-3-1 guard: changing the tier or zone constants breaks the build.
 const _: () = {
     assert!(Zone3Evidence::MAX_TIER.as_u8() == ClaimTier::Evidenced.as_u8());
     assert!(Zone3Evidence::MAX_TIER.as_u8() < ClaimTier::Verified.as_u8());
@@ -136,11 +99,6 @@ const _: () = {
     assert!(Zone3Evidence::ZONE == ZONE3_EVIDENCE_ZONE);
 };
 
-// ===========================================================================
-// Targets, refusals, errors
-// ===========================================================================
-
-/// Instruction set of a guest or target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GuestArch {
     X86_64,
@@ -148,7 +106,6 @@ pub enum GuestArch {
 }
 
 impl GuestArch {
-    /// Architecture of this host. Zone 3 never runs a target of another ISA.
     pub const fn host() -> Option<Self> {
         #[cfg(target_arch = "x86_64")]
         {
@@ -165,7 +122,6 @@ impl GuestArch {
     }
 }
 
-/// What Zone 3 can execute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Zone3Target {
     LinuxElf(GuestArch),
@@ -175,9 +131,6 @@ pub enum Zone3Target {
 }
 
 impl Zone3Target {
-    /// Map a workspace target format. PE, unknown, and 32-bit or non-x86/Arm64 formats
-    /// (`ElfX86`, `ElfArm32`, `PeX86`, `ElfRiscv64`, `ElfRiscv32`, `ElfMips`) have no
-    /// Zone 3 backend: no guest image runs them.
     pub const fn from_format(f: TargetFormatIsa) -> Option<Self> {
         match f {
             TargetFormatIsa::ElfX86_64 => Some(Self::LinuxElf(GuestArch::X86_64)),
@@ -206,12 +159,10 @@ impl Zone3Target {
         }
     }
 
-    /// `true` when the target ISA equals the host ISA.
     pub fn same_isa_as_host(self) -> bool {
         matches!((GuestArch::host(), self.arch()), (Some(h), Some(a)) if h == a)
     }
 
-    /// Default program path inside the guest.
     pub const fn default_guest_program(self) -> &'static str {
         match self {
             Self::LinuxElf(_) => DEFAULT_LINUX_GUEST_PROGRAM,
@@ -222,7 +173,6 @@ impl Zone3Target {
     }
 }
 
-/// Closed reason a Zone 3 backend refuses to run. Maps to `E_UNSUPPORTED(<code>)`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Zone3Refusal {
@@ -265,15 +215,12 @@ impl fmt::Display for Zone3Refusal {
     }
 }
 
-/// Zone 3 launch error. Carries closed codes only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Zone3Error {
     Refused(Zone3Refusal),
     InvalidSpec,
     Io(io::ErrorKind),
-    /// A backend tool or API answered with a failure status.
     ToolFailed(u16),
-    /// INV-3-1: an attempt to use Zone 3 evidence for `Verified` or `Human`.
     VerifiedForbidden,
 }
 
@@ -303,7 +250,6 @@ impl From<io::Error> for Zone3Error {
     }
 }
 
-/// Successful [`Zone3Backend::probe`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Zone3Proof {
     pub backend: TraceBackendKind,
@@ -311,17 +257,12 @@ pub struct Zone3Proof {
     pub evidence: Zone3Evidence,
 }
 
-/// One detonation request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetonationSpec {
-    /// Immutable `0444` store copy of the slice (`samples/<slice_sha256>`).
     pub sample: PathBuf,
     pub sample_sha256: Sha256,
     pub target: Zone3Target,
-    /// Lowercase hex run identifier, 8 to 32 digits. Names the per-run directory and clone.
     pub run_id: String,
-    /// Optional SHA-256 of the expected APK manifest package name (from Zone 2A).
-    /// Required and verified by [`AndroidDeviceZone3`] before calling `adb install`.
     pub expected_package_sha256: Option<Sha256>,
 }
 
@@ -339,22 +280,13 @@ impl DetonationSpec {
     }
 }
 
-// ===========================================================================
-// DAP endpoint and connection
-// ===========================================================================
-
-/// Where the guest's `lldb-dap` is reachable from the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DapEndpoint {
-    /// Host Unix socket (libkrun vsock mapping, or a test adapter).
     Unix(PathBuf),
-    /// TCP address on a host-only network (Lume, Apple `container`).
     Tcp(SocketAddr),
-    /// Firecracker hybrid vsock: connect to `uds`, then `CONNECT <port>\n`.
     FirecrackerVsock { uds: PathBuf, port: u32 },
 }
 
-/// Connected byte stream to `lldb-dap`.
 #[derive(Debug)]
 pub enum DapConn {
     Unix(UnixStream),
@@ -403,14 +335,12 @@ impl Write for DapConn {
 }
 
 impl DapEndpoint {
-    /// Connect, retrying until `timeout` while the guest agent starts listening.
     pub fn connect(&self, timeout: Duration) -> io::Result<DapConn> {
         let deadline = Instant::now() + timeout;
         loop {
             let attempt = self.connect_once(deadline);
             match attempt {
                 Ok(c) => {
-                    // Best effort: macOS reports EINVAL here once the peer has already closed.
                     let _ = c.set_write_timeout(Some(Duration::from_secs(10)));
                     return Ok(c);
                 }
@@ -433,7 +363,6 @@ impl DapEndpoint {
                 let mut s = UnixStream::connect(uds)?;
                 s.set_read_timeout(Some(Duration::from_secs(2)))?;
                 s.write_all(format!("CONNECT {port}\n").as_bytes())?;
-                // Firecracker answers `OK <host_port>\n`. Read byte by byte, at most 32 bytes.
                 let mut line = Vec::with_capacity(32);
                 let mut b = [0u8; 1];
                 while line.len() < 32 {
@@ -455,26 +384,18 @@ impl DapEndpoint {
     }
 }
 
-// ===========================================================================
-// Disposable VM handle with revert-on-drop
-// ===========================================================================
-
-/// One revert action, run in order when the VM is reverted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevertStep {
-    /// Run a backend tool (`lume stop`, `lume delete`, `container delete`).
     Command {
         program: PathBuf,
         args: Vec<OsString>,
         envs: Vec<(OsString, OsString)>,
     },
-    /// Remove a per-run directory tree.
     RemoveDir(PathBuf),
 }
 
 type PostAttachHook = Box<dyn FnOnce() -> Result<(), Zone3Error> + Send>;
 
-/// A running, disposable detonation VM. Dropping it reverts the VM.
 pub struct DetonationVm {
     backend: TraceBackendKind,
     endpoint: DapEndpoint,
@@ -518,19 +439,15 @@ impl DetonationVm {
         }
     }
 
-    /// Attach to a live guest process PID over DAP instead of launching a binary.
     pub fn with_attach_pid(mut self, pid: u32) -> Self {
         self.attach_pid = Some(pid);
         self
     }
 
-    /// Update the live guest PID to attach to over DAP.
     pub fn set_attach_pid(&mut self, pid: Option<u32>) {
         self.attach_pid = pid;
     }
 
-    /// Register a one-shot hook to release a debug-waiting target after DAP attach
-    /// (for example JDWP `VirtualMachine.Resume` + `Dispose` for Android `am start -D`).
     pub fn with_post_attach_hook<F>(mut self, f: F) -> Self
     where
         F: FnOnce() -> Result<(), Zone3Error> + Send + 'static,
@@ -539,7 +456,6 @@ impl DetonationVm {
         self
     }
 
-    /// Set or replace the one-shot post-attach hook.
     pub fn set_post_attach_hook<F>(&mut self, f: F)
     where
         F: FnOnce() -> Result<(), Zone3Error> + Send + 'static,
@@ -547,7 +463,6 @@ impl DetonationVm {
         self.post_attach_hook = Some(Box::new(f));
     }
 
-    /// Take and invoke the post-attach hook if registered; returns `Ok(())` when absent.
     pub fn release_debug_wait(&mut self) -> Result<(), Zone3Error> {
         if let Some(hook) = self.post_attach_hook.take() {
             hook()
@@ -556,18 +471,15 @@ impl DetonationVm {
         }
     }
 
-    /// Update the guest program path once resolved during backend launch.
     pub fn set_guest_program(&mut self, guest_program: impl Into<String>) {
         self.guest_program = guest_program.into();
     }
 
-    /// Attach the VM process. It is killed and reaped first on revert.
     pub fn with_child(mut self, child: Child) -> Self {
         self.child = Some(child);
         self
     }
 
-    /// Returns `true` when an attached VM child process has already exited.
     pub(crate) fn child_exited(&mut self) -> bool {
         self.child
             .as_mut()
@@ -578,7 +490,6 @@ impl DetonationVm {
         self.revert_steps.push(step);
     }
 
-    /// Insert steps that must run before every step registered so far.
     pub fn prepend_revert(&mut self, steps: Vec<RevertStep>) {
         let rest = std::mem::replace(&mut self.revert_steps, steps);
         self.revert_steps.extend(rest);
@@ -613,8 +524,6 @@ impl DetonationVm {
         self.reverted
     }
 
-    /// Kill the VM process, run every revert step, and remove per-run state.
-    /// Idempotent. Every step runs even when an earlier one fails; the first error is returned.
     pub fn revert(&mut self) -> io::Result<()> {
         if self.reverted {
             return Ok(());
@@ -666,37 +575,19 @@ impl Drop for DetonationVm {
     }
 }
 
-// ===========================================================================
-// Backend trait and selection
-// ===========================================================================
-
-/// A Zone 3 detonation backend (§5.4).
 pub trait Zone3Backend: Send + Sync + fmt::Debug {
     fn kind(&self) -> TraceBackendKind;
     fn supports(&self, target: Zone3Target) -> bool;
-    /// Maximum concurrent runs supported by this backend. Backends sharing a
-    /// fixed TCP `dap_addr` return `1` so concurrent traces never attach to
-    /// another run's `lldb-dap`.
     fn max_concurrency(&self) -> usize {
         usize::MAX
     }
-    /// Check that the host can run this backend right now. Never starts a VM.
     fn probe(&self) -> Result<Zone3Proof, Zone3Refusal>;
-    /// Start one disposable VM for `spec`.
     fn launch(&self, spec: &DetonationSpec) -> Result<DetonationVm, Zone3Error>;
-    /// Re-verify network isolation after the guest VM has booted and its network
-    /// interface exists, before the daemon launches the untrusted sample over DAP.
-    /// Backends without a host network interface (Firecracker, cold `libkrun`)
-    /// return `Ok(())`.
     fn verify_post_launch_isolation(&self) -> Result<(), Zone3Refusal> {
         Ok(())
     }
 }
 
-/// Preference order for `TraceBackendKind::Auto`.
-///
-/// Physical devices (`IosDevice`, `AndroidDevice`) are never selected automatically;
-/// they run only when explicitly requested via `--backend ios-device` or `--backend android-device`.
 pub const fn auto_preference(target: Zone3Target) -> &'static [TraceBackendKind] {
     match target {
         Zone3Target::LinuxElf(_) => &[TraceBackendKind::Firecracker, TraceBackendKind::ColdLinux],
@@ -706,8 +597,6 @@ pub const fn auto_preference(target: Zone3Target) -> &'static [TraceBackendKind]
     }
 }
 
-/// Pick the backend for `target`. An explicit request is honored only when that backend
-/// supports the target and proves itself. `Auto` walks [`auto_preference`].
 pub fn select_backend(
     backends: &[Arc<dyn Zone3Backend>],
     target: Zone3Target,
@@ -749,11 +638,6 @@ pub fn select_backend(
     Err(refusal.unwrap_or(Zone3Refusal::NotProvisioned))
 }
 
-// ===========================================================================
-// Shared helpers
-// ===========================================================================
-
-/// Find `name` as an explicit file, else on `PATH`.
 pub fn find_tool(explicit: Option<&Path>, name: &str) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return p.is_file().then(|| p.to_path_buf());
@@ -764,7 +648,6 @@ pub fn find_tool(explicit: Option<&Path>, name: &str) -> Option<PathBuf> {
         .find(|c| c.is_file())
 }
 
-/// Spawn a command, retrying briefly on `ExecutableFileBusy` (`ETXTBSY` on Linux).
 pub(crate) fn spawn_retry(cmd: &mut Command) -> io::Result<Child> {
     for attempt in 0..5 {
         match cmd.spawn() {
@@ -778,7 +661,6 @@ pub(crate) fn spawn_retry(cmd: &mut Command) -> io::Result<Child> {
     cmd.spawn()
 }
 
-/// Run a tool with stdio closed (INV-RED-5) and a hard timeout. Returns its success.
 pub fn run_tool(mut cmd: Command, timeout: Duration) -> io::Result<bool> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -798,7 +680,6 @@ pub fn run_tool(mut cmd: Command, timeout: Duration) -> io::Result<bool> {
     }
 }
 
-/// Run a host probe tool with a wall-clock timeout and bounded stdout capture (64 KiB).
 pub(crate) fn run_tool_stdout(mut cmd: Command, timeout: Duration) -> io::Result<Option<String>> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -837,23 +718,6 @@ pub(crate) fn run_tool_stdout(mut cmd: Command, timeout: Duration) -> io::Result
     }
 }
 
-/// Run `/sbin/pfctl` with bounded stdout capture. Tries `/sbin/pfctl` directly first,
-/// then falls back to non-interactive `/usr/bin/sudo -n /sbin/pfctl` so a non-root
-/// `lyse-daemon` user can read `/dev/pf` when granted narrow passwordless `sudoers`
-/// rules for these read-only queries:
-/// - `/sbin/pfctl -s info`
-/// - `/sbin/pfctl -sr`
-/// - `/sbin/pfctl -s Interfaces -v`
-/// - `/sbin/pfctl -s nat`
-/// - `/sbin/pfctl -s Anchors`
-/// - `/sbin/pfctl -a <path> -s Anchors` (recursive anchor walk)
-/// - `/sbin/pfctl -a <path> -s nat` (recursive NAT/RDR/BINAT pass-bypass check)
-/// - `/sbin/pfctl -a <anchor> -sr`
-///
-/// In `sudoers`, constrain `<path>` to a single anchor path token (for example with
-/// `sudo` 1.9+ regex `/sbin/pfctl ^-a [A-Za-z0-9._/-]+ -s (Anchors|nat)$`) rather than
-/// an unrestricted `*` glob. Uses absolute paths only so a writable `PATH` entry cannot
-/// spoof output; never prompts and fails closed if denied.
 fn run_pfctl(args: &[&str]) -> Option<String> {
     let mut direct = Command::new("/sbin/pfctl");
     direct.args(args);
@@ -868,19 +732,12 @@ fn run_pfctl(args: &[&str]) -> Option<String> {
     }
 }
 
-/// Returns `true` when `pfctl -s info` reports `Status: Enabled`.
 pub fn pf_is_enabled(info_stdout: &str) -> bool {
     info_stdout
         .lines()
         .any(|line| line.trim().starts_with("Status: Enabled"))
 }
 
-/// Returns `true` when the active main `pfctl -sr` ruleset attaches `anchor`
-/// directly (`anchor "<anchor>"` with empty remainder or `all`) BEFORE any
-/// other `anchor` or `pass ... quick` rule that could bypass it.
-///
-/// Wildcard attachments (`anchor "<parent>/*"`) are rejected so no sibling
-/// anchor can sort ahead of the lyse anchor.
 pub fn pf_ruleset_evaluates_anchor(main_rules_stdout: &str, anchor: &str) -> bool {
     let direct = format!("anchor \"{anchor}\"");
     for raw in main_rules_stdout.lines() {
@@ -894,8 +751,6 @@ pub fn pf_ruleset_evaluates_anchor(main_rules_stdout: &str, anchor: &str) -> boo
         }
         let tokens: Vec<&str> = line.split_whitespace().collect();
         match tokens.first().copied() {
-            // An earlier anchor (e.g. `com.apple/*` or Internet Sharing) or
-            // `pass ... quick` runs before the lyse block and can bypass it.
             Some("anchor") | Some("anchor-all") => return false,
             Some("pass") if tokens.contains(&"quick") => return false,
             _ => {}
@@ -904,12 +759,6 @@ pub fn pf_ruleset_evaluates_anchor(main_rules_stdout: &str, anchor: &str) -> boo
     false
 }
 
-/// Parse the output interface name (`interface: <iface>`) from `/sbin/route -n get <ip>`,
-/// strictly requiring a live **on-link** route.
-///
-/// Rejects default routes (`destination: default`, `0.0.0.0`, `::`), any route with an IP
-/// `gateway:` line, any route carrying the `GATEWAY`, `REJECT`, or `BLACKHOLE` flag (or
-/// missing `UP`), missing `destination:`/`flags:` fields, and `lo0` or invalid names.
 pub fn parse_route_interface(route_stdout: &str) -> Option<String> {
     let mut destination: Option<&str> = None;
     let mut gateway: Option<&str> = None;
@@ -935,8 +784,6 @@ pub fn parse_route_interface(route_stdout: &str) -> Option<String> {
     }
 
     if let Some(gw) = gateway {
-        // Only a pure link-layer reference (`link#<digits>`) is on-link; any IP or
-        // hostname gateway means traffic leaves through a router rather than the bridge.
         let link_id = gw.strip_prefix("link#")?;
         if link_id.is_empty() || !link_id.bytes().all(|b| b.is_ascii_digit()) {
             return None;
@@ -971,7 +818,6 @@ fn is_valid_guest_iface(iface: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// Returns `true` when `pfctl -s Interfaces -v` does NOT mark `iface` with `(skip)`.
 pub fn pf_interface_not_skipped(ifaces_stdout: &str, iface: &str) -> bool {
     for raw in ifaces_stdout.lines() {
         let line = raw.trim();
@@ -985,8 +831,6 @@ pub fn pf_interface_not_skipped(ifaces_stdout: &str, iface: &str) -> bool {
     true
 }
 
-/// Returns `true` when `pfctl -s nat` contains no `rdr pass`, `nat pass`, or `binat pass`
-/// rules that bypass filter rules entirely.
 pub fn pf_nat_has_no_pass_bypass(nat_stdout: &str) -> bool {
     for raw in nat_stdout.lines() {
         let line = raw.trim();
@@ -1003,8 +847,6 @@ pub fn pf_nat_has_no_pass_bypass(nat_stdout: &str) -> bool {
     true
 }
 
-/// Parse child anchor paths printed by `pfctl -s Anchors` or `pfctl -a <parent> -s Anchors`.
-/// Fails closed (`None`) if any non-empty line is not a valid anchor path.
 pub fn parse_pf_anchors(parent: Option<&str>, anchors_stdout: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for raw in anchors_stdout.lines() {
@@ -1029,11 +871,6 @@ pub fn parse_pf_anchors(parent: Option<&str>, anchors_stdout: &str) -> Option<Ve
     Some(out)
 }
 
-/// Recursively walk the root NAT ruleset and every loaded `pf` anchor (`-s Anchors`,
-/// `-a <path> -s Anchors`, `-a <path> -s nat`), returning `true` only when every query
-/// succeeds and contains zero `nat pass`, `rdr pass`, or `binat pass` rules.
-///
-/// Bounded by depth 8 and 256 anchors; fails closed on any error or bound exceeded.
 pub fn verify_pf_nat_tree<FNat, FAnchors>(mut fetch_nat: FNat, mut fetch_anchors: FAnchors) -> bool
 where
     FNat: FnMut(Option<&str>) -> Option<String>,
@@ -1098,11 +935,7 @@ fn verify_pf_nat_tree_live() -> bool {
     )
 }
 
-/// Strict allow-list parser for the canonical `pfctl -sr` egress-blocking rule:
-/// `block [drop|return] in [log] quick on <iface> all [label "..."]`
-/// Returns `Some(iface)` when valid.
 fn canonical_egress_block_iface(line: &str) -> Option<&str> {
-    // Strip optional trailing `label "<...>"` before strict token matching.
     let core = if let Some(idx) = line.find(" label \"") {
         let label_part = &line[idx + " label \"".len()..];
         if !label_part.ends_with('"') || label_part[..label_part.len() - 1].contains('"') {
@@ -1144,10 +977,6 @@ fn canonical_egress_block_iface(line: &str) -> Option<&str> {
     (tokens.get(i).copied() == Some("all") && i + 1 == tokens.len()).then_some(iface)
 }
 
-/// Parse an anchor's `pfctl -a <anchor> -sr` output against the strict allow-list and
-/// return every interface covered by a canonical `block ... in ... quick on <iface> all`
-/// rule. Fails closed (`None`) if any rule violates the allow-list or if any `pass` rule
-/// appears before a `block` rule.
 fn pf_anchor_blocked_ifaces(rules_stdout: &str, dap_addr: SocketAddr) -> Option<Vec<String>> {
     let dap_ip = dap_addr.ip().to_string();
     let dap_port = dap_addr.port().to_string();
@@ -1169,7 +998,6 @@ fn pf_anchor_blocked_ifaces(rules_stdout: &str, dap_addr: SocketAddr) -> Option<
             }
             Some("pass") => {
                 if blocked_ifaces.is_empty() {
-                    // Never allow `pass` before the egress block.
                     return None;
                 }
                 let has_out = tokens.contains(&"out");
@@ -1200,25 +1028,6 @@ fn pf_anchor_blocked_ifaces(rules_stdout: &str, dap_addr: SocketAddr) -> Option<
     (!blocked_ifaces.is_empty()).then_some(blocked_ifaces)
 }
 
-/// Returns `true` when `pfctl -a <anchor> -sr` enforces strict guest egress blocking:
-///
-/// Expected anchor ruleset (for example on `bridge100`; additional canonical `block`
-/// lines may be listed when vmnet bridge numbering varies across concurrent VMs):
-/// ```pf
-/// block drop in quick on bridge100 all
-/// pass out quick on bridge100 proto tcp to <dap_ip> port <dap_port> keep state
-/// ```
-///
-/// Rules enforced (allow-list only):
-/// - All `block` rules must precede any `pass` rule.
-/// - Every `block` rule must match the exact canonical allow-list
-///   `block [drop|return] in [log] quick on <iface> all [label "..."]` (never `!` or
-///   `lo0`, no narrowing clauses like `proto`, `port`, `inet`, `user`, `group`, `tagged`,
-///   `probability`, `tos`, or `fragment`), and when `expected_iface` is provided, at least
-///   one canonical `block` rule must cover `expected_iface`.
-/// - Any `pass` rule after the block(s) must strictly be an outbound stateful TCP rule
-///   to the configured `dap_addr` (`pass out quick ... proto tcp ... to <ip> port [=] <port> ... keep state`).
-/// - Any other rule in the anchor is rejected.
 pub fn pf_anchor_blocks_egress(
     rules_stdout: &str,
     dap_addr: SocketAddr,
@@ -1245,15 +1054,6 @@ fn resolve_guest_route_interface(dap_addr: SocketAddr) -> Option<String> {
     }
 }
 
-/// Static pre-launch `pf` verification called in `probe()` before the guest VM boots.
-///
-/// Checks `pf` is enabled, the direct anchor is attached FIRST in the main ruleset,
-/// the anchor contains valid canonical egress-blocking rule(s), none of those interfaces
-/// are marked `(skip)`, and no `nat/rdr/binat pass` rule exists in the root ruleset or
-/// any loaded anchor. If an on-link route to `dap_addr` already exists, verifies the
-/// anchor covers that exact interface immediately; otherwise the live on-link interface
-/// is enforced in [`verify_pf_anchor_post_launch`] after the VM starts and before the
-/// untrusted sample executes.
 pub(crate) fn verify_pf_anchor_pre_launch(anchor: &str, dap_addr: SocketAddr) -> bool {
     if dap_addr.ip().is_loopback() || dap_addr.ip().is_unspecified() {
         return false;
@@ -1294,15 +1094,6 @@ pub(crate) fn verify_pf_anchor_pre_launch(anchor: &str, dap_addr: SocketAddr) ->
     verify_pf_nat_tree_live()
 }
 
-/// Live post-launch `pf` verification called after the guest VM boots (once the vmnet
-/// bridge and on-link route exist) and BEFORE the daemon executes the untrusted sample
-/// over DAP.
-///
-/// Re-verifies `pf` enabled, direct anchor still FIRST in the main ruleset (catching
-/// dynamic anchors inserted by `InternetSharing` on VM start), recursive NAT anchor tree
-/// clean, live on-link guest interface resolved via `/sbin/route -n get <dap_ip>`, that
-/// interface not `(skip)`, and the anchor's canonical block rule covering that exact
-/// interface.
 pub(crate) fn verify_pf_anchor_post_launch(anchor: &str, dap_addr: SocketAddr) -> bool {
     let Some(guest_iface) = resolve_guest_route_interface(dap_addr) else {
         return false;
@@ -1334,8 +1125,6 @@ pub(crate) fn verify_pf_anchor_post_launch(anchor: &str, dap_addr: SocketAddr) -
     pf_anchor_blocks_egress(&anchor_rules, dap_addr, Some(guest_iface.as_str()))
 }
 
-/// Returns `true` when `container network inspect <net>` JSON output declares
-/// a host-only or internal network and does not report `"mode":"nat"`.
 pub fn container_network_is_host_only(inspect_json: &str) -> bool {
     let compact: String = inspect_json
         .chars()
@@ -1366,7 +1155,6 @@ pub(crate) fn create_run_dir(run_root: &Path, run_id: &str) -> io::Result<PathBu
     Ok(dir)
 }
 
-/// Copy the immutable sample into the per-run directory with `mode` and check its hash.
 pub(crate) fn stage_sample(spec: &DetonationSpec, dst: &Path, mode: u32) -> Result<(), Zone3Error> {
     let bytes = fs::read(&spec.sample)?;
     if Sha256::digest(&bytes) != spec.sample_sha256 {
@@ -1377,7 +1165,6 @@ pub(crate) fn stage_sample(spec: &DetonationSpec, dst: &Path, mode: u32) -> Resu
     Ok(())
 }
 
-/// Paths embedded in JSON or tool arguments must be absolute, printable, and quote-free.
 pub(crate) fn validate_config_path(p: &Path) -> bool {
     p.is_absolute()
         && p.to_str().is_some_and(|s| {
@@ -1388,14 +1175,6 @@ pub(crate) fn validate_config_path(p: &Path) -> bool {
         })
 }
 
-// ===========================================================================
-// Firecracker (Linux, ELF)
-// ===========================================================================
-
-/// Provisioned Firecracker snapshot. The snapshot must have been taken with no network
-/// interface, the root drive at the relative path `rootfs.ext4`, the sample drive at
-/// `sample`, and the vsock device at the relative path `v.sock`. Firecracker runs with
-/// the per-run directory as its working directory, so every run gets its own copies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirecrackerConfig {
     pub binary: Option<PathBuf>,
@@ -1444,8 +1223,6 @@ impl FirecrackerZone3 {
         &self.cfg
     }
 
-    /// `firecracker --api-sock <dir>/fc.sock --id lyse-z3-<run> --level Error`, cwd = run dir,
-    /// empty environment, stdio closed.
     pub fn spawn_command(&self, bin: &Path, run_dir: &Path, run_id: &str) -> Command {
         let mut cmd = Command::new(bin);
         cmd.arg("--api-sock")
@@ -1462,7 +1239,6 @@ impl FirecrackerZone3 {
         cmd
     }
 
-    /// Body of `PUT /snapshot/load`. No `network_overrides`: the VM has no host network.
     pub fn snapshot_load_body(&self) -> String {
         format!(
             "{{\"snapshot_path\":\"{}\",\"mem_backend\":{{\"backend_type\":\"File\",\"backend_path\":\"{}\"}},\"enable_diff_snapshots\":false,\"resume_vm\":true}}",
@@ -1472,7 +1248,6 @@ impl FirecrackerZone3 {
     }
 }
 
-/// Minimal HTTP/1.1 `PUT` over a Unix socket (Firecracker API). Returns the status code.
 pub fn http_put_unix(sock: &Path, path: &str, body: &str, timeout: Duration) -> io::Result<u16> {
     let mut s = UnixStream::connect(sock)?;
     s.set_read_timeout(Some(timeout))?;
@@ -1573,8 +1348,6 @@ impl Zone3Backend for FirecrackerZone3 {
         .with_revert(RevertStep::RemoveDir(run_dir.clone()));
 
         stage_sample(spec, &run_dir.join("sample"), 0o444)?;
-        // Per-run writable copy so guest writes never persist into later runs
-        // or collide across concurrent traces (§5.7: reverts after each run).
         let rootfs_copy = run_dir.join("rootfs.ext4");
         fs::copy(&self.cfg.rootfs, &rootfs_copy)?;
         fs::set_permissions(&rootfs_copy, fs::Permissions::from_mode(0o600))?;
@@ -1600,37 +1373,15 @@ impl Zone3Backend for FirecrackerZone3 {
     }
 }
 
-// ===========================================================================
-// Lume (macOS, Mach-O)
-// ===========================================================================
-
-/// Lume backend configuration. The macOS image is provisioned by the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LumeConfig {
     pub binary: Option<PathBuf>,
-    /// Name of the user-provisioned base VM. Never run directly; cloned per run.
     pub base_image: String,
-    /// Address where the guest agent exposes `lldb-dap` on the host-only network.
     pub dap_addr: SocketAddr,
-    /// Required macOS `pf` anchor name (for example `"com.lyse/zone3-lume"`) whose
-    /// rules block outbound traffic from Lume's vmnet bridge. Upstream `lume run` only
-    /// offers `nat` or `bridged` (never `none` or host-only), so `probe()` checks the
-    /// static `pf` configuration before launch, and `verify_post_launch_isolation()`
-    /// re-verifies the live on-link vmnet bridge after the VM boots and before the
-    /// untrusted sample runs over DAP. Both checks require `pf` enabled (`-s info`),
-    /// the direct anchor FIRST in the main ruleset (`-sr`), canonical block rule(s) in
-    /// `-a <anchor> -sr`, the guest interface not `(skip)` (`-s Interfaces -v`), and
-    /// zero `nat/rdr/binat pass` rules in the root ruleset or any loaded anchor
-    /// (`-s nat`, `-s Anchors`, `-a <path> -s Anchors`, `-a <path> -s nat`). Non-root
-    /// `lyse-daemon` deployments need narrow passwordless `sudoers` rules for those
-    /// read-only `/sbin/pfctl` queries; otherwise Lume fails closed
-    /// (`NetworkNotIsolated`). `bridged` is never used.
     pub pf_anchor: Option<String>,
     pub run_root: PathBuf,
     pub guest_program: String,
-    /// Environment forced on every `lume` invocation to disable telemetry.
     pub telemetry_env: Vec<(String, String)>,
-    /// Arguments appended to every `lume` invocation to disable telemetry.
     pub telemetry_args: Vec<String>,
 }
 
@@ -1660,7 +1411,6 @@ impl LumeConfig {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     }
 
-    /// Validate a macOS `pf` anchor name (no leading `-`, no `..`, safe charset).
     pub fn valid_pf_anchor(anchor: Option<&str>) -> Option<&str> {
         let a = anchor?;
         if a.is_empty() || a.len() > 128 || a.starts_with('-') || a.contains("..") {
@@ -1675,7 +1425,6 @@ impl LumeConfig {
         Some(a)
     }
 
-    /// Reject missing, NAT, or bridged network names for Apple `container` networks.
     pub fn valid_container_network_name(net: Option<&str>) -> Option<&str> {
         let n = net?;
         if !Self::valid_name(n) {
@@ -1692,7 +1441,6 @@ impl LumeConfig {
         Some(n)
     }
 
-    /// `true` when telemetry is explicitly off by both environment and flag.
     pub fn telemetry_off(&self) -> bool {
         self.telemetry_env
             .iter()
@@ -1715,7 +1463,6 @@ impl LumeZone3 {
         &self.cfg
     }
 
-    /// Name of the per-run clone.
     pub fn clone_name(run_id: &str) -> String {
         format!("lyse-z3-{run_id}")
     }
@@ -1734,7 +1481,6 @@ impl LumeZone3 {
             .collect()
     }
 
-    /// Build one `lume` invocation with telemetry forced off and stdio closed.
     pub fn command<S: AsRef<OsStr>>(&self, bin: &Path, args: &[S]) -> Command {
         let mut cmd = Command::new(bin);
         cmd.args(self.args_with_telemetry_off(args))
@@ -1745,7 +1491,6 @@ impl LumeZone3 {
         cmd
     }
 
-    /// Revert steps for one clone: stop it, then delete it.
     pub fn revert_steps(&self, bin: &Path, clone: &str) -> Vec<RevertStep> {
         [vec!["stop", clone], vec!["delete", clone, "--force"]]
             .into_iter()
@@ -1768,13 +1513,10 @@ impl Zone3Backend for LumeZone3 {
     }
 
     fn max_concurrency(&self) -> usize {
-        // Fixed `dap_addr` cannot be shared by concurrent clones.
         1
     }
 
     fn probe(&self) -> Result<Zone3Proof, Zone3Refusal> {
-        // Telemetry and host-side egress firewall isolation are checked first so
-        // misconfiguration is refused on every host.
         if !self.cfg.telemetry_off() {
             return Err(Zone3Refusal::TelemetryNotDisabled);
         }
@@ -1836,10 +1578,7 @@ impl Zone3Backend for LumeZone3 {
         )? {
             return Err(Zone3Error::ToolFailed(1));
         }
-        // From here the clone exists: revert stops and deletes it before removing the run dir.
         vm.prepend_revert(self.revert_steps(&proof.tool, &clone));
-        // `probe()` already verified an active host-side `pf` block anchor covering
-        // the Lume NAT subnet. Always force `--network nat` (never `bridged`).
         let mut shared_arg = shared.into_os_string();
         shared_arg.push(":ro");
         let run_args: Vec<OsString> = vec![
@@ -1868,39 +1607,19 @@ impl Zone3Backend for LumeZone3 {
     }
 }
 
-// ===========================================================================
-// Cold Linux VM (libkrun or Apple container), ELF on macOS or Linux
-// ===========================================================================
-
-/// Cold Linux engine.
 #[derive(Debug, Clone)]
 pub enum ColdEngine {
-    /// A fresh `libkrun` microVM per run through the `lyse-vmm` binary.
     Libkrun {
         libkrun: LibkrunConfig,
         kernel: PathBuf,
         rootfs: PathBuf,
         rootfs_sha256: Sha256,
     },
-    /// Apple `container` (macOS 26+), detected at runtime.
-    ///
-    /// Both `probe()` (pre-launch) and `verify_post_launch_isolation()` (after container
-    /// start, before sample launch over DAP) verify:
-    /// 1. `container network inspect <network>` reports `"mode": "hostOnly"` / `"internal": true`.
-    /// 2. An active macOS `pf` anchor (`pf_anchor`) is enabled, attached directly FIRST in
-    ///    the main ruleset, blocks guest egress on the live on-link bridge interface, and
-    ///    has no `nat/rdr/binat pass` bypass in any loaded anchor (`apple/container#2062`
-    ///    reported raw-IP TCP egress on host-only networks in release 1.2.0 and has not
-    ///    been independently re-tested on pinned 1.7.1, so the host firewall anchor is
-    ///    required in code).
     AppleContainer {
         binary: Option<PathBuf>,
         image: String,
         dap_addr: SocketAddr,
-        /// Explicit internal/host-only network name passed via `--network <name>` and
-        /// verified by `container network inspect <name>` in `probe()`.
         network: Option<String>,
-        /// Required macOS `pf` anchor name verified in `probe()` to block raw-IP egress.
         pf_anchor: Option<String>,
     },
 }
@@ -1942,7 +1661,6 @@ impl ColdLinuxZone3 {
         format!("lyse-z3-{run_id}")
     }
 
-    /// `container run --rm --name <n> --network <net> --mount type=bind,source=<dir>,target=/run/lyse,readonly <image>`.
     pub fn container_run_args(
         image: &str,
         name: &str,
@@ -1978,7 +1696,6 @@ impl Zone3Backend for ColdLinuxZone3 {
     fn max_concurrency(&self) -> usize {
         match self.cfg.engine {
             ColdEngine::Libkrun { .. } => usize::MAX,
-            // Fixed `dap_addr` cannot be shared by concurrent containers.
             ColdEngine::AppleContainer { .. } => 1,
         }
     }
@@ -2184,10 +1901,6 @@ impl Zone3Backend for ColdLinuxZone3 {
     }
 }
 
-// ===========================================================================
-// Tests
-// ===========================================================================
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2196,7 +1909,6 @@ mod tests {
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    /// Short temp dir under `/tmp` (Unix socket paths must stay below 104 bytes on macOS).
     struct TmpDir(PathBuf);
 
     impl TmpDir {
@@ -2333,7 +2045,6 @@ mod tests {
             select_backend(&fc_down, host_macho(), Auto).unwrap_err(),
             Zone3Refusal::NotProvisioned
         );
-        // Explicit requests are honored only for a matching, proven backend.
         assert_eq!(
             select_backend(&all, host_elf(), ColdLinux).unwrap().kind(),
             ColdLinux
@@ -2354,7 +2065,6 @@ mod tests {
             select_backend(&[], host_elf(), Auto).unwrap_err(),
             Zone3Refusal::NotProvisioned
         );
-        // Never a cross-ISA detonation.
         let other = match GuestArch::host().unwrap() {
             GuestArch::X86_64 => GuestArch::Aarch64,
             GuestArch::Aarch64 => GuestArch::X86_64,
@@ -2418,7 +2128,6 @@ mod tests {
             ["delete", "lyse-z3-0123abcd", "--force"].map(OsString::from)
         );
 
-        // Turning telemetry back on makes the backend refuse on every host.
         let mut cfg = LumeConfig::new("macos-base", addr, tmp.0.clone());
         cfg.telemetry_env.clear();
         assert_eq!(
@@ -2487,7 +2196,6 @@ mod tests {
         ));
         assert!(cold.probe().is_err());
         assert!(matches!(cold.launch(&spec), Err(Zone3Error::Refused(_))));
-        // Nothing was created for refused launches.
         assert!(!tmp.0.join("run").exists());
 
         let bad = DetonationSpec {
@@ -2535,7 +2243,6 @@ mod tests {
             .unwrap();
         assert!(!alive.success(), "VM process killed and reaped on drop");
 
-        // Explicit revert is idempotent and continues past a failing step.
         let dir2 = tmp.0.join("run-2");
         fs::create_dir_all(&dir2).unwrap();
         let mut vm = DetonationVm::new(
@@ -2633,7 +2340,6 @@ mod tests {
         assert_eq!(&got, b"ping");
         assert_eq!(srv.join().unwrap(), "CONNECT 4711");
 
-        // Connecting retries until the guest agent listens, then gives up at the timeout.
         let ep = DapEndpoint::Unix(tmp.0.join("absent.sock"));
         let t0 = Instant::now();
         assert!(ep.connect(Duration::from_millis(150)).is_err());
@@ -2658,7 +2364,6 @@ mod tests {
         assert!(s.contains(&"type=bind,source=/r/lyse,target=/run/lyse,readonly".to_string()));
         assert_eq!(s.last().unwrap(), "lyse/z3-linux:1");
 
-        // S6/S7: fixed-TCP backends cap concurrency at 1 and fail closed on network isolation.
         let tmp = TmpDir::new("net-iso");
         let addr: SocketAddr = "127.0.0.1:4711".parse().unwrap();
         let lume = LumeZone3::new(LumeConfig::new("base", addr, tmp.0.clone()));
@@ -2671,7 +2376,6 @@ mod tests {
             Zone3Refusal::NetworkNotIsolated
         );
 
-        // `bridged`, `nat`, `default`, `bridge`, `host` are all rejected for container networks.
         for bad in ["default", "nat", "bridge", "bridged", "bridged-en0", "host"] {
             assert!(
                 LumeConfig::valid_container_network_name(Some(bad)).is_none(),
@@ -2683,13 +2387,9 @@ mod tests {
             Some("lyse-hostonly")
         );
 
-        // `pf_is_enabled`, `pf_ruleset_evaluates_anchor`, `pf_anchor_blocks_egress`,
-        // and `container_network_is_host_only` parsers.
         assert!(!pf_is_enabled("Status: Disabled\n"));
         assert!(pf_is_enabled("Status: Enabled for 0 days 01:02:03\n"));
 
-        // Main ruleset anchor attachment checks: direct anchor MUST appear before
-        // any other anchor (e.g. `com.apple/*`) or `pass ... quick`.
         assert!(!pf_ruleset_evaluates_anchor(
             "anchor \"com.apple/*\" all\n",
             "com.lyse/zone3-lume"
@@ -2710,7 +2410,6 @@ mod tests {
             "anchor \"com.lyse/zone3-lume\"\n",
             "com.lyse/zone3-lume"
         ));
-        // Filtered attachment or preceding `pass quick` are rejected.
         assert!(!pf_ruleset_evaluates_anchor(
             "anchor \"com.lyse/zone3-lume\" on lo0 all\n",
             "com.lyse/zone3-lume"
@@ -2724,8 +2423,6 @@ mod tests {
             "com.lyse/zone3-lume"
         ));
 
-        // Route interface (strictly on-link), interface skip, and recursive NAT pass-bypass checks:
-        // On-link cloning subnet route and ARP-resolved host route pass:
         assert_eq!(
             parse_route_interface(
                 "   route to: 192.168.64.10\ndestination: 192.168.64.0\n       mask: 255.255.255.0\n  interface: bridge100\n      flags: <UP,DONE,CLONING>\n"
@@ -2744,7 +2441,6 @@ mod tests {
             ),
             Some("bridge100".to_string())
         );
-        // Default route, IP gateway, GATEWAY flag, missing fields, and lo0 are all rejected:
         assert_eq!(
             parse_route_interface(
                 "   route to: 192.168.64.10\ndestination: default\n    gateway: 192.168.1.254\n  interface: en0\n      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>\n"
@@ -2791,8 +2487,6 @@ mod tests {
             "nat on en0 from 192.168.64.0/24 to any -> (en0)\n"
         ));
 
-        // Recursive NAT anchor tree walk catches `nat/rdr/binat pass` inside nested anchors
-        // (such as macOS `com.apple/*` / `com.apple.internet-sharing/*`) and fails closed on errors:
         assert_eq!(
             parse_pf_anchors(None, "  com.apple\n  com.lyse\n").unwrap(),
             vec!["com.apple", "com.lyse"]
@@ -2810,7 +2504,6 @@ mod tests {
         );
         assert!(parse_pf_anchors(None, "  ../bad\n").is_none());
 
-        // Clean nested anchor tree passes:
         assert!(verify_pf_nat_tree(
             |a| match a {
                 None =>
@@ -2827,7 +2520,6 @@ mod tests {
                 _ => Some(String::new()),
             },
         ));
-        // Nested `rdr pass` inside `com.apple/internet-sharing` is caught and rejected:
         assert!(!verify_pf_nat_tree(
             |a| match a {
                 None => Some("nat-anchor \"com.apple/*\" all\n".into()),
@@ -2843,7 +2535,6 @@ mod tests {
                 _ => Some(String::new()),
             },
         ));
-        // Failing `pfctl` query on any child anchor fails closed:
         assert!(!verify_pf_nat_tree(
             |a| match a {
                 None => Some(String::new()),
@@ -2855,7 +2546,6 @@ mod tests {
                 _ => Some(String::new()),
             },
         ));
-        // Exceeding max recursion depth fails closed:
         assert!(!verify_pf_nat_tree(
             |_| Some(String::new()),
             |a| match a {
@@ -2864,7 +2554,6 @@ mod tests {
             },
         ));
 
-        // Anchor egress-blocking ruleset checks (strict allow-list):
         let dap: SocketAddr = "192.168.64.10:4711".parse().unwrap();
         let br = Some("bridge100");
         assert!(!pf_anchor_blocks_egress("", dap, br));
@@ -2873,13 +2562,11 @@ mod tests {
             dap,
             br
         ));
-        // `pass quick` ahead of block is rejected.
         assert!(!pf_anchor_blocks_egress(
             "pass in quick on bridge100 all\nblock drop in quick on bridge100 all\n",
             dap,
             br
         ));
-        // Negated interface, wrong interface, and all narrowing predicates are rejected.
         for bad_rule in [
             "block drop in quick on ! bridge100 all\n",
             "block drop in quick on lo0 all\n",
@@ -2911,7 +2598,6 @@ mod tests {
             dap,
             br
         ));
-        // Canonical allow-list rules (both pf.conf syntax and `pfctl -sr` normalized output):
         assert!(pf_anchor_blocks_egress(
             "block drop in quick on bridge100 all\npass out quick on bridge100 proto tcp to 192.168.64.10 port 4711 keep state\n",
             dap,
@@ -2927,13 +2613,11 @@ mod tests {
             dap,
             br
         ));
-        // Multiple canonical block rules cover dynamic vmnet bridge numbering (bridge100/bridge101):
         assert!(pf_anchor_blocks_egress(
             "block drop in quick on bridge100 all\nblock drop in quick on bridge101 all\npass out quick on bridge101 proto tcp to 192.168.64.10 port 4711 keep state\n",
             dap,
             Some("bridge101")
         ));
-        // A `block` rule placed after a `pass` rule is rejected:
         assert!(!pf_anchor_blocks_egress(
             "block drop in quick on bridge100 all\npass out quick on bridge100 proto tcp to 192.168.64.10 port 4711 keep state\nblock drop in quick on bridge101 all\n",
             dap,

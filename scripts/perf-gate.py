@@ -47,12 +47,11 @@ REPO = Path(__file__).resolve().parent.parent
 QUERIES = REPO / "tests" / "perf" / "queries.sql"
 HOSTS = REPO / "tests" / "perf" / "hosts.toml"
 
-# Fixture contract, mirrored from the header of tests/perf/queries.sql.
 SLICE_SHA256 = "48e9ed03e050e36cf2838c94b2febacffa95c016c2a285d7c53d1ba5fe4e79ca"
 FN_BASE, FN_STRIDE, FN_COUNT = 0x100004000, 0x80, 20000
 STR_BASE, STR_STRIDE, STR_COUNT = 0x100800000, 0x40, 50000
 IMP_BASE, STUB_BASE, IMP_COUNT = 0x100900000, 0x100700000, 2000
-PROBE_FN = FN_BASE + FN_STRIDE * 1232  # 0x10002A800
+PROBE_FN = FN_BASE + FN_STRIDE * 1232
 
 REFERENCE_DDL = """
 CREATE TABLE meta(key TEXT PRIMARY KEY, value) WITHOUT ROWID;
@@ -131,9 +130,6 @@ def parse_queries(path: Path) -> list[Query]:
     return queries
 
 
-# ---------------------------------------------------------------------------
-# Synthetic snapshot (plan subcommand)
-# ---------------------------------------------------------------------------
 
 
 def handle(kind: str, loc: int, seed: str) -> str:
@@ -170,7 +166,6 @@ def build_reference(dirpath: Path) -> tuple[Path, Path]:
         for k in range(8):
             target = rng.choice(fns) if rng.random() < 0.8 else rng.choice(stubs)
             calls.append((va, va + 4 * (k + 1), target, "call"))
-    # Make the probe function a popular callee.
     calls += [(rng.choice(fns), 0, PROBE_FN, "call") for _ in range(40)]
     db.executemany("INSERT INTO call VALUES (?,?,?,?)", calls)
     strs = [STR_BASE + STR_STRIDE * i for i in range(STR_COUNT)]
@@ -223,9 +218,6 @@ def plan_problems(con: sqlite3.Connection, q: Query) -> tuple[list[str], list[st
     detail = [r[3] for r in rows]
     problems = []
     for d in detail:
-        # "SCAN t" or "SCAN t AS a" is a full table scan. "SCAN t USING INDEX"
-        # walks an index in order; with LIMIT this is what ORDER BY needs.
-        # "SCAN up" (a CTE) and "SCAN CONSTANT ROW" are fine.
         m = re.match(r"^SCAN (\S+)(?: AS \S+)?$", d)
         if m and m.group(1) not in ("up", "CONSTANT"):
             problems.append(f"full table scan: {d}")
@@ -280,9 +272,6 @@ def cmd_plan(args) -> int:
     return 1 if failures else 0
 
 
-# ---------------------------------------------------------------------------
-# Host matching
-# ---------------------------------------------------------------------------
 
 
 def current_cpu() -> str:
@@ -316,9 +305,6 @@ def match_host(hosts: dict) -> dict | None:
     return None
 
 
-# ---------------------------------------------------------------------------
-# gate subcommand
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -336,7 +322,6 @@ def read_commands(lyse: str, ws: str, queries: list[Query]) -> list[Bench]:
         Bench("view --asm", base + ["view", f"0x{PROBE_FN:x}", "--asm"]),
         Bench("mem", base + ["mem", f"0x{PROBE_FN:x}", "64"]),
         Bench("status", base + ["status"]),
-        # Wave 1: `lyse run` returns exit code 4 without the daemon (3.9).
         Bench("run (unsupported)", base + ["run", "noop"], expect_exit=4),
     ]
     return benches

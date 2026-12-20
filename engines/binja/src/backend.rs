@@ -1,66 +1,36 @@
-//! Engine backends. A backend opens one sample read-only and hands raw,
-//! untrusted engine output to [`crate::translate`].
-//!
-//! Everything in this module that holds text ([`RawFacts`], [`RawToken`]) is
-//! hostile target-derived data. It never leaves the process: the only consumer
-//! is the closed translator, and [`BackendError`] carries no text.
-//!
-//! - [`UnavailableBackend`] is the default build. It answers every call with
-//!   [`BackendError::SdkNotBuilt`], so `w-binja` speaks the full protocol on
-//!   any host without a Binary Ninja installation.
-//! - `BinjaBackend` (feature `binja-sdk`) drives the user's Binary Ninja
-//!   through the `binaryninja` crate at `stable/6.0.10905`. It is a read-only
-//!   producer of facts (NG-3).
-
 use lyse_proto::caps::TargetFormatIsa;
 use lyse_proto::wire::{SegKind, XrefKind};
 
-/// Why a backend call failed. Closed and text-free (INV-RED-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendError {
-    /// This build has no live engine (the `binja-sdk` feature is off).
     SdkNotBuilt,
-    /// The core could not be initialized (missing install or license).
     InitFailed,
-    /// The sample or database could not be staged or opened.
     OpenFailed,
-    /// No function starts at the requested address.
     NotFound,
-    /// The engine reported a failure for this function.
     EngineFailed,
 }
 
-/// Segment as reported by the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawSegment {
     pub start: u64,
     pub end: u64,
-    /// Bit 0 = R, bit 1 = W, bit 2 = X.
     pub perms: u8,
     pub kind: SegKind,
-    /// File offset of `start`, when the segment is file-backed.
     pub file_off: Option<u64>,
     pub file_size: u64,
 }
 
-/// Function as reported by the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawFunction {
     pub start: u64,
     pub end: u64,
-    /// Basic blocks as `[start, end)` ranges.
     pub blocks: Vec<(u64, u64)>,
-    /// The engine marked this a library function.
     pub is_lib: bool,
-    /// Engine name. Untrusted target text.
     pub name: Option<String>,
-    /// Function bytes `[start, end)`, capped by the backend.
     pub bytes: Vec<u8>,
-    /// WARP function GUID, when the backend computed one.
     pub warp_guid: Option<[u8; 16]>,
 }
 
-/// A string the engine found. `bytes` is untrusted target data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawString {
     pub va: u64,
@@ -68,7 +38,6 @@ pub struct RawString {
     pub file_off: Option<u64>,
 }
 
-/// A name the engine knows at an address. `name` is untrusted target text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawName {
     pub va: u64,
@@ -82,7 +51,6 @@ pub struct RawXref {
     pub kind: XrefKind,
 }
 
-/// Whole-view facts for T0+T1 and for symbol resolution in T3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawFacts {
     pub format: TargetFormatIsa,
@@ -90,7 +58,6 @@ pub struct RawFacts {
     pub functions: Vec<RawFunction>,
     pub names: Vec<RawName>,
     pub strings: Vec<RawString>,
-    /// Imported names. Untrusted target text.
     pub imports: Vec<RawName>,
     pub xrefs: Vec<RawXref>,
 }
@@ -109,16 +76,10 @@ impl RawFacts {
     }
 }
 
-/// Backend-neutral mirror of the `binaryninja::disassembly::
-/// InstructionTextTokenKind` variants the translator understands. Payloads
-/// are the engine's numbers; the token's display text lives in
-/// [`RawToken::text`] and is untrusted.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RawTokenKind {
-    /// Generic syntax text: spaces, parentheses, separators.
     Text,
     Keyword,
-    /// Operators such as `+`, `=`, `->`.
     Operation,
     Brace,
     Integer {
@@ -133,7 +94,6 @@ pub enum RawTokenKind {
     },
     FloatingPoint,
     CharacterConstant,
-    /// A string literal whose bytes live at `value`.
     String {
         value: u64,
     },
@@ -181,13 +141,9 @@ pub enum RawTokenKind {
     Instruction,
     Indentation,
     NewLine,
-    /// Everything the translator drops: comments, annotations, tags, hex
-    /// dumps, opcodes, address displays, collapse indicators, namespaces,
-    /// possible-value annotations, and any kind added later.
     Dropped,
 }
 
-/// One engine token. `text` is untrusted target text.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawToken {
     pub kind: RawTokenKind,
@@ -203,22 +159,17 @@ impl RawToken {
     }
 }
 
-/// "Pseudo C" output for one function, one `Vec` per display line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawPseudocode {
     pub entry_va: u64,
     pub lines: Vec<Vec<RawToken>>,
 }
 
-/// A read-only engine session over one sample.
 pub trait Backend {
-    /// Whole-view facts. Called once per session; the service caches it.
     fn facts(&mut self) -> Result<RawFacts, BackendError>;
-    /// "Pseudo C" for the function that starts at `entry_va`.
     fn decompile(&mut self, entry_va: u64) -> Result<RawPseudocode, BackendError>;
 }
 
-/// The default backend when the `binja-sdk` feature is off.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UnavailableBackend;
 
@@ -232,11 +183,8 @@ impl Backend for UnavailableBackend {
     }
 }
 
-/// Most bytes read per function for the `range-v1` content hash.
 pub const MAX_FN_BYTES: usize = 1 << 20;
-/// Most bytes read per string.
 pub const MAX_STRING_BYTES: usize = 1 << 16;
-/// Most "Pseudo C" lines read per function.
 pub const MAX_LINES: usize = 1 << 16;
 
 #[cfg(feature = "binja-sdk")]
@@ -244,20 +192,6 @@ pub use live::{BinjaBackend, BinjaConfig};
 
 #[cfg(feature = "binja-sdk")]
 mod live {
-    //! Live Binary Ninja backend over the `binaryninja` crate.
-    //!
-    //! Read-only by construction (NG-3):
-    //!
-    //! - The input (a raw sample or an existing `.bndb`) is copied into a
-    //!   private `0700` scratch directory, and the core loads the copy. The
-    //!   directory is deleted on drop.
-    //! - This module never saves, never creates a database, and never calls a
-    //!   view or function mutator. The unit test
-    //!   `backend_source_has_no_view_writes` enforces this.
-    //! - Analysis runs in memory only (`update_analysis_and_wait`), and the
-    //!   file metadata is closed without saving on drop.
-    //! - User plugins and repository plugins are not loaded, so no third-party
-    //!   code runs in the worker or prints to stdout (INV-RED-5).
 
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -279,14 +213,10 @@ mod live {
         RawName, RawPseudocode, RawSegment, RawString, RawToken, RawTokenKind, RawXref,
     };
 
-    /// How to open the user's sample.
     #[derive(Debug, Clone)]
     pub struct BinjaConfig {
-        /// The raw sample.
         pub sample: PathBuf,
-        /// An existing `.bndb` to read instead of re-analysing `sample`.
         pub bndb: Option<PathBuf>,
-        /// Parent of the private scratch directory.
         pub scratch_root: PathBuf,
     }
 
@@ -319,8 +249,6 @@ mod live {
     }
 
     pub struct BinjaBackend {
-        // Field order matters: the view closes before the session shuts the
-        // core down, and both before the scratch directory is removed.
         view: Ref<BinaryView>,
         _session: Session,
         _scratch: Scratch,
@@ -328,7 +256,6 @@ mod live {
 
     impl Drop for BinjaBackend {
         fn drop(&mut self) {
-            // Close without saving.
             self.view.file().close();
         }
     }
@@ -347,7 +274,6 @@ mod live {
             let staged = scratch.0.join(name);
             fs::copy(input, &staged).map_err(|_| BackendError::OpenFailed)?;
             let view = session.load(&staged).ok_or(BackendError::OpenFailed)?;
-            // In-memory analysis only; nothing is persisted.
             view.update_analysis_and_wait();
             Ok(Self {
                 view,
@@ -601,9 +527,6 @@ mod tests {
         assert_eq!(b.decompile(0x1000), Err(BackendError::SdkNotBuilt));
     }
 
-    /// NG-3: the live backend must never call a Binary Ninja API that writes
-    /// a database, the view, or analysis metadata. This scans the source of
-    /// this module, feature on or off.
     #[test]
     fn backend_source_has_no_view_writes() {
         let src = include_str!("backend.rs");

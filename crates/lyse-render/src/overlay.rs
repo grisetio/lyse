@@ -1,9 +1,3 @@
-//! Display-only view of winning claims (§4.4, INV-CLM-1, INV-CLM-3).
-//!
-//! The overlay stores claim *values* only. It has no field for a tier, a
-//! revision, or a check result, so nothing it holds can print a tier label.
-//! Every value is re-validated against its INV-CLM-1 grammar on insertion.
-
 use core::fmt;
 use std::collections::BTreeMap;
 
@@ -14,33 +8,22 @@ use lyse_proto::claim::{
 
 use crate::contains_tier_word;
 
-/// Subject of a claim as seen by the renderer (selected by `(slice_sha256, va)`, §4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClaimSubject {
-    /// A function, by `entry_va`.
     Function(u64),
-    /// A data item, by virtual address.
     Data(u64),
-    /// A type in the `facts.db` `type` table, by type ID.
     Type(u32),
 }
 
-/// C data model used to lay out `type` claims for `FieldRef` lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DataModel {
-    /// ELF and Mach-O on x86-64 and ARM64: `long` is 8 bytes.
     #[default]
     Lp64,
-    /// PE on x86-64: `long` is 4 bytes.
     Llp64,
-    /// 32-bit targets (i386 ELF and PE, Arm32, RV32, MIPS o32): `int`, `long`, and
-    /// pointers are 4 bytes.
     Ilp32,
 }
 
 impl DataModel {
-    /// Data model recorded in an attestation's `target_arch_abi` (§7.1), so both
-    /// enums stay variant-for-variant in sync.
     pub const fn from_attest(m: lyse_proto::attest::DataModel) -> Self {
         match m {
             lyse_proto::attest::DataModel::Lp64 => Self::Lp64,
@@ -49,10 +32,6 @@ impl DataModel {
         }
     }
 
-    /// Data model of a workspace target format. 32-bit rows (`elf-x86`, `pe-x86`,
-    /// `elf-arm32`, `elf-riscv32`, `elf-mips`) are ILP32, `pe-x86_64` is LLP64, and
-    /// every other row is LP64. `elf-mips` covers both widths; it maps to the o32
-    /// ABI, so MIPS64 n64 layouts are laid out as ILP32.
     pub const fn for_target(f: lyse_proto::caps::TargetFormatIsa) -> Self {
         use lyse_proto::caps::TargetFormatIsa as F;
         match f {
@@ -70,7 +49,6 @@ impl DataModel {
         }
     }
 
-    /// Size of `long` in bytes.
     pub const fn long_bytes(self) -> u64 {
         match self {
             Self::Lp64 => 8,
@@ -78,7 +56,6 @@ impl DataModel {
         }
     }
 
-    /// Size of a data pointer, `size_t`, and `intptr_t` in bytes.
     pub const fn pointer_bytes(self) -> u64 {
         match self {
             Self::Lp64 | Self::Llp64 => 8,
@@ -87,12 +64,9 @@ impl DataModel {
     }
 }
 
-/// Errors when inserting into a [`ClaimsOverlay`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayError {
-    /// The value failed its INV-CLM-1 grammar.
     Invalid(ClaimValidationError),
-    /// Candidates passed to [`ClaimsOverlay::apply_candidates`] mixed claim kinds.
     MixedKinds,
 }
 
@@ -113,28 +87,20 @@ impl From<ClaimValidationError> for OverlayError {
     }
 }
 
-/// Result of applying a winning claim to the overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyOutcome {
-    /// The value is now displayed in rendered files.
     Applied,
-    /// The kind is not shown in `fn/` or `idx/` for this subject (for example
-    /// `const` and `impl`, which the CLI shows through `lyse view claim@<id>`).
     NotRendered,
-    /// The value spells a tier word, so the host default stays in place (INV-CLM-3).
     MaskedTierWord,
-    /// No non-retracted candidate exists.
     NoWinner,
 }
 
-/// Field layout of a `type` claim: type name plus `offset -> field name`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TypeLayout {
     pub(crate) name: String,
     pub(crate) fields: BTreeMap<u32, String>,
 }
 
-/// Winning, grammar-validated claim values keyed by subject.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClaimsOverlay {
     data_model: DataModel,
@@ -157,8 +123,6 @@ impl ClaimsOverlay {
         self.data_model
     }
 
-    /// Resolve precedence over all revisions of one subject (§4.4, INV-CLM-2)
-    /// and apply the winner. The tier is used for ranking only and is dropped.
     pub fn apply_candidates(
         &mut self,
         subject: ClaimSubject,
@@ -176,7 +140,6 @@ impl ClaimsOverlay {
         }
     }
 
-    /// Apply an already-selected winning value for `subject`.
     pub fn set_winner(
         &mut self,
         subject: ClaimSubject,
@@ -217,14 +180,12 @@ impl ClaimsOverlay {
                 Ok(ApplyOutcome::Applied)
             }
             (_, v) => {
-                // Still enforce the grammar so callers cannot smuggle invalid values.
                 v.validate()?;
                 Ok(ApplyOutcome::NotRendered)
             }
         }
     }
 
-    /// Remove every displayed value for `subject` (for example after a retraction).
     pub fn clear(&mut self, subject: ClaimSubject) {
         match subject {
             ClaimSubject::Function(va) => {
@@ -268,7 +229,6 @@ impl ClaimsOverlay {
             .map(String::as_str)
     }
 
-    /// Display name of a function: winning `name` claim, else `sub_<va_hex>`.
     pub fn display_fn_name(&self, va: u64) -> String {
         match self.fn_name(va) {
             Some(n) => n.to_string(),
@@ -276,7 +236,6 @@ impl ClaimsOverlay {
         }
     }
 
-    /// Display name of a data item: winning `name` claim, else `dat_<va_hex>`.
     pub fn display_data_name(&self, va: u64) -> String {
         match self.data_name(va) {
             Some(n) => n.to_string(),
@@ -284,8 +243,6 @@ impl ClaimsOverlay {
         }
     }
 
-    /// Prototype for the function header: the winning `sig` with the winning
-    /// `name` substituted into its name slot, so the header agrees with call sites.
     pub(crate) fn display_sig(&self, va: u64) -> Option<String> {
         let sig = self.fn_sig(va)?;
         Some(match self.fn_name(va) {
@@ -303,9 +260,6 @@ fn insert_masked<K: Ord>(map: &mut BTreeMap<K, String>, key: K, value: &str) -> 
     ApplyOutcome::Applied
 }
 
-/// Replace the function name of a validated `sig` (the identifier right before
-/// the first `(`) with `name`. The sig grammar has no function-pointer
-/// declarators, so that identifier is always the function name.
 fn substitute_sig_name(sig: &str, name: &str) -> String {
     let Some(paren) = sig.find('(') else {
         return sig.to_string();
@@ -317,10 +271,6 @@ fn substitute_sig_name(sig: &str, name: &str) -> String {
     format!("{}{}{}", &head[..ident_start], name, &sig[paren..])
 }
 
-// ---------------------------------------------------------------------------
-// Layout of validated `type` declarations for FieldRef lookup.
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok<'a> {
     Ident(&'a str),
@@ -328,8 +278,6 @@ enum Tok<'a> {
     Punct(u8),
 }
 
-/// Lex a string that already passed `validate_type`. Returns `None` on any
-/// surprise, which leaves the type unrendered rather than guessing.
 fn lex(decl: &str) -> Option<Vec<Tok<'_>>> {
     let b = decl.as_bytes();
     let mut out = Vec::new();
@@ -356,7 +304,6 @@ fn lex(decl: &str) -> Option<Vec<Tok<'_>>> {
             };
             out.push(Tok::Int(v));
         } else if c == b'.' {
-            // `...` cannot occur in a type declaration.
             return None;
         } else {
             out.push(Tok::Punct(c));
@@ -366,7 +313,6 @@ fn lex(decl: &str) -> Option<Vec<Tok<'_>>> {
     Some(out)
 }
 
-/// Size and alignment of a non-pointer base type, or `None` when unknown.
 fn base_size(words: &[&str], model: DataModel) -> Option<u64> {
     let words: Vec<&str> = words
         .iter()
@@ -416,9 +362,7 @@ fn base_size(words: &[&str], model: DataModel) -> Option<u64> {
     }
 }
 
-/// Lay out one member. Returns `(name, size, align)`; size is `None` when unknown.
 fn member<'a>(toks: &[Tok<'a>], model: DataModel) -> Option<(&'a str, Option<(u64, u64)>)> {
-    // Name: last identifier before the first `[` or `:`.
     let end = toks
         .iter()
         .position(|t| matches!(t, Tok::Punct(b'[' | b':')))
@@ -434,7 +378,6 @@ fn member<'a>(toks: &[Tok<'a>], model: DataModel) -> Option<(&'a str, Option<(u6
     let ty = &toks[..name_pos];
     let tail = &toks[name_pos + 1..];
     if tail.iter().any(|t| matches!(t, Tok::Punct(b':'))) {
-        // Bitfields depend on ABI packing rules; stop the layout here.
         return Some((name, None));
     }
     let pointers = ty.iter().filter(|t| matches!(t, Tok::Punct(b'*'))).count();
@@ -470,9 +413,6 @@ fn member<'a>(toks: &[Tok<'a>], model: DataModel) -> Option<(&'a str, Option<(u6
     }
 }
 
-/// Compute the type name and the start offset of each member, in declaration
-/// order, for a validated `struct`, `union`, or `enum` declaration. Members
-/// after the first one with an unknown size get no offset.
 pub(crate) fn layout_type(decl: &str, model: DataModel) -> Option<TypeLayout> {
     let toks = lex(decl)?;
     let (kw, name) = match (toks.first()?, toks.get(1)?) {
@@ -503,9 +443,6 @@ pub(crate) fn layout_type(decl: &str, model: DataModel) -> Option<TypeLayout> {
         let Some((size, align)) = sized else {
             break;
         };
-        // ILP32 ABIs disagree on the alignment of 8-byte scalars inside a struct
-        // (i386 System V uses 4; MSVC x86, Arm EABI, RV32, and MIPS o32 use 8). Stop
-        // the layout where that choice would move the member rather than guess.
         if !is_union && model == DataModel::Ilp32 && align > 4 && !cursor.is_multiple_of(align) {
             break;
         }

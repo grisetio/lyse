@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Zone 2A `w-native` worker engine and `lyse_proto::wire` stdio loop (`INV-RED-1`, `INV-RED-5`).
-
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -18,25 +16,18 @@ use crate::slice::{is_zip_container, scan_slices};
 use crate::t0::{T0Output, index_t0};
 use crate::t1::analyze_t1;
 
-/// Maximum incoming `WorkerRequest` payload accepted by `w-native` (1 MiB).
 pub const MAX_REQUEST_LEN: usize = 1024 * 1024;
 
 struct CachedSlice {
     bytes: Arc<[u8]>,
     t0: T0Output,
-    /// `None` for a slice without a native disassembler (RISC-V, MIPS).
     analysis: Option<Analysis>,
 }
 
-/// Stateful Zone 2A native binary worker serving `SliceScan`, `AnalyzeT0T1`, and `MechCheck`.
 pub struct NativeWorker {
-    /// Immutable sample buffers keyed by full-buffer SHA-256.
     samples_by_hash: HashMap<[u8; 32], Arc<[u8]>>,
-    /// Insertion-ordered list of loaded sample buffers (for container slice extraction).
     samples: Vec<Arc<[u8]>>,
-    /// FLIRT signature bank for T1 library identification.
     flirt: FlirtBank,
-    /// Cached T0+T1 analyses keyed by `SliceSha256` for fast `MechCheck` queries.
     cache: HashMap<[u8; 32], CachedSlice>,
 }
 
@@ -47,7 +38,6 @@ impl Default for NativeWorker {
 }
 
 impl NativeWorker {
-    /// Create a worker with the given FLIRT bank.
     pub fn new(flirt: FlirtBank) -> Self {
         Self {
             samples_by_hash: HashMap::new(),
@@ -57,7 +47,6 @@ impl NativeWorker {
         }
     }
 
-    /// Register an immutable sample buffer (read-only bytes) and return its SHA-256.
     pub fn add_sample_bytes(&mut self, bytes: Vec<u8>) -> BinarySha256 {
         let hash = BinarySha256::digest(&bytes);
         let arc: Arc<[u8]> = Arc::from(bytes);
@@ -67,7 +56,6 @@ impl NativeWorker {
         hash
     }
 
-    /// Handle a single [`WorkerRequest`] and produce a closed [`WorkerResponse`].
     pub fn handle(&mut self, req: &WorkerRequest) -> WorkerResponse {
         match req {
             WorkerRequest::SliceScan {
@@ -117,8 +105,6 @@ impl NativeWorker {
                 sample.len() as u64,
             ));
         }
-        // APK/IPA hint: ZIP containers are not native slices; the host follows up with
-        // `InspectApk` / `InspectIpa` instead of failing with `E_UNSUPPORTED`.
         if is_zip_container(sample) {
             return WorkerResponse::ZipContainerDetected;
         }
@@ -134,7 +120,6 @@ impl NativeWorker {
         slice_offset: u64,
         slice_len: u64,
     ) -> Result<Arc<[u8]>, TypedError> {
-        // Case 1: The extracted slice file itself was loaded directly (`samples/<slice_sha256>`).
         if let Some(direct) = self.samples_by_hash.get(slice_sha256.as_bytes()) {
             if direct.len() as u64 != slice_len {
                 return Err(TypedError::new(
@@ -145,7 +130,6 @@ impl NativeWorker {
             return Ok(Arc::clone(direct));
         }
 
-        // Case 2: Extract `[slice_offset..slice_offset + slice_len]` from a loaded container sample.
         let start = usize::try_from(slice_offset)
             .map_err(|_| TypedError::new(ErrorCode::InvalidRequest, 1))?;
         let len = usize::try_from(slice_len)
@@ -178,7 +162,6 @@ impl NativeWorker {
         if let Some(direct) = self.samples_by_hash.get(slice_sha256.as_bytes()) {
             return Some((Arc::clone(direct), 0));
         }
-        // Check universal Mach-O fat containers for a matching slice.
         for sample in &self.samples {
             if let Ok(scan) = scan_slices(sample) {
                 for s in scan.slices {
@@ -268,7 +251,6 @@ impl NativeWorker {
     }
 }
 
-/// Encode a response frame safely; fall back to a closed `E_INTERNAL` frame if caps fail.
 pub fn encode_response_safe(resp: &WorkerResponse) -> Vec<u8> {
     resp.encode_frame().unwrap_or_else(|_| {
         WorkerResponse::Error(TypedError::new(ErrorCode::Internal, 0))
@@ -315,8 +297,6 @@ fn read_request_frame<R: Read>(r: &mut R) -> io::Result<Option<IncomingFrame>> {
     ))
 }
 
-/// Serve `WorkerRequest` frames from `input` until clean EOF, writing closed `WorkerResponse`
-/// frames to `output`.
 pub fn serve<R: Read, W: Write>(
     worker: &mut NativeWorker,
     mut input: R,

@@ -17,7 +17,5 @@ path = "src/lib.rs"
 name = "w-smt"
 path = "src/main.rs"
 
-# Strictly std + lyse-proto only (INV-LIC-6, docs/SOTA-STACK.md line 60).
-# Never add the `z3` FFI crate or any `gh-release` feature.
 [dependencies]
 lyse-proto = { path = "../../crates/lyse-proto" }

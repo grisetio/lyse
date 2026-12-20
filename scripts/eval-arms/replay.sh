@@ -1,19 +1,9 @@
 #!/usr/bin/env bash
-# Eval arm stand-in for `lyse-bench eval --driver replay` only: emits the
-# manifest of the arm named by $LYSE_EVAL_ARM (lyse, lyse-shim, zword-cli,
-# zword-mcp, ghidra-mcp, plain-cli) from the real prompt templates, with the
-# same tool mode, allowlist and single-core environment, but starts no backend.
-# The recorded stream in tests/eval/replay stands in for the agent, so CI
-# replays every arm with no daemon, Ghidra, zword or model. A live driver must
-# use the arm's own script; this one writes an empty MCP config on purpose.
-# Usage: replay.sh setup|teardown. Contract: scripts/eval-arms/README.md.
 set -euo pipefail
 
 ARM="${LYSE_EVAL_ARM:-}"
-# shellcheck source-path=SCRIPTDIR source=lib/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
-# Fixed toolbox so the replayed plain-cli prompt does not depend on the host.
 REPLAY_TOOLBOX='objdump readelf nm strings python3 xxd hexdump c++filt'
 
 setup() {

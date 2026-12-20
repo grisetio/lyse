@@ -1,12 +1,12 @@
 # macOS `libkrun` + External Kernel + Ad-hoc `codesign` + Seatbelt Kill-Gate Spike
 
-This directory proves the Step 1 and Step 2 kill gates from `docs/ARCHITECTURE.md` (§2.3 `INV-LIC-4`, §5.4 `INV-VMM-1`/`2`/`3`, §5.5 `INV-2A-2`/`3`, §8.3 component 5, and §9.5) on Apple Silicon macOS.
+This directory proves the macOS microVM kill gates from `docs/ARCHITECTURE.md` (§2.3 `INV-LIC-4`, §5.4 `INV-VMM-1`/`2`/`3`, §5.5 `INV-2A-2`/`3`, §8.3 component 5, and §9.5) on Apple Silicon macOS.
 
 ## Host Environment
 
 - Host OS: macOS 27.2.1 (`Darwin 27.2.0`, `RELEASE_ARM64_T6041`), `kern.hv_support = 1`
 - Nix: 2.35.3, pinned `nixpkgs` rev `31ecbaca1bdefa45dffc409f0250bd8039ea0010` (`rustc 1.99.0`)
-- Remote `aarch64-linux` Nix builder: `ssh-ng://nix-ssh@oracle.tail5d2fd9.ts.net`
+- Remote `aarch64-linux` Nix builder: `ssh-ng://nix-ssh@<linux-builder-host>`
 - `libkrun`: `1.19.8` built from `https://github.com/containers/libkrun/archive/refs/tags/v1.19.8.tar.gz` via `nix/libkrun.nix`
 - Guest Linux kernel: `6.18.59` minimal `allnoconfig` + explicit fragment via `nix/kernel.nix` (6.5 MiB uncompressed `Image`)
 
@@ -100,7 +100,7 @@ Recommendation: **Use a thin hand-written `extern "C"` FFI module inside `lyse-v
 | Header version alignment | `krun-sys` in the 1.19.8 repo is still labeled `1.11.1` and wraps `include/libkrun.h` through `bindgen` | Declares the exact 1.19.8 symbols `lyse-vmm` uses, checked against `include/libkrun.h` |
 | Safety ergonomics | Raw `unsafe extern "C"` generated bindings; still requires a safe wrapper | Same safe wrapper, with ~60 lines of explicit declarations |
 
-### Verified `libkrun` 1.19.8 C API Reference for Wave B `lyse-vmm`
+### Verified `libkrun` 1.19.8 C API Reference for `lyse-vmm`
 
 All signatures below are verified directly against `include/libkrun.h` and `src/libkrun/src/lib.rs` in `containers/libkrun` tag `v1.19.8`. Every function returns `0` (or a non-negative ID/FD) on success and a negative `errno` (`-EINVAL`, `-ENOENT`, `-EEXIST`, `-ENODEV`, etc.) on failure.
 
@@ -137,7 +137,7 @@ All signatures below are verified directly against `include/libkrun.h` and `src/
 #define KRUN_SYNC_RELAXED 1
 #define KRUN_SYNC_FULL    2
 
-/* TSI feature flags for krun_add_vsock() — ALWAYS pass 0 in lyse */
+/* TSI feature flags for krun_add_vsock(): ALWAYS pass 0 in lyse */
 #define KRUN_TSI_HIJACK_INET (1u << 0)
 #define KRUN_TSI_HIJACK_UNIX (1u << 1)
 
@@ -202,7 +202,7 @@ int32_t krun_add_serial_console_default(uint32_t ctx_id, int input_fd, int outpu
 int32_t krun_add_virtio_console_default(uint32_t ctx_id, int input_fd, int output_fd, int err_fd);
 ```
 
-#### Behavioral Notes for Wave B `lyse-vmm`
+#### Behavioral Notes for `lyse-vmm`
 
 1. **Mandatory TSI disable call order:** Without `krun_disable_implicit_vsock(ctx)`, `libkrun` defaults to `VsockConfig::Implicit` and enables `TsiFlags::HIJACK_INET` whenever no `virtio-net` device is configured. `lyse-vmm` must call, in order:
    1. `krun_disable_implicit_vsock(ctx)`

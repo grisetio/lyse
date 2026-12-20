@@ -1,5 +1,3 @@
-//! x86-64 and 32-bit x86 semantics for jump-table recovery.
-
 use iced_x86::{
     ConditionCode, Decoder as IcedDecoder, DecoderOptions, Instruction, InstructionInfoFactory,
     Mnemonic, OpAccess, OpKind, Register,
@@ -8,8 +6,6 @@ use iced_x86::{
 use super::{CodeFn, Cond, Machine, Plan, Val, step_maybe_conditional};
 use crate::{DecodedInsn, FlowKind, Isa};
 
-/// Registers clobbered by a call: rax, rcx, rdx, rsi, rdi, r8..r11 (System V; a superset of the
-/// Windows x64 and 32-bit conventions).
 const CALL_CLOBBERS: u32 = 0b0000_1111_1100_0111;
 
 pub(super) struct Lifter<'c> {
@@ -65,13 +61,11 @@ impl Lifter<'_> {
         (!ins.is_invalid()).then_some(ins)
     }
 
-    /// Full-register index (0 = rax .. 15 = r15) and access size of a general register.
     fn gpr(r: Register) -> Option<(usize, usize)> {
         if !r.is_gpr() {
             return None;
         }
         let full = r.full_register();
-        // AH, CH, DH, BH are bits 15:8 of their full register.
         let high8 = matches!(r, Register::AH | Register::CH | Register::DH | Register::BH);
         Some((full.number(), if high8 { 0 } else { r.size() }))
     }
@@ -102,7 +96,6 @@ impl Lifter<'_> {
                 m.set(i, v);
             }
             4 => m.set(i, v),
-            // Partial writes merge with the old value.
             _ => m.clobber(i),
         }
     }
@@ -169,7 +162,6 @@ impl Lifter<'_> {
                 self.write_reg(m, dst, v);
             }
             (Mnemonic::Movzx, Some(dst)) => {
-                // Byte and word sources read as zero-extended values.
                 let v = self.operand(m, ins, 1);
                 self.write_reg(m, dst, v);
             }
@@ -208,7 +200,6 @@ impl Lifter<'_> {
                     None => m.fresh(),
                 };
                 self.write_reg(m, dst, v);
-                // `sub` sets the carry flag exactly like `cmp`.
                 m.cmp(a, b);
             }
             (Mnemonic::Cmp, _) => {
@@ -277,7 +268,6 @@ impl Lifter<'_> {
         }
     }
 
-    /// Clobber every general register the instruction writes; drop the flags it modifies.
     fn clobber_writes(&mut self, m: &mut Machine<'_>, ins: &Instruction) {
         let info = self.info.info(ins);
         for used in info.used_registers() {
@@ -297,8 +287,6 @@ impl Lifter<'_> {
         }
     }
 
-    /// A call to a `__x86.get_pc_thunk.<reg>` helper (`mov <reg>, [esp]; ret`) loads the return
-    /// address into `<reg>`.
     fn pc_thunk(&self, target: u64, insn: &DecodedInsn) -> Option<(usize, u64)> {
         let bytes = (self.code)(target)?;
         let bitness = if self.bits64 { 64 } else { 32 };

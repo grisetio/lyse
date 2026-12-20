@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-libafl`: closed `FuzzRequest` frames on stdin, closed `FuzzResponse`
-//! frames on stdout. Stderr carries fixed usage text only and never echoes an
-//! argument, an input, or target output (INV-RED-5).
-
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;

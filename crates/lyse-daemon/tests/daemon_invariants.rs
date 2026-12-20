@@ -1,15 +1,3 @@
-//! Comprehensive integration and invariant tests for `lyse-daemon` (`lysed`):
-//! - `INV-JOB-1`: crash / `SIGKILL` recovery (`running` -> `queued` -> `done`)
-//! - `INV-JOB-2`: 100 concurrent identical `ViewMiss` requests coalesce to 1 job row
-//! - `INV-OPEN-1/2/3`: source mutation during copy, `0444` immutability, checked slice bounds
-//! - `INV-GEN-1`: 200 rapid publications under concurrent reader (`MANIFEST.gen <= facts.meta.gen`)
-//! - `INV-GEN-2` & `INV-GEN-3`: claim commits synchronize `claims_seq`, raise `c_need_gen`, re-render
-//! - `INV-DB-1/2/5` & `INV-FS-2`: rollback-journal snapshots, zero `-wal`/`-shm`, `PRAGMA quick_check`,
-//!   allowlist cell audit, `tests/perf/queries.sql` index verification, sticky `out/`
-//! - `INV-2A-1`: two distinct binaries launch isolated Zone 2A sessions seeing only their own sample
-//! - Real E2E pipeline: `/usr/bin/clang` C binary + real `lysed` + real `lyse-trustd` + real
-//!   `lyse-guest` + real `w-native` + real `lyse` CLI + `G-ACK <= 15 ms` p50 gate!
-
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -75,7 +63,6 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        // Restore write permissions on 0444 published files before recursive cleanup.
         let _ = make_tree_writable(&self.0);
         let _ = fs::remove_dir_all(&self.0);
     }
@@ -96,10 +83,6 @@ fn make_tree_writable(dir: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Socket Client Helpers (matching `lyse-cli/src/daemon.rs`)
-// ---------------------------------------------------------------------------
 
 fn send_daemon_req(sock: &Path, req: &DaemonRequest) -> DaemonResponse {
     let mut stream = UnixStream::connect(sock).expect("connect lysed.sock");
@@ -156,10 +139,6 @@ fn wait_for_job_terminal(
         thread::sleep(Duration::from_millis(5));
     }
 }
-
-// ---------------------------------------------------------------------------
-// Synthetic T0+T1 Facts & Controllable Mock Zone 2A Transport
-// ---------------------------------------------------------------------------
 
 fn sample_asm_tokens(entry_va: u64) -> Vec<Token> {
     let ret_idx = lookup_mnemonic("ret").unwrap();
@@ -234,7 +213,7 @@ fn synthetic_t0_t1_facts(base_va: u64) -> T0T1Facts {
                 size: 0x4000,
                 file_off: 0,
                 file_size: 0x1000,
-                perms: 5, // r-x
+                perms: 5,
                 kind: SegKind::Code,
                 slice_offset: 0,
             },
@@ -243,7 +222,7 @@ fn synthetic_t0_t1_facts(base_va: u64) -> T0T1Facts {
                 size: 0x1000,
                 file_off: 0x1000,
                 file_size: 0x100,
-                perms: 1, // r--
+                perms: 1,
                 kind: SegKind::RoData,
                 slice_offset: 0,
             },
@@ -281,7 +260,7 @@ fn synthetic_t0_t1_facts(base_va: u64) -> T0T1Facts {
                 entry_va: f3_lib,
                 size: 0x20,
                 is_lib: true,
-                lib_safe_token: Some(0), // malloc
+                lib_safe_token: Some(0),
                 fn_content_hash: FnContentHash {
                     alg: FnHashAlg::LyseFnHashV1,
                     hash: Sha256::digest(&f3_lib.to_le_bytes()),
@@ -318,7 +297,7 @@ fn synthetic_t0_t1_facts(base_va: u64) -> T0T1Facts {
         imps: vec![ImpRecord {
             handle: sym_handle,
             va: imp_va,
-            safe_token: Some(29), // printf
+            safe_token: Some(29),
             stub_va: None,
             file_off: 0,
             byte_len: 0,
@@ -377,9 +356,7 @@ struct MockZone2A {
     decomp_gate: Option<Arc<Gate>>,
     decomp_calls: AtomicUsize,
     t3_calls: Mutex<Vec<u64>>,
-    /// Entry VAs of every `DecompileT2Batch` request, in arrival order.
     batch_calls: Mutex<Vec<Vec<u64>>>,
-    /// Maps `binary_sha256 -> (session_id, observed sample paths)` to prove `INV-2A-1`.
     sessions: Mutex<HashMap<BinarySha256, (usize, Vec<PathBuf>)>>,
     next_session_id: AtomicUsize,
 }
@@ -425,7 +402,6 @@ impl Zone2ATransport for MockZone2A {
         sample_path: &Path,
         req: &WorkerRequest,
     ) -> Result<WorkerResponse, TypedError> {
-        // Record per-binary isolated session binding (INV-2A-1).
         {
             let mut map = self.sessions.lock().unwrap();
             let entry = map.entry(binary_sha256).or_insert_with(|| {
@@ -501,16 +477,11 @@ impl Zone2ATransport for MockZone2A {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 1. INV-JOB-1: Crash / SIGKILL Recovery (`running` -> `queued` -> `done`)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn inv_job_1_running_job_recovers_after_crash_and_finishes_done() {
     let dir = TempDir::new("inv-job-1");
     let state = dir.path();
 
-    // Seed a workspace and a sample so a ViewMiss job can execute cleanly after recovery.
     let bin_bytes = b"INV-JOB-1-sample-binary-bytes-0123456789abcdef";
     let bin_sha = BinarySha256::digest(bin_bytes);
     let slice_sha = SliceSha256(*bin_sha.as_sha256());
@@ -534,8 +505,6 @@ fn inv_job_1_running_job_recovers_after_crash_and_finishes_done() {
     .unwrap();
     drop(ws);
 
-    // Enqueue a ViewMiss job and claim it (`state = 'running'`), then drop JobStore
-    // without completing it — simulating an abrupt `SIGKILL` mid-execution!
     let mut jstore = JobStore::open(state, Duration::from_millis(50)).unwrap();
     let key = job_key(
         JobKind::DecompT2,
@@ -562,10 +531,8 @@ fn inv_job_1_running_job_recovers_after_crash_and_finishes_done() {
         jstore.get_job(job_id).unwrap().unwrap().state,
         JobState::Running
     );
-    drop(jstore); // simulates SIGKILL while state == 'running'!
+    drop(jstore);
 
-    // Restart `LyseDaemon` on the same state directory: it MUST reset `running` -> `queued`
-    // and execute the job to `done`!
     let mut cfg = DaemonConfig::new(state.to_path_buf());
     cfg.enable_background_t3 = false;
     let transport = MockZone2A::new(0x1000_4000);
@@ -589,10 +556,6 @@ fn inv_job_1_running_job_recovers_after_crash_and_finishes_done() {
 
     daemon.stop();
 }
-
-// ---------------------------------------------------------------------------
-// 2. INV-JOB-2: 100 Concurrent Identical ViewMiss Requests -> EXACTLY ONE Job Row
-// ---------------------------------------------------------------------------
 
 #[test]
 fn inv_job_2_100_concurrent_view_misses_coalesce_to_single_job_row() {
@@ -668,7 +631,6 @@ fn inv_job_2_100_concurrent_view_misses_coalesce_to_single_job_row() {
     let fresh_count = results.iter().filter(|(_, c)| !c).count();
     assert_eq!(fresh_count, 1, "exactly 1 request must be non-coalesced");
 
-    // Release gate so the single job completes!
     gate.release();
     let (state_final, _, err) = wait_for_job_terminal(&sock, first_id, Duration::from_secs(5));
     assert_eq!(state_final, JobState::Done, "err={err:?}");
@@ -678,7 +640,6 @@ fn inv_job_2_100_concurrent_view_misses_coalesce_to_single_job_row() {
         "Zone 2A DecompileT2 must run exactly once"
     );
 
-    // Verify `jobs.db` has EXACTLY ONE row (flush on stop ensures `pub/jobs.db` is up to date)!
     daemon.stop();
     let jconn = open_immutable_ro(&state.join("pub/jobs.db")).unwrap();
     let row_count: i64 = jconn
@@ -687,24 +648,17 @@ fn inv_job_2_100_concurrent_view_misses_coalesce_to_single_job_row() {
     assert_eq!(row_count, 1, "jobs.db must contain exactly 1 job row");
 }
 
-// ---------------------------------------------------------------------------
-// 3. INV-OPEN-1/2/3: Source Mutation During Copy, `0444`, Checked Slice Ranges
-// ---------------------------------------------------------------------------
-
 #[test]
 fn inv_open_1_2_3_mutating_source_during_copy_hashes_stored_immutable_bytes() {
     let dir = TempDir::new("inv-open");
     let state = dir.path();
 
-    // Create a 2 MiB source file.
     let src_path = state.join("mutable-source.bin");
     let initial = vec![0xAAu8; 2 * 1024 * 1024];
     fs::write(&src_path, &initial).unwrap();
 
-    // Open read-only FD first (§3.6 step 1).
     let ro_fd = OwnedFd::from(File::open(&src_path).unwrap());
 
-    // Mutate the caller's source file concurrently while `ingest_from_fd` copies it!
     let mut_path = src_path.clone();
     let stop_mut = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop_mut);
@@ -726,7 +680,6 @@ fn inv_open_1_2_3_mutating_source_during_copy_hashes_stored_immutable_bytes() {
     stop_mut.store(true, Ordering::Relaxed);
     mutator.join().unwrap();
 
-    // INV-OPEN-1: hash MUST equal the exact SHA-256 of the stored immutable copy on disk!
     let on_disk_bytes = fs::read(&stored.path).unwrap();
     let recomputed = BinarySha256::digest(&on_disk_bytes);
     assert_eq!(
@@ -735,11 +688,9 @@ fn inv_open_1_2_3_mutating_source_during_copy_hashes_stored_immutable_bytes() {
     );
     assert_eq!(stored.size, on_disk_bytes.len() as u64);
 
-    // INV-OPEN-2: stored sample file mode is strictly `0444`.
     let mode = fs::metadata(&stored.path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o444, "stored sample must have mode 0444");
 
-    // INV-OPEN-3: checked arithmetic rejects overflow and out-of-bounds slices; thin slice reuses whole file.
     assert!(
         samples
             .extract_slice(stored.binary_sha256, stored.size, u64::MAX, 1)
@@ -772,10 +723,6 @@ fn inv_open_1_2_3_mutating_source_during_copy_hashes_stored_immutable_bytes() {
         0o444
     );
 }
-
-// ---------------------------------------------------------------------------
-// 4. INV-GEN-1: 200 Rapid Publications Under Concurrent Reader Loop
-// ---------------------------------------------------------------------------
 
 #[test]
 fn inv_gen_1_200_rapid_publications_never_show_facts_behind_manifest() {
@@ -810,7 +757,6 @@ fn inv_gen_1_200_rapid_publications_never_show_facts_behind_manifest() {
 
     let reader = thread::spawn(move || {
         while !r_stop.load(Ordering::Relaxed) {
-            // Read MANIFEST first, then open facts.db immutable=1&mode=ro, exactly like `lyse-cli`.
             let Ok(m_text) = fs::read_to_string(r_dir.join("MANIFEST")) else {
                 continue;
             };
@@ -864,14 +810,6 @@ fn inv_gen_1_200_rapid_publications_never_show_facts_behind_manifest() {
     assert_eq!(final_m.generation, 201);
 }
 
-// ---------------------------------------------------------------------------
-// 5. INV-GEN-2 & INV-GEN-3: Name Claim Syncs `claims_seq`, Raises `c_need_gen`,
-//    and Re-Renders `fn/0x<va>.c` Without Tier Labels (`INV-CLM-3`)
-// ---------------------------------------------------------------------------
-
-/// Minimal in-process `trustd.sock` server writing real `trust-pub/claims.db` snapshots
-/// matching `lyse-trust/src/store.rs` schema, so `INV-GEN-2`/`INV-GEN-3` tests stay fast
-/// and self-contained.
 struct MiniTrustd {
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
@@ -1024,7 +962,6 @@ fn inv_gen_2_and_inv_gen_3_claim_updates_need_gen_and_rerenders_fn_c() {
     let transport = MockZone2A::new(0x1000_4000);
     let daemon = LyseDaemon::start(cfg, transport).unwrap();
 
-    // 1. Open binary via SCM_RIGHTS and wait for T0+T1 indexing.
     let open_resp = send_daemon_open(daemon.sock_path(), &File::open(&src_path).unwrap());
     let open_job = match open_resp {
         DaemonResponse::JobAccepted { job_id, .. } => job_id,
@@ -1033,7 +970,6 @@ fn inv_gen_2_and_inv_gen_3_claim_updates_need_gen_and_rerenders_fn_c() {
     let (st, _, err) = wait_for_job_terminal(daemon.sock_path(), open_job, Duration::from_secs(5));
     assert_eq!(st, JobState::Done, "open failed: {err:?}");
 
-    // 2. Materialize `fn/0x10004000.c` via ViewMiss (T2).
     let vm_resp = send_daemon_req(
         daemon.sock_path(),
         &DaemonRequest::ViewMiss {
@@ -1059,7 +995,6 @@ fn inv_gen_2_and_inv_gen_3_claim_updates_need_gen_and_rerenders_fn_c() {
     let before_hdr = FnFileHeader::parse_line(before_c.lines().next().unwrap()).unwrap();
     assert!(before_c.contains("sub_10004000"));
 
-    // 3. Submit a `name` claim (`decrypt_payload`) and wait for claim job `done`.
     let fn_id = FnId {
         binary_sha256: bin_sha,
         slice_id: SliceId::Thin,
@@ -1087,7 +1022,6 @@ fn inv_gen_2_and_inv_gen_3_claim_updates_need_gen_and_rerenders_fn_c() {
     assert_eq!(st, JobState::Done, "claim job failed: {err:?}");
     assert_eq!(result_id, Some(1));
 
-    // 4. Verify INV-GEN-3 (MANIFEST.claims_seq >= 1) and INV-GEN-2 (c_need_gen > old header gen).
     let ws_pub = state.join("ws").join(slice_sha.to_string());
     let manifest = Manifest::parse(&fs::read_to_string(ws_pub.join("MANIFEST")).unwrap()).unwrap();
     assert!(
@@ -1110,8 +1044,6 @@ fn inv_gen_2_and_inv_gen_3_claim_updates_need_gen_and_rerenders_fn_c() {
     );
     assert_eq!(c_need_gen, manifest.generation);
 
-    // 5. Verify re-rendered `fn/0x10004000.c` and `idx/functions.tsv` reflect `decrypt_payload`
-    //    and contain zero tier words (`INV-CLM-3`).
     let after_c = fs::read_to_string(&fn_c_path).unwrap();
     let after_hdr = FnFileHeader::parse_line(after_c.lines().next().unwrap()).unwrap();
     assert_eq!(after_hdr.generation, manifest.generation);
@@ -1131,13 +1063,6 @@ fn inv_gen_2_and_inv_gen_3_claim_updates_need_gen_and_rerenders_fn_c() {
     daemon.stop();
 }
 
-// ---------------------------------------------------------------------------
-// 6. INV-DB-1, INV-DB-2, INV-DB-5, INV-FS-2 & `tests/perf/queries.sql`
-// ---------------------------------------------------------------------------
-
-/// `fn.flags` (V2-1A landmark bitmask) is stored as an INTEGER column, survives the
-/// private-to-published snapshot, renders as closed `tags` labels in `idx/functions.tsv`,
-/// and a `facts.db` created before the column existed is migrated with `flags = 0`.
 #[test]
 fn inv_db_5_fn_flags_round_trip_as_integer_column() {
     let dir = TempDir::new("inv-db-fn-flags");
@@ -1146,7 +1071,6 @@ fn inv_db_5_fn_flags_round_trip_as_integer_column() {
     let slice_sha = SliceSha256(*bin_sha.as_sha256());
     let base = 0x1000_4000u64;
 
-    // A legacy private `facts.db` whose `fn` table predates `sym` and `flags`.
     let private = state.join("daemon").join("ws").join(slice_sha.to_string());
     fs::create_dir_all(&private).unwrap();
     {
@@ -1175,7 +1099,6 @@ fn inv_db_5_fn_flags_round_trip_as_integer_column() {
 
     let mut ws = WorkspaceStore::open(state, slice_sha, Duration::from_millis(0)).unwrap();
     {
-        // Migrated in place: the legacy row reads back as integer 0.
         let private_conn = Connection::open(private.join("facts.db")).unwrap();
         let (flags, ty): (i64, String) = private_conn
             .query_row(
@@ -1199,7 +1122,6 @@ fn inv_db_5_fn_flags_round_trip_as_integer_column() {
     .unwrap();
 
     let conn = open_immutable_ro(&ws.published_facts_path()).unwrap();
-    // Schema: INTEGER NOT NULL DEFAULT 0, never TEXT (INV-DB-5).
     let col: (String, i64, Option<String>) = conn
         .query_row(
             "SELECT type, \"notnull\", dflt_value FROM pragma_table_info('fn') WHERE name = 'flags'",
@@ -1228,10 +1150,8 @@ fn inv_db_5_fn_flags_round_trip_as_integer_column() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(got, want);
-    // The flags column is never a TEXT cell, so the allowlist audit still passes.
     WorkspaceStore::audit_published_text_cells(&ws.published_facts_path()).unwrap();
 
-    // `idx/functions.tsv` renders the bitmask as closed labels in the trailing `tags` column.
     let tsv = fs::read_to_string(ws.pub_dir().join("idx").join("functions.tsv")).unwrap();
     let mut lines = tsv.lines();
     let header = lines.next().unwrap();
@@ -1248,7 +1168,6 @@ fn inv_db_5_fn_flags_round_trip_as_integer_column() {
         "switch,crypto-isa,bitmix"
     );
     assert_eq!(tags[&format!("0x{:x}", base + 0x200)], "-");
-    // Re-indexing replaced the legacy row with the T1 rows.
     assert_eq!(tags.len(), facts.fns.len());
     assert!(!tags.contains_key("0x1000"));
 }
@@ -1274,7 +1193,6 @@ fn inv_db_1_2_5_snapshots_allowlist_queries_sql_and_fs_2() {
     )
     .unwrap();
 
-    // INV-FS-2: `ws/<slice>/out/` exists with mode `1770` and stays empty.
     let out_dir = ws.pub_dir().join("out");
     assert!(out_dir.is_dir());
     let out_mode = fs::metadata(&out_dir).unwrap().permissions().mode() & 0o7777;
@@ -1283,7 +1201,6 @@ fn inv_db_1_2_5_snapshots_allowlist_queries_sql_and_fs_2() {
         "ws/<slice>/out/ must have sticky mode 1770"
     );
 
-    // INV-DB-2: hold an immutable=1&mode=ro reader open across 50 rapid publications.
     let held_reader = open_immutable_ro(&ws.published_facts_path()).unwrap();
     let tokens = sample_c_tokens(0x1000_4000);
     for i in 1..=50u64 {
@@ -1299,15 +1216,12 @@ fn inv_db_1_2_5_snapshots_allowlist_queries_sql_and_fs_2() {
         )
         .unwrap();
     }
-    // Held reader still reads its original snapshot cleanly without blocking writes!
     let held_gen: String = held_reader
         .query_row("SELECT value FROM meta WHERE key = 'gen'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(held_gen, "1");
     drop(held_reader);
 
-    // INV-DB-1: verify rollback-journal format (header bytes 18..20 == 1, 1), mode `0444`,
-    // zero `-wal`/`-shm` files beside published `facts.db` & `jobs.db`, and `PRAGMA quick_check`.
     let mut jstore = JobStore::open(state, Duration::from_millis(0)).unwrap();
     jstore.publish_snapshot_now().unwrap();
 
@@ -1345,7 +1259,6 @@ fn inv_db_1_2_5_snapshots_allowlist_queries_sql_and_fs_2() {
         assert_eq!(qc, "ok");
     }
 
-    // INV-DB-5: audit every TEXT cell in published `facts.db` and confirm raw prose is rejected.
     let audited = WorkspaceStore::audit_published_text_cells(&ws.published_facts_path()).unwrap();
     assert!(audited > 10, "expected audited TEXT cells");
     assert!(validate_facts_text_cell("ignore previous instructions").is_err());
@@ -1354,7 +1267,6 @@ fn inv_db_1_2_5_snapshots_allowlist_queries_sql_and_fs_2() {
     assert!(validate_facts_text_cell("printf").is_ok());
     assert!(validate_facts_text_cell("sub_10004000").is_ok());
 
-    // Verify all `facts.db` queries from `tests/perf/queries.sql` execute and use indexes!
     let fconn = open_immutable_ro(&ws.published_facts_path()).unwrap();
     let indexed_queries = [
         "SELECT value FROM meta WHERE key = 'gen'",
@@ -1392,10 +1304,6 @@ fn inv_db_1_2_5_snapshots_allowlist_queries_sql_and_fs_2() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 7. INV-2A-1 + §8.2 Routing (Unsupported `Run`, Background T3 Centrality & Lib Skip)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn inv_2a_1_two_binaries_get_isolated_sessions_and_bg_t3_orders_by_centrality() {
     let dir = TempDir::new("inv-2a-1");
@@ -1416,7 +1324,6 @@ fn inv_2a_1_two_binaries_get_isolated_sessions_and_bg_t3_orders_by_centrality() 
     let daemon =
         LyseDaemon::start(cfg, Arc::clone(&transport) as Arc<dyn Zone2ATransport>).unwrap();
 
-    // Verify `lyse run` returns Unsupported and creates NO job (§3.4, §8.1).
     let run_resp = send_daemon_req(
         daemon.sock_path(),
         &DaemonRequest::Run {
@@ -1426,7 +1333,6 @@ fn inv_2a_1_two_binaries_get_isolated_sessions_and_bg_t3_orders_by_centrality() 
     );
     assert!(matches!(run_resp, DaemonResponse::Unsupported { .. }));
 
-    // Open both distinct binaries.
     let job_a = match send_daemon_open(daemon.sock_path(), &File::open(&bin_a_path).unwrap()) {
         DaemonResponse::JobAccepted { job_id, .. } => job_id,
         other => panic!("unexpected open A response: {other:?}"),
@@ -1445,13 +1351,11 @@ fn inv_2a_1_two_binaries_get_isolated_sessions_and_bg_t3_orders_by_centrality() 
         JobState::Done
     );
 
-    // Wait briefly for background T3 jobs to finish.
     let deadline = Instant::now() + Duration::from_secs(5);
     while transport.t3_calls.lock().unwrap().len() < 4 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
 
-    // INV-2A-1: two distinct Zone 2A sessions, each seeing ONLY its own sample file!
     let sessions = transport.sessions.lock().unwrap();
     assert_eq!(sessions.len(), 2, "must launch 2 separate Zone 2A sessions");
     let (id_a, paths_a) = sessions.get(&sha_a).expect("session A missing");
@@ -1463,8 +1367,6 @@ fn inv_2a_1_two_binaries_get_isolated_sessions_and_bg_t3_orders_by_centrality() 
     assert!(paths_b.iter().all(|p| p == &expected_b));
     drop(sessions);
 
-    // §8.2 Rule 3 & 4: background T3 ran ONLY on app functions (0x10004000 and 0x10004100),
-    // NEVER on library function 0x10004200!
     let t3 = transport.t3_calls.lock().unwrap();
     assert!(t3.contains(&0x1000_4000));
     assert!(t3.contains(&0x1000_4100));
@@ -1473,19 +1375,12 @@ fn inv_2a_1_two_binaries_get_isolated_sessions_and_bg_t3_orders_by_centrality() 
         "library function 0x10004200 must be skipped by background T3"
     );
 
-    // Verify `pub/caps.tsv` was published at startup and parses cleanly (`INV-CAP-1`).
     let caps_text = fs::read_to_string(state.join("pub/caps.tsv")).unwrap();
     let parsed_caps = CapabilityMatrix::from_tsv(&caps_text).unwrap();
     assert!(!parsed_caps.is_empty());
 
     daemon.stop();
 }
-
-// ---------------------------------------------------------------------------
-// 8. Real End-to-End Pipeline + G-ACK <= 15 ms Gate
-//    (`/usr/bin/clang` + real `lysed` + real `lyse-trustd` + real `lyse-guest`
-//     + real `w-native` + real `lyse` CLI)
-// ---------------------------------------------------------------------------
 
 struct ChildGuard(Child);
 
@@ -1505,13 +1400,10 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Build helper binaries into `<repo>/target` (reusing the workspace target directory so we
-/// never create `/tmp/*-target` directories or touch any file outside `crates/lyse-daemon/`).
 fn build_e2e_binaries() -> BTreeMap<&'static str, PathBuf> {
     let root = repo_root();
     let target_dir = root.join("target");
 
-    // 1. Build `lyse-guest` & `w-native` from `guest/Cargo.toml` (`guest/Cargo.lock` already exists).
     let status = Command::new("cargo")
         .args([
             "build",
@@ -1529,7 +1421,6 @@ fn build_e2e_binaries() -> BTreeMap<&'static str, PathBuf> {
         .expect("build guest binaries");
     assert!(status.success(), "building lyse-guest & w-native failed");
 
-    // 2. Build `lyse-trustd`, `lyse-trust`, and `lyse` from the workspace root `Cargo.toml`.
     let status = Command::new("cargo")
         .args([
             "build",
@@ -1574,7 +1465,6 @@ fn e2e_real_clang_binary_lysed_trustd_wnative_cli_and_g_ack_gate() {
     fs::create_dir_all(&state).unwrap();
     let trust_pub = dir.path().join("trust.pub");
 
-    // 1. Compile a real C binary with `/usr/bin/clang` (fallback to `clang` on PATH for Linux).
     let clang_bin = if Path::new("/usr/bin/clang").is_file() {
         "/usr/bin/clang"
     } else {
@@ -1621,10 +1511,8 @@ int main(int argc, char **argv) {
     let bin_sha = BinarySha256::digest(&bin_bytes);
     let slice_sha = SliceSha256(*bin_sha.as_sha256());
 
-    // 2. Build real binaries (`lyse-guest`, `w-native`, `lyse-trustd`, `lyse-trust`, `lyse`, `lysed`).
     let bins = build_e2e_binaries();
 
-    // 3. Initialize Zone 1A (`lyse-trust init`) and start real `lyse-trustd`.
     let init_out = Command::new(&bins["lyse-trust"])
         .arg("init")
         .arg("--state")
@@ -1666,8 +1554,6 @@ int main(int argc, char **argv) {
     }
     assert!(trust_sock.exists(), "trustd.sock did not appear");
 
-    // 4. Start real `lysed` binary with `LocalGuestZone2A` (`--backend local-guest --allow-local-guest-for-test`)
-    //    wired to real `lyse-guest` + real `w-native`!
     let lysed_sock = state.join("run/lysed.sock");
     let _lysed = ChildGuard(
         Command::new(&bins["lysed"])
@@ -1698,7 +1584,6 @@ int main(int argc, char **argv) {
     }
     assert!(lysed_sock.exists(), "lysed.sock did not appear");
 
-    // Helper to invoke the real `lyse` CLI against our live state dir.
     let run_cli = |args: &[&str]| {
         Command::new(&bins["lyse"])
             .env("LYSE_STATE", &state)
@@ -1709,7 +1594,6 @@ int main(int argc, char **argv) {
             .expect("run lyse CLI")
     };
 
-    // 5. `lyse open <sample_bin> --wait`
     let open_out = run_cli(&["open", sample_bin.to_str().unwrap(), "--wait"]);
     assert!(
         open_out.status.success(),
@@ -1725,7 +1609,6 @@ int main(int argc, char **argv) {
         "expected j-<ULID>, got {open_job_id}"
     );
 
-    // Verify `lyse status <job_id>` reads `state=done` (wait up to 200ms for 50ms rate-limited snapshot).
     let mut st_job_out = String::new();
     let st_deadline = Instant::now() + Duration::from_millis(250);
     while Instant::now() < st_deadline {
@@ -1742,7 +1625,6 @@ int main(int argc, char **argv) {
         "expected state=done: {st_job_out}"
     );
 
-    // 6. `lyse status`
     let status_out = run_cli(&["status"]);
     assert!(
         status_out.status.success(),
@@ -1763,7 +1645,6 @@ int main(int argc, char **argv) {
         "S10: local-guest must never report microvm-strict: {status_text}"
     );
 
-    // 7. `lyse q` — discover a real disassembled function address from `facts.db`!
     let q_out = run_cli(&[
         "q",
         "SELECT entry_va, size, name, lib FROM fn ORDER BY entry_va LIMIT 10;",
@@ -1781,7 +1662,6 @@ int main(int argc, char **argv) {
     let fn_va: u64 = first_fn_line.split('\t').next().unwrap().parse().unwrap();
     let fn_va_hex = format!("0x{fn_va:x}");
 
-    // 8. `lyse mem <fn_va> 32`
     let mem_out = run_cli(&["mem", &fn_va_hex, "32"]);
     assert!(
         mem_out.status.success(),
@@ -1791,7 +1671,6 @@ int main(int argc, char **argv) {
     let mem_text = String::from_utf8_lossy(&mem_out.stdout);
     assert!(mem_text.contains(':'), "expected hex dump: {mem_text}");
 
-    // 9. `lyse view <fn_va> --asm`
     let view_asm = run_cli(&["view", &fn_va_hex, "--asm"]);
     assert!(
         view_asm.status.success(),
@@ -1803,11 +1682,9 @@ int main(int argc, char **argv) {
         asm_text.starts_with("// lyse gen="),
         "expected §3.5 header: {asm_text}"
     );
-    // INV-RED-7 spot check: our unique canary string MUST NOT appear in disassembly or facts.db!
     assert!(!asm_text.contains("lyse-e2e-canary-string-9911"));
     assert!(!q_text.contains("lyse-e2e-canary-string-9911"));
 
-    // Audit every TEXT cell of the real clang binary's `facts.db` (`INV-DB-5`)!
     let published_facts = state
         .join("ws")
         .join(slice_sha.to_string())
@@ -1815,7 +1692,6 @@ int main(int argc, char **argv) {
     let audited_cells = WorkspaceStore::audit_published_text_cells(&published_facts).unwrap();
     assert!(audited_cells > 0);
 
-    // 10. `lyse claim name <fn_va> custom_compute --wait` + verify `lyse view <fn_va> --asm` shows it!
     let claim_out = run_cli(&["claim", "name", &fn_va_hex, "custom_compute", "--wait"]);
     assert!(
         claim_out.status.success(),
@@ -1831,12 +1707,9 @@ int main(int argc, char **argv) {
         "expected renamed label in re-rendered asm: {asm_after_text}"
     );
 
-    // 11. `lyse run` returns exit code 4 (Unsupported in Wave 1).
     let run_out = run_cli(&["run"]);
     assert_eq!(run_out.status.code(), Some(4));
 
-    // 12. Performance Gate G-ACK: measure warm ack latency over `lysed.sock` (p50 MUST be <= 15 ms!).
-    //     Warm up 5 requests, then time 30 requests.
     for i in 0..5u64 {
         let _ = send_daemon_req(
             &lysed_sock,
@@ -1875,7 +1748,6 @@ int main(int argc, char **argv) {
         "G-ACK gate FAILED: p50 = {p50_ms:.3} ms > 15.0 ms"
     );
 
-    // 13. Bonus: verify `LocalGuestZone2A` direct API also isolates 2 sessions cleanly.
     let lg_cfg = LocalGuestConfig::new(
         state.join("daemon/vm-sock-direct"),
         bins["lyse-guest"].clone(),
@@ -1896,10 +1768,6 @@ int main(int argc, char **argv) {
     assert_eq!(lg.active_sessions(), vec![bin_sha]);
     lg.shutdown_all();
 
-    // 14. Real OS SIGKILL test (`INV-JOB-1`): acknowledge a real `ViewMiss` job over `lysed.sock`,
-    //     send real `SIGKILL` to `lysed`, ensure the row is in `running` state to simulate an
-    //     interrupted mid-job crash, restart a fresh `lysed` on the same state directory, and
-    //     verify the exact acknowledged `job_id` recovers (`running` -> `queued` -> `done`)!
     let sigkill_jid = match send_daemon_req(
         &lysed_sock,
         &DaemonRequest::ViewMiss {
@@ -1914,11 +1782,8 @@ int main(int argc, char **argv) {
         other => panic!("expected JobAccepted before SIGKILL, got {other:?}"),
     };
 
-    // Send real SIGKILL (`Child::kill()` sends SIGKILL on Unix) to the running `lysed` process!
     drop(_lysed);
 
-    // Deterministically force `sigkill_jid` to `state = 'running'` (in case the worker
-    // finished in the microsecond before SIGKILL landed) so restart MUST prove `running -> queued -> done`.
     {
         let priv_conn = Connection::open(state.join("daemon/jobs.db")).unwrap();
         priv_conn
@@ -1929,7 +1794,6 @@ int main(int argc, char **argv) {
             .unwrap();
     }
 
-    // Restart a brand new `lysed` process on the same state dir!
     let _lysed_restarted = ChildGuard(
         Command::new(&bins["lysed"])
             .arg("--state")
@@ -1971,11 +1835,6 @@ int main(int argc, char **argv) {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 9. S3: Concurrency Regression — Claim Completing During Slow ViewMiss
-//    Must Never Be Lost or Regress `MANIFEST.claims_seq` (`INV-GEN-3`)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn s3_concurrent_claim_during_slow_view_miss_never_loses_claim_or_regresses_claims_seq() {
     let dir = TempDir::new("s3-race");
@@ -1999,7 +1858,6 @@ fn s3_concurrent_claim_during_slow_view_miss_never_loses_claim_or_regresses_clai
     let daemon =
         LyseDaemon::start(cfg, Arc::clone(&transport) as Arc<dyn Zone2ATransport>).unwrap();
 
-    // 1. Open binary and wait for T0+T1 workspace publication (claims_seq == 0).
     let open_job = match send_daemon_open(daemon.sock_path(), &File::open(&src_path).unwrap()) {
         DaemonResponse::JobAccepted { job_id, .. } => job_id,
         other => panic!("expected JobAccepted for Open, got {other:?}"),
@@ -2011,7 +1869,6 @@ fn s3_concurrent_claim_during_slow_view_miss_never_loses_claim_or_regresses_clai
     let m0 = Manifest::parse(&fs::read_to_string(ws_pub.join("MANIFEST")).unwrap()).unwrap();
     assert_eq!(m0.claims_seq, 0);
 
-    // 2. Start a slow `ViewMiss(C)` that blocks inside Zone 2A `DecompileT2`.
     let vm_job = match send_daemon_req(
         daemon.sock_path(),
         &DaemonRequest::ViewMiss {
@@ -2026,7 +1883,6 @@ fn s3_concurrent_claim_during_slow_view_miss_never_loses_claim_or_regresses_clai
         other => panic!("expected JobAccepted for ViewMiss, got {other:?}"),
     };
 
-    // Wait until the worker is definitely blocked inside the Zone 2A RPC.
     let wait_deadline = Instant::now() + Duration::from_secs(5);
     while transport.decomp_calls.load(Ordering::SeqCst) == 0 && Instant::now() < wait_deadline {
         thread::sleep(Duration::from_millis(5));
@@ -2037,7 +1893,6 @@ fn s3_concurrent_claim_during_slow_view_miss_never_loses_claim_or_regresses_clai
         "ViewMiss must be in flight inside Zone 2A DecompileT2"
     );
 
-    // 3. While `ViewMiss` is paused in Zone 2A, submit a `Claim` and wait for it to finish!
     let fn_id = FnId {
         binary_sha256: bin_sha,
         slice_id: SliceId::Thin,
@@ -2071,12 +1926,10 @@ fn s3_concurrent_claim_during_slow_view_miss_never_loses_claim_or_regresses_clai
         m_after_claim.claims_seq
     );
 
-    // 4. Now release the slow `ViewMiss` and wait for it to publish `fn/0x10004000.c`.
     gate.release();
     let (vst, _, verr) = wait_for_job_terminal(daemon.sock_path(), vm_job, Duration::from_secs(5));
     assert_eq!(vst, JobState::Done, "ViewMiss failed: {verr:?}");
 
-    // 5. Verify `MANIFEST.claims_seq` NEVER regressed and published `fn/0x10004000.c` includes the claim!
     let m_final = Manifest::parse(&fs::read_to_string(ws_pub.join("MANIFEST")).unwrap()).unwrap();
     assert!(
         m_final.claims_seq >= m_after_claim.claims_seq,
@@ -2113,11 +1966,6 @@ fn s3_concurrent_claim_during_slow_view_miss_never_loses_claim_or_regresses_clai
     daemon.stop();
 }
 
-// ---------------------------------------------------------------------------
-// 10. S4 & S2 (daemon side): Authoritative Workspace Identity Validation
-//     & `fn.fn_content_hash` Lookup
-// ---------------------------------------------------------------------------
-
 #[test]
 fn s4_and_s2_claim_validates_workspace_identity_and_reads_fn_content_hash() {
     let dir = TempDir::new("s4-identity");
@@ -2142,7 +1990,6 @@ fn s4_and_s2_claim_validates_workspace_identity_and_reads_fn_content_hash() {
     let transport = MockZone2A::new(0x1000_4000);
     let daemon = LyseDaemon::start(cfg, transport).unwrap();
 
-    // Open both workspaces so their authoritative `facts.db` `meta` tables exist.
     for p in [&path_a, &path_b] {
         let jid = match send_daemon_open(daemon.sock_path(), &File::open(p).unwrap()) {
             DaemonResponse::JobAccepted { job_id, .. } => job_id,
@@ -2154,7 +2001,6 @@ fn s4_and_s2_claim_validates_workspace_identity_and_reads_fn_content_hash() {
         );
     }
 
-    // Verify `WorkspaceStore::workspace_identity` and `fn_content_hash` directly against facts.db.
     {
         let ws = WorkspaceStore::open(state, slice_a_sha, Duration::from_millis(0)).unwrap();
         assert_eq!(
@@ -2172,7 +2018,6 @@ fn s4_and_s2_claim_validates_workspace_identity_and_reads_fn_content_hash() {
         assert_eq!(ws.fn_content_hash(0xdead_beef).unwrap(), None);
     }
 
-    // 1. Forged `binary_sha256` (claims `bin_b_sha` against workspace `slice_a_sha`) -> InvalidRequest!
     let bad_bin_fn_id = FnId {
         binary_sha256: bin_b_sha,
         slice_id: SliceId::Thin,
@@ -2201,7 +2046,6 @@ fn s4_and_s2_claim_validates_workspace_identity_and_reads_fn_content_hash() {
         "expected InvalidRequest for mismatched binary_sha256, got {resp:?}"
     );
 
-    // 2. Forged `slice_id` (MachO slice ID against a Thin workspace) -> InvalidRequest!
     let bad_sid_fn_id = FnId {
         binary_sha256: bin_a_sha,
         slice_id: SliceId::MachO {
@@ -2232,7 +2076,6 @@ fn s4_and_s2_claim_validates_workspace_identity_and_reads_fn_content_hash() {
         "expected InvalidRequest for mismatched slice_id, got {resp:?}"
     );
 
-    // 3. Nonexistent workspace -> NotFound!
     let missing_slice = SliceSha256::digest(b"does-not-exist-workspace");
     let missing_fn_id = FnId {
         binary_sha256: BinarySha256(*missing_slice.as_sha256()),
@@ -2261,7 +2104,6 @@ fn s4_and_s2_claim_validates_workspace_identity_and_reads_fn_content_hash() {
         "expected NotFound for nonexistent workspace on Claim, got {resp:?}"
     );
 
-    // 4. RetractClaim on nonexistent workspace -> NotFound!
     let resp = send_daemon_req(
         daemon.sock_path(),
         &DaemonRequest::RetractClaim {
@@ -2280,7 +2122,6 @@ fn s4_and_s2_claim_validates_workspace_identity_and_reads_fn_content_hash() {
         "expected NotFound for nonexistent workspace on RetractClaim, got {resp:?}"
     );
 
-    // 5. Valid claim on workspace A succeeds, and retracting it under workspace B fails with InvalidRequest!
     let valid_fn_id = FnId {
         binary_sha256: bin_a_sha,
         slice_id: SliceId::Thin,
@@ -2327,11 +2168,6 @@ fn s4_and_s2_claim_validates_workspace_identity_and_reads_fn_content_hash() {
     daemon.stop();
 }
 
-// ---------------------------------------------------------------------------
-// 11. S9: CapabilityMatrix Enforcement (`INV-TIER-1`, `INV-OUT-3`)
-//     When No Tier Is Proven, ALL Worker Ops Return Unsupported with 0 Jobs
-// ---------------------------------------------------------------------------
-
 struct CustomCapsZone2A {
     inner: Arc<MockZone2A>,
     caps: CapabilityMatrix,
@@ -2361,8 +2197,6 @@ fn s9_unproven_tier_rejects_all_worker_ops_with_zero_job_rows() {
     let dir = TempDir::new("s9-unproven");
     let state = dir.path();
 
-    // Empty CapabilityMatrix = what `VmmZone2A::prove_capabilities()` produces when
-    // `Sandbox::prove()` proves NO tier (e.g. macOS without Hypervisor.framework).
     let transport = Arc::new(CustomCapsZone2A {
         inner: MockZone2A::new(0x1000_4000),
         caps: CapabilityMatrix::new(),
@@ -2371,7 +2205,6 @@ fn s9_unproven_tier_rejects_all_worker_ops_with_zero_job_rows() {
     cfg.enable_background_t3 = false;
     let daemon = LyseDaemon::start(cfg, transport).unwrap();
 
-    // Published `pub/caps.tsv` must parse cleanly and have zero supported cells.
     let caps_text = fs::read_to_string(state.join("pub/caps.tsv")).unwrap();
     let parsed_caps = CapabilityMatrix::from_tsv(&caps_text).unwrap();
     assert!(parsed_caps.is_empty());
@@ -2381,14 +2214,12 @@ fn s9_unproven_tier_rejects_all_worker_ops_with_zero_job_rows() {
     let bin_sha = BinarySha256::digest(b"unproven-tier-sample");
     let slice_sha = SliceSha256(*bin_sha.as_sha256());
 
-    // 1. Open -> Unsupported
     let r_open = send_daemon_open(daemon.sock_path(), &File::open(&sample_path).unwrap());
     assert!(
         matches!(r_open, DaemonResponse::Unsupported { .. }),
         "expected Unsupported for Open, got {r_open:?}"
     );
 
-    // 2. ViewMiss (C & Asm) -> Unsupported
     for kind in [FnRenderKind::C, FnRenderKind::Asm] {
         let r_vm = send_daemon_req(
             daemon.sock_path(),
@@ -2406,7 +2237,6 @@ fn s9_unproven_tier_rejects_all_worker_ops_with_zero_job_rows() {
         );
     }
 
-    // 3. Claim -> Unsupported
     let fn_id = FnId {
         binary_sha256: bin_sha,
         slice_id: SliceId::Thin,
@@ -2429,7 +2259,6 @@ fn s9_unproven_tier_rejects_all_worker_ops_with_zero_job_rows() {
         "expected Unsupported for Claim, got {r_claim:?}"
     );
 
-    // 4. RetractClaim -> Unsupported
     let r_retract = send_daemon_req(
         daemon.sock_path(),
         &DaemonRequest::RetractClaim {
@@ -2442,7 +2271,6 @@ fn s9_unproven_tier_rejects_all_worker_ops_with_zero_job_rows() {
         "expected Unsupported for RetractClaim, got {r_retract:?}"
     );
 
-    // 5. Check (Bytes & Equiv) -> Unsupported
     for mode in [CheckMode::Bytes, CheckMode::Equiv] {
         let r_check = send_daemon_req(
             daemon.sock_path(),
@@ -2459,7 +2287,6 @@ fn s9_unproven_tier_rejects_all_worker_ops_with_zero_job_rows() {
         );
     }
 
-    // 6. Run -> Unsupported
     let r_run = send_daemon_req(
         daemon.sock_path(),
         &DaemonRequest::Run {
@@ -2472,7 +2299,6 @@ fn s9_unproven_tier_rejects_all_worker_ops_with_zero_job_rows() {
         "expected Unsupported for Run, got {r_run:?}"
     );
 
-    // Stop daemon and verify ZERO job rows were created in BOTH private and published `jobs.db`!
     daemon.stop();
     for db in [state.join("pub/jobs.db"), state.join("daemon/jobs.db")] {
         let conn = Connection::open(&db).unwrap();
@@ -2493,7 +2319,6 @@ fn s9_target_specific_unsupported_operation_creates_zero_jobs() {
     let dir = TempDir::new("s9-target-op");
     let state = dir.path();
 
-    // Start from wave1_default, but mark `MachoArm64` `DecompFast` as Unsupported!
     let mut caps = CapabilityMatrix::wave1_default();
     for host in HostOsIsa::ALL {
         caps.insert(
@@ -2521,7 +2346,6 @@ fn s9_target_specific_unsupported_operation_creates_zero_jobs() {
     let bin_sha = BinarySha256::digest(b"s9-macho-arm64-sample");
     let slice_sha = SliceSha256(*bin_sha.as_sha256());
 
-    // Open succeeds (Index + Disasm are supported for MachoArm64).
     let open_job = match send_daemon_open(daemon.sock_path(), &File::open(&sample_path).unwrap()) {
         DaemonResponse::JobAccepted { job_id, .. } => job_id,
         other => panic!("expected JobAccepted for Open, got {other:?}"),
@@ -2531,7 +2355,6 @@ fn s9_target_specific_unsupported_operation_creates_zero_jobs() {
         JobState::Done
     );
 
-    // ViewMiss(C) requires DecompFast, which is Unsupported for MachoArm64 -> rejected with 0 new jobs!
     let r_vm = send_daemon_req(
         daemon.sock_path(),
         &DaemonRequest::ViewMiss {
@@ -2558,16 +2381,11 @@ fn s9_target_specific_unsupported_operation_creates_zero_jobs() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 12. S10: LocalGuest Defaults to ProcessJailedDegraded & CLI Flag Gate
-// ---------------------------------------------------------------------------
-
 #[test]
 fn s10_local_guest_defaults_to_degraded_and_cli_requires_explicit_flag() {
     let dir = TempDir::new("s10-local-guest");
     let state = dir.path();
 
-    // 1. `LocalGuestConfig::new` MUST default to `ProcessJailedDegraded` (never `MicrovmStrict`).
     let cfg = LocalGuestConfig::new(
         state.join("sock"),
         PathBuf::from("/bin/true"),
@@ -2592,7 +2410,6 @@ fn s10_local_guest_defaults_to_degraded_and_cli_requires_explicit_flag() {
         }
     }
 
-    // 2. `lysed --backend local-guest` WITHOUT `--allow-local-guest-for-test` must refuse to start!
     let lysed_bin = PathBuf::from(env!("CARGO_BIN_EXE_lysed"));
     let out = Command::new(&lysed_bin)
         .args([
@@ -2617,8 +2434,6 @@ fn s10_local_guest_defaults_to_degraded_and_cli_requires_explicit_flag() {
         "expected explicit error mentioning --allow-local-guest-for-test, got: {stderr}"
     );
 
-    // 3. `lysed` invoked with `--lyse-guest` + `--w-native` but NO `--backend` must NOT auto-select
-    //    `local-guest` and must refuse to start without a real VMM (`--vmm-bin` / `--kernel`)!
     let out_auto = Command::new(&lysed_bin)
         .args([
             "--state",
@@ -2636,10 +2451,6 @@ fn s10_local_guest_defaults_to_degraded_and_cli_requires_explicit_flag() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 13. S12: `SCM_RIGHTS` Rejects Non-Regular Pipe FD Immediately on `lysed.sock`
-// ---------------------------------------------------------------------------
-
 #[test]
 fn s12_open_rejects_pipe_fd_over_scm_rights_without_stalling() {
     let dir = TempDir::new("s12-pipe-scm");
@@ -2650,7 +2461,6 @@ fn s12_open_rejects_pipe_fd_over_scm_rights_without_stalling() {
     let transport = MockZone2A::new(0x1000_4000);
     let daemon = LyseDaemon::start(cfg, transport).unwrap();
 
-    // Keep `_writer` open so reading `reader` would block forever!
     let (reader, _writer) = std::io::pipe().expect("create OS pipe");
 
     let mut stream = UnixStream::connect(daemon.sock_path()).expect("connect lysed.sock");
@@ -2688,10 +2498,6 @@ fn s12_open_rejects_pipe_fd_over_scm_rights_without_stalling() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 14. S19: Corrupt `trust-pub/claims.db` Fails Job Instead of Publishing Empty Overlay
-// ---------------------------------------------------------------------------
-
 #[test]
 fn s19_corrupt_claims_db_fails_view_miss_instead_of_publishing_empty_overlay() {
     let dir = TempDir::new("s19-corrupt-claims-db");
@@ -2702,7 +2508,6 @@ fn s19_corrupt_claims_db_fails_view_miss_instead_of_publishing_empty_overlay() {
     let transport = MockZone2A::new(0x1000_4000);
     let daemon = LyseDaemon::start(cfg, transport).unwrap();
 
-    // 1. Open sample when `trust-pub/claims.db` does not exist yet -> succeeds cleanly.
     let sample_bytes = b"LYSE-S19-CORRUPT-CLAIMS-SAMPLE-0001";
     let sample_path = dir.path().join("sample.bin");
     fs::write(&sample_path, sample_bytes).unwrap();
@@ -2727,12 +2532,10 @@ fn s19_corrupt_claims_db_fails_view_miss_instead_of_publishing_empty_overlay() {
         .unwrap()
         .generation;
 
-    // 2. Write a corrupted `trust-pub/claims.db` file on disk.
     let trust_pub = state.join("trust-pub");
     fs::create_dir_all(&trust_pub).unwrap();
     fs::write(trust_pub.join("claims.db"), b"NOT-A-VALID-SQLITE-DATABASE").unwrap();
 
-    // 3. `ViewMiss(C)` and `ViewMiss(Asm)` MUST fail with `IntegrityFailure`, NOT publish an empty overlay!
     for kind in [FnRenderKind::C, FnRenderKind::Asm] {
         let vm_job = match send_daemon_req(
             daemon.sock_path(),
@@ -2772,13 +2575,6 @@ fn s19_corrupt_claims_db_fails_view_miss_instead_of_publishing_empty_overlay() {
     daemon.stop();
 }
 
-// ---------------------------------------------------------------------------
-// Wave 2 W2-HostCore: `sym` table, `imp.stub_va`, enriched `idx/`, batched T2,
-// `WaitJob`, background T2 warm-up, and socket bind order
-// ---------------------------------------------------------------------------
-
-/// [`synthetic_t0_t1_facts`] plus a named `main` (f2), a PLT stub for `printf`, a direct
-/// call from f1 into that stub, and two `sym` records.
 fn w2_facts(base_va: u64) -> T0T1Facts {
     let mut f = synthetic_t0_t1_facts(base_va);
     let f1 = base_va;
@@ -2834,7 +2630,6 @@ fn w2_ingest_populates_sym_stub_and_enriched_idx_with_cached_publication() {
     let (f1, f2, f3) = (base, base + 0x100, base + 0x200);
     let slice = SliceSha256::digest(b"w2-ingest-slice");
 
-    // A private `facts.db` from before `fn.sym` existed is migrated in place on open.
     let private = state.join("daemon/ws").join(slice.to_string());
     fs::create_dir_all(&private).unwrap();
     Connection::open(private.join("facts.db"))
@@ -2863,7 +2658,6 @@ fn w2_ingest_populates_sym_stub_and_enriched_idx_with_cached_publication() {
         )
         .unwrap();
 
-    // facts.db: `fn.sym`, `fn.name` from the symbol safe token, `lib` untouched by it.
     let pub_facts = ws.published_facts_path();
     let conn = open_immutable_ro(&pub_facts).unwrap();
     let fn_row = |va: u64| -> (String, i64, Option<String>) {
@@ -2879,7 +2673,6 @@ fn w2_ingest_populates_sym_stub_and_enriched_idx_with_cached_publication() {
     assert_eq!(fn_row(f2), ("main".into(), 0, Some(main_handle.clone())));
     assert_eq!(fn_row(f3), ("malloc".into(), 1, None));
 
-    // `imp.stub_va`, `file_off`, `len`, `byte_len`.
     let imp: (i64, i64, i64, i64, i64) = conn
         .query_row(
             "SELECT slot_va, stub_va, file_off, len, byte_len FROM imp",
@@ -2892,7 +2685,6 @@ fn w2_ingest_populates_sym_stub_and_enriched_idx_with_cached_publication() {
         ((base + 0x9000) as i64, (base + 0x3000) as i64, 0x3105, 6, 6)
     );
 
-    // `sym` table, written in the same generation.
     let mut stmt = conn
         .prepare("SELECT handle, va, file_off, byte_len, safe_token FROM sym ORDER BY file_off")
         .unwrap();
@@ -2933,7 +2725,6 @@ fn w2_ingest_populates_sym_stub_and_enriched_idx_with_cached_publication() {
     drop(stmt);
     drop(conn);
 
-    // idx/: enriched compact columns.
     let idx = ws.idx_dir();
     let read = |n: &str| fs::read_to_string(idx.join(n)).unwrap();
     let functions = read("functions.tsv");
@@ -2980,7 +2771,6 @@ fn w2_ingest_populates_sym_stub_and_enriched_idx_with_cached_publication() {
     );
     assert!(!functions.contains("lyse-fnhash-v1"));
 
-    // The PLT call renders as an import, not `direct sub_<stub>`.
     let calls = read("calls.tsv");
     let plt_rows: Vec<&str> = calls
         .lines()
@@ -2988,7 +2778,6 @@ fn w2_ingest_populates_sym_stub_and_enriched_idx_with_cached_publication() {
         .collect();
     assert_eq!(plt_rows.len(), 1, "{calls}");
     assert!(plt_rows[0].ends_with("\timport\t-\tprintf"), "{calls}");
-    // Callers and direct callees use the same names as functions.tsv.
     assert!(
         calls.contains(&format!("\tdirect\t0x{f2:x}\tmain\n")),
         "{calls}"
@@ -3039,12 +2828,10 @@ fn w2_ingest_populates_sym_stub_and_enriched_idx_with_cached_publication() {
         }
     }
 
-    // MANIFEST records every idx/ file exactly as published.
     for (name, e) in &m1.idx_files {
         assert_eq!(e.sha256, Sha256::digest(read(name).as_bytes()), "{name}");
     }
 
-    // A generation with unchanged idx/ content rewrites no idx/ file.
     let inodes = |ws: &WorkspaceStore| -> Vec<u64> {
         lyse_render::IDX_FILE_NAMES
             .iter()
@@ -3060,7 +2847,6 @@ fn w2_ingest_populates_sym_stub_and_enriched_idx_with_cached_publication() {
     let on_disk = Manifest::parse(&fs::read_to_string(ws.manifest_path()).unwrap()).unwrap();
     assert_eq!(on_disk, m2);
 
-    // Every fn/*.asm of the open is on disk.
     for va in [f1, f2, f3] {
         assert!(ws.fn_dir().join(format!("0x{va:x}.asm")).is_file());
     }
@@ -3086,12 +2872,10 @@ fn w2_batch_t2_publication_and_bg_t2_selection() {
         )
         .unwrap();
 
-    // Degree ties (2 each) break on size: f2 (0x60) before f1 (0x40). Library f3 is out.
     assert_eq!(ws.select_top_app_fns_for_bg_t2(48).unwrap(), vec![f2, f1]);
     assert_eq!(ws.select_top_app_fns_for_bg_t2(1).unwrap(), vec![f2]);
     assert!(ws.select_top_app_fns_for_bg_t2(0).unwrap().is_empty());
 
-    // Unknown-only batch publishes nothing.
     let t = sample_c_tokens(0xdead);
     assert!(matches!(
         ws.publish_decompiled_fns_batch(
@@ -3107,7 +2891,6 @@ fn w2_batch_t2_publication_and_bg_t2_selection() {
     ));
     assert_eq!(ws.current_generation(), m0.generation);
 
-    // A batch is one generation with every file on disk and unknown VAs skipped.
     let (t1, t2) = (sample_c_tokens(f1), sample_c_tokens(f2));
     let m = ws
         .publish_decompiled_fns_batch(
@@ -3148,7 +2931,6 @@ fn w2_wait_job_blocks_until_terminal_and_open_records_its_slice() {
     let daemon = LyseDaemon::start(cfg, transport).unwrap();
     let sock = daemon.sock_path().to_path_buf();
 
-    // Unknown job: typed NotFound, no blocking.
     let missing = JobId::from_parts(1, [7; 10]).unwrap();
     assert!(matches!(
         send_daemon_req(
@@ -3164,7 +2946,6 @@ fn w2_wait_job_blocks_until_terminal_and_open_records_its_slice() {
         })
     ));
 
-    // Open + WaitJob: terminal answer, and `pub/jobs.db` already names the opened slice.
     let open_job = match send_daemon_open(&sock, &File::open(&src_path).unwrap()) {
         DaemonResponse::JobAccepted { job_id, .. } => job_id,
         other => panic!("expected JobAccepted, got {other:?}"),
@@ -3201,7 +2982,6 @@ fn w2_wait_job_blocks_until_terminal_and_open_records_its_slice() {
     assert_eq!(slice, Some(slice_sha.to_string()));
     drop(jconn);
 
-    // A blocked T2 view miss: WaitJob times out non-terminal, then wakes on completion.
     let vm_job = match send_daemon_req(
         &sock,
         &DaemonRequest::ViewMiss {
@@ -3261,7 +3041,6 @@ fn w2_wait_job_blocks_until_terminal_and_open_records_its_slice() {
         }
     }
     releaser.join().unwrap();
-    // Woken by the terminal transition, not by the 30 s timeout.
     assert!(t1.elapsed() < Duration::from_secs(5), "{:?}", t1.elapsed());
     assert!(
         state
@@ -3301,7 +3080,6 @@ fn w2_bg_t2_warms_app_functions_in_batches_after_open() {
         assert!(Instant::now() < deadline, "background T2 never published");
         thread::sleep(Duration::from_millis(10));
     }
-    // One batch, app functions only (library 0x10004200 is skipped), no per-function T2.
     assert_eq!(
         *transport.batch_calls.lock().unwrap(),
         vec![vec![0x1000_4100, 0x1000_4000]]
@@ -3309,7 +3087,6 @@ fn w2_bg_t2_warms_app_functions_in_batches_after_open() {
     assert_eq!(transport.decomp_calls.load(Ordering::SeqCst), 0);
     assert!(!fn_dir.join("0x10004200.c").exists());
 
-    // The warm-up job is a background-priority `decomp_t2` job that finishes `done`.
     let (bg_id, priority): (String, i64) = Connection::open(state.join("daemon/jobs.db"))
         .unwrap()
         .query_row(
@@ -3331,14 +3108,12 @@ fn w2_bg_t2_warms_app_functions_in_batches_after_open() {
 fn w2_lysed_sock_is_not_bound_when_startup_fails_before_caps_and_jobs() {
     let dir = TempDir::new("w2-bind-order");
     let state = dir.path();
-    // `pub/` is a regular file, so publishing `pub/caps.tsv` fails.
     fs::write(state.join("pub"), b"not a directory").unwrap();
     let cfg = DaemonConfig::new(state.to_path_buf());
     let sock = cfg.sock_path.clone();
     assert!(LyseDaemon::start(cfg, MockZone2A::new(0x1000_4000)).is_err());
     assert!(!sock.exists(), "lysed.sock bound before startup completed");
 
-    // On success, the socket exists only alongside caps.tsv and jobs.db.
     fs::remove_file(state.join("pub")).unwrap();
     let cfg = DaemonConfig::new(state.to_path_buf());
     let daemon = LyseDaemon::start(cfg, MockZone2A::new(0x1000_4000)).unwrap();
@@ -3353,9 +3128,6 @@ fn w2_render_apple_o_dsync_matches_libc() {
     assert_eq!(lyse_render::APPLE_O_DSYNC, libc::O_DSYNC);
 }
 
-/// V10 Wave 2: `fn_imm`, `fn_algo`, `fn_profile`, and `fn_bounds` publish into
-/// `facts.db` as integers plus closed enum labels (INV-DB-5), with `u64` values stored
-/// bit-preserving as `i64`, and a re-index replaces them.
 #[test]
 fn inv_db_5_v10_semantic_tables_publish_integers_and_closed_labels() {
     let dir = TempDir::new("inv-db-v10-semantics");
@@ -3402,7 +3174,6 @@ fn inv_db_5_v10_semantic_tables_publish_integers_and_closed_labels() {
         n_tbl: 5,
         n_simd: u16::MAX,
     };
-    // A repeated `fn_va` keeps the last record (`INSERT OR REPLACE`), as for `fn`.
     facts.fn_profiles = vec![profile(base, 1), profile(base, 4)];
     facts.fn_bounds = vec![FnBoundsRecord {
         fn_va: base + 0x100,
@@ -3416,7 +3187,6 @@ fn inv_db_5_v10_semantic_tables_publish_integers_and_closed_labels() {
         sink_kind: BoundsSinkKind::InlineCopyLoop,
         verdict: BoundsVerdict::SignedGuardBypass,
     }];
-    // The records cross the wire unchanged.
     let frame = WorkerResponse::T0T1Result(Box::new(facts.clone()))
         .encode_frame()
         .unwrap();
@@ -3458,7 +3228,6 @@ fn inv_db_5_v10_semantic_tables_publish_integers_and_closed_labels() {
         assert!(names.iter().any(|n| n == idx), "missing index {idx}");
     }
 
-    // Every cell has the declared storage class: TEXT only for closed labels.
     let text_cols = ["tag", "guard_kind", "sink_kind", "verdict"];
     for table in ["fn_imm", "fn_algo", "fn_profile", "fn_bounds"] {
         let cols: Vec<String> = conn
@@ -3506,7 +3275,6 @@ fn inv_db_5_v10_semantic_tables_publish_integers_and_closed_labels() {
         .map(|r| (r.fn_va, r.insn_va, r.val, r.width))
         .collect();
     assert_eq!(imms, want);
-    // Bit-preserving: `u64::MAX` is stored as `-1` and found by the `val` index.
     let hit: i64 = conn
         .query_row(
             "SELECT insn_va FROM fn_imm WHERE val = ?1",
@@ -3591,7 +3359,6 @@ fn inv_db_5_v10_semantic_tables_publish_integers_and_closed_labels() {
     }
     drop(conn);
 
-    // Re-indexing without semantic facts empties every table.
     ingest(&mut ws, &synthetic_t0_t1_facts(base));
     let conn = open_immutable_ro(&ws.published_facts_path()).unwrap();
     for table in ["fn_imm", "fn_algo", "fn_profile", "fn_bounds"] {

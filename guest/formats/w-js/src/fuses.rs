@@ -1,18 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room Electron fuse wire reader (§8.3 component 4; see `PROVENANCE.md`).
-//!
-//! Electron embeds the 32-byte sentinel below, then a version byte, a fuse
-//! count, and one state byte per fuse (`'0'` disabled, `'1'` enabled, `'r'`
-//! removed). Only closed enum values leave this module.
-
 use crate::out::JsonOut;
 
 pub const SENTINEL: &[u8; 32] = b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX";
-/// Upper bound on the fuse count accepted from the binary.
 pub const MAX_FUSES: usize = 64;
 
-/// Known fuse positions of wire version 1, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FuseId {
     RunAsNode,
@@ -92,18 +84,15 @@ pub struct FuseWire {
     pub offset: u64,
     pub version: u8,
     pub fuses: Vec<(FuseId, FuseState)>,
-    /// The declared count ran past the end of the file or above [`MAX_FUSES`].
     pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Fuses {
-    /// Every sentinel occurrence; the first decodable one is in `wire`.
     pub sentinels: u32,
     pub wire: Option<FuseWire>,
 }
 
-/// Find all non-overlapping occurrences of `needle` (bounded by `limit`).
 pub fn find_all(hay: &[u8], needle: &[u8], limit: usize) -> Vec<usize> {
     let mut out = Vec::new();
     if needle.is_empty() || hay.len() < needle.len() {

@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-yara` CLI binary: isolated YARA rule matcher emitting strictly
-//! handle-only match records (`str@fo:0x<off>#<hash12>`) on stdout and typed
-//! error codes only on stderr.
-
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;

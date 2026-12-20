@@ -1,9 +1,3 @@
-//! Hand-written binary codec and CLI-argument serializer for [`VmSpec`] (zero `serde`).
-//!
-//! Supports both `--spec-stdin` (length-prefixed binary frame piped from `lysed`
-//! or `lyse-trustd`'s spawner) and explicit CLI flags (`--kernel`, `--kernel-fd`,
-//! `--rootfs`, `--rootfs-fd`, `--sample`, `--sample-fd`, etc.).
-
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -18,7 +12,6 @@ const SPEC_MAGIC: &[u8; 8] = b"LYSEVM01";
 const MAX_SPEC_BYTES: usize = 64 * 1024;
 const MAX_FIELD_BYTES: usize = 16 * 1024;
 
-/// Serialize a [`VmSpec`] into a validated binary frame (`LYSEVM01` || u32_le len || body).
 pub fn encode_spec_frame(spec: &VmSpec) -> Result<Vec<u8>, LaunchError> {
     spec.validate()?;
     let mut body = Vec::with_capacity(256);
@@ -44,7 +37,6 @@ pub fn encode_spec_frame(spec: &VmSpec) -> Result<Vec<u8>, LaunchError> {
     body.push(u8::from(spec.vsock.listen));
     body.extend_from_slice(&spec.scratch_quota_mib.to_le_bytes());
 
-    // Flags byte: bit 0 is debug_console_stdout (debug builds only, INV-RED-5).
     #[cfg(debug_assertions)]
     let flags: u8 = u8::from(spec.debug_console_stdout);
     #[cfg(not(debug_assertions))]
@@ -64,7 +56,6 @@ pub fn encode_spec_frame(spec: &VmSpec) -> Result<Vec<u8>, LaunchError> {
     Ok(frame)
 }
 
-/// Decode and validate a [`VmSpec`] from a binary frame.
 pub fn decode_spec_frame(frame: &[u8]) -> Result<VmSpec, LaunchError> {
     let rest = frame
         .strip_prefix(SPEC_MAGIC)
@@ -90,7 +81,6 @@ pub fn decode_spec_frame(frame: &[u8]) -> Result<VmSpec, LaunchError> {
     decode_body(body)
 }
 
-/// Read a binary-framed [`VmSpec`] from any [`Read`] stream (such as stdin).
 pub fn read_spec_frame<R: Read>(r: &mut R) -> Result<VmSpec, LaunchError> {
     let mut hdr = [0u8; 12];
     r.read_exact(&mut hdr)?;
@@ -110,7 +100,6 @@ pub fn read_spec_frame<R: Read>(r: &mut R) -> Result<VmSpec, LaunchError> {
     decode_body(&body)
 }
 
-/// Write a binary-framed [`VmSpec`] to any [`Write`] stream.
 pub fn write_spec_frame<W: Write>(w: &mut W, spec: &VmSpec) -> Result<(), LaunchError> {
     let bytes = encode_spec_frame(spec)?;
     w.write_all(&bytes)?;
@@ -118,7 +107,6 @@ pub fn write_spec_frame<W: Write>(w: &mut W, spec: &VmSpec) -> Result<(), Launch
     Ok(())
 }
 
-/// Convert a [`VmSpec`] into CLI arguments for `lyse-vmm --run-vm ...`.
 pub fn spec_to_cli_args(spec: &VmSpec) -> Vec<String> {
     let mut args = vec![
         "--run-vm".to_string(),

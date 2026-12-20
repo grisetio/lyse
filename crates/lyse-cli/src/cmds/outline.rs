@@ -1,37 +1,22 @@
 #![forbid(unsafe_code)]
 
-//! `lyse view 0xVA --outline`: a structural skeleton of a large `fn/` render with the
-//! exact `--lines S:E` range of every landmark, so an agent jumps to the relevant slice
-//! instead of paging blindly.
-//!
-//! The skeleton quotes only lines of the host-rendered `fn/` file, which `lyse view`
-//! prints anyway (INV-RED-1..7), and caps each quoted line.
-
 use lyse_proto::manifest::FnRenderKind;
 
-/// Functions with at most this many lines print in full instead of as a skeleton.
 pub const OUTLINE_FULL_MAX_LINES: usize = 120;
-/// Most landmarks listed; shallow and large blocks win when there are more.
 const MAX_LANDMARKS: usize = 72;
-/// Longest quoted landmark text, in bytes.
 const TEXT_MAX: usize = 72;
-/// Smallest `if` block worth listing.
 const MIN_IF_LINES: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Landmark {
-    /// 1-based file line numbers, as `--lines` takes them.
     pub start: usize,
     pub end: usize,
-    /// Brace depth of the statement inside the function body (1 = top level).
     pub depth: usize,
     pub kind: &'static str,
     pub text: String,
-    /// `case` labels directly inside a `switch`.
     pub cases: usize,
 }
 
-/// Per-line brace depths: `(before, max, after)`.
 fn brace_depths(lines: &[&str]) -> Vec<(usize, usize, usize)> {
     let mut depth = 0usize;
     let mut in_block_comment = false;
@@ -124,11 +109,8 @@ fn clip(s: &str) -> String {
     format!("{}...", &s[..end])
 }
 
-/// Signature range (1-based, inclusive) and every control-flow landmark of a C render.
-/// `lines[0]` is the `// lyse gen=` header.
 pub fn c_landmarks(lines: &[&str]) -> (Option<(usize, usize)>, Vec<Landmark>) {
     let depths = brace_depths(lines);
-    // The signature runs from the first code line to the line that opens the body.
     let first_code = lines
         .iter()
         .enumerate()
@@ -146,7 +128,6 @@ pub fn c_landmarks(lines: &[&str]) -> (Option<(usize, usize)>, Vec<Landmark>) {
     let mut marks: Vec<Landmark> = Vec::new();
     for (i, line) in lines.iter().enumerate().skip(1) {
         let trimmed = line.trim_start();
-        // `} while (x);` closes a `do`, and `} else ...` continues an `if` chain.
         if trimmed.starts_with('}') {
             continue;
         }
@@ -179,7 +160,6 @@ pub fn c_landmarks(lines: &[&str]) -> (Option<(usize, usize)>, Vec<Landmark>) {
     (sig, marks)
 }
 
-/// Last line (1-based) of the statement starting at `i` with brace depth `d`.
 fn block_end(lines: &[&str], depths: &[(usize, usize, usize)], i: usize, d: usize) -> usize {
     let mut opened = false;
     for j in i..lines.len() {
@@ -201,7 +181,6 @@ fn block_end(lines: &[&str], depths: &[(usize, usize, usize)], i: usize, d: usiz
     i + 1
 }
 
-/// Asm landmarks: each label line starts a block that runs to the next label.
 pub fn asm_landmarks(lines: &[&str]) -> Vec<Landmark> {
     let starts: Vec<usize> = lines
         .iter()
@@ -229,8 +208,6 @@ pub fn asm_landmarks(lines: &[&str]) -> Vec<Landmark> {
     out
 }
 
-/// Keep at most [`MAX_LANDMARKS`]: every switch and loop plus `if` blocks of at least
-/// [`MIN_IF_LINES`] lines, preferring shallow then large blocks; file order.
 fn select(mut marks: Vec<Landmark>) -> (Vec<Landmark>, usize) {
     let total = marks.len();
     marks.retain(|m| m.kind != "if" || m.end + 1 - m.start >= MIN_IF_LINES);
@@ -253,7 +230,6 @@ fn select(mut marks: Vec<Landmark>) -> (Vec<Landmark>, usize) {
     (marks, total - shown)
 }
 
-/// The skeleton of `content`, or `None` when the render is short enough to print whole.
 pub fn outline_lines(va: u64, kind: FnRenderKind, content: &str) -> Option<Vec<String>> {
     let lines: Vec<&str> = content.lines().collect();
     if lines.len() <= OUTLINE_FULL_MAX_LINES {
@@ -397,7 +373,6 @@ mod tests {
             out.iter()
                 .any(|l| l == "--lines 6:15   switch switch (b) { [cases=3]")
         );
-        // The 1-line `if` is too small to list.
         assert!(!out.iter().any(|l| l.starts_with("--lines 23:23")));
         assert!(out.len() < 20);
     }

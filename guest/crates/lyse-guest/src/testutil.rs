@@ -1,11 +1,8 @@
-//! Test helpers: temporary directories without external crates.
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
-/// A directory removed on drop. Names stay short so Unix socket paths fit.
 pub struct TempDir(PathBuf);
 
 impl TempDir {

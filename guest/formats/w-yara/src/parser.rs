@@ -1,13 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust YARA rule source parser supporting text literals (`ascii`, `wide`,
-//! `nocase`, `fullword`, `xor`), hex patterns (wildcards, jumps, alternations),
-//! regex patterns, and boolean/quantifier/count/offset conditions.
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::wire::{ErrorCode, TypedError};
 
-/// Modifiers attached to a YARA string definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StringModifiers {
     pub ascii: bool,
@@ -17,7 +12,6 @@ pub struct StringModifiers {
     pub xor_range: Option<(u8, u8)>,
 }
 
-/// Parsed pattern payload for one YARA `$id` string definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatternKind {
     Text {
@@ -25,7 +19,6 @@ pub enum PatternKind {
         mods: StringModifiers,
     },
     Hex {
-        /// Byte-level regex string compiled from YARA hex syntax.
         byte_regex: String,
     },
     Regex {
@@ -36,7 +29,6 @@ pub enum PatternKind {
     },
 }
 
-/// One string definition inside a YARA rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatternDef {
     pub id: String,
@@ -44,7 +36,6 @@ pub struct PatternDef {
     pub kind: PatternKind,
 }
 
-/// Selector for `N of (...)` quantifiers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatternSet {
     Them,
@@ -52,7 +43,6 @@ pub enum PatternSet {
     Prefix(String),
 }
 
-/// Comparison operator inside a YARA condition expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmpOp {
     Eq,
@@ -63,7 +53,6 @@ pub enum CmpOp {
     Ge,
 }
 
-/// Parsed YARA condition AST.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CondExpr {
     Bool(bool),
@@ -79,13 +68,11 @@ pub enum CondExpr {
     Add(Box<CondExpr>, Box<CondExpr>),
     Sub(Box<CondExpr>, Box<CondExpr>),
     Quantifier {
-        /// `None` means `all`; `Some(n)` means at least `n` (where `any` = `Some(1)`).
         min_required: Option<usize>,
         set: PatternSet,
     },
 }
 
-/// Parsed YARA rule AST (rule name is immediately redacted to a handle for output).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedRule {
     pub index: u32,
@@ -490,7 +477,6 @@ fn hex_nibble(b: u8) -> Result<u8, TypedError> {
     }
 }
 
-/// Parse one or more YARA rules from `source`.
 pub fn parse_ruleset(
     source: &str,
     max_rules: usize,
@@ -503,7 +489,6 @@ pub fn parse_ruleset(
         if rules.len() >= max_rules {
             return Err(TypedError::new(ErrorCode::SizeLimitExceeded, 810));
         }
-        // Skip optional `private` / `global` modifiers or `import "..."`
         let (_, first) = lex.read_ident()?;
         if first == "import" {
             let _ = lex.read_quoted_bytes()?;
@@ -525,7 +510,6 @@ pub fn parse_ruleset(
             name.as_bytes(),
         );
 
-        // Optional `: tag1 tag2`
         if lex.peek() == Some(b':') {
             lex.expect_byte(b':')?;
             while lex.peek() != Some(b'{') {
@@ -542,7 +526,6 @@ pub fn parse_ruleset(
             lex.expect_byte(b':')?;
             match section {
                 "meta" => {
-                    // Parse and discard metadata key=value pairs (never emitted).
                     while let Some(next) = lex.peek() {
                         if next == b'}' {
                             break;

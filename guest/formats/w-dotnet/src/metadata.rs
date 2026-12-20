@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room ECMA-335 PE/CLI metadata parser (`IMAGE_COR20_HEADER`, `BSJB`
-//! metadata root, `#~`/`#-` tables, `#Strings`, `#US`, `#GUID`, `#Blob`).
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::wire::{ErrorCode, TypedError};
 use object::LittleEndian as LE;
@@ -11,7 +8,6 @@ use object::read::pe::{ImageNtHeaders, PeFile32, PeFile64};
 
 const BSJB_SIGNATURE: u32 = 0x424a_5342;
 
-/// Resource limits for ECMA-335 metadata parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DotNetLimits {
     pub max_streams: usize,
@@ -31,7 +27,6 @@ impl Default for DotNetLimits {
     }
 }
 
-/// Parsed `IMAGE_COR20_HEADER` (ECMA-335 II.25.3.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cor20Header {
     pub cb: u32,
@@ -47,7 +42,6 @@ pub struct Cor20Header {
     pub strong_name_size: u32,
 }
 
-/// Redacted ECMA-335 `TypeDef` table row (table 0x02).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypeDefFact {
     pub rid: u32,
@@ -59,7 +53,6 @@ pub struct TypeDefFact {
     pub method_list: u32,
 }
 
-/// Redacted ECMA-335 `TypeRef` table row (table 0x01).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypeRefFact {
     pub rid: u32,
@@ -68,7 +61,6 @@ pub struct TypeRefFact {
     pub namespace_handle: Handle,
 }
 
-/// Redacted ECMA-335 `MethodDef` table row (table 0x06).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MethodDefFact {
     pub rid: u32,
@@ -80,7 +72,6 @@ pub struct MethodDefFact {
     pub param_list: u32,
 }
 
-/// Redacted ECMA-335 `MemberRef` table row (table 0x0A).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemberRefFact {
     pub rid: u32,
@@ -89,7 +80,6 @@ pub struct MemberRefFact {
     pub sig_handle: Handle,
 }
 
-/// Redacted ECMA-335 `#US` User String entry (`str@us:0x<off>#<hash12>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserStringFact {
     pub heap_offset: u32,
@@ -97,7 +87,6 @@ pub struct UserStringFact {
     pub handle: Handle,
 }
 
-/// Closed ECMA-335 metadata report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DotNetReport {
     pub is_pe64: bool,
@@ -137,7 +126,6 @@ fn u64_le(data: &[u8], off: usize) -> Option<u64> {
     ]))
 }
 
-/// Read an ECMA-335 compressed unsigned integer (II.23.2).
 fn read_compressed_uint(data: &[u8], off: &mut usize) -> Option<u32> {
     let b0 = *data.get(*off)?;
     if b0 & 0x80 == 0 {
@@ -269,7 +257,6 @@ impl<'a> Heaps<'a> {
     }
 }
 
-/// Parse a .NET PE32/PE32+ assembly and emit strictly redacted ECMA-335 facts.
 pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetReport, TypedError> {
     let (is_pe64, clr_rva, _clr_size, sections) = extract_pe_clr_location(data)?;
     let cor20_off = rva_to_offset(&sections, clr_rva)
@@ -304,7 +291,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
         return Err(TypedError::new(ErrorCode::ValidationFailed, 107));
     }
 
-    // BSJB Metadata Root (ECMA-335 II.24.2.1)
     if u32_le(data, meta_off) != Some(BSJB_SIGNATURE) {
         return Err(TypedError::new(ErrorCode::ValidationFailed, 108));
     }
@@ -319,14 +305,16 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
         return Err(TypedError::new(ErrorCode::ValidationFailed, 109));
     }
     let ver_raw = &data[ver_start..ver_end];
-    let ver_trim = ver_raw.iter().position(|&b| b == 0).unwrap_or(ver_raw.len());
+    let ver_trim = ver_raw
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(ver_raw.len());
     let metadata_version_handle = Handle::from_raw_bytes(
         HandleKind::Str,
         HandleLoc::FileOff(ver_start as u64),
         &ver_raw[..ver_trim],
     );
 
-    // Flags (u16) + Streams count (u16)
     let stream_count = u16_le(data, ver_end + 2).unwrap_or(0) as usize;
     if stream_count > limits.max_streams {
         return Err(TypedError::new(ErrorCode::SizeLimitExceeded, 110));
@@ -381,10 +369,9 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
         }
     }
 
-    // Parse #US heap (User Strings -> HandleLoc::UserStr!)
     let mut user_strings = Vec::new();
     if let Some(us) = us_stream {
-        let mut off = 1usize; // byte 0 is empty sentinel
+        let mut off = 1usize;
         while off < us.size {
             if user_strings.len() >= limits.max_user_strings {
                 return Err(TypedError::new(ErrorCode::SizeLimitExceeded, 114));
@@ -401,7 +388,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
                 break;
             }
             if blob_len_usize > 0 {
-                // ECMA-335 II.24.2.4: UTF-16LE bytes followed by 1 terminal byte.
                 let str_len = blob_len_usize.saturating_sub(1);
                 let raw_utf16 = &data[abs..abs + str_len];
                 if !raw_utf16.is_empty() {
@@ -421,7 +407,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
         }
     }
 
-    // Parse #GUID heap
     let mut guids = Vec::new();
     if let Some(g) = guid_stream {
         let count = g.size / 16;
@@ -435,7 +420,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
         }
     }
 
-    // Count #Blob entries
     let mut blob_count = 0u32;
     if let Some(bl) = blob_stream {
         let mut off = 1usize;
@@ -462,7 +446,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
         blobs: blob_stream,
     };
 
-    // Parse #~ or #- metadata tables
     let mut is_compressed_tables = true;
     let mut valid_tables_mask = 0u64;
     let mut table_row_counts = [0u32; 64];
@@ -497,15 +480,9 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
         let guid_w: usize = if heap_sizes & 0x02 != 0 { 4 } else { 2 };
         let blob_w: usize = if heap_sizes & 0x04 != 0 { 4 } else { 2 };
 
-        let tbl_w = |tid: usize| -> usize {
-            if table_row_counts[tid] < 65_536 { 2 } else { 4 }
-        };
+        let tbl_w = |tid: usize| -> usize { if table_row_counts[tid] < 65_536 { 2 } else { 4 } };
         let coded_w = |bits: u32, tids: &[usize]| -> usize {
-            let max_rows = tids
-                .iter()
-                .map(|&t| table_row_counts[t])
-                .max()
-                .unwrap_or(0);
+            let max_rows = tids.iter().map(|&t| table_row_counts[t]).max().unwrap_or(0);
             let limit = 1u32 << (16 - bits);
             if max_rows < limit { 2 } else { 4 }
         };
@@ -521,8 +498,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
             Ok(val)
         };
 
-        // Walk tables 0x00..=0x0A in ECMA-335 order (stopping after MemberRef 0x0A,
-        // since all required core tables live in 0x00..=0x0A).
         let typedef_or_ref_w = coded_w(2, &[0x02, 0x01, 0x1B]);
         let resolution_scope_w = coded_w(2, &[0x00, 0x1A, 0x23, 0x01]);
         let member_ref_parent_w = coded_w(3, &[0x02, 0x01, 0x1A, 0x06, 0x1B]);
@@ -533,7 +508,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
             }
             match tid {
                 0x00 => {
-                    // Module: Generation(2) + Name(str) + Mvid(guid) + EncId(guid) + EncBaseId(guid)
                     let row_sz = 2 + str_w + 3 * guid_w;
                     let skip = (rows as usize)
                         .checked_mul(row_sz)
@@ -544,7 +518,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
                         .ok_or_else(|| TypedError::new(ErrorCode::ValidationFailed, 120))?;
                 }
                 0x01 => {
-                    // TypeRef: ResolutionScope + TypeName(str) + TypeNamespace(str)
                     for rid in 1..=rows {
                         let scope = read_idx(&mut pos, resolution_scope_w)?;
                         let name_i = read_idx(&mut pos, str_w)?;
@@ -558,7 +531,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
                     }
                 }
                 0x02 => {
-                    // TypeDef: Flags(4) + TypeName(str) + TypeNamespace(str) + Extends(TypeDefOrRef) + FieldList + MethodList
                     let field_w = tbl_w(0x04);
                     let method_w = tbl_w(0x06);
                     for rid in 1..=rows {
@@ -582,7 +554,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
                     }
                 }
                 0x03 => {
-                    // FieldPtr (uncompressed #- only): Field(tbl 0x04)
                     let skip = (rows as usize).saturating_mul(tbl_w(0x04));
                     pos = pos
                         .checked_add(skip)
@@ -590,7 +561,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
                         .ok_or_else(|| TypedError::new(ErrorCode::ValidationFailed, 122))?;
                 }
                 0x04 => {
-                    // Field: Flags(2) + Name(str) + Signature(blob)
                     let row_sz = 2 + str_w + blob_w;
                     let skip = (rows as usize).saturating_mul(row_sz);
                     pos = pos
@@ -599,7 +569,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
                         .ok_or_else(|| TypedError::new(ErrorCode::ValidationFailed, 122))?;
                 }
                 0x05 => {
-                    // MethodPtr (uncompressed #- only): Method(tbl 0x06)
                     let skip = (rows as usize).saturating_mul(tbl_w(0x06));
                     pos = pos
                         .checked_add(skip)
@@ -607,7 +576,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
                         .ok_or_else(|| TypedError::new(ErrorCode::ValidationFailed, 122))?;
                 }
                 0x06 => {
-                    // MethodDef: RVA(4) + ImplFlags(2) + Flags(2) + Name(str) + Signature(blob) + ParamList(tbl 0x08)
                     let param_w = tbl_w(0x08);
                     for rid in 1..=rows {
                         let rva = u32_le(data, pos)
@@ -632,7 +600,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
                     }
                 }
                 0x07 => {
-                    // ParamPtr (uncompressed #- only)
                     let skip = (rows as usize).saturating_mul(tbl_w(0x08));
                     pos = pos
                         .checked_add(skip)
@@ -640,7 +607,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
                         .ok_or_else(|| TypedError::new(ErrorCode::ValidationFailed, 124))?;
                 }
                 0x08 => {
-                    // Param: Flags(2) + Sequence(2) + Name(str)
                     let row_sz = 4 + str_w;
                     let skip = (rows as usize).saturating_mul(row_sz);
                     pos = pos
@@ -649,7 +615,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
                         .ok_or_else(|| TypedError::new(ErrorCode::ValidationFailed, 124))?;
                 }
                 0x09 => {
-                    // InterfaceImpl: Class(tbl 0x02) + Interface(TypeDefOrRef)
                     let row_sz = tbl_w(0x02) + typedef_or_ref_w;
                     let skip = (rows as usize).saturating_mul(row_sz);
                     pos = pos
@@ -658,7 +623,6 @@ pub fn parse_dotnet_pe(data: &[u8], limits: &DotNetLimits) -> Result<DotNetRepor
                         .ok_or_else(|| TypedError::new(ErrorCode::ValidationFailed, 124))?;
                 }
                 0x0A => {
-                    // MemberRef: Class(MemberRefParent) + Name(str) + Signature(blob)
                     for rid in 1..=rows {
                         let class_coded = read_idx(&mut pos, member_ref_parent_w)?;
                         let name_i = read_idx(&mut pos, str_w)?;

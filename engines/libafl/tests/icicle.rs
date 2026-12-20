@@ -1,14 +1,3 @@
-//! Live icicle-vm smoke test (feature `libafl-fuzz`).
-//!
-//! Needs two inputs the default build cannot assume, so it skips unless both
-//! are set:
-//!
-//! - `LYSE_SLEIGH_DIR`: a Ghidra `Processors` directory (the repository builds
-//!   one as `ghidra-sleigh-specs` in `nix/images.nix`).
-//! - `LYSE_ICICLE_FIXTURE`: an x86-64 ELF whose entry point is
-//!   `void fuzz(const uint8_t *d, size_t n)` that writes to address 0x10 when
-//!   the input starts with `BUG`. See README.md for the two-line build.
-
 #![cfg(feature = "libafl-fuzz")]
 
 use lyse_engine_libafl::driver_config;

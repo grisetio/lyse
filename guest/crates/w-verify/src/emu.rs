@@ -1,26 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Isolated `icicle-vm` execution engine for `--role target-emu` and
-//! `--role candidate-emu` (INV-2B-5, INV-2B-6, §7.3).
-//!
-//! Runs `icicle-vm` in pure-Rust interpreter mode (`enable_jit = false`) so
-//! neither emulator process ever maps `PROT_EXEC` memory and both can lock down
-//! under `lyse-jail`'s `strict-rust` profile on Linux.
-//!
-//! `target-emu` runs in closure mode: every in-binary code range
-//! ([`EmuInit::closure_code_ranges`]) executes natively, so the root function's internal callees
-//! run without stubs, under one shared instruction budget and a bounded call depth (tracked on
-//! `icicle-vm`'s shadow stack). Control that leaves the closure (an import thunk, an unresolved
-//! GOT/IAT slot, unmapped memory) or a system call ends the case as an unstubbed call; a
-//! `--stub` address is answered by its stub wherever it lies.
-//!
-//! Integer SIMD (SSE/AVX/NEON loads, stores, shuffles, and lane arithmetic, as emitted by
-//! `clang -O2` vectorized loops and struct copies) executes under its SLEIGH semantics. Only
-//! floating-point p-code (`FloatAdd`, `IntToFloat`, ...) ends a target case as `FpSimd`: the
-//! integer-only harness ABI passes no floating-point arguments, and rounding of compiled
-//! floating-point code depends on contraction and evaluation choices the candidate need not
-//! share.
-
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, BufReader, BufWriter};
@@ -47,7 +26,6 @@ const EVENT_UNSTUBBED_CALL: u64 = 2;
 const EVENT_CALL_DEPTH: u64 = 3;
 const EVENT_STUB_BASE: u64 = 0x1000;
 
-/// Per-case mutable state shared between `icicle-vm` hooks and `VerifyEnv`.
 #[derive(Default)]
 struct CaseRunState {
     hit_blocks: BTreeSet<u32>,
@@ -113,8 +91,6 @@ impl Environment for VerifyEnv {
                     }
                 };
                 match self.abi_regs.return_from_stub(cpu, retval) {
-                    // The stub returned without a `ret`: drop the shadow-stack entry its call
-                    // pushed, so call depth stays exact across repeated stub calls.
                     Ok(ret_addr) => cpu.pop_shadow_stack(ret_addr),
                     Err(_) => {
                         return Some(VmExit::UnhandledException((
@@ -161,7 +137,6 @@ fn is_float_pcode_op(op: Op) -> bool {
     )
 }
 
-/// `[lo, hi)` code ranges with a sorted binary-search lookup.
 #[derive(Clone, Debug, Default)]
 struct CodeRanges(Vec<(u64, u64)>);
 
@@ -192,15 +167,6 @@ impl CodeRanges {
     }
 }
 
-/// Code injector for `target-emu`:
-/// - Tracks executed root-function basic blocks (`hit_blocks`)
-/// - Tracks the last executed instruction PC inside the target (every lifted block's final
-///   instruction, including internal callees and return continuations) for accurate mismatch PCs
-/// - Flags executed floating-point p-code (`FpSimd`); integer SIMD and Crypto-ISA userops run
-///   natively
-/// - Flags control reaching code outside the closure that is not a stub or the return sentinel
-///   (`UnstubbedCall`)
-/// - Checks the call depth at every lifted block group entry inside the closure
 struct TargetCodeInjector {
     return_sentinel_va: u64,
     block_va_set: HashSet<u64>,
@@ -219,14 +185,10 @@ impl CodeInjector for TargetCodeInjector {
         let entry_block = &mut code.blocks[group.blocks.0];
         let start = entry_block.start;
 
-        // Stubs and the return sentinel are handled by their own hooks/breakpoints and must not
-        // overwrite `last_target_pc` or run target instrumentation.
         if start == self.return_sentinel_va || self.stub_vas.contains(&start) {
             return;
         }
 
-        // Control left the binary's own code: an import thunk, an unresolved pointer slot, or a
-        // non-code address -> UnstubbedCall.
         if !self.closure.is_empty() && !self.closure.contains(start) {
             entry_block
                 .pcode
@@ -293,9 +255,7 @@ impl CodeInjector for TargetCodeInjector {
     }
 }
 
-/// Map all segments into `vm.cpu.mem` with page-aligned merging and exact permissions.
 fn map_segments(vm: &mut Vm, segments: &[MappedSegment]) -> Result<(), String> {
-    // Collect page permissions across all segments.
     let mut page_perms: BTreeMap<u64, u8> = BTreeMap::new();
     for seg in segments {
         if seg.mem_size == 0 {
@@ -323,7 +283,6 @@ fn map_segments(vm: &mut Vm, segments: &[MappedSegment]) -> Result<(), String> {
         }
     }
 
-    // Coalesce contiguous pages with identical permissions and map them.
     let mut run_start: Option<(u64, u64, u8)> = None;
     for (page, p) in page_perms {
         match run_start {
@@ -365,7 +324,6 @@ fn map_segments(vm: &mut Vm, segments: &[MappedSegment]) -> Result<(), String> {
         ));
     }
 
-    // Write initialized segment data (using perm::NONE to bypass guest write protection).
     for seg in segments {
         if !seg.data.is_empty() {
             let len = seg.data.len().min(seg.mem_size as usize);
@@ -381,17 +339,14 @@ fn map_segments(vm: &mut Vm, segments: &[MappedSegment]) -> Result<(), String> {
 
 fn is_excluded_written_page(page_va: u64, role: EmuRole, abi_kind: AbiKind) -> bool {
     let stack_base = abi_kind.stack_base();
-    // Stack pages are function-local scratch.
     if (stack_base..stack_base + STACK_SIZE).contains(&page_va) {
         return true;
     }
-    // Input/out buffers are compared explicitly byte-for-byte in `out_buffers`.
     let input_buf_base = abi_kind.input_buf_base();
     let buf_end = input_buf_base + 64 * INPUT_BUF_STRIDE;
     if (input_buf_base..buf_end).contains(&page_va) {
         return true;
     }
-    // Candidate's private relocated data/GOT pages live at candidate_code_base..stub_trampoline_base.
     let cand_base = abi_kind.candidate_code_base();
     let stub_base = abi_kind.stub_trampoline_base();
     if role == EmuRole::Candidate && (cand_base..stub_base).contains(&page_va) {
@@ -412,7 +367,6 @@ fn read_page_digest(vm: &mut Vm, page_va: u64) -> Option<[u8; 32]> {
         h.update(&page);
         return Some(h.finalize());
     }
-    // Partial page mapping fallback (byte-by-byte).
     let mut any = false;
     for (i, slot) in page.iter_mut().enumerate() {
         let mut b = [0u8; 1];
@@ -435,7 +389,6 @@ fn read_page_digest(vm: &mut Vm, page_va: u64) -> Option<[u8; 32]> {
     }
 }
 
-/// Apply `lyse-jail` `strict-rust` lockdown on Linux (`INV-2A-5`, `INV-2B-5`).
 pub fn apply_strict_rust_jail(no_jail_for_test: bool) -> Result<(), String> {
     if no_jail_for_test {
         return Ok(());
@@ -447,13 +400,11 @@ pub fn apply_strict_rust_jail(no_jail_for_test: bool) -> Result<(), String> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        // On macOS development/test hosts, Linux seccomp/Landlock do not exist.
         let _ = lyse_jail::lock_down_no_exec();
         Ok(())
     }
 }
 
-/// Main loop for `--role target-emu` and `--role candidate-emu`.
 pub fn run_emulator_role(expected_role: EmuRole, no_jail_for_test: bool) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -480,9 +431,6 @@ pub fn run_emulator_role(expected_role: EmuRole, no_jail_for_test: bool) -> io::
         }
     };
 
-    // Seal this emulator process with `strict-rust` BEFORE executing any target or
-    // candidate machine code (INV-2B-5). Because `enable_jit = false`, `icicle-vm`
-    // runs purely in its Rust p-code interpreter and never maps `PROT_EXEC`.
     if let Err(msg) = apply_strict_rust_jail(no_jail_for_test) {
         let resp = EmuReady::Err(msg);
         write_ipc_frame(&mut writer, &resp.encode())?;
@@ -502,9 +450,7 @@ pub fn run_emulator_role(expected_role: EmuRole, no_jail_for_test: bool) -> io::
 
 struct EmulatorSession {
     role: EmuRole,
-    /// `target-emu` closure ranges (empty for `candidate-emu`).
     closure: CodeRanges,
-    /// Addresses outside the closure that are not escapes: stubs and the return sentinel.
     escape_exempt: HashSet<u64>,
     entry_va: u64,
     insn_budget: u64,
@@ -525,10 +471,7 @@ fn build_emulator_session_for_abi(
     abi_kind: AbiKind,
 ) -> Result<EmulatorSession, String> {
     let mut config = Config::from_target_triple(abi_kind.icicle_triple());
-    // Pure-Rust interpreter mode: compatible with `lyse-jail` `strict-rust` (no PROT_EXEC).
     config.enable_jit = false;
-    // `target-emu` keeps a shadow stack of return addresses (pushed by lifted calls, popped by
-    // returns, never checked) whose depth bounds closure recursion.
     let track_depth = init.role == EmuRole::Target && init.max_call_depth > 0;
     config.shadow_stack = if track_depth {
         ShadowStackState::Debug
@@ -542,18 +485,13 @@ fn build_emulator_session_for_abi(
     vm.enable_jit = false;
     vm.enable_recompilation = false;
 
-    // Install pure-Rust Crypto-ISA SLEIGH `CALLOTHER` handlers (AES-NI/VAES, PCLMUL/PMULL,
-    // CRC32/CRC32C, SHA-NI/ARMv8 SHA-256) so hardware crypto executes natively.
     crypto_isa::install_crypto_userops(&mut vm);
 
     let abi_regs = AbiRegs::resolve(&vm.cpu, abi_kind)?;
     let state = Rc::new(RefCell::new(CaseRunState::default()));
 
-    // Map target / candidate segments.
     map_segments(&mut vm, &init.segments)?;
 
-    // Install write hooks on every writable shared data segment so `written_pages`
-    // captures every global `.data`/`.bss` write reliably across snapshot restores.
     for seg in &init.segments {
         if !seg.write || seg.mem_size == 0 {
             continue;
@@ -575,7 +513,6 @@ fn build_emulator_session_for_abi(
         );
     }
 
-    // Map stack (1 MiB with unmapped guard pages above and below).
     let stack_base = abi_kind.stack_base();
     if !vm.cpu.mem.map_memory_len(
         stack_base,
@@ -588,7 +525,6 @@ fn build_emulator_session_for_abi(
         return Err("failed to map emulated stack".into());
     }
 
-    // Map return sentinel page and place a breakpoint on it.
     let return_sentinel_va = abi_kind.return_sentinel_va();
     if !vm.cpu.mem.map_memory_len(
         return_sentinel_va,
@@ -610,12 +546,10 @@ fn build_emulator_session_for_abi(
         .map_err(|e| format!("failed to write return sentinel: {e}"))?;
     vm.add_breakpoint(return_sentinel_va);
 
-    // Map stub trampolines (if not already mapped) and register stub hooks.
     let mut stub_vas = HashSet::new();
     for (idx, stub) in init.stubs.iter().enumerate() {
         stub_vas.insert(stub.va);
         let page = stub.va & !0xfff;
-        // Map page if not already mapped (e.g., STUB_TRAMPOLINE_BASE or unmapped PLT slot).
         let mut probe = [0u8; 1];
         if vm
             .cpu
@@ -642,8 +576,6 @@ fn build_emulator_session_for_abi(
         });
     }
 
-    // Install Target-role instrumentation: basic-block coverage, last-executed PC tracking,
-    // FP/SIMD detection, and unstubbed external call detection.
     if init.role == EmuRole::Target {
         let block_index: HashMap<u64, u32> = init
             .target_blocks
@@ -801,8 +733,6 @@ impl EmulatorSession {
             };
         }
 
-        // Clear dirty-page tracking AFTER input/stack setup so only writes performed
-        // by the emulated function are recorded in `written_pages`.
         self.vm.cpu.mem.clear_page_modification_log();
         self.state.borrow_mut().written_pages.clear();
 
@@ -832,9 +762,6 @@ impl EmulatorSession {
             )
         };
 
-        // In closure mode, a fault while fetching from outside the binary's code (a call
-        // through an unresolved GOT/IAT slot into unmapped or non-executable memory) is a call
-        // that left the binary, and a system call is an external effect: both are unstubbed.
         let escaped_pc = match exit {
             VmExit::UnhandledException((code, _))
                 if self.role == EmuRole::Target && !self.closure.is_empty() =>
@@ -1019,20 +946,9 @@ mod tests {
     #[test]
     fn target_emu_runs_x86_64_aesenc_and_crc32_without_fpsimd_or_unsupported() {
         let code_va = 0x0010_0000u64;
-        // Function: (rdi = u32 data, rsi = const u8* state16, rdx = const u8* key16) -> u64
-        //   f3 0f 6f 06        movdqu xmm0, [rsi]
-        //   f3 0f 6f 0a        movdqu xmm1, [rdx]
-        //   66 0f 38 dc c1     aesenc xmm0, xmm1
-        //   66 0f 7e c0        movd   eax, xmm0
-        //   f2 0f 38 f1 c7     crc32  eax, edi
-        //   c3                 ret
         let code: &[u8] = &[
-            0xf3, 0x0f, 0x6f, 0x06, // movdqu xmm0, [rsi]
-            0xf3, 0x0f, 0x6f, 0x0a, // movdqu xmm1, [rdx]
-            0x66, 0x0f, 0x38, 0xdc, 0xc1, // aesenc xmm0, xmm1
-            0x66, 0x0f, 0x7e, 0xc0, // movd eax, xmm0
-            0xf2, 0x0f, 0x38, 0xf1, 0xc7, // crc32 eax, edi
-            0xc3, // ret (at code_va + 22)
+            0xf3, 0x0f, 0x6f, 0x06, 0xf3, 0x0f, 0x6f, 0x0a, 0x66, 0x0f, 0x38, 0xdc, 0xc1, 0x66,
+            0x0f, 0x7e, 0xc0, 0xf2, 0x0f, 0x38, 0xf1, 0xc7, 0xc3,
         ];
         let init = make_init(
             TargetTriple::X86_64LinuxGnu,
@@ -1076,21 +992,12 @@ mod tests {
         let aes_out = aesenc(state, key);
         let low32 = u32::from_le_bytes([aes_out[0], aes_out[1], aes_out[2], aes_out[3]]);
         assert_eq!(trace.return_value, u64::from(crc32_u32(low32, word)));
-        // Returning instruction PC (ret at code_va + 22), not root block entry!
         assert_eq!(trace.last_pc, code_va + 22);
     }
 
     #[test]
     fn target_emu_runs_aarch64_aese_aesmc_crc32_without_fpsimd_or_unsupported() {
         let code_va = 0x0010_0000u64;
-        // Function: (w0 = u32 data, x1 = const u8* state16, x2 = const u8* key16) -> u64
-        //   3dc00020  ldr     q0, [x1]
-        //   3dc00041  ldr     q1, [x2]
-        //   4e284820  aese    v0.16b, v1.16b
-        //   4e286800  aesmc   v0.16b, v0.16b
-        //   0e043c03  umov    w3, v0.s[0]
-        //   1ac05860  crc32cw w0, w3, w0
-        //   d65f03c0  ret
         let insns: [u32; 7] = [
             0x3dc0_0020,
             0x3dc0_0041,
@@ -1146,29 +1053,16 @@ mod tests {
         let aes_out = arm_aesmc(arm_aese(state, key));
         let low32 = u32::from_le_bytes([aes_out[0], aes_out[1], aes_out[2], aes_out[3]]);
         assert_eq!(trace.return_value, u64::from(arm_crc32cw(low32, word)));
-        // Returning `ret` at code_va + 24.
         assert_eq!(trace.last_pc, code_va + 24);
     }
 
     #[test]
     fn last_target_pc_tracks_internal_call_return_and_tail_call_return() {
-        // Case 1: root calls internal helper, helper returns to root mid-block, root returns.
-        //   0x100000: e8 1b 00 00 00   call 0x100020
-        //   0x100005: 48 83 c0 01      add  rax, 1
-        //   0x100009: c3               ret           <-- expected last_pc!
-        //   0x100020: 48 8d 47 0a      lea  rax, [rdi + 10]
-        //   0x100024: c3               ret
         let code_va = 0x0010_0000u64;
         let mut buf = vec![0x90u8; 0x40];
-        buf[0x00..0x0a].copy_from_slice(&[
-            0xe8, 0x1b, 0x00, 0x00, 0x00, // call +0x1b (target = 0x100020)
-            0x48, 0x83, 0xc0, 0x01, // add rax, 1
-            0xc3, // ret at 0x100009
-        ]);
-        buf[0x20..0x25].copy_from_slice(&[
-            0x48, 0x8d, 0x47, 0x0a, // lea rax, [rdi + 10]
-            0xc3, // ret at 0x100024
-        ]);
+        buf[0x00..0x0a]
+            .copy_from_slice(&[0xe8, 0x1b, 0x00, 0x00, 0x00, 0x48, 0x83, 0xc0, 0x01, 0xc3]);
+        buf[0x20..0x25].copy_from_slice(&[0x48, 0x8d, 0x47, 0x0a, 0xc3]);
 
         let init = make_init(
             TargetTriple::X86_64LinuxGnu,
@@ -1181,7 +1075,7 @@ mod tests {
                 write: false,
                 exec: true,
             }],
-            vec![code_va], // ONLY root entry is in `target_blocks`!
+            vec![code_va],
             vec![(code_va, code_va + 0x40)],
             vec![DomainParamType::U64],
         );
@@ -1193,10 +1087,6 @@ mod tests {
         assert_eq!(trace.return_value, 16);
         assert_eq!(trace.last_pc, code_va + 0x09);
 
-        // Case 2: root tail-calls internal helper; helper returns directly to sentinel.
-        //   0x100000: e9 1b 00 00 00   jmp  0x100020
-        //   0x100020: 48 8d 47 2a      lea  rax, [rdi + 42]
-        //   0x100024: c3               ret           <-- expected last_pc!
         let mut tail_buf = vec![0x90u8; 0x40];
         tail_buf[0x00..0x05].copy_from_slice(&[0xe9, 0x1b, 0x00, 0x00, 0x00]);
         tail_buf[0x20..0x25].copy_from_slice(&[0x48, 0x8d, 0x47, 0x2a, 0xc3]);
@@ -1227,13 +1117,8 @@ mod tests {
 
     #[test]
     fn emulator_session_executes_32bit_x86_cdecl_and_arm32_aapcs() {
-        // x86-32 cdecl: return [esp+4] + [esp+8]
         let code_va = 0x0010_0000u64;
-        let x86_code: &[u8] = &[
-            0x8b, 0x44, 0x24, 0x04, // mov eax, [esp+4]
-            0x03, 0x44, 0x24, 0x08, // add eax, [esp+8]
-            0xc3, // ret (code_va + 8)
-        ];
+        let x86_code: &[u8] = &[0x8b, 0x44, 0x24, 0x04, 0x03, 0x44, 0x24, 0x08, 0xc3];
         let x86_init = make_init(
             TargetTriple::X86_64LinuxGnu,
             code_va,
@@ -1258,8 +1143,7 @@ mod tests {
         assert_eq!(x86_trace.return_value, 42);
         assert_eq!(x86_trace.last_pc, code_va + 8);
 
-        // ARM32 AAPCS: return r0 + r1
-        let arm_insns: [u32; 2] = [0xe080_0001, 0xe12f_ff1e]; // add r0, r0, r1; bx lr
+        let arm_insns: [u32; 2] = [0xe080_0001, 0xe12f_ff1e];
         let mut arm_code = Vec::new();
         for w in arm_insns {
             arm_code.extend_from_slice(&w.to_le_bytes());

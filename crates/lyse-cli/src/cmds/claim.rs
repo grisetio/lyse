@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse claim <kind> <va> <value> ...`, `lyse claim --retract <claim_id>`, and
-//! `lyse claim transfer --from <slice> [--to <slice>] [--dry-run]`
-//! (§3.4, §4.3, §4.4, INV-CLM-1, INV-ID-4).
-
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -33,11 +29,9 @@ use crate::db::{WorkspaceSnapshot, load_app_fn_hashes, open_immutable_ro};
 use crate::env::LyseEnv;
 use crate::error::CliError;
 
-/// One-line recovery example for a malformed `claim impl` (missing source, bad `--data`).
 const IMPL_HINT: &str =
     "# hint: lyse claim impl 0xVA 'uint64_t f(...){...}' [--data 0xVA:LEN[:u32]] --check equiv";
 
-/// Flag summary printed after a parse error (one line).
 const FLAGS_HINT: &str = "<name|sig|type|const|impl|note> <0xVA> <value> [--src <path|->] [--domain <spec>] [--stub <spec>] [--data [name=]0xVA:LEN[:u32|...]] [--check bytes|equiv] [--tag <t>] [--wait|--no-wait] [--timeout <s>] | --retract <id> | transfer --from <ws>";
 
 pub fn execute(
@@ -164,7 +158,6 @@ pub fn execute(
 
     let env = LyseEnv::from_process(ws_flag.clone());
 
-    // Transfer path: `lyse claim transfer --from <slice> [--to <slice>] [--dry-run]` (§4.3)
     if positional.first().map(String::as_str) == Some("transfer") {
         if positional.len() != 1 {
             return Err(CliError::usage(
@@ -245,11 +238,6 @@ pub fn execute(
         ));
     }
 
-    // `--check` submits, waits for the claim id, then runs the check (INV-AUTH-1..2:
-    // the check request carries only the claim id and mode). `--no-wait` then applies
-    // to the check only.
-
-    // Retract path: `lyse claim --retract <claim_id>`
     if let Some(claim_id) = retract_id {
         if check_mode.is_some()
             || domain_spec.is_some()
@@ -307,7 +295,6 @@ pub fn execute(
         ))
     })?;
 
-    // Parse VA and typed value, validating strictly against INV-CLM-1 BEFORE contacting daemon.
     let (entry_va, claim_value) = match kind {
         ClaimKind::Name => {
             if positional.len() != 3 {
@@ -337,9 +324,6 @@ pub fn execute(
             (va, ClaimValue::Type(positional[2].clone()))
         }
         ClaimKind::Const => {
-            // Accept either `lyse claim const 0x401000:4:deadbeef`
-            // or `lyse claim const 0x401000 4:deadbeef`
-            // or `lyse claim const 0x401000 0x401000:4:deadbeef`.
             let (va, const_str) = if positional.len() == 2 && positional[1].contains(':') {
                 let parsed = parse_and_validate_const(&positional[1])
                     .map_err(|e| CliError::usage(format!("E_VALIDATION_FAILED: {e}")))?;
@@ -420,7 +404,6 @@ pub fn execute(
         }
     };
 
-    // Strict local INV-CLM-1 validation before touching the socket.
     claim_value
         .validate()
         .map_err(|e| CliError::usage(format!("E_VALIDATION_FAILED: {e}")))?;
@@ -428,9 +411,6 @@ pub fn execute(
     finish_claim_submit(&env, entry_va, claim_value, &submit)
 }
 
-/// Prepend `--data` tables to an `impl` source as `static const` arrays (hex
-/// literals only). Specs are checked before the workspace is opened, and the
-/// combined source must still fit [`MAX_IMPL_SOURCE_BYTES`].
 fn prepend_data_bindings(
     env: &LyseEnv,
     specs: &[String],
@@ -457,7 +437,6 @@ fn prepend_data_bindings(
     Ok(decls + &source)
 }
 
-/// Submission options shared by every claim kind.
 struct Submit {
     base_rev: u64,
     propose_human: bool,
@@ -466,8 +445,6 @@ struct Submit {
     check_mode: Option<CheckMode>,
 }
 
-/// Read `impl` source from a file or, for `-`, from stdin (capped one byte past the
-/// limit so oversize input fails validation instead of being truncated silently).
 fn read_impl_source(path: &Path) -> Result<String, CliError> {
     let cap = (MAX_IMPL_SOURCE_BYTES + 1) as u64;
     let mut buf = Vec::new();
@@ -535,9 +512,6 @@ fn finish_claim_submit(
     )
 }
 
-/// Send a claim request. With `--no-wait` (and no `--check`), print the job ID.
-/// Otherwise wait, print `claim@<id>` from the finished job and, for `--check`, run the
-/// check on it (`--no-wait` then queues the check without waiting on it).
 fn dispatch_claim_request(
     env: &LyseEnv,
     req: &DaemonRequest,
@@ -679,14 +653,8 @@ fn render_transfer_summary<W: Write>(
     Ok(())
 }
 
-/// Maximum per-function diff lines printed after `lyse claim transfer`.
 const MAX_DIFF_LINES: usize = 64;
 
-/// Compare application functions of two workspaces by `fn_content_hash`.
-///
-/// `matched` pairs a hash that is unique in both slices; `changed` lists destination
-/// functions whose hash does not occur in the source. Only VAs and counts are printed
-/// (INV-RED-5). Returns nothing when either `facts.db` is unavailable.
 fn transfer_diff_lines(src_dir: &Path, dst_dir: &Path) -> Vec<String> {
     let (Ok(src), Ok(dst)) = (
         open_immutable_ro(&src_dir.join("facts.db")),

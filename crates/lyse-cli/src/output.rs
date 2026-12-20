@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Bounded stdout output, spill files, and coverage footers (INV-OUT-1, INV-OUT-2).
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,17 +9,10 @@ use lyse_frame::{hex_lower, sha256};
 
 use crate::error::CliError;
 
-/// Default maximum stdout lines per invocation (INV-OUT-1).
 pub const DEFAULT_MAX_LINES: usize = 200;
 
-/// Default maximum stdout bytes per invocation (32 KiB, INV-OUT-1).
 pub const DEFAULT_MAX_BYTES: usize = 32 * 1024;
 
-/// Streaming bounded-output writer for queries (`INV-OUT-1`).
-///
-/// Keeps up to `max_lines` and `max_bytes` in memory with zero disk I/O for small
-/// results. Once either cap is exceeded, lazily creates `ws/<slice>/out/<verb>-<utc>-<rand>.tsv`
-/// and spills the complete result there while printing only the capped prefix to stdout.
 pub struct BoundedSpillWriter {
     ws_dir: PathBuf,
     verb: &'static str,
@@ -60,9 +51,8 @@ impl BoundedSpillWriter {
         }
     }
 
-    /// Push one line (without trailing `\n`).
     pub fn push_line(&mut self, line: String) -> Result<(), CliError> {
-        let line_bytes = line.len() + 1; // include '\n'
+        let line_bytes = line.len() + 1;
         self.total_rows += 1;
         self.total_bytes += line_bytes;
 
@@ -116,7 +106,6 @@ impl BoundedSpillWriter {
         ))
     }
 
-    /// Flush spill file if created and emit capped lines (+ spill notice) to `out`.
     pub fn finish<W: Write>(mut self, out: &mut W) -> Result<(), CliError> {
         if let Some(mut w) = self.spill_writer.take() {
             w.flush().map_err(io_err)?;
@@ -139,7 +128,6 @@ impl BoundedSpillWriter {
     }
 }
 
-/// 1-based inclusive line window requested with `--lines START[:END]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineRange {
     pub start: usize,
@@ -147,7 +135,6 @@ pub struct LineRange {
 }
 
 impl LineRange {
-    /// Parse `START`, `START:END`, or `START:` (all 1-based, `START <= END`).
     pub fn parse(s: &str) -> Result<Self, CliError> {
         let bad = || {
             CliError::usage(format!(
@@ -170,7 +157,6 @@ impl LineRange {
     }
 }
 
-/// Remaining stdout allowance of one invocation (INV-OUT-1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budget {
     pub lines: usize,
@@ -183,7 +169,6 @@ impl Budget {
         bytes: DEFAULT_MAX_BYTES,
     };
 
-    /// Lines and bytes of `text` as printed (one `\n` per line).
     pub fn of_lines<S: AsRef<str>>(lines: &[S]) -> Self {
         Self {
             lines: lines.len(),
@@ -198,7 +183,6 @@ impl Budget {
         }
     }
 
-    /// Equal share of this budget for one of `parts` remaining outputs.
     pub fn share(self, parts: usize) -> Self {
         let parts = parts.max(1);
         Self {
@@ -212,17 +196,8 @@ impl Budget {
     }
 }
 
-/// Bytes reserved for a trailing truncation notice line.
 const NOTICE_RESERVE_BYTES: usize = 320;
 
-/// Write a text file (a `fn/` rendering or an `idx/` table) to `out` within `budget`,
-/// honoring an optional `--lines` window (INV-OUT-1).
-///
-/// The file is never copied to `out/`. Line 1 (the `// lyse gen=` header of `fn/`
-/// files, the column header of `idx/` files) is always printed first. When lines are
-/// left out, the last line names the window, the total size, the file path, and the
-/// exact `--lines` window that continues it (`next: <next_cmd> --lines A:B`).
-/// Returns the stdout lines and bytes used.
 pub fn write_text_window<W: Write>(
     path: &Path,
     content: &str,
@@ -308,7 +283,6 @@ pub fn write_text_window<W: Write>(
     Ok(used)
 }
 
-/// Write a `fn/` file honoring INV-OUT-1 (never copied to `out/`).
 pub fn write_fn_file_bounded<W: Write>(
     path: &Path,
     content: &str,
@@ -320,7 +294,6 @@ pub fn write_fn_file_bounded<W: Write>(
     write_text_window(path, content, range, budget, next_cmd, out)
 }
 
-/// Write an `idx/` file honoring INV-OUT-1 and an optional `--lines` window.
 pub fn write_idx_file_bounded<W: Write>(
     path: &Path,
     content: &str,
@@ -342,13 +315,6 @@ pub fn write_idx_file_bounded<W: Write>(
     Ok(())
 }
 
-/// Write generated output made of atomic groups (for example a header line plus a
-/// `lyse-frame` block) within `budget`, honoring an optional `--lines` window.
-///
-/// Lines are numbered as if the whole output were printed: `header` is line 1 and
-/// the groups follow. A group is printed whole or not at all, so a framed block is
-/// never split; a group that starts inside the window is printed whole. When groups are left out, a final line gives the shown window and
-/// the `--lines` window that continues it.
 pub fn write_groups_bounded<W: Write>(
     header: Option<&str>,
     groups: &[Vec<String>],
@@ -382,7 +348,6 @@ pub fn write_groups_bounded<W: Write>(
         if first < start {
             continue;
         }
-        // A group that starts inside the window is shown whole, even past its end.
         if end.is_some_and(|e| first > e) {
             stopped_at.get_or_insert(first);
             continue;
@@ -434,7 +399,6 @@ fn emit<W: Write>(out: &mut W, line: &str, used: &mut Budget) -> Result<(), CliE
     Ok(())
 }
 
-/// Compact UTC timestamp `YYYYMMDDTHHMMSSZ` without external crates.
 pub fn utc_timestamp_compact() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -449,7 +413,6 @@ pub fn utc_timestamp_compact() -> String {
     format!("{year:04}{month:02}{day:02}T{hour:02}{min:02}{sec:02}Z")
 }
 
-/// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -464,7 +427,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-/// 12 lowercase hex random characters from `/dev/urandom` (with deterministic fallback).
 pub fn random_hex12() -> String {
     let mut buf = [0u8; 6];
     if let Ok(mut f) = File::open("/dev/urandom")

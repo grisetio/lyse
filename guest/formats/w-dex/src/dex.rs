@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Dalvik Executable (`DEX`, versions `035`..=`041`) parser.
-//!
-//! Reads header, `string_ids`, `type_ids`, `proto_ids`, `field_ids`,
-//! `method_ids`, and `class_defs`, emitting all strings, descriptors, class
-//! names, and method names strictly as canonical handles
-//! (`str@fo:0x...#...` / `sym@fo:0x...#...`).
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::wire::{ErrorCode, TypedError};
 
@@ -15,7 +8,6 @@ use crate::DexLimits;
 const ENDIAN_CONSTANT: u32 = 0x1234_5678;
 const REVERSE_ENDIAN_CONSTANT: u32 = 0x7856_3412;
 
-/// Redacted DEX string table entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DexStringFact {
     pub index: u32,
@@ -24,7 +16,6 @@ pub struct DexStringFact {
     pub handle: Handle,
 }
 
-/// Redacted DEX type descriptor entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DexTypeFact {
     pub index: u32,
@@ -32,7 +23,6 @@ pub struct DexTypeFact {
     pub handle: Handle,
 }
 
-/// Redacted DEX method_id_item entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DexMethodFact {
     pub index: u32,
@@ -42,7 +32,6 @@ pub struct DexMethodFact {
     pub name_handle: Handle,
 }
 
-/// Redacted DEX class_def_item entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DexClassFact {
     pub class_idx: u32,
@@ -56,7 +45,6 @@ pub struct DexClassFact {
     pub virtual_methods: u32,
 }
 
-/// Closed DEX analysis report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DexReport {
     pub version: u16,
@@ -71,7 +59,6 @@ pub struct DexReport {
     pub classes: Vec<DexClassFact>,
 }
 
-/// Returns true if `data` starts with a supported DEX magic (`dex\n035\0`..=`dex\n041\0`).
 pub fn is_dex_magic(data: &[u8]) -> bool {
     parse_dex_version(data).is_some()
 }
@@ -134,7 +121,6 @@ fn read_uleb128(data: &[u8], off: &mut usize) -> Option<u32> {
     None
 }
 
-/// Parse a DEX binary into strictly handle-redacted facts.
 pub fn parse_dex(data: &[u8], limits: &DexLimits) -> Result<DexReport, TypedError> {
     let version =
         parse_dex_version(data).ok_or_else(|| TypedError::new(ErrorCode::ValidationFailed, 400))?;
@@ -177,7 +163,6 @@ pub fn parse_dex(data: &[u8], limits: &DexLimits) -> Result<DexReport, TypedErro
         return Err(TypedError::new(ErrorCode::SizeLimitExceeded, 404));
     }
 
-    // 1. Parse string_ids -> str@fo:0x...#... (and retain symbol-kind handle cache by index).
     let mut strings = Vec::with_capacity(string_ids_size.min(4096));
     let mut sym_handles: Vec<Handle> = Vec::with_capacity(string_ids_size.min(4096));
     for i in 0..string_ids_size {
@@ -219,7 +204,6 @@ pub fn parse_dex(data: &[u8], limits: &DexLimits) -> Result<DexReport, TypedErro
         sym_handles.push(sym_handle);
     }
 
-    // 2. Parse type_ids -> sym@fo:0x...#...
     let mut types = Vec::with_capacity(type_ids_size.min(4096));
     for i in 0..type_ids_size {
         let off = type_ids_off
@@ -238,7 +222,6 @@ pub fn parse_dex(data: &[u8], limits: &DexLimits) -> Result<DexReport, TypedErro
         });
     }
 
-    // 3. Parse method_ids -> (class sym handle, method name sym handle)
     let mut methods = Vec::with_capacity(method_ids_size.min(4096));
     for i in 0..method_ids_size {
         let off = method_ids_off
@@ -269,7 +252,6 @@ pub fn parse_dex(data: &[u8], limits: &DexLimits) -> Result<DexReport, TypedErro
         });
     }
 
-    // 4. Parse class_defs (32 bytes each)
     let mut classes = Vec::with_capacity(class_defs_size.min(4096));
     for i in 0..class_defs_size {
         let off = class_defs_off

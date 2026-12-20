@@ -1,12 +1,3 @@
-//! Statistical analysis for paired multi-arm evaluations:
-//! - Deterministic SplitMix64 PRNG
-//! - Wilson 95% confidence intervals
-//! - Task-cluster bootstrap 95% confidence intervals (10,000 resamples)
-//! - Exact two-sided McNemar test p-values
-//! - Quantiles (median, p90, mean)
-//! - Failure-charged tokens per solved task (no zero-cost failures)
-
-/// Deterministic SplitMix64 PRNG (used for bootstrap resampling and Latin-square arm ordering).
 #[derive(Debug, Clone)]
 pub struct SplitMix64 {
     state: u64,
@@ -25,7 +16,6 @@ impl SplitMix64 {
         z ^ (z >> 31)
     }
 
-    /// Uniform integer in `[0, bound)`. Returns 0 when `bound == 0`.
     pub fn next_usize(&mut self, bound: usize) -> usize {
         if bound <= 1 {
             return 0;
@@ -48,14 +38,12 @@ impl SplitMix64 {
     }
 }
 
-/// Two-sided 95% confidence interval.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ci95 {
     pub low: f64,
     pub high: f64,
 }
 
-/// Summary quantiles for a numeric distribution.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Quantiles {
     pub median: f64,
@@ -63,13 +51,10 @@ pub struct Quantiles {
     pub mean: f64,
 }
 
-/// Standard normal 97.5th percentile (two-sided alpha = 0.05).
 const Z_95: f64 = 1.959_963_984_540_054;
 
-/// Default number of task-cluster bootstrap resamples.
 pub const DEFAULT_BOOTSTRAP_RESAMPLES: usize = 10_000;
 
-/// Exact Wilson score 95% confidence interval for a binomial proportion.
 pub fn wilson_ci95(successes: usize, total: usize) -> Ci95 {
     if total == 0 {
         return Ci95 {
@@ -96,7 +81,6 @@ pub fn wilson_ci95(successes: usize, total: usize) -> Ci95 {
     Ci95 { low, high }
 }
 
-/// Linearly interpolated percentile over an already-sorted ascending slice.
 pub fn sorted_percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return f64::NAN;
@@ -112,7 +96,6 @@ pub fn sorted_percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
-/// Compute median, p90, and arithmetic mean over finite samples.
 pub fn quantiles(values: &[f64]) -> Quantiles {
     let mut finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
     if finite.is_empty() {
@@ -131,9 +114,6 @@ pub fn quantiles(values: &[f64]) -> Quantiles {
     }
 }
 
-/// Task-cluster bootstrap 95% CI: resamples entire task clusters (keeping all
-/// seeds of each task together) `n_resamples` times with a deterministic
-/// SplitMix64 seed.
 pub fn task_cluster_bootstrap_ci95<T, F>(
     clusters: &[Vec<T>],
     stat_fn: F,
@@ -177,20 +157,12 @@ where
     }
 }
 
-/// Exact two-sided McNemar test p-value for paired binary outcomes.
-///
-/// `b`: number of `(task, seed)` pairs where arm A solved and arm B failed.
-/// `c`: number of `(task, seed)` pairs where arm A failed and arm B solved.
-///
-/// Exact binomial tail probability `2 * sum_{i=0..=min(b,c)} C(b+c, i) * 0.5^(b+c)`,
-/// clamped to `1.0`.
 pub fn mcnemar_exact_p(b: usize, c: usize) -> f64 {
     let n = b + c;
     if n == 0 {
         return 1.0;
     }
     let k = b.min(c);
-    // Compute log(n!) table up to n via exact summation of ln(1..=n).
     let mut ln_fact = vec![0.0f64; n + 1];
     for i in 1..=n {
         ln_fact[i] = ln_fact[i - 1] + (i as f64).ln();
@@ -204,9 +176,6 @@ pub fn mcnemar_exact_p(b: usize, c: usize) -> f64 {
     (2.0 * tail).clamp(0.0, 1.0)
 }
 
-/// Failure-charged tokens per solved attempt:
-/// `sum(charged_tokens over ALL attempts) / solved_count`.
-/// Returns `f64::INFINITY` when `solved_count == 0`. Never allows zero-cost failures.
 pub fn failure_charged_tokens_per_solved(charged_tokens: &[u64], solved: &[bool]) -> f64 {
     let n = charged_tokens.len().min(solved.len());
     let total_tokens: u64 = charged_tokens[..n].iter().sum();
@@ -218,7 +187,6 @@ pub fn failure_charged_tokens_per_solved(charged_tokens: &[u64], solved: &[bool]
     }
 }
 
-/// Mean over flattened cluster values (helper for solve-rate cluster bootstrap).
 pub fn cluster_mean(draw: &[&Vec<f64>]) -> f64 {
     let mut sum = 0.0f64;
     let mut n = 0usize;
@@ -233,7 +201,6 @@ pub fn cluster_mean(draw: &[&Vec<f64>]) -> f64 {
     if n == 0 { f64::NAN } else { sum / (n as f64) }
 }
 
-/// Paired difference of means `mean(a) - mean(b)` across task clusters.
 pub fn paired_cluster_mean_diff(draw: &[&Vec<(f64, f64)>]) -> f64 {
     let mut sum = 0.0f64;
     let mut n = 0usize;
@@ -248,7 +215,6 @@ pub fn paired_cluster_mean_diff(draw: &[&Vec<(f64, f64)>]) -> f64 {
     if n == 0 { f64::NAN } else { sum / (n as f64) }
 }
 
-/// Paired difference of medians `median(a) - median(b)` across task clusters.
 pub fn paired_cluster_median_diff(draw: &[&Vec<(f64, f64)>]) -> f64 {
     let mut av = Vec::new();
     let mut bv = Vec::new();
@@ -272,22 +238,18 @@ mod tests {
 
     #[test]
     fn wilson_ci_matches_analytical_values() {
-        // 8/10 -> p=0.8; z=1.959964; standard Wilson 95% CI is [0.4902, 0.9433]
         let ci = wilson_ci95(8, 10);
         assert!((ci.low - 0.4902).abs() < 1e-3, "low={}", ci.low);
         assert!((ci.high - 0.9433).abs() < 1e-3, "high={}", ci.high);
 
-        // 0/10 -> low == 0.0, high == z^2/(n + z^2) ~= 0.2775
         let z = wilson_ci95(0, 10);
         assert_eq!(z.low, 0.0);
         assert!((z.high - 0.2775).abs() < 1e-3, "high={}", z.high);
 
-        // 10/10 -> low ~= 0.7225, high == 1.0
         let full = wilson_ci95(10, 10);
         assert!((full.low - 0.7225).abs() < 1e-3, "low={}", full.low);
         assert_eq!(full.high, 1.0);
 
-        // Empty
         assert_eq!(
             wilson_ci95(0, 0),
             Ci95 {
@@ -299,17 +261,12 @@ mod tests {
 
     #[test]
     fn mcnemar_exact_matches_binomial_values() {
-        // b=0, c=0 -> p=1.0
         assert_eq!(mcnemar_exact_p(0, 0), 1.0);
-        // b=10, c=0 -> 2 * (0.5)^10 = 2/1024 = 0.001953125
         let p = mcnemar_exact_p(10, 0);
         assert!((p - (2.0 / 1024.0)).abs() < 1e-12, "p={p}");
-        // b=5, c=5 -> 1.0 (clamped)
         assert_eq!(mcnemar_exact_p(5, 5), 1.0);
-        // b=8, c=1 -> n=9, k=1 -> 2 * (1 + 9) / 512 = 20/512 = 0.0390625
         let p2 = mcnemar_exact_p(8, 1);
         assert!((p2 - (20.0 / 512.0)).abs() < 1e-12, "p2={p2}");
-        // Symmetric in b and c
         assert!((mcnemar_exact_p(1, 8) - p2).abs() < 1e-12);
     }
 
@@ -330,10 +287,8 @@ mod tests {
 
     #[test]
     fn failure_charged_tokens_never_ignores_failed_attempts() {
-        // 1 solved (1000 tokens) + 1 failed (50000 tokens) -> 51000 tokens per solved
         let tps = failure_charged_tokens_per_solved(&[1000, 50_000], &[true, false]);
         assert_eq!(tps, 51_000.0);
-        // 0 solved -> infinity
         assert!(failure_charged_tokens_per_solved(&[1000, 2000], &[false, false]).is_infinite());
     }
 

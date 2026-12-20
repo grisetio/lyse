@@ -1,11 +1,3 @@
-//! Concrete [`Sandbox`] implementations (`docs/ARCHITECTURE.md` §5.4, §5.8):
-//! - [`LibkrunSandbox`]: `IsolationTier::MicrovmStrict` on macOS (Hypervisor.framework)
-//!   and Linux (KVM).
-//! - [`ProcessJailedSandbox`]: `IsolationTier::ProcessJailedDegraded` on Linux only
-//!   (always returns [`Refusal`] on macOS per `INV-TIER-1`).
-//! - [`AppleContainerDetector`]: macOS 26+ runtime probe for the `container` CLI
-//!   (strictly limited to Zone 2A/3; refuses Zone 2B per §5.4).
-
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::io;
@@ -27,29 +19,15 @@ use crate::sandbox::{
 };
 use crate::spec_io::spec_to_cli_args;
 
-// ===========================================================================
-// 1. LibkrunSandbox (`IsolationTier::MicrovmStrict`)
-// ===========================================================================
-
-/// Configuration for [`LibkrunSandbox`].
 #[derive(Debug, Clone)]
 pub struct LibkrunConfig {
-    /// Path to the `lyse-vmm` executable (signed with `com.apple.security.hypervisor` on macOS).
     pub vmm_binary: PathBuf,
-    /// Path to `nix/seatbelt-vmm.sb` (macOS).
     pub seatbelt_profile: Option<PathBuf>,
-    /// Optional explicit directory containing `libkrun` (`LIBKRUN_DIR` in Seatbelt and `dlopen` search).
     pub libkrun_dir: Option<PathBuf>,
-    /// Optional explicit directory containing `libiconv` (`LIBICONV_DIR` in Seatbelt).
     pub libiconv_dir: Option<PathBuf>,
-    /// Optional external guest kernel path whose accompanying `.config` (and optional
-    /// initramfs) is checked during `prove()` to certify `no_inet_in_guest`.
     pub probe_kernel: Option<PathBuf>,
-    /// Optional initramfs paired with `probe_kernel`.
     pub probe_initramfs: Option<PathBuf>,
-    /// Require host confinement (`INV-VMM-2`). Defaults to `true`.
     pub require_confinement: bool,
-    /// Pipe child stdout/stderr (for diagnostics or tests).
     pub capture_stdio: bool,
 }
 
@@ -74,7 +52,6 @@ impl Default for LibkrunConfig {
     }
 }
 
-/// Strict microVM backend built on `libkrun` 1.19.8 (`IsolationTier::MicrovmStrict`).
 #[derive(Debug, Clone)]
 pub struct LibkrunSandbox {
     config: LibkrunConfig,
@@ -252,7 +229,6 @@ impl Sandbox for LibkrunSandbox {
     }
 
     fn prove(&self) -> Result<Proof, Refusal> {
-        // 1. Hardware virtualization check (kern.hv_support on macOS, /dev/kvm on Linux).
         if !host_hypervisor_available() {
             return Err(Refusal::new(
                 IsolationTier::MicrovmStrict,
@@ -264,7 +240,6 @@ impl Sandbox for LibkrunSandbox {
 
         let already_confined = verify_confinement_active(None).all_passed();
 
-        // 2. Load `libkrun` and assert build-time flags (blk=1, net=0) + TSI-disabled vsock.
         let lib = KrunLib::load(self.config.libkrun_dir.as_deref()).map_err(|e| {
             Refusal::new(
                 IsolationTier::MicrovmStrict,
@@ -274,7 +249,6 @@ impl Sandbox for LibkrunSandbox {
             )
         })?;
 
-        // 3. INV-LIC-4: verify zero `libkrunfw` references in process memory and on-disk linkage.
         if !verify_zero_libkrunfw(
             &self.config.vmm_binary,
             self.config.libkrun_dir.as_deref(),
@@ -317,7 +291,6 @@ impl Sandbox for LibkrunSandbox {
 
         let max_vcpus = lib.get_max_vcpus().ok();
 
-        // Exercise context creation and explicit TSI=0 vsock configuration.
         {
             let mut ctx = lib.create_ctx().map_err(|e| {
                 Refusal::new(
@@ -337,10 +310,8 @@ impl Sandbox for LibkrunSandbox {
             })?;
         }
 
-        // 4. Host confinement check (INV-VMM-2).
         let host_confinement_active = self.prove_confinement(already_confined)?;
 
-        // 5. External kernel config verification (INV-2A-2: no CONFIG_INET/IPV6/VIRTIO_NET).
         let no_inet_in_guest = match &self.config.probe_kernel {
             Some(kernel_path) => verify_kernel_config_no_inet(kernel_path).map_err(|msg| {
                 Refusal::new(
@@ -369,7 +340,6 @@ impl Sandbox for LibkrunSandbox {
     fn launch(&self, spec: &VmSpec) -> Result<VmHandle, LaunchError> {
         Self::verify_spec_inputs(spec)?;
 
-        // Canonicalize paths in the forwarded spec on macOS so Seatbelt literal rules match.
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut child_spec = spec.clone();
         #[cfg(target_os = "macos")]
@@ -411,10 +381,8 @@ impl Sandbox for LibkrunSandbox {
         }
         cmd.stdin(Stdio::null());
 
-        // Ensure explicit inherited FDs (INV-2B-3) survive exec by clearing FD_CLOEXEC in pre_exec.
         let inherited_fds = Self::collect_inherited_fds(&child_spec);
         if !inherited_fds.is_empty() {
-            // SAFETY: `pre_exec` calls only async-signal-safe `fcntl(F_GETFD/F_SETFD)`.
             unsafe {
                 cmd.pre_exec(move || {
                     for &fd in &inherited_fds {
@@ -485,11 +453,6 @@ impl LibkrunSandbox {
     }
 }
 
-// ===========================================================================
-// 2. ProcessJailedSandbox (`IsolationTier::ProcessJailedDegraded`, Linux only)
-// ===========================================================================
-
-/// Configuration for [`ProcessJailedSandbox`] (§5.8, Linux degraded tier only).
 #[derive(Debug, Clone)]
 pub struct ProcessJailConfig {
     pub lyse_jail_binary: PathBuf,
@@ -507,12 +470,6 @@ impl Default for ProcessJailConfig {
     }
 }
 
-/// Degraded Linux-only sandbox running workers under `lyse-jail --namespaces`
-/// with an inherited Unix socket pair as the vsock transport (§5.8, `INV-TIER-1`).
-///
-/// On macOS, `prove()` and `launch()` unconditionally return [`Refusal`]
-/// (`INV-TIER-1`: on macOS without Hypervisor.framework access, only read verbs
-/// over existing workspaces work).
 #[derive(Debug, Clone)]
 pub struct ProcessJailedSandbox {
     config: ProcessJailConfig,
@@ -557,8 +514,6 @@ impl Sandbox for ProcessJailedSandbox {
             ));
         }
 
-        // Verify seccomp is supported by the running Linux kernel.
-        // SAFETY: `prctl(PR_GET_SECCOMP)` is a read-only status query.
         let seccomp_rc = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) };
         if seccomp_rc < 0 {
             return Err(Refusal::new(
@@ -572,13 +527,12 @@ impl Sandbox for ProcessJailedSandbox {
             ));
         }
 
-        // Verify Landlock ABI is enabled in the kernel.
         let abi_rc = unsafe {
             libc::syscall(
                 libc::SYS_landlock_create_ruleset,
                 core::ptr::null::<libc::c_void>(),
                 0usize,
-                1u32, // LANDLOCK_CREATE_RULESET_VERSION
+                1u32,
             )
         };
         if abi_rc < 1 {
@@ -638,8 +592,6 @@ impl Sandbox for ProcessJailedSandbox {
             verify_source_hash(&sample.source, "sample", spec.effective_sample_sha256())?;
         }
 
-        // §5.8: in the degraded tier, the vsock port is an inherited Unix socket connected
-        // to the host daemon's per-VM socket.
         let vsock_stream = UnixStream::connect(&spec.vsock.unix_socket).map_err(|e| {
             LaunchError::SpawnFailed(format!(
                 "connecting degraded vsock Unix socket {} failed: {e}",
@@ -663,8 +615,6 @@ impl Sandbox for ProcessJailedSandbox {
         cmd.arg("--").arg(&self.config.guest_entrypoint);
         cmd.stdin(Stdio::null());
 
-        // Clear FD_CLOEXEC on `vsock_fd` in the child process right before exec.
-        // SAFETY: `fcntl(F_GETFD/F_SETFD)` is async-signal-safe.
         unsafe {
             cmd.pre_exec(move || {
                 let flags = libc::fcntl(vsock_fd, libc::F_GETFD);
@@ -695,17 +645,8 @@ impl Sandbox for ProcessJailedSandbox {
     }
 }
 
-// ===========================================================================
-// 3. AppleContainerDetector (macOS 26+ runtime probe, §5.4)
-// ===========================================================================
-
-/// Runtime detector for Apple's macOS 26+ `container` CLI (§5.4).
-///
-/// Never a Nix build input. Strictly limited to Zone 2A and Zone 3; refuses
-/// Zone 2B until every `INV-2B` test passes in CI.
 #[derive(Debug, Clone, Default)]
 pub struct AppleContainerDetector {
-    /// Optional explicit override path for testing.
     override_binary: Option<PathBuf>,
 }
 
@@ -722,13 +663,10 @@ impl AppleContainerDetector {
         }
     }
 
-    /// §5.4: Apple `container` may serve Zone 2A and Zone 3 only. Zone 2B is
-    /// strictly refused until every `INV-2B` test passes in CI.
     pub const fn supports_zone(zone: VmZone) -> bool {
         matches!(zone, VmZone::Zone2A | VmZone::Zone3)
     }
 
-    /// Locate `/usr/local/bin/container` or `container` on `PATH` at runtime.
     pub fn find_binary(&self) -> Option<PathBuf> {
         if let Some(ref p) = self.override_binary {
             return p.is_file().then(|| p.clone());
@@ -747,7 +685,6 @@ impl AppleContainerDetector {
         None
     }
 
-    /// Query the macOS major version via `kern.osproductversion` (returns `None` on non-macOS).
     pub fn macos_major_version() -> Option<u32> {
         #[cfg(target_os = "macos")]
         {
@@ -844,7 +781,6 @@ impl Sandbox for AppleContainerDetector {
                 "Apple container backend is restricted to Zone 2A and Zone 3; Zone 2B is refused until CI INV-2B passes (§5.4)",
             )));
         }
-        // Verify runtime availability first.
         let _proof = self.prove()?;
         Err(LaunchError::Refused(Refusal::new(
             IsolationTier::MicrovmStrict,
@@ -855,14 +791,6 @@ impl Sandbox for AppleContainerDetector {
     }
 }
 
-// ===========================================================================
-// Host OS probes & INV-LIC-4 / INV-2A-2 verifiers
-// ===========================================================================
-
-/// Query whether hardware virtualization is usable on this host.
-///
-/// - macOS: `sysctlbyname("kern.hv_support") == 1`
-/// - Linux: `/dev/kvm` is openable read-write
 pub fn host_hypervisor_available() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -871,7 +799,6 @@ pub fn host_hypervisor_available() -> bool {
         };
         let mut val: libc::c_int = 0;
         let mut len: libc::size_t = core::mem::size_of::<libc::c_int>();
-        // SAFETY: `sysctlbyname` reads a 4-byte integer into `val`.
         let rc = unsafe {
             libc::sysctlbyname(
                 name.as_ptr(),
@@ -899,7 +826,6 @@ pub fn host_hypervisor_available() -> bool {
     }
 }
 
-/// Verify that `libkrunfw` is absent from loaded process images and on-disk linkage (`INV-LIC-4`).
 pub fn verify_zero_libkrunfw(
     vmm_binary: &Path,
     libkrun_dir: Option<&Path>,
@@ -909,8 +835,6 @@ pub fn verify_zero_libkrunfw(
         return false;
     }
     if already_confined {
-        // Inside Seatbelt/Landlock we cannot exec external inspection tools; the
-        // in-process dyld / `/proc/self/maps` check above covers every mapped library.
         return true;
     }
 
@@ -963,7 +887,6 @@ fn process_images_have_no_krunfw() -> bool {
             fn _dyld_image_count() -> u32;
             fn _dyld_get_image_name(image_index: u32) -> *const libc::c_char;
         }
-        // SAFETY: dyld image iteration APIs in libSystem.B.dylib.
         let count = unsafe { _dyld_image_count() };
         for i in 0..count {
             let ptr = unsafe { _dyld_get_image_name(i) };
@@ -1013,7 +936,6 @@ fn sysctl_macos_major_version() -> Option<u32> {
     let name = CString::new("kern.osproductversion").ok()?;
     let mut buf = [0u8; 64];
     let mut len: libc::size_t = buf.len();
-    // SAFETY: `sysctlbyname` writes a NUL-terminated ASCII version string into `buf`.
     let rc = unsafe {
         libc::sysctlbyname(
             name.as_ptr(),
@@ -1033,9 +955,6 @@ fn sysctl_macos_major_version() -> Option<u32> {
     major_str.parse::<u32>().ok()
 }
 
-/// Inspect the sibling `.config` file produced by `nix/kernel.nix` (next to `Image`
-/// or `vmlinux`) to assert `CONFIG_INET`, `CONFIG_IPV6`, and `CONFIG_VIRTIO_NET`
-/// are disabled while `CONFIG_VSOCKETS` and `CONFIG_VIRTIO_BLK` are enabled (`INV-2A-2`).
 pub fn verify_kernel_config_no_inet(kernel_path: &Path) -> Result<bool, String> {
     if !kernel_path.is_file() {
         return Err(format!(
@@ -1058,7 +977,6 @@ pub fn verify_kernel_config_no_inet(kernel_path: &Path) -> Result<bool, String> 
     parse_kernel_config_no_inet(&content)
 }
 
-/// Pure parser for kernel `.config` assertions (`INV-2A-2`).
 pub fn parse_kernel_config_no_inet(config: &str) -> Result<bool, String> {
     let mut has_vsock = false;
     let mut has_virtio_blk = false;
@@ -1176,7 +1094,6 @@ CONFIG_VIRTIO_BLK=y
     #[test]
     fn macos_sysctl_probes_succeed() {
         assert!(AppleContainerDetector::macos_major_version().is_some());
-        // On Apple Silicon dev machines kern.hv_support is 1.
         let _ = host_hypervisor_available();
     }
 }

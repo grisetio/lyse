@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse-bench`: gate suites for lyse (ARCHITECTURE.md 3.9, 6.6, 7, 8.1, 9.5).
-
 mod canary;
 mod corpus;
 mod eval;
@@ -34,7 +32,6 @@ Run `lyse-bench <command> --help` for the options of a command.
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.first().map(String::as_str) == Some("__mock-ghidra") {
-        // Hidden: hostile stand-in for `analyzeHeadless` used by the leak suite.
         return ExitCode::from(workers::mock_ghidra_main(&raw[1..]) as u8);
     }
     let mut parser = lexopt::Parser::from_env();

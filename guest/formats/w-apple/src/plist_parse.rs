@@ -1,13 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room property list reader: XML (`<plist>`) and binary (`bplist00`).
-//!
-//! Strings, keys, and data keep their raw byte span in the document, so the
-//! caller can hash them into handles. Decoded text exists only inside the
-//! worker, for comparisons against closed allowlists. Depth, node count, and
-//! integer sizes are capped; binary object references are bounds-checked and
-//! cannot loop past the depth cap.
-
 use crate::out::JsonOut;
 
 pub const MAX_DEPTH: usize = 64;
@@ -36,10 +28,8 @@ impl PlistError {
     }
 }
 
-/// How the raw bytes of a string are encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Enc {
-    /// XML text with entities.
     Xml,
     Ascii,
     Utf16Be,
@@ -97,7 +87,6 @@ impl Format {
     }
 }
 
-/// Decode a span to UTF-8 (in-worker comparisons only).
 pub fn decode(doc: &[u8], s: Span) -> Vec<u8> {
     let raw = &doc[s.off..s.off + s.len];
     match s.enc {
@@ -154,15 +143,12 @@ fn decode_entities(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Parse an XML or binary property list.
 pub fn parse(doc: &[u8]) -> Result<(Format, Value), PlistError> {
     if doc.starts_with(b"bplist0") {
         return parse_binary(doc).map(|v| (Format::Binary, v));
     }
     parse_xml(doc).map(|v| (Format::Xml, v))
 }
-
-// ---------------------------------------------------------------- XML
 
 struct Xml<'a> {
     b: &'a [u8],
@@ -190,7 +176,6 @@ impl Xml<'_> {
         Ok(())
     }
 
-    /// Skip prolog items: declarations, comments, doctype, whitespace.
     fn misc(&mut self) -> Result<(), PlistError> {
         loop {
             self.skip_ws();
@@ -206,7 +191,6 @@ impl Xml<'_> {
         }
     }
 
-    /// Read `<name ...>` or `<name/>`. Returns (name, self-closing).
     fn open(&mut self) -> Result<(&[u8], bool), PlistError> {
         self.misc()?;
         match self.b.get(self.pos) {
@@ -230,7 +214,6 @@ impl Xml<'_> {
         Ok((&inner[..name_end], self_closing))
     }
 
-    /// Text up to `</name>`, returning its raw span.
     fn text(&mut self, name: &[u8]) -> Result<Span, PlistError> {
         let start = self.pos;
         let mut close = b"</".to_vec();
@@ -375,8 +358,6 @@ fn parse_xml(doc: &[u8]) -> Result<Value, PlistError> {
     }
 }
 
-// ---------------------------------------------------------------- binary
-
 struct Bin<'a> {
     b: &'a [u8],
     offsets: &'a [u8],
@@ -408,7 +389,6 @@ impl Bin<'_> {
         Ok(o)
     }
 
-    /// Length nibble, or the following integer object when it is `0xf`.
     fn len(&self, pos: &mut usize, nib: u8) -> Result<usize, PlistError> {
         if nib != 0xf {
             return Ok(nib as usize);
@@ -470,7 +450,6 @@ impl Bin<'_> {
                 }
                 let s = self.b.get(pos..pos + n).ok_or(PlistError::Truncated)?;
                 let v = s.iter().fold(0i128, |a, &c| (a << 8) | i128::from(c));
-                // 8-byte integers are signed; 16-byte ones store the value in the low half.
                 Value::Int(if n == 8 { v as u64 as i64 as i128 } else { v })
             }
             0x2 => Value::Real,
@@ -557,7 +536,6 @@ fn parse_binary(doc: &[u8]) -> Result<Value, PlistError> {
     b.value(top, 0)
 }
 
-/// Closed summary of a plist without any target text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Summary {
     pub nodes: u64,
@@ -620,7 +598,6 @@ impl Summary {
     }
 }
 
-/// Encode a binary plist (fixture builder): a dict of string keys to values.
 pub mod build {
     pub enum B<'a> {
         Bool(bool),
@@ -777,9 +754,8 @@ mod tests {
         assert_eq!(parse(deep.as_bytes()).unwrap_err(), PlistError::TooDeep);
         let mut b = bplist(&[(b"k", B::Bool(true))]);
         let n = b.len();
-        b[n - 9] = 99; // top object out of range
+        b[n - 9] = 99;
         assert_eq!(parse(&b).unwrap_err(), PlistError::BadRef);
-        // A self-referencing array is cut off by the depth cap.
         let mut cyc = b"bplist00".to_vec();
         cyc.extend_from_slice(&[0xa1, 0x00]);
         let table = cyc.len();

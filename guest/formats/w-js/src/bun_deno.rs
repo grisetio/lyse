@@ -1,19 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room Bun and Deno standalone-executable readers (§8.3 component 4;
-//! see `PROVENANCE.md`).
-//!
-//! Bun appends its module graph, an `Offsets` record, and the trailer
-//! `"\n---- Bun! ----\n"`. The module list holds fixed-size records whose
-//! `StringPointer {offset: u32, length: u32}` fields point into the graph.
-//! Because the record sizes changed between Bun releases, the reader tries
-//! each known size and keeps the first one whose every pointer is in bounds.
-//!
-//! Deno (before its `libsui` section format) appends the magic `d3n0l4nd`
-//! followed by big-endian `u64` positions of its payload segments. Newer Deno
-//! stores the payload in a section named `d3n0l4nd`; the reader reports that
-//! marker without parsing the section.
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::hash::sha256;
 
@@ -22,7 +8,6 @@ use crate::out::JsonOut;
 
 pub const BUN_TRAILER: &[u8; 16] = b"\n---- Bun! ----\n";
 pub const DENO_MAGIC: &[u8; 8] = b"d3n0l4nd";
-/// Bun module record sizes seen across releases, oldest first.
 pub const BUN_RECORD_SIZES: [usize; 4] = [36, 44, 52, 60];
 pub const MAX_MODULES: usize = 100_000;
 
@@ -91,7 +76,6 @@ pub struct Bun {
     pub record_size: u8,
     pub entry_point: u32,
     pub modules: Vec<BunModule>,
-    /// The trailer was found but no layout decoded.
     pub undecoded: bool,
 }
 
@@ -102,7 +86,6 @@ struct Graph<'a> {
 }
 
 impl Graph<'_> {
-    /// Absolute range of a `StringPointer` at `rec + at`.
     fn ptr(&self, rec: usize, at: usize) -> Option<(usize, usize)> {
         let off = u32le(self.file, rec + at)? as usize;
         let len = u32le(self.file, rec + at + 4)? as usize;
@@ -147,7 +130,6 @@ impl Graph<'_> {
     }
 }
 
-/// Decode a Bun standalone graph whose trailer is the last occurrence in `file`.
 pub fn scan_bun(file: &[u8]) -> Option<Bun> {
     let t = *find_all(file, BUN_TRAILER, 64).last()?;
     let mut bun = Bun {
@@ -199,11 +181,8 @@ pub fn scan_bun(file: &[u8]) -> Option<Bun> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DenoLayout {
-    /// `magic` + 4 positions (Deno 1.3x to 1.4x).
     Trailer40,
-    /// `magic` + 2 positions (older Deno).
     Trailer24,
-    /// Only a `d3n0l4nd` section name or marker (libsui).
     SectionMarker,
 }
 
@@ -239,8 +218,6 @@ pub struct Deno {
     pub layout: DenoLayout,
     pub markers: u32,
     pub trailer_offset: Option<u64>,
-    /// Payload segments in file order: eszip, metadata, then (40-byte layout)
-    /// the two npm segments.
     pub segments: Vec<Slice>,
     pub eszip: Eszip,
 }
@@ -355,7 +332,6 @@ impl Deno {
     }
 }
 
-/// Build a Bun standalone payload (fixture builder for tests).
 pub fn build_bun(modules: &[(&[u8], &[u8])], record_size: usize, offsets_size: usize) -> Vec<u8> {
     let mut data = Vec::new();
     let mut ptrs = Vec::new();

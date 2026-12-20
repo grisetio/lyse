@@ -1,16 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room Node.js single executable application (SEA) reader (§8.3
-//! component 4; see `PROVENANCE.md`).
-//!
-//! A SEA binary carries the fuse string `NODE_SEA_FUSE_<hash>` followed by
-//! `:0` or `:1`, and a resource or section named `NODE_SEA_BLOB` (ELF note,
-//! Mach-O `__NODE_SEA,__NODE_SEA_BLOB`, or PE resource). The blob starts with
-//! the magic `0x0143da20`, a flags word, and length-prefixed (`u64`) string
-//! views: code path, main script or snapshot, optional code cache, optional
-//! assets, optional exec arguments. Every string view becomes a handle or a
-//! length plus SHA-256.
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::hash::sha256;
 
@@ -28,7 +17,6 @@ pub const FLAG_INCLUDE_ASSETS: u32 = 1 << 3;
 pub const FLAG_INCLUDE_EXEC_ARGV: u32 = 1 << 4;
 const KNOWN_FLAGS: u32 = 0x1f;
 
-/// Upper bound on assets and exec arguments.
 pub const MAX_ITEMS: u64 = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +38,6 @@ impl FuseArm {
     }
 }
 
-/// One length-prefixed string view inside the blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct View {
     pub offset: u64,
@@ -66,7 +53,6 @@ pub struct Blob {
     pub code_path: Handle,
     pub main: View,
     pub code_cache: Option<View>,
-    /// `(key handle, value view)` per asset.
     pub assets: Vec<(Handle, View)>,
     pub exec_argv: Vec<Handle>,
     pub len: u64,
@@ -116,7 +102,6 @@ fn to_view(base: usize, (off, s): (usize, &[u8])) -> View {
     }
 }
 
-/// Parse a SEA blob that starts at `at` in `file`.
 pub fn parse_blob(file: &[u8], at: usize) -> Option<Blob> {
     let mut c = Cur { b: file, pos: at };
     if c.u32()? != MAGIC {
@@ -175,7 +160,6 @@ pub fn parse_blob(file: &[u8], at: usize) -> Option<Blob> {
     })
 }
 
-/// Detect the SEA fuse, resource name, and blob in an executable.
 pub fn scan(file: &[u8]) -> Option<Sea> {
     let fuse_hits = find_all(file, FUSE, 4);
     let fuse = match fuse_hits.first() {
@@ -256,7 +240,6 @@ impl Sea {
     }
 }
 
-/// Encode a SEA blob (fixture builder for tests).
 pub fn build_blob(
     flags: u32,
     path: &[u8],

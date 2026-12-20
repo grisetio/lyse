@@ -1,8 +1,3 @@
-//! Mock headless Ghidra. The test binary re-executes itself with only this
-//! ignored test selected, and the test then speaks the post-script's
-//! protocol on stdin/stdout. libtest's own stdout lines double as the log
-//! noise that real `analyzeHeadless` prints.
-
 use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
 use std::thread;
@@ -18,8 +13,6 @@ pub const ENV_NONCE: &str = "W_GHIDRA_MOCK_NONCE";
 pub const ENV_MARKER: &str = "W_GHIDRA_MOCK_MARKER";
 pub const ENV_BASE: &str = "W_GHIDRA_MOCK_BASE";
 
-/// Entries with special behavior in the mock (Ghidra addresses when the
-/// image base equals the link base).
 pub const VA_HANG: u64 = 0x401100;
 pub const VA_CRASH: u64 = 0x401200;
 pub const VA_REMOTE_ERR: u64 = 0x401300;
@@ -32,7 +25,6 @@ pub fn slice() -> SliceSha256 {
     SliceSha256::from_bytes([0x5a; 32])
 }
 
-/// Child spec that runs the mock in `scenario`.
 pub fn spec(scenario: &str, nonce: &str, marker: &str, base: u64) -> ChildSpec {
     let exe = std::env::current_exe().expect("current test executable");
     ChildSpec {
@@ -58,7 +50,6 @@ pub fn spec(scenario: &str, nonce: &str, marker: &str, base: u64) -> ChildSpec {
     }
 }
 
-/// Spawn hook for [`Service`] running the mock.
 pub fn spawner(scenario: &'static str, marker: String, base: u64) -> SpawnFn {
     Box::new(move |nonce: &str| {
         Ok(Spawn {
@@ -91,8 +82,6 @@ fn q(s: &str) -> String {
     out
 }
 
-/// Ordinary decompiler output for the function at `e`:
-/// `int FUN(char *p) { /* c */ if (p != 0x0) { memcpy(p, "s", 4); } return g; }`
 pub fn normal_tokens(e: u64) -> String {
     let callee = e + 0x1000;
     format!(
@@ -118,7 +107,6 @@ pub fn normal_tokens(e: u64) -> String {
     .replace('\n', "")
 }
 
-/// Hostile output: the marker in every target-controlled channel.
 pub fn hostile_tokens(e: u64, m: &str) -> String {
     let parts = [
         format!(r#"{{"k":"cmt","t":{}}}"#, q(&format!("/* {m} */"))),
@@ -192,7 +180,6 @@ fn error_line(id: &str, code: i64, msg: &str) -> String {
     )
 }
 
-/// The mock child. Does nothing unless the scenario variable is set.
 #[test]
 #[ignore = "mock headless Ghidra child; run only by re-exec from other tests"]
 fn mock_ghidra_child() {
@@ -205,7 +192,6 @@ fn mock_ghidra_child() {
     let hostile = scenario == "hostile";
     let mut out = io::stdout().lock();
 
-    // Log noise that must be ignored, including forged readiness lines.
     let _ = writeln!(out, "INFO  HEADLESS Script Paths: {marker}");
     let _ = writeln!(
         out,
@@ -219,7 +205,6 @@ fn mock_ghidra_child() {
     let _ = writeln!(io::stderr(), "ERROR decompiler: {marker}");
 
     if scenario == "no-ready" {
-        // Never become ready; exit once stdin closes.
         for _ in io::stdin().lock().lines() {}
         std::process::exit(0);
     }
@@ -300,7 +285,6 @@ fn mock_ghidra_child() {
                 &format!(r#","truncated":false,"note":{}"#, q(&marker)),
             ),
             _ => {
-                // Append the call count so tests can tell cached replies apart.
                 let mut t = normal_tokens(entry);
                 t.pop();
                 t.push_str(&format!(r#",{{"k":"num","v":{calls},"w":32,"r":"dec"}}]"#));

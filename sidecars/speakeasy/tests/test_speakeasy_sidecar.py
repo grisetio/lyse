@@ -19,7 +19,7 @@ _SIDECARS_DIR = Path(__file__).resolve().parents[2]
 if str(_SIDECARS_DIR) not in sys.path:
     sys.path.insert(0, str(_SIDECARS_DIR))
 
-from speakeasy.schema import (  # noqa: E402
+from speakeasy.schema import (
     MAX_TIER,
     SchemaError,
     SpeakeasyRequest,
@@ -27,7 +27,7 @@ from speakeasy.schema import (  # noqa: E402
     make_va_handle,
     validate_response,
 )
-from speakeasy.worker import SpeakeasyWorker  # noqa: E402
+from speakeasy.worker import SpeakeasyWorker
 
 
 def _assert_no_canary(blob: bytes, canary: str) -> None:
@@ -71,19 +71,16 @@ class SpeakeasySidecarTest(unittest.TestCase):
         req = SpeakeasyRequest.from_dict(base)
         self.assertEqual(req.mode, "pe")
 
-        # Shellcode requires explicit arch
         with self.assertRaises(SchemaError) as ctx:
             SpeakeasyRequest.from_dict(
                 {"schema_version": 1, "mode": "shellcode", "sample_path": self.sample_path}
             )
         self.assertEqual(ctx.exception.code, "E_INVALID_REQUEST")
 
-        # Unknown field rejected
         with self.assertRaises(SchemaError) as ctx:
             SpeakeasyRequest.from_dict(dict(base, raw_dump=True))
         self.assertEqual(ctx.exception.code, "E_INVALID_REQUEST")
 
-        # Missing sample -> E_NOT_FOUND
         with self.assertRaises(SchemaError) as ctx:
             SpeakeasyRequest.from_dict(
                 dict(base, sample_path=os.path.join(self._tmp.name, "nope.exe"))
@@ -248,7 +245,6 @@ class SpeakeasySidecarTest(unittest.TestCase):
         _assert_no_canary(out_to, canary)
         self.assertEqual(json.loads(out_to)["error"]["code"], "E_TIMEOUT")
 
-        # Length-framed stdio round-trip
         w_ok = SpeakeasyWorker(runner=lambda _req: {"arch": "x86", "entry_points": []})
         in_buf = io.BytesIO(struct.pack("<I", len(req_bytes)) + req_bytes)
         out_buf = io.BytesIO()

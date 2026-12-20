@@ -1,14 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-dotnet`: Wave 2 ECMA-335 .NET PE/CLI metadata parser and `ilspycmd`
-//! decompiler adapter.
-//!
-//! All target-derived strings, namespaces, types, methods, member refs, and
-//! `#US` user strings are emitted strictly as canonical
-//! [`lyse_proto::handle::Handle`] values (`sym@fo:0x...#...`,
-//! `str@us:0x...#...`) or closed [`lyse_proto::token::Token`] streams
-//! (INV-RED-1..7).
-
 pub mod decompile;
 pub mod metadata;
 
@@ -16,8 +7,6 @@ use lyse_proto::hash::sha256;
 
 pub use metadata::{DotNetLimits, DotNetReport, parse_dotnet_pe};
 
-/// Format a closed tab-separated report containing strictly enums, numbers,
-/// hex hashes, and canonical handles (zero raw target text).
 pub fn format_closed_report(report: &DotNetReport, sample_bytes: &[u8]) -> String {
     use core::fmt::Write as _;
     let mut out = String::new();

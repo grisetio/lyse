@@ -1,7 +1,6 @@
 {
   description = "lyse: agent-native reverse engineering in Rust";
 
-  # Pinned nixpkgs: rustc 1.99.0, cargo-deny 0.20.2, hyperfine 2.0.0, sqlite 3.53.3.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/31ecbaca1bdefa45dffc409f0250bd8039ea0010";
 
   outputs =
@@ -9,15 +8,12 @@
     let
       inherit (nixpkgs) lib;
 
-      # ARCHITECTURE.md 1.1 and 9.2: supported host platforms.
       hostSystems = [
         "aarch64-darwin"
         "aarch64-linux"
         "x86_64-linux"
       ];
 
-      # Guest images are always Linux. A macOS host builds the aarch64-linux
-      # images through its aarch64-linux remote builder (ARCHITECTURE.md 9.2).
       guestSystemFor =
         system:
         {
@@ -27,10 +23,6 @@
         }
         .${system};
 
-      # lyse's own packages are FSL-1.1-ALv2 (INV-LIC-1,
-      # docs/adr/0003-fsl-1.1-alv2.md), which nixpkgs marks `free = false`.
-      # Allow exactly these packages, and only under that license. Every other
-      # unfree package is still refused.
       lyseOwnPackages = [
         "lyse"
         "lyse-cli"
@@ -50,7 +42,6 @@
         && licenses != [ ]
         && lib.all (l: l == lib.licenses.fsl11Asl20) licenses;
 
-      # nixpkgs for every host and guest system, with that one allowance.
       pkgsFor = lib.genAttrs (hostSystems ++ map guestSystemFor hostSystems) (
         system:
         import nixpkgs {
@@ -61,25 +52,6 @@
 
       forAllSystems = f: lib.genAttrs hostSystems (system: f system pkgsFor.${system});
 
-      # Wave B hooks. Each file is optional, so `nix flake check` passes before
-      # it exists. Contracts:
-      #
-      #   nix/packages.nix : { pkgs, lib, self, system, sleighSpecs } ->
-      #                      attrset of host derivations (lyse-cli,
-      #                      lyse-daemon, lyse-trust, lyse-vmm, lyse-bench,
-      #                      verify-toolchain, ...). Built for `system`.
-      #   nix/images.nix   : { pkgs, lib, self, system, hostSystem } -> attrset
-      #                      of Linux guest derivations (guest kernel, Zone 2A
-      #                      image, verifier image, ...). `pkgs` and `system`
-      #                      are the guest system; `hostSystem` is the system
-      #                      the flake output is exposed under.
-      #   nix/corpus.nix   : { pkgs, lib, self, system, guestPkgs } -> { corpus }
-      #                      the test corpus, built for host `system`.
-      #   nix/checks.nix   : { pkgs, lib, self, system, packages } -> attrset of
-      #                      extra checks for `system`.
-      #
-      # Attribute names from these files must not collide; a collision is
-      # an evaluation error rather than a silent override.
       importIfExists =
         path: args:
         if builtins.pathExists path then
@@ -123,8 +95,6 @@
           hostSystem = system;
         };
 
-      # The test corpus (ARCHITECTURE.md 9.5) builds on the host system; its
-      # ELF and PE fixtures cross-compile with the host's clang and lld.
       corpusFor =
         system: pkgs:
         importIfExists ./nix/corpus.nix {
@@ -145,12 +115,12 @@
           (corpusFor system pkgs)
         ];
 
-      # Files the policy check reads. Kept small so the check does not
-      # rebuild when Rust sources change.
       policySrc = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.unions (
           [
+            ./Cargo.lock
+            ./guest/Cargo.lock
             ./deny.toml
             ./Justfile
             ./licenses
@@ -160,9 +130,6 @@
           ++ lib.optional (builtins.pathExists ./tests/corpus) ./tests/corpus
         );
       };
-      # SLEIGH processor specs (x86, AARCH64, and ARM) extracted from the nixpkgs
-      # Ghidra source tarball so `w-verify` tests run hermetically in `nix develop`
-      # on every host without needing `/tmp/lyse-sleigh-specs` or a Linux builder.
       sleighSpecsFor =
         system: pkgs:
         let
@@ -197,23 +164,20 @@
               lld
               llvmPackages.llvm
               git
-              sqlite # sqlite3 CLI for inspecting snapshots
+              sqlite
+              actionlint
+              shellcheck
+              nixfmt
+              shfmt
             ];
 
-            # Libraries in buildInputs so the pkg-config setup hook puts
-            # sqlite's .pc file on PKG_CONFIG_PATH.
             buildInputs = [ pkgs.sqlite ];
 
             env = {
-              # INV-CLI-1: rusqlite without `bundled` links the nixpkgs SQLite
-              # dynamically. libsqlite3-sys reads these instead of compiling
-              # its bundled copy.
               SQLITE3_LIB_DIR = "${lib.getLib pkgs.sqlite}/lib";
               SQLITE3_INCLUDE_DIR = "${lib.getDev pkgs.sqlite}/include";
               RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
               LYSE_SLEIGH_DIR = "${sleighSpecsFor system pkgs}/Ghidra/Processors";
-              # The Justfile runs recipes directly when this is set, and wraps
-              # them in `nix develop` otherwise.
               LYSE_DEVSHELL = "1";
             };
           };
@@ -236,7 +200,6 @@
               }
               ''
                 cd ${policySrc}
-                # INV-LIC-5 and INV-LIC-7 need no Cargo workspace or network.
                 python3 -I scripts/license-audit.py --repo . --only lic5,lic7
                 python3 -I -c 'import ast, sys; [ast.parse(open(p).read(), p) for p in sys.argv[1:]]' scripts/*.py
                 just --justfile Justfile --summary >/dev/null

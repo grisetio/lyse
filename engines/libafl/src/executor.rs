@@ -1,14 +1,3 @@
-//! Targets, coverage, and the pure-Rust fuzzing driver.
-//!
-//! - [`Target`] runs one input and reports an [`Outcome`] plus AFL-style edge
-//!   coverage through [`Coverage`].
-//! - [`Driver`] is a deterministic, seeded, coverage-guided havoc fuzzer. It is
-//!   the default loop and is fully testable with in-process closure targets.
-//! - [`CrashCollector`] turns raw crashes into closed [`Finding`]s (dedup by
-//!   `(kind, pc)`, ddmin minimization, replay check). The LibAFL loop
-//!   (`crate::fuzz`, feature `libafl-fuzz`) uses the same collector, so both
-//!   loops emit identical findings for the same crash.
-
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -18,17 +7,12 @@ use lyse_proto::hash::sha256;
 use crate::corpus::{Corpus, DiskStore, minimize};
 use crate::wire::{CampaignStats, CrashKind, Finding, InputId};
 
-/// Size of the edge coverage map (AFL's classic 64 KiB).
 pub const MAP_SIZE: usize = 1 << 16;
-/// Oracle executions spent minimizing one crash.
 pub const MAX_MINIMIZE_EXECS: usize = 2048;
 
-/// How one execution ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// Returned normally.
     Ok,
-    /// Faulted.
     Crash {
         kind: CrashKind,
         pc: u64,
@@ -45,24 +29,18 @@ impl Outcome {
     }
 }
 
-/// AFL-style edge coverage over a byte map: each block transition bumps
-/// `map[hash(cur) ^ prev]`.
 pub struct Coverage<'a> {
     map: &'a mut [u8],
     prev: usize,
-    /// Indices that went from 0 to non-zero during this execution.
     touched: Vec<u32>,
 }
 
 impl<'a> Coverage<'a> {
-    /// Wrap `map` (any non-empty length) and clear it.
     pub fn new(map: &'a mut [u8]) -> Self {
         map.fill(0);
         Self::new_clean(map)
     }
 
-    /// Wrap a map the caller guarantees is already all zero. Pair with
-    /// [`Coverage::into_touched`] to clear only what the run set.
     pub fn new_clean(map: &'a mut [u8]) -> Self {
         Self {
             map,
@@ -71,7 +49,6 @@ impl<'a> Coverage<'a> {
         }
     }
 
-    /// Record entry into the block at `va`.
     pub fn block(&mut self, va: u64) {
         if self.map.is_empty() {
             return;
@@ -89,15 +66,11 @@ impl<'a> Coverage<'a> {
         self.map
     }
 
-    /// The indices this run set.
     pub fn into_touched(self) -> Vec<u32> {
         self.touched
     }
 }
 
-/// Run `input` on a map that is all zero before and after the call. Returns
-/// the outcome and the indices the run set (their counts are still in `map`
-/// until [`clear_touched`]).
 pub fn run_sparse<T: Target + ?Sized>(
     target: &mut T,
     map: &mut [u8],
@@ -108,7 +81,6 @@ pub fn run_sparse<T: Target + ?Sized>(
     (outcome, cov.into_touched())
 }
 
-/// Zero the indices a sparse run set.
 pub fn clear_touched(map: &mut [u8], touched: &[u32]) {
     for &i in touched {
         if let Some(b) = map.get_mut(i as usize) {
@@ -118,24 +90,20 @@ pub fn clear_touched(map: &mut [u8], touched: &[u32]) {
 }
 
 fn block_hash(va: u64) -> usize {
-    // splitmix64 finalizer: spreads nearby addresses across the map.
     let mut z = va.wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     (z ^ (z >> 31)) as usize
 }
 
-/// Count set map entries.
 pub fn edges_hit(map: &[u8]) -> u32 {
     u32::try_from(map.iter().filter(|b| **b != 0).count()).unwrap_or(u32::MAX)
 }
 
-/// Something that can run one input.
 pub trait Target {
     fn run(&mut self, input: &[u8], cov: &mut Coverage<'_>) -> Outcome;
 }
 
-/// A closure target, for in-process harnesses and tests.
 pub struct FnTarget<F>(pub F);
 
 impl<F> Target for FnTarget<F>
@@ -153,11 +121,6 @@ impl<T: Target + ?Sized> Target for Box<T> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// PRNG and mutations
-// ---------------------------------------------------------------------------
-
-/// xoshiro256** seeded from SHA-256 of the campaign seed.
 #[derive(Debug, Clone)]
 pub struct Rng {
     s: [u64; 4],
@@ -190,7 +153,6 @@ impl Rng {
         result
     }
 
-    /// Uniform in `0..n` (`n > 0`).
     pub fn below(&mut self, n: usize) -> usize {
         (self.next_u64() % (n.max(1) as u64)) as usize
     }
@@ -209,7 +171,6 @@ const INTERESTING_32: [u32; 8] = [
     100_663_045,
 ];
 
-/// Apply a stack of 1 to 8 havoc mutations. `pool` provides splice donors.
 pub fn havoc(rng: &mut Rng, input: &mut Vec<u8>, max_len: usize, pool: &Corpus) {
     let rounds = 1 + rng.below(8);
     for _ in 0..rounds {
@@ -296,11 +257,6 @@ pub fn havoc(rng: &mut Rng, input: &mut Vec<u8>, max_len: usize, pool: &Corpus) 
     }
 }
 
-// ---------------------------------------------------------------------------
-// Coverage novelty
-// ---------------------------------------------------------------------------
-
-/// AFL hit-count bucket as a single bit.
 const fn bucket(count: u8) -> u8 {
     match count {
         0 => 0,
@@ -315,7 +271,6 @@ const fn bucket(count: u8) -> u8 {
     }
 }
 
-/// Bucketed max-coverage seen so far.
 #[derive(Debug, Clone)]
 pub struct Virgin {
     seen: Vec<u8>,
@@ -326,7 +281,6 @@ impl Virgin {
         Self { seen: vec![0; len] }
     }
 
-    /// Merge only the `touched` entries of `map`.
     pub fn merge_sparse(&mut self, map: &[u8], touched: &[u32]) -> bool {
         let mut new = false;
         for &i in touched {
@@ -342,7 +296,6 @@ impl Virgin {
         new
     }
 
-    /// Merge `map`; true when it set a bucket bit never seen before.
     pub fn merge(&mut self, map: &[u8]) -> bool {
         let mut new = false;
         for (s, &c) in self.seen.iter_mut().zip(map) {
@@ -360,11 +313,6 @@ impl Virgin {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Crash collection (shared by both loops)
-// ---------------------------------------------------------------------------
-
-/// Turns raw crashing executions into deduplicated, minimized findings.
 pub struct CrashCollector {
     entry_va: u64,
     max_findings: u32,
@@ -396,9 +344,6 @@ impl CrashCollector {
         self.findings() >= self.max_findings
     }
 
-    /// Record one execution. Returns a finding for a crash signature seen for
-    /// the first time. `edges` is the coverage of the crashing run and `execs`
-    /// the executions so far.
     pub fn observe<T: Target + ?Sized>(
         &mut self,
         target: &mut T,
@@ -429,8 +374,6 @@ impl CrashCollector {
         let (minimized, _) = minimize(input, MAX_MINIMIZE_EXECS, |cand| {
             replay_sig(cand) == Some(sig)
         });
-        // Replay the minimized input once more: a deterministic reproduction
-        // is the evidence that caps the tier at `Evidenced`.
         let replay = replay_sig(&minimized);
         let tier = if replay == Some(sig) {
             SubmittableClaimTier::Evidenced
@@ -458,11 +401,6 @@ impl CrashCollector {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The pure-Rust driver
-// ---------------------------------------------------------------------------
-
-/// Campaign parameters for [`Driver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DriverConfig {
     pub entry_va: u64,
@@ -474,14 +412,12 @@ pub struct DriverConfig {
     pub progress_every: u64,
 }
 
-/// Events streamed while a campaign runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Finding(Finding),
     Progress(CampaignStats),
 }
 
-/// Deterministic coverage-guided havoc fuzzer.
 pub struct Driver {
     cfg: DriverConfig,
 }
@@ -491,9 +427,6 @@ impl Driver {
         Self { cfg }
     }
 
-    /// Run the campaign. Seeds are run first; an empty seed list starts from
-    /// one zero byte. `sink` receives findings and progress in order. Stops
-    /// early when `sink` returns false.
     pub fn run<T: Target + ?Sized>(
         &self,
         target: &mut T,
@@ -517,7 +450,6 @@ impl Driver {
         } else {
             seeds
         };
-        // Popped from the back, so reverse to run seeds in the given order.
         let mut queue: Vec<Vec<u8>> = seeds
             .iter()
             .rev()
@@ -562,7 +494,6 @@ impl Driver {
                 fill(&mut stats, &virgin, &corpus, &collector);
                 stopped |= !sink(Event::Progress(stats));
             }
-            // A corpus that never gained an entry still needs a parent.
             if corpus.is_empty() {
                 corpus.add(&input);
             }
@@ -583,9 +514,6 @@ fn fill(stats: &mut CampaignStats, virgin: &Virgin, corpus: &Corpus, c: &CrashCo
 pub(crate) mod tests {
     use super::*;
 
-    /// A small parser with nested checks: crashes with a write fault when the
-    /// input starts with `FUZZ` and byte 4 is `!`, and with a div-by-zero
-    /// when it starts with `DIV` and byte 3 is 0.
     pub(crate) fn magic_target() -> impl Target {
         FnTarget(|input: &[u8], cov: &mut Coverage<'_>| {
             cov.block(0x1000);
@@ -723,7 +651,6 @@ pub(crate) mod tests {
             f.tier,
             SubmittableClaimTier::Guess | SubmittableClaimTier::Evidenced
         ));
-        // Never anything above Evidenced, by type.
         assert_ne!(f.tier.as_u8(), 3);
     }
 

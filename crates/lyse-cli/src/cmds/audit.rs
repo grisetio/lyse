@@ -1,19 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Built-in static audit queries: `lyse query paths|consts|suspicious`.
-//!
-//! - `paths --to <import|sym@...|0xVA> [--max-depth N]`: reverse BFS over `call` from the
-//!   target (both import slot and stub VAs) to root functions (no direct callers), then
-//!   the shortest call path from each root.
-//! - `consts <hex|0xIMM|text>`: byte-pattern search over every file-backed segment of the
-//!   sample; code hits map to the containing function, data hits to the functions that
-//!   reference the containing object.
-//! - `suspicious [--limit N]`: application functions ranked by `fn.flags`, size and
-//!   call complexity, and calls to dangerous imports.
-//!
-//! Output holds only VAs, numbers, closed labels, safe tokens, `sub_<va>` names, and
-//! canonical handles. Agent-supplied patterns are echoed as hex only (INV-RED-1..7).
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Write};
@@ -46,7 +32,6 @@ impl AuditKind {
     }
 }
 
-/// Flags of the audit queries.
 #[derive(Debug, Clone, Default)]
 pub struct AuditOpts {
     pub to: Option<String>,
@@ -58,13 +43,9 @@ const DEFAULT_MAX_DEPTH: usize = 8;
 const DEFAULT_PATHS: usize = 20;
 const DEFAULT_SUSPICIOUS: usize = 20;
 const DEFAULT_CONST_HITS: usize = 40;
-/// Most call-graph nodes one `paths` search visits.
 const MAX_VISITED: usize = 20_000;
-/// Most pattern occurrences `consts` resolves.
 const MAX_CONST_HITS: usize = 512;
-/// Largest segment `consts` scans.
 const MAX_SCAN_SEG_BYTES: u64 = 256 * 1024 * 1024;
-/// Window below a data hit searched for the start of its containing object.
 const OBJECT_WINDOW: u64 = 4096;
 
 pub fn run(
@@ -127,7 +108,6 @@ fn reject(flag: &str, sub: &str) -> Result<(), CliError> {
     )))
 }
 
-/// A bounded report: header lines, atomic groups, then tail lines (INV-OUT-1).
 struct Report {
     head: Vec<String>,
     groups: Vec<Vec<String>>,
@@ -137,7 +117,6 @@ struct Report {
 
 impl Report {
     fn write<W: Write>(&self, out: &mut W) -> Result<(), CliError> {
-        // One line stays free for the coverage footer.
         let budget = Budget {
             lines: Budget::FULL.lines - 1,
             bytes: Budget::FULL.bytes - 256,
@@ -178,7 +157,6 @@ impl Report {
     }
 }
 
-/// `0x<va>` plus its printable name when it has one.
 fn va_name(snap: &WorkspaceSnapshot, va: u64) -> String {
     match snap.fn_label(va) {
         Some(n) if n != format!("sub_{va:x}") => format!("0x{va:x}={n}"),
@@ -186,7 +164,6 @@ fn va_name(snap: &WorkspaceSnapshot, va: u64) -> String {
     }
 }
 
-/// Agent text echoed in messages only when it is a plain identifier.
 fn echo_safe(s: &str) -> &str {
     let ok = !s.is_empty()
         && s.len() <= 64
@@ -194,10 +171,6 @@ fn echo_safe(s: &str) -> &str {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b'#' | b':'));
     if ok { s } else { "<target>" }
 }
-
-// ---------------------------------------------------------------------------
-// paths
-// ---------------------------------------------------------------------------
 
 fn paths(snap: &WorkspaceSnapshot, target: &str, max_depth: usize) -> Result<Report, CliError> {
     let schema = FactsSchema::load(&snap.facts);
@@ -217,7 +190,6 @@ fn paths(snap: &WorkspaceSnapshot, target: &str, max_depth: usize) -> Result<Rep
             .and_then(|i| i.label().map(str::to_string))
             .unwrap_or_else(|| va_name(snap, va));
         let mut t = vec![(va, label.clone())];
-        // A VA naming an import resolves to both its slot and its stub.
         if let Some(imp) = imp {
             for v in [Some(imp.slot_va), imp.stub_va].into_iter().flatten() {
                 if v != va {
@@ -237,7 +209,6 @@ fn paths(snap: &WorkspaceSnapshot, target: &str, max_depth: usize) -> Result<Rep
     }
     let label = targets[0].1.clone();
 
-    // Reverse BFS: `next[v]` is the callee one hop closer to a target.
     let mut dist: HashMap<u64, usize> = HashMap::new();
     let mut next: HashMap<u64, u64> = HashMap::new();
     let mut queue: VecDeque<u64> = VecDeque::new();
@@ -320,7 +291,6 @@ fn paths(snap: &WorkspaceSnapshot, target: &str, max_depth: usize) -> Result<Rep
     }
     let mut tail = Vec::new();
     if roots.is_empty() {
-        // No root within the bound: show where the search stopped.
         frontier.sort_by_key(|v| (std::cmp::Reverse(dist[v]), *v));
         frontier.dedup();
         for f in frontier.iter().filter(|v| dist[v] > 0).take(DEFAULT_PATHS) {
@@ -360,18 +330,11 @@ fn paths(snap: &WorkspaceSnapshot, target: &str, max_depth: usize) -> Result<Rep
     })
 }
 
-// ---------------------------------------------------------------------------
-// consts
-// ---------------------------------------------------------------------------
-
-/// One search pattern and its description (hex only, never decoded text).
 struct Needle {
     bytes: Vec<u8>,
     desc: String,
 }
 
-/// Parse `0xIMM` (u32/u64, both byte orders), `hex:`/bare even-length hex bytes, or
-/// `str:`/other text (UTF-8 and UTF-16LE).
 fn parse_needles(arg: &str) -> Result<(Vec<Needle>, Option<u64>), CliError> {
     let bad = |m: &str| CliError::usage(format!("E_INVALID_REQUEST: query consts: {m}"));
     let is_hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
@@ -445,7 +408,6 @@ fn parse_needles(arg: &str) -> Result<(Vec<Needle>, Option<u64>), CliError> {
     ))
 }
 
-/// Every offset of `needle` in `hay`, up to `cap`.
 fn find_all(hay: &[u8], needle: &[u8], cap: usize) -> Vec<usize> {
     let mut out = Vec::new();
     if needle.is_empty() || hay.len() < needle.len() {
@@ -472,19 +434,13 @@ fn find_all(hay: &[u8], needle: &[u8], cap: usize) -> Vec<usize> {
     out
 }
 
-/// Needle index of hits found by the AArch64 `movz`/`movn`/`movk` decoder.
 const MOV_IMM_NEEDLE: usize = usize::MAX;
 
-/// Start VAs of the AArch64 `movz`/`movn` (+ `movk`) sequences in `code` (mapped at
-/// `va`) whose final value is exactly `v`, up to `cap`, in address order. A sequence
-/// that passes through `v` and then gets another `movk` builds a different constant and
-/// does not count; a lone `movz`/`movn` counts when it alone is `v`.
 pub(crate) fn mov_imm_sites(code: &[u8], va: u64, v: u64, cap: usize) -> Vec<u64> {
     let skip = va.wrapping_neg() & 3;
     let Some(words) = code.get(skip as usize..) else {
         return Vec::new();
     };
-    // Sequence start VA -> whether its latest value is `v`.
     let mut last_is_v: BTreeMap<u64, bool> = BTreeMap::new();
     semantics::scan_aarch64_mov_imms(words, va + skip, true, |m| {
         if m.val == v {
@@ -500,11 +456,10 @@ pub(crate) fn mov_imm_sites(code: &[u8], va: u64, v: u64, cap: usize) -> Vec<u64
         .collect()
 }
 
-/// Where a pattern occurrence lives.
 enum HitSite {
-    /// Inside a code segment (with owning function VA when inside a recorded function).
-    Code { fn_va: Option<u64> },
-    /// In data: the containing object (an `xref` target) and the functions referencing it.
+    Code {
+        fn_va: Option<u64>,
+    },
     Data {
         obj: Option<u64>,
         fns: Vec<u64>,
@@ -533,10 +488,8 @@ fn consts(
         ))
     })?;
 
-    // AArch64 code builds immediates with `movz`/`movn` + `movk`; decode those too.
     let mov_target =
         imm.filter(|_| semantics::is_aarch64_format(semantics::workspace_format(snap).as_deref()));
-    // (va, needle index or `MOV_IMM_NEEDLE`, segment index)
     let mut hits: Vec<(u64, usize, usize)> = Vec::new();
     let mut truncated = false;
     for (si, seg) in segs.iter().enumerate() {
@@ -581,7 +534,6 @@ fn consts(
         let in_fn = snap.fn_containing(va)?;
         let site = match (seg.is_code(), in_fn) {
             (true, Some((fn_va, _))) => HitSite::Code { fn_va: Some(fn_va) },
-            // A decoded `mov` sequence outside every function: code, but no owner.
             (true, None) if ni == MOV_IMM_NEEDLE => HitSite::Code { fn_va: None },
             _ => {
                 let obj = snap.object_start(va, OBJECT_WINDOW)?;
@@ -640,7 +592,6 @@ fn consts(
             lines.push(vec![line]);
         }
     }
-    // An immediate may also be used as an address.
     let mut addr_fns: Vec<u64> = Vec::new();
     if let Some(v) = imm {
         addr_fns = snap.fns_referencing(v, 16)?;
@@ -702,12 +653,6 @@ fn consts(
     })
 }
 
-// ---------------------------------------------------------------------------
-// suspicious
-// ---------------------------------------------------------------------------
-
-/// Dangerous import classes and their weights. Names are matched after stripping
-/// leading underscores, `__isoc99_`, and a `_chk` suffix.
 const DANGER: &[(&str, u32, &[&str])] = &[
     (
         "exec",
@@ -824,8 +769,6 @@ fn suspicious(snap: &WorkspaceSnapshot, limit: usize) -> Result<Report, CliError
     let rows = snap.load_functions_for_view(true, FnSort::Va)?;
     let app: HashSet<u64> = rows.iter().map(|r| r.va).collect();
 
-    // Dangerous import calls per application function; a library thunk (PLT stub)
-    // passes its import on to its own callers.
     let mut danger: HashMap<u64, BTreeMap<String, u32>> = HashMap::new();
     if schema.has_call_graph() {
         for imp in snap.imports(&schema)? {
@@ -949,7 +892,6 @@ mod tests {
         let (n, _) = parse_needles("str:abcd").unwrap();
         assert_eq!(n[0].bytes, b"abcd");
         assert_eq!(n[1].bytes, b"a\0b\0c\0d\0");
-        // Text is never echoed, only its size.
         assert_eq!(n[0].desc, "text utf8 4B");
 
         assert!(parse_needles("ab").is_err());
@@ -960,15 +902,15 @@ mod tests {
     fn mov_imm_sites_match_final_aarch64_values_only() {
         let mw = |op: u32, rd: u32, imm: u32, hw: u32| op | (hw << 21) | (imm << 5) | rd;
         let words = [
-            mw(0xd280_0000, 0, 0xca87, 0), // 0x2000 movz x0
-            mw(0xf280_0000, 0, 0x85eb, 1), // 0x2004 movk: x0 = 0x85ebca87 for now
-            mw(0xf280_0000, 0, 0x79b1, 2), // 0x2008
-            mw(0xf280_0000, 0, 0x9e37, 3), // 0x200c: x0 = XXH64 prime 1
-            mw(0x5280_0000, 1, 0xca87, 0), // 0x2010 movz w1
-            mw(0x7280_0000, 1, 0x85eb, 1), // 0x2014: w1 = 0x85ebca87
-            0xd65f_03c0,                   // 0x2018 ret
-            mw(0x5280_0000, 2, 0x1234, 1), // 0x201c: w2 = 0x12340000 in one movz
-            mw(0x9280_0000, 3, 0, 0),      // 0x2020: x3 = !0 in one movn
+            mw(0xd280_0000, 0, 0xca87, 0),
+            mw(0xf280_0000, 0, 0x85eb, 1),
+            mw(0xf280_0000, 0, 0x79b1, 2),
+            mw(0xf280_0000, 0, 0x9e37, 3),
+            mw(0x5280_0000, 1, 0xca87, 0),
+            mw(0x7280_0000, 1, 0x85eb, 1),
+            0xd65f_03c0,
+            mw(0x5280_0000, 2, 0x1234, 1),
+            mw(0x9280_0000, 3, 0, 0),
         ];
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         assert_eq!(mov_imm_sites(&code, 0x2000, 0x85eb_ca87, 8), vec![0x2010]);
@@ -979,7 +921,6 @@ mod tests {
         assert_eq!(mov_imm_sites(&code, 0x2000, 0x1234_0000, 8), vec![0x201c]);
         assert_eq!(mov_imm_sites(&code, 0x2000, u64::MAX, 8), vec![0x2020]);
         assert!(mov_imm_sites(&code, 0x2000, 0x85eb_ca87, 0).is_empty());
-        // A code buffer that starts off a 4-byte boundary decodes from the next word.
         let mut padded = vec![0u8; 2];
         padded.extend_from_slice(&code);
         assert_eq!(mov_imm_sites(&padded, 0x1ffe, 0x85eb_ca87, 8), vec![0x2010]);

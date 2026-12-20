@@ -1,42 +1,22 @@
-//! AArch32 backends: A32 ([`Arm32Decoder`]) and T32 ([`ThumbDecoder`]).
-//!
-//! As in the AArch64 backend, control flow, PC-relative operand fields, the FP/SIMD class, and the
-//! validity of encodings that `yaxpeax-arm` 0.5 does not implement (VFP, Advanced SIMD, several
-//! media and hint instructions) come from the raw encoding, following the A32 and T32 encoding
-//! indexes of the Arm Architecture Reference Manual. `yaxpeax-arm` supplies the mnemonic, the
-//! operands of instructions that write the PC (`pop {.., pc}`, `ldr pc, ..`, `mov pc, ..`,
-//! `add pc, ..`), and the registers an instruction writes.
-//!
-//! Call targets follow the interworking convention: the low bit of a `BL`/`BLX` target is set when
-//! the callee runs in Thumb state. Branch targets (`B`, `CBZ`, ...) never change state and are
-//! plain addresses.
-
 use yaxpeax_arch::{Decoder as _, U8Reader};
 use yaxpeax_arm::armv7::{DecodeError, InstDecoder, Instruction, Opcode, Operand};
 
 use crate::{DecodedInsn, Decoder, FlowKind, Isa, MemRef, MemRefKind, Prologue};
 
-/// `pc` reads as the instruction address plus 8 in A32.
 pub(crate) const A32_PC_BIAS: u64 = 8;
-/// `pc` reads as the instruction address plus 4 in T32.
 pub(crate) const T32_PC_BIAS: u64 = 4;
 
-/// Registers clobbered by a call under the AAPCS: r0..=r3, r12, and lr.
 pub(crate) const CALL_CLOBBERS: u32 = 0x0000_000F | (1 << 12) | (1 << 14);
 
-/// A32 decoder backed by `yaxpeax-arm` and a raw-encoding classifier.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Arm32Decoder;
 
-/// T32 (Thumb and Thumb-2) decoder backed by `yaxpeax-arm` and a raw-encoding classifier.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ThumbDecoder;
 
-/// What the raw classifier knows about an encoding.
 #[derive(Default)]
 struct Raw {
     flow: Option<FlowKind>,
-    /// Bits of the instruction word (T32: first halfword in bits 15:0) holding a PC-relative value.
     pc_mask: u32,
     mem_ref: Option<MemRef>,
     rare: bool,
@@ -70,27 +50,20 @@ fn load_literal(target: u64) -> Option<MemRef> {
     })
 }
 
-/// True for coprocessor numbers of the VFP and Advanced SIMD extension.
 fn is_vfp_coproc(coproc: u32) -> bool {
     coproc & 0xE == 0xA
 }
-
-// ---------------------------------------------------------------------------------------------
-// A32
-// ---------------------------------------------------------------------------------------------
 
 fn a32_classify(w: u32, va: u64) -> Raw {
     let mut raw = Raw::default();
     let pc = va.wrapping_add(A32_PC_BIAS);
     let cond = w >> 28;
     if cond == 0xF {
-        // BLX <label>: always switches to Thumb state.
         if w & 0xFE00_0000 == 0xFA00_0000 {
             let off = (sext(w & 0x00FF_FFFF, 24) << 2) | (i64::from((w >> 24) & 1) << 1);
             raw.flow = Some(FlowKind::Call(Some(rel(pc, off) | 1)));
             raw.pc_mask = 0x01FF_FFFF;
         }
-        // SRS, RFE, CPS, SETEND
         raw.rare = w & 0xFE00_0000 == 0xF800_0000
             || w & 0xFFF1_0020 == 0xF100_0000
             || w & 0xFFFF_FDFF == 0xF101_0000;
@@ -98,7 +71,6 @@ fn a32_classify(w: u32, va: u64) -> Raw {
     }
     let always = cond == 0xE;
     if (w >> 25) & 7 == 0b101 {
-        // B / BL
         let target = rel(pc, sext(w & 0x00FF_FFFF, 24) << 2);
         raw.flow = Some(if (w >> 24) & 1 == 1 {
             FlowKind::Call(Some(target))
@@ -109,7 +81,6 @@ fn a32_classify(w: u32, va: u64) -> Raw {
         });
         raw.pc_mask = 0x00FF_FFFF;
     } else if w & 0x0FFF_FFD0 == 0x012F_FF10 {
-        // BX / BLX (register)
         let rm = w & 0xF;
         raw.flow = Some(if w & 0x20 != 0 {
             FlowKind::IndirectCall
@@ -119,25 +90,19 @@ fn a32_classify(w: u32, va: u64) -> Raw {
             FlowKind::IndirectBranch
         });
     } else if w & 0x0FFF_FFF0 == 0x012F_FF20 {
-        // BXJ
         raw.flow = Some(FlowKind::IndirectBranch);
         raw.rare = true;
     } else if w & 0x0F00_0000 == 0x0F00_0000 {
-        // SVC
         raw.flow = Some(FlowKind::Fallthrough);
     } else if w & 0x0FF0_00F0 == 0x07F0_00F0 || w & 0x0FF0_00F0 == 0x0120_0070 {
-        // UDF, BKPT
         raw.flow = Some(FlowKind::Trap);
     } else if w & 0x0FF0_00F0 == 0x0140_0070 || w & 0x0FF0_00F0 == 0x0160_0070 {
-        // HVC, SMC
         raw.flow = Some(FlowKind::Fallthrough);
         raw.rare = true;
     } else if w == 0x0160_006E | (cond << 28) {
-        // ERET
         raw.flow = Some(FlowKind::Return);
         raw.rare = true;
     } else if w & 0x0F3F_0000 == 0x051F_0000 {
-        // LDR / LDRB (literal); `ldr pc, [pc, #imm]` jumps through the literal slot.
         let add = (w >> 23) & 1 == 1;
         raw.mem_ref = load_literal(literal(pc, add, w & 0xFFF));
         raw.pc_mask = 0x0080_0FFF;
@@ -145,7 +110,6 @@ fn a32_classify(w: u32, va: u64) -> Raw {
             raw.flow = Some(FlowKind::IndirectBranch);
         }
     } else if w & 0x0F6F_0090 == 0x014F_0090 {
-        // LDRH / LDRSB / LDRSH / LDRD (literal)
         let load = (w >> 20) & 1 == 1;
         let sh = (w >> 5) & 3;
         if (load && sh != 0) || (!load && sh == 2) {
@@ -155,12 +119,10 @@ fn a32_classify(w: u32, va: u64) -> Raw {
             raw.pc_mask = 0x0080_0F0F;
         }
     } else if w & 0x0F3F_0E00 == 0x0D1F_0A00 {
-        // VLDR (literal)
         let add = (w >> 23) & 1 == 1;
         raw.mem_ref = load_literal(literal(pc, add, (w & 0xFF) << 2));
         raw.pc_mask = 0x0080_00FF;
     } else if w & 0x0FFF_0000 == 0x028F_0000 || w & 0x0FFF_0000 == 0x024F_0000 {
-        // ADR: ADD/SUB <Rd>, pc, #<const>
         let add = w & 0x0FFF_0000 == 0x028F_0000;
         let imm = (w & 0xFF).rotate_right(2 * ((w >> 8) & 0xF));
         raw.mem_ref = Some(MemRef {
@@ -174,18 +136,14 @@ fn a32_classify(w: u32, va: u64) -> Raw {
     raw
 }
 
-/// Privileged or system instructions that ordinary compiled user code does not contain.
 fn a32_is_rare(w: u32) -> bool {
     let coproc = (w >> 8) & 0xF;
-    // MRC / MCR: VFP transfers and the TLS register (`mrc p15, 0, rN, c13, c0, 3`) are ordinary.
     if w & 0x0F00_0010 == 0x0E00_0010 {
         return !is_vfp_coproc(coproc) && !(coproc == 15 && (w >> 16) & 0xF == 13);
     }
-    // CDP, LDC/STC, MCRR/MRRC
     if w & 0x0F00_0010 == 0x0E00_0000 || w & 0x0E00_0000 == 0x0C00_0000 {
         return !is_vfp_coproc(coproc);
     }
-    // MRS from SPSR or a banked register; MSR to SPSR, a banked register, or the control field.
     if w & 0x0FB0_00F0 == 0x0100_0000 {
         return (w >> 22) & 1 == 1 || (w >> 9) & 1 == 1;
     }
@@ -199,37 +157,26 @@ fn a32_is_rare(w: u32) -> bool {
 
 fn a32_is_fp_simd(w: u32) -> bool {
     if w >> 28 == 0xF {
-        // Advanced SIMD data processing and element/structure loads and stores.
         return w & 0xFE00_0000 == 0xF200_0000 || w & 0xFF10_0000 == 0xF400_0000;
     }
     let coproc = (w >> 8) & 0xF;
-    // Coprocessor loads/stores and 64-bit transfers, data processing, and register transfers with
-    // coprocessor 10 or 11 (VFP, VMRS/VMSR, VMOV).
     (w & 0x0E00_0000 == 0x0C00_0000 || w & 0x0F00_0000 == 0x0E00_0000) && is_vfp_coproc(coproc)
 }
 
-/// The operand bits that a relocation on this A32 instruction patches, when the class is known.
 fn a32_relocated_field(w: u32) -> Option<u32> {
     if w & 0xFE00_0000 == 0xFA00_0000 {
         Some(0x01FF_FFFF)
     } else if (w >> 25) & 7 == 0b101 {
         Some(0x00FF_FFFF)
     } else if w & 0x0FB0_0000 == 0x0300_0000 {
-        // MOVW / MOVT
         Some(0x000F_0FFF)
     } else if w & 0x0F3F_0000 == 0x051F_0000 || w & 0x0E00_0000 == 0x0200_0000 {
-        // LDR (literal), data-processing immediate (R_ARM_ALU_PC_*)
         Some(0x0000_0FFF)
     } else {
         None
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// T32
-// ---------------------------------------------------------------------------------------------
-
-/// True when `hw1` is the first halfword of a 32-bit T32 instruction.
 pub(crate) fn t32_is_wide(hw1: u16) -> bool {
     hw1 >> 11 >= 0b11101
 }
@@ -240,9 +187,7 @@ fn t16_classify(h: u16, va: u64) -> Raw {
     let h32 = u32::from(h);
     if h & 0xF000 == 0xD000 {
         raw.flow = Some(match (h >> 8) & 0xF {
-            // UDF
             0xE => FlowKind::Trap,
-            // SVC
             0xF => FlowKind::Fallthrough,
             _ => {
                 raw.pc_mask = 0x00FF;
@@ -256,12 +201,10 @@ fn t16_classify(h: u16, va: u64) -> Raw {
         ))));
         raw.pc_mask = 0x07FF;
     } else if h & 0xF500 == 0xB100 {
-        // CBZ / CBNZ
         let imm = (((h32 >> 9) & 1) << 6) | (((h32 >> 3) & 0x1F) << 1);
         raw.flow = Some(FlowKind::CondBranch(Some(rel(pc, i64::from(imm)))));
         raw.pc_mask = 0x02F8;
     } else if h & 0xFF00 == 0x4700 {
-        // BX / BLX (register)
         let rm = (h >> 3) & 0xF;
         raw.flow = Some(if h & 0x80 != 0 {
             FlowKind::IndirectCall
@@ -271,14 +214,11 @@ fn t16_classify(h: u16, va: u64) -> Raw {
             FlowKind::IndirectBranch
         });
     } else if h & 0xFF00 == 0xBE00 {
-        // BKPT
         raw.flow = Some(FlowKind::Trap);
     } else if h & 0xF800 == 0x4800 {
-        // LDR (literal)
         raw.mem_ref = load_literal(literal(pc, true, (h32 & 0xFF) << 2));
         raw.pc_mask = 0x00FF;
     } else if h & 0xF800 == 0xA000 {
-        // ADR
         raw.mem_ref = Some(MemRef {
             target: literal(pc, true, (h32 & 0xFF) << 2),
             kind: MemRefKind::PcRelative,
@@ -286,7 +226,6 @@ fn t16_classify(h: u16, va: u64) -> Raw {
         });
         raw.pc_mask = 0x00FF;
     } else if h & 0xFFE8 == 0xB660 || h & 0xFFF7 == 0xB650 {
-        // CPS, SETEND
         raw.rare = true;
     }
     raw
@@ -310,7 +249,6 @@ fn t32_classify(hw1: u16, hw2: u16, va: u64) -> Raw {
             0x0000 => {
                 let cond = (h1 >> 6) & 0xF;
                 if cond & 0xE != 0xE {
-                    // B<cond>.W
                     let imm = sext(
                         (s << 20)
                             | (j2 << 19)
@@ -322,24 +260,18 @@ fn t32_classify(hw1: u16, hw2: u16, va: u64) -> Raw {
                     raw.flow = Some(FlowKind::CondBranch(Some(rel(pc, imm))));
                     raw.pc_mask = 0x043F | (0x2FFF << 16);
                 } else if hw1 == 0xF3DE && hw2 & 0xFF00 == 0x8F00 {
-                    // SUBS pc, lr, #imm8 (exception return)
                     raw.flow = Some(FlowKind::Return);
                     raw.rare = true;
                 } else if hw1 & 0xFFF0 == 0xF7F0 && hw2 & 0xF000 == 0xA000 {
-                    // UDF.W
                     raw.flow = Some(FlowKind::Trap);
                 } else if hw1 & 0xFFE0 == 0xF7E0 && hw2 & 0xF000 == 0x8000 {
-                    // HVC, SMC
                     raw.flow = Some(FlowKind::Fallthrough);
                     raw.rare = true;
                 } else if hw1 & 0xFFE0 == 0xF380 || hw1 & 0xFFE0 == 0xF3E0 {
-                    // MSR / MRS: SPSR (R bit) and banked forms are privileged.
                     raw.rare = h1 & 0x10 != 0 || h2 & 0x20 != 0;
                 } else if hw1 == 0xF3AF && hw2 & 0x0700 != 0 {
-                    // CPS.W
                     raw.rare = true;
                 } else if hw1 == 0xF3AF && hw2 & 0xFF00 == 0x8000 {
-                    // NOP.W and other hints
                     raw.flow = Some(FlowKind::Fallthrough);
                 }
             }
@@ -348,40 +280,32 @@ fn t32_classify(hw1: u16, hw2: u16, va: u64) -> Raw {
                 raw.pc_mask = 0x07FF | (0x2FFF << 16);
             }
             0x4000 => {
-                // BLX <label>: switches to ARM state; the target is word aligned.
                 raw.flow = Some(FlowKind::Call(Some(rel(pc & !3, imm25 & !3))));
                 raw.pc_mask = 0x07FF | (0x2FFF << 16);
             }
             _ => {
-                // BL
                 raw.flow = Some(FlowKind::Call(Some(rel(pc, imm25) | 1)));
                 raw.pc_mask = 0x07FF | (0x2FFF << 16);
             }
         }
     } else if hw1 & 0xFFF0 == 0xE8D0 && hw2 & 0xFFE0 == 0xF000 {
-        // TBB / TBH
         raw.flow = Some(FlowKind::IndirectBranch);
     } else if hw1 & 0xFE1F == 0xF81F && (h1 >> 5) & 3 != 3 {
-        // LDR / LDRB / LDRH / LDRSB / LDRSH / PLD / PLI (literal)
         let add = (h1 >> 7) & 1 == 1;
         raw.mem_ref = load_literal(literal(pc, add, h2 & 0xFFF));
         raw.pc_mask = 0x0080 | (0x0FFF << 16);
         if hw1 & 0xFF7F == 0xF85F && hw2 >> 12 == 15 {
-            // `ldr.w pc, [pc, #imm]` jumps through the literal slot.
             raw.flow = Some(FlowKind::IndirectBranch);
         }
     } else if hw1 & 0xFF7F == 0xE95F {
-        // LDRD (literal)
         let add = (h1 >> 7) & 1 == 1;
         raw.mem_ref = load_literal(literal(pc, add, (h2 & 0xFF) << 2));
         raw.pc_mask = 0x0080 | (0x00FF << 16);
     } else if hw1 & 0xFF3F == 0xED1F && hw2 & 0x0E00 == 0x0A00 {
-        // VLDR (literal)
         let add = (h1 >> 7) & 1 == 1;
         raw.mem_ref = load_literal(literal(pc, add, (h2 & 0xFF) << 2));
         raw.pc_mask = 0x0080 | (0x00FF << 16);
     } else if (hw1 & 0xFBFF == 0xF20F || hw1 & 0xFBFF == 0xF2AF) && hw2 & 0x8000 == 0 {
-        // ADR.W
         let add = hw1 & 0xFBFF == 0xF20F;
         let imm = (((h1 >> 10) & 1) << 11) | (((h2 >> 12) & 7) << 8) | (h2 & 0xFF);
         raw.mem_ref = Some(MemRef {
@@ -391,11 +315,9 @@ fn t32_classify(hw1: u16, hw2: u16, va: u64) -> Raw {
         });
         raw.pc_mask = 0x04A0 | (0x70FF << 16);
     } else if hw1 & 0xEF00 == 0xEE00 && hw2 & 0x0010 != 0 {
-        // MRC / MCR
         let coproc = (h2 >> 8) & 0xF;
         raw.rare = !is_vfp_coproc(coproc) && !(coproc == 15 && h1 & 0xF == 13);
     } else if hw1 & 0xEE00 == 0xEC00 || (hw1 & 0xEF00 == 0xEE00 && hw2 & 0x0010 == 0) {
-        // LDC/STC/MCRR/MRRC, CDP
         raw.rare = !is_vfp_coproc((h2 >> 8) & 0xF);
     }
     raw
@@ -408,8 +330,6 @@ fn t32_is_fp_simd(hw1: u16, hw2: Option<u16>) -> bool {
         || hw1 & 0xFF10 == 0xF900
 }
 
-/// The operand bits (first halfword in bits 15:0) that a relocation on this T32 instruction
-/// patches, when the class is known.
 fn t32_relocated_field(hw1: u16, hw2: Option<u16>) -> Option<u32> {
     match hw2 {
         None if hw1 & 0xF800 == 0xE000 => Some(0x07FF),
@@ -424,17 +344,11 @@ fn t32_relocated_field(hw1: u16, hw2: Option<u16>) -> Option<u32> {
                 Some(0x07FF | (0x2FFF << 16))
             }
         }
-        // MOVW / MOVT
         Some(hw2) if hw1 & 0xFB70 == 0xF240 && hw2 & 0x8000 == 0 => Some(0x040F | (0x70FF << 16)),
-        // LDR (literal)
         Some(_) if hw1 & 0xFE1F == 0xF81F => Some(0x0080 | (0x0FFF << 16)),
         Some(_) => None,
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Shared
-// ---------------------------------------------------------------------------------------------
 
 fn reg_num(op: &Operand) -> Option<u8> {
     match *op {
@@ -443,8 +357,6 @@ fn reg_num(op: &Operand) -> Option<u8> {
     }
 }
 
-/// Control flow of an instruction that writes the PC through a load or a data-processing
-/// operation (the raw classifiers handle branches).
 fn pc_write_flow(inst: &Instruction) -> Option<FlowKind> {
     let ops = &inst.operands;
     let writes_pc = reg_num(&ops[0]) == Some(15) && matches!(ops[0], Operand::Reg(_));
@@ -491,7 +403,6 @@ fn pc_write_flow(inst: &Instruction) -> Option<FlowKind> {
         | Opcode::ADR
             if writes_pc =>
         {
-            // `subs pc, lr, #imm` is an exception return.
             Some(
                 if inst.s() && matches!(ops[1], Operand::Reg(r) if r.number() == 14) {
                     FlowKind::Return
@@ -504,8 +415,6 @@ fn pc_write_flow(inst: &Instruction) -> Option<FlowKind> {
     }
 }
 
-/// General registers `r0..=r14` written by a decoded instruction (conservative: a register in the
-/// first operand slot counts as written even for stores and compares).
 fn written_gprs(inst: &Instruction) -> u32 {
     let mut set = 0u32;
     let mut add = |n: u8| {
@@ -561,7 +470,6 @@ fn written_gprs(inst: &Instruction) -> u32 {
     set
 }
 
-/// Merge the `yaxpeax-arm` decoding with the raw classification.
 fn finish(
     mut out: DecodedInsn,
     raw: Raw,
@@ -578,9 +486,6 @@ fn finish(
                 out.flow = flow;
             }
         }
-        // Allocated encodings that yaxpeax-arm 0.5 does not implement (VFP, Advanced SIMD, A32
-        // UXTB/SXTB and other media instructions, T32 coprocessor transfers). Assume the usual
-        // destination fields are written.
         Err(DecodeError::Incomplete) => out.gpr_writes = rd_guess,
         _ if raw.flow.is_some() => {}
         _ => return DecodedInsn::invalid(out.va, out.raw(), usize::from(out.len)),
@@ -608,8 +513,6 @@ impl Decoder for Arm32Decoder {
         let raw = a32_classify(w, va);
         let mut out = DecodedInsn::new(va, raw_bytes);
         out.is_fp_simd = a32_is_fp_simd(w);
-        // A32 hints (NOP, YIELD, WFE, WFI, SEV, CSDB, DBG) decode to `Opcode::Invalid` in
-        // yaxpeax-arm 0.5.
         let hint = w & 0x0FFF_FF00 == 0x0320_F000;
         let mut reader = U8Reader::new(raw_bytes);
         let decoded = InstDecoder::default().decode(&mut reader);
@@ -631,7 +534,6 @@ impl Decoder for Arm32Decoder {
 
     fn padding_len(&self, bytes: &[u8]) -> usize {
         match bytes {
-            // NOP, `mov r0, r0`, and zero fill
             [0x00, 0xF0, 0x20, 0xE3, ..]
             | [0x00, 0x00, 0xA0, 0xE1, ..]
             | [0x00, 0x00, 0x00, 0x00, ..] => 4,
@@ -647,10 +549,8 @@ impl Decoder for Arm32Decoder {
             return Prologue::None;
         };
         match w {
-            // `push {.., lr}`, `str lr, [sp, #-4]!`, `mov ip, sp` (APCS frame)
             _ if w & 0xFFFF_4000 == 0xE92D_4000 => Prologue::Strong,
             0xE52D_E004 | 0xE1A0_C00D => Prologue::Strong,
-            // `push {..}` of other registers, `sub sp, sp, #imm`
             _ if w & 0xFFFF_0000 == 0xE92D_0000 => Prologue::Weak,
             _ if w & 0xFFFF_F000 == 0xE24D_D000 => Prologue::Weak,
             _ => Prologue::None,
@@ -691,8 +591,6 @@ impl Decoder for ThumbDecoder {
         out.is_fp_simd = t32_is_fp_simd(hw1, hw2);
         let mut reader = U8Reader::new(raw_bytes);
         let decoded = InstDecoder::default_thumb().decode(&mut reader);
-        // yaxpeax-arm may disagree on the length of an encoding it does not fully implement;
-        // the raw length rule of the T32 encoding index is authoritative.
         let decoded = match decoded {
             Ok(inst) if (inst.wide() || inst.thumb_w) != wide && inst.opcode != Opcode::Invalid => {
                 if wide {
@@ -720,9 +618,7 @@ impl Decoder for ThumbDecoder {
 
     fn padding_len(&self, bytes: &[u8]) -> usize {
         match bytes {
-            // NOP.W
             [0xAF, 0xF3, 0x00, 0x80, ..] => 4,
-            // NOP, `mov r8, r8`, and zero fill
             [0x00, 0xBF, ..] | [0xC0, 0x46, ..] | [0x00, 0x00, ..] => 2,
             _ => 0,
         }
@@ -734,10 +630,8 @@ impl Decoder for ThumbDecoder {
         };
         let hw2 = bytes.get(2..4).map(|b| u16::from_le_bytes([b[0], b[1]]));
         match (hw1, hw2) {
-            // `push {.., lr}` (T16 and T32)
             (h, _) if h & 0xFF00 == 0xB500 => Prologue::Strong,
             (0xE92D, Some(h2)) if h2 & 0x4000 != 0 => Prologue::Strong,
-            // `push {..}` of other registers, `sub sp, #imm`
             (h, _) if h & 0xFF00 == 0xB400 => Prologue::Weak,
             (0xE92D, Some(_)) => Prologue::Weak,
             (h, _) if h & 0xFF80 == 0xB080 => Prologue::Weak,
@@ -756,7 +650,6 @@ impl Decoder for ThumbDecoder {
     }
 }
 
-/// Size of the literal-pool datum read by an AArch32 PC-relative load (4 or 8 bytes).
 pub(crate) fn literal_len(isa: Isa, insn: &DecodedInsn) -> u64 {
     let w = insn.word();
     let double = match isa {
@@ -772,14 +665,11 @@ pub(crate) fn literal_len(isa: Isa, insn: &DecodedInsn) -> u64 {
     if double { 8 } else { 4 }
 }
 
-/// `IT` instruction at `hw`: the number of following instructions it makes conditional.
 pub(crate) fn it_block_len(hw: u16) -> Option<u8> {
     let mask = hw & 0xF;
     (hw & 0xFF00 == 0xBF00 && mask != 0).then(|| 4 - mask.trailing_zeros() as u8)
 }
 
-/// Declaration index of a `yaxpeax-arm` A32/T32 `Opcode` (the enum has no primitive
-/// representation, so its discriminant is not readable without `unsafe`).
 fn opcode_id(op: &Opcode) -> u16 {
     match op {
         Opcode::Invalid => 0,

@@ -1,17 +1,3 @@
-//! Deterministic counterexample minimizer for `equiv` failures (§7.3, INV-ATT-5).
-//!
-//! When the differential harness finds a diverging input, [`shrink_counterexample`]
-//! greedily replaces each parameter with a strictly simpler in-domain value and keeps
-//! the replacement only when the target and the candidate still diverge with the same
-//! [`ObservableKind`]. A noisy fuzz vector such as `0x7f3a91c8ab04d5e1` thus reduces to
-//! its root cause (`0x80000000` for a sign-extension bug, `100` for an `x >= 100`
-//! threshold bug).
-//!
-//! The pass is bounded by [`MAX_SHRINK_PROBES`] executions and [`MAX_SHRINK_WALL`]
-//! wall time. A probe reports only whether the pair diverged, on which observable
-//! class, and at which target PC, so this module never sees a target output, register
-//! or memory byte. Its result is a concrete input the harness generated itself.
-
 use std::cmp::Ordering;
 use std::io;
 use std::time::{Duration, Instant};
@@ -22,13 +8,10 @@ use lyse_proto::claim::{DomainParamType, InputParamDomain};
 use crate::harness::{buf_len_bounds, int_domain_bounds, int_in_domain, u64_wide_bounds};
 use crate::ipc::{CaseInput, ConcreteParam};
 
-/// Most probe executions one shrinking pass may spend.
 pub const MAX_SHRINK_PROBES: usize = 64;
 
-/// Most wall time one shrinking pass may spend.
 pub const MAX_SHRINK_WALL: Duration = Duration::from_millis(150);
 
-/// Probe and wall-time limits of one shrinking pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShrinkBudget {
     pub max_probes: usize,
@@ -44,20 +27,13 @@ impl Default for ShrinkBudget {
     }
 }
 
-/// The simplest diverging input found and the target PC of its divergence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shrunk {
     pub input: CaseInput,
     pub target_pc: u64,
-    /// Probe executions spent (never counted in `cases_run`).
     pub probes: usize,
 }
 
-/// How simple a concrete parameter value is; smaller is simpler.
-///
-/// Integers order by magnitude (two's-complement magnitude for signed types), then
-/// non-negative before negative. Buffers order by length, then by the number of
-/// non-zero bytes, with `NULL` right after the empty buffer, then by content.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Simplicity<'a> {
     Int {
@@ -72,7 +48,6 @@ pub enum Simplicity<'a> {
     },
 }
 
-/// Whether `dom` is a signed integer type, so its ABI bit patterns are sign-extended.
 fn is_signed(dom: &InputParamDomain) -> bool {
     matches!(
         dom.param_type,
@@ -87,7 +62,6 @@ fn is_buffer(dom: &InputParamDomain) -> bool {
     )
 }
 
-/// `(negative, magnitude)` of the ABI bit pattern `v` of an integer parameter.
 fn split_sign(dom: &InputParamDomain, v: u64) -> (bool, u64) {
     if is_signed(dom) {
         let s = v as i64;
@@ -97,8 +71,6 @@ fn split_sign(dom: &InputParamDomain, v: u64) -> (bool, u64) {
     }
 }
 
-/// ABI bit pattern of the integer with sign `negative` and magnitude `m` (`m <= 2^63`
-/// when negative).
 fn join_sign(negative: bool, m: u64) -> u64 {
     if negative {
         (m as i64).wrapping_neg() as u64
@@ -107,7 +79,6 @@ fn join_sign(negative: bool, m: u64) -> u64 {
     }
 }
 
-/// Simplicity of `p` as a value of parameter `dom`.
 pub fn simplicity<'a>(dom: &InputParamDomain, p: &'a ConcreteParam) -> Simplicity<'a> {
     match p {
         ConcreteParam::Int(v) => {
@@ -132,8 +103,6 @@ pub fn simplicity<'a>(dom: &InputParamDomain, p: &'a ConcreteParam) -> Simplicit
     }
 }
 
-/// Whether `p` is a legal value of parameter `dom` (type, `[min, max]`, buffer length,
-/// `allow_null`).
 pub fn param_in_domain(dom: &InputParamDomain, p: &ConcreteParam) -> bool {
     match (p, is_buffer(dom)) {
         (ConcreteParam::Int(v), false) => int_in_domain(dom, *v),
@@ -146,7 +115,6 @@ pub fn param_in_domain(dom: &InputParamDomain, p: &ConcreteParam) -> bool {
     }
 }
 
-/// Magnitude of the in-domain integer closest to zero on the side `negative`.
 fn anchor_magnitude(dom: &InputParamDomain, negative: bool) -> u64 {
     if let Some((lo, _)) = u64_wide_bounds(dom) {
         return lo;
@@ -172,8 +140,6 @@ struct Shrinker<'d, F> {
     observable: ObservableKind,
     best: CaseInput,
     target_pc: u64,
-    /// Every probed input; all of them were rejected (accepted ones become `best`, and
-    /// nothing at least as complex as `best` is ever probed again).
     tried: Vec<CaseInput>,
     probes: usize,
     max_probes: usize,
@@ -185,8 +151,6 @@ impl<F> Shrinker<'_, F>
 where
     F: FnMut(&CaseInput) -> io::Result<Option<(ObservableKind, u64)>>,
 {
-    /// Replace parameter `i` with `cand` if that is in-domain, strictly simpler, and
-    /// still diverges on the same observable class.
     fn attempt(&mut self, i: usize, cand: ConcreteParam) -> io::Result<Attempt> {
         let dom = &self.domain[i];
         if !param_in_domain(dom, &cand)
@@ -216,7 +180,6 @@ where
         }
     }
 
-    /// Try `cands` in order; stop at the first accepted one.
     fn first_accepted(&mut self, i: usize, cands: Vec<ConcreteParam>) -> io::Result<Attempt> {
         for cand in cands {
             match self.attempt(i, cand)? {
@@ -227,7 +190,6 @@ where
         Ok(Attempt::Rejected)
     }
 
-    /// One simplification step of parameter `i`.
     fn step(&mut self, i: usize) -> io::Result<Attempt> {
         let dom = &self.domain[i];
         match self.best.params[i].clone() {
@@ -246,8 +208,6 @@ where
         }
     }
 
-    /// Binary search for the smallest diverging magnitude between the in-domain value
-    /// closest to zero and `v`, on `v`'s side of zero. Finds `100` for `x >= 100`.
     fn bisect_int(&mut self, i: usize, v: u64) -> io::Result<Attempt> {
         let dom = &self.domain[i];
         let (negative, mut hi) = split_sign(dom, v);
@@ -256,9 +216,6 @@ where
         if lo >= hi {
             return Ok(Attempt::Rejected);
         }
-        // If `hi - 1` does not diverge, `hi` is already a boundary point (exactly
-        // where bisection would end for a monotone threshold): skip the search, which
-        // would spend ~log2(hi) probes, e.g. 31 for a bit-31 bug at `0x80000000`.
         if hi - lo > 1 {
             match self.attempt(i, ConcreteParam::Int(join_sign(negative, hi - 1)))? {
                 Attempt::Accepted => hi -= 1,
@@ -266,8 +223,6 @@ where
                 Attempt::Exhausted => return Ok(Attempt::Exhausted),
             }
         }
-        // Invariant: magnitude `hi` diverges (it is `best`), magnitude `lo` was not
-        // accepted (the anchor is always the first candidate tried).
         while hi - lo > 1 {
             let mid = lo + (hi - lo) / 2;
             match self.attempt(i, ConcreteParam::Int(join_sign(negative, mid)))? {
@@ -284,12 +239,6 @@ where
     }
 }
 
-/// Integer candidates for value `v`, most aggressive first: the anchor, `0`, `1`, `-1`,
-/// low-byte/half/word masks, isolated set bits (highest first, so bit 31 of a sign
-/// bug is tried at once), the top bit cleared, each byte cleared, and `v >> 1`.
-/// Masks and bit moves apply to the magnitude and keep the sign; for signed values
-/// they also apply to the raw bit pattern. Out-of-domain or not-simpler candidates
-/// are dropped by [`Shrinker::attempt`] before any probe.
 fn int_candidates(dom: &InputParamDomain, v: u64) -> Vec<ConcreteParam> {
     let (negative, m) = split_sign(dom, v);
     let mut out = vec![join_sign(negative, anchor_magnitude(dom, negative)), 0, 1];
@@ -331,9 +280,6 @@ fn int_candidates(dom: &InputParamDomain, v: u64) -> Vec<ConcreteParam> {
     uniq.into_iter().map(ConcreteParam::Int).collect()
 }
 
-/// Buffer candidates for `b`, most aggressive first: all zero, the minimum length,
-/// the first and last half, one byte shorter at either end, the second and first
-/// half zeroed, then each non-zero byte zeroed.
 fn buf_candidates(dom: &InputParamDomain, b: &[u8]) -> Vec<ConcreteParam> {
     let (min_len, _) = buf_len_bounds(dom);
     let len = b.len();
@@ -374,14 +320,6 @@ fn buf_candidates(dom: &InputParamDomain, b: &[u8]) -> Vec<ConcreteParam> {
     uniq
 }
 
-/// Minimize the diverging `input` (which diverged on `observable` at `target_pc`).
-///
-/// `domain` is sorted by `param_index`, matching `input.params`. `probe` runs one
-/// input on both emulators and returns `Some((observable, target_pc))` on divergence
-/// and `None` on a match or an inconclusive run. A candidate is kept only when it is
-/// in-domain, strictly simpler, and diverges with the same `observable`. Every
-/// parameter is simplified to a fixed point, then the pass repeats until nothing
-/// changes or the budget runs out.
 pub fn shrink_counterexample<F>(
     domain: &[InputParamDomain],
     input: CaseInput,
@@ -449,8 +387,6 @@ mod tests {
         }
     }
 
-    /// Shrink `start` under `diverges` (a predicate on the inputs), asserting that every
-    /// probed input stays inside `domain`.
     fn run(
         domain: &[InputParamDomain],
         start: CaseInput,
@@ -481,7 +417,6 @@ mod tests {
         });
         assert_eq!(int0(&r.input), 0x8000_0000);
         assert_eq!(r.target_pc, 0x2000);
-        // 0, 1, three masks, bit 31, then `>> 1` and `0x7fffffff` around the result.
         assert!(r.probes <= 10, "{} probes", r.probes);
     }
 
@@ -509,8 +444,6 @@ mod tests {
 
     #[test]
     fn domain_bounds_are_never_left() {
-        // `0`, `1` and every mask are outside `[1000, 5000]`, and the negative domain
-        // excludes zero: the probe closure in `run` asserts every probe is in-domain.
         let domain = [dom(DomainParamType::U64, 1000, 5000)];
         let r = run(&domain, one(4321), |c| {
             (int0(c) >= 1500).then_some(ObservableKind::ReturnValue)
@@ -536,7 +469,6 @@ mod tests {
     #[test]
     fn a_different_observable_is_never_accepted() {
         let domain = [dom(DomainParamType::U32, 0, u32::MAX as i64)];
-        // Small inputs fault instead of returning a different value.
         let r = run(&domain, one(0xdead_beef), |c| match int0(c) {
             0..=0xffff => Some(ObservableKind::Fault),
             _ => Some(ObservableKind::ReturnValue),
@@ -576,8 +508,6 @@ mod tests {
                 ConcreteParam::Int(0x1234_5678_9abc_def0),
             ],
         };
-        // Diverges whenever the sum's low 20 bits are above a threshold: an irregular
-        // predicate that keeps bisection busy.
         let pred = |c: &CaseInput| {
             let (ConcreteParam::Int(a), ConcreteParam::Int(b)) = (&c.params[0], &c.params[1])
             else {
@@ -606,7 +536,6 @@ mod tests {
         assert_eq!(r.probes, 10);
         assert!(pred(&r.input).is_some());
 
-        // A zero wall budget probes nothing and returns the input unchanged.
         let r = shrink_counterexample(
             &domain,
             start.clone(),

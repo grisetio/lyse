@@ -22,7 +22,7 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import EXTERNAL_DIR  # noqa: E402
+from _common import EXTERNAL_DIR
 
 AGENTRE_ROOT = EXTERNAL_DIR / "AgentRE-Bench"
 SCORER_PY = AGENTRE_ROOT / "scorer.py"
@@ -109,7 +109,6 @@ def main() -> int:
             return 1
 
         report = json.loads(report_file.read_text(encoding="utf-8"))
-        # Upstream scorer.py writes either top-level `total_score` / `score` or `results[0]`
         score_val = None
         for k in ("total_score", "score", "weighted_score", "final_score"):
             if isinstance(report.get(k), (int, float)):

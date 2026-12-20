@@ -1,11 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Zone 1A policy engine (`TrustEngine`): enforces authority separation
-//! (INV-AUTH-1..3), UID-separation gating (INV-TIER-2, INV-TIER-3),
-//! claim grammar & immutability (INV-CLM-1, INV-CLM-2), idempotency (INV-ID-4),
-//! slice mapping consistency (INV-ID-1), and the Zone 2B launch & attestation
-//! sequence (§5.6, INV-2B-1..4, INV-ATT-1..5).
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,73 +25,40 @@ use crate::crypto::{
 use crate::spawner::{Zone2BCheckInput, Zone2BRunner};
 use crate::store::{DEFAULT_PUBLISH_INTERVAL, NewClaimParams, StoreError, StoredClaim, TrustStore};
 
-/// Default rate limit for Zone 2B checks per workspace per hour (§7.5).
 pub const DEFAULT_MAX_CHECKS_PER_HOUR: u32 = 60;
 
-/// Default rate-limit window (1 hour in milliseconds).
 pub const DEFAULT_RATE_LIMIT_WINDOW_MS: u64 = 3_600_000;
 
-/// Default maximum sample size accepted for opaque copying (2 GiB, §3.6).
 pub const DEFAULT_MAX_SAMPLE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Configuration for [`TrustEngine`].
 #[derive(Debug, Clone)]
 pub struct TrustConfig {
-    /// Root state directory (`$LYSE_STATE`).
     pub state_dir: PathBuf,
-    /// Path to pinned host public key (default `/etc/lyse/trust.pub`).
     pub trust_pub_path: PathBuf,
-    /// Directory where Zone 1B stores immutable samples (`<state>/samples`).
     pub samples_src_dir: PathBuf,
-    /// Path to trusted Linux guest kernel inside `<state>/trust/`.
     pub kernel_path: PathBuf,
-    /// Path to trusted Zone 2B verifier image inside `<state>/trust/`.
     pub verifier_image_path: PathBuf,
-    /// Dedicated directory for per-check Zone 2B Unix sockets (`<state>/trust-v2b`),
-    /// outside `<state>/trust/` (`0700`) so `lyse-verify` can traverse it (`0750`).
     pub v2b_sock_dir: PathBuf,
-    /// Pinned SLEIGH specification hash recorded in the verifier image manifest (§7.1).
     pub sleigh_spec_hash: Sha256,
-    /// OS UID under which `lyse-trustd` runs (`lyse-trust`).
     pub trust_uid: u32,
-    /// OS UID of `lysed` (`lyse-daemon`) permitted to connect to `trustd.sock` (INV-AUTH-1).
     pub daemon_uid: u32,
-    /// OS UID of the human operator for dedicated-UID confirmation on `human.sock` (INV-AUTH-3).
     pub operator_uid: u32,
-    /// Primary OS UID of the agent user (retained for single-agent callers).
     pub agent_uid: u32,
-    /// Full set of known agent UIDs (`lyse-users`) checked by `has_dedicated_operator_uid` (S14).
     pub agent_uids: Vec<u32>,
-    /// Also check host `lyse-users` group membership via `getgrnam_r`/`getpwuid_r` (S14).
     pub check_lyse_users_group: bool,
-    /// Target OS UID (`lyse-verify`) used by `lyse-trust-spawner` to run Zone 2B `lyse-vmm` (S8).
     pub verify_uid: Option<u32>,
-    /// Target OS GID (`lyse-verify`) applied to `trust-v2b/` and per-check sockets (S15).
     pub verify_gid: Option<u32>,
-    /// Verification policy constants (`min_block_coverage_bps = 9000`, `min_corpus_cases = 1024`).
     pub equiv_policy: EquivPolicy,
-    /// Check rate limit per workspace per hour (default 60).
     pub max_checks_per_workspace_per_hour: u32,
-    /// Rate-limit sliding window duration in ms (default 3_600_000).
     pub rate_limit_window_ms: u64,
-    /// Maximum sample bytes accepted for opaque copy (default 2 GiB).
     pub max_sample_bytes: u64,
-    /// Minimum interval between published `claims.db` snapshots (default 50 ms).
     pub publish_min_interval: Duration,
-    /// Wall-clock timeout for one Zone 2B check.
     pub check_timeout: Duration,
-    /// Whether to flush `trust-pub/claims.db` synchronously after every commit (INV-GEN-3).
     pub publish_immediately_on_commit: bool,
-    /// Test-only override of INV-TIER-3 for rootless evaluation stacks: sign checks on a
-    /// single-UID install. Honored only when [`LOCAL_VERIFY_TEST_ENABLED`] is true AND the
-    /// runner is a [`Zone2BRunner::permits_single_uid_for_test`] runner whose tier is
-    /// `process-jailed-degraded`, so every such attestation shows as `verified(degraded)`
-    /// (INV-TIER-2). Ignored in release builds without the `local-verify-test` feature.
     pub allow_single_uid_for_test: bool,
 }
 
 impl TrustConfig {
-    /// Construct a default configuration rooted at `state_dir` with explicit role UIDs.
     pub fn with_uids(
         state_dir: PathBuf,
         trust_uid: u32,
@@ -134,7 +95,6 @@ impl TrustConfig {
         }
     }
 
-    /// Replace the configured agent UID list (S14).
     pub fn with_agent_uids(mut self, uids: Vec<u32>) -> Self {
         if let Some(&first) = uids.first() {
             self.agent_uid = first;
@@ -143,7 +103,6 @@ impl TrustConfig {
         self
     }
 
-    /// True if `uid` matches any configured agent UID or belongs to the host `lyse-users` group.
     pub fn is_agent_uid(&self, uid: u32) -> bool {
         if uid == self.agent_uid || self.agent_uids.contains(&uid) {
             return true;
@@ -151,35 +110,22 @@ impl TrustConfig {
         self.check_lyse_users_group && is_uid_in_lyse_users(uid)
     }
 
-    /// True when UID separation holds between all agent UIDs and `lyse-trust` (INV-TIER-3).
     pub fn has_uid_separation(&self) -> bool {
         !self.is_agent_uid(self.trust_uid)
     }
 
-    /// True when the operator UID is dedicated and distinct from EVERY UID in `lyse-users`
-    /// (both configured `agent_uids` and host `lyse-users` group members, INV-AUTH-3, S14).
     pub fn has_dedicated_operator_uid(&self) -> bool {
         !self.is_agent_uid(self.operator_uid)
     }
 
-    /// True when `verify_uid` is explicitly configured and distinct from `trust_uid` (INV-TIER-2, S8).
     pub const fn has_verify_uid_separation(&self) -> bool {
         matches!(self.verify_uid, Some(vuid) if vuid != self.trust_uid)
     }
 }
 
-/// True when this build carries the test-only local Zone 2B runner
-/// (`LocalProcessZone2BRunner`) and honors `--allow-single-uid-for-test`: unit tests, debug
-/// builds, and release builds with the `local-verify-test` feature. Production release
-/// builds (Nix `mkHostCrate`, no features) have neither.
 pub const LOCAL_VERIFY_TEST_ENABLED: bool =
     cfg!(any(test, debug_assertions, feature = "local-verify-test"));
 
-/// `lyse-trustd` refuses a `--trust-uid` that is not the UID it runs as.
-///
-/// `trust_uid` decides INV-TIER-3 (`has_uid_separation`). The daemon cannot run as any UID
-/// but its own, so a different value can only make a single-UID install claim a separation
-/// it does not have, and sign attestations whose key the agent can read.
 pub fn check_trust_uid(claimed: Option<u32>, effective_uid: u32) -> Result<u32, String> {
     match claimed {
         None => Ok(effective_uid),
@@ -191,28 +137,17 @@ pub fn check_trust_uid(claimed: Option<u32>, effective_uid: u32) -> Result<u32, 
     }
 }
 
-/// The test-only Zone 2B flags of `lyse-trustd`, as parsed. Every build parses them so a
-/// release build can refuse them with a clear error instead of an unknown-argument error.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalVerifyFlags {
-    /// `--zone2b <mode>`; only `local-process` exists.
     pub zone2b: Option<String>,
-    /// `--w-verify <path>`.
     pub w_verify: Option<PathBuf>,
-    /// `--sleigh-dir <path>`.
     pub sleigh_dir: Option<PathBuf>,
-    /// `--zone2b-jail <path>`: `lyse-jail`, used on Linux only.
     pub zone2b_jail: Option<PathBuf>,
-    /// `--clang <path>` (else `$LYSE_VERIFY_CLANG`): the C compiler `w-verify` runs for
-    /// `impl` claims.
     pub clang: Option<PathBuf>,
-    /// `--lld <path>` (else `$LYSE_VERIFY_LLD`): the ELF linker made visible to `w-verify`.
     pub lld: Option<PathBuf>,
-    /// `--allow-single-uid-for-test`.
     pub allow_single_uid_for_test: bool,
 }
 
-/// A validated `--zone2b local-process` setup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalVerifySetup {
     pub w_verify: PathBuf,
@@ -223,21 +158,13 @@ pub struct LocalVerifySetup {
     pub allow_single_uid_for_test: bool,
 }
 
-/// Why the test-only Zone 2B flags were refused. Each message starts with a stable code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalVerifyFlagError {
-    /// The flag exists only in test, debug, and `local-verify-test` builds.
     NotCompiled(&'static str),
-    /// `--zone2b` names an unknown runner.
     UnknownZone2B(String),
-    /// `--allow-single-uid-for-test` without `--zone2b local-process`.
     SingleUidNeedsLocalProcess,
-    /// `--w-verify`, `--sleigh-dir`, `--zone2b-jail`, `--clang`, or `--lld` without
-    /// `--zone2b local-process`.
     NeedsLocalProcess(&'static str),
-    /// `--zone2b local-process` without this required flag.
     Missing(&'static str),
-    /// `--zone2b local-process` together with `--spawner-bin`.
     ConflictsWithSpawner,
 }
 
@@ -279,8 +206,6 @@ impl std::fmt::Display for LocalVerifyFlagError {
 
 impl std::error::Error for LocalVerifyFlagError {}
 
-/// Validate the test-only Zone 2B flags. `compiled` is [`LOCAL_VERIFY_TEST_ENABLED`] in the
-/// daemon; tests pass `false` to check what a production release build does.
 pub fn validate_local_verify_flags(
     flags: &LocalVerifyFlags,
     compiled: bool,
@@ -351,7 +276,6 @@ pub fn validate_local_verify_flags(
     }
 }
 
-/// Core Zone 1A request processor.
 pub struct TrustEngine {
     store: TrustStore,
     config: TrustConfig,
@@ -387,9 +311,6 @@ impl TrustEngine {
         self.runner.isolation_tier()
     }
 
-    /// True when a single-UID install may sign checks: only in builds with
-    /// [`LOCAL_VERIFY_TEST_ENABLED`], only when `allow_single_uid_for_test` is set, and only
-    /// on a test runner whose own tier is `process-jailed-degraded` (INV-TIER-2, INV-TIER-3).
     pub fn single_uid_test_override_active(&self) -> bool {
         LOCAL_VERIFY_TEST_ENABLED
             && self.config.allow_single_uid_for_test
@@ -397,7 +318,6 @@ impl TrustEngine {
             && self.runner.isolation_tier() == IsolationTier::ProcessJailedDegraded
     }
 
-    /// Dispatch a `trustd.sock` request after verifying peer UID == `daemon_uid` (INV-AUTH-1).
     pub fn handle_trust_request(&mut self, peer_uid: u32, req: TrustRequest) -> TrustResponse {
         if peer_uid != self.config.daemon_uid {
             return TrustResponse::Error(TypedError::new(ErrorCode::Unauthorized, peer_uid as u64));
@@ -421,7 +341,6 @@ impl TrustEngine {
         }
     }
 
-    /// Dispatch a `human.sock` request enforcing INV-AUTH-3 and INV-CLM-2.
     pub fn handle_human_request(&mut self, peer_uid: u32, req: HumanRequest) -> HumanResponse {
         match req {
             HumanRequest::EnrollHuman { public_key, key_id } => {
@@ -443,24 +362,16 @@ impl TrustEngine {
             return TrustResponse::Error(TypedError::new(ErrorCode::RollbackDetected, 0));
         }
 
-        // INV-CLM-1: Always re-validate claim value grammar and bounds inside Zone 1A.
         if req.value.validate().is_err() {
             return TrustResponse::Error(TypedError::new(ErrorCode::ValidationFailed, 1));
         }
 
-        // S11 (§7.4): `const` claims must bind `fn_id.entry_va == value.va` so the
-        // attestation's `entry_va` invariant always holds.
         if let ClaimValue::Const(ref const_val) = req.value
             && req.fn_id.entry_va != const_val.va
         {
             return TrustResponse::Error(TypedError::new(ErrorCode::InvalidRequest, 4));
         }
 
-        // Determine effective tier & contradiction state (§4.4, INV-AUTH-1):
-        // - `trustd.sock` can never produce `Verified` or `Human`.
-        // - `note` claims cannot exceed `Guess` without human confirmation.
-        // - If a write-time mechanical check ran and failed, the claim stays at `Guess`
-        //   and is marked `contradicted = true`.
         let (effective_tier, contradicted) = match req.mech_check {
             Some(mc) => {
                 if !req.value.kind().supports_mech_check() {
@@ -526,7 +437,6 @@ impl TrustEngine {
             Err(e) => return TrustResponse::Error(e.to_typed_error()),
         };
 
-        // §4.4: Agents may retract only their own `Guess` and `Evidenced` claims.
         if claim.origin_human || !matches!(claim.tier, ClaimTier::Guess | ClaimTier::Evidenced) {
             return TrustResponse::Error(TypedError::new(ErrorCode::Unauthorized, claim_id));
         }
@@ -584,10 +494,6 @@ impl TrustEngine {
             return TrustResponse::Error(TypedError::new(ErrorCode::Unsupported, claim_id));
         }
 
-        // INV-TIER-3: Without UID separation between agent and `lyse-trust`, refuse to sign
-        // any attestation and return verdict `Unsupported`, stopping claims at `Evidenced`.
-        // The only exception is the test-only local runner, whose attestations are always
-        // `process-jailed-degraded` (see `single_uid_test_override_active`).
         if !self.config.has_uid_separation() && !self.single_uid_test_override_active() {
             return TrustResponse::CheckCompleted {
                 attestation_id: 0,
@@ -597,8 +503,6 @@ impl TrustEngine {
             };
         }
 
-        // INV-TIER-2 (S8): Production `microvm-strict` requires `verify_uid` to be set
-        // and distinct from `trust_uid`.
         if self.runner.requires_verify_uid_separation()
             && self.runner.isolation_tier() == IsolationTier::MicrovmStrict
             && !self.config.has_verify_uid_separation()
@@ -606,7 +510,6 @@ impl TrustEngine {
             return TrustResponse::Error(TypedError::new(ErrorCode::TierUnavailable, 2));
         }
 
-        // Rate-limit checks per workspace per hour (default 60, §7.5).
         let now_ms = current_time_ms();
         let window_start = now_ms.saturating_sub(self.config.rate_limit_window_ms);
         let recent = match self
@@ -620,7 +523,6 @@ impl TrustEngine {
             return TrustResponse::Error(TypedError::new(ErrorCode::RateLimited, recent as u64));
         }
 
-        // Step 1 (§5.6): Generate fresh 256-bit CSPRNG nonce and append `check_requested`.
         let nonce = match random_bytes::<32>() {
             Ok(n) => n,
             Err(_) => return TrustResponse::Error(TypedError::new(ErrorCode::Internal, 201)),
@@ -632,14 +534,11 @@ impl TrustEngine {
             return TrustResponse::Error(e.to_typed_error());
         }
 
-        // Step 2 (§5.6, INV-1A-1, INV-2B-3): Copy sample as opaque byte stream into
-        // `<state>/trust/samples/<binary_sha256>` and verify its SHA-256 matches the claim.
         let sample_copy_path = match self.prepare_and_verify_sample(&claim) {
             Ok(p) => p,
             Err(err) => return TrustResponse::Error(err),
         };
 
-        // Step 3 (§5.6, INV-2B-3): Hash the verifier image from trustd's own directory.
         let verifier_image_hash = match sha256_file(&self.config.verifier_image_path) {
             Ok(h) => h,
             Err(_) => {
@@ -647,7 +546,6 @@ impl TrustEngine {
             }
         };
 
-        // Compute check_spec_hash, stub_spec_hash, input_domain_hash, seed & seed_commitment (§7.1).
         let check_spec_hash =
             compute_check_spec_hash(mode, &self.config.equiv_policy, &ObservableKind::ALL);
         let (stub_spec_hash, input_domain_hash) = match &claim.value {
@@ -663,14 +561,6 @@ impl TrustEngine {
         );
         let seed_commitment = compute_seed_commitment(&seed);
 
-        // S2 & INV-ID-3:
-        // - If this is a first check and the claim recorded an explicit `claimed_fn_hash`,
-        //   send it so Zone 2B enforces strict `INV-2B-7` equality.
-        // - If no hash was recorded yet OR this is a re-check after a prior attestation
-        //   (e.g. after boundary refinement invalidated the old `attested_fn_hash`), send
-        //   the zero sentinel `[0u8; 32]` so Zone 2B recomputes the authoritative
-        //   `fn_content_hash` from the immutable sample and `trustd` binds the fresh hash
-        //   on `Pass`.
         let default_alg = match claim.kind {
             ClaimKind::Const => FnHashAlg::RangeV1,
             _ => FnHashAlg::LyseFnHashV1,
@@ -691,8 +581,6 @@ impl TrustEngine {
             }
         };
 
-        // Step 4 & 5 (§5.6, S1): Per-check socket under `<state>/trust-v2b/<nonce_hex>.sock`
-        // (outside `<state>/trust/` `0700` so `lyse-verify` can connect via group ownership).
         let vsock_path = self
             .config
             .v2b_sock_dir
@@ -722,13 +610,11 @@ impl TrustEngine {
             timeout: self.config.check_timeout,
         };
 
-        // Step 6: Run ephemeral Zone 2B check (runner kills VM on return, INV-2B-1).
         let worker_verdict = match self.runner.run_check(&check_input) {
             Ok(v) => v,
             Err(err) => return TrustResponse::Error(err),
         };
 
-        // Step 7: Validate verdict, sign attestation, commit, publish snapshot.
         match self.finalize_verdict(
             &claim,
             mode,
@@ -746,12 +632,6 @@ impl TrustEngine {
         }
     }
 
-    /// Validate a Zone 2B [`TypedVerdict`] bound to `expected_nonce`, recompute pass
-    /// conditions (INV-ATT-3), sign every verdict (INV-ATT-1), commit to `claims.db`,
-    /// and publish snapshot.
-    ///
-    /// Exposed publicly so integration and forgery tests can directly verify nonce-replay
-    /// (`E_NONCE_REUSED`) and channel-nonce-mismatch (`E_NONCE_INVALID`) handling.
     #[allow(clippy::too_many_arguments)]
     pub fn finalize_verdict(
         &mut self,
@@ -766,19 +646,10 @@ impl TrustEngine {
         seed_commitment: Sha256,
         worker_verdict: TypedVerdict,
     ) -> Result<TrustResponse, TypedError> {
-        // INV-2B-2 & INV-ATT-2: Verdict nonce MUST match the exact per-check channel nonce.
         if worker_verdict.nonce != expected_nonce {
             return Err(TypedError::new(ErrorCode::NonceInvalid, 1));
         }
 
-        // INV-ID-1 (S4): Zone 2B's `slice_sha256` is authoritative.
-        // If Zone 2B disagrees with the claim's `slice_sha256`:
-        // - If an existing `authoritative = 1` entry already exists and disagrees with Zone 2B,
-        //   reject with `E_SLICE_MAPPING_CONFLICT`.
-        // - If the existing entry is non-authoritative (`authoritative = 0`) or absent (or
-        //   already authoritatively matches Zone 2B), allow `record_check_completed` to replace
-        //   the poisoned non-authoritative mapping with Zone 2B's `slice_sha256` (`authoritative = 1`)
-        //   and record a signed `Inconclusive(FnHashMismatch)` attestation!
         let slice_mismatched = worker_verdict.slice_sha256 != claim.slice_sha256;
         if slice_mismatched {
             let existing = self
@@ -792,9 +663,6 @@ impl TrustEngine {
             }
         }
 
-        // INV-ATT-3 & S18: Recompute pass conditions strictly from typed measurements.
-        // S28: the algorithm must match even for the zero sentinel, so a `w-verify` that
-        // answers a `const` claim (`RangeV1`) with `LyseFnHashV1` is never bound.
         let fn_hash_matched = worker_verdict.verdict
             != Verdict::Inconclusive(InconclusiveReason::FnHashMismatch)
             && worker_verdict.fn_content_hash.hash != Sha256::ZERO
@@ -842,7 +710,6 @@ impl TrustEngine {
             }
         };
 
-        // INV-ATT-5: Stingy fail feedback is validated and retained ONLY on `Verdict::Fail`.
         let fail_feedback = if final_verdict == Verdict::Fail {
             if let Some(fb) = worker_verdict.fail_feedback {
                 fb.validate()
@@ -855,10 +722,8 @@ impl TrustEngine {
             None
         };
 
-        // INV-TIER-2: Isolation tier comes from Zone 1A's own runner, never from `lysed`.
         let isolation_tier = self.runner.isolation_tier();
 
-        // Build sorted, deduplicated assumptions list (§7.1, §7.3).
         let mut assumptions = worker_verdict.assumptions;
         if isolation_tier == IsolationTier::ProcessJailedDegraded {
             assumptions.push(AssumptionCode::ProcessJailedDegraded);
@@ -874,7 +739,6 @@ impl TrustEngine {
         assumptions.sort();
         assumptions.dedup();
 
-        // Build complete 20-field §7.1 AttestationPayload.
         let payload = AttestationPayload {
             schema_version: ATTESTATION_SCHEMA_VERSION,
             key_id: self.store.secrets().key_id(),
@@ -898,7 +762,6 @@ impl TrustEngine {
             verdict: final_verdict,
         };
 
-        // INV-ATT-1: Sign and record EVERY verdict (`pass`, `fail`, `inconclusive`, `unsupported`).
         let (payload_bytes, signature) = self
             .store
             .secrets()
@@ -974,8 +837,6 @@ impl TrustEngine {
             return HumanResponse::Error(TypedError::new(ErrorCode::RollbackDetected, 0));
         }
 
-        // Only root, `lyse-trust`, or a dedicated operator UID (distinct from agent UID)
-        // may enroll human keys over `human.sock` (INV-AUTH-3).
         let authorized = peer_uid == 0
             || peer_uid == self.config.trust_uid
             || (peer_uid == self.config.operator_uid && self.config.has_dedicated_operator_uid());
@@ -1026,10 +887,6 @@ impl TrustEngine {
             return HumanResponse::Error(TypedError::new(ErrorCode::Conflict, proposal_id));
         }
 
-        // INV-AUTH-3:
-        // Path 1: Valid signature from an enrolled human-held Ed25519 key (REQUIRED when
-        //         operator runs under the same OS account as the agent).
-        // Path 2: Dedicated operator UID (`peer_uid == operator_uid && operator_uid != agent_uid`).
         let confirmed_by_key_id = match signature {
             Some(sig) => {
                 let keys = match self.store.list_human_keys() {
@@ -1099,7 +956,6 @@ impl TrustEngine {
             Err(e) => return HumanResponse::Error(e.to_typed_error()),
         };
 
-        // Enforce INV-AUTH-3 on human retractions as well.
         match signature {
             Some(sig) => {
                 let keys = match self.store.list_human_keys() {
@@ -1128,8 +984,6 @@ impl TrustEngine {
             }
         }
 
-        // INV-CLM-2: Retracting a claim marks only the claim row retracted;
-        // attestation and check rows remain immutable and untouched.
         let seq = match self.store.retract_claim(claim_id, true) {
             Ok(s) => s,
             Err(e) => return HumanResponse::Error(e.to_typed_error()),

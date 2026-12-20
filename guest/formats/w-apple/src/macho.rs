@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Minimal clean-room Mach-O reader for the Apple metadata workers.
-//!
-//! It reads thin and fat headers, `LC_SEGMENT`/`LC_SEGMENT_64` sections,
-//! `LC_CODE_SIGNATURE`, and `LC_ENCRYPTION_INFO`/`LC_ENCRYPTION_INFO_64`, and
-//! maps virtual addresses to file offsets. Section and segment names are
-//! compared inside the worker and never reported.
-
 pub const MH_MAGIC: u32 = 0xfeed_face;
 pub const MH_MAGIC_64: u32 = 0xfeed_facf;
 pub const FAT_MAGIC: u32 = 0xcafe_babe;
@@ -43,7 +36,6 @@ pub struct Section {
     pub sectname: [u8; 16],
     pub addr: u64,
     pub size: u64,
-    /// Offset inside the slice.
     pub offset: u64,
 }
 
@@ -63,8 +55,6 @@ pub struct Segment {
     pub is_text: bool,
 }
 
-/// `LC_ENCRYPTION_INFO` or `LC_ENCRYPTION_INFO_64`. A nonzero `cryptid`
-/// means the `cryptoff..cryptoff + cryptsize` range is FairPlay ciphertext.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncryptionInfo {
     pub cryptoff: u32,
@@ -79,11 +69,9 @@ impl EncryptionInfo {
     }
 }
 
-/// One thin Mach-O image inside a file.
 #[derive(Debug, Clone)]
 pub struct Image<'a> {
     pub data: &'a [u8],
-    /// File offset of `data[0]`.
     pub base: u64,
     pub is64: bool,
     pub big_endian: bool,
@@ -92,10 +80,7 @@ pub struct Image<'a> {
     pub filetype: u32,
     pub sections: Vec<Section>,
     pub segments: Vec<Segment>,
-    /// `(dataoff, datasize)` of `LC_CODE_SIGNATURE`, slice-relative.
     pub code_signature: Option<(u32, u32)>,
-    /// Encryption command. When several are present, one with a nonzero
-    /// `cryptid` wins, so a decoy duplicate cannot hide encryption.
     pub encryption_info: Option<EncryptionInfo>,
 }
 
@@ -126,12 +111,10 @@ fn name16(b: &[u8], off: usize) -> Option<[u8; 16]> {
     Some(a)
 }
 
-/// Thin images in `file`: one for a thin Mach-O, one per slice for a fat file.
 pub fn images(file: &[u8]) -> Result<Vec<Image<'_>>, MachoError> {
     let magic_be = u32_at(file, 0, true).ok_or(MachoError::NotMachO)?;
     if magic_be == FAT_MAGIC || magic_be == FAT_MAGIC_64 {
         let n = u32_at(file, 4, true).ok_or(MachoError::Truncated)? as usize;
-        // Java class files share 0xcafebabe; their "count" is a version >= 45.
         if n == 0 || n > MAX_SLICES {
             return Err(MachoError::NotMachO);
         }
@@ -164,7 +147,6 @@ pub fn images(file: &[u8]) -> Result<Vec<Image<'_>>, MachoError> {
     Ok(vec![thin(file, 0)?])
 }
 
-/// Parse one thin Mach-O image at file offset `base`.
 pub fn thin(data: &[u8], base: u64) -> Result<Image<'_>, MachoError> {
     let le = u32_at(data, 0, false).ok_or(MachoError::NotMachO)?;
     let (is64, be) = match le {
@@ -253,8 +235,6 @@ pub fn thin(data: &[u8], base: u64) -> Result<Image<'_>, MachoError> {
             LC_CODE_SIGNATURE => img.code_signature = Some((rd(off + 8)?, rd(off + 12)?)),
             LC_ENCRYPTION_INFO | LC_ENCRYPTION_INFO_64 => {
                 let is64 = cmd == LC_ENCRYPTION_INFO_64;
-                // A command too short to hold `cryptid` cannot be shown to be
-                // plaintext, so the image is rejected rather than read as clear.
                 if size < if is64 { 24 } else { 20 } {
                     return Err(MachoError::Truncated);
                 }
@@ -280,14 +260,12 @@ impl<'a> Image<'a> {
         self.sections.iter().find(|s| s.is(name))
     }
 
-    /// Bytes of a section that has file contents.
     pub fn section_data(&self, s: &Section) -> Option<&'a [u8]> {
         let o = usize::try_from(s.offset).ok()?;
         let n = usize::try_from(s.size).ok()?;
         self.data.get(o..o.checked_add(n)?)
     }
 
-    /// Slice offset of a virtual address.
     pub fn va_to_off(&self, va: u64) -> Option<usize> {
         for s in &self.segments {
             if va >= s.vmaddr && va - s.vmaddr < s.filesize.min(s.vmsize) {
@@ -326,9 +304,6 @@ impl<'a> Image<'a> {
         }
     }
 
-    /// Resolve a stored pointer, including the rebase forms of chained
-    /// fixups: a 36-bit target that is either a virtual address or an offset
-    /// from the image base. Binds (bit 63 set) resolve to `None`.
     pub fn resolve_ptr(&self, raw: u64) -> Option<u64> {
         if raw == 0 {
             return None;
@@ -350,7 +325,6 @@ impl<'a> Image<'a> {
         .find(|&va| self.va_to_off(va).is_some())
     }
 
-    /// `(slice offset, length)` of a NUL-terminated string at `va`.
     pub fn cstr_va(&self, va: u64, max: usize) -> Option<(usize, usize)> {
         let o = self.va_to_off(va)?;
         let rest = &self.data[o..];
@@ -358,18 +332,14 @@ impl<'a> Image<'a> {
         Some((o, n))
     }
 
-    /// Target of a 32-bit relative pointer stored at `va`.
     pub fn rel_va(&self, va: u64) -> Option<u64> {
         let d = self.i32_va(va)?;
         (d != 0).then(|| va.wrapping_add(d as i64 as u64))
     }
 }
 
-/// Fixture helpers that edit synthetic images in place (tests only).
 #[doc(hidden)]
 pub mod testutil {
-    /// Append a load command to a little-endian 64-bit image whose command
-    /// area has zero padding after it (as [`crate::fixture::macho64`] leaves).
     pub fn push_load_command(m: &mut [u8], cmd: &[u8]) {
         let rd = |m: &[u8], o: usize| u32::from_le_bytes(m[o..o + 4].try_into().unwrap());
         let ncmds = rd(m, 16);
@@ -381,7 +351,6 @@ pub mod testutil {
         m[20..24].copy_from_slice(&((sizeofcmds + cmd.len()) as u32).to_le_bytes());
     }
 
-    /// An encryption load command with the given `cryptid`.
     pub fn encryption_command(is64: bool, cryptid: u32) -> Vec<u8> {
         let (cmd, size) = if is64 {
             (super::LC_ENCRYPTION_INFO_64, 24u32)
@@ -398,7 +367,6 @@ pub mod testutil {
         c
     }
 
-    /// Append `sig` 16-byte aligned and reference it with `LC_CODE_SIGNATURE`.
     pub fn append_code_signature(m: &mut Vec<u8>, sig: &[u8]) {
         let off = m.len().div_ceil(16) * 16;
         m.resize(off, 0);
@@ -452,7 +420,6 @@ mod tests {
             assert_eq!(e.is_encrypted(), cryptid != 0);
         }
 
-        // A plaintext decoy before or after the real command cannot hide it.
         for order in [[0, 1], [1, 0]] {
             let mut m = plain();
             for id in order {
@@ -461,7 +428,6 @@ mod tests {
             assert_eq!(thin(&m, 0).unwrap().encryption_info.unwrap().cryptid, 1);
         }
 
-        // A command too short to carry `cryptid` is rejected.
         let mut m = plain();
         let mut short = encryption_command(true, 1);
         short[4..8].copy_from_slice(&16u32.to_le_bytes());
@@ -489,7 +455,6 @@ mod tests {
         assert_eq!(img.section_data(s).unwrap(), b"init\0");
         assert_eq!(img.cstr_va(0x1_0000_1000, 64), Some((0x1000, 4)));
         assert_eq!(img.resolve_ptr(0x1_0000_1000), Some(0x1_0000_1000));
-        // Chained-fixup rebases: a 36-bit VA target, or an offset from the image base.
         assert_eq!(
             img.resolve_ptr((5 << 51) | 0x1_0000_1000),
             Some(0x1_0000_1000)

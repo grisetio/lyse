@@ -1,20 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust bounded CDCL SAT solver and bit-vector Tseitin bit-blaster.
-//!
-//! Features:
-//! - Two-watched-literal unit propagation with blocking literals
-//! - 1-UIP conflict analysis with learned-clause minimization and LBD scoring
-//! - Binary-heap VSIDS variable ordering with phase saving
-//! - Luby restarts and periodic learned-clause database reduction
-//! - Hard conflict-count and wall-clock deadlines so solving never hangs
-//! - Tseitin bit-vector bit-blaster for arithmetic, shifts, comparisons, and 8-bit table lookups
-
 use std::collections::HashMap;
 use std::ops::Not;
 use std::time::Instant;
 
-/// Boolean literal: variable index in `lit.0 >> 1`, sign bit in `lit.0 & 1` (`1` = negated).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Lit(u32);
 
@@ -64,14 +53,12 @@ impl std::fmt::Debug for Lit {
     }
 }
 
-/// Reason a bounded SAT solve stopped before proving SAT or UNSAT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SatStopReason {
     ConflictLimit,
     Timeout,
 }
 
-/// Result of a CDCL SAT solve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SatResult {
     Sat(Vec<bool>),
@@ -79,7 +66,6 @@ pub enum SatResult {
     Unknown(SatStopReason),
 }
 
-/// Resource limits enforced by [`CdclSolver::solve`].
 #[derive(Debug, Clone, Copy)]
 pub struct SatLimits {
     pub max_conflicts: u64,
@@ -116,10 +102,8 @@ const HEAP_ABSENT: usize = usize::MAX;
 const VAR_DECAY: f64 = 0.95;
 const CLAUSE_DECAY: f64 = 0.999;
 
-/// Bounded CDCL SAT solver.
 pub struct CdclSolver {
     num_vars: usize,
-    /// `0` = unassigned, `1` = true, `-1` = false.
     assigns: Vec<i8>,
     level: Vec<u32>,
     reason: Vec<u32>,
@@ -129,14 +113,11 @@ pub struct CdclSolver {
     qhead: usize,
     clauses: Vec<Clause>,
     watches: Vec<Vec<Watch>>,
-    /// Variable activity scores for VSIDS.
     activity: Vec<f64>,
     var_inc: f64,
     clause_inc: f64,
-    /// Binary max-heap of unassigned variables ordered by `activity`.
     heap: Vec<u32>,
     heap_pos: Vec<usize>,
-    /// Scratch buffers reused across conflicts.
     seen: Vec<u8>,
     lbd_mark: Vec<u32>,
     lbd_epoch: u32,
@@ -190,7 +171,6 @@ impl CdclSolver {
         self.conflicts
     }
 
-    /// Allocate a fresh Boolean variable and return its positive literal.
     pub fn new_var(&mut self) -> Lit {
         let v = self.num_vars as u32;
         self.num_vars += 1;
@@ -219,7 +199,6 @@ impl CdclSolver {
         self.trail_lim.len() as u32
     }
 
-    /// Add an original clause at decision level 0.
     pub fn add_clause(&mut self, lits: &[Lit]) {
         if self.unsat {
             return;
@@ -230,11 +209,9 @@ impl CdclSolver {
         for &l in lits {
             let v = self.lit_value(l);
             if v == 1 {
-                // Already satisfied at level 0.
                 return;
             }
             if v == -1 {
-                // Falsified at level 0.
                 continue;
             }
             cleaned.push(l);
@@ -243,7 +220,6 @@ impl CdclSolver {
         cleaned.dedup();
         for w in cleaned.windows(2) {
             if w[0] == !w[1] {
-                // Tautology (x \/ ~x).
                 return;
             }
         }
@@ -307,14 +283,11 @@ impl CdclSolver {
         true
     }
 
-    /// Run two-watched-literal Boolean Constraint Propagation (BCP).
-    /// Returns `Some(clause_idx)` on conflict, `None` if propagation finishes cleanly.
     fn propagate(&mut self) -> Option<u32> {
         while self.qhead < self.trail.len() {
             let p = self.trail[self.qhead];
             self.qhead += 1;
 
-            // `p` became true, so `false_lit = !p` became false.
             let false_lit = !p;
             let w_idx = false_lit.index();
             let mut watches = std::mem::take(&mut self.watches[w_idx]);
@@ -337,7 +310,6 @@ impl CdclSolver {
                 }
 
                 let cid = w.clause as usize;
-                // Ensure `false_lit` is in `lits[1]`.
                 if self.clauses[cid].lits[0] == false_lit {
                     self.clauses[cid].lits.swap(0, 1);
                 }
@@ -353,7 +325,6 @@ impl CdclSolver {
                     continue;
                 }
 
-                // Look for a replacement watched literal in `lits[2..]`.
                 let mut found_replacement = None;
                 for k in 2..self.clauses[cid].lits.len() {
                     let cand = self.clauses[cid].lits[k];
@@ -372,7 +343,6 @@ impl CdclSolver {
                     continue;
                 }
 
-                // No replacement watch: clause is unit or conflicting.
                 watches[j] = Watch {
                     blocker: first,
                     clause: w.clause,
@@ -381,7 +351,6 @@ impl CdclSolver {
 
                 if first_val == -1 {
                     conflict = Some(w.clause);
-                    // Copy remaining watches untouched.
                     while i < watches.len() {
                         watches[j] = watches[i];
                         i += 1;
@@ -396,8 +365,6 @@ impl CdclSolver {
             }
 
             watches.truncate(j);
-            // Preserve any new watches appended to `self.watches[w_idx]` (shouldn't happen for
-            // `false_lit`, but extend defensively).
             if !self.watches[w_idx].is_empty() {
                 watches.extend_from_slice(&self.watches[w_idx]);
             }
@@ -428,11 +395,9 @@ impl CdclSolver {
         self.qhead = self.trail.len();
     }
 
-    /// 1-UIP conflict analysis with recursive learned-clause minimization.
-    /// Returns `(learned_clause, backtrack_level, lbd)`.
     fn analyze(&mut self, mut confl: u32) -> (Vec<Lit>, u32, u32) {
         let cur_level = self.decision_level();
-        let mut learnt = vec![Lit::pos(0)]; // placeholder at index 0 for asserting literal
+        let mut learnt = vec![Lit::pos(0)];
         let mut path_c = 0usize;
         let mut p_opt: Option<Lit> = None;
         let mut trail_idx = self.trail.len();
@@ -462,7 +427,6 @@ impl CdclSolver {
                 }
             }
 
-            // Pick the next most recently assigned literal on the trail marked `seen`.
             let next_p = loop {
                 trail_idx -= 1;
                 let lit = self.trail[trail_idx];
@@ -482,7 +446,6 @@ impl CdclSolver {
             debug_assert_ne!(confl, REASON_NONE);
         }
 
-        // Local clause minimization: drop literals whose reason antecedents are all seen/level 0.
         let mut keep = 1usize;
         for i in 1..learnt.len() {
             let l = learnt[i];
@@ -508,7 +471,6 @@ impl CdclSolver {
             self.seen[v] = 0;
         }
 
-        // Compute backtrack level and place a literal from that level at index 1.
         let bt_level = if learnt.len() == 1 {
             0
         } else {
@@ -525,7 +487,6 @@ impl CdclSolver {
             max_lvl
         };
 
-        // Compute LBD (number of distinct decision levels in learned clause).
         self.lbd_epoch = self.lbd_epoch.wrapping_add(1);
         if self.lbd_epoch == 0 {
             self.lbd_mark.fill(0);
@@ -550,7 +511,6 @@ impl CdclSolver {
             if !cl.learned || cl.deleted || cl.lbd <= 2 {
                 continue;
             }
-            // Do not delete a clause that is currently the reason for an assigned literal.
             let l0_var = cl.lits[0].var() as usize;
             if self.assigns[l0_var] != 0 && self.reason[l0_var] == cid as u32 {
                 continue;
@@ -560,7 +520,6 @@ impl CdclSolver {
         if deletable.len() <= max_learned / 2 {
             return;
         }
-        // Sort worst clauses first (higher LBD, lower activity).
         deletable.sort_by(|a, b| {
             b.1.cmp(&a.1)
                 .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
@@ -572,7 +531,6 @@ impl CdclSolver {
             self.clauses[cid as usize].lits.shrink_to_fit();
             self.learned_count = self.learned_count.saturating_sub(1);
         }
-        // Compact watch lists.
         for ws in &mut self.watches {
             ws.retain(|w| !self.clauses[w.clause as usize].deleted);
         }
@@ -699,7 +657,6 @@ impl CdclSolver {
         None
     }
 
-    /// Solve the CNF instance under strict conflict and wall-clock limits.
     pub fn solve(&mut self, limits: SatLimits) -> SatResult {
         if self.unsat {
             return SatResult::Unsat;
@@ -711,7 +668,6 @@ impl CdclSolver {
             return SatResult::Unknown(SatStopReason::Timeout);
         }
 
-        // Initial level-0 propagation.
         if self.propagate().is_some() {
             self.unsat = true;
             return SatResult::Unsat;
@@ -788,7 +744,6 @@ impl CdclSolver {
                     self.reduce_db(max_learned);
                 }
             } else {
-                // No conflict: pick next decision variable.
                 match self.pick_branch_lit() {
                     Some(lit) => {
                         self.trail_lim.push(self.trail.len());
@@ -806,7 +761,6 @@ impl CdclSolver {
     }
 }
 
-/// Standard Luby restart sequence (1, 1, 2, 1, 1, 2, 4, 1, ...), 0-indexed.
 fn luby(i: u32) -> u64 {
     let mut x = u64::from(i) + 1;
     let mut k = 1u32;
@@ -825,18 +779,10 @@ fn luby(i: u32) -> u64 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tseitin Bit-Vector Bit-Blaster
-// ---------------------------------------------------------------------------
-
-/// Tseitin bit-vector encoder backed by [`CdclSolver`].
-///
-/// Bit-vectors are represented as `Vec<Lit>` in LSB-first order (`bv[0]` is bit 0).
 pub struct BitBlaster {
     solver: CdclSolver,
     const_true: Lit,
     const_false: Lit,
-    /// Structural sharing cache for mux gates `(sel, hi, lo)` to keep table-lookup trees compact.
     ite_cache: HashMap<(Lit, Lit, Lit), Lit>,
 }
 
@@ -981,7 +927,6 @@ impl BitBlaster {
         !self.xor_lit(a, b)
     }
 
-    /// `if cond { t } else { e }` with constant folding and cache deduplication.
     pub fn ite_lit(&mut self, cond: Lit, t: Lit, e: Lit) -> Lit {
         if cond == self.const_true {
             return t;
@@ -1017,10 +962,8 @@ impl BitBlaster {
             return cached;
         }
         let z = self.solver.new_var();
-        // cond => (z <-> t)
         self.solver.add_ternary(!cond, !t, z);
         self.solver.add_ternary(!cond, t, !z);
-        // !cond => (z <-> e)
         self.solver.add_ternary(cond, !e, z);
         self.solver.add_ternary(cond, e, !z);
         self.ite_cache.insert((cond, t, e), z);
@@ -1084,7 +1027,6 @@ impl BitBlaster {
         out
     }
 
-    /// Ripple-carry adder returning `(sum, carry_out)`.
     pub fn bv_add_with_carry(&mut self, a: &[Lit], b: &[Lit], mut carry: Lit) -> (Vec<Lit>, Lit) {
         debug_assert_eq!(a.len(), b.len());
         let mut sum = Vec::with_capacity(a.len());
@@ -1113,7 +1055,6 @@ impl BitBlaster {
         self.bv_sub(&zero, a)
     }
 
-    /// Truncating shift-and-add multiplier (`w x w -> w` bits).
     pub fn bv_mul(&mut self, a: &[Lit], b: &[Lit]) -> Vec<Lit> {
         debug_assert_eq!(a.len(), b.len());
         let w = a.len();
@@ -1198,7 +1139,6 @@ impl BitBlaster {
         out
     }
 
-    /// Symbolic barrel left shift (zeros when `shift >= width`).
     pub fn bv_shl(&mut self, a: &[Lit], shift: &[Lit]) -> Vec<Lit> {
         let w = a.len();
         if w == 0 {
@@ -1222,7 +1162,6 @@ impl BitBlaster {
         cur
     }
 
-    /// Symbolic barrel logical right shift (zeros when `shift >= width`).
     pub fn bv_lshr(&mut self, a: &[Lit], shift: &[Lit]) -> Vec<Lit> {
         let w = a.len();
         if w == 0 {
@@ -1246,7 +1185,6 @@ impl BitBlaster {
         cur
     }
 
-    /// Symbolic barrel arithmetic right shift (clamps to sign bit when `shift >= width`).
     pub fn bv_ashr(&mut self, a: &[Lit], shift: &[Lit]) -> Vec<Lit> {
         let w = a.len();
         if w == 0 {
@@ -1288,7 +1226,6 @@ impl BitBlaster {
         }
     }
 
-    /// Unsigned less-than (`a < b`): borrow out of `a - b` (`!carry_out(a + ~b + 1)`).
     pub fn bv_ult(&mut self, a: &[Lit], b: &[Lit]) -> Lit {
         debug_assert_eq!(a.len(), b.len());
         let nb = self.bv_not(b);
@@ -1300,7 +1237,6 @@ impl BitBlaster {
         !self.bv_ult(b, a)
     }
 
-    /// Signed less-than (`a <_s b`): flip MSB of both operands, then unsigned less-than.
     pub fn bv_slt(&mut self, a: &[Lit], b: &[Lit]) -> Lit {
         debug_assert_eq!(a.len(), b.len());
         if a.is_empty() {
@@ -1318,7 +1254,6 @@ impl BitBlaster {
         !self.bv_slt(b, a)
     }
 
-    /// Concrete 256-entry byte table lookup `table[idx]` via a shared binary mux tree.
     pub fn bv_table_lookup_8(&mut self, table: &[u8; 256], idx: &[Lit]) -> Vec<Lit> {
         debug_assert_eq!(idx.len(), 8);
         let mut out = Vec::with_capacity(8);
@@ -1335,7 +1270,6 @@ impl BitBlaster {
             for &sel in idx.iter().take(8) {
                 let mut next = Vec::with_capacity(layer.len() / 2);
                 for pair in layer.as_chunks::<2>().0 {
-                    // pair[0] when sel == 0, pair[1] when sel == 1.
                     next.push(self.ite_lit(sel, pair[1], pair[0]));
                 }
                 layer = next;
@@ -1372,7 +1306,6 @@ mod tests {
 
     #[test]
     fn cdcl_solves_sat_and_unsat_3sat() {
-        // Satisfiable 3-SAT instance.
         let mut s = CdclSolver::new();
         let a = s.new_var();
         let b = s.new_var();
@@ -1398,7 +1331,6 @@ mod tests {
             other => panic!("expected SAT, got {other:?}"),
         }
 
-        // Unsatisfiable complete 3-var cube (all 8 clauses).
         let mut u = CdclSolver::new();
         let x = u.new_var();
         let y = u.new_var();
@@ -1414,7 +1346,6 @@ mod tests {
 
     #[test]
     fn cdcl_proves_pigeonhole_unsat() {
-        // PHP(n+1, n): 5 pigeons into 4 holes -> UNSAT.
         let pigeons = 5usize;
         let holes = 4usize;
         let mut s = CdclSolver::new();
@@ -1424,11 +1355,9 @@ mod tests {
                 *cell = s.new_var();
             }
         }
-        // Every pigeon sits in at least one hole.
         for row in &p {
             s.add_clause(row);
         }
-        // No hole holds two pigeons.
         for h in 0..holes {
             for (i, pi) in p.iter().enumerate() {
                 for pj in &p[(i + 1)..] {
@@ -1441,9 +1370,6 @@ mod tests {
 
     #[test]
     fn bitblaster_inverts_32bit_arx_round() {
-        // Invert a coupled 2-word (64-bit) 2-round ARX step:
-        //   r0: a = rotl32(a + b, 7) ^ k0; b = rotl32(b + a, 11) ^ k1;
-        //   r1: a = rotl32(a + b, 13) ^ k2; b = rotl32(b + a, 17) ^ k3;
         let k = [
             0x1357_9bdfu32,
             0x2468_ace0u32,
@@ -1528,7 +1454,6 @@ mod tests {
 
     #[test]
     fn cdcl_respects_conflict_limit_and_timeout() {
-        // PHP(8, 7) requires many conflicts; a tiny conflict cap must return Unknown(ConflictLimit).
         let pigeons = 8usize;
         let holes = 7usize;
         let mut s = CdclSolver::new();
@@ -1556,7 +1481,6 @@ mod tests {
         assert_eq!(res, SatResult::Unknown(SatStopReason::ConflictLimit));
         assert_eq!(s.decision_level(), 0);
 
-        // Already-expired deadline returns Unknown(Timeout) immediately.
         let mut s2 = CdclSolver::new();
         let _ = s2.new_var();
         let res2 = s2.solve(SatLimits {
@@ -1573,7 +1497,6 @@ mod tests {
         let mut s = CdclSolver::new();
         let a = s.new_var();
         let b = s.new_var();
-        // (a | b) has 3 satisfying assignments.
         s.add_binary(a, b);
 
         let mut models = Vec::new();
@@ -1583,7 +1506,6 @@ mod tests {
             let vb = m[b.var() as usize];
             assert!(va || vb);
             models.push((va, vb));
-            // Block this assignment and re-solve incrementally.
             s.add_binary(if va { !a } else { a }, if vb { !b } else { b });
         }
         assert_eq!(models.len(), 3);

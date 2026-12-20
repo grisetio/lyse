@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse` — fast, read-direct CLI for agent-native reverse engineering (§3.1–§3.9).
-
 mod attest;
 mod cmds;
 mod daemon;

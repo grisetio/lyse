@@ -1,7 +1,3 @@
-//! The process-wide reaper, as PID 1 and a Linux subreaper use it. This test
-//! binary holds one test, because the reaper owns `waitpid(-1)` for the
-//! whole process.
-
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
@@ -15,8 +11,6 @@ use lyse_proto::manifest::RenderEngine;
 use lyse_proto::wire::{ErrorCode, TypedError, WireCodec, WorkerRequest, WorkerResponse};
 
 fn gone(pid: i32) -> bool {
-    // SAFETY: signal 0 only checks for existence. A zombie still exists, so
-    // this is true only once the process has been reaped.
     unsafe { libc::kill(pid, 0) != 0 }
 }
 
@@ -52,14 +46,12 @@ fn sh(script: &str, args: &[&str]) -> WorkerCmd {
 fn global_reaper_reaps_everything_and_reports_workers() {
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: prctl with integer arguments.
         let r = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
         assert_eq!(r, 0);
     }
     reap::start_global_reaper();
     assert!(reap::global_reaper_active());
 
-    // A registered child: its status goes to the waiter, not the void.
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", "exit 5"]);
     let child = reap::spawn(&mut cmd).unwrap();
@@ -68,7 +60,6 @@ fn global_reaper_reaps_everything_and_reports_workers() {
         Some(Exit::Code(5))
     );
 
-    // An unregistered child never becomes a lingering zombie.
     let stray = Command::new("/bin/sh")
         .args(["-c", "exit 0"])
         .spawn()
@@ -76,7 +67,6 @@ fn global_reaper_reaps_everything_and_reports_workers() {
     wait_gone(stray.id() as i32);
     drop(stray);
 
-    // An orphaned grandchild is adopted by the subreaper and reaped.
     #[cfg(target_os = "linux")]
     {
         let out = Command::new("/bin/sh")
@@ -89,7 +79,6 @@ fn global_reaper_reaps_everything_and_reports_workers() {
         wait_gone(s.trim().parse().unwrap());
     }
 
-    // One-shot workers through the supervisor: success, failure, and timeout.
     let tmp = std::env::temp_dir().join(format!("lg-reap-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
     let resp = WorkerResponse::DecompileResult {

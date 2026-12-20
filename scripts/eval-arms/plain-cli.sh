@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
-# Eval arm "plain-cli": conventional binary tools only (objdump, readelf or
-# otool, nm, strings, radare2, python3, xxd, hexdump, c++filt), each behind a
-# single-core wrapper in $LYSE_EVAL_RUN_DIR/.arm-bin.
-# Usage: plain-cli.sh setup|teardown. Contract: scripts/eval-arms/README.md.
 set -euo pipefail
 
 ARM='plain-cli'
-# shellcheck source-path=SCRIPTDIR source=lib/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
 CANDIDATES=(objdump llvm-objdump readelf llvm-readelf otool nm llvm-nm strings r2 radare2 python3 xxd hexdump c++filt)
@@ -17,7 +12,6 @@ setup() {
   for t in "${CANDIDATES[@]}"; do
     p=$(command -v "$t" || true)
     [[ -n "$p" && "$p" != "$BOX/$t" ]] || continue
-    # Resolve to an absolute path outside the box so the wrapper never recurses.
     wrap "$BOX/$t" "$p"
     tools+=("$t")
     allowed+=("Bash($BOX/$t:*)" "Bash($t:*)")

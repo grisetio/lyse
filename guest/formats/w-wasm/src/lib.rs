@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-wasm`: the lyse Wave 2 WebAssembly format worker (§9.4).
-//!
-//! [`parser`] reads and validates modules with `wasmparser` and reduces them
-//! to closed facts: counts, limits, numeric opcode histograms, SHA-256
-//! digests, and canonical `ro:` handles for every name and data string.
-//! Reports go through [`out::JsonOut`] (INV-RED-2..5). No module is executed.
-
 #[doc(hidden)]
 pub mod fixture;
 pub mod out;
@@ -19,7 +12,6 @@ use out::JsonOut;
 pub const MAX_INPUT: u64 = 1 << 30;
 pub const WASM_MAGIC: &[u8; 4] = b"\0asm";
 
-/// Analyze one target file and render the closed report.
 pub fn analyze_to_json(file: &[u8]) -> String {
     let mut j = JsonOut::new();
     j.begin_obj();
@@ -36,7 +28,6 @@ pub fn analyze_to_json(file: &[u8]) -> String {
     j.into_string()
 }
 
-/// Read a target file with the [`MAX_INPUT`] cap.
 pub fn read_target(path: &std::path::Path) -> Result<Vec<u8>, TypedError> {
     use std::io::Read;
     let f = std::fs::File::open(path).map_err(|_| TypedError::new(ErrorCode::NotFound, 1))?;
@@ -131,7 +122,6 @@ mod tests {
     #[test]
     fn invalid_and_truncated_modules_report_offsets() {
         let mut w = fixture::module(&names());
-        // Make `add` return the wrong type: replace i32.add with i64.add.
         let p = w.windows(3).position(|x| x == [0x20, 1, 0x6a]).unwrap();
         w[p + 2] = 0x7c;
         let m = parser::analyze(&w);

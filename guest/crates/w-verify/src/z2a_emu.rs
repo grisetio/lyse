@@ -1,25 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Resident Zone 2A SLEIGH concrete micro-emulator, gray-box prober, and runtime table capture.
-//!
-//! [`Z2aEmuSession`] maps one parsed binary slice into a pure-interpreter `icicle-vm`
-//! (`enable_jit = false`: no `PROT_EXEC` memory, compatible with the `strict-rust` jail), with
-//! the emulated stack, one argument buffer slot per ABI argument, the return sentinel, and the
-//! import trampolines, then takes a single base snapshot. Every `EvalFn` run restores that
-//! snapshot, so no state leaks from one call into the next.
-//!
-//! Control flow follows `target-emu`'s closure rule: every in-binary code range runs natively.
-//! Import thunks (`.plt`, `__stubs`, ...) may run, because their only job is to jump through a
-//! pointer slot. ELF pointer slots of `memcpy`, `memmove`, `memset`, `memcmp`, `bcmp`, `strlen`
-//! and their `_chk` forms (by `JUMP_SLOT`, `GLOB_DAT`, or `IRELATIVE` resolver symbol) are bound
-//! to trampolines answered by pure-Rust models over emulated memory; every other function slot is
-//! bound to a trampoline that ends the run with `UnstubbedCall` at the thunk that reached it.
-//! Control reaching any other address outside the closure, and every system call, also ends
-//! the run with `UnstubbedCall`.
-//!
-//! `EvalMode::Probe` reruns the function from the snapshot over deterministic inputs of the
-//! first buffer argument and summarizes per-byte influence and the XOR-keystream property.
-
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -43,27 +23,17 @@ use crate::binary::ParsedTarget;
 use crate::crypto_isa;
 use crate::ipc::MappedSegment;
 
-/// `Environment` exception value raised when control reaches code outside the closure.
 const EVENT_UNSTUBBED: u64 = 0x5a_0001;
-/// `Environment` exception values `EVENT_TRAMPOLINE_BASE + i` enter trampoline `i`.
 const EVENT_TRAMPOLINE_BASE: u64 = 0x5a_1000;
-/// Bytes between two trampolines in the trampoline pages.
 const TRAMPOLINE_STRIDE: u64 = 16;
-/// Upper bound on trampolines (bound import slots plus hooked import symbols).
 const MAX_TRAMPOLINES: usize = 4096;
-/// Largest byte count a libc model touches in one call (larger is reported as a fault).
 const MAX_MODEL_BYTES: u64 = 16 << 20;
-/// A thunk executed at most this many instructions before an escape is the escape's call site.
 const RECENT_THUNK_INSNS: u64 = 8;
-/// Single-byte perturbation probes cover the first this-many buffer bytes.
 const MAX_PROBE_POSITIONS: usize = 64;
-/// Upper bound on instruction addresses carrying the tap hook across a session's requests.
 const MAX_HOOKED_TAP_VAS: usize = 256;
 const PAGE: u64 = 0x1000;
-/// Upper bound on the distinct bytes the target's segments map into one session.
 const MAX_TOTAL_MAPPED_BYTES: u64 = 256 * 1024 * 1024;
 
-/// A pure-memory C library function answered by a pure-Rust model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LibcModel {
     Memcpy,
@@ -78,9 +48,6 @@ enum LibcModel {
 }
 
 impl LibcModel {
-    /// The model for an import or symbol name: ELF version suffixes (`memcpy@GLIBC_2.14`),
-    /// leading underscores (Mach-O `_memcpy`, `__memcpy_chk`), and glibc's internal `__GI_`
-    /// prefix are ignored.
     fn from_symbol(name: &str) -> Option<Self> {
         let base = name.split('@').next().unwrap_or(name);
         let base = base.trim_start_matches('_');
@@ -108,27 +75,19 @@ impl LibcModel {
     }
 }
 
-/// How an ELF pointer slot is bound at load time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportSlotKind {
-    /// `JUMP_SLOT`: a function called through a PLT entry.
     Call(String),
-    /// `GLOB_DAT`: a function or data address loaded from the GOT.
     Data(String),
-    /// `IRELATIVE`: the slot holds what the resolver at this VA returns. `None` for `REL`
-    /// relocations, whose implicit addend is the slot's initial contents.
     IRelative(Option<u64>),
 }
 
-/// One ELF import pointer slot (`r_offset`) and its binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportSlot {
     pub slot_va: u64,
     pub kind: ImportSlotKind,
 }
 
-/// The import pointer slots of an ELF slice, from every `SHT_RELA` / `SHT_REL` section
-/// (`.rela.plt`, `.rela.dyn`, and the static `.rela.iplt`). Empty for other formats.
 pub fn elf_import_slots(slice: &[u8]) -> Vec<ImportSlot> {
     match FileKind::parse(slice) {
         Ok(FileKind::Elf32) => elf_slots::<elf::FileHeader32<Endianness>>(slice),
@@ -240,7 +199,6 @@ fn elf_slots<Elf: FileHeader<Endian = Endianness>>(data: &[u8]) -> Option<Vec<Im
     Some(out)
 }
 
-/// Sorted, merged `[lo, hi)` address ranges.
 #[derive(Clone, Debug, Default)]
 struct CodeRanges(Vec<(u64, u64)>);
 
@@ -268,20 +226,16 @@ impl CodeRanges {
     }
 }
 
-/// A trampoline: an address whose execution is answered by a model or ends the run.
 #[derive(Debug, Clone, Copy)]
 struct Trampoline {
-    /// The import slot that points here, or the hooked symbol's own VA.
     origin_va: u64,
     model: Option<LibcModel>,
 }
 
-/// Per-run state shared by the hooks and the environment.
 #[derive(Default)]
 struct RunState {
     unstubbed_va: Option<u64>,
     fault_va: Option<u64>,
-    /// The last import thunk entered and the instruction count at that moment.
     last_thunk: Option<(u64, u64)>,
     active_taps: Vec<EvalTap>,
     tap_hits: Vec<EvalTapHit>,
@@ -297,7 +251,6 @@ impl RunState {
         self.tap_hits.clear();
     }
 
-    /// The thunk that just ran, if one ran within [`RECENT_THUNK_INSNS`] instructions.
     fn recent_thunk(&self, icount: u64) -> Option<u64> {
         self.last_thunk
             .filter(|&(_, at)| icount.saturating_sub(at) <= RECENT_THUNK_INSNS)
@@ -313,7 +266,6 @@ fn ptr_mask(kind: AbiKind) -> u64 {
     }
 }
 
-/// Read up to `len` bytes at `va`, stopping at the first unreadable byte.
 fn read_prefix(cpu: &mut Cpu, va: u64, len: usize) -> Vec<u8> {
     let mut out = vec![0u8; len];
     if cpu.mem.read_bytes(va, &mut out, perm::NONE).is_ok() {
@@ -336,7 +288,6 @@ fn read_prefix(cpu: &mut Cpu, va: u64, len: usize) -> Vec<u8> {
     out
 }
 
-/// Read `[va, va + len)` as maximal readable runs, page by page.
 fn read_mapped_runs(cpu: &mut Cpu, va: u64, len: u64) -> Vec<(u64, Vec<u8>)> {
     let mut whole = vec![0u8; len as usize];
     if cpu.mem.read_bytes(va, &mut whole, perm::NONE).is_ok() {
@@ -361,7 +312,6 @@ fn read_mapped_runs(cpu: &mut Cpu, va: u64, len: u64) -> Vec<(u64, Vec<u8>)> {
     runs
 }
 
-/// Guest memory access for the libc models, page chunk by page chunk with guest permissions.
 fn guest_read(cpu: &mut Cpu, va: u64, len: u64) -> Result<Vec<u8>, ()> {
     if len > MAX_MODEL_BYTES {
         return Err(());
@@ -418,7 +368,6 @@ fn guest_strlen(cpu: &mut Cpu, va: u64) -> Result<u64, ()> {
     Err(())
 }
 
-/// The environment: answers trampolines and ends runs on hook events.
 struct Z2aEnv {
     abi_regs: AbiRegs,
     trampolines: Vec<Trampoline>,
@@ -426,8 +375,6 @@ struct Z2aEnv {
 }
 
 impl Z2aEnv {
-    /// The call site a trampoline was reached from: the thunk that jumped there, else the
-    /// return address.
     fn call_site(&self, cpu: &mut Cpu) -> u64 {
         if let Some(va) = self.state.borrow().recent_thunk(cpu.icount()) {
             return va;
@@ -541,8 +488,6 @@ impl Environment for Z2aEnv {
     fn restore(&mut self, _snapshot: &Box<dyn std::any::Any>) {}
 }
 
-/// Instruments lifted code: trampolines and hooked import symbols, import thunks, escapes from
-/// the closure, and tap addresses.
 struct Z2aInjector {
     closure: CodeRanges,
     thunks: CodeRanges,
@@ -612,7 +557,6 @@ impl CodeInjector for Z2aInjector {
     }
 }
 
-/// Map segments with page-merged permissions and write their file bytes.
 fn map_segments(vm: &mut Vm, segments: &[MappedSegment]) -> Result<(), String> {
     for (start, end, p) in segment_page_runs(segments)? {
         if !vm
@@ -633,10 +577,6 @@ fn map_segments(vm: &mut Vm, segments: &[MappedSegment]) -> Result<(), String> {
     Ok(())
 }
 
-/// The `(start, end, perm)` page runs covering `segments`, with the permissions of pages
-/// shared by several segments merged. `Err` once the distinct pages exceed
-/// [`MAX_TOTAL_MAPPED_BYTES`], before anything is mapped, so a huge `p_memsz` cannot
-/// exhaust host memory.
 fn segment_page_runs(segments: &[MappedSegment]) -> Result<Vec<(u64, u64, u8)>, String> {
     const MAX_PAGES: usize = (MAX_TOTAL_MAPPED_BYTES / PAGE) as usize;
     let mut page_perms: BTreeMap<u64, u8> = BTreeMap::new();
@@ -690,19 +630,16 @@ fn map_fresh(vm: &mut Vm, va: u64, len: u64, p: u8, what: &str) -> Result<(), St
     }
 }
 
-/// The outcome of one emulated call.
 struct RunOutcome {
     status: EvalStatus,
     detail_va: u64,
     ret: u64,
     insns: u64,
-    /// `(arg_idx, final bytes)` of every `Buf` argument, in argument order.
     bufs: Vec<(u8, Vec<u8>)>,
     mem_diffs: Vec<EvalMemDiff>,
     tap_hits: Vec<EvalTapHit>,
 }
 
-/// One probe run: the primary buffer's input and the run's observable outputs.
 struct ProbeRun {
     input: Vec<u8>,
     ok: bool,
@@ -710,7 +647,6 @@ struct ProbeRun {
     bufs: Vec<(u8, Vec<u8>)>,
 }
 
-/// Snapshot-resettable Zone 2A `icicle-vm` session for a single parsed binary slice.
 pub struct Z2aEmuSession {
     vm: Vm,
     base: Snapshot,
@@ -722,14 +658,10 @@ pub struct Z2aEmuSession {
 }
 
 impl Z2aEmuSession {
-    /// Build a session for `target`, binding import pointer slots only through
-    /// `target.symbols` (see [`Self::with_import_slots`] for ELF relocation slots).
     pub fn new(target: &ParsedTarget, sleigh_dir: &Path) -> Result<Self, String> {
         Self::with_import_slots(target, sleigh_dir, &[])
     }
 
-    /// Build a session for `target`, binding each ELF import pointer slot in `slots` (see
-    /// [`elf_import_slots`]) to a libc model or to an unstubbed-call trampoline.
     pub fn with_import_slots(
         target: &ParsedTarget,
         sleigh_dir: &Path,
@@ -849,7 +781,6 @@ impl Z2aEmuSession {
         })
     }
 
-    /// Answer one `EvalFn` request. The result always validates and answers `req`.
     pub fn eval_fn(&mut self, req: &EvalFnRequest) -> EvalFnResult {
         if req.validate().is_err() {
             return unsupported_eval_result();
@@ -861,8 +792,6 @@ impl Z2aEmuSession {
             &req.captures,
             req.max_insns,
         );
-        // The probe runs only after a clean base call, and all its runs share what is left
-        // of the one `max_insns` budget.
         let probe = (req.mode == EvalMode::Probe && base.status == EvalStatus::Ok).then(|| {
             let mut remaining = req.max_insns.saturating_sub(base.insns);
             self.probe(req, &mut remaining)
@@ -883,7 +812,6 @@ impl Z2aEmuSession {
         self.abi_regs.kind.input_buf_base() + idx as u64 * INPUT_BUF_STRIDE
     }
 
-    /// Normalize a code VA to the form lifted instruction markers carry.
     fn code_va(&self, va: u64) -> u64 {
         if self.abi_regs.kind.is_arm32() {
             va & 0xffff_fffe
@@ -892,10 +820,6 @@ impl Z2aEmuSession {
         }
     }
 
-    /// Make sure every tap address carries the tap hook; new addresses flush the code cache so
-    /// already lifted blocks are lifted again with the hook. Addresses from earlier requests
-    /// stay hooked (their hook does nothing without an active tap) until the set outgrows
-    /// [`MAX_HOOKED_TAP_VAS`], when it restarts from this request's taps.
     fn ensure_tap_hooks(&mut self, taps: &[EvalTap]) {
         let vas: Vec<u64> = taps.iter().map(|t| self.code_va(t.va)).collect();
         let mut set = self.tap_vas.borrow_mut();
@@ -913,7 +837,6 @@ impl Z2aEmuSession {
         }
     }
 
-    /// One snapshot-reset call of `entry_va`.
     fn run(
         &mut self,
         entry_va: u64,
@@ -1032,9 +955,6 @@ impl Z2aEmuSession {
         }
     }
 
-    /// The gray-box probe over the first non-empty `Buf` argument, spending at most
-    /// `remaining` instructions over all of its runs. When the budget runs out the summary
-    /// keeps only the positions measured in full and never claims `is_affine_xor`.
     fn probe(&mut self, req: &EvalFnRequest, remaining: &mut u64) -> EvalProbeSummary {
         let empty = EvalProbeSummary {
             is_affine_xor: false,
@@ -1086,7 +1006,6 @@ impl Z2aEmuSession {
         }
         let complete = singles.len() == positions && fulls.len() == 2;
 
-        // A buffer argument is an output when some run changed it.
         let pre = |run: &ProbeRun, k: u8| -> Vec<u8> {
             if usize::from(k) == p {
                 run.input.clone()
@@ -1143,10 +1062,6 @@ impl Z2aEmuSession {
             })
             .collect();
 
-        // XOR-keystream property on the first output buffer: out = in ^ f(0) for every
-        // probe, over the whole probed input. It needs every planned run, and an output
-        // exactly as long as the probed input, so no output byte is compared against a
-        // missing input byte.
         let keystream = written.first().filter(|_| complete).and_then(|&k| {
             let out_of = |run: &ProbeRun| {
                 run.bufs
@@ -1175,8 +1090,6 @@ impl Z2aEmuSession {
         }
     }
 
-    /// One probe call with `input` as argument `p`, charged to the shared `remaining`
-    /// budget. `None` when the budget is spent before or during the call.
     fn probe_run(
         &mut self,
         req: &EvalFnRequest,
@@ -1208,7 +1121,6 @@ impl Z2aEmuSession {
     }
 }
 
-/// Record the hits of every active tap at `addr`.
 fn record_taps(state: &Rc<RefCell<RunState>>, abi_regs: &AbiRegs, cpu: &mut Cpu, addr: u64) {
     let mut st = state.borrow_mut();
     let kind = abi_regs.kind;
@@ -1238,7 +1150,6 @@ fn record_taps(state: &Rc<RefCell<RunState>>, abi_regs: &AbiRegs, cpu: &mut Cpu,
     }
 }
 
-/// Map the trampoline pages and point import slots and hooked import symbols at them.
 fn bind_imports(
     vm: &mut Vm,
     target: &ParsedTarget,
@@ -1263,7 +1174,6 @@ fn bind_imports(
             ImportSlotKind::Call(name) => LibcModel::from_symbol(name),
             ImportSlotKind::Data(name) => match LibcModel::from_symbol(name) {
                 Some(m) => Some(m),
-                // A GLOB_DAT slot may be a data import: leave it untouched.
                 None => continue,
             },
             ImportSlotKind::IRelative(resolver) => {
@@ -1293,8 +1203,6 @@ fn bind_imports(
         slot_binds.push((slot.slot_va, idx));
     }
 
-    // Import symbols whose address lies outside the closure (thunks, stub entries): answer
-    // them in place. Definitions inside the closure run natively.
     let mut symbol_hooks: Vec<(u64, LibcModel)> = target
         .symbols
         .iter()
@@ -1337,8 +1245,6 @@ fn bind_imports(
     Ok((trampolines, at))
 }
 
-/// The reply for a request that cannot be emulated: no ABI for the slice, `icicle-vm` cannot
-/// load it, or the request itself is invalid.
 pub fn unsupported_eval_result() -> EvalFnResult {
     EvalFnResult {
         status: EvalStatus::Unsupported,
@@ -1371,7 +1277,6 @@ mod tests {
     const CANARY_FLAG: &[u8; 16] = b"FLAG{fc_sbox_7a}";
     const CANARY_CHECK_VA: u64 = 0x40_1000;
     const CANARY_ROUND_VA: u64 = 0x40_1100;
-    /// `pcmpeqb 0xfb9(%rip)` at `0x40104f` compares against `FC_TARGET` here.
     const CANARY_TARGET_VA: u64 = 0x40_2010;
 
     fn canary() -> Option<Vec<u8>> {
@@ -1463,7 +1368,6 @@ mod tests {
         assert!(status.success(), "ld.lld failed");
     }
 
-    /// A static ELF with `entry` as its entry symbol.
     fn build_static(triple: &str, entry: &str, src: &str) -> Vec<u8> {
         let o = clang(triple, &["-fno-pic"], src);
         let exe = tmp_path("exe", "elf");
@@ -1572,7 +1476,6 @@ int bump(void) { return ++g_counter; }
         assert_eq!(bad.status, EvalStatus::Ok);
         assert_eq!(bad.ret, 0);
 
-        // The snapshot reset makes repeated calls identical.
         let again = eval(
             &mut session,
             &request(
@@ -1583,7 +1486,6 @@ int bump(void) { return ++g_counter; }
         );
         assert_eq!(again, good);
 
-        // A budget too small to finish ends cleanly.
         let mut tiny = request(
             CANARY_CHECK_VA,
             EvalMode::Call,
@@ -1621,8 +1523,6 @@ int bump(void) { return ++g_counter; }
         );
         assert_eq!(res.tap_hits[0].bytes, CANARY_FLAG.to_vec());
 
-        // Each tapped state, run through the round function directly, gives the next tapped
-        // state; the last round lands on the binary's target block.
         let target_block = target
             .read_va_bytes(CANARY_TARGET_VA, 16)
             .expect("FC_TARGET");
@@ -1646,8 +1546,6 @@ int bump(void) { return ++g_counter; }
             assert_eq!(round.out_bufs, vec![(0, next)], "round {r}");
         }
 
-        // Taps on an already lifted address are hooked by flushing the code cache, and a run
-        // without taps records nothing.
         let plain = eval(
             &mut session,
             &request(
@@ -1684,8 +1582,6 @@ int bump(void) { return ++g_counter; }
         assert!(!probe.is_affine_xor);
         assert!(probe.keystream.is_empty());
         assert_eq!(probe.byte_influence_counts.len(), 16);
-        // S-box, byte permutation (i * 5 + 3) mod 16, then a prefix XOR: input byte j lands at
-        // output position k with 5k + 3 = j (mod 16) and influences positions k..16.
         let expected: Vec<u8> = (0..16u8)
             .map(|j| {
                 let k = (0..16u8).find(|k| (k * 5 + 3) % 16 == j).unwrap_or(0);
@@ -1698,7 +1594,6 @@ int bump(void) { return ++g_counter; }
     #[test]
     fn xor_keystream_probe_recovers_keystream_x86_64_and_aarch64() {
         let ks_bytes: Vec<u8> = {
-            // KS from XOR_SRC, first 32 bytes.
             let hex = XOR_SRC
                 .split('{')
                 .nth(1)
@@ -1740,11 +1635,9 @@ int bump(void) { return ++g_counter; }
         let (target, mut session) = session_for(&bytes);
         let entry = sym(&target, "xor_ks");
         let args = vec![EvalArg::Buf(vec![0u8; 32]), EvalArg::U64(32)];
-        // `xor_ks` runs the same instruction count for every input.
         let one = eval(&mut session, &request(entry, EvalMode::Call, args.clone())).insns;
         assert!(one > 2, "{one}");
 
-        // Base call, `y0`, and four position pairs fit; the fifth pair runs out of budget.
         let mut req = request(entry, EvalMode::Probe, args.clone());
         req.max_insns = 10 * one + one / 2;
         let res = eval(&mut session, &req);
@@ -1754,22 +1647,17 @@ int bump(void) { return ++g_counter; }
         assert_eq!(probe.byte_influence_counts, vec![1u8; 4]);
         assert!(!probe.is_affine_xor && probe.keystream.is_empty());
 
-        // Too little budget left after the base call for one probe run: an empty summary.
-        // (A call that reports `one` instructions needs one more step to reach its return
-        // breakpoint.)
         req.max_insns = one + 1;
         let res = eval(&mut session, &req);
         assert_eq!(res.status, EvalStatus::Ok);
         let probe = res.probe.expect("probe summary");
         assert!(probe.byte_influence_counts.is_empty() && !probe.is_affine_xor);
 
-        // A base call over budget is not probed.
         req.max_insns = one / 2;
         let res = eval(&mut session, &req);
         assert_eq!(res.status, EvalStatus::BudgetExceeded);
         assert_eq!(res.probe, None);
 
-        // A base call that escapes the closure is not probed.
         let res = eval(&mut session, &request(0x1234_5000, EvalMode::Probe, args));
         assert_eq!(res.status, EvalStatus::UnstubbedCall);
         assert_eq!(res.probe, None);
@@ -1784,7 +1672,6 @@ int bump(void) { return ++g_counter; }
         );
         let (target, mut session) = session_for(&bytes);
 
-        // The output is longer than the probed input: bytes 16..32 are not `in ^ ks`.
         let widen = request(
             sym(&target, "widen"),
             EvalMode::Probe,
@@ -1797,8 +1684,6 @@ int bump(void) { return ++g_counter; }
         assert!(probe.keystream.is_empty());
         assert_eq!(probe.byte_influence_counts, vec![1u8; 16]);
 
-        // An empty leading buffer is skipped: the probe perturbs `out`, which `widen`
-        // overwrites without reading, so no input byte influences the output.
         let skip = request(
             sym(&target, "widen"),
             EvalMode::Probe,
@@ -1808,7 +1693,6 @@ int bump(void) { return ++g_counter; }
         assert!(!probe.is_affine_xor, "{probe:?}");
         assert_eq!(probe.byte_influence_counts, vec![0u8; 32]);
 
-        // Equal input and output lengths still recover the keystream.
         let xor = request(
             sym(&target, "xor_ks"),
             EvalMode::Probe,
@@ -1818,7 +1702,6 @@ int bump(void) { return ++g_counter; }
         assert!(probe.is_affine_xor);
         assert_eq!(probe.keystream.len(), 8);
 
-        // A probe with only empty buffers is invalid and answered `Unsupported`.
         let empty = request(
             sym(&target, "xor_ks"),
             EvalMode::Probe,
@@ -1844,8 +1727,6 @@ int bump(void) { return ++g_counter; }
             segment_page_runs(&[seg(0x40_0010, 0x1ff0)]).unwrap(),
             vec![(0x40_0000, 0x40_2000, rw)]
         );
-        // Exactly the cap maps; one page past it, a multi-GiB `p_memsz`, or the sum of two
-        // segments past it fails before anything is mapped.
         assert!(segment_page_runs(&[seg(0, MAX_TOTAL_MAPPED_BYTES)]).is_ok());
         for segs in [
             vec![seg(0, MAX_TOTAL_MAPPED_BYTES + 1)],
@@ -1893,7 +1774,6 @@ int bump(void) { return ++g_counter; }
             );
         }
 
-        // A capture straddling the end of the mapping returns only the mapped part.
         let data_end = target
             .target_segments
             .iter()
@@ -1910,7 +1790,6 @@ int bump(void) { return ++g_counter; }
         assert_eq!(res.mem_diffs[0].va, data_end - 8);
         assert_eq!(res.mem_diffs[0].bytes.len(), 8);
 
-        // Globals start from the snapshot on every call.
         let bump = request(sym(&target, "bump"), EvalMode::Call, Vec::new());
         assert_eq!(eval(&mut session, &bump).ret, 1);
         assert_eq!(eval(&mut session, &bump).ret, 1);
@@ -1988,7 +1867,6 @@ int ext_unknown(int x) { return x; }
         }
         let (target, mut session) = session_for(&bytes);
 
-        // The fake library is never loaded: these results come from the pure-Rust models.
         let mut input = b"hello world".to_vec();
         input.push(0);
         let req = request(
@@ -2007,7 +1885,6 @@ int ext_unknown(int x) { return x; }
         want.resize(64, 0xa5);
         assert_eq!(res.out_bufs, vec![(0, want), (1, input)]);
 
-        // An unmodelled import ends at its PLT entry.
         let file = object::File::parse(bytes.as_slice()).expect("parse");
         let plt = file.section_by_name(".plt").expect(".plt");
         let plt_range = plt.address()..plt.address() + plt.size();
@@ -2026,7 +1903,6 @@ int ext_unknown(int x) { return x; }
             res.detail_va
         );
 
-        // A system call ends at the `syscall` instruction.
         let sys_va = sym(&target, "do_sys");
         let res = eval(
             &mut session,
@@ -2048,7 +1924,6 @@ int ext_unknown(int x) { return x; }
             &format!("{PRELUDE}{TABLE_SRC}"),
         );
         let (target, mut session) = session_for(&bytes);
-        // An entry outside the binary escapes the closure at once.
         let res = eval(
             &mut session,
             &request(0x1234_5000, EvalMode::Call, Vec::new()),
@@ -2056,7 +1931,6 @@ int ext_unknown(int x) { return x; }
         assert_eq!(res.status, EvalStatus::UnstubbedCall);
         assert_eq!(res.detail_va, 0x1234_5000);
 
-        // An invalid request is answered `Unsupported` rather than run.
         let mut bad = request(sym(&target, "bump"), EvalMode::Call, Vec::new());
         bad.max_insns = 0;
         let res = session.eval_fn(&bad);

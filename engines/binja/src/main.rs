@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-binja`: closed `WorkerRequest` frames on stdin, closed `WorkerResponse`
-//! frames on stdout. Stderr carries fixed usage text only and never echoes an
-//! argument or any engine output (INV-RED-5).
-
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;

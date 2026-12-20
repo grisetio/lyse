@@ -1,7 +1,3 @@
-//! Canary targets for the leak suite (INV-RED-7): real binaries compiled with
-//! clang that carry the run marker in every target-controlled channel, plus
-//! malformed slices that drive parser error paths (INV-RED-5).
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,7 +6,6 @@ use std::time::Duration;
 use crate::scan::Marker;
 use crate::util::{Result, run_capture};
 
-/// Input channels a canary can carry, as listed in `tests/leak/channels.tsv`.
 pub const INPUT_CHANNELS: &[(&str, &str)] = &[
     ("in.cstring", "C string literal (UTF-8)"),
     ("in.utf16", "UTF-16LE string literal"),
@@ -33,7 +28,6 @@ pub const INPUT_CHANNELS: &[(&str, &str)] = &[
     ("in.malformed", "malformed or truncated container bytes"),
 ];
 
-/// One built target.
 #[derive(Debug, Clone)]
 pub struct Canary {
     pub id: String,
@@ -42,14 +36,12 @@ pub struct Canary {
     pub malformed: bool,
 }
 
-/// Outcome of building the canary set.
 #[derive(Debug, Default)]
 pub struct CanarySet {
     pub targets: Vec<Canary>,
     pub skipped: Vec<(String, String)>,
 }
 
-/// C source for the canary. `m` is the marker, `frag` the 16-byte section fragment.
 pub fn canary_c_source(m: &str, frag: &str, elf: bool) -> String {
     let section = if elf {
         format!(".{m}")
@@ -92,7 +84,6 @@ __attribute__((visibility("default"))) long {m}_second(long a, long b)
     )
 }
 
-/// Objective-C source with marker class and selector names (macOS only).
 pub fn canary_objc_source(m: &str) -> String {
     format!(
         r#"__attribute__((objc_root_class))
@@ -112,7 +103,6 @@ fn host_is_macos() -> bool {
     cfg!(target_os = "macos")
 }
 
-/// Compile one target. Returns the stderr text on failure.
 fn clang(clang: &Path, args: &[String], cwd: &Path) -> std::result::Result<(), String> {
     let mut cmd = Command::new(clang);
     cmd.args(args).current_dir(cwd);
@@ -137,10 +127,6 @@ fn first_line(s: &str) -> String {
         .collect()
 }
 
-/// Build every canary for `marker` under `work`. Source files live in a
-/// directory whose name carries the marker, so debug paths carry it too.
-/// Build the canary set. ELF shared objects are linked with `lld` (see
-/// [`crate::eval::stack::discover_lld`]) and skipped when it is `None`.
 pub fn build_canaries(
     clang_bin: &Path,
     lld: Option<&Path>,
@@ -275,7 +261,6 @@ pub fn build_canaries(
     a.extend(common("canary_elf.c"));
     try_build(&mut set, "elf-x86_64.o", a, strings_channels.clone());
 
-    // Malformed slices built from the good targets and from scratch.
     let good: Vec<Canary> = set.targets.clone();
     for (id, bytes) in malformed_targets(m, &good)? {
         let p = out_dir.join(&id);
@@ -290,18 +275,14 @@ pub fn build_canaries(
     Ok(set)
 }
 
-/// Malformed inputs: truncations, impossible header counts, and garbage, each
-/// carrying the marker in bytes a parser would report.
 pub fn malformed_targets(m: &str, good: &[Canary]) -> Result<Vec<(String, Vec<u8>)>> {
     let mb = m.as_bytes();
     let mut out = Vec::new();
     if let Some(src) = good.iter().find(|c| c.id.starts_with("macho-arm64.dylib")) {
         let b = fs::read(&src.path)?;
-        // Truncated after the load commands, then the marker.
         let mut t = b[..b.len().min(0x900)].to_vec();
         t.extend_from_slice(mb);
         out.push(("bad-macho-truncated".into(), t));
-        // ncmds and sizeofcmds far beyond the file, marker inside a load command.
         let mut h = b[..b.len().min(0x400)].to_vec();
         if h.len() >= 32 {
             h[16..20].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
@@ -315,7 +296,6 @@ pub fn malformed_targets(m: &str, good: &[Canary]) -> Result<Vec<(String, Vec<u8
         let b = fs::read(&src.path)?;
         let mut f = b[..b.len().min(0x200)].to_vec();
         if f.len() >= 8 {
-            // nfat_arch = 0xffff (big-endian), followed by the marker.
             f[4..8].copy_from_slice(&0xffffu32.to_be_bytes());
             f.extend_from_slice(mb);
         }
@@ -325,7 +305,6 @@ pub fn malformed_targets(m: &str, good: &[Canary]) -> Result<Vec<(String, Vec<u8
         let b = fs::read(&src.path)?;
         let mut e = b.clone();
         if e.len() >= 64 {
-            // e_shoff past the end, e_shnum huge, e_shstrndx out of range.
             e[0x28..0x30].copy_from_slice(&(b.len() as u64 * 4).to_le_bytes());
             e[0x3c..0x3e].copy_from_slice(&0xfff0u16.to_le_bytes());
             e[0x3e..0x40].copy_from_slice(&0xfff1u16.to_le_bytes());
@@ -333,16 +312,14 @@ pub fn malformed_targets(m: &str, good: &[Canary]) -> Result<Vec<(String, Vec<u8
         e.extend_from_slice(mb);
         out.push(("bad-elf-shoff".into(), e));
     }
-    // An ELF header that names the marker as its whole body.
     let mut eh = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
     eh.resize(64, 0);
-    eh[16] = 3; // ET_DYN
-    eh[18] = 0x3e; // x86-64
+    eh[16] = 3;
+    eh[18] = 0x3e;
     eh.extend_from_slice(mb);
     eh.extend_from_slice(b"\0");
     eh.extend(m.encode_utf16().flat_map(u16::to_le_bytes));
     out.push(("bad-elf-header-only".into(), eh));
-    // Garbage that carries the marker in all three encodings.
     let mut g = crate::util::random_bytes(512)?;
     g.extend_from_slice(mb);
     g.extend(m.encode_utf16().flat_map(u16::to_le_bytes));

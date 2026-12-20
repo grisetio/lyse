@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-native` binary: Zone 2A native binary analyzer serving `SliceScan`,
-//! `AnalyzeT0T1`, and `MechCheck` over stdin/stdout via `lyse_proto::wire`.
-//!
-//! On Linux, passing `--lockdown` installs `lyse_jail::lock_down_no_exec()`
-//! (INV-2A-5 `strict-rust` profile) after opening the read-only sample and
-//! FLIRT files and before reading any untrusted wire frames or parsing bytes.
-
 use std::ffi::OsString;
 use std::fs;
 use std::io;

@@ -9,8 +9,8 @@ render the prompt; they never call a model and never report time or tokens.
 
 | Arm | Script | Mode | What the agent may use |
 |---|---|---|---|
-| `lyse` | `lyse.sh` | cli | the `lyse` CLI, all eight verbs, over a live `lysed` + `lyse-trustd` + `w-verify` stack (`LyseStack`) |
-| `lyse-shim` | `lyse-shim.sh` | mcp | the single MCP tool `lyse(command)` from `lyse-shim`, over the same stack |
+| `lyse` | `lyse.sh` | cli | the `lyse` CLI, all 14 verbs, over a live `lysed` + `lyse-trustd` + `w-verify` stack (`LyseStack`) |
+| `lyse-shim` | `lyse-shim.sh` | mcp | the single MCP tool `lyse` (`command` or `commands`) from `lyse-shim`, over the same stack |
 | `zword-cli` | `zword.sh` | cli | the `zword` CLI over a prepared store |
 | `zword-mcp` | `zword-mcp.sh` | mcp | the tools of `zword-mcp` over a prepared store |
 | `ghidra-mcp` | `ghidra-mcp.sh` | mcp | a headless Ghidra MCP server: LaurieWired/GhidraMCP 2.0, or morluto/rea as the mega-catalog baseline |
@@ -144,11 +144,11 @@ makes a calibration call with the same driver, model and tool config and the
 prompt `Reply with OK.`, and charges the first-request input difference against
 the no-tools call as `usage.catalog`.
 
-Reference sizes (Track 1D, `claude` with eager tool loading):
+Reference sizes (`claude` with eager tool loading):
 
 | Server | Tools | `tools/list` bytes | Turn-1 tokens over no tools |
 |---|---:|---:|---:|
-| `lyse-shim` | 1 | 396 | not measured (a generic 1-tool probe cost 458) |
+| `lyse-shim` | 1 | 1,168 | not measured at current schema (earlier 396-byte 1-tool probe cost 458) |
 | LaurieWired/GhidraMCP 2.0 | 30 | 6,107 | 3,307 |
 | `zword-mcp --tools compact` | 22 | 33,981 | 14,074 |
 | `zword-mcp --tools core` | 32 | 107,199 | 39,915 |

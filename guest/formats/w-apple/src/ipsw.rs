@@ -1,16 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Subprocess adapter for the pinned `ipsw` tool (`3.1.758`), used for
-//! `ipsw class-dump`.
-//!
-//! - A missing binary, or one whose `version` output lacks the pinned
-//!   version, yields a typed `E_UNSUPPORTED`.
-//! - The child gets an empty environment, a fresh working directory, no stdin,
-//!   a wall-clock timeout, and output caps.
-//! - Its stdout (Objective-C headers built from target names) is never
-//!   forwarded. The adapter reports byte counts, a SHA-256, and closed
-//!   declaration counts. Stderr is counted and dropped (INV-RED-5).
-
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -49,7 +38,6 @@ impl Default for Config {
     }
 }
 
-/// Closed counts over class-dump output.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DumpSummary {
     pub lines: u64,
@@ -62,7 +50,6 @@ pub struct DumpSummary {
     pub ivar_blocks: u64,
 }
 
-/// Count Objective-C declarations line by line without keeping any text.
 pub fn summarize_dump(src: &[u8]) -> DumpSummary {
     let mut s = DumpSummary::default();
     for line in src.split(|&c| c == b'\n') {
@@ -73,7 +60,6 @@ pub fn summarize_dump(src: &[u8]) -> DumpSummary {
         let t = line.trim_ascii_start();
         if t.starts_with(b"@interface") {
             s.interfaces += 1;
-            // `@interface Name (Category)` declares a category.
             if t.contains(&b'(') && !t.contains(&b':') {
                 s.categories += 1;
             }
@@ -117,7 +103,6 @@ pub struct Report {
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
     pub output_truncated: bool,
-    /// SHA-256 of the kept (capped) stdout.
     pub output_sha256: [u8; 32],
     pub summary: DumpSummary,
     pub elapsed_ms: u64,
@@ -224,7 +209,6 @@ fn spawn_retry(c: &mut Command) -> std::io::Result<Child> {
     c.spawn()
 }
 
-/// Check that the binary exists and reports the pinned version.
 pub fn probe(cfg: &Config) -> Result<(), TypedError> {
     let unsupported = |d| TypedError::new(ErrorCode::Unsupported, d);
     if !fs::metadata(&cfg.bin).is_ok_and(|m| m.is_file()) {
@@ -242,8 +226,6 @@ pub fn probe(cfg: &Config) -> Result<(), TypedError> {
     }
 }
 
-/// The pinned version must appear as a whole token (`3.1.758`, not
-/// `3.1.7580`).
 fn version_matches(out: &[u8]) -> bool {
     let want = IPSW_VERSION.as_bytes();
     out.windows(want.len()).enumerate().any(|(i, w)| {
@@ -255,7 +237,6 @@ fn version_matches(out: &[u8]) -> bool {
     })
 }
 
-/// Run `ipsw class-dump` on one Mach-O file.
 pub fn run(cfg: &Config, input: &Path) -> Result<Report, TypedError> {
     probe(cfg)?;
     let input = fs::canonicalize(input).map_err(|_| TypedError::new(ErrorCode::NotFound, 1))?;

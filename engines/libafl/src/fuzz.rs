@@ -1,13 +1,3 @@
-//! LibAFL 0.16.1 fuzzing loop (feature `libafl-fuzz`).
-//!
-//! A custom [`Executor`] wraps any [`Target`] (normally the icicle-vm target)
-//! and exposes the edge map through a [`StdMapObserver`]. LibAFL drives it
-//! with a queue scheduler, `MaxMapFeedback` for coverage novelty, a
-//! crash-or-timeout objective, and a havoc mutational stage.
-//!
-//! Crashes go through the same [`CrashCollector`] as the pure driver, so the
-//! closed findings (signature, minimized input, tier) match across loops.
-
 use std::time::Instant;
 
 use libafl::corpus::{Corpus as _, InMemoryCorpus};
@@ -64,16 +54,12 @@ where
         _mgr: &mut EM,
         input: &BytesInput,
     ) -> Result<ExitKind, libafl::Error> {
-        // Past the budget, executions become no-ops so the exec count stays
-        // exact even though a stage may still be iterating.
         if self.over_budget() || self.collector.is_full() {
             return Ok(ExitKind::Ok);
         }
         *state.executions_mut() += 1;
         self.execs += 1;
         let bytes = input.mutator_bytes();
-        // LibAFL zeroes the observer map in `pre_exec`, so the sparse path
-        // applies; the counts stay in the map for the feedbacks to read.
         let map: &mut [u8] = &mut self.observers.0;
         let (outcome, touched) = run_sparse(&mut *self.target, map, bytes);
         let edges = u32::try_from(touched.len()).unwrap_or(u32::MAX);
@@ -111,8 +97,6 @@ fn loop_err<E>(_: E) -> EngineError {
     EngineError::LoopFailed
 }
 
-/// Run a campaign with LibAFL. Same inputs, budgets, events, and findings
-/// contract as [`crate::executor::Driver::run`].
 pub fn run_libafl<T: Target + ?Sized>(
     target: &mut T,
     cfg: DriverConfig,
@@ -181,7 +165,6 @@ pub fn run_libafl<T: Target + ?Sized>(
         emit(&mut exec, &mut stats, n, &mut stopped);
     }
     if state.corpus().count() == 0 {
-        // Every seed crashed or added no coverage: keep one parent anyway.
         let first = seeds[0][..seeds[0].len().min(max_len)].to_vec();
         fuzzer
             .add_input(&mut state, &mut exec, &mut mgr, BytesInput::new(first))

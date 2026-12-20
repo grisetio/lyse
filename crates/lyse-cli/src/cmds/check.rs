@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse check <claim_id|j-JOB> --mode bytes|equiv [--wait|--no-wait] [--timeout <s>]`
-//! (§3.1, §3.8, §7.2). Blocks by default, up to [`CHECK_DEFAULT_WAIT_SECS`].
-
 use std::io::{self, Write};
 
 use lexopt::prelude::*;
@@ -25,7 +22,6 @@ use crate::db::{
 use crate::env::LyseEnv;
 use crate::error::CliError;
 
-/// Flag summary printed after a parse error (one line).
 const FLAGS_HINT: &str = "<claim_id|j-JOB> --mode bytes|equiv [--wait|--no-wait] [--timeout <s>]";
 
 pub fn execute(
@@ -104,8 +100,6 @@ pub fn execute(
 const USAGE: &str = "usage: lyse check <claim_id|claim@ID|j-JOB> --mode bytes|equiv [--no-wait | --wait] [--timeout <s>]
   blocks by default (up to 30 s) and maps the verdict to the exit code; --no-wait prints the job ID";
 
-/// After the implicit wait bound, a timeout names the still-running job and how to
-/// keep waiting. `--wait` and `--timeout` keep the plain `E_TIMEOUT` error.
 pub fn still_running_error(e: CliError, wait: WaitMode, job_id: JobId) -> CliError {
     if e.code != ExitCode::Timeout || wait != WaitMode::Default {
         return e;
@@ -116,10 +110,6 @@ pub fn still_running_error(e: CliError, wait: WaitMode, job_id: JobId) -> CliErr
     ))
 }
 
-/// Resolve the `claim_id` produced by a `lyse claim` job (`j-...`).
-///
-/// Reads the published `pub/jobs.db` first, then asks `lysed`; with `--wait` it blocks
-/// until the claim job finishes.
 fn resolve_claim_job(
     env: &LyseEnv,
     job_id: JobId,
@@ -156,11 +146,6 @@ fn resolve_claim_job(
     }
 }
 
-/// Request a `bytes`/`equiv` check of `claim_id` and, unless `--no-wait`, map the
-/// attested verdict to the §3.8 exit code. Shared by `lyse check` and `lyse claim --check`.
-///
-/// `candidate_src` is the `impl` source just submitted by `lyse claim impl`, if any; a
-/// `compile_error` verdict is explained from it (else from the claim's stored source).
 pub fn run_check_for_claim(
     env: &LyseEnv,
     claim_id: u64,
@@ -179,8 +164,6 @@ pub fn run_check_for_claim(
         timeout_secs: t_secs,
     };
 
-    // Snapshot the claims head BEFORE the request so `--wait` only accepts attestations
-    // committed by this check, never older rows for the same claim.
     let seq_before = if wait { claims_seq_now(env) } else { 0 };
 
     let resp = send_request(&sock, &req)?;
@@ -257,15 +240,6 @@ fn claims_seq_now(env: &LyseEnv) -> u64 {
         .unwrap_or(0)
 }
 
-/// Map the completed check verdict to exact §3.8 exit codes:
-/// `0 = pass`, `4 = unsupported`, `10 = fail`, `11 = inconclusive`.
-///
-/// The verdict comes ONLY from an attested `"check"` row of the requested `mode`
-/// committed after `seq_before`. Write-time `mode = 'mech'` rows and rows of the other
-/// mode never count. `lysed` encodes the verdict's exit code in `result_id`; when it is
-/// present, the attested row must agree with it. Without a matching attestation (for
-/// example INV-TIER-3 on a single-UID install, where `lyse-trust` signs nothing) the
-/// verdict is `unsupported`, never `pass`.
 fn resolve_verdict_exit<W: Write>(
     env: &LyseEnv,
     claim_id: u64,
@@ -284,7 +258,6 @@ fn resolve_verdict_exit<W: Write>(
     writeln!(out, "{}", verdict_line(&row)).map_err(io_err)?;
     let code = verdict_str_to_exit(&row.verdict);
     if code == ExitCode::CheckFail {
-        // INV-ATT-5: stingy failure feedback only.
         if let Some(ref obs) = row.fail_observable {
             writeln!(out, "fail_observable={obs}").map_err(io_err)?;
         }
@@ -293,7 +266,6 @@ fn resolve_verdict_exit<W: Write>(
         }
         if let Some(ref inp) = row.fail_input_hex {
             writeln!(out, "fail_input_hex={inp}").map_err(io_err)?;
-            // Decoded client-side from the claim's own input domain; never target outputs.
             if let Some(args) = fail_args_for_claim(env, &row.claim_id, inp) {
                 writeln!(out, "fail_args: {args}").map_err(io_err)?;
             }
@@ -317,7 +289,6 @@ fn resolve_verdict_exit<W: Write>(
             Some("compile_error") => {
                 writeln!(out, "{COMPILE_ERROR_HINT}").map_err(io_err)?;
                 out.flush().map_err(io_err)?;
-                // F12 / INV-ATT-5: only the candidate's own C source is compiled locally.
                 let stored;
                 let source = match candidate_src {
                     Some(s) => Some(s),
@@ -329,9 +300,6 @@ fn resolve_verdict_exit<W: Write>(
                 if let Some(source) = source {
                     let lines = compile_diag::candidate_diagnostics(source);
                     if !lines.is_empty() {
-                        // INV-CLM-1 / INV-RED-6: compiler diagnostics can echo untrusted
-                        // `claim_impl.source` bytes (identifiers, `_Static_assert` messages),
-                        // so emit them inside an authenticated `claim-impl` frame.
                         let body = lines.join("\n");
                         if let Ok(framed) = lyse_frame::frame(
                             lyse_frame::FrameKind::ClaimImpl,
@@ -352,11 +320,8 @@ fn resolve_verdict_exit<W: Write>(
 
 const COMPILE_ERROR_HINT: &str = "# hint: candidate must be freestanding C17 (stdint.h/stddef.h/stdbool.h/limits.h available; no libc headers or globals)";
 
-/// Most callees listed in an `unstubbed_call` hint.
 const MAX_STUB_HINTS: usize = 6;
 
-/// `fail_args` for a failing check of `claim_id`, or `None` when the claim's input
-/// domain is unknown or does not match the input bytes.
 pub fn fail_args_for_claim(env: &LyseEnv, claim_id: &str, input_hex: &str) -> Option<String> {
     let claims_path = env.claims_db();
     if !claims_path.is_file() {
@@ -367,7 +332,6 @@ pub fn fail_args_for_claim(env: &LyseEnv, claim_id: &str, input_hex: &str) -> Op
     decode_fail_args(&domain, input_hex)
 }
 
-/// The candidate C source stored with an `impl` claim (the agent's own text).
 fn impl_source_for_claim(env: &LyseEnv, claim_id: &str) -> Option<String> {
     let claims_path = env.claims_db();
     if !claims_path.is_file() {
@@ -377,7 +341,6 @@ fn impl_source_for_claim(env: &LyseEnv, claim_id: &str) -> Option<String> {
     load_impl_candidate_source(&conn, claim_id)
 }
 
-/// Stub targets (`safe_token` or `0x<va>`) for the callees of the claimed function.
 fn stub_targets_for_claim(env: &LyseEnv, claim_id: &str) -> Vec<String> {
     let lookup = || -> Option<Vec<String>> {
         let conn = open_immutable_ro(&env.claims_db()).ok()?;
@@ -390,13 +353,6 @@ fn stub_targets_for_claim(env: &LyseEnv, claim_id: &str) -> Vec<String> {
     lookup().unwrap_or_default()
 }
 
-/// Decode a `w-verify` failing input (`fail_input_hex`) into `argN=value` pairs using the
-/// claim's input domain, parameters in `param_index` order.
-///
-/// `w-verify` writes every integer as 8 little-endian bytes and every pointer buffer as a
-/// 1-byte present flag plus, when present, a 4-byte little-endian length and the bytes.
-/// A width-packed layout (1/2/4/8 bytes per integer) is accepted as a fallback. Returns
-/// `None` unless one layout consumes the input exactly.
 pub fn decode_fail_args(domain: &[InputParamDomain], input_hex: &str) -> Option<String> {
     if domain.is_empty() {
         return None;
@@ -407,7 +363,6 @@ pub fn decode_fail_args(domain: &[InputParamDomain], input_hex: &str) -> Option<
     decode_fail_layout(&params, &bytes, true).or_else(|| decode_fail_layout(&params, &bytes, false))
 }
 
-/// Bytes of a buffer argument shown in `fail_args`.
 const FAIL_ARG_BUF_PREVIEW: usize = 32;
 
 fn decode_fail_layout(params: &[&InputParamDomain], bytes: &[u8], wide: bool) -> Option<String> {
@@ -445,7 +400,6 @@ fn decode_fail_layout(params: &[&InputParamDomain], bytes: &[u8], wide: bool) ->
     (pos == bytes.len()).then(|| parts.join(" "))
 }
 
-/// `(byte width, signed)` of an integer parameter type; `None` for pointer buffers.
 fn int_shape(t: DomainParamType) -> Option<(usize, bool)> {
     match t {
         DomainParamType::U8 => Some((1, false)),
@@ -460,8 +414,6 @@ fn int_shape(t: DomainParamType) -> Option<(usize, bool)> {
     }
 }
 
-/// Unsigned values print as hex, signed values as decimal. A value that does not fit
-/// its type (a wrong layout guess) yields `None`.
 fn format_int_arg(v: u64, width: usize, signed: bool) -> Option<String> {
     let bits = (width * 8) as u32;
     if signed {
@@ -484,9 +436,6 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// `att@ID verdict=V [coverage=H/T] [cases=N] [tier=T]`, with `inconclusive(reason)` when known.
-///
-/// Every field is a closed enum, an ID, or a number (INV-ATT-5, INV-RED-5).
 fn verdict_line(row: &CheckRow) -> String {
     let mut line = format!("att@{} verdict=", row.att_id);
     match row.reason.as_deref().filter(|r| is_closed_token(r)) {
@@ -509,12 +458,6 @@ fn verdict_line(row: &CheckRow) -> String {
     line
 }
 
-/// `# fail_scope: ...` for a failing `equiv` check: whether the candidate diverged on
-/// the very first input or only after passing earlier ones.
-///
-/// `checked_items` is the attested `cases_run` count, which on `fail` includes the
-/// diverging case and never shrink probes. Only that closed integer is used: no target
-/// output byte reaches this line (INV-ATT-5).
 fn fail_scope_line(checked_items: Option<u64>) -> Option<String> {
     match checked_items? {
         0 | 1 => Some(
@@ -528,7 +471,6 @@ fn fail_scope_line(checked_items: Option<u64>) -> Option<String> {
     }
 }
 
-/// Stored enum labels (`compile_error`, `microvm-strict`, ...): short and closed charset.
 fn is_closed_token(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 48
@@ -536,8 +478,6 @@ fn is_closed_token(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Latest attested row for this request; when `lysed` reported a verdict, only a row
-/// with that same verdict qualifies.
 fn find_attested_check(
     env: &LyseEnv,
     claim_id: u64,
@@ -558,7 +498,6 @@ fn find_attested_check(
         .find(|row| daemon_code.is_none_or(|code| verdict_str_to_exit(&row.verdict) == code))
 }
 
-/// `lysed` encodes the §3.8 verdict exit code of a finished check in `result_id`.
 fn exit_code_from_result_id(result_id: u64) -> Option<ExitCode> {
     match result_id {
         0 => Some(ExitCode::Success),
@@ -620,7 +559,6 @@ mod tests {
 
     #[test]
     fn decodes_w_verify_wide_layout_in_param_index_order() {
-        // Declared out of order: decoding follows `param_index`, as `w-verify` packs it.
         let domain = vec![
             buf(3, DomainParamType::PtrMutBuf),
             int(0, DomainParamType::U32),
@@ -646,13 +584,11 @@ mod tests {
             int(1, DomainParamType::I16),
             int(2, DomainParamType::U32),
         ];
-        // u8 0xff, i16 -2, u32 0x01020304
         let hex = "fffeff04030201";
         assert_eq!(
             decode_fail_args(&domain, hex).as_deref(),
             Some("arg0=0xff arg1=-2 arg2=0x1020304")
         );
-        // The trust-store fixture value `deadbeef` is one packed u32.
         assert_eq!(
             decode_fail_args(&[int(0, DomainParamType::U32)], "deadbeef").as_deref(),
             Some("arg0=0xefbeadde")
@@ -672,18 +608,15 @@ mod tests {
         assert_eq!(args, format!("arg0=buf(40):{}..", "ab".repeat(32)));
 
         let u32_only = [int(0, DomainParamType::U32)];
-        // Wrong length for either layout, trailing bytes, bad hex, empty domain.
         assert_eq!(decode_fail_args(&u32_only, "dead"), None);
         assert_eq!(decode_fail_args(&u32_only, &format!("{}00", wide(1))), None);
         assert_eq!(decode_fail_args(&u32_only, "zz"), None);
         assert_eq!(decode_fail_args(&[], "00"), None);
-        // A wide value outside the parameter type is not mistaken for it.
         assert_eq!(
             decode_fail_args(&u32_only, &wide(0x1_0000_0000)),
             None,
             "u32 cannot hold 2^32"
         );
-        // Truncated buffer.
         assert_eq!(
             decode_fail_args(&domain, &format!("01{}ab", hex_encode(&4u32.to_le_bytes()))),
             None
@@ -767,7 +700,6 @@ mod tests {
         );
         assert_eq!(fail_scope_line(None), None);
 
-        // The verdict line on `fail` stays free of `cases=`; the scope is its own line.
         let row = CheckRow {
             att_id: "8".to_string(),
             claim_id: "3".to_string(),

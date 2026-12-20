@@ -1,5 +1,3 @@
-//! INV-ID-2 and the exact `fn_content_hash` v1 layout.
-
 use sha2::{Digest, Sha256};
 
 use super::asm::*;
@@ -24,15 +22,12 @@ fn raw_bytes(f: &Function) -> Vec<u8> {
     f.insns().flat_map(|i| i.raw().to_vec()).collect()
 }
 
-/// Offsets of blocks from the entry and their instruction counts.
 fn shape(f: &Function) -> Vec<(u64, usize)> {
     f.blocks
         .iter()
         .map(|b| (b.start_va.wrapping_sub(f.entry_va), b.insns.len()))
         .collect()
 }
-
-// ---- (a) byte-identical stubs at different addresses ----------------------------------------
 
 #[test]
 fn identical_stubs_have_equal_hashes_and_distinct_identities() {
@@ -59,14 +54,11 @@ fn identical_stubs_have_equal_hashes_and_distinct_identities() {
     assert_eq!(f1.content_hash, f2.content_hash);
     assert_eq!(f1.content_hash.alg_version, FN_HASH_ALG_V1);
     assert_ne!(f1.content_hash, func(&an, h).content_hash);
-    // the helper was discovered through the calls
     assert_eq!(
         f1.calls.iter().map(|c| c.target).collect::<Vec<_>>(),
         vec![Some(h)]
     );
 }
-
-// ---- (b) same x86-64 function linked at two base addresses ----------------------------------
 
 struct X86Link {
     code: Vec<u8>,
@@ -83,12 +75,12 @@ fn link_x86(base: u64, gap: usize, data_off: u64) -> X86Link {
         .raw(ENDBR64)
         .raw(PUSH_RBP_MOV_RBP_RSP)
         .raw(SUB_RSP_18)
-        .lea_rip(7, T::A(data)) // lea rdi, [rip+data]
-        .mov_rip(0, T::A(data + 0x100)) // mov rax, [rip+got]
+        .lea_rip(7, T::A(data))
+        .mov_rip(0, T::A(data + 0x100))
         .call(T::L("g"))
         .raw(TEST_EAX)
         .jcc8(CC_E, T::L("else"))
-        .call_rip(T::A(data + 0x108)) // call [rip+iat]
+        .call_rip(T::A(data + 0x108))
         .jmp8(T::L("join"))
         .label("else")
         .raw(XOR_EAX)
@@ -130,10 +122,8 @@ fn x86_function_hash_is_stable_across_link_addresses() {
     );
     assert_eq!(shape(f1), shape(f2));
     assert_eq!(f1.content_hash, f2.content_hash);
-    // g was found through the call and is equal too
     assert_eq!(func(&a1, l1.g).content_hash, func(&a2, l2.g).content_hash);
 
-    // References resolve to each link's own addresses.
     for (f, l) in [(f1, &l1), (f2, &l2)] {
         let targets: Vec<(u64, MemRefKind)> = f.xrefs.iter().map(|x| (x.to_va, x.kind)).collect();
         assert_eq!(
@@ -146,18 +136,14 @@ fn x86_function_hash_is_stable_across_link_addresses() {
         );
     }
 
-    // Blocks: entry, iat-call, else, loop, join.
     assert_eq!(f1.blocks.len(), 5);
-    // A semantic change in g changes its hash.
     let mut l3 = link_x86(0x40_1000, 0, 0x2000);
     let off = (l3.g - l3.base) as usize + PUSH_RBP_MOV_RBP_RSP.len() + 1;
-    l3.code[off] = 2; // mov eax, 2
+    l3.code[off] = 2;
     let a3 = analyze_code_section(Isa::X86_64, l3.base, &l3.code, &[seed(l3.f)], &[]);
     assert_ne!(func(&a3, l3.g).content_hash, func(&a1, l1.g).content_hash);
     assert_eq!(func(&a3, l3.f).content_hash, f1.content_hash);
 }
-
-// ---- (c) same AArch64 function linked at two base addresses ---------------------------------
 
 struct A64Link {
     code: Vec<u8>,
@@ -176,16 +162,14 @@ fn link_a64(base: u64, gap_words: usize, data: u64, got: u64) -> A64Link {
         .w(MOV_FP_SP)
         .adrp(8, T::A(data))
         .cbz_x(0, T::L("skip"))
-        // block 2: consumes x8 defined in block 1
         .add_lo12(0, 8, T::A(data))
         .ldr_lo12(1, 8, T::A(data + 8))
         .bl(T::L("g"))
         .w(CMP_X0_0)
         .b_cond(NE, T::L("skip"))
-        // block 3
         .adrp(9, T::A(got))
         .ldr_lo12(9, 9, T::A(got))
-        .w(0xD63F_0120) // blr x9
+        .w(0xD63F_0120)
         .label("skip")
         .w(LDP_FP_LR)
         .w(AUTIASP)
@@ -232,19 +216,16 @@ fn arm64_function_hash_is_stable_across_link_addresses() {
         assert!(f.xrefs.iter().all(|x| x.kind != MemRefKind::PageBase));
         assert_eq!(f.calls.len(), 2, "bl g and blr x9");
     }
-    // Blocks: entry .. cbz, add .. b.ne, adrp .. blr, skip.
     assert_eq!(f1.blocks.len(), 4);
 }
 
 #[test]
 fn arm64_adrp_pairing_is_a_must_analysis() {
-    // On one path x8 is overwritten before the join, so the ADD at the join is not paired and its
-    // immediate stays in the hash.
     let build = |lo12_target: u64| {
         let mut a = Asm::new(0x1000);
         a.adrp(8, T::A(0x5000))
             .cbz_x(0, T::L("join"))
-            .w(0xD280_0028) // mov x8, #1
+            .w(0xD280_0028)
             .label("join")
             .add_lo12(0, 8, T::A(lo12_target))
             .w(RET);
@@ -266,7 +247,6 @@ fn arm64_adrp_pairing_is_a_must_analysis() {
 
 #[test]
 fn arm64_pairing_stops_at_calls() {
-    // x8 is caller-saved: after `bl`, the ADD is not paired. x19 is callee-saved and survives.
     let mut a = Asm::new(0x2000);
     a.adrp(8, T::A(0x9000))
         .adrp(19, T::A(0xA000))
@@ -288,16 +268,14 @@ fn arm64_pairing_stops_at_calls() {
     assert_eq!(pairs, vec![0xA020]);
 }
 
-// ---- (d) relocated operands -----------------------------------------------------------------
-
 fn x86_object(imm32: u32, imm64: u64, call_disp: u32) -> Vec<u8> {
     let mut code = Vec::new();
     code.extend_from_slice(PUSH_RBP_MOV_RBP_RSP);
-    code.push(0xBF); // mov edi, imm32       @4, imm @5
+    code.push(0xBF);
     code.extend_from_slice(&imm32.to_le_bytes());
-    code.push(0xE8); // call rel32           @9, disp @10
+    code.push(0xE8);
     code.extend_from_slice(&call_disp.to_le_bytes());
-    code.extend_from_slice(&[0x48, 0xB8]); // movabs rax, imm64  @14, imm @16
+    code.extend_from_slice(&[0x48, 0xB8]);
     code.extend_from_slice(&imm64.to_le_bytes());
     code.extend_from_slice(POP_RBP_RET);
     code
@@ -332,27 +310,22 @@ fn relocated_x86_operands_are_zeroed() {
         &insns[4].normalized()[..10],
         &[0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0]
     );
-    // Unrelocated bytes stay intact.
     assert_eq!(&insns[0].normalized()[..1], &[0x55]);
 }
 
 #[test]
 fn relocated_arm64_operands_zero_only_the_field() {
     let dec = decoder_for(Isa::Aarch64);
-    // movz x0, #0x1234 with a MOVW relocation: only imm16 is cleared
     let mut movz = dec.decode(0x1000, &0xD282_4680u32.to_le_bytes());
     dec.mask_relocation(&mut movz, 0, 4);
     assert_eq!(&movz.normalized()[..4], &0xD280_0000u32.to_le_bytes());
-    // add x0, x1, #0x123 with a PAGEOFF relocation: only imm12 is cleared
     let mut add = dec.decode(0x1000, &0x9104_8C20u32.to_le_bytes());
     dec.mask_relocation(&mut add, 0, 4);
     assert_eq!(&add.normalized()[..4], &0x9100_0020u32.to_le_bytes());
-    // An unknown class falls back to the covered bytes.
     let mut orr = dec.decode(0x1000, &0xAA02_0020u32.to_le_bytes());
     dec.mask_relocation(&mut orr, 2, 4);
     assert_eq!(&orr.normalized()[..4], &[0x20, 0x00, 0x00, 0x00]);
 
-    // Through the analysis: two objects that differ only in a relocated movz hash the same.
     let obj = |imm: u32| {
         let mut a = Asm::new(0x4000);
         a.w(0xD280_0000 | (imm << 5)).w(RET);
@@ -378,8 +351,6 @@ fn x86_mask_relocation_is_bytewise() {
         &[0x48, 0xB8, 0, 0, 0, 0, 5, 6, 7, 8]
     );
 }
-
-// ---- exact algorithm ------------------------------------------------------------------------
 
 #[test]
 fn hash_matches_the_specified_byte_layout() {
@@ -407,14 +378,12 @@ fn hash_matches_the_specified_byte_layout() {
     let expected: [u8; 32] = h.finalize().into();
     assert_eq!(f.content_hash.hash, expected);
 
-    // Block order in the input does not matter: blocks are sorted by start address.
     let mut reversed = f.blocks.clone();
     reversed.reverse();
     assert_eq!(
         fn_content_hash_v1(Isa::X86_64, f.entry_va, &reversed),
         f.content_hash
     );
-    // The ISA is part of the domain.
     assert_ne!(
         fn_content_hash_v1(Isa::Aarch64, f.entry_va, &f.blocks),
         f.content_hash

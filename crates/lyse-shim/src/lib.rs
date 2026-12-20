@@ -1,19 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Optional single-tool `lyse(command)` MCP / JSON-RPC 2.0 stdio shim (`ARCHITECTURE.md` §3.1, §9.4).
-//!
-//! Security and supply-chain properties:
-//! - `#![forbid(unsafe_code)]`
-//! - Zero external crates beyond `std` and `lyse-proto` (zero `serde`).
-//! - Exposes **exactly one tool**: `lyse`, called with either `command: string` or a read-only
-//!   batch `commands: string[]` (1..=8 entries; with 2+ entries, verbs are limited to
-//!   [`READ_ONLY_VERBS`], while a single entry may use any allowed verb, like `command`).
-//! - **Never invokes a shell** (`sh -c` is forbidden): tokenizes every command in Rust with strict
-//!   quoting rules, rejects shell metacharacters, enforces the closed 14-verb allowlist and per-verb
-//!   flag allowlist, and executes `lyse` directly via `Command::new(&lyse_bin).args(&argv)` with
-//!   bounded timeout and bounded output cap.
-//! - Supports both newline-delimited JSON-RPC and `Content-Length` stdio framing.
-
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
@@ -23,26 +9,18 @@ use std::time::{Duration, Instant};
 
 use lyse_proto::exit_code::ExitCode;
 
-/// MCP protocol version advertised when the client does not request a specific string.
 pub const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
-/// Maximum JSON-RPC request frame size accepted on stdio (256 KiB).
 pub const MAX_RPC_FRAME_BYTES: usize = 256 * 1024;
 
-/// Maximum length of the `command` string passed to `lyse(command)` (128 KiB).
 pub const MAX_COMMAND_BYTES: usize = 128 * 1024;
 
-/// Maximum tokenized argument count for one `lyse(command)` invocation.
 pub const MAX_COMMAND_ARGS: usize = 256;
 
-/// Default wall-clock execution timeout per `lyse` invocation.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// Default output byte cap (32 KiB, matching `INV-OUT-1`).
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
-/// Description of the single `lyse` tool (kept short: it is sent on every `tools/list`).
-/// Mirrors the `tips:` lines of `lyse status`; at most 820 bytes (hard limit 850).
 pub const TOOL_DESCRIPTION: &str = "One lyse verb (open status view q query diff mem claim check run dossier calc solve eval) \
 as `command`; <=8 read-only as `commands: [...]`. \
 Redacted: sym@/str@, fn.name=sub_<va>. \
@@ -58,37 +36,26 @@ claim impl 0xA '<C>' --check equiv; \
 calc 'void calc(){out_hex(p,n);out_u64(v);}' [--ascii]; \
 both: --data 0xVA:BYTES[:u8|u32|u64] as dat_<va>.";
 
-/// Exact 14 allowed `lyse` CLI verbs (`ARCHITECTURE.md` §3.1, plus `query`, `diff`, `dossier`,
-/// `calc`, `solve` and `eval`).
 pub const ALLOWED_VERBS: [&str; 14] = [
     "open", "status", "view", "q", "query", "diff", "mem", "claim", "check", "run", "dossier",
     "calc", "solve", "eval",
 ];
 
-/// Verbs allowed inside a `commands` batch of 2+ entries: every allowed verb except the
-/// mutating `open`, `claim`, `check` and `run` and the code-executing `calc` and `eval`,
-/// which must run alone (via `command`, or as the only entry of `commands`). `solve` is
-/// pure-static: it lifts and solves without running target code.
 pub const READ_ONLY_VERBS: [&str; 8] = [
     "status", "view", "q", "query", "mem", "diff", "dossier", "solve",
 ];
 
-/// Maximum number of entries in one `commands` batch.
 pub const MAX_BATCH_COMMANDS: usize = 8;
 
-/// Deepest call-graph slice accepted by `view --depth` and `dossier --depth`.
 const MAX_SLICE_DEPTH: u8 = 3;
 
-/// Longest rendering of one batch entry's argv inside its `=== [i/N] ... ===` header.
 const MAX_BATCH_HEADER_ARGS_BYTES: usize = 120;
 
-/// Bytes of the combined batch output kept free for the closing `# batch:` summary line.
 const BATCH_SUMMARY_RESERVE: usize = 64;
 
 const TRUNCATION_NOTE: &str = "# lyse-shim: output truncated at byte cap\n";
 const TIMEOUT_NOTE: &str = "E_TIMEOUT: lyse invocation exceeded wall-clock timeout\n";
 
-/// Configuration for [`ShimServer`].
 #[derive(Debug, Clone)]
 pub struct ShimConfig {
     pub lyse_bin: PathBuf,
@@ -106,7 +73,6 @@ impl Default for ShimConfig {
     }
 }
 
-/// Errors produced while safely tokenizing and validating a `lyse(command)` string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseCommandError {
     Empty,
@@ -119,10 +85,8 @@ pub enum ParseCommandError {
     DisallowedVerb(String),
     DisallowedFlag(String),
     MissingFlagValue(String),
-    /// `(flag, expected)`: the flag's value is malformed.
     InvalidFlagValue(String, &'static str),
     InvalidWsPrefix,
-    /// `(verb, arg)`: a positional argument beyond what the verb accepts.
     ExtraArgument(&'static str, String),
 }
 
@@ -178,23 +142,6 @@ impl fmt::Display for ParseCommandError {
 
 impl std::error::Error for ParseCommandError {}
 
-/// Safely tokenize and validate a `lyse(command)` string into an argv slice WITHOUT any shell.
-///
-/// Enforces:
-/// - No control characters (`\0`, `\r`, etc.); a newline or tab is accepted only inside a
-///   quoted argument, never as an unquoted separator.
-/// - No unquoted shell metacharacters (`; | & $ \` < > ( ) { } * ? ~ ! \`), and no `$` / `` ` ``
-///   inside double quotes or `$(` / `` ` `` anywhere.
-/// - Optional single leading `"lyse"` token stripped.
-/// - Optional leading `--ws <hex>` (or `--ws=<hex>`) validated before the verb.
-/// - Verb MUST be one of the 12 allowed verbs: `open`, `status`, `view`, `q`, `query`, `diff`,
-///   `mem`, `claim`, `check`, `run`, `dossier`, `calc`.
-/// - Every flag token MUST be in the closed per-verb allowlist, and flags with a structured
-///   value (`--ws`, `--depth 0..=3`, `dossier --lines START[:END]`, `dossier --diff <hex>`,
-///   `calc`/`claim --data [NAME=]0xVA:LEN[:TYPE]`) are validated here.
-/// - `calc` takes at most one positional (the inline C17 source), repeatable `--data <spec>`
-///   and `-h`/`--help`; its `--src <file|->` form is rejected because an MCP caller has no
-///   stdin to pipe.
 pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandError> {
     if command.len() > MAX_COMMAND_BYTES {
         return Err(ParseCommandError::CommandTooLong);
@@ -205,7 +152,6 @@ pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandErro
         return Err(ParseCommandError::Empty);
     }
 
-    // Allow optional exact leading `"lyse"` token (never a path).
     if raw_tokens[0] == "lyse" {
         raw_tokens.remove(0);
     }
@@ -213,8 +159,6 @@ pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandErro
         return Err(ParseCommandError::Empty);
     }
 
-    // Parse optional leading `--ws <prefix>` or `--ws=<prefix>` before the verb.
-    // A lone `--help`/`-h` asks `lyse` for its usage text.
     if raw_tokens.len() == 1 && matches!(raw_tokens[0].as_str(), "--help" | "-h") {
         return Ok(raw_tokens);
     }
@@ -244,7 +188,6 @@ pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandErro
         return Err(ParseCommandError::DisallowedVerb(verb.to_string()));
     }
 
-    // Validate all remaining flags strictly against the verb's closed allowlist.
     let mut positionals = 0usize;
     let mut i = idx + 1;
     while i < raw_tokens.len() {
@@ -278,7 +221,6 @@ pub fn parse_lyse_command(command: &str) -> Result<Vec<String>, ParseCommandErro
             if verb == "calc" && positionals > 1 {
                 return Err(ParseCommandError::ExtraArgument("calc", tok.clone()));
             }
-            // `solve` and `eval` take exactly one function VA.
             let single: Option<&'static str> = match verb {
                 "solve" => Some("solve"),
                 "eval" => Some("eval"),
@@ -307,8 +249,6 @@ fn is_hex_prefix(val: &str) -> bool {
     !val.is_empty() && val.len() <= 64 && val.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Validate the value of a value-taking `flag` of `verb`, mirroring the `lyse` CLI parsers
-/// for the structured ones. Free-form values (`--match`, `--to`, ...) pass through unchanged.
 fn validate_flag_value(verb: &str, flag: &str, val: &str) -> Result<(), ParseCommandError> {
     let invalid = |expected| {
         Err(ParseCommandError::InvalidFlagValue(
@@ -353,17 +293,12 @@ fn validate_flag_value(verb: &str, flag: &str, val: &str) -> Result<(), ParseCom
     }
 }
 
-/// Largest byte length one `--data` spec may bind (the CLI's per-spec cap).
 const MAX_DATA_LEN: usize = 16 * 1024;
 
-/// Element types a `--data` spec may request.
 const DATA_TYPES: [&str; 10] = [
     "u8", "u16", "u16le", "u32", "u32le", "u64", "u64le", "u16be", "u32be", "u64be",
 ];
 
-/// `[<ident>=]0x<hex_va>:<dec_len>[:<type>]` (`calc --data` / `claim --data`). Every
-/// accepted character is in `[A-Za-z0-9_=:]`, so paths, whitespace and shell
-/// metacharacters can never pass.
 fn is_data_spec(val: &str) -> bool {
     let rest = match val.split_once('=') {
         Some((ident, rest)) => {
@@ -391,7 +326,6 @@ fn is_data_spec(val: &str) -> bool {
     va_ok && len_ok && ty.is_none_or(|t| DATA_TYPES.contains(&t))
 }
 
-/// `[A-Za-z_][A-Za-z0-9_]*`, 1..=32 bytes.
 fn is_c_ident(s: &str) -> bool {
     let b = s.as_bytes();
     (1..=32).contains(&b.len())
@@ -399,7 +333,6 @@ fn is_c_ident(s: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
 }
 
-/// Plain ASCII decimal (no sign, no whitespace), as `usize`.
 fn parse_decimal(val: &str) -> Option<usize> {
     if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -407,7 +340,6 @@ fn parse_decimal(val: &str) -> Option<usize> {
     val.parse().ok()
 }
 
-/// `START`, `START:` or `START:END` with `1 <= START <= END` (the CLI's `LineRange`).
 fn is_line_range(val: &str) -> bool {
     let (start, end) = match val.split_once(':') {
         Some((a, "")) => (a, None),
@@ -423,8 +355,6 @@ fn is_line_range(val: &str) -> bool {
     }
 }
 
-/// The verb of an argv already accepted by [`parse_lyse_command`] (skipping a leading
-/// `--ws <prefix>` / `--ws=<prefix>`). `None` for a lone `--help`/`-h`.
 fn command_verb(argv: &[String]) -> Option<&str> {
     let mut idx = 0usize;
     while let Some(tok) = argv.get(idx) {
@@ -477,7 +407,6 @@ fn verb_flag_is_bool(verb: &str, flag: &str) -> bool {
         "run" => matches!(flag, "--entry" | "--wait"),
         "status" => matches!(flag, "--verify"),
         "dossier" => matches!(flag, "--audit"),
-        // `calc` accepts only `-h`/`--help` (handled above).
         "calc" => false,
         "solve" => matches!(flag, "--summary" | "--ascii"),
         "eval" => matches!(flag, "--probe" | "--ascii"),
@@ -521,8 +450,6 @@ fn verb_flag_takes_value(verb: &str, flag: &str) -> bool {
         ),
         "status" => false,
         "dossier" => matches!(flag, "--depth" | "--diff" | "--lines"),
-        // No `--src <file|->`: the source must be the inline positional. `--data` (repeatable)
-        // binds target bytes; its value is a flag value, never the C17 positional.
         "calc" => matches!(flag, "--data"),
         "solve" => matches!(
             flag,
@@ -569,8 +496,6 @@ fn tokenize_safe(input: &str) -> Result<Vec<String>, ParseCommandError> {
     let mut chars = input.chars().peekable();
 
     while let Some(c) = chars.next() {
-        // Reject ASCII control characters, except tab as an unquoted delimiter and
-        // newline or tab inside a quoted argument (multi-line `claim impl` sources).
         if (c as u32) < 0x20 || c == '\x7f' {
             if matches!(c, '\n' | '\t') && mode != Mode::Unquoted {
                 cur.push(c);
@@ -653,7 +578,6 @@ fn tokenize_safe(input: &str) -> Result<Vec<String>, ParseCommandError> {
     Ok(tokens)
 }
 
-/// Bounded result of directly invoking `lyse` via `Command::new`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecOutput {
     pub exit_code: i32,
@@ -663,12 +587,7 @@ pub struct ExecOutput {
     pub timed_out: bool,
 }
 
-/// Execute `config.lyse_bin` directly with `argv` (NEVER via a shell), enforcing wall-clock
-/// timeout and bounded stdout/stderr capture.
 pub fn execute_lyse(config: &ShimConfig, argv: &[String]) -> io::Result<ExecOutput> {
-    // On Linux, a concurrent fork() in another thread can momentarily inherit a
-    // freshly written executable's write fd until execve() closes O_CLOEXEC fds,
-    // yielding transient ETXTBSY (ExecutableFileBusy). Retry briefly before failing.
     let mut child = {
         let mut attempt = 0u8;
         loop {
@@ -740,8 +659,6 @@ fn read_capped<R: Read>(pipe: Option<R>, cap: usize) -> (Vec<u8>, bool) {
     let _ = limited.read_to_end(&mut buf);
     if buf.len() > cap {
         buf.truncate(cap);
-        // Drain any remaining bytes past the cap so the child process does not
-        // receive SIGPIPE and exit with a spurious broken-pipe status.
         let mut rest = limited.into_inner();
         let _ = io::copy(&mut rest, &mut io::sink());
         (buf, true)
@@ -750,18 +667,12 @@ fn read_capped<R: Read>(pipe: Option<R>, cap: usize) -> (Vec<u8>, bool) {
     }
 }
 
-// ===========================================================================
-// Minimal zero-serde JSON parser & emitter (`#![forbid(unsafe_code)]`)
-// ===========================================================================
-
 const MAX_JSON_DEPTH: usize = 32;
 
-/// Minimal owned JSON value for JSON-RPC 2.0 / MCP handling.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonValue {
     Null,
     Bool(bool),
-    /// Raw valid JSON number literal (exact roundtrip for JSON-RPC IDs and integers).
     Number(String),
     String(String),
     Array(Vec<JsonValue>),
@@ -876,7 +787,6 @@ fn write_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// Parse a strict RFC 8259 JSON document.
 pub fn parse_json(input: &str) -> Result<JsonValue, &'static str> {
     let mut p = JsonParser {
         bytes: input.as_bytes(),
@@ -999,7 +909,6 @@ impl<'a> JsonParser<'a> {
                     _ => return Err("unknown JSON escape"),
                 }
             } else {
-                // Decode one UTF-8 char from `&self.bytes[self.pos..]`.
                 let rest = core::str::from_utf8(&self.bytes[self.pos..])
                     .map_err(|_| "invalid UTF-8 in JSON string")?;
                 let ch = rest.chars().next().ok_or("unexpected EOF")?;
@@ -1070,7 +979,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue, &'static str> {
-        self.pos += 1; // '['
+        self.pos += 1;
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
@@ -1094,7 +1003,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object(&mut self, depth: usize) -> Result<JsonValue, &'static str> {
-        self.pos += 1; // '{'
+        self.pos += 1;
         let mut pairs = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
@@ -1126,19 +1035,12 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-// ===========================================================================
-// MCP / JSON-RPC 2.0 Stdio Server (Newline + Content-Length Framing)
-// ===========================================================================
-
-/// Detected stdio wire framing for a JSON-RPC message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Framing {
     Newline,
     ContentLength,
 }
 
-/// Read one JSON-RPC message from `reader`, auto-detecting either newline-delimited JSON
-/// or `Content-Length` framing. Returns `Ok(None)` cleanly on EOF.
 pub fn read_rpc_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(Framing, String)>> {
     let mut line = String::new();
     loop {
@@ -1155,7 +1057,6 @@ pub fn read_rpc_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(Framing,
             return Ok(Some((Framing::Newline, trimmed.to_string())));
         }
 
-        // Otherwise parse `Content-Length` header block until empty line.
         let mut content_len: Option<usize> = parse_content_length_header(trimmed);
         loop {
             line.clear();
@@ -1244,7 +1145,6 @@ fn parse_content_length_header(line: &str) -> Option<usize> {
     }
 }
 
-/// Write one JSON-RPC response using `framing`.
 pub fn write_rpc_frame<W: Write>(
     writer: &mut W,
     framing: Framing,
@@ -1263,7 +1163,6 @@ pub fn write_rpc_frame<W: Write>(
     writer.flush()
 }
 
-/// Single-tool MCP / JSON-RPC 2.0 server exposing `lyse(command | commands)`.
 pub struct ShimServer {
     config: ShimConfig,
 }
@@ -1277,7 +1176,6 @@ impl ShimServer {
         &self.config
     }
 
-    /// Serve JSON-RPC 2.0 requests from `reader` and write responses to `writer` until EOF.
     pub fn serve_stdio<R: BufRead, W: Write>(
         &self,
         mut reader: R,
@@ -1291,7 +1189,6 @@ impl ShimServer {
         Ok(())
     }
 
-    /// Process one JSON-RPC message string. Returns `None` for notifications (no `id`).
     pub fn handle_raw_json(&self, raw: &str) -> Option<JsonValue> {
         let msg = match parse_json(raw) {
             Ok(v) => v,
@@ -1302,7 +1199,6 @@ impl ShimServer {
         self.handle_message(&msg)
     }
 
-    /// Process one parsed JSON-RPC 2.0 message object.
     pub fn handle_message(&self, msg: &JsonValue) -> Option<JsonValue> {
         if msg.as_object().is_none() {
             return Some(jsonrpc_error(JsonValue::Null, -32600, "Invalid Request"));
@@ -1337,8 +1233,6 @@ impl ShimServer {
         let params = msg.get("params");
 
         if is_notification {
-            // Notifications (such as `notifications/initialized`, `notifications/cancelled`)
-            // receive no JSON-RPC response.
             return None;
         }
         let req_id = id.unwrap_or(JsonValue::Null);
@@ -1470,9 +1364,6 @@ impl ShimServer {
             );
             return jsonrpc_error(id, -32602, &msg);
         }
-        // `null`, a blank `command` and an empty `commands` count as absent, so a client
-        // that fills both keys (the prompt names `command`, the schema also lists
-        // `commands`) still runs instead of failing on its first call.
         let command = match params.get("arguments").and_then(|a| a.get("command")) {
             None | Some(JsonValue::Null) => None,
             Some(v) => match v.as_str() {
@@ -1509,8 +1400,6 @@ impl ShimServer {
                 "Invalid params: 'commands' must be an array of 1..=8 strings",
             ),
             (Some(cmd), Some(mut batch)) => {
-                // Both given: `commands` already holding `command` means the same request
-                // twice, so run `commands` once; otherwise `command` runs first.
                 if !batch.iter().any(|c| c.trim() == cmd.trim()) {
                     batch.insert(0, cmd);
                 }
@@ -1545,11 +1434,6 @@ impl ShimServer {
         tool_call_response(id, &output)
     }
 
-    /// Validate every batch entry before running any of them, then run them in order.
-    ///
-    /// A single-entry batch whose verb is not read-only (`open`, `claim`, `check`, `run`,
-    /// `calc`) runs exactly like `command`: same allowlist, same runner, same output shape.
-    /// With 2+ entries, such verbs reject the whole batch so they never mix with others.
     fn call_batch(&self, id: JsonValue, commands: &[&str]) -> JsonValue {
         let mut argvs = Vec::with_capacity(commands.len());
         for (i, cmd) in commands.iter().enumerate() {
@@ -1601,12 +1485,6 @@ fn execute_or_internal_error(config: &ShimConfig, argv: &[String]) -> ExecOutput
     })
 }
 
-/// Run validated batch `argvs` sequentially and render them as `=== [i/N] <args> ===`
-/// sections. Returns the text and whether every entry failed.
-///
-/// Bounds: the combined text never exceeds `config.max_output_bytes` (each entry gets the
-/// unused remainder split evenly over the entries still to run, so short outputs donate
-/// their slack to later ones), and the whole batch shares one `config.timeout` wall clock.
 fn run_batch(config: &ShimConfig, argvs: &[Vec<String>]) -> (String, bool) {
     let cap = config.max_output_bytes.max(1);
     let deadline = Instant::now() + config.timeout;
@@ -1659,14 +1537,12 @@ fn run_batch(config: &ShimConfig, argvs: &[Vec<String>]) -> (String, bool) {
         "# batch: {total} command(s), {} ok, {failed} failed",
         total - failed
     ));
-    // Last-resort guard for caps too small to hold even the fixed per-entry overhead.
     if text.len() > cap {
         text.truncate(floor_char_boundary(&text, cap));
     }
     (text, failed == total)
 }
 
-/// `=== [i/N] <argv> ===\n` with control characters escaped and the argv bounded.
 fn batch_header(n: usize, total: usize, argv: &[String]) -> String {
     let mut args = String::new();
     for (k, arg) in argv.iter().enumerate() {
@@ -1699,8 +1575,6 @@ fn exit_line(code: i32) -> String {
     format!("# exit_code={code} ({exit_label})")
 }
 
-/// Render one invocation as stdout, stderr, notes and the `# exit_code=` line, cutting the
-/// stdout+stderr body to at most `body_budget` bytes (with a truncation note when cut).
 fn render_output(output: &ExecOutput, body_budget: usize) -> String {
     let mut body = String::new();
     for stream in [&output.stdout, &output.stderr] {
@@ -1739,9 +1613,6 @@ fn tool_call_response(id: JsonValue, output: &ExecOutput) -> JsonValue {
 }
 
 fn text_response(id: JsonValue, text: String, is_error: bool) -> JsonValue {
-    // Emit the output once in `content[0].text` and omit `structuredContent`:
-    // MCP clients that prefer `structuredContent` on non-error calls would otherwise
-    // hide `content[0].text` whenever status-only fields are placed there.
     let result = JsonValue::Object(vec![
         (
             "content".to_string(),
@@ -1755,7 +1626,6 @@ fn text_response(id: JsonValue, text: String, is_error: bool) -> JsonValue {
     jsonrpc_result(id, result)
 }
 
-/// `ExitCode::Miss` (3) means "queued; retry with --wait", not a failure.
 fn is_error_exit(code: i32) -> bool {
     code != ExitCode::Success.as_i32() && code != ExitCode::Miss.as_i32()
 }
@@ -1824,7 +1694,6 @@ mod tests {
     fn mcp_handshake_and_tools_list_exposes_exactly_one_lyse_tool() {
         let server = ShimServer::new(ShimConfig::default());
 
-        // Test newline-delimited JSON-RPC framing.
         let reqs = concat!(
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"0.1"}}}"#,
             "\n",
@@ -1842,7 +1711,6 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        // 3 responses (notifications/initialized produces no response).
         assert_eq!(lines.len(), 3, "got: {lines:?}");
 
         let init = parse_json(lines[0]).unwrap();
@@ -1877,8 +1745,6 @@ mod tests {
             tools[0].get("name").and_then(JsonValue::as_str),
             Some("lyse")
         );
-        // Exactly one of `command` / `commands` is required; the shim enforces that itself
-        // because top-level `oneOf` is not portable across MCP clients.
         let schema = tools[0].get("inputSchema").unwrap();
         assert_eq!(schema.get("required"), None);
         let props = schema.get("properties").unwrap();
@@ -2145,7 +2011,6 @@ mod tests {
             "--ws not-hex status",
             "status --",
             "claim --ws",
-            // New flags stay scoped to the verbs that parse them.
             "diff aaaa --t3",
             "diff aaaa --fn",
             "query paths --wait",
@@ -2177,16 +2042,13 @@ mod tests {
         let call = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"lyse","arguments":{"command":"view 0x401000 --c"}}}"#;
         let reply = server.handle_raw_json(call).unwrap();
         let res = reply.get("result").unwrap();
-        // Exit 3 (miss: queued, retry with --wait) is not an error.
         assert_eq!(res.get("isError").and_then(JsonValue::as_bool), Some(false));
-        // Output lives solely in `content[0].text` (no `structuredContent` duplication or shadowing).
         assert_eq!(res.get("structuredContent"), None);
         assert_eq!(
             content_text(&reply),
             "argc=3 args=view 0x401000 --c\n# exit_code=3 (miss)"
         );
 
-        // Verify output truncation cap works on noisy subprocesses.
         let noisy = TempScript::new(
             "noisy",
             "#!/bin/sh\nawk 'BEGIN { for (i=0; i<200; i++) printf \"AAAAAAAAAA\" }'\n",
@@ -2211,7 +2073,6 @@ mod tests {
         )));
         assert!(cap_text.ends_with("# exit_code=0 (success)"));
 
-        // Verify wall-clock timeout kills runaway subprocess and returns exit code 8 (Timeout).
         let slow = TempScript::new("slow", "#!/bin/sh\nexec sleep 5\n");
         let fast_timeout_server = ShimServer::new(ShimConfig {
             lyse_bin: slow.bin.clone(),
@@ -2231,7 +2092,6 @@ mod tests {
             ExitCode::Timeout.as_i32()
         )));
 
-        // Verify rejected tool call (shell injection) never spawns the binary and returns isError=true.
         let bad_call = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"lyse","arguments":{"command":"status; rm -rf /"}}}"#;
         let bad_reply = server.handle_raw_json(bad_call).unwrap();
         let bad_res = bad_reply.get("result").unwrap();
@@ -2244,7 +2104,6 @@ mod tests {
             ExitCode::UsageError.as_i32()
         )));
 
-        // Unknown tool name is rejected with JSON-RPC -32602.
         let wrong_tool = r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"bash","arguments":{"command":"status"}}}"#;
         let wrong_reply = server.handle_raw_json(wrong_tool).unwrap();
         assert_eq!(
@@ -2303,7 +2162,6 @@ mod tests {
         for cmd in valid {
             parse_lyse_command(cmd).unwrap_or_else(|e| panic!("{cmd}: {e}"));
         }
-        // Flags stay scoped to their verb.
         for bad in [
             "status --match x",
             "q --lines 1:2",
@@ -2386,7 +2244,6 @@ mod tests {
             parse_lyse_command("view 0x401000 --depth"),
             Err(ParseCommandError::MissingFlagValue("--depth".to_string()))
         );
-        // `--all`/`--rodata` take no value and `--depth` is view-only.
         assert_eq!(
             parse_lyse_command("view --all=1"),
             Err(ParseCommandError::DisallowedFlag("--all=1".to_string()))
@@ -2399,7 +2256,6 @@ mod tests {
             parse_lyse_command("view 0x401000 --depth 3 --c --rodata").unwrap(),
             vec!["view", "0x401000", "--depth", "3", "--c", "--rodata"]
         );
-        // `mem` width flags take no value and belong to `mem` only.
         assert_eq!(
             parse_lyse_command("mem 0x402100 1024 --u32=1"),
             Err(ParseCommandError::DisallowedFlag("--u32=1".to_string()))
@@ -2429,7 +2285,6 @@ mod tests {
             "TOOL_DESCRIPTION is {} bytes",
             TOOL_DESCRIPTION.len()
         );
-        // Keep headroom under the hard limit for future verbs.
         assert!(
             TOOL_DESCRIPTION.len() <= 820,
             "TOOL_DESCRIPTION is {} bytes",
@@ -2473,16 +2328,13 @@ mod tests {
                 "description lacks {needle}"
             );
         }
-        // Recommended order: dossier, then decompiled C, then assembly.
         let pos = |n: &str| TOOL_DESCRIPTION.find(n).unwrap();
         assert!(pos("dossier 0xVA") < pos("view 0xVA --c"));
         assert!(pos("view 0xVA --c") < pos("--asm"));
-        // The first `calc '...'` is the compilable tip `scripts/surface-check.py` runs.
         let tip = TOOL_DESCRIPTION.split_once("calc '").unwrap().1;
         assert!(tip.starts_with("void calc(){out_hex(p,n);out_u64(v);}'"));
         assert!(TOOL_DESCRIPTION.is_ascii());
         assert_eq!(DEFAULT_TIMEOUT, Duration::from_secs(180));
-        // The description lists exactly the allowed verbs.
         let listed = TOOL_DESCRIPTION
             .split_once('(')
             .and_then(|(_, rest)| rest.split_once(')'))
@@ -2501,7 +2353,6 @@ mod tests {
             parse_lyse_command("lyse --ws abcd calc 'void calc(void){out_u64(1+2);}'").unwrap(),
             vec!["--ws", "abcd", "calc", "void calc(void){out_u64(1+2);}"]
         );
-        // Multi-line sources with tabs, strings, escapes and operators, as for `claim impl`.
         let src = "#include <stdint.h>\nstatic const uint8_t k[] = {1, 2, 3};\n\
                    void calc(void) {\n\tuint64_t v = !0 ? (k[0] << 3) | 1 : ~0u;\n\
                    \tout_hex(k, sizeof k);\n\tout_u64(v * 2 % 7);\n\tputs(\"a\\n\");\n}\n";
@@ -2563,7 +2414,6 @@ mod tests {
 
     #[test]
     fn calc_accepts_multi_kib_inline_sources() {
-        // A realistic ~4-8 KiB C17 table-driven snippet, newline-separated.
         let mut src = String::from("#include <stdint.h>\nstatic const uint32_t t[] = {\n");
         let mut n = 0u32;
         while src.len() < 7 * 1024 {
@@ -2581,7 +2431,6 @@ mod tests {
         assert_eq!(argv.len(), 2);
         assert_eq!(argv[1], src);
 
-        // End to end over MCP: the source reaches `lyse` as one argv entry, byte for byte.
         let script = TempScript::new("calc-big", RECORDING_MOCK);
         let server = server_for(&script, 4096);
         let reply = call_args(
@@ -2605,12 +2454,10 @@ mod tests {
             src,
         ];
         assert_eq!(parse_lyse_command(&cmd).unwrap(), want);
-        // `--data=<spec>` follows the `--flag=value` convention of every value flag.
         assert_eq!(
             parse_lyse_command(&format!("lyse --ws abcd calc --data=0X402000:64 '{src}'")).unwrap(),
             vec!["--ws", "abcd", "calc", "--data=0X402000:64", src]
         );
-        // `--data` values are not positionals: the source may come before or after them.
         assert_eq!(
             parse_lyse_command(&format!("calc '{src}' --data 0x1:16:u64be")).unwrap(),
             vec!["calc", src, "--data", "0x1:16:u64be"]
@@ -2645,7 +2492,6 @@ mod tests {
             }
         }
 
-        // End to end over MCP: each spec reaches `lyse` as its own argv entry, byte for byte.
         let script = TempScript::new(
             "calc-data",
             "#!/bin/sh\nprintf '[%s]\\n' \"$@\" >> \"$(dirname \"$0\")/ran\"\n",
@@ -2655,7 +2501,6 @@ mod tests {
         assert_eq!(is_error(&reply), Some(false), "{reply:?}");
         let logged: String = want.iter().map(|a| format!("[{a}]\n")).collect();
         assert_eq!(ran_log(&script), logged);
-        // `calc` stays out of multi-entry batches, `--data` or not.
         let reply = call_batch_json(&server, &["status", "calc --data 0x1:16 'x'"]);
         assert_eq!(is_error(&reply), Some(true), "{reply:?}");
         assert_eq!(ran_log(&script), logged, "nothing else may run");
@@ -2663,7 +2508,6 @@ mod tests {
 
     #[test]
     fn data_specs_are_validated_strictly() {
-        // Compared by flag only: the expected-grammar text is checked once below.
         let bad_value = |flag: &str| ParseCommandError::InvalidFlagValue(flag.to_string(), "");
         let same_kind = |got: &ParseCommandError, want: &ParseCommandError| match (got, want) {
             (
@@ -2772,7 +2616,6 @@ mod tests {
             let got = parse_lyse_command(cmd).expect_err(cmd);
             assert!(same_kind(&got, &want), "{cmd}: got {got:?}, want {want:?}");
         }
-        // A clear usage error naming the grammar.
         let msg = parse_lyse_command("calc --data 0x1:16:f32 'x'")
             .unwrap_err()
             .to_string();
@@ -2952,7 +2795,6 @@ mod tests {
         })
     }
 
-    /// Mock that logs every invocation next to itself, so tests can prove nothing ran.
     const RECORDING_MOCK: &str =
         "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/ran\"\necho \"out:$*\"\n";
 
@@ -3000,11 +2842,9 @@ mod tests {
         }
         expected.push_str("# batch: 8 command(s), 8 ok, 0 failed");
         assert_eq!(text, expected);
-        // Sequential, in order, one process per entry.
         let ran: Vec<String> = ran_log(&script).lines().map(str::to_string).collect();
         assert_eq!(ran, want.map(|(_, args)| args.to_string()));
 
-        // A single-entry batch works too.
         let one = call_batch_json(&server, &["status"]);
         assert_eq!(is_error(&one), Some(false));
         assert!(content_text(&one).starts_with("=== [1/1] status ===\nout:status\n"));
@@ -3123,7 +2963,6 @@ mod tests {
             "dossier 0x401000\nsolve 0x401000 --summary\nsolve 0x401000 --in buf0:16 --ascii\n"
         );
 
-        // `eval` runs target code (emulated): never inside a 2+ entry batch.
         let reply = call_batch_json(&server, &["solve 0x401000", "eval 0x401000"]);
         assert_eq!(is_error(&reply), Some(true), "{reply:?}");
         let text = content_text(&reply);
@@ -3132,7 +2971,6 @@ mod tests {
             text.contains("(status|view|q|query|mem|diff|dossier|solve)"),
             "{text}"
         );
-        // Alone it runs, as `command` or as the only `commands` entry.
         let one = call_batch_json(&server, &["eval 0x401000 --probe"]);
         assert_eq!(is_error(&one), Some(false), "{one:?}");
         assert!(ran_log(&script).ends_with("eval 0x401000 --probe\n"));
@@ -3157,18 +2995,15 @@ mod tests {
             assert_eq!(text.matches(TRUNCATION_NOTE).count(), 3, "{text}");
             assert_eq!(text.matches("# exit_code=0 (success)\n").count(), 3);
             assert!(text.ends_with("# batch: 3 command(s), 3 ok, 0 failed"));
-            // Most of the cap goes to command output, not overhead.
             assert!(text.matches('A').count() > cap / 2, "cap {cap}: {text}");
         }
 
-        // Unused budget of a short entry carries over to the next one.
         let server = server_for(&small, 1024);
         let reply = call_batch_json(&server, &["status", "status"]);
         let text = content_text(&reply);
         assert!(!text.contains(TRUNCATION_NOTE), "{text}");
         assert!(text.len() <= 1024);
 
-        // A huge argument is shortened in the header and control characters are escaped.
         let long_sql = format!("q 'SELECT\n{}'", "x".repeat(4000));
         let reply = call_batch_json(&server, &[&long_sql]);
         let text = content_text(&reply);
@@ -3186,7 +3021,6 @@ mod tests {
         );
         let server = server_for(&script, 4096);
         let mixed = call_batch_json(&server, &["status", "view 0x1 --c", "dossier 0xdead"]);
-        // Some entries succeeded: the batch is not an error, failures are shown inline.
         assert_eq!(is_error(&mixed), Some(false));
         let text = content_text(&mixed);
         assert_eq!(
@@ -3203,7 +3037,6 @@ mod tests {
         assert!(text.contains("E_UNSUPPORTED: 0x1\n"));
         assert!(text.ends_with("# batch: 2 command(s), 0 ok, 2 failed"));
 
-        // A binary that cannot be spawned fails every entry.
         let missing = ShimServer::new(ShimConfig {
             lyse_bin: script.dir.join("does-not-exist"),
             timeout: Duration::from_secs(5),
@@ -3247,7 +3080,6 @@ mod tests {
         let server = server_for(&script, 4096);
         let s = |v: &str| JsonValue::String(v.to_string());
 
-        // Shape errors are JSON-RPC invalid params.
         let nine: Vec<&str> = vec!["status"; MAX_BATCH_COMMANDS + 1];
         for reply in [
             call_batch_json(&server, &[]),
@@ -3271,8 +3103,6 @@ mod tests {
             assert_eq!(rpc_error_code(&reply), Some(-32602), "{reply:?}");
         }
 
-        // Any mutating or code-executing verb anywhere in a 2+ entry batch rejects the
-        // whole batch, with a one-line hint to run that verb alone.
         for (batch, verb) in [
             (vec!["claim name 0x401000 foo", "status"], "claim"),
             (
@@ -3304,7 +3134,6 @@ mod tests {
             assert_eq!(exit, "# exit_code=2 (usage_error)", "{text}");
         }
 
-        // Shell injection or an invalid entry anywhere rejects the whole batch.
         for batch in [
             vec!["status", "status; id"],
             vec!["view $(id)", "status"],
@@ -3332,7 +3161,6 @@ mod tests {
             "no batch entry may run after a rejection"
         );
 
-        // Mutating verbs still work one at a time via `command`.
         let single = call_args(&server, vec![("command", s("claim name 0x401000 foo"))]);
         assert_eq!(is_error(&single), Some(false));
         assert_eq!(ran_log(&script), "claim name 0x401000 foo\n");
@@ -3362,7 +3190,6 @@ mod tests {
         ];
         let mut want_log = String::new();
         for (cmd, argv) in cases {
-            // Same output as `command`: no `=== [1/1] ===` batch framing.
             let batch = call_batch_json(&server, &[cmd]);
             let single = call_args(&server, vec![("command", s(cmd))]);
             assert_eq!(is_error(&batch), Some(false), "{cmd}: {batch:?}");
@@ -3375,7 +3202,6 @@ mod tests {
             assert_eq!(ran_log(&script), want_log, "{cmd}");
         }
 
-        // The single-command allowlist still applies to every flag and value.
         for (cmd, bad) in [
             ("open /tmp/x -c", "-c"),
             ("open /tmp/x --no-wait", "--no-wait"),
@@ -3406,7 +3232,6 @@ mod tests {
         }
         assert_eq!(ran_log(&script), want_log, "rejected entries never run");
 
-        // A single read-only entry keeps the batch framing.
         let one = call_batch_json(&server, &["status"]);
         assert!(content_text(&one).starts_with("=== [1/1] status ===\nout:status\n"));
     }
@@ -3427,7 +3252,6 @@ mod tests {
         };
         let single = |cmd: &str| format!("out:{cmd}\n# exit_code=0 (success)");
 
-        // An empty or null second key is ignored: the other one runs exactly as if alone.
         for cmds in [arr(&[]), JsonValue::Null] {
             let reply = both(s("status"), cmds);
             assert_eq!(is_error(&reply), Some(false), "{reply:?}");
@@ -3445,7 +3269,6 @@ mod tests {
         assert!(content_text(&reply).starts_with("=== [1/1] status ===\n"));
         assert_eq!(take_log(), "status\n");
 
-        // The same command in both keys runs once, as a plain `command`.
         for (cmd, cmds) in [("status", "status"), (" status ", "status\t")] {
             let reply = both(s(cmd), arr(&[cmds]));
             assert_eq!(content_text(&reply), single("status"), "{cmd:?}");
@@ -3458,14 +3281,12 @@ mod tests {
             assert_eq!(take_log(), format!("{claim}\n"));
         }
 
-        // `commands` already holding `command` runs `commands` once, in its order.
         for cmd in ["status", "view 0x401000 --c ", " view 0x401000 --c"] {
             let reply = both(s(cmd), arr(&batch));
             assert_eq!(reply, alone, "{cmd:?}");
             assert_eq!(take_log(), "status\nview 0x401000 --c\n");
         }
 
-        // A distinct `command` runs first, then `commands`.
         let reply = both(s("dossier 0x401000"), arr(&batch));
         assert_eq!(is_error(&reply), Some(false), "{reply:?}");
         let text = content_text(&reply);
@@ -3483,7 +3304,6 @@ mod tests {
         assert!(content_text(&reply).ends_with("# batch: 8 command(s), 8 ok, 0 failed"));
         assert_eq!(take_log().lines().count(), MAX_BATCH_COMMANDS);
 
-        // The merged list keeps every batch rule; nothing runs when it is rejected.
         let reply = both(s("status"), arr(&["view 0x401000"; MAX_BATCH_COMMANDS]));
         assert_eq!(rpc_error_code(&reply), Some(-32602), "{reply:?}");
         let msg = reply.get("error").and_then(|e| e.get("message")).unwrap();
@@ -3509,7 +3329,6 @@ mod tests {
         let reply = both(s("status"), arr(&["status; id", "view 0x1"]));
         assert!(content_text(&reply).starts_with("E_"), "{reply:?}");
 
-        // Wrong JSON types are invalid params even when the other key is usable.
         for (cmd, cmds) in [
             (JsonValue::int(1), arr(&["status"])),
             (arr(&["status"]), arr(&["status"])),
@@ -3521,7 +3340,6 @@ mod tests {
             ),
             (s("status"), JsonValue::Object(Vec::new())),
             (s(""), JsonValue::int(0)),
-            // Both keys empty or null is the same as passing neither.
             (s(""), arr(&[])),
             (JsonValue::Null, JsonValue::Null),
             (s("   "), JsonValue::Null),

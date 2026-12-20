@@ -1,13 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-apple` binary.
-//!
-//! `analyze` and `ipsw` write one closed JSON report to stdout. Wire mode
-//! (`--wire --sample <path>`) reads one `WorkerRequest` frame from stdin and
-//! writes one `WorkerResponse` frame to stdout. Stderr carries only fixed
-//! usage text and typed error codes; it never echoes an argument, a path, or
-//! target bytes (INV-RED-5).
-
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -20,7 +12,6 @@ use lyse_proto::wire::{
 use w_apple::out::JsonOut;
 use w_apple::{analyze, ipa, ipsw, read_target};
 
-/// Cap on one request frame; worker requests are small fixed records.
 const MAX_REQUEST_LEN: usize = 64 * 1024;
 
 const USAGE: &str = "\
@@ -102,9 +93,6 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cmd, &'static 
     }
 }
 
-/// Answer one request frame from `input` about the sample at `sample` with
-/// one response frame on `output`. Every failure about the request or the
-/// sample becomes a typed `WorkerResponse::Error`.
 fn wire<R: Read, W: Write>(sample: &Path, mut input: R, mut output: W) -> io::Result<()> {
     let resp = match read_frame::<_, WorkerRequest>(&mut input, MAX_REQUEST_LEN) {
         Err(_) => WorkerResponse::Error(TypedError::new(ErrorCode::InvalidRequest, 0)),
@@ -215,7 +203,6 @@ mod tests {
         }
     }
 
-    /// A sample file removed on drop.
     struct Sample(PathBuf);
 
     impl Sample {
@@ -292,8 +279,6 @@ mod tests {
         assert_eq!(in_process(&missing, &req), err(ErrorCode::NotFound, 1));
     }
 
-    /// The built `w-apple` binary next to this test executable (`cargo test`
-    /// builds it for the package's integration tests), else a fresh build.
     fn worker_bin() -> PathBuf {
         let exe = std::env::current_exe().unwrap();
         let dir = exe.parent().and_then(Path::parent).unwrap();

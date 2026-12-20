@@ -21,10 +21,8 @@ impl TempDir {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "lyse_wdotnet_{tag}_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("lyse_wdotnet_{tag}_{}_{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -83,10 +81,7 @@ struct SyntheticDotNetSpec<'a> {
     include_clr_dir: bool,
 }
 
-/// Build a valid PE32+ image with an ECMA-335 CLR header, BSJB metadata root,
-/// `#~`, `#Strings`, `#US`, `#GUID`, and `#Blob` streams.
 fn build_synthetic_dotnet_pe(spec: &SyntheticDotNetSpec<'_>) -> Vec<u8> {
-    // 1. Build #Strings heap
     let mut strings_heap = vec![0u8];
     let mut add_str = |s: &str| -> u16 {
         let off = strings_heap.len() as u16;
@@ -105,82 +100,70 @@ fn build_synthetic_dotnet_pe(spec: &SyntheticDotNetSpec<'_>) -> Vec<u8> {
         strings_heap.push(0);
     }
 
-    // 2. Build #US heap (UTF-16LE user strings)
     let mut us_heap = vec![0u8];
     for s in spec.user_strings {
         let utf16: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let total_len = (utf16.len() + 1) as u32;
         push_compressed_uint(&mut us_heap, total_len);
         us_heap.extend_from_slice(&utf16);
-        us_heap.push(0x01); // terminal byte
+        us_heap.push(0x01);
     }
     while !us_heap.len().is_multiple_of(4) {
         us_heap.push(0);
     }
 
-    // 3. Build #GUID heap (1 GUID)
     let guid_heap = [
-        0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
-        0xff, 0x01,
+        0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x01,
     ];
 
-    // 4. Build #Blob heap (1 method sig blob)
     let mut blob_heap = vec![0u8];
     let sig_blob_idx = blob_heap.len() as u16;
-    blob_heap.push(3); // length
-    blob_heap.extend_from_slice(&[0x00, 0x00, 0x01]); // DEFAULT, 0 args, VOID
+    blob_heap.push(3);
+    blob_heap.extend_from_slice(&[0x00, 0x00, 0x01]);
     while !blob_heap.len().is_multiple_of(4) {
         blob_heap.push(0);
     }
 
-    // 5. Build #~ compressed tables stream
-    // Valid tables: Module (0x00), TypeRef (0x01), TypeDef (0x02), MethodDef (0x06), MemberRef (0x0A)
     let valid_mask: u64 = (1 << 0x00) | (1 << 0x01) | (1 << 0x02) | (1 << 0x06) | (1 << 0x0A);
     let mut tables = Vec::new();
-    tables.extend_from_slice(&0u32.to_le_bytes()); // Reserved1
-    tables.push(2); // MajorVersion
-    tables.push(0); // MinorVersion
-    tables.push(0); // HeapSizes (all 2-byte indices)
-    tables.push(1); // Reserved2
+    tables.extend_from_slice(&0u32.to_le_bytes());
+    tables.push(2);
+    tables.push(0);
+    tables.push(0);
+    tables.push(1);
     tables.extend_from_slice(&valid_mask.to_le_bytes());
-    tables.extend_from_slice(&0u64.to_le_bytes()); // Sorted
-    // Row counts for each set bit in order: Module=1, TypeRef=1, TypeDef=1, MethodDef=1, MemberRef=1
+    tables.extend_from_slice(&0u64.to_le_bytes());
     for _ in 0..5 {
         tables.extend_from_slice(&1u32.to_le_bytes());
     }
-    // Module row (10 bytes): Generation(2) + Name(2) + Mvid(2) + EncId(2) + EncBaseId(2)
     tables.extend_from_slice(&0u16.to_le_bytes());
     tables.extend_from_slice(&mod_name_idx.to_le_bytes());
     tables.extend_from_slice(&1u16.to_le_bytes());
     tables.extend_from_slice(&0u16.to_le_bytes());
     tables.extend_from_slice(&0u16.to_le_bytes());
-    // TypeRef row (6 bytes): ResolutionScope(2) + TypeName(2) + TypeNamespace(2)
     tables.extend_from_slice(&0x0001u16.to_le_bytes());
     tables.extend_from_slice(&typeref_name_idx.to_le_bytes());
     tables.extend_from_slice(&typeref_ns_idx.to_le_bytes());
-    // TypeDef row (14 bytes): Flags(4) + TypeName(2) + TypeNamespace(2) + Extends(2) + FieldList(2) + MethodList(2)
     tables.extend_from_slice(&0x0010_0001u32.to_le_bytes());
     tables.extend_from_slice(&typedef_name_idx.to_le_bytes());
     tables.extend_from_slice(&typedef_ns_idx.to_le_bytes());
-    tables.extend_from_slice(&0x0005u16.to_le_bytes()); // TypeRef 1
+    tables.extend_from_slice(&0x0005u16.to_le_bytes());
     tables.extend_from_slice(&1u16.to_le_bytes());
     tables.extend_from_slice(&1u16.to_le_bytes());
-    // MethodDef row (14 bytes): RVA(4) + ImplFlags(2) + Flags(2) + Name(2) + Signature(2) + ParamList(2)
     tables.extend_from_slice(&0x2050u32.to_le_bytes());
     tables.extend_from_slice(&0u16.to_le_bytes());
     tables.extend_from_slice(&0x0096u16.to_le_bytes());
     tables.extend_from_slice(&method_name_idx.to_le_bytes());
     tables.extend_from_slice(&sig_blob_idx.to_le_bytes());
     tables.extend_from_slice(&1u16.to_le_bytes());
-    // MemberRef row (6 bytes): Class(2) + Name(2) + Signature(2)
-    tables.extend_from_slice(&0x0009u16.to_le_bytes()); // TypeRef 1
+    tables.extend_from_slice(&0x0009u16.to_le_bytes());
     tables.extend_from_slice(&memberref_name_idx.to_le_bytes());
     tables.extend_from_slice(&sig_blob_idx.to_le_bytes());
     while !tables.len().is_multiple_of(4) {
         tables.push(0);
     }
 
-    // 6. Build BSJB metadata root
     let mut ver_bytes = spec.meta_ver.as_bytes().to_vec();
     ver_bytes.push(0);
     while !ver_bytes.len().is_multiple_of(4) {
@@ -202,13 +185,13 @@ fn build_synthetic_dotnet_pe(spec: &SyntheticDotNetSpec<'_>) -> Vec<u8> {
     }
 
     let mut metadata = Vec::new();
-    metadata.extend_from_slice(&0x424a_5342u32.to_le_bytes()); // BSJB
-    metadata.extend_from_slice(&1u16.to_le_bytes()); // Major
-    metadata.extend_from_slice(&1u16.to_le_bytes()); // Minor
-    metadata.extend_from_slice(&0u32.to_le_bytes()); // Reserved
+    metadata.extend_from_slice(&0x424a_5342u32.to_le_bytes());
+    metadata.extend_from_slice(&1u16.to_le_bytes());
+    metadata.extend_from_slice(&1u16.to_le_bytes());
+    metadata.extend_from_slice(&0u32.to_le_bytes());
     metadata.extend_from_slice(&(ver_bytes.len() as u32).to_le_bytes());
     metadata.extend_from_slice(&ver_bytes);
-    metadata.extend_from_slice(&0u16.to_le_bytes()); // Flags
+    metadata.extend_from_slice(&0u16.to_le_bytes());
     metadata.extend_from_slice(&(streams.len() as u16).to_le_bytes());
 
     let mut data_off = hdr_len as u32;
@@ -224,59 +207,51 @@ fn build_synthetic_dotnet_pe(spec: &SyntheticDotNetSpec<'_>) -> Vec<u8> {
         metadata.extend_from_slice(payload);
     }
 
-    // 7. Build .text section containing IMAGE_COR20_HEADER at RVA 0x2000 + metadata at RVA 0x2080
     let text_rva: u32 = 0x2000;
     let text_raw_off: u32 = 0x200;
     let meta_rel: u32 = 0x80;
     let mut text = vec![0u8; meta_rel as usize];
-    // IMAGE_COR20_HEADER (72 bytes)
-    text[0..4].copy_from_slice(&72u32.to_le_bytes()); // cb
-    text[4..6].copy_from_slice(&2u16.to_le_bytes()); // MajorRuntimeVersion
-    text[6..8].copy_from_slice(&5u16.to_le_bytes()); // MinorRuntimeVersion
-    text[8..12].copy_from_slice(&(text_rva + meta_rel).to_le_bytes()); // MetaData RVA
-    text[12..16].copy_from_slice(&(metadata.len() as u32).to_le_bytes()); // MetaData Size
-    text[16..20].copy_from_slice(&0x0000_0001u32.to_le_bytes()); // COMIMAGE_FLAGS_ILONLY
-    text[20..24].copy_from_slice(&0x0600_0001u32.to_le_bytes()); // EntryPointToken
+    text[0..4].copy_from_slice(&72u32.to_le_bytes());
+    text[4..6].copy_from_slice(&2u16.to_le_bytes());
+    text[6..8].copy_from_slice(&5u16.to_le_bytes());
+    text[8..12].copy_from_slice(&(text_rva + meta_rel).to_le_bytes());
+    text[12..16].copy_from_slice(&(metadata.len() as u32).to_le_bytes());
+    text[16..20].copy_from_slice(&0x0000_0001u32.to_le_bytes());
+    text[20..24].copy_from_slice(&0x0600_0001u32.to_le_bytes());
     text.extend_from_slice(&metadata);
     while !text.len().is_multiple_of(0x200) {
         text.push(0);
     }
 
-    // 8. Build minimal PE32+ headers (512 bytes)
     let mut pe = vec![0u8; 0x200];
-    // DOS header
     pe[0..2].copy_from_slice(b"MZ");
-    pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes()); // e_lfanew = 0x80
-    // PE signature at 0x80
+    pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
     pe[0x80..0x84].copy_from_slice(b"PE\0\0");
-    // COFF File Header at 0x84 (20 bytes)
-    pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // Machine: AMD64
-    pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections = 1
-    pe[0x94..0x96].copy_from_slice(&0x00f0u16.to_le_bytes()); // SizeOfOptionalHeader = 240
-    pe[0x96..0x98].copy_from_slice(&0x0022u16.to_le_bytes()); // Characteristics
-    // Optional Header PE32+ at 0x98 (240 bytes: 112 fixed + 16*8 data dirs)
+    pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+    pe[0x94..0x96].copy_from_slice(&0x00f0u16.to_le_bytes());
+    pe[0x96..0x98].copy_from_slice(&0x0022u16.to_le_bytes());
     let opt = 0x98;
-    pe[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes()); // Magic: PE32+
-    pe[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
-    pe[opt + 36..opt + 40].copy_from_slice(&0x0200u32.to_le_bytes()); // FileAlignment
+    pe[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+    pe[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+    pe[opt + 36..opt + 40].copy_from_slice(&0x0200u32.to_le_bytes());
     let img_size = text_rva + ((text.len() as u32 + 0xfff) & !0xfff);
-    pe[opt + 56..opt + 60].copy_from_slice(&img_size.to_le_bytes()); // SizeOfImage
-    pe[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
-    pe[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // Subsystem: CUI
-    pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+    pe[opt + 56..opt + 60].copy_from_slice(&img_size.to_le_bytes());
+    pe[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
+    pe[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+    pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
     if spec.include_clr_dir {
         let clr_dir_off = opt + 112 + 14 * 8;
         pe[clr_dir_off..clr_dir_off + 4].copy_from_slice(&text_rva.to_le_bytes());
         pe[clr_dir_off + 4..clr_dir_off + 8].copy_from_slice(&72u32.to_le_bytes());
     }
-    // Section Header `.text` at 0x98 + 240 = 0x188 (40 bytes)
     let sec = opt + 240;
     pe[sec..sec + 5].copy_from_slice(b".text");
-    pe[sec + 8..sec + 12].copy_from_slice(&(text.len() as u32).to_le_bytes()); // VirtualSize
-    pe[sec + 12..sec + 16].copy_from_slice(&text_rva.to_le_bytes()); // VirtualAddress
-    pe[sec + 16..sec + 20].copy_from_slice(&(text.len() as u32).to_le_bytes()); // SizeOfRawData
-    pe[sec + 20..sec + 24].copy_from_slice(&text_raw_off.to_le_bytes()); // PointerToRawData
-    pe[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes()); // Characteristics
+    pe[sec + 8..sec + 12].copy_from_slice(&(text.len() as u32).to_le_bytes());
+    pe[sec + 12..sec + 16].copy_from_slice(&text_rva.to_le_bytes());
+    pe[sec + 16..sec + 20].copy_from_slice(&(text.len() as u32).to_le_bytes());
+    pe[sec + 20..sec + 24].copy_from_slice(&text_raw_off.to_le_bytes());
+    pe[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
 
     pe.extend_from_slice(&text);
     pe
@@ -308,7 +283,6 @@ fn parses_ecma335_cor20_bsjb_tables_and_user_strings() {
     assert_eq!(report.guids.len(), 1);
     assert_eq!(report.blob_count, 1);
 
-    // Verify UserStrings use HandleLoc::UserStr (`str@us:0x...#...`)
     for us in &report.user_strings {
         assert_eq!(us.handle.kind, HandleKind::Str);
         assert!(matches!(us.handle.loc, HandleLoc::UserStr(_)));
@@ -316,9 +290,15 @@ fn parses_ecma335_cor20_bsjb_tables_and_user_strings() {
         assert!(rendered.starts_with("str@us:0x"));
         assert!(is_valid_handle_str(&rendered));
     }
-    assert!(is_valid_handle_str(&report.type_defs[0].name_handle.to_string()));
-    assert!(is_valid_handle_str(&report.method_defs[0].name_handle.to_string()));
-    assert!(is_valid_handle_str(&report.member_refs[0].name_handle.to_string()));
+    assert!(is_valid_handle_str(
+        &report.type_defs[0].name_handle.to_string()
+    ));
+    assert!(is_valid_handle_str(
+        &report.method_defs[0].name_handle.to_string()
+    ));
+    assert!(is_valid_handle_str(
+        &report.member_refs[0].name_handle.to_string()
+    ));
 }
 
 #[test]
@@ -377,7 +357,9 @@ fn ilspycmd_adapter_handles_missing_binary_timeout_and_translation() {
     let mut slow_cfg = IlspyConfig::new(Some(slow));
     slow_cfg.timeout = Duration::from_millis(80);
     assert_eq!(
-        decompile_csharp_to_tokens(&slow_cfg, &sample).unwrap_err().code,
+        decompile_csharp_to_tokens(&slow_cfg, &sample)
+            .unwrap_err()
+            .code,
         ErrorCode::Timeout
     );
 }
@@ -410,10 +392,8 @@ fn inv_red_7_unique_marker_leak_test_dotnet() {
     assert_zero_leaks("closed report", closed.as_bytes());
     assert_zero_leaks("debug report", format!("{report:?}").as_bytes());
 
-    let toks = translate_csharp_to_tokens(
-        &format!("/* {m} */ string x = \"{m}\"; {m}_call();"),
-        512,
-    );
+    let toks =
+        translate_csharp_to_tokens(&format!("/* {m} */ string x = \"{m}\"; {m}_call();"), 512);
     assert!(!toks.is_empty());
     assert_zero_leaks("csharp tokens", format!("{toks:?}").as_bytes());
 }

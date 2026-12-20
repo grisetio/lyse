@@ -1,20 +1,9 @@
 #!/usr/bin/env bash
-# Eval arm "zword-cli": the agent gets only the zword CLI, through a wrapper in
-# $LYSE_EVAL_RUN_DIR/.arm-bin/zword that fixes the store to the run's own
-# (--store on every subcommand that takes it, --workers 1 where it exists),
-# sets ZWORD_STATE_DIR, and disables the live debugger and patch-write, as
-# zword-mcp does by default. setup runs `zword prepare --wait`, so the index
-# build is timed as setup_ms, not task time.
-# Usage: zword.sh setup|teardown. Contract: scripts/eval-arms/README.md.
 set -euo pipefail
 
 ARM='zword-cli'
-# shellcheck source-path=SCRIPTDIR source=lib/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
-# Subcommands that take --store and --workers, read from `zword <cmd> --help`
-# once per zword build and cached by its sha256. zword's CLI has no global
-# options, and only a few subcommands accept --workers (prepare does not).
 zword_flag_table() {
   local zword=$1 cache sha cmd help store workers
   cache=${LYSE_EVAL_CACHE_DIR:-$REPO/target/eval/cache}

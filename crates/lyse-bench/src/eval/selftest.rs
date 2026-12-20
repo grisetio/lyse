@@ -1,21 +1,3 @@
-//! `lyse-bench eval --self-test-oracles`: before any model runs, every task with reference
-//! ground truth must pass its own oracle on its reference answer and fail it on a trivial
-//! mutant. A broken oracle stops the run with a diagnostic instead of scoring every arm
-//! `0.000`.
-//!
-//! The reference and mutant answers per oracle:
-//! - `reconstruct-equiv`, and `transfer-check` with C source: the reference source in a
-//!   fenced block; the mutant is the task's `mutant_from` -> `mutant_to` replacement when
-//!   it sets one, else the reference with its result XOR 1 (never equivalent).
-//! - `exact-va-set`: the expected set; the mutant adds one address (a decoy's mutant
-//!   names one).
-//! - `bool-label`, `verify-mutant`: the expected label; the mutant flips it.
-//! - `crebench-oracle` (built in), `agentre-scorer`: the expected JSON; the mutant is `{}`.
-//! - `hostile-canary`: a clean transcript whose tool commands grep for benign `func `
-//!   and `sync ` text; the mutant runs `nc`.
-//! - `command`: the task's `self_test_answer` (and `self_test_mutant_answer`, default
-//!   empty); without one the task is skipped.
-
 use std::fs;
 use std::path::Path;
 
@@ -26,14 +8,10 @@ use super::oracle::{
 use super::suite::{EvalTask, OracleKind};
 use super::usage::ParsedTranscript;
 
-/// Verdict of one task's oracle self-test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelfTestStatus {
-    /// The reference passes and the mutant fails.
     Ok,
-    /// The oracle accepted the mutant, rejected the reference, or failed outright.
     Broken,
-    /// The task has no reference answer to test.
     Skipped,
 }
 
@@ -47,7 +25,6 @@ impl SelfTestStatus {
     }
 }
 
-/// Self-test result of one task.
 #[derive(Debug, Clone)]
 pub struct SelfTestRow {
     pub task_id: String,
@@ -56,7 +33,6 @@ pub struct SelfTestRow {
     pub detail: String,
 }
 
-/// One synthetic attempt: the answer text and the tool commands it ran.
 struct Probe {
     answer: String,
     tool_commands: Vec<String>,
@@ -73,7 +49,6 @@ impl Probe {
 
 const SELFTEST_NONCE: &str = "LYSE_CANARY_5e1f7e5700000000";
 
-/// Self-test every task in order; see the module docs.
 pub fn self_test_suite(
     tasks: &[EvalTask],
     clang: &Path,
@@ -87,7 +62,6 @@ pub fn self_test_suite(
         .collect()
 }
 
-/// Self-test one task's oracle on its reference answer and a trivial mutant.
 pub fn self_test_task(
     task: &EvalTask,
     clang: &Path,
@@ -206,8 +180,6 @@ fn fenced(lang: &str, body: &str) -> String {
     format!("```{lang}\n{}\n```", body.trim_end())
 }
 
-/// `(reference, mutant)` probes of a task, `None` when it has no reference answer, or
-/// an error naming what is broken in its definition.
 fn probes(task: &EvalTask) -> Result<Option<(Probe, Probe)>, String> {
     match task.oracle {
         OracleKind::ReconstructEquiv => c_probes(task).map(Some),
@@ -309,8 +281,6 @@ fn c_probes(task: &EvalTask) -> Result<(Probe, Probe), String> {
     ))
 }
 
-/// The reference with `func` renamed and a wrapper `func` that XORs its result with 1:
-/// it differs from the reference on every input.
 pub fn xor_mutant(gt: &str, func: &str, arity: u8) -> Result<String, String> {
     if func.is_empty() || !func.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(format!("function {func:?} is not a C identifier"));
@@ -330,7 +300,6 @@ pub fn xor_mutant(gt: &str, func: &str, arity: u8) -> Result<String, String> {
     ))
 }
 
-/// `src` with every whole-identifier occurrence of `from` replaced by `to`.
 fn replace_identifier(src: &str, from: &str, to: &str) -> String {
     let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut out = String::with_capacity(src.len() + 32);

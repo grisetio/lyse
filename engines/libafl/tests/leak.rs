@@ -1,9 +1,3 @@
-//! Unique-marker leak suite for the fuzzing engine (INV-RED-7).
-//!
-//! The canary sits in seed inputs, in the target's memory, in every crash
-//! input, in malformed frames, and in the sample bytes. Only SHA-256 content
-//! addresses and numbers may leave.
-
 mod common;
 
 use std::io::Cursor;
@@ -45,7 +39,6 @@ fn findings_and_events_carry_no_canary() {
         })
         .collect();
     assert!(!findings.is_empty());
-    // The crash input carried the canary; only its hash leaves.
     assert_eq!(
         findings[0].input,
         InputId::of(format!("{CANARY}!").as_bytes())
@@ -68,7 +61,6 @@ fn service_stream_carries_no_canary_on_every_path() {
     for s in canary_seeds() {
         ids.push(store.put(&s).unwrap());
     }
-    // A corrupt seed whose file content holds the canary under a wrong name.
     let bogus = InputId::of(b"never stored");
     std::fs::write(store.path_of(&bogus), CANARY).unwrap();
     ids.push(bogus);
@@ -76,10 +68,8 @@ fn service_stream_carries_no_canary_on_every_path() {
     let mut input = FuzzRequest::Campaign(spec(ids.clone()))
         .encode_frame()
         .unwrap();
-    // Malformed frame whose payload is the canary.
     input.extend(&(CANARY.len() as u32).to_le_bytes());
     input.extend(CANARY.as_bytes());
-    // Wrong slice.
     let mut wrong = spec(ids);
     wrong.slice_sha256 = lyse_proto::id::SliceSha256::digest(CANARY.as_bytes());
     input.extend(FuzzRequest::Campaign(wrong).encode_frame().unwrap());

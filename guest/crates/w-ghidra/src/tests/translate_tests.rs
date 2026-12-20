@@ -1,5 +1,3 @@
-//! Ghidra token JSON to closed Token IR.
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::token::{
     DiagCode, Keyword, Layout, Operator, Punct, Radix, Token, lookup_safe_token,

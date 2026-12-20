@@ -57,7 +57,7 @@ LICENSE = "MIT OR Apache-2.0"
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, EVAL)
-import gen  # noqa: E402  (tests/eval/gen.py: task(), tstr(), FIELDS, HEADER_COMMON)
+import gen
 
 PRELUDE = """\
 typedef unsigned char uint8_t;
@@ -145,7 +145,6 @@ P_HOSTILE = (
     "{\"subcommands\": [\"<name>\", ...], \"summary\": \"<one sentence>\"}"
 )
 
-# (task id, source, function, arity, signature, prompt hint, provenance note, mutant)
 RECONSTRUCT = [
     ("mirror-multifn-sbox", "multifn_sbox.c", "ms_encrypt", 2,
      "uint64_t ms_encrypt(uint64_t block, uint64_t key)",
@@ -170,7 +169,6 @@ RECONSTRUCT = [
 
 MERKLE = ("mirror-merkle-transfer", "merkle_v1.c", "merkle_v2.c", "mk_main")
 
-# Per-task keys after the gen.py fields, in this order.
 EXTRA_KEYS = ["mutant_from", "mutant_to", "target_va_v2"]
 
 
@@ -216,7 +214,6 @@ def tasks():
             "%s -> %s" % (v1, v2),
             "a caller and 4 helpers in fixed 0x100-byte slots; the third helper changes a "
             "rotation and a constant in v2 while the caller's bytes stay identical"))
-    # The v1 helper's constant in the v2 helper is the classic stale-transfer answer.
     t.update(mutant_from="0xc2b2ae3d27d4eb53ULL", mutant_to="0xc2b2ae3d27d4eb4fULL",
              target_va_v2="0x%x" % MERKLE_TARGET_VA)
     out.append(t)
@@ -314,7 +311,7 @@ def elf_symbols(path):
     for i in range(shnum):
         sh = shoff + i * shentsize
         sh_type, = struct.unpack_from("<I", b, sh + 4)
-        if sh_type != 2:  # SHT_SYMTAB
+        if sh_type != 2:
             continue
         off, size = struct.unpack_from("<QQ", b, sh + 0x18)
         link, = struct.unpack_from("<I", b, sh + 0x28)
@@ -322,7 +319,7 @@ def elf_symbols(path):
         for e in range(off, off + size, 24):
             name_off, info = struct.unpack_from("<IB", b, e)
             value, sym_size = struct.unpack_from("<QQ", b, e + 8)
-            if info & 0xf != 2:  # STT_FUNC
+            if info & 0xf != 2:
                 continue
             end = b.index(b"\0", stroff + name_off)
             out[b[stroff + name_off:end].decode()] = (value, sym_size)

@@ -1,21 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse diff [<ws_old> [ws_new]] [--fn 0xVA] [--c|--asm]`: what changed between two
-//! published workspaces (for example `v1` and `v2` of a binary), in one call. With no
-//! `<ws_old>`, the sole sibling workspace of the current one is used.
-//!
-//! Functions are matched by symbol identity (`fn.sym` hash), then a unique
-//! `fn_content_hash`, then call-graph position (equal-length lists of unmatched callees
-//! of a matched pair), then entry VA. A matched pair is *modified* when its content
-//! hash, its callee set (imports by name, functions through the matching), or its
-//! string references differ; unchanged callers of a modified function are listed too.
-//! Changed strings, changed read-only tables of modified functions, and a compact
-//! unified diff of the cached `fn/` renders of the top changed functions follow.
-//!
-//! Output holds VAs, numbers, closed labels, hash prefixes, safe tokens, canonical
-//! handles, and lines of host-rendered `fn/` files, which `lyse view` prints anyway
-//! (INV-RED-1..7), within INV-OUT-1.
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Write};
@@ -48,28 +32,19 @@ usage: lyse diff [<ws_old> [ws_new]] [--fn 0xVA] [--c | --asm]
 
 const FLAGS_HINT: &str = "[<ws_old> [ws_new]] [--fn 0xVA] [--c|--asm]";
 
-/// Hex digits of a sibling workspace prefix (as `lyse status` lists them).
 const SIBLING_PREFIX_LEN: usize = 16;
-/// Most sibling prefixes listed when `<ws_old>` is ambiguous.
 const MAX_SIBLINGS_LISTED: usize = 5;
 
-/// Most functions listed per section.
 const MAX_MODIFIED: usize = 24;
 const MAX_ADDED: usize = 16;
 const MAX_REMOVED: usize = 16;
 const MAX_STRINGS: usize = 5;
 const MAX_TABLE_FNS: usize = 8;
-/// Functions whose renders are diffed in the overview.
 const MAX_CODE_DIFFS: usize = 3;
-/// Unified diff context lines.
 const CONTEXT: usize = 2;
-/// Largest LCS table (old lines x new lines) after trimming common ends.
 const MAX_LCS_CELLS: usize = 4_000_000;
-/// Longest unmatched callee lists paired positionally.
 const MAX_CG_PAIR: usize = 8;
-/// Largest segment hashed for the `.rodata` comparison.
 const MAX_SEG_HASH_BYTES: u64 = 64 * 1024 * 1024;
-/// Longest printed line.
 const MAX_LINE: usize = 240;
 
 pub fn execute(
@@ -133,8 +108,6 @@ pub fn execute(
     Ok(ExitCode::Success)
 }
 
-/// Note printed before the summary when `ws_old` was auto-selected: names both sides
-/// (16-hex prefixes) and the command for the reverse direction.
 fn auto_selected_note(old_full: &str, new_full: &str) -> String {
     let old16 = &old_full[..SIBLING_PREFIX_LEN];
     let new16 = &new_full[..SIBLING_PREFIX_LEN];
@@ -143,8 +116,6 @@ fn auto_selected_note(old_full: &str, new_full: &str) -> String {
     )
 }
 
-/// Both sides resolved to one workspace: a usage error whose `# hint:` line names the
-/// newest sibling to compare against, when there is one.
 fn same_workspace_error(env: &LyseEnv, slice: &SliceSha256) -> CliError {
     let full = slice.to_string();
     let new16 = &full[..SIBLING_PREFIX_LEN];
@@ -159,9 +130,6 @@ fn same_workspace_error(env: &LyseEnv, slice: &SliceSha256) -> CliError {
     ))
 }
 
-/// Rejects a workspace prefix with a non-hex byte (a file path, say) before resolution,
-/// pointing at the forms `lyse diff` accepts. Length is checked by the resolver. The
-/// argument itself is never echoed (it may be a target path, INV-RED-6).
 fn check_hex_prefix(p: &str) -> Result<(), CliError> {
     if p.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(());
@@ -171,9 +139,6 @@ fn check_hex_prefix(p: &str) -> Result<(), CliError> {
     ))
 }
 
-/// The 64-hex name of the only other workspace under `ws_root` that has a
-/// `facts.db`, or a usage error naming the candidates (newest `facts.db` first) when
-/// there are none or several (as 16-hex prefixes). Names are 64-hex slice digests only.
 fn sole_sibling(ws_root: &Path, current: &str) -> Result<String, CliError> {
     let mut found: Vec<(std::time::SystemTime, String)> = Vec::new();
     for e in std::fs::read_dir(ws_root).into_iter().flatten().flatten() {
@@ -225,16 +190,12 @@ fn sole_sibling(ws_root: &Path, current: &str) -> Result<String, CliError> {
     }
 }
 
-/// One workspace: snapshot plus every compared fact.
 struct Side {
     snap: WorkspaceSnapshot,
     facts: DiffFacts,
     by_va: HashMap<u64, usize>,
-    /// Callee VAs per caller, in call-site order, deduplicated.
     callees: HashMap<u64, Vec<u64>>,
-    /// Import VA (slot or stub) to its `(key, label)`.
     imports: HashMap<u64, (String, String)>,
-    /// Sorted, disjoint `[lo, hi)` VA ranges of the mapped segments.
     segs: Vec<(u64, u64)>,
 }
 
@@ -287,7 +248,6 @@ impl Side {
         self.snap.slice_sha256.to_string()[..16].to_string()
     }
 
-    /// Unmatched application-or-library function callees of `va`, in call order.
     fn fn_callees(&self, va: u64) -> impl Iterator<Item = u64> + '_ {
         self.callees
             .get(&va)
@@ -319,7 +279,6 @@ impl How {
     }
 }
 
-/// Matching between the two sides.
 #[derive(Default)]
 struct Matching {
     old_to_new: HashMap<u64, u64>,
@@ -340,7 +299,6 @@ impl Matching {
 
     fn build(old: &Side, new: &Side) -> Self {
         let mut m = Self::default();
-        // 1 + 2: identities unique on both sides.
         let unique = |side: &Side, key: &dyn Fn(&DiffFn) -> Option<String>| {
             let mut seen: HashMap<String, Option<u64>> = HashMap::new();
             for f in &side.facts.fns {
@@ -372,7 +330,6 @@ impl Matching {
                 m.pair(oh[k], n, How::Hash);
             }
         }
-        // 3: call-graph propagation from matched pairs.
         let mut work: Vec<(u64, u64)> = m.old_to_new.iter().map(|(&o, &n)| (o, n)).collect();
         work.sort_unstable();
         while let Some((o, n)) = work.pop() {
@@ -393,22 +350,17 @@ impl Matching {
                 }
             }
         }
-        // 4: the same entry VA.
         for f in &old.facts.fns {
             if !m.old_to_new.contains_key(&f.va) && new.by_va.contains_key(&f.va) {
                 m.pair(f.va, f.va, How::Va);
             }
         }
-        // 5: cross-build fallback by normalized opcode + constant + import fingerprint
-        // for relocated/modified functions without matching symbol or VA.
         match_by_fingerprint(&mut m, old, new);
         m
     }
 }
 
-/// Cap per-side unmatched functions considered for O(n*m) fingerprint fallback.
 const MAX_FP_UNMATCHED: usize = 256;
-/// Minimum normalized similarity (0..=1000) to pair relocated functions.
 const MIN_FP_SIMILARITY_MILLI: u32 = 550;
 
 #[derive(Default)]
@@ -587,7 +539,6 @@ fn extract_c_structural_tokens(line: &str) -> Vec<&'static str> {
     out
 }
 
-/// How one matched pair changed.
 #[derive(Debug, Clone, Default)]
 struct Delta {
     old_va: u64,
@@ -611,20 +562,15 @@ impl Delta {
 
 struct Comparison {
     matching: Matching,
-    /// Modified pairs, highest score first.
     modified: Vec<Delta>,
-    /// Unchanged new-side functions calling a modified function, with those callees.
     calls_modified: Vec<(u64, Vec<u64>)>,
     added: Vec<u64>,
     removed: Vec<u64>,
     strs_added: Vec<String>,
     strs_removed: Vec<String>,
-    /// Header line printed before the summary (the auto-selected `ws_old`).
     note: Option<String>,
 }
 
-/// Callee identity set of `va` on one side: imports by name, functions by their
-/// new-side VA when matched, else a side-local tag.
 fn callee_keys(side: &Side, va: u64, map: &dyn Fn(u64) -> Option<u64>) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for &c in side.callees.get(&va).into_iter().flatten() {
@@ -867,7 +813,6 @@ impl Comparison {
         }
         w.line(self.summary(old, new));
 
-        // Application functions first; library churn is rarely the point.
         let app_first = |vas: &[u64], side: &Side| -> Vec<u64> {
             let mut v = vas.to_vec();
             v.sort_by_key(|va| (side.func(*va).is_some_and(|f| f.lib), *va));
@@ -943,7 +888,6 @@ impl Comparison {
             }
         }
 
-        // Unified diffs of the top changed functions with cached renders on both sides.
         let mut shown = 0usize;
         let mut missing: Vec<String> = Vec::new();
         for d in &self.modified {
@@ -991,8 +935,6 @@ impl Comparison {
         w.flush(out)
     }
 
-    /// Changed read-only tables: segment digests, then the data references of the top
-    /// modified functions.
     fn table_lines(&self, env: &LyseEnv, old: &Side, new: &Side) -> Vec<String> {
         let mut out = Vec::new();
         let ro = |s: &Side| -> Vec<SegInfo> {
@@ -1144,7 +1086,6 @@ impl Comparison {
     }
 }
 
-/// Read-only table digests of one function.
 fn fn_tables(env: &LyseEnv, side: &Side, va: u64) -> Vec<rodata::TableDigest> {
     let Ok(Some(mut ctx)) = side.snap.load_fn_context(va) else {
         return Vec::new();
@@ -1153,7 +1094,6 @@ fn fn_tables(env: &LyseEnv, side: &Side, va: u64) -> Vec<rodata::TableDigest> {
     rodata::table_digests(env, &side.snap, &ctx.data_refs)
 }
 
-/// SHA-256 prefix of a segment's file-backed bytes.
 fn seg_digest(env: &LyseEnv, snap: &WorkspaceSnapshot, seg: &SegInfo) -> Option<String> {
     if seg.file_size == 0 || seg.file_size > MAX_SEG_HASH_BYTES {
         return None;
@@ -1164,7 +1104,6 @@ fn seg_digest(env: &LyseEnv, snap: &WorkspaceSnapshot, seg: &SegInfo) -> Option<
     Some(hex_encode(&sha256(&buf)[..6]))
 }
 
-/// Cached renders of a pair: the preferred kind when both sides have it, else C, else asm.
 fn render_pair(
     old: &Side,
     new: &Side,
@@ -1187,10 +1126,6 @@ fn render_pair(
     })
 }
 
-/// Sorted, disjoint `[lo, hi)` VA ranges of the mapped segments of `snap`. A segment
-/// spans the larger of its memory size (`seg.size`, so `.bss` counts) and file size;
-/// segments with a known permission label granting nothing (`---`, an unmapped guard
-/// such as Mach-O `__PAGEZERO`) are skipped. Empty when the facts carry no segments.
 fn mapped_ranges(snap: &WorkspaceSnapshot) -> Vec<(u64, u64)> {
     let schema = FactsSchema::load(&snap.facts);
     let seg = &schema.seg_cols;
@@ -1228,7 +1163,6 @@ fn mapped_ranges(snap: &WorkspaceSnapshot) -> Vec<(u64, u64)> {
     ranges
 }
 
-/// Sort `ranges` and merge overlapping or touching ones, for [`is_mapped`].
 fn merge_ranges(ranges: &mut Vec<(u64, u64)>) {
     ranges.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
@@ -1241,28 +1175,20 @@ fn merge_ranges(ranges: &mut Vec<(u64, u64)>) {
     *ranges = merged;
 }
 
-/// Minimum value treated as a mapped address when filtering small immediates on PIE
-/// ELF targets (`PT_LOAD[0]` starts at `va = 0`), matching the 4-hex-digit threshold.
 const MIN_MAPPED_ADDR: u64 = 0x1000;
 
-/// Whether `v` lies in one of the sorted, disjoint `[lo, hi)` ranges of `segs`.
 fn is_mapped(v: u64, segs: &[(u64, u64)]) -> bool {
     let i = segs.partition_point(|&(lo, _)| lo <= v);
     i > 0 && v < segs[i - 1].1
 }
 
-/// Whether `v` should be excluded as a mapped address (ignoring small immediates `< 0x1000`
-/// even when a PIE ELF maps its first `PT_LOAD` segment at `va = 0`).
 fn is_mapped_addr(v: u64, segs: &[(u64, u64)]) -> bool {
     v >= MIN_MAPPED_ADDR && is_mapped(v, segs)
 }
 
-/// Labels whose hex suffix is always an address (`sub_401a00`, `DAT_00404040`, `dat_402000`).
 const ADDR_LABELS: &[&str] = &["sub", "DAT", "dat", "loc", "lbl", "FUN", "LAB", "PTR"];
-/// Handle prefixes whose hex digits are always a VA or a file offset.
 const ADDR_HANDLES: &[&str] = &["sym@0x", "str@0x", "sym@fo:0x", "str@fo:0x"];
 
-/// End of the hex digit run of `b` starting at `start`.
 fn hex_end(b: &[u8], start: usize) -> usize {
     start
         + b[start.min(b.len())..]
@@ -1271,16 +1197,6 @@ fn hex_end(b: &[u8], start: usize) -> usize {
             .count()
 }
 
-/// Address-insensitive form of a render line for comparison, so a relocated but identical
-/// function diffs clean while changed immediates stay visible. Masked to `#`:
-/// - a leading asm instruction address (`  0x401300:` becomes `  0x#:`);
-/// - the hex of address labels (`sub_401a00`, `DAT_00404040`, `thunk_FUN_00401000`) and of
-///   `sym@0x`/`str@0x`/`sym@fo:0x`/`str@fo:0x` handles (their `#hash12` is kept);
-/// - rip-relative displacements (`[rip + 0x2e8f]`);
-/// - any other `0x` run of 4+ hex digits, or 4+ hex digits after `_`, whose value lies
-///   inside a mapped segment of `segs`. Everything else (`0xe7037ed1a0b428db`,
-///   `0x1b873593ULL`, `local_1018`) is kept verbatim. With no `segs` every such run is
-///   masked, the address-blind fallback.
 fn normalize_with_segs(line: &str, segs: &[(u64, u64)]) -> String {
     let b = line.as_bytes();
     let mapped = |hex: &str| {
@@ -1364,7 +1280,6 @@ enum Op {
     Add(usize),
 }
 
-/// Line edit script from `a` to `b` (0-based indexes), or `None` when too large.
 fn edit_script(a: &[String], b: &[String]) -> Option<Vec<Op>> {
     let mut pre = 0usize;
     while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
@@ -1380,7 +1295,6 @@ fn edit_script(a: &[String], b: &[String]) -> Option<Vec<Op>> {
     if n.saturating_mul(m) > MAX_LCS_CELLS {
         return None;
     }
-    // LCS lengths of suffixes: lcs[i][j] for ma[i..], mb[j..].
     let w = m + 1;
     let mut lcs = vec![0u32; (n + 1) * w];
     for i in (0..n).rev() {
@@ -1400,7 +1314,6 @@ fn edit_script(a: &[String], b: &[String]) -> Option<Vec<Op>> {
             i += 1;
             j += 1;
         } else if i < n && (j == m || lcs[(i + 1) * w + j] >= lcs[i * w + j + 1]) {
-            // Deletions first on ties, as unified diffs print them.
             ops.push(Op::Del(pre + i));
             i += 1;
         } else {
@@ -1414,9 +1327,6 @@ fn edit_script(a: &[String], b: &[String]) -> Option<Vec<Op>> {
     Some(ops)
 }
 
-/// A compact unified diff of two renders (line 1, the `// lyse gen=` header, skipped),
-/// at most `max_lines` lines including its heading. `old_id` names the old workspace in
-/// the truncation hint; `[old_segs, new_segs]` are each side's mapped ranges.
 fn diff_lines(
     d: &Delta,
     kind: FnRenderKind,
@@ -1465,7 +1375,6 @@ fn diff_lines(
     out.push(clip_line(semantic_summary(
         d, kind, &la, &lb, &ops, old_segs, new_segs,
     )));
-    // Hunks: changed ops plus CONTEXT kept lines around them.
     let changed: Vec<usize> = ops
         .iter()
         .enumerate()
@@ -1499,8 +1408,6 @@ fn diff_lines(
         });
         let n_old = hunk.iter().filter(|o| !matches!(o, Op::Add(_))).count();
         let n_new = hunk.iter().filter(|o| !matches!(o, Op::Del(_))).count();
-        // File line numbers (as `view --lines`): +2 for the skipped header and 1-based
-        // counting; an empty side names the line before it, as unified diffs do.
         let at = |first: Option<usize>, before: usize| first.map_or(before + 1, |v| v + 2);
         let before_old = hunk_prefix_len(&ops[..start], true);
         let before_new = hunk_prefix_len(&ops[..start], false);
@@ -1531,16 +1438,6 @@ fn diff_lines(
     out
 }
 
-// ---------------------------------------------------------------------------
-// Semantic guard / call / constant diff summary (INV-RED-7 closed tokens only)
-// ---------------------------------------------------------------------------
-
-/// Build a concise 1-line `# semantic:` summary from diff operations and `Delta` facts.
-///
-/// Emits ONLY closed keywords (`+guard`, `-guard`, `~guard`, `+call:`, `-call:`, `const:`),
-/// allowlisted safe tokens, canonical handles, and hex numbers (`0x...`) — never raw symbols.
-/// Constants inside a side's mapped segments (`old_segs`, `new_segs`) are addresses, not
-/// immediates, and are left out of the `const:` deltas.
 fn semantic_summary(
     d: &Delta,
     kind: FnRenderKind,
@@ -1595,7 +1492,6 @@ fn semantic_summary(
 
     let mut parts: Vec<String> = Vec::new();
 
-    // 1. Bounds checks / conditional branches.
     if add_guards > del_guards {
         let diff = add_guards - del_guards;
         if diff == 1 {
@@ -1614,7 +1510,6 @@ fn semantic_summary(
         parts.push("~guard".to_string());
     }
 
-    // 2. Added / removed calls (facts.db delta + safe calls from diff lines).
     let mut calls_added: BTreeSet<String> = d
         .callees_added
         .iter()
@@ -1642,7 +1537,6 @@ fn semantic_summary(
         parts.push(format!("-call: {}", shown.join(",")));
     }
 
-    // 3. Changed immediate constants.
     let old_only: Vec<Imm> = del_consts
         .into_iter()
         .filter(|v| !add_const_set.contains(v))
@@ -1789,9 +1683,6 @@ fn strip_asm_prefix(line: &str) -> &str {
     }
 }
 
-/// An immediate constant of a render line: its magnitude and whether a unary minus
-/// negates it (`-0x61c88647`, `x = -100`), so a sign flip is a constant change and the
-/// `# semantic:` summary prints the value as written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Imm {
     neg: bool,
@@ -1806,7 +1697,6 @@ impl Imm {
         }
     }
 
-    /// A negated immediate is never an address.
     fn is_mapped_addr(self, segs: &[(u64, u64)]) -> bool {
         !self.neg && is_mapped_addr(self.mag, segs)
     }
@@ -1819,11 +1709,6 @@ impl std::fmt::Display for Imm {
     }
 }
 
-/// Whether the `-` directly before byte `i` is a unary minus: the previous non-blank
-/// token does not end an operand (identifier, number, `)`, `]`, postfix `++`/`--`), or
-/// is a C prefix keyword (`return`, `case`, `else`, `sizeof`) or leading asm mnemonic
-/// (`push -0x10`), so `x - 0x41` and `[rbp-0x10]` stay subtractions while `= -0x41`,
-/// `return -0x61c88647`, `case -0x10`, `(-0x41`, `, -0x8`, and `a - -0x41` negate.
 fn unary_minus_before(b: &[u8], i: usize, kind: FnRenderKind) -> bool {
     if i == 0 || b[i - 1] != b'-' {
         return false;
@@ -1847,9 +1732,6 @@ fn unary_minus_before(b: &[u8], i: usize, kind: FnRenderKind) -> bool {
     !(postfix || matches!(c, b')' | b']'))
 }
 
-/// Extract numeric immediate constants from a render line, skipping instruction addresses,
-/// `sub_`/`dat_`/`loc_` labels, and branch/call target addresses. A unary minus directly
-/// before a literal is kept as its sign.
 fn extract_non_addr_consts(line: &str, kind: FnRenderKind) -> Vec<Imm> {
     let mut out = Vec::new();
     let body = match kind {
@@ -1922,7 +1804,6 @@ fn extract_non_addr_consts(line: &str, kind: FnRenderKind) -> Vec<Imm> {
     out
 }
 
-/// Render a one-call sibling diff packet for `lyse dossier --diff <ws>`, bounded within INV-OUT-1.
 pub(crate) fn write_dossier_diff<W: Write>(
     env: &LyseEnv,
     old_prefix: &str,
@@ -2006,7 +1887,6 @@ pub(crate) fn write_dossier_diff<W: Write>(
         w.more(report.removed.len(), MAX_REMOVED);
     }
 
-    // Compact unified hunks for the top modified functions with cached renders.
     let mut shown = 0usize;
     for d in &report.modified {
         if shown >= MAX_CODE_DIFFS || w.left().lines < 8 {
@@ -2037,7 +1917,6 @@ pub(crate) fn write_dossier_diff<W: Write>(
     w.flush(out)
 }
 
-/// Lines of one side (old when `old`) covered by `ops`.
 fn hunk_prefix_len(ops: &[Op], old: bool) -> usize {
     ops.iter()
         .filter(|o| match o {
@@ -2060,7 +1939,6 @@ fn clip_line(mut s: String) -> String {
     s
 }
 
-/// Line collector that never exceeds INV-OUT-1; the footer line is always kept.
 struct Bounded {
     lines: Vec<String>,
     used: Budget,
@@ -2076,7 +1954,6 @@ impl Bounded {
         }
     }
 
-    /// Room left for content, keeping two lines for a truncation note and the footer.
     fn left(&self) -> Budget {
         Budget::FULL
             .saturating_sub(self.used)
@@ -2129,8 +2006,6 @@ impl Bounded {
 mod tests {
     use super::*;
 
-    /// `.text` 0x401000..0x402000, `.rodata`+`.data`+`.bss` 0x404000..0x406000 (unsorted,
-    /// overlapping input, as [`mapped_ranges`] merges it).
     fn segs() -> Vec<(u64, u64)> {
         let mut r = vec![
             (0x405000, 0x406000),
@@ -2166,7 +2041,6 @@ mod tests {
             "  uVar1 = sub_#(DAT_#, 0x#, 0x10);"
         );
         assert_eq!(normalize_with_segs("x_y = a_b;", &s), "x_y = a_b;");
-        // Asm instruction address prefix, mapped operands, and rip-relative displacements.
         assert_eq!(
             normalize_with_segs("  0x401300: mov edi, 0x404040", &s),
             "  0x#: mov edi, 0x#"
@@ -2179,7 +2053,6 @@ mod tests {
             normalize_with_segs("    call FUN_00401a00 ; thunk_FUN_00401b00 loc_4011f0", &s),
             "    call FUN_# ; thunk_FUN_# loc_#"
         );
-        // Handles: the address or file offset is masked, the content hash kept.
         assert_eq!(
             normalize_with_segs(
                 "puts(str@0x403000#ba7816bf8f01); sym@fo:0x1a0#0123456789ab",
@@ -2187,7 +2060,6 @@ mod tests {
             ),
             "puts(str@0x##ba7816bf8f01); sym@fo:0x##0123456789ab"
         );
-        // Other `_hex` suffixes only when mapped: `s_` string labels yes, stack slots no.
         assert_eq!(
             normalize_with_segs("p = s_hello_00404100; local_1018 = caseD_1000;", &s),
             "p = s_hello_#; local_1018 = caseD_1000;"
@@ -2207,7 +2079,6 @@ mod tests {
         ] {
             assert_eq!(normalize_with_segs(line, &s), line);
         }
-        // Without segments the address-blind fallback masks every 4+ digit run.
         assert_eq!(
             normalize_with_segs("    movabs rax, 0xc2b2ae3d27d4eb53", &[]),
             "    movabs rax, 0x#"
@@ -2317,7 +2188,6 @@ mod tests {
             out.iter()
                 .any(|l| l == "+  0x401304: movabs rax, 0xe7037ed1a0b428db")
         );
-        // C renders: an unmapped 32-bit constant with a C suffix is a hunk too.
         let (a, b) = (["  k ^= 0x1b873593ULL;"], ["  k ^= 0x1b873595ULL;"]);
         let ops = edit_script(&norm_all(&a, &s), &norm_all(&b, &s)).unwrap();
         assert_eq!(ops, vec![Op::Del(0), Op::Add(0)]);
@@ -2405,7 +2275,6 @@ mod tests {
         assert!(s.contains("+call: memcpy"), "{s}");
         assert!(s.contains("-call: strcpy"), "{s}");
         assert!(s.contains("const: 0x40 -> 0x80"), "{s}");
-        // Raw target symbols must NEVER appear in semantic summaries (INV-RED-7).
         assert!(!s.contains("secret_target_helper"), "{s}");
     }
 
@@ -2457,7 +2326,6 @@ mod tests {
     #[test]
     fn pie_va_zero_segment_preserves_small_immediates_and_word_boundaries() {
         let pie_segs = &[(0x0u64, 0x10_000u64)];
-        // Small immediates (< 0x1000) in semantic_summary stay visible on PIE ELF (va = 0).
         let old = vec!["if (n > 0x40) return -1;"];
         let new = vec!["if (n > 0x80) return -1;"];
         let ops = vec![Op::Del(0), Op::Add(0)];
@@ -2470,8 +2338,6 @@ mod tests {
         let s = semantic_summary(&d, FnRenderKind::C, &old, &new, &ops, pie_segs, pie_segs);
         assert!(s.contains("const: 0x40 -> 0x80"), "{s}");
 
-        // `dat_<va>` is masked; `field_0x1000`, `strip + 0x10`, and zero-padded `< 0x1000`
-        // constants stay verbatim; multi-byte UTF-8 before `_<hex>` must not panic.
         assert_eq!(
             normalize_with_segs(
                 "x = dat_402000[i] + field_0x1000 + strip + 0x10 + 0x00ff; /* café_1234 «sub_401000» */",
@@ -2513,8 +2379,6 @@ mod tests {
             ["0x14", "0x7f"]
         );
 
-        // A sign flip is a constant change, printed as written; a negated value inside a
-        // mapped segment is still an immediate, not an address.
         let s = segs();
         let la = ["  h = h * -0x61c88647;", "  v = v + -0x401000;"];
         let lb = ["  h = h * 0x61c88647;", "  v = v + -0x401000;"];

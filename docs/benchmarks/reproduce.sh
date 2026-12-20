@@ -1,44 +1,4 @@
 #!/usr/bin/env bash
-# Reproducible verification and benchmark runner for the lyse 4-Axis Scorecard.
-#
-# Pinned references (2026-12-07):
-#   lyse base commit : cc5df00650f49373d200725d43780843c7a5935b
-#   zword            : sai2fast/zword @ 28de3719f6673b11afad25a8e797c59bdc89a2a8
-#   kuna             : Noelo-Lab/kuna v1.1013 @ 2331e627edfe3a80e27e4bb3233ca55231ed50c8
-#   ghidra           : NationalSecurityAgency/ghidra 12.2 (20261016)
-#   rea-agents       : rea-agents@7.0.0 (274 tools, 412,683 wire bytes)
-#   AgentRE-Bench    : agentrebench/AgentRE-Bench @ c0f5fa5b5c1447ce2cc764b96365bc9fed0cbf01
-#   CREBench         : wangyu-ovo/CREBench @ 59d64c3bd7cac7256b909824afe64fbbf3f23311
-#   DecBench         : Noelo-Lab/decbench @ a8819ed4c3bf4245b781e9ebe413dd21624188fe
-#   BinaryAudit      : QuesmaOrg/BinaryAudit @ 175b7ec1a39b7ba1545ae008a9e93106348c3b4e
-#   tier3-private-v1 : manifest c69597f20908354e52e1333856dbf4fc6b56f81f81d42e763ef12fafec014d4b
-#                      binaries 9e9d8e78ab11c42c21b322e07ecb03807301e88db14c1abb4daa68b506dc7a5b
-#   holdout.lock     : eb6f845bf83d2dc49ed6700f81d09505b4b0ee90690d100be07be308196f9733
-#
-# Usage:
-#   docs/benchmarks/reproduce.sh <mode> [options]
-#
-# Modes:
-#   ci              Run all offline deterministic CI gates (just eval-build, eval-replay,
-#                   check, leak, forgery, corpus, perf) and verify holdout.lock.
-#   verify-receipts Validate JSON receipts and CSV integrity under docs/benchmarks/.
-#   phase1          Reproduce Phase 1 single-core engine benchmarks (zword vs kuna vs ghidra)
-#                   with scripts/zword-bench (see its README for ZWORD_BIN, KUNA_BIN, GHIDRA_DIR).
-#   dev             Run Tier 1 Dev live 6-arm sweep (driver: claude, codex, or both).
-#   public-holdout  Run Tier 2 Frozen Public Holdout live 6-arm sweep.
-#   private         Run Tier 3 Private Holdout live 6-arm sweep. Needs LYSE_EVAL_PRIVATE_DIR
-#                   (and optionally LYSE_EVAL_PRIVATE_SUITE); task ids stay private, so pass
-#                   any task filter after `--`.
-#   leaderboards    Export AgentRE-Bench, DecBench, and BinaryAudit packages from a run dir.
-#
-# Options (for live modes):
-#   --driver <claude|codex|both>   Model driver to run (default: both)
-#   --full                         Run all suite tasks instead of the published stratified slice
-#   --allow-dirty                  Pass --allow-dirty to lyse-bench (required on dirty trees)
-#   --out-root <DIR>               Output root directory (default: target/eval/repro)
-#   --run-dir <DIR>                Input run directory (for leaderboards mode)
-#   -- <lyse-bench args>           Pass the remaining arguments to lyse-bench eval
-#                                  (for example `-- --task <ID>`)
 
 set -euo pipefail
 
@@ -46,7 +6,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LYSE_REPO="${LYSE_REPO:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
 export LYSE_REPO
 
-# Default pinned evaluation parameters matching published receipts.
 SEEDS="${LYSE_EVAL_SEEDS:-3}"
 RNG_SEED="${LYSE_EVAL_RNG_SEED:-20261207}"
 MAX_TURNS="${LYSE_EVAL_MAX_TURNS:-10}"
@@ -65,7 +24,48 @@ RUN_DIR=""
 EXTRA_ARGS=()
 
 usage() {
-  sed -n '1,42p' "$0"
+  cat <<'EOF'
+Reproducible verification and benchmark runner for the lyse 4-Axis Scorecard.
+
+Pinned references (2026-12-07):
+  lyse base commit : cc5df00650f49373d200725d43780843c7a5935b
+  zword            : sai2fast/zword @ 28de3719f6673b11afad25a8e797c59bdc89a2a8
+  kuna             : Noelo-Lab/kuna v1.1013 @ 2331e627edfe3a80e27e4bb3233ca55231ed50c8
+  ghidra           : NationalSecurityAgency/ghidra 12.2 (20261016)
+  rea-agents       : rea-agents@7.0.0 (274 tools, 412,683 wire bytes)
+  AgentRE-Bench    : agentrebench/AgentRE-Bench @ c0f5fa5b5c1447ce2cc764b96365bc9fed0cbf01
+  CREBench         : wangyu-ovo/CREBench @ 59d64c3bd7cac7256b909824afe64fbbf3f23311
+  DecBench         : Noelo-Lab/decbench @ a8819ed4c3bf4245b781e9ebe413dd21624188fe
+  BinaryAudit      : QuesmaOrg/BinaryAudit @ 175b7ec1a39b7ba1545ae008a9e93106348c3b4e
+  tier3-private-v1 : manifest c69597f20908354e52e1333856dbf4fc6b56f81f81d42e763ef12fafec014d4b
+                     binaries 9e9d8e78ab11c42c21b322e07ecb03807301e88db14c1abb4daa68b506dc7a5b
+  holdout.lock     : eb6f845bf83d2dc49ed6700f81d09505b4b0ee90690d100be07be308196f9733
+
+Usage:
+  docs/benchmarks/reproduce.sh <mode> [options]
+
+Modes:
+  ci              Run all offline deterministic CI gates (just eval-build, eval-replay,
+                  check, leak, forgery, corpus, perf) and verify holdout.lock.
+  verify-receipts Validate JSON receipts and CSV integrity under docs/benchmarks/.
+  phase1          Reproduce Phase 1 single-core engine benchmarks (zword vs kuna vs ghidra)
+                  with scripts/zword-bench (see its README for ZWORD_BIN, KUNA_BIN, GHIDRA_DIR).
+  dev             Run Tier 1 Dev live 6-arm sweep (driver: claude, codex, or both).
+  public-holdout  Run Tier 2 Frozen Public Holdout live 6-arm sweep.
+  private         Run Tier 3 Private Holdout live 6-arm sweep. Needs LYSE_EVAL_PRIVATE_DIR
+                  (and optionally LYSE_EVAL_PRIVATE_SUITE); task ids stay private, so pass
+                  any task filter after `--`.
+  leaderboards    Export AgentRE-Bench, DecBench, and BinaryAudit packages from a run dir.
+
+Options (for live modes):
+  --driver <claude|codex|both>   Model driver to run (default: both)
+  --full                         Run all suite tasks instead of the published stratified slice
+  --allow-dirty                  Pass --allow-dirty to lyse-bench (required on dirty trees)
+  --out-root <DIR>               Output root directory (default: target/eval/repro)
+  --run-dir <DIR>                Input run directory (for leaderboards mode)
+  -- <lyse-bench args>           Pass the remaining arguments to lyse-bench eval
+                                 (for example `-- --task <ID>`)
+EOF
 }
 
 die() {
@@ -104,7 +104,7 @@ ensure_eval_env() {
   fi
   export LYSE_GHIDRA_MCP_BACKEND="${LYSE_GHIDRA_MCP_BACKEND:-rea}"
   if ! command -v ld.lld >/dev/null 2>&1; then
-    printf 'note: ld.lld not found on PATH; run inside `nix develop` to enable live w-verify scoring.\n' >&2
+    printf 'note: ld.lld not found on PATH; run inside nix develop to enable live w-verify scoring.\n' >&2
   fi
 }
 
@@ -185,7 +185,6 @@ if len(receipts) < 15:
     sys.exit(f"expected at least 15 JSON files in {root / 'receipts'}, found {len(receipts)}")
 if len(csvs) < 8:
     sys.exit(f"expected at least 8 CSV files in {root / 'csv'}, found {len(csvs)}")
-# Tier 3 is published only as suite-level aggregates and hashes: no per-attempt private rows.
 for p in csvs:
     if "private" in p.name:
         sys.exit(f"per-attempt private rows must not be published: {p}")
@@ -297,7 +296,6 @@ mode_private() {
   if [[ ! -f "$LYSE_EVAL_PRIVATE_SUITE" ]]; then
     die "private suite manifest not found: $LYSE_EVAL_PRIVATE_SUITE"
   fi
-  # Task ids are private, so this script names none. Pass filters after `--`.
   run_drivers private "$LYSE_EVAL_PRIVATE_SUITE" --private-dir "$LYSE_EVAL_PRIVATE_DIR" "$@"
 }
 

@@ -1,25 +1,3 @@
-//! Jump-table recovery by forward symbolic evaluation over a function's control-flow graph.
-//!
-//! The analysis runs a forward data-flow pass over the blocks found so far, from the function
-//! entry to a fixpoint, over a small value domain ([`Val`]):
-//!
-//! - `Lin`: `k + scale * v` for an opaque value `v`, or a constant. Every register starts as its
-//!   own opaque value; writes the domain cannot express produce opaque values named after the
-//!   instruction that makes them, and a block where predecessors disagree on a register gives it
-//!   an opaque value named after the block, so the pass converges.
-//! - `Entry`: `k + (ext(load(base + stride * v)) << shift)`, a table entry indexed by `v`.
-//!
-//! An unsigned compare followed by a conditional branch (`ja`/`jbe`/`b.hi`/`b.ls`/...) bounds the
-//! compared value on each outgoing edge, and so does a conditional jump (A32 `ldrls pc, ..`).
-//! Zero-extending byte and halfword sources and `and` masks bound the values they produce, and a
-//! byte or halfword table indexed by a bounded value bounds the value it loads (two-level tables).
-//! Where paths merge, a bound survives only when every path carries it (with the largest limit).
-//!
-//! The target of each unresolved indirect jump must then be an `Entry` (a table of absolute or
-//! relative entries) or a scaled `Lin` (a computed branch into a run of branch instructions, A32
-//! `add pc, pc, rN, lsl #2`). The result is a [`Plan`] that the caller enumerates and validates
-//! entry by entry.
-
 mod a32;
 mod a64;
 mod x86;
@@ -28,27 +6,17 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::{BasicBlock, DecodedInsn, FlowKind, Isa};
 
-/// Block visits per block before the data-flow pass stops (it normally converges in a few).
 const MAX_VISITS_PER_BLOCK: usize = 64;
-/// Largest table accepted from a bounds check.
 pub(crate) const MAX_BOUNDED_ENTRIES: u64 = 4096;
-/// Entries read from a table whose bounds check was not found.
 pub(crate) const MAX_SCANNED_ENTRIES: u64 = 512;
 
-/// The origin of an opaque value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Root {
-    /// Register `r` at function entry.
     Arg(u8),
-    /// The `slot`-th value the instruction at `va` produces without a closed form.
     Fresh { va: u64, slot: u16 },
-    /// Register `reg` at the start of the block at `va`, whose predecessors disagree on it.
     Join { va: u64, reg: u8 },
 }
 
-/// An opaque value: the low `bits` bits (8, 16, or 64) of `root`, zero-extended. Zero extensions
-/// of the same value (`and w8, w0, #0xff` and a later `and x8, x19, #0xff` of a copy) are the same
-/// variable, so a bounds check on one applies to the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Var {
     root: Root,
@@ -61,16 +29,12 @@ impl Var {
     }
 }
 
-/// A symbolic value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Val {
-    /// `k + scale * var`, or the constant `k` when `var` is `None`.
     Lin { k: u64, var: Option<(Var, u64)> },
-    /// A loaded table entry.
     Entry(Entry),
 }
 
-/// `k + (ext(load(base + stride * var, width)) << shift)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Entry {
     k: u64,
@@ -95,16 +59,11 @@ impl Val {
     }
 }
 
-/// An unsigned comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cond {
-    /// Unsigned greater than.
     Hi,
-    /// Unsigned greater than or equal.
     Hs,
-    /// Unsigned less than.
     Lo,
-    /// Unsigned less than or equal.
     Ls,
 }
 
@@ -118,7 +77,6 @@ impl Cond {
         }
     }
 
-    /// The relation with its operands swapped (`a > b` is `b < a`).
     fn mirror(self) -> Cond {
         match self {
             Cond::Hi => Cond::Lo,
@@ -128,7 +86,6 @@ impl Cond {
         }
     }
 
-    /// The unsigned relation of an Arm condition code (`HS`, `LO`, `HI`, `LS`).
     fn from_arm(cond: u32) -> Option<Cond> {
         match cond {
             0b0010 => Some(Cond::Hs),
@@ -140,46 +97,33 @@ impl Cond {
     }
 }
 
-/// `min <= k + var <= max` (unsigned).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Bound {
     var: Var,
     k: u64,
     min: u64,
     max: u64,
-    /// True when the code checks or clamps the value (a compare and branch, a conditional select,
-    /// a mask). False when the bound only follows from the width of the value (a byte load, a
-    /// zero extension): a table indexed by such a value can be shorter than the bound allows
-    /// (a Rust `match` on an enum discriminant has no bounds check).
     explicit: bool,
 }
 
 impl Bound {
-    /// Number of values in `min..=max`; `None` without an upper bound.
     fn count(&self) -> Option<u64> {
         (self.max != u64::MAX && self.min <= self.max).then(|| self.max - self.min + 1)
     }
 
-    /// Plan bias: index `i` of the range selects `var = i - bias` (the value `min + i`).
     fn bias(&self) -> u64 {
         self.k.wrapping_sub(self.min)
     }
 }
 
-/// Reads `width` little-endian bytes at an address of read-only memory.
 pub(crate) type ReadFn<'a> = &'a dyn Fn(u64, u8) -> Option<u64>;
-/// The code bytes at an address.
 pub(crate) type CodeFn<'a> = &'a dyn Fn(u64) -> Option<&'a [u8]>;
 
-/// Register file, flags, and bounds at one program point.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct State {
     regs: Vec<Val>,
-    /// Operands of the last compare (`cmp a, b`).
     flags: Option<(Val, Val)>,
-    /// Facts about opaque values, sorted.
     bounds: Vec<Bound>,
-    /// Return address pushed by a `call $+len` (x86 get-PC idiom).
     pushed: Option<u64>,
 }
 
@@ -198,8 +142,6 @@ impl State {
         }
     }
 
-    /// Everything known about `var` (with offset `k`, or the offset with the tightest range):
-    /// the intersection of its bounds, explicit when an explicit bound limits it from above.
     fn bound_of(&self, var: Var, k: Option<u64>) -> Option<Bound> {
         let width = (var.bits < 64).then(|| Bound {
             var,
@@ -235,7 +177,6 @@ impl State {
             .min_by_key(|b| (!b.explicit, b.max.saturating_sub(b.min), b.k))
     }
 
-    /// The unsigned range of `v` here and whether its upper end is explicit.
     fn range(&self, v: Val) -> Option<(u64, u64, bool)> {
         match v {
             Val::Lin { k, var: None } => Some((k, k, true)),
@@ -249,10 +190,7 @@ impl State {
         }
     }
 
-    /// Merge the state of another path into this one at the block starting at `block`.
     fn join(&self, other: &State, block: u64) -> State {
-        // A register that differs between the paths becomes a join value, bounded when both
-        // paths bound it (a bounds check whose fall-through block has another predecessor).
         let mut joined = Vec::new();
         let regs = self
             .regs
@@ -294,7 +232,6 @@ impl State {
                 })
             })
             .collect();
-        // Facts about the join values of the previous visit are replaced by the new ones.
         bounds.retain(|b| !joined.iter().any(|j| j.var == b.var));
         bounds.extend(joined);
         bounds.sort_unstable();
@@ -316,10 +253,8 @@ impl State {
     }
 }
 
-/// Evaluates instructions on a [`State`].
 struct Machine<'r> {
     st: State,
-    /// Address of the instruction being evaluated, and the number of opaque values it produced.
     site: u64,
     slot: u16,
     read: ReadFn<'r>,
@@ -337,7 +272,6 @@ impl<'r> Machine<'r> {
         }
     }
 
-    /// Start evaluating the instruction at `va`.
     fn at(&mut self, va: u64) {
         self.site = va;
         self.slot = 0;
@@ -349,7 +283,6 @@ impl<'r> Machine<'r> {
             slot: self.slot,
         });
         self.slot = self.slot.wrapping_add(1);
-        // A new dynamic instance of the value: facts about earlier instances no longer hold.
         self.st.bounds.retain(|b| b.var.root != var.root);
         Val::Lin {
             k: 0,
@@ -363,12 +296,10 @@ impl<'r> Machine<'r> {
         }
     }
 
-    /// A fresh value the code limits to `0..=max`.
     fn fresh_bounded(&mut self, max: u64) -> Val {
         self.fresh_with(max, true)
     }
 
-    /// A fresh value of a width whose largest value is `max`.
     fn fresh_width(&mut self, max: u64) -> Val {
         self.fresh_with(max, false)
     }
@@ -391,7 +322,6 @@ impl<'r> Machine<'r> {
         val
     }
 
-    /// A fresh value for the result of an unknown `width`-byte load.
     fn fresh_load(&mut self, width: u8, signed: bool) -> Val {
         match (width, signed) {
             (1, false) => self.fresh_width(0xFF),
@@ -464,8 +394,6 @@ impl<'r> Machine<'r> {
         }
     }
 
-    /// `a & m`. A mask of the low 8, 16, or 32 bits is a zero extension (the upper bits of a
-    /// narrow argument are undefined), not a bounds check.
     fn and_const(&mut self, a: Val, m: u64) -> Val {
         match a.as_const() {
             Some(c) => Val::konst(c & m),
@@ -474,11 +402,6 @@ impl<'r> Machine<'r> {
         }
     }
 
-    /// Zero-extend the low `bits` bits of `a`. Linear values with an offset or scale wrap
-    /// differently, so they become fresh values. The low 32 bits of a plain value stay the same
-    /// variable: compilers check a 32-bit index and then use the zero-extended 64-bit register
-    /// (`cmp w8, #N` then `ldr x9, [x10, x8, lsl #3]`), also after a 32-bit operation this
-    /// analysis does not model.
     fn zext(&mut self, a: Val, bits: u32) -> Val {
         if bits >= 64 {
             return a;
@@ -517,12 +440,10 @@ impl<'r> Machine<'r> {
         }
     }
 
-    /// Zero-extend the low 32 bits (a 32-bit register write on a 64-bit ISA).
     fn trunc32(&mut self, a: Val) -> Val {
         self.zext(a, 32)
     }
 
-    /// Extend the low `bits` bits of `a`, signed or unsigned, to the full width.
     fn extend(&mut self, a: Val, bits: u32, signed: bool) -> Val {
         if bits >= 64 {
             return a;
@@ -546,7 +467,6 @@ impl<'r> Machine<'r> {
                     a
                 }
             }
-            // A plain index value: the bounds check that follows limits it.
             Val::Lin {
                 k: 0,
                 var: Some((_, 1)),
@@ -556,11 +476,8 @@ impl<'r> Machine<'r> {
         }
     }
 
-    /// The value of `a` used as an index. A table entry becomes a fresh value bounded by the
-    /// largest entry when its own index is bounded (the first level of a two-level table).
     fn index(&mut self, a: Val) -> Val {
         let Val::Entry(e) = a else { return a };
-        // Only an explicit bound gives the length of the first-level table.
         if let Some(b) = self.bound(e.var).filter(|b| b.explicit)
             && let Some(count) = b.count().filter(|&n| n <= MAX_BOUNDED_ENTRIES)
         {
@@ -598,15 +515,12 @@ impl<'r> Machine<'r> {
         }
     }
 
-    /// Load `width` bytes at `addr`.
     fn load(&mut self, addr: Val, width: u8, signed: bool) -> Val {
         match addr {
             Val::Lin { k, var: None } => match (self.read)(k & self.mask, width) {
                 Some(raw) => Val::konst(ext(raw, width, signed) & self.mask),
                 None => self.fresh_load(width, signed),
             },
-            // A table read: the first entry lies in readable memory. Otherwise the address is a
-            // pointer plus an offset (a stack slot, a structure field) and the value is opaque.
             Val::Lin {
                 k,
                 var: Some((var, stride)),
@@ -639,8 +553,6 @@ impl<'r> Machine<'r> {
         self.st.flags = None;
     }
 
-    /// The range that the unsigned relation `cond` between the compared operands implies when it
-    /// `holds` (or not): the compared value and its smallest and largest values.
     fn implied(&self, cond: Cond, holds: bool) -> Option<(Val, u64, u64)> {
         let (a, b) = self.st.flags?;
         let rel = if holds { cond } else { cond.negate() };
@@ -659,7 +571,6 @@ impl<'r> Machine<'r> {
         Some((x, min, max))
     }
 
-    /// Record that the unsigned relation `cond` between the compared operands `holds` (or not).
     fn branch(&mut self, cond: Cond, holds: bool) {
         if let Some((
             Val::Lin {
@@ -680,8 +591,6 @@ impl<'r> Machine<'r> {
         }
     }
 
-    /// `cond ? a : b` after a compare: an index clamped to the table size by a conditional
-    /// select (`cmp x16, #N; csel x16, x16, xzr, ls`) is bounded.
     fn select(&mut self, cond: Cond, a: Val, b: Val) -> Val {
         if a == b {
             return a;
@@ -701,19 +610,16 @@ impl<'r> Machine<'r> {
         }
     }
 
-    /// The tightest bound on `var`, preferring explicit bounds.
     fn bound(&self, var: Var) -> Option<Bound> {
         self.st.bound_of(var, None)
     }
 
-    /// Turn the jump target value into a dispatch plan.
     fn plan(&self, target: Val, interwork: bool) -> Option<Plan> {
         match target {
             Val::Entry(e) if e.stride != 0 && e.stride <= 8 => {
                 let (bias, count, bounded) = match self.bound(e.var) {
                     Some(b) => match b.count() {
                         Some(n) if b.explicit && n <= MAX_BOUNDED_ENTRIES => (b.bias(), n, true),
-                        // A width bound or a lower bound only limits the scan.
                         n => (
                             b.bias(),
                             n.unwrap_or(u64::MAX).min(MAX_SCANNED_ENTRIES),
@@ -735,7 +641,6 @@ impl<'r> Machine<'r> {
                 k,
                 var: Some((var, scale)),
             } if (2..=8).contains(&scale) => {
-                // Computed branches into code are only followed under an explicit bounds check.
                 let b = self.bound(var).filter(|b| b.explicit)?;
                 let count = b.count().filter(|&n| n <= MAX_BOUNDED_ENTRIES)?;
                 Some(Plan {
@@ -772,23 +677,17 @@ enum PlanKind {
     Computed { k: u64, scale: u64 },
 }
 
-/// How to compute the case targets of a recovered dispatch.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Plan {
     kind: PlanKind,
-    /// Index `i` selects the opaque value `i - bias`.
     bias: u64,
-    /// Number of entries: exact under a bounds check, otherwise the most to scan.
     pub(crate) count: u64,
-    /// True when the code checks the index against the table size before the jump.
     pub(crate) bounded: bool,
-    /// True when the jump interworks (the low bit of the target selects the Thumb state).
     pub(crate) interwork: bool,
     mask: u64,
 }
 
 impl Plan {
-    /// Address of entry `i` (for a computed branch, of the `i`-th branch slot).
     pub(crate) fn slot(&self, i: u64) -> u64 {
         let v = i.wrapping_sub(self.bias);
         match self.kind {
@@ -797,7 +696,6 @@ impl Plan {
         }
     }
 
-    /// Bytes per entry.
     pub(crate) fn entry_size(&self) -> u8 {
         match self.kind {
             PlanKind::Table(e) => e.stride as u8,
@@ -805,12 +703,10 @@ impl Plan {
         }
     }
 
-    /// True when the dispatch reads its entries from memory.
     pub(crate) fn is_data(&self) -> bool {
         matches!(self.kind, PlanKind::Table(_))
     }
 
-    /// The raw target of case `i` (before interworking adjustment).
     pub(crate) fn target(&self, i: u64, read: ReadFn<'_>) -> Option<u64> {
         match self.kind {
             PlanKind::Table(e) => {
@@ -823,16 +719,11 @@ impl Plan {
     }
 }
 
-/// ISA semantics used by the data-flow pass.
 trait Lifter {
-    /// Number of general registers tracked.
     fn nregs(&self) -> usize;
 
-    /// Evaluate `insn`. For a conditional branch, `edge` tells whether the evaluated successor is
-    /// the branch target (`Some(true)`) or the next instruction (`Some(false)`).
     fn step(&mut self, m: &mut Machine<'_>, insn: &DecodedInsn, edge: Option<bool>);
 
-    /// The dispatch plan of the indirect jump `insn`.
     fn jump(&mut self, m: &mut Machine<'_>, insn: &DecodedInsn) -> Option<Plan>;
 }
 
@@ -844,9 +735,6 @@ fn lifter(isa: Isa, code: CodeFn<'_>) -> Box<dyn Lifter + '_> {
     }
 }
 
-/// Run the data-flow pass over `blocks` (the function's blocks with their successors) from the
-/// block at `entry`, and return the dispatch plan of every indirect jump in `jumps` that ends a
-/// reachable block and has one.
 pub(crate) fn evaluate(
     isa: Isa,
     blocks: &[BasicBlock],
@@ -939,8 +827,6 @@ pub(crate) fn evaluate(
     plans
 }
 
-/// Run `step` for `insn`; when the instruction is conditional (A32 condition, T32 `IT` block),
-/// every register it writes and the flags become unknown.
 fn step_maybe_conditional(
     m: &mut Machine<'_>,
     insn: &DecodedInsn,

@@ -20,7 +20,6 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORK_DIR = REPO_ROOT / ".work" / "zword-eval-vision"
-# External datasets ($LYSE_EVAL_EXT_DIR, the same variable the suites' `env:` binaries use).
 EXTERNAL_DIR = Path(
     os.environ.get("LYSE_EVAL_EXT_DIR") or str(WORK_DIR / "external-datasets")
 ).resolve()
@@ -34,7 +33,6 @@ DEFAULT_PRIVATE_DIR = Path(
 NIXPKGS_REV = "31ecbaca1bdefa45dffc409f0250bd8039ea0010"
 NIXPKGS_REF = f"github:NixOS/nixpkgs/{NIXPKGS_REV}"
 
-# Cutoff floor for Tier 3 Part A post-cutoff OSS commits (October 2026).
 POST_CUTOFF_FLOOR = "2026-10-01"
 
 
@@ -88,13 +86,11 @@ def resolve_toolchains() -> dict[str, str]:
     """Resolve pinned Nix and host toolchain binary paths once per run."""
     tools: dict[str, str] = {}
 
-    # 1. Host Apple / system tools
     for name in ("clang", "clang++", "swiftc", "codesign", "strip", "otool", "nm", "git", "curl", "make"):
         found = shutil.which(name)
         if found:
             tools[f"host_{name}"] = found
 
-    # 2. Pinned nixpkgs cross & analysis tools (no path:/... flake ref)
     nix_pkgs = [
         f"{NIXPKGS_REF}#zig",
         f"{NIXPKGS_REF}#go",
@@ -116,7 +112,6 @@ def resolve_toolchains() -> dict[str, str]:
             if v.strip():
                 tools[k.strip()] = v.strip()
 
-    # 3. Rustc / Cargo from flake devShell (`nix develop . --command ...`)
     rust_probe = run_cmd(
         [
             "nix",
@@ -149,9 +144,6 @@ def tool_version(binary: str, flag: str = "--version") -> str:
         return "unknown"
 
 
-# ---------------------------------------------------------------------------
-# Pure-Python Binary Format Inspectors (ELF, Mach-O, PE, APK, IPA)
-# ---------------------------------------------------------------------------
 
 ELF_MACHINES = {
     62: "x86_64",
@@ -195,7 +187,7 @@ def inspect_elf(path: Path) -> dict[str, Any]:
         if sh_name < len(shstr_data):
             end = shstr_data.find(b"\x00", sh_name)
             name = shstr_data[sh_name : end if end != -1 else len(shstr_data)].decode("latin1", errors="replace")
-        if sh_type == 2 or name == ".symtab":  # SHT_SYMTAB
+        if sh_type == 2 or name == ".symtab":
             has_symtab = True
         if name.startswith(".debug_"):
             has_debug = True
@@ -297,8 +289,6 @@ def inspect_macho_bytes(data: bytes, label: str = "<bytes>") -> dict[str, Any]:
             encryption_commands.append({"cmd": cmd, "cryptoff": cryptoff, "cryptsize": cryptsize, "cryptid": cryptid})
         off += cmdsize
 
-    # Parse nlist_64 table to accurately verify stripped status:
-    # zero N_STAB debug entries and zero defined non-header/non-redacted section symbols.
     defined_user_syms = 0
     debug_stab_syms = 0
     if symoff and nsyms and symoff + nsyms * 16 <= len(data) and stroff + strsize <= len(data):
@@ -310,12 +300,11 @@ def inspect_macho_bytes(data: bytes, label: str = "<bytes>") -> dict[str, Any]:
                 sname = strtab[n_strx : end if end != -1 else len(strtab)].decode("latin1", errors="replace")
             else:
                 sname = ""
-            if (n_type & 0xE0) != 0:  # N_STAB
-                # Ignore Apple cctools `strip` synthetic radar sentinel (N_OPT 0x3c 'radr://5614542')
+            if (n_type & 0xE0) != 0:
                 if not (n_type == 0x3C and sname == "radr://5614542"):
                     debug_stab_syms += 1
                 continue
-            if (n_type & 0x0E) == 0x0E:  # N_SECT (defined symbol)
+            if (n_type & 0x0E) == 0x0E:
                 if sname not in ("", "<redacted>", "__mh_execute_header"):
                     defined_user_syms += 1
 
@@ -369,7 +358,7 @@ def inspect_pe(path: Path) -> dict[str, Any]:
     opt_off = pe_off + 24
     opt_magic = struct.unpack_from("<H", data, opt_off)[0] if opt_off + 2 <= len(data) else 0
     image_base = 0
-    if opt_magic == 0x20B and opt_off + 32 <= len(data):  # PE32+
+    if opt_magic == 0x20B and opt_off + 32 <= len(data):
         image_base = struct.unpack_from("<Q", data, opt_off + 24)[0]
 
     sec_off = opt_off + opt_hdr_size
@@ -442,7 +431,6 @@ def extract_symbols_from_debug_binary(
                             "end_va_hex": f"0x{va:x}",
                             "sym_type": stype,
                         }
-        # Fill missing sizes (e.g. Go ELF binaries where nm omits sizes) using next text symbol
         ordered = sorted(symbols.items(), key=lambda kv: kv[1]["va"])
         elf_info = inspect_elf(path)
         text_end = 0
@@ -474,7 +462,6 @@ def extract_symbols_from_debug_binary(
         text_end = text_sec.get("addr", 0) + text_sec.get("size", 0)
         ordered_list.sort(key=lambda x: x[0])
         for i, (va, stype, name) in enumerate(ordered_list):
-            # Find next strictly greater VA
             next_va = text_end
             for j in range(i + 1, len(ordered_list)):
                 if ordered_list[j][0] > va:
@@ -617,7 +604,6 @@ def inspect_apk(path: Path) -> dict[str, Any]:
                 so_data = zf.read(name)
                 tmp_valid = len(so_data) >= 64 and so_data[:4] == b"\x7fELF"
                 e_type, e_machine = struct.unpack_from("<HH", so_data, 16) if tmp_valid else (0, 0)
-                # Quick strip check via section headers
                 e_shoff = struct.unpack_from("<Q", so_data, 40)[0] if tmp_valid else 0
                 e_shentsize, e_shnum, _ = struct.unpack_from("<HHH", so_data, 58) if tmp_valid else (0, 0, 0)
                 has_symtab = False

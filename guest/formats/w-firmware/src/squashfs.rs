@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust SquashFS v4.0 (`hsqs` little-endian / `sqsh` big-endian)
-//! superblock, metadata block, inode, directory, and file SHA-256 reader.
-
 use std::io::Read;
 
 use flate2::read::ZlibDecoder;
@@ -19,7 +16,6 @@ const MAGIC_HSQS: &[u8; 4] = b"hsqs";
 const MAGIC_SQSH: &[u8; 4] = b"sqsh";
 const METADATA_BLOCK_MAX_UNCOMPRESSED: usize = 8192;
 
-/// SquashFS compression algorithm ID from superblock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SquashFsCompression {
     Gzip,
@@ -57,7 +53,6 @@ impl SquashFsCompression {
     }
 }
 
-/// SquashFS member kind enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SquashFsEntryKind {
     Directory,
@@ -77,7 +72,6 @@ impl SquashFsEntryKind {
     }
 }
 
-/// Parsed SquashFS v4.0 96-byte superblock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SquashFsSuperblock {
     pub big_endian: bool,
@@ -98,7 +92,6 @@ pub struct SquashFsSuperblock {
     pub fragment_table_start: u64,
 }
 
-/// Redacted SquashFS member fact (path and symlink target are handles only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SquashFsMemberFact {
     pub kind: SquashFsEntryKind,
@@ -109,14 +102,12 @@ pub struct SquashFsMemberFact {
     pub sha256: [u8; 32],
 }
 
-/// Closed SquashFS analysis report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SquashFsReport {
     pub superblock: SquashFsSuperblock,
     pub members: Vec<SquashFsMemberFact>,
 }
 
-/// Returns true if `data` starts with `hsqs` or `sqsh`.
 pub fn is_squashfs_magic(data: &[u8]) -> bool {
     data.len() >= 4 && (&data[0..4] == MAGIC_HSQS || &data[0..4] == MAGIC_SQSH)
 }
@@ -209,7 +200,6 @@ fn decompress_block(
     }
 }
 
-/// Read a SquashFS metadata block at `file_off` and return `(decoded_bytes, next_file_off)`.
 fn read_metadata_block(
     data: &[u8],
     file_off: usize,
@@ -232,7 +222,6 @@ fn read_metadata_block(
     Ok((decoded, end))
 }
 
-/// Read `len` logical bytes from a SquashFS metadata table starting at `(table_base + block_off, inner_off)`.
 fn read_metadata_slice(
     data: &[u8],
     table_base: usize,
@@ -301,14 +290,29 @@ fn parse_inode(
     let table_base = usize::try_from(sb.inode_table_start)
         .map_err(|_| TypedError::new(ErrorCode::ValidationFailed, 915))?;
 
-    let common = read_metadata_slice(data, table_base, block_off, inner_off, 16, endian, sb.compression)?;
+    let common = read_metadata_slice(
+        data,
+        table_base,
+        block_off,
+        inner_off,
+        16,
+        endian,
+        sb.compression,
+    )?;
     let inode_type = endian.u16(&common, 0).unwrap_or(0);
     let inode_number = endian.u32(&common, 12).unwrap_or(0);
 
     match inode_type {
         1 => {
-            // Basic Directory (32 bytes total)
-            let raw = read_metadata_slice(data, table_base, block_off, inner_off, 32, endian, sb.compression)?;
+            let raw = read_metadata_slice(
+                data,
+                table_base,
+                block_off,
+                inner_off,
+                32,
+                endian,
+                sb.compression,
+            )?;
             Ok(ParsedInode::Dir {
                 inode_number,
                 dir_block_start: endian.u32(&raw, 16).unwrap_or(0),
@@ -317,8 +321,15 @@ fn parse_inode(
             })
         }
         8 => {
-            // Extended Directory (40 bytes fixed header)
-            let raw = read_metadata_slice(data, table_base, block_off, inner_off, 40, endian, sb.compression)?;
+            let raw = read_metadata_slice(
+                data,
+                table_base,
+                block_off,
+                inner_off,
+                40,
+                endian,
+                sb.compression,
+            )?;
             Ok(ParsedInode::Dir {
                 inode_number,
                 file_size: endian.u32(&raw, 20).unwrap_or(0),
@@ -327,8 +338,15 @@ fn parse_inode(
             })
         }
         2 => {
-            // Basic File (32 bytes + block_sizes[n])
-            let hdr = read_metadata_slice(data, table_base, block_off, inner_off, 32, endian, sb.compression)?;
+            let hdr = read_metadata_slice(
+                data,
+                table_base,
+                block_off,
+                inner_off,
+                32,
+                endian,
+                sb.compression,
+            )?;
             let blocks_start = u64::from(endian.u32(&hdr, 16).unwrap_or(0));
             let frag_idx = endian.u32(&hdr, 20).unwrap_or(u32::MAX);
             let file_size = u64::from(endian.u32(&hdr, 28).unwrap_or(0));
@@ -362,8 +380,15 @@ fn parse_inode(
             })
         }
         9 => {
-            // Extended File (56 bytes + block_sizes[n])
-            let hdr = read_metadata_slice(data, table_base, block_off, inner_off, 56, endian, sb.compression)?;
+            let hdr = read_metadata_slice(
+                data,
+                table_base,
+                block_off,
+                inner_off,
+                56,
+                endian,
+                sb.compression,
+            )?;
             let blocks_start = endian.u64(&hdr, 16).unwrap_or(0);
             let file_size = endian.u64(&hdr, 24).unwrap_or(0);
             let frag_idx = endian.u32(&hdr, 44).unwrap_or(u32::MAX);
@@ -397,8 +422,15 @@ fn parse_inode(
             })
         }
         3 => {
-            // Basic Symlink (24 bytes + target_size)
-            let hdr = read_metadata_slice(data, table_base, block_off, inner_off, 24, endian, sb.compression)?;
+            let hdr = read_metadata_slice(
+                data,
+                table_base,
+                block_off,
+                inner_off,
+                24,
+                endian,
+                sb.compression,
+            )?;
             let target_size = endian.u32(&hdr, 20).unwrap_or(0) as usize;
             if target_size > 4096 {
                 return Err(TypedError::new(ErrorCode::SizeLimitExceeded, 917));
@@ -438,7 +470,6 @@ fn hash_file_blocks(
         let is_uncomp = (raw_sz & (1 << 24)) != 0;
         let comp_len = (raw_sz & 0x00ff_ffff) as usize;
         if comp_len == 0 {
-            // Sparse zero block
             let zero_len = remaining.min(sb.block_size as usize);
             *total_bytes = total_bytes.saturating_add(zero_len);
             if *total_bytes > limits.max_total_bytes {
@@ -467,8 +498,6 @@ fn hash_file_blocks(
     Ok(hasher.finalize())
 }
 
-/// Parse a SquashFS v4.0 image with strict quotas, path-traversal prevention,
-/// SHA-256 member hashes, and handle-only member paths.
 pub fn parse_squashfs(data: &[u8], limits: &FirmwareLimits) -> Result<SquashFsReport, TypedError> {
     if data.len() < 96 || !is_squashfs_magic(data) {
         return Err(TypedError::new(ErrorCode::ValidationFailed, 900));
@@ -498,7 +527,8 @@ pub fn parse_squashfs(data: &[u8], limits: &FirmwareLimits) -> Result<SquashFsRe
     if sb.version_major != 4 || sb.block_size == 0 || sb.block_size > (1 << 20) {
         return Err(TypedError::new(ErrorCode::ValidationFailed, 902));
     }
-    if sb.inode_table_start as usize >= data.len() || sb.directory_table_start as usize >= data.len()
+    if sb.inode_table_start as usize >= data.len()
+        || sb.directory_table_start as usize >= data.len()
     {
         return Err(TypedError::new(ErrorCode::ValidationFailed, 903));
     }
@@ -551,7 +581,6 @@ fn walk_directory(
     if depth > limits.max_depth {
         return Err(TypedError::new(ErrorCode::SizeLimitExceeded, 920));
     }
-    // SquashFS directory file_size includes 3 bytes for `.` / `..` virtual accounting.
     let byte_len = file_size.saturating_sub(3) as usize;
     if byte_len == 0 {
         return Ok(());

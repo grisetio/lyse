@@ -1,19 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse run [--bp 0xVA]... [--entry] [--mem 0xVA:LEN]... [--regs N] [--max-stops N]
-//! [--timeout-ms N] [--backend auto|firecracker|lume|cold-linux|vphone|ios-device|android-emu|android-device] [--wait]`
-//! (§3.1, §3.8, §5.7, §8.2 T4, INV-3-1, INV-OUT-1, INV-OUT-3).
-//!
-//! `lyse run` first reads the published capability matrix (`pub/caps.tsv`). When no
-//! `run` cell of this host is usable, no Zone 3 backend is provisioned: the command
-//! exits 4 without contacting `lysed`, which keeps it under G-READ (§3.9). Otherwise it
-//! sends one closed `RunTrace` request. `lysed` runs the scripted trace to completion
-//! in a disposable Zone 3 VM, so `--wait` is implied and accepted for symmetry.
-//!
-//! The output holds only closed values: enums, numbers, register names from the host
-//! table, memory as hex, and target stdout/stderr as blob handles. Zone 3 evidence
-//! supports a claim up to `Evidenced` only (INV-3-1).
-
 use std::io::{self, Write};
 
 use lexopt::prelude::*;
@@ -35,13 +21,11 @@ use crate::output::BoundedSpillWriter;
 
 const USAGE: &str = "E_INVALID_REQUEST: usage: lyse run [--bp 0xVA]... [--entry] [--mem 0xVA:LEN]... [--regs N] [--max-stops N] [--timeout-ms N] [--backend auto|firecracker|lume|cold-linux|vphone|ios-device|android-emu|android-device] [--wait]";
 
-/// Parsed `lyse run` arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunArgs {
     pub backend: TraceBackendKind,
     pub script: TraceScript,
     pub wait: bool,
-    /// `--help` was given; nothing else is validated.
     pub help: bool,
 }
 
@@ -49,8 +33,6 @@ pub fn execute(
     parser: &mut lexopt::Parser,
     ws_flag: &mut Option<String>,
 ) -> Result<ExitCode, CliError> {
-    // Parse everything first so `--ws` is honored, but report `unsupported` before a
-    // usage error: an unprovisioned host never runs a trace (INV-OUT-3).
     let parsed = parse_args(parser, ws_flag);
     if matches!(parsed, Ok(RunArgs { help: true, .. })) {
         return crate::cmds::print_verb_help(USAGE.trim_start_matches("E_INVALID_REQUEST: "));
@@ -108,7 +90,6 @@ fn parse_u32_flag(s: &str, flag: &str) -> Result<u32, CliError> {
     u32::try_from(v).map_err(|_| CliError::usage(format!("E_INVALID_REQUEST: {flag} out of range")))
 }
 
-/// Parse `lyse run` flags into a validated closed [`TraceScript`].
 pub fn parse_args(
     parser: &mut lexopt::Parser,
     ws_flag: &mut Option<String>,
@@ -181,7 +162,6 @@ pub fn parse_args(
         }
     }
     if script.breakpoints.is_empty() {
-        // A script with no breakpoint records the entry stop.
         script.stop_on_entry = true;
     }
     script.validate().map_err(|_| {
@@ -197,7 +177,6 @@ pub fn parse_args(
     })
 }
 
-/// `true` when the published capability matrix has a usable `run` cell for this host.
 pub fn zone3_provisioned(env: &LyseEnv) -> bool {
     let Some(host) = current_host_os_isa() else {
         return false;
@@ -213,7 +192,6 @@ pub fn zone3_provisioned(env: &LyseEnv) -> bool {
     })
 }
 
-/// §3.8 exit code for a completed trace.
 pub fn exit_for_end(end: TraceEndReason) -> ExitCode {
     match end {
         TraceEndReason::Exited | TraceEndReason::Terminated | TraceEndReason::MaxStops => {
@@ -224,8 +202,6 @@ pub fn exit_for_end(end: TraceEndReason) -> ExitCode {
     }
 }
 
-/// Render the closed summary. Every value comes from an enum, a number, the host register
-/// table, hex, or a blob hash.
 pub fn render_trace(resp: &Zone3TraceResponse, w: &mut BoundedSpillWriter) -> Result<(), CliError> {
     let s: &TraceSummary = &resp.summary;
     let exit = s
@@ -499,7 +475,6 @@ mod tests {
         ));
         assert!(text.contains("  regs rax=0x2a\n"));
         assert!(text.contains("  mem 0x601000 len=2 hex=dead\n"));
-        // INV-OUT-1: at most 200 printed lines plus the spill notice.
         assert!(
             text.lines().count() <= 201,
             "{} lines",
@@ -508,7 +483,6 @@ mod tests {
         assert!(text.len() <= 32 * 1024 + 512);
         std::fs::remove_dir_all(&dir).unwrap();
 
-        // The blob line uses the canonical handle and hash only.
         let mut w = BoundedSpillWriter::new(PathBuf::from("/nonexistent"), "run");
         let mut small = resp.clone();
         small.summary.stops.clear();

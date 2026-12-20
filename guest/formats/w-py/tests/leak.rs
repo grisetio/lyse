@@ -1,16 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Unique-marker leak suite for `w-py` (INV-RED-7, INV-RED-5).
-//!
-//! A fresh marker `LYSE_MK_<random>` goes into every target-controlled
-//! channel: code object names, qualnames, file names, `co_names`, local
-//! names, constant strings and bytes (UTF-8 and UTF-16), line tables;
-//! PyInstaller entry names, library names, runtime options, member data, PYZ
-//! names and members; malformed and truncated inputs; target file names and
-//! arguments; and the stdout and stderr of a hostile `pycdc` mock. The built
-//! binary runs on each, and its stdout and stderr are searched for the marker
-//! and both halves of it in UTF-8, UTF-16LE, and UTF-16BE.
-
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
@@ -78,7 +67,6 @@ fn run(args: &[&OsStr]) -> (Vec<u8>, Option<i32>) {
     (all, o.status.code())
 }
 
-/// A module code object whose every string channel carries the marker.
 fn hostile_code(mk: &str, minor: u8) -> Vec<u8> {
     let s = |x: &str| x.as_bytes().to_vec();
     let mut consts = Vec::new();
@@ -130,7 +118,6 @@ fn targets(mk: &str) -> Vec<(String, Vec<u8>)> {
         trunc.truncate(pyc.len() / 2);
         t.push((format!("pyc_3{minor}_truncated"), trunc));
     }
-    // Unsupported 3.7 layout, bad marshal type, and a garbage header.
     t.push(("pyc_37".into(), m::pyc(3394, &hostile_code(mk, 8))));
     let mut bad = m::pyc(3531, format!("u\x10\0\0\0{mk}").as_bytes());
     bad.push(b'!');
@@ -174,7 +161,6 @@ fn targets(mk: &str) -> Vec<(String, Vec<u8>)> {
     let mut exe = format!("\x7fELF bootloader {mk}\0").into_bytes();
     exe.extend_from_slice(&ar);
     t.push(("pyinstaller".into(), exe.clone()));
-    // Corrupt a compressed member and shrink the declared package length.
     let mut corrupt = exe.clone();
     let first = format!("\x7fELF bootloader {mk}\0").len();
     corrupt[first] ^= 0xff;

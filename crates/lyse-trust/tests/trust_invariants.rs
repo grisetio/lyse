@@ -86,7 +86,6 @@ impl Drop for TempDir {
 type MockCheckHandler =
     Box<dyn Fn(&Zone2BCheckInput) -> Result<TypedVerdict, TypedError> + Send + Sync>;
 
-/// Configurable mock Zone 2B verifier runner for unit & integration testing.
 struct MockZone2BRunner {
     tier: IsolationTier,
     handler: MockCheckHandler,
@@ -160,7 +159,6 @@ fn setup_trust_env(
     let trust_pub = root.join("trust.pub");
     secrets.save(&trust_dir, &trust_pub, true).unwrap();
 
-    // Provision sample in Zone 1B samples store and trusted kernel + verifier image in trust/.
     let samples_dir = root.join("samples");
     fs::create_dir_all(&samples_dir).unwrap();
     let bin_hex = BinarySha256::digest(sample_bytes).as_sha256().to_hex();
@@ -184,8 +182,6 @@ fn setup_trust_env(
 }
 
 fn make_passing_verdict(input: &Zone2BCheckInput, slice_sha256: SliceSha256) -> TypedVerdict {
-    // Like `w-verify`, answer in the algorithm trustd asked for (`RangeV1` for `const`
-    // claims, `LyseFnHashV1` otherwise); S28 rejects any other algorithm.
     let alg = match &input.request {
         WorkerRequest::VerifyCheck {
             expected_fn_hash, ..
@@ -238,10 +234,6 @@ fn submit_name_req(fn_id: FnId, slice: SliceSha256, name: &str, base_rev: u64) -
     }))
 }
 
-// ===========================================================================
-// 1. INV-DB-4: Hash chain + CHECKPOINT rollback detection + crash-ahead recovery
-// ===========================================================================
-
 #[test]
 fn inv_db_4_rollback_detected_refuses_writes_and_crash_ahead_recovers() {
     let tmp = TempDir::new("inv-db-4");
@@ -252,7 +244,6 @@ fn inv_db_4_rollback_detected_refuses_writes_and_crash_ahead_recovers() {
         Ok(make_passing_verdict(inp, slice))
     });
 
-    // Commit 1, save a backup copy of claims.db (+ WAL checkpointed into main db).
     let mut store = TrustStore::open(tmp.path(), secrets.clone(), Duration::ZERO).unwrap();
     let mut engine = TrustEngine::new(
         store,
@@ -266,13 +257,11 @@ fn inv_db_4_rollback_detected_refuses_writes_and_crash_ahead_recovers() {
         TrustResponse::ClaimCommitted { claims_seq: 1, .. }
     ));
 
-    // Snapshot the older DB state at seq=1 (via published rollback-journal snapshot).
     let backup_db = tmp.path().join("backup-seq1.db");
     fs::copy(engine.store().published_db_path(), &backup_db).unwrap();
     let cp_seq1 = CheckpointRecord::read_file(engine.store().checkpoint_path()).unwrap();
     assert_eq!(cp_seq1.seq, 1);
 
-    // Commit 2 and 3 so CHECKPOINT advances to seq=3.
     let r2 = engine.handle_trust_request(1002, submit_name_req(fn_id, slice, "fn_two", 1));
     assert!(matches!(
         r2,
@@ -288,19 +277,16 @@ fn inv_db_4_rollback_detected_refuses_writes_and_crash_ahead_recovers() {
     assert_eq!(cp_seq3.seq, 3);
     assert!(cp_seq3.verify(&secrets.verifying_key()));
 
-    // Keep a full copy of DB at seq=3 for crash-ahead recovery test below.
     let db_seq3_backup = tmp.path().join("backup-seq3.db");
     fs::copy(engine.store().published_db_path(), &db_seq3_backup).unwrap();
     drop(engine);
 
-    // --- Test A: Restore older claims.db (seq=1) behind CHECKPOINT (seq=3) -> E_ROLLBACK! ---
     let priv_db = tmp.path().join("trust/claims.db");
     let _ = fs::remove_file(tmp.path().join("trust/claims.db-wal"));
     let _ = fs::remove_file(tmp.path().join("trust/claims.db-shm"));
     fs::copy(&backup_db, &priv_db).unwrap();
     fs::set_permissions(&priv_db, fs::Permissions::from_mode(0o600)).unwrap();
 
-    // Strict open fails with StoreError::RollbackDetected.
     let err = TrustStore::open(tmp.path(), secrets.clone(), Duration::ZERO)
         .err()
         .expect("must detect rollback");
@@ -309,7 +295,6 @@ fn inv_db_4_rollback_detected_refuses_writes_and_crash_ahead_recovers() {
         "expected RollbackDetected, got {err:?}"
     );
 
-    // Locked open refuses EVERY write with ErrorCode::RollbackDetected (`E_ROLLBACK`).
     let locked_store =
         TrustStore::open_allow_locked(tmp.path(), secrets.clone(), Duration::ZERO).unwrap();
     assert!(locked_store.is_rollback_locked());
@@ -326,7 +311,6 @@ fn inv_db_4_rollback_detected_refuses_writes_and_crash_ahead_recovers() {
     }
     drop(locked_engine);
 
-    // --- Test B: Crash-ahead recovery: claims.db (seq=3) ahead of CHECKPOINT (seq=1) -> succeeds and advances CHECKPOINT! ---
     let _ = fs::remove_file(tmp.path().join("trust/claims.db-wal"));
     let _ = fs::remove_file(tmp.path().join("trust/claims.db-shm"));
     fs::copy(&db_seq3_backup, &priv_db).unwrap();
@@ -342,14 +326,12 @@ fn inv_db_4_rollback_detected_refuses_writes_and_crash_ahead_recovers() {
     assert_eq!(cp_after.seq, 3);
     assert_eq!(cp_after.head_hash, cp_seq3.head_hash);
 
-    // Standalone verifier confirms chain + checkpoint integrity.
     let ver =
         verify_database_chain(&priv_db, store.checkpoint_path(), &secrets.verifying_key()).unwrap();
     assert_eq!(ver.db_head_seq, 3);
     assert_eq!(ver.checkpoint_seq, 3);
     assert!(!ver.recovered_ahead);
 
-    // --- Test C: Forked chain (same seq=3, different head_hash in signed CHECKPOINT) -> E_ROLLBACK! ---
     drop(store);
     let forked_cp = secrets.sign_checkpoint(3, &Sha256::digest(b"forked-head-hash"));
     forked_cp
@@ -363,10 +345,6 @@ fn inv_db_4_rollback_detected_refuses_writes_and_crash_ahead_recovers() {
         "expected RollbackDetected for forked chain, got {fork_err:?}"
     );
 }
-
-// ===========================================================================
-// 2. INV-DB-1 & INV-DB-2: Concurrent reader + 200 publications + quick_check + zero -wal/-shm
-// ===========================================================================
 
 #[test]
 fn inv_db_1_and_2_concurrent_immutable_reader_during_200_publications() {
@@ -383,11 +361,9 @@ fn inv_db_1_and_2_concurrent_immutable_reader_during_200_publications() {
     let pub_dir = store.pub_dir().to_path_buf();
     let mut engine = TrustEngine::new(store, cfg, runner);
 
-    // Commit 1 initial claim so reader sees a valid snapshot immediately.
     let r0 = engine.handle_trust_request(1002, submit_name_req(fn_id, slice, "init_fn", 0));
     assert!(matches!(r0, TrustResponse::ClaimCommitted { .. }));
 
-    // Open long-lived immutable=1 reader holding the initial inode open throughout all 200 writes.
     let uri = format!("file:{}?mode=ro&immutable=1", pub_path.display());
     let held_reader = Connection::open_with_flags(
         &uri,
@@ -399,7 +375,6 @@ fn inv_db_1_and_2_concurrent_immutable_reader_during_200_publications() {
         .unwrap();
     assert_eq!(initial_count, 1);
 
-    // Also run a background thread repeatedly opening & querying the published snapshot.
     let pub_path_bg = pub_path.clone();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
@@ -422,7 +397,6 @@ fn inv_db_1_and_2_concurrent_immutable_reader_during_200_publications() {
         opens
     });
 
-    // Perform 200 commits & atomic publications while the long-lived reader stays open!
     let start = Instant::now();
     for i in 1..=200u64 {
         let name = format!("fn_{i}");
@@ -439,14 +413,12 @@ fn inv_db_1_and_2_concurrent_immutable_reader_during_200_publications() {
     let bg_opens = bg_reader.join().unwrap();
     assert!(bg_opens > 0);
 
-    // Held reader STILL sees its immutable initial snapshot without error!
     let still_initial: i64 = held_reader
         .query_row("SELECT COUNT(*) FROM claim", [], |r| r.get(0))
         .unwrap();
     assert_eq!(still_initial, 1);
     drop(held_reader);
 
-    // Fresh reader sees all 201 claims, passes PRAGMA quick_check, and has mode 0444.
     let fresh = Connection::open_with_flags(
         &uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
@@ -461,7 +433,6 @@ fn inv_db_1_and_2_concurrent_immutable_reader_during_200_publications() {
         .unwrap();
     assert_eq!(qc, "ok");
 
-    // Verify queries.sql queries use our indexes (no full table scan!).
     let plan: String = fresh
         .query_row(
             "EXPLAIN QUERY PLAN
@@ -478,7 +449,6 @@ fn inv_db_1_and_2_concurrent_immutable_reader_during_200_publications() {
         "expected indexed lookup for queries.sql, got: {plan}"
     );
 
-    // INV-DB-1: Verify mode 0444, rollback-journal header bytes, and ZERO -wal/-shm beside snapshot.
     let meta = fs::metadata(&pub_path).unwrap();
     assert_eq!(meta.permissions().mode() & 0o777, 0o444);
 
@@ -497,10 +467,6 @@ fn inv_db_1_and_2_concurrent_immutable_reader_during_200_publications() {
     );
 }
 
-// ===========================================================================
-// 3. INV-ID-1 (slice mapping conflict) & INV-ID-4 (50 retries -> 1 revision)
-// ===========================================================================
-
 #[test]
 fn inv_id_1_slice_conflict_rejected_and_inv_id_4_idempotency_50_retries() {
     let tmp = TempDir::new("inv-id-1-4");
@@ -514,7 +480,6 @@ fn inv_id_1_slice_conflict_rejected_and_inv_id_4_idempotency_50_retries() {
     let store = TrustStore::open(tmp.path(), secrets, Duration::ZERO).unwrap();
     let mut engine = TrustEngine::new(store, cfg, runner);
 
-    // INV-ID-4: Send identical idempotency key 50 times -> exactly 1 revision!
     let req = submit_name_req(fn_id, slice_a, "decrypt_block", 0);
     let first = engine.handle_trust_request(1002, req.clone());
     let (first_id, first_rev, first_seq) = match first {
@@ -552,17 +517,12 @@ fn inv_id_1_slice_conflict_rejected_and_inv_id_4_idempotency_50_retries() {
     }
     assert_eq!(engine.store().head_seq(), 1);
 
-    // INV-ID-1: Submitting same (binary_sha256, slice_id) with a DIFFERENT slice_sha256 is rejected!
     let conflict_req = submit_name_req(fn_id, slice_b, "other_name", 0);
     match engine.handle_trust_request(1002, conflict_req) {
         TrustResponse::Error(te) => assert_eq!(te.code, ErrorCode::SliceMappingConflict),
         other => panic!("expected E_SLICE_MAPPING_CONFLICT, got {other:?}"),
     }
 }
-
-// ===========================================================================
-// 4. INV-AUTH-1, INV-AUTH-2, INV-AUTH-3, INV-TIER-3 over real Unix sockets
-// ===========================================================================
 
 #[test]
 fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
@@ -571,14 +531,13 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
     let (fn_id, slice) = sample_fn_id(sample, 0x401200);
     let cur_uid = unsafe { libc::geteuid() };
 
-    // --- Part A: Wrong peer UID on trustd.sock is rejected immediately ---
     {
         let dir = tmp.path().join("wrong-uid");
         let (secrets, cfg) = setup_trust_env(
             &dir,
             sample,
             cur_uid.wrapping_add(10),
-            cur_uid.wrapping_add(20), // daemon_uid != cur_uid
+            cur_uid.wrapping_add(20),
             cur_uid.wrapping_add(30),
             cur_uid.wrapping_add(40),
         );
@@ -606,16 +565,15 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
         server.stop();
     }
 
-    // --- Part B: Forged raw Verified (3) and Human (4) tiers on trustd.sock are rejected ---
     {
         let dir = tmp.path().join("forged-tier");
         let (secrets, cfg) = setup_trust_env(
             &dir,
             sample,
-            cur_uid.wrapping_add(10), // trust_uid != agent_uid (separated)
-            cur_uid,                  // allow current process as daemon_uid
-            cur_uid.wrapping_add(30), // dedicated operator
-            cur_uid.wrapping_add(40), // agent_uid
+            cur_uid.wrapping_add(10),
+            cur_uid,
+            cur_uid.wrapping_add(30),
+            cur_uid.wrapping_add(40),
         );
         let runner = MockZone2BRunner::new(IsolationTier::MicrovmStrict, move |inp| {
             Ok(make_passing_verdict(inp, slice))
@@ -629,10 +587,8 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
         )
         .unwrap();
 
-        // Build a valid wire frame and patch the `tier` byte from 1 (Guess) to 3 (Verified) and 4 (Human).
         let base_req = submit_name_req(fn_id, slice, "forged_claim", 0);
         let base_frame = base_req.encode_frame().unwrap();
-        // In TrustRequest::SubmitClaim wire layout, the last 3 bytes are: [tier, has_mech_check=0, propose_human=0].
         let tier_offset = base_frame.len() - 3;
         assert_eq!(base_frame[tier_offset], 1);
 
@@ -649,7 +605,6 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
             );
         }
 
-        // Note claim with Evidenced tier is also rejected (§4.4).
         let note_val = ClaimValue::Note(NoteClaimValue {
             tag: NoteTag::Crypto,
             text: "AES key schedule".to_string(),
@@ -673,10 +628,8 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
         server.stop();
     }
 
-    // --- Part C: INV-TIER-3 single-UID mode returns Unsupported with ZERO attestation signed ---
     {
         let dir = tmp.path().join("single-uid");
-        // agent_uid == trust_uid == cur_uid (no UID separation!)
         let (secrets, cfg) = setup_trust_env(&dir, sample, cur_uid, cur_uid, cur_uid, cur_uid);
         let runner = MockZone2BRunner::new(IsolationTier::MicrovmStrict, move |inp| {
             Ok(make_passing_verdict(inp, slice))
@@ -731,7 +684,6 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
             }
             other => panic!("expected Unsupported in single-UID mode, got {other:?}"),
         }
-        // Claim must remain at Evidenced and zero attestation rows exist.
         assert_eq!(
             engine.store().get_claim(claim_id).unwrap().unwrap().tier,
             ClaimTier::Evidenced
@@ -739,16 +691,14 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
         assert!(engine.store().get_attestation(1).unwrap().is_none());
     }
 
-    // --- Part D: INV-AUTH-3 Human confirmation (both human-held key in same-UID mode & dedicated UID) ---
     {
         let dir = tmp.path().join("human-key-mode");
-        // Same OS account mode: operator_uid == agent_uid == cur_uid (so human-held key is REQUIRED!)
         let (secrets, cfg) = setup_trust_env(
             &dir,
             sample,
             cur_uid.wrapping_add(1),
             cur_uid,
-            cur_uid, // operator_uid == agent_uid
+            cur_uid,
             cur_uid,
         );
         let runner = MockZone2BRunner::new(IsolationTier::MicrovmStrict, move |inp| {
@@ -757,7 +707,6 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
         let store = TrustStore::open(&dir, secrets, Duration::ZERO).unwrap();
         let mut engine = TrustEngine::new(store, cfg, runner);
 
-        // Submit proposal over trustd.sock (`propose_human = true`).
         let val = ClaimValue::Name("human_verified_name".to_string());
         let sub = TrustRequest::SubmitClaim(Box::new(SubmitClaimRequest {
             fn_id,
@@ -782,7 +731,6 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
             other => panic!("unexpected: {other:?}"),
         };
 
-        // In same-UID mode, agent CANNOT confirm without a valid human-key signature!
         match engine.handle_human_request(
             cur_uid,
             HumanRequest::ConfirmProposal {
@@ -794,7 +742,6 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
             other => panic!("same-UID unsigned confirmation must fail: {other:?}"),
         }
 
-        // In same-UID mode, agent CANNOT enroll an arbitrary key over human.sock!
         let attacker_sk = SigningKey::from_bytes(&random_bytes::<32>().unwrap());
         let attacker_vk = attacker_sk.verifying_key();
         match engine.handle_human_request(
@@ -808,11 +755,9 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
             other => panic!("agent must not enroll key in same-UID mode: {other:?}"),
         }
 
-        // Enroll legitimate human key as trust_uid (or root / offline).
         let human_sk = SigningKey::from_bytes(&random_bytes::<32>().unwrap());
         let human_vk = human_sk.verifying_key();
         let human_kid = compute_key_id(&human_vk);
-        // Also test passphrase-protected key save/load roundtrip.
         let key_path = dir.join("human.key");
         save_human_key(&key_path, &human_sk, Some(b"correct-horse-battery")).unwrap();
         assert!(load_human_key(&key_path, Some(b"wrong-pass")).is_err());
@@ -820,7 +765,7 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
         assert_eq!(loaded_sk.to_bytes(), human_sk.to_bytes());
 
         let enroll_resp = engine.handle_human_request(
-            cur_uid.wrapping_add(1), // trust_uid
+            cur_uid.wrapping_add(1),
             HumanRequest::EnrollHuman {
                 public_key: human_vk.to_bytes(),
                 key_id: human_kid,
@@ -828,13 +773,11 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
         );
         assert!(matches!(enroll_resp, HumanResponse::HumanEnrolled { .. }));
 
-        // Verify framed display of proposal contains untrusted delimiters (INV-AUTH-3).
         let stored_prop = engine.store().get_proposal(proposal_id).unwrap().unwrap();
         let framed = format_human_proposal(&stored_prop);
         assert!(framed.starts_with("<<lyse:untrusted kind=human-proposal "));
         assert!(framed.contains("<<lyse:end "));
 
-        // Confirm with valid human-held Ed25519 signature succeeds!
         let sig = sign_human_confirm(&loaded_sk, proposal_id, &stored_prop.claim.claim_hash);
         match engine.handle_human_request(
             cur_uid,
@@ -852,7 +795,6 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
             other => panic!("human key confirmation should succeed, got {other:?}"),
         }
 
-        // Human can retract via signed RetractAny.
         let retract_sig =
             sign_human_retract(&loaded_sk, proposal_id, &stored_prop.claim.claim_hash);
         assert!(matches!(
@@ -868,11 +810,6 @@ fn inv_auth_and_inv_tier_3_socket_enforcement_and_forgery_rejection() {
     }
 }
 
-// ===========================================================================
-// 5. INV-ATT-1..5, INV-2B-2..3, INV-TIER-2: Verification, Downgrades, Replay,
-//    Payload Mutation, Seed Secrecy, Sample Tampering
-// ===========================================================================
-
 #[test]
 fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
     let tmp = TempDir::new("inv-att-all");
@@ -880,7 +817,6 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
     let (fn_id, slice) = sample_fn_id(sample, 0x401500);
     let (secrets, cfg) = setup_trust_env(tmp.path(), sample, 1001, 1002, 1003, 1004);
 
-    // Track captured seed so we can verify it NEVER leaks into claims.db!
     let captured_seed = Arc::new(Mutex::new(None::<[u8; 32]>));
     let captured_seed_c = Arc::clone(&captured_seed);
 
@@ -895,7 +831,6 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
         match *mode_switch_c.lock().unwrap() {
             "pass" => {}
             "low_cov" => {
-                // Worker dishonestly claims Pass with 85% coverage (< 0.90 policy)!
                 v.coverage = BlockCoverage {
                     hit_blocks: 85,
                     total_blocks: 100,
@@ -903,7 +838,6 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
                 v.verdict = Verdict::Pass;
             }
             "fp_simd" => {
-                // Worker dishonestly claims Pass with fp_simd_insns > 0!
                 v.fp_simd_insns = 3;
                 v.verdict = Verdict::Pass;
             }
@@ -950,8 +884,6 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
         other => panic!("unexpected: {other:?}"),
     };
 
-    // 1. Bogus Pass with low coverage (0.85) -> downgraded to Inconclusive(LowCoverage) (INV-ATT-3),
-    //    signed and recorded (INV-ATT-1), claim does NOT become Verified!
     *mode_switch.lock().unwrap() = "low_cov";
     let r_low = engine.handle_trust_request(
         1002,
@@ -988,7 +920,6 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
         .is_ok()
     );
 
-    // 2. Bogus Pass with fp_simd_insns > 0 -> downgraded to Inconclusive(FpSimd)!
     *mode_switch.lock().unwrap() = "fp_simd";
     match engine.handle_trust_request(
         1002,
@@ -1003,7 +934,6 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
         other => panic!("expected Inconclusive(FpSimd), got {other:?}"),
     }
 
-    // 3. Bogus Pass with unsupported_insns > 0 -> downgraded to Inconclusive(UnsupportedInsn)!
     *mode_switch.lock().unwrap() = "unsupported_insn";
     match engine.handle_trust_request(
         1002,
@@ -1021,7 +951,6 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
         other => panic!("expected Inconclusive(UnsupportedInsn), got {other:?}"),
     }
 
-    // 4. Wrong nonce echoed by worker -> rejected with E_NONCE_INVALID (INV-2B-2, INV-ATT-2)!
     *mode_switch.lock().unwrap() = "wrong_nonce";
     match engine.handle_trust_request(
         1002,
@@ -1034,7 +963,6 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
         other => panic!("expected E_NONCE_INVALID, got {other:?}"),
     }
 
-    // 5. Conflicting slice_sha256 from Zone 2B -> rejected with E_SLICE_MAPPING_CONFLICT (INV-ID-1)!
     *mode_switch.lock().unwrap() = "bad_slice";
     match engine.handle_trust_request(
         1002,
@@ -1047,7 +975,6 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
         other => panic!("expected E_SLICE_MAPPING_CONFLICT, got {other:?}"),
     }
 
-    // 6. Fail verdict -> signed, recorded, claim marked contradicted, stingy FailFeedback returned!
     *mode_switch.lock().unwrap() = "fail";
     match engine.handle_trust_request(
         1002,
@@ -1078,7 +1005,6 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
             .contradicted
     );
 
-    // 7. Real Pass verdict -> signed, recorded, claim raised to Verified!
     *mode_switch.lock().unwrap() = "pass";
     let pass_att_id = match engine.handle_trust_request(
         1002,
@@ -1117,7 +1043,6 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
     assert_eq!(decoded.verdict, Verdict::Pass);
     assert_eq!(decoded.isolation_tier, IsolationTier::MicrovmStrict);
 
-    // Verify seed derivation matches §7.1 and that raw seed NEVER appears in claims.db!
     let seed = captured_seed.lock().unwrap().unwrap();
     let expected_seed = derive_check_seed(
         secrets.host_secret(),
@@ -1135,7 +1060,6 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
         "raw per-check seed must NEVER be stored in claims.db!"
     );
 
-    // Verify `cases_run` persisted onto the published attested `"check"` row.
     let pub_conn = rusqlite::Connection::open(engine.store().published_db_path()).unwrap();
     let pub_checked: Option<i64> = pub_conn
         .query_row(
@@ -1146,7 +1070,6 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
         .unwrap();
     assert_eq!(pub_checked, Some(1024));
 
-    // 8. INV-ATT-2: Nonce replay against already-completed nonce is rejected with E_NONCE_REUSED!
     let replay_verdict = TypedVerdict {
         nonce: decoded.nonce,
         slice_sha256: slice,
@@ -1178,7 +1101,6 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
         .unwrap_err();
     assert_eq!(replay_err.code, ErrorCode::NonceReused);
 
-    // 9. INV-ATT-4: Mutating EVERY field of AttestationPayload fails Ed25519 signature verification!
     let vk = secrets.verifying_key();
     let sig = Signature::from_bytes(&pass_att.signature);
     let mutations: Vec<AttestationPayload> = vec![
@@ -1286,7 +1208,6 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
         );
     }
 
-    // 10. INV-2B-3: Tampered sample copy causes E_SAMPLE_HASH_MISMATCH!
     let bin_hex = fn_id.binary_sha256.as_sha256().to_hex();
     let trust_sample = tmp.path().join("trust/samples").join(&bin_hex);
     fs::set_permissions(&trust_sample, fs::Permissions::from_mode(0o644)).unwrap();
@@ -1302,11 +1223,6 @@ fn inv_att_1_through_5_verification_downgrades_replay_and_mutations() {
         other => panic!("expected E_SAMPLE_HASH_MISMATCH, got {other:?}"),
     }
 }
-
-// ===========================================================================
-// 6. INV-CLM-2: Human claim over Verified + failed check keeps all visible &
-//    attestations can NEVER be retracted
-// ===========================================================================
 
 #[test]
 fn inv_clm_2_human_over_verified_and_failed_check_keeps_all_and_attestations_immutable() {
@@ -1334,7 +1250,6 @@ fn inv_clm_2_human_over_verified_and_failed_check_keeps_all_and_attestations_imm
     let store = TrustStore::open(tmp.path(), secrets, Duration::ZERO).unwrap();
     let mut engine = TrustEngine::new(store, cfg, runner);
 
-    // Submit `const` claim (rev 1) -> Pass -> Verified(degraded) with ProcessJailedDegraded assumption!
     let c1 = ClaimValue::Const(ConstClaimValue {
         va: 0x402000,
         len: 4,
@@ -1380,7 +1295,6 @@ fn inv_clm_2_human_over_verified_and_failed_check_keeps_all_and_attestations_imm
         engine.store().get_claim(id1).unwrap().unwrap().tier,
         ClaimTier::Verified
     );
-    // Degraded tier automatically records AssumptionCode::ProcessJailedDegraded (INV-TIER-2).
     let att1_rec = engine.store().get_attestation(att1).unwrap().unwrap();
     let att1_payload = AttestationPayload::decode_signing_bytes(&att1_rec.payload_bytes).unwrap();
     assert_eq!(
@@ -1393,7 +1307,6 @@ fn inv_clm_2_human_over_verified_and_failed_check_keeps_all_and_attestations_imm
             .contains(&AssumptionCode::ProcessJailedDegraded)
     );
 
-    // Also record a failed check on id1.
     *next_verdict.lock().unwrap() = Verdict::Fail;
     let att2 = match engine.handle_trust_request(
         1002,
@@ -1410,7 +1323,6 @@ fn inv_clm_2_human_over_verified_and_failed_check_keeps_all_and_attestations_imm
         other => panic!("expected fail: {other:?}"),
     };
 
-    // Place a Human claim over the same subject via dedicated operator UID (1003 != agent 1004).
     let c2 = ClaimValue::Const(ConstClaimValue {
         va: 0x402000,
         len: 4,
@@ -1444,7 +1356,6 @@ fn inv_clm_2_human_over_verified_and_failed_check_keeps_all_and_attestations_imm
         other => panic!("unexpected: {other:?}"),
     };
 
-    // Agent CANNOT retract Verified or Human claims!
     assert!(matches!(
         engine.handle_trust_request(1002, TrustRequest::RetractClaim { claim_id: id1 }),
         TrustResponse::Error(TypedError {
@@ -1460,7 +1371,6 @@ fn inv_clm_2_human_over_verified_and_failed_check_keeps_all_and_attestations_imm
         })
     ));
 
-    // Even if human retracts claim id1, BOTH attestations and ALL check rows remain immutable!
     assert!(matches!(
         engine.handle_human_request(
             1003,
@@ -1507,10 +1417,6 @@ fn inv_clm_2_human_over_verified_and_failed_check_keeps_all_and_attestations_imm
         "mech check + pass check + fail check all remain visible"
     );
 }
-
-// ===========================================================================
-// 7. Rate limit enforcement (§7.5)
-// ===========================================================================
 
 #[test]
 fn check_rate_limit_enforced_per_workspace() {
@@ -1561,7 +1467,6 @@ fn check_rate_limit_enforced_per_workspace() {
         ));
     }
 
-    // 3rd check within the window returns E_RATE_LIMITED!
     match engine.handle_trust_request(
         1002,
         TrustRequest::RequestCheck {
@@ -1574,10 +1479,6 @@ fn check_rate_limit_enforced_per_workspace() {
     }
 }
 
-// ===========================================================================
-// 8. End-to-end `lyse-trust` CLI test (`init`, `pubkey`, `checkpoint-verify`, `confirm`)
-// ===========================================================================
-
 #[test]
 fn lyse_trust_cli_init_pubkey_verify_and_confirm() {
     let tmp = TempDir::new("cli-e2e");
@@ -1585,7 +1486,6 @@ fn lyse_trust_cli_init_pubkey_verify_and_confirm() {
     let state_dir = tmp.path().join("state");
     let trust_pub = tmp.path().join("etc/trust.pub");
 
-    // 1. `lyse-trust init`
     let out = Command::new(trust_cli)
         .args([
             "init",
@@ -1622,7 +1522,6 @@ fn lyse_trust_cli_init_pubkey_verify_and_confirm() {
         0o444
     );
 
-    // 2. `lyse-trust pubkey`
     let out = Command::new(trust_cli)
         .args(["pubkey", "--trust-pub", trust_pub.to_str().unwrap()])
         .output()
@@ -1632,7 +1531,6 @@ fn lyse_trust_cli_init_pubkey_verify_and_confirm() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains(&hex_encode(&vk.to_bytes())));
 
-    // 3. `lyse-trust checkpoint-verify` and alias `verify-chain`
     for subcmd in ["checkpoint-verify", "verify-chain"] {
         let out = Command::new(trust_cli)
             .args([
@@ -1652,7 +1550,6 @@ fn lyse_trust_cli_init_pubkey_verify_and_confirm() {
         assert!(String::from_utf8_lossy(&out.stdout).starts_with("ok "));
     }
 
-    // 4. `lyse-trust enroll-human --offline` + `lyse-trust confirm` over live `human.sock`
     let human_key_file = tmp.path().join("operator.hkey");
     let out = Command::new(trust_cli)
         .args([
@@ -1674,7 +1571,6 @@ fn lyse_trust_cli_init_pubkey_verify_and_confirm() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Start TrustServer and submit a proposal, then confirm via `lyse-trust confirm --yes`.
     let secrets = HostSecrets::load(&state_dir.join("trust")).unwrap();
     let cur_uid = unsafe { libc::geteuid() };
     let cfg = TrustConfig::with_uids(state_dir.clone(), cur_uid + 1, cur_uid, cur_uid, cur_uid);
@@ -1743,17 +1639,11 @@ fn lyse_trust_cli_init_pubkey_verify_and_confirm() {
     server.stop();
 }
 
-// ===========================================================================
-// 9. End-to-end `lyse-trust-spawner` FD passing & isolated child exec test (§5.3)
-// ===========================================================================
-
 #[test]
 fn lyse_trust_spawner_passes_three_fds_and_connects_over_per_check_vsock() {
     let tmp = TempDir::new("spawner-e2e");
     let spawner_bin = env!("CARGO_BIN_EXE_lyse-trust-spawner");
 
-    // Create a tiny python stub in place of `lyse-vmm` that verifies exact `lyse-vmm --run-vm`
-    // flags, reads FDs 3, 4, 5, and connects back to `--vsock-sock` to answer WorkerRequest::VerifyCheck!
     let stub_vmm = tmp.path().join("stub-vmm.py");
     let stub_script = r#"#!/usr/bin/env python3
 import os, socket, struct, sys
@@ -1870,15 +1760,12 @@ sock.close()
         })
         .unwrap_err();
 
-    // Stub received all 3 FDs (verified exact bytes) and returned TypedError(Unsupported, 42)!
     assert_eq!(err, TypedError::new(ErrorCode::Unsupported, 42));
-    // Per-check socket cleaned up after completion!
     assert!(!vsock_path.exists());
 
     drop(runner);
     let _ = spawner_child.wait();
 
-    // Also silence unused import if needed.
     let _ = compute_check_spec_hash(
         CheckMode::Equiv,
         &EquivPolicy::default(),
@@ -1886,10 +1773,6 @@ sock.close()
     );
     let _ = write_frame::<Vec<u8>, WorkerResponse>;
 }
-
-// ===========================================================================
-// 11. INV-CLM-1 / INV-RED-6 (`claim_impl` isolation) & normative `"check"` schema
-// ===========================================================================
 
 #[test]
 fn inv_clm_1_impl_stored_only_in_claim_impl_and_check_holds_signed_attestation() {
@@ -1941,7 +1824,6 @@ fn inv_clm_1_impl_stored_only_in_claim_impl_and_check_holds_signed_attestation()
         other => panic!("expected ClaimCommitted, got {other:?}"),
     };
 
-    // 1. In published `claims.db`, `claim.value` has ONLY the safe handle and empty `value_blob`.
     let pub_uri = format!(
         "file:{}?mode=ro&immutable=1",
         engine.store().published_db_path().display()
@@ -1965,7 +1847,6 @@ fn inv_clm_1_impl_stored_only_in_claim_impl_and_check_holds_signed_attestation()
         "claim.value_blob must not store raw impl source"
     );
 
-    // Raw source lives ONLY in `claim_impl`.
     let impl_src: String = pub_conn
         .query_row(
             "SELECT source FROM claim_impl WHERE claim_id = ?1",
@@ -1975,7 +1856,6 @@ fn inv_clm_1_impl_stored_only_in_claim_impl_and_check_holds_signed_attestation()
         .unwrap();
     assert_eq!(impl_src, hostile_src);
 
-    // 2. Internal `get_claim` recovers full `ImplClaimValue`, and Zone 2B receives exact C source.
     let loaded = engine.store().get_claim(claim_id).unwrap().unwrap();
     assert_eq!(loaded.value, impl_val);
 
@@ -1996,7 +1876,6 @@ fn inv_clm_1_impl_stored_only_in_claim_impl_and_check_holds_signed_attestation()
     };
     assert_eq!(seen_src.lock().unwrap().as_deref(), Some(hostile_src));
 
-    // 3. Reopen published snapshot and confirm `"check"` holds full signed attestation directly!
     drop(pub_conn);
     let pub_conn = Connection::open_with_flags(
         &pub_uri,
@@ -2044,7 +1923,6 @@ fn inv_clm_1_impl_stored_only_in_claim_impl_and_check_holds_signed_attestation()
     let verified = verify_attestation(&secrets.verifying_key(), &ck_payload, &sig_arr).unwrap();
     assert_eq!(verified.verdict, Verdict::Pass);
 
-    // 4. Verify `claim_checks_for_fn` join stays indexed on `"check"`.
     let mut plan_stmt = pub_conn
         .prepare(
             "EXPLAIN QUERY PLAN
@@ -2069,10 +1947,6 @@ fn inv_clm_1_impl_stored_only_in_claim_impl_and_check_holds_signed_attestation()
     );
 }
 
-// ===========================================================================
-// 12. S1: Real `lyse-vmm` CLI contract, `<state>/trust-v2b` dir, `KillVm` & watchdog
-// ===========================================================================
-
 #[test]
 fn s1_real_lyse_vmm_accepts_spawner_argv_and_trust_v2b_outside_trust_dir() {
     let tmp = TempDir::new("s1-vmm-contract");
@@ -2080,7 +1954,6 @@ fn s1_real_lyse_vmm_accepts_spawner_argv_and_trust_v2b_outside_trust_dir() {
     let (secrets, _cfg) = setup_trust_env(tmp.path(), sample, 1001, 1002, 1003, 1004);
     let store = TrustStore::open(tmp.path(), secrets, Duration::ZERO).unwrap();
 
-    // S1: `<state>/trust-v2b` lives OUTSIDE `<state>/trust/` (`0700`) with mode `0750`.
     let v2b_dir = store.v2b_sock_dir();
     assert_eq!(v2b_dir, tmp.path().join("trust-v2b"));
     assert!(!v2b_dir.starts_with(store.trust_dir()));
@@ -2097,7 +1970,6 @@ fn s1_real_lyse_vmm_accepts_spawner_argv_and_trust_v2b_outside_trust_dir() {
         0o700
     );
 
-    // Build exact spawner argv and invoke the REAL compiled `lyse-vmm` binary.
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -2170,8 +2042,6 @@ fn s1_real_lyse_vmm_accepts_spawner_argv_and_trust_v2b_outside_trust_dir() {
 
     let out = cmd.output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    // Real `lyse-vmm` MUST accept every flag and pass `VmSpec::validate()` (exit code != 2,
-    // never `E_USAGE`, never `unknown mode`, never `E_INVALID_REQUEST`).
     assert_ne!(
         out.status.code(),
         Some(2),
@@ -2194,7 +2064,6 @@ fn s1_spawner_kill_vm_and_watchdog_timeout_destroy_runaway_children() {
     let tmp = TempDir::new("s1-kill-watchdog");
     let spawner_bin = env!("CARGO_BIN_EXE_lyse-trust-spawner");
 
-    // Stub VMM that writes its own PID to a marker file and sleeps 60s (simulating runaway VM).
     let pid_file = tmp.path().join("child.pid");
     let stub_vmm = tmp.path().join("sleeper-vmm.py");
     let script = format!(
@@ -2214,7 +2083,6 @@ fn s1_spawner_kill_vm_and_watchdog_timeout_destroy_runaway_children() {
     let v2b_dir = tmp.path().join("trust-v2b");
     fs::create_dir_all(&v2b_dir).unwrap();
 
-    // --- Part A: Explicit `KillVm` via `VmKillGuard` when `run_check` times out ---
     {
         let (parent_sock, child_sock) = UnixStream::pair().unwrap();
         let child_fd = child_sock.as_raw_fd();
@@ -2254,7 +2122,6 @@ fn s1_spawner_kill_vm_and_watchdog_timeout_destroy_runaway_children() {
             max_cases: EquivPolicy::default().min_corpus_cases,
         };
 
-        // 1s timeout: `run_check` times out and `VmKillGuard` asks spawner to `KillVm`.
         let err = runner
             .run_check(&Zone2BCheckInput {
                 vsock_path: v2b_dir.join("sleeper.sock"),
@@ -2284,7 +2151,6 @@ fn s1_spawner_kill_vm_and_watchdog_timeout_destroy_runaway_children() {
         let _ = spawner_child.wait();
     }
 
-    // --- Part B: Spawner's own watchdog kills runaway child after `timeout_secs` even without `KillVm` ---
     {
         let _ = fs::remove_file(&pid_file);
         let (mut parent_sock, child_sock) = UnixStream::pair().unwrap();
@@ -2334,7 +2200,6 @@ fn s1_spawner_kill_vm_and_watchdog_timeout_destroy_runaway_children() {
             other => panic!("expected Started, got {other:?}"),
         };
 
-        // Wait until the child writes its PID (proving it actually ran), then wait for watchdog kill.
         let start_deadline = Instant::now() + Duration::from_secs(3);
         while !pid_file.exists() && Instant::now() < start_deadline {
             thread::sleep(Duration::from_millis(20));
@@ -2344,7 +2209,6 @@ fn s1_spawner_kill_vm_and_watchdog_timeout_destroy_runaway_children() {
             "sleeper child must start and write pid_file"
         );
 
-        // Do NOT send `KillVm`: verify the spawner's own watchdog kills & reaps it after ~1s!
         let kill_deadline = Instant::now() + Duration::from_secs(4);
         let mut dead = false;
         while Instant::now() < kill_deadline {
@@ -2364,11 +2228,6 @@ fn s1_spawner_kill_vm_and_watchdog_timeout_destroy_runaway_children() {
     }
 }
 
-// ===========================================================================
-// 13. S2: End-to-end `TrustEngine` + REAL `w-verify` + `INV-ID-3` re-check
-// ===========================================================================
-
-/// The real `w-verify` binary (built on demand) and the SLEIGH processor tree.
 #[cfg(any(debug_assertions, feature = "local-verify-test"))]
 fn real_w_verify_and_sleigh() -> (PathBuf, PathBuf) {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2416,8 +2275,6 @@ fn real_w_verify_and_sleigh() -> (PathBuf, PathBuf) {
     (w_verify_bin, sleigh_dir)
 }
 
-/// Build a freestanding x86-64 ELF whose entry point is `add_one`. Returns its bytes and
-/// entry VA.
 #[cfg(any(debug_assertions, feature = "local-verify-test"))]
 fn build_add_one_elf(dir: &Path) -> (Vec<u8>, u64) {
     let c_src = "int add_one(int x) { return x + 1; }\n";
@@ -2460,7 +2317,6 @@ fn build_add_one_elf(dir: &Path) -> (Vec<u8>, u64) {
     (sample_bytes, entry_va)
 }
 
-/// The `len` file bytes that an ELF64 `PT_LOAD` segment maps at `va`.
 #[cfg(any(debug_assertions, feature = "local-verify-test"))]
 fn elf64_bytes_at(elf: &[u8], va: u64, len: usize) -> Vec<u8> {
     let u16_at = |o: usize| u16::from_le_bytes(elf[o..o + 2].try_into().unwrap()) as usize;
@@ -2478,7 +2334,6 @@ fn elf64_bytes_at(elf: &[u8], va: u64, len: usize) -> Vec<u8> {
     panic!("VA 0x{va:x} is not mapped from the file");
 }
 
-/// `add_one`'s `impl` claim for the real `w-verify` equiv check.
 #[cfg(any(debug_assertions, feature = "local-verify-test"))]
 fn add_one_impl_claim() -> ClaimValue {
     ClaimValue::Impl(ImplClaimValue {
@@ -2506,7 +2361,6 @@ fn s2_real_w_verify_end_to_end_reaches_verified_with_signed_attestation() {
     let state_dir = tmp.path().join("state");
     let (secrets, cfg) = setup_trust_env(&state_dir, &sample_bytes, 1001, 1002, 1003, 1004);
 
-    // The shared test-only runner (one implementation, in `spawner.rs`).
     let runner = Arc::new(LocalProcessZone2BRunner::new(
         w_verify_bin,
         sleigh_dir,
@@ -2575,7 +2429,6 @@ fn s2_real_w_verify_end_to_end_reaches_verified_with_signed_attestation() {
     assert_eq!(verified.verdict, Verdict::Pass);
     assert_eq!(verified.fn_content_hash, attested_hash);
     assert_eq!(verified.entry_va, entry_va);
-    // The local runner never claims a strict tier (INV-TIER-2).
     assert_eq!(
         verified.isolation_tier,
         IsolationTier::ProcessJailedDegraded
@@ -2640,7 +2493,6 @@ fn s2_inv_id_3_recheck_updates_attested_fn_hash_and_first_check_uses_claimed_has
 
     let mut engine = TrustEngine::new(store, cfg, runner as Arc<dyn Zone2BRunner>);
 
-    // 1. First check: `trustd` sends `claimed_fn_hash` (`hash_v1`) to enforce INV-2B-7.
     let resp1 = engine.handle_trust_request(
         1002,
         TrustRequest::RequestCheck {
@@ -2666,9 +2518,6 @@ fn s2_inv_id_3_recheck_updates_attested_fn_hash_and_first_check_uses_claimed_has
         Some(hash_v1)
     );
 
-    // 2. Re-check after boundary refinement changes recomputed hash to `hash_v2` (INV-ID-3):
-    //    `trustd` must NOT stay pinned to stale `hash_v1`; it sends zero sentinel and updates
-    //    `attested_fn_hash` to `hash_v2` when the new check passes!
     *return_hash.lock().unwrap() = hash_v2;
     let att2_id = match engine.handle_trust_request(
         1002,
@@ -2704,10 +2553,6 @@ fn s2_inv_id_3_recheck_updates_attested_fn_hash_and_first_check_uses_claimed_has
     assert_eq!(payload2.fn_content_hash, hash_v2);
 }
 
-// ===========================================================================
-// 14. S4: Non-authoritative `slice_map` entries never block Zone 2B reports
-// ===========================================================================
-
 #[test]
 fn s4_non_authoritative_slice_map_cannot_block_zone2b_authoritative_report() {
     let tmp = TempDir::new("s4-slice-map");
@@ -2718,7 +2563,6 @@ fn s4_non_authoritative_slice_map_cannot_block_zone2b_authoritative_report() {
     let (secrets, _cfg) = setup_trust_env(tmp.path(), sample, 1001, 1002, 1003, 1004);
     let mut store = TrustStore::open(tmp.path(), secrets.clone(), Duration::ZERO).unwrap();
 
-    // 1. Spoofed non-authoritative submission inserts `(bin, Thin, slice_spoofed, authoritative=0)`.
     let spoof_val = ClaimValue::Name("spoofed".to_string());
     let spoof_commit = store
         .submit_claim(NewClaimParams {
@@ -2742,8 +2586,6 @@ fn s4_non_authoritative_slice_map_cannot_block_zone2b_authoritative_report() {
         Some((slice_spoofed, false))
     );
 
-    // 2. Authoritative Zone 2B report with `slice_real` MUST succeed and REPLACE the
-    //    non-authoritative entry, upgrading it to `authoritative = true`!
     let nonce1 = [0x11u8; 32];
     store
         .record_check_requested(
@@ -2803,7 +2645,6 @@ fn s4_non_authoritative_slice_map_cannot_block_zone2b_authoritative_report() {
         )
         .expect("Zone 2B authoritative report must replace non-authoritative slice_map entry");
 
-    // Verify checked_items persisted onto the attested "check" row.
     let raw_conn = rusqlite::Connection::open(store.trust_dir().join("claims.db")).unwrap();
     let stored_cases: Option<i64> = raw_conn
         .query_row(
@@ -2821,7 +2662,6 @@ fn s4_non_authoritative_slice_map_cannot_block_zone2b_authoritative_report() {
         Some((slice_real, true))
     );
 
-    // 3. A subsequent non-authoritative submission conflicting with `authoritative = 1` is rejected!
     let bad_val = ClaimValue::Name("bad_non_auth".to_string());
     let err = store
         .submit_claim(NewClaimParams {
@@ -2840,7 +2680,6 @@ fn s4_non_authoritative_slice_map_cannot_block_zone2b_authoritative_report() {
         .unwrap_err();
     assert!(matches!(err, StoreError::SliceMappingConflict));
 
-    // 4. A conflicting SECOND authoritative Zone 2B report is rejected with `SliceMappingConflict`!
     let nonce2 = [0x22u8; 32];
     store
         .record_check_requested(
@@ -2869,22 +2708,16 @@ fn s4_non_authoritative_slice_map_cannot_block_zone2b_authoritative_report() {
     assert!(matches!(err2, StoreError::SliceMappingConflict));
 }
 
-// ===========================================================================
-// 15. S7: Human keys MUST be passphrase-encrypted; plaintext keys always refused
-// ===========================================================================
-
 #[test]
 fn s7_human_keys_require_passphrase_and_refuse_plaintext() {
     let tmp = TempDir::new("s7-human-keys");
     let sk = SigningKey::from_bytes(&random_bytes::<32>().unwrap());
 
-    // 1. `save_human_key` refuses `None` and empty passphrase.
     let key_path = tmp.path().join("human.key");
     assert!(save_human_key(&key_path, &sk, None).is_err());
     assert!(save_human_key(&key_path, &sk, Some(b"")).is_err());
     assert!(!key_path.exists());
 
-    // 2. `save_human_key` with non-empty passphrase writes encrypted key, never 32-byte plaintext.
     save_human_key(&key_path, &sk, Some(b"strong-operator-pass")).unwrap();
     let raw_disk = fs::read(&key_path).unwrap();
     assert_ne!(raw_disk.len(), 32);
@@ -2895,7 +2728,6 @@ fn s7_human_keys_require_passphrase_and_refuse_plaintext() {
     let loaded = load_human_key(&key_path, Some(b"strong-operator-pass")).unwrap();
     assert_eq!(loaded.to_bytes(), sk.to_bytes());
 
-    // 3. `load_human_key` unconditionally refuses raw 32-byte plaintext key files!
     let plaintext_path = tmp.path().join("plaintext.key");
     fs::write(&plaintext_path, sk.to_bytes()).unwrap();
     assert!(matches!(
@@ -2907,7 +2739,6 @@ fn s7_human_keys_require_passphrase_and_refuse_plaintext() {
         Err(CryptoError::PlaintextKeyRefused)
     ));
 
-    // 4. `lyse-trust` CLI refuses legacy `--passphrase-env` and empty `--passphrase-env-for-test`.
     let trust_cli = env!("CARGO_BIN_EXE_lyse-trust");
     let state_dir = tmp.path().join("state");
     let trust_pub = tmp.path().join("trust.pub");
@@ -2964,17 +2795,12 @@ fn s7_human_keys_require_passphrase_and_refuse_plaintext() {
     );
 }
 
-// ===========================================================================
-// 16. S8: `ProveVmm` via spawner & `verify_uid` separation enforcement
-// ===========================================================================
-
 #[test]
 fn s8_prove_vmm_via_spawner_and_verify_uid_separation_enforced() {
     let tmp = TempDir::new("s8-prove-vmm");
     let spawner_bin = env!("CARGO_BIN_EXE_lyse-trust-spawner");
     let trustd_bin = env!("CARGO_BIN_EXE_lyse-trustd");
 
-    // Stub VMM responding to `--prove` with a complete `microvm-strict` proof (S8, S16).
     let stub_vmm = tmp.path().join("prove-vmm.py");
     let script = "#!/usr/bin/env python3\n\
                   import sys\n\
@@ -3011,7 +2837,6 @@ fn s8_prove_vmm_via_spawner_and_verify_uid_separation_enforced() {
         (parent_sock, child)
     };
 
-    // 1. Refuses `MicrovmStrict` when `verify_uid` is `None`.
     let (sock1, mut c1) = spawn_pair();
     let err1 = SpawnerZone2BRunner::connect_and_prove(sock1, 1001, None)
         .err()
@@ -3019,7 +2844,6 @@ fn s8_prove_vmm_via_spawner_and_verify_uid_separation_enforced() {
     assert_eq!(err1.kind(), std::io::ErrorKind::PermissionDenied);
     let _ = c1.wait();
 
-    // 2. Refuses `MicrovmStrict` when `verify_uid == trust_uid`.
     let (sock2, mut c2) = spawn_pair();
     let err2 = SpawnerZone2BRunner::connect_and_prove(sock2, 1001, Some(1001))
         .err()
@@ -3027,7 +2851,6 @@ fn s8_prove_vmm_via_spawner_and_verify_uid_separation_enforced() {
     assert_eq!(err2.kind(), std::io::ErrorKind::PermissionDenied);
     let _ = c2.wait();
 
-    // 3. Accepts `MicrovmStrict` when `verify_uid` is set and distinct from `trust_uid`!
     let (sock3, mut c3) = spawn_pair();
     let runner = SpawnerZone2BRunner::connect_and_prove(sock3, 1001, Some(1005)).unwrap();
     assert_eq!(runner.isolation_tier(), IsolationTier::MicrovmStrict);
@@ -3035,7 +2858,6 @@ fn s8_prove_vmm_via_spawner_and_verify_uid_separation_enforced() {
     drop(runner);
     let _ = c3.wait();
 
-    // 4. `lyse-trustd` rejects `--tier microvm-strict` on CLI (INV-TIER-2).
     let out = Command::new(trustd_bin)
         .args(["--tier", "microvm-strict"])
         .output()
@@ -3045,10 +2867,6 @@ fn s8_prove_vmm_via_spawner_and_verify_uid_separation_enforced() {
         "lyse-trustd must reject --tier microvm-strict"
     );
 }
-
-// ===========================================================================
-// 17. S11 (`const` claim `entry_va == value.va`) & S14 (`agent_uids` / `lyse-users`)
-// ===========================================================================
 
 #[test]
 fn s11_const_claim_entry_va_must_match_value_va() {
@@ -3062,7 +2880,6 @@ fn s11_const_claim_entry_va_must_match_value_va() {
     let store = TrustStore::open(tmp.path(), secrets, Duration::ZERO).unwrap();
     let mut engine = TrustEngine::new(store, cfg, runner);
 
-    // Mismatched `const_val.va != fn_id.entry_va` -> `E_INVALID_REQUEST`.
     let bad_const = ClaimValue::Const(ConstClaimValue {
         va: 0x402004,
         len: 4,
@@ -3087,7 +2904,6 @@ fn s11_const_claim_entry_va_must_match_value_va() {
         other => panic!("expected E_INVALID_REQUEST for const va mismatch, got {other:?}"),
     }
 
-    // Matching `const_val.va == fn_id.entry_va` -> committed!
     let good_const = ClaimValue::Const(ConstClaimValue {
         va: 0x402000,
         len: 4,
@@ -3118,7 +2934,6 @@ fn s14_has_dedicated_operator_uid_checks_all_agent_uids_and_group_membership() {
     let (secrets, mut cfg) = setup_trust_env(tmp.path(), sample, 1001, 1002, 2002, 2001);
     cfg = cfg.with_agent_uids(vec![2001, 2002, 2003]);
 
-    // Operator UID 2002 is in `agent_uids` -> NOT a dedicated operator UID!
     assert!(!cfg.has_dedicated_operator_uid());
 
     let runner = MockZone2BRunner::new(IsolationTier::MicrovmStrict, move |inp| {
@@ -3146,7 +2961,6 @@ fn s14_has_dedicated_operator_uid_checks_all_agent_uids_and_group_membership() {
         other => panic!("unexpected: {other:?}"),
     };
 
-    // Unsigned confirmation by UID 2002 (one of the agent UIDs) MUST be rejected!
     match engine.handle_human_request(
         2002,
         HumanRequest::ConfirmProposal {
@@ -3158,7 +2972,6 @@ fn s14_has_dedicated_operator_uid_checks_all_agent_uids_and_group_membership() {
         other => panic!("agent UID in agent_uids must not confirm unsigned: {other:?}"),
     }
 
-    // Distinct operator UID 2004 (not in agent_uids and not in lyse-users) is dedicated!
     engine.config_mut().operator_uid = 2004;
     assert!(engine.config().has_dedicated_operator_uid());
     assert!(matches!(
@@ -3172,7 +2985,6 @@ fn s14_has_dedicated_operator_uid_checks_all_agent_uids_and_group_membership() {
         HumanResponse::ProposalConfirmed { .. }
     ));
 
-    // Verify `is_uid_in_group` against the current user's real OS primary group and a bogus group.
     let cur_uid = unsafe { libc::geteuid() };
     let cur_gid = unsafe { libc::getegid() };
     let gr_ptr = unsafe { libc::getgrgid(cur_gid) };
@@ -3188,10 +3000,6 @@ fn s14_has_dedicated_operator_uid_checks_all_agent_uids_and_group_membership() {
     ));
 }
 
-// ===========================================================================
-// 18. Review Round 2 invariants: S4 (TrustEngine), S15, S16, S17, S18
-// ===========================================================================
-
 #[test]
 fn s4_trust_engine_authoritative_zone2b_replaces_poisoned_slice_map_and_unblocks_honest_claim() {
     let tmp = TempDir::new("s4-engine-slice-replace");
@@ -3200,14 +3008,12 @@ fn s4_trust_engine_authoritative_zone2b_replaces_poisoned_slice_map_and_unblocks
     let fake_slice = SliceSha256::digest(b"compromised-zone2a-poisoned-slice");
     let (secrets, cfg) = setup_trust_env(tmp.path(), sample, 1001, 1002, 1003, 1004);
 
-    // Zone 2B runner always computes and reports the real `real_slice` from the opaque sample.
     let runner = MockZone2BRunner::new(IsolationTier::MicrovmStrict, move |inp| {
         Ok(make_passing_verdict(inp, real_slice))
     });
     let store = TrustStore::open(tmp.path(), secrets.clone(), Duration::ZERO).unwrap();
     let mut engine = TrustEngine::new(store, cfg, runner as Arc<dyn Zone2BRunner>);
 
-    // 1. Compromised Zone 2A submits a poisoned `impl` claim with `fake_slice` (non-authoritative).
     let poisoned_val = sample_impl_value();
     let poisoned_claim_id = match engine.handle_trust_request(
         1002,
@@ -3234,9 +3040,6 @@ fn s4_trust_engine_authoritative_zone2b_replaces_poisoned_slice_map_and_unblocks
         Some((fake_slice, false))
     );
 
-    // 2. Run `handle_request_check` via `TrustEngine`: Zone 2B reports `real_slice`.
-    //    `TrustEngine` MUST replace the non-authoritative mapping with `(real_slice, true)`
-    //    and record a signed `Inconclusive(FnHashMismatch)` attestation (never `Verified`!).
     let att_id = match engine.handle_trust_request(
         1002,
         TrustRequest::RequestCheck {
@@ -3284,7 +3087,6 @@ fn s4_trust_engine_authoritative_zone2b_replaces_poisoned_slice_map_and_unblocks
         "Zone 2B must replace poisoned non-authoritative slice_map entry as authoritative=1"
     );
 
-    // 3. Subsequent honest claim + check for `real_slice` now succeeds and reaches `Verified`!
     let honest_val = sample_impl_value();
     let honest_claim_id = match engine.handle_trust_request(
         1002,
@@ -3341,8 +3143,6 @@ fn s15_verify_gid_ownership_and_modes_on_trust_v2b_and_per_check_socket() {
         "lookup_user_primary_gid should resolve current user's primary GID"
     );
 
-    // Pick a GID this process is allowed to chown to (prefer a supplementary GID distinct
-    // from `cur_gid` if present so we prove `chown` actually changed st_gid, else `cur_gid`).
     let mut target_gid = cur_gid;
     let mut gids = vec![0 as libc::gid_t; 64];
     let n = unsafe { libc::getgroups(gids.len() as libc::c_int, gids.as_mut_ptr()) };
@@ -3352,7 +3152,6 @@ fn s15_verify_gid_ownership_and_modes_on_trust_v2b_and_per_check_socket() {
         target_gid = alt;
     }
 
-    // 1. `TrustStore::open_with_verify_gid` sets `st_gid == target_gid` and mode `0750` on `trust-v2b/`.
     let mut store =
         TrustStore::open_with_verify_gid(tmp.path(), secrets, Duration::ZERO, Some(target_gid))
             .unwrap();
@@ -3360,8 +3159,6 @@ fn s15_verify_gid_ownership_and_modes_on_trust_v2b_and_per_check_socket() {
     assert_eq!(v2b_meta.gid(), target_gid);
     assert_eq!(v2b_meta.permissions().mode() & 0o777, 0o750);
 
-    // 2. Per-check socket created by `SpawnerZone2BRunner::run_check` has `st_gid == target_gid`
-    //    and mode `0660` BEFORE `lyse-vmm` connects!
     let spawner_bin = env!("CARGO_BIN_EXE_lyse-trust-spawner");
     let stat_out = tmp.path().join("sock-stat.txt");
     let stub_vmm = tmp.path().join("stat-vmm.py");
@@ -3457,7 +3254,6 @@ sock.close()
         "per-check socket must have st_gid={target_gid} and mode 0660"
     );
 
-    // 3. Unprivileged `chown` to an unowned GID MUST fail `configure_v2b_sock_dir` and `run_check`!
     if cur_uid != 0 {
         let bogus_gid = 999_997u32;
         assert!(
@@ -3520,7 +3316,6 @@ vsock_isolated=true
         Some(IsolationTier::MicrovmStrict)
     );
 
-    // Omitting `host_confinement_active` MUST reject `microvm-strict`!
     let missing_confinement = "\
 tier=microvm-strict
 backend=libkrun
@@ -3533,12 +3328,10 @@ vsock_isolated=true
     assert_eq!(parse_prove_output(missing_confinement, true), None);
     assert_eq!(parse_prove_output(missing_confinement, false), None);
 
-    // Setting `no_inet_in_guest=false` MUST reject `microvm-strict`!
     let inet_false = full.replace("no_inet_in_guest=true", "no_inet_in_guest=false");
     assert_eq!(parse_prove_output(&inet_false, true), None);
     assert_eq!(parse_prove_output(&inet_false, false), None);
 
-    // Every single one of the six strict flags must be present and `true`.
     for flag in [
         "hypervisor_available",
         "no_libkrunfw",
@@ -3592,8 +3385,6 @@ fn s17_submit_claim_claimed_fn_hash_wired_to_zone2b_and_enforces_inv_2b_7() {
             *seen_clone.lock().unwrap() = Some(expected_fn_hash);
         }
         let mut v = make_passing_verdict(inp, slice);
-        // Zone 2B computes a different `fn_content_hash` (even if it naively claimed Pass,
-        // `TrustEngine` independently enforces INV-2B-7!).
         v.fn_content_hash = zone2b_real_hash;
         Ok(v)
     });
@@ -3695,7 +3486,6 @@ fn s18_bytes_mode_enforces_nonzero_and_matching_fn_content_hash() {
         other => panic!("expected ClaimCommitted, got {other:?}"),
     };
 
-    // 1. Zero `fn_content_hash` in `CheckMode::Bytes` -> downgraded to `Inconclusive(FnHashMismatch)`.
     match engine.handle_trust_request(
         1002,
         TrustRequest::RequestCheck {
@@ -3712,7 +3502,6 @@ fn s18_bytes_mode_enforces_nonzero_and_matching_fn_content_hash() {
         other => panic!("expected Inconclusive(FnHashMismatch) for zero hash, got {other:?}"),
     }
 
-    // 2. Non-zero but mismatched `fn_content_hash` -> downgraded to `Inconclusive(FnHashMismatch)`.
     *returned_hash.lock().unwrap() = FnContentHash {
         alg: FnHashAlg::RangeV1,
         hash: Sha256::digest(b"different-range-hash"),
@@ -3733,7 +3522,6 @@ fn s18_bytes_mode_enforces_nonzero_and_matching_fn_content_hash() {
         other => panic!("expected Inconclusive(FnHashMismatch) for hash mismatch, got {other:?}"),
     }
 
-    // 3. Exact matching non-zero `fn_content_hash` -> `Pass` and claim reaches `Verified`!
     *returned_hash.lock().unwrap() = claimed_hash;
     match engine.handle_trust_request(
         1002,
@@ -3756,23 +3544,18 @@ fn s24_inv_2b_4_rejects_unauthorized_peer_uid_on_per_check_socket_and_shared_ver
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    // 1. `validate_verify_gid_exclusive` refuses a GID shared with any agent/daemon/operator UID
-    //    (e.g., macOS `staff` GID 20 shared by the current user).
     let current_uid = unsafe { libc::geteuid() } as u32;
     let current_gid = unsafe { libc::getegid() } as u32;
     let shared_err = lyse_trust::crypto::validate_verify_gid_exclusive(current_gid, &[current_uid])
         .expect_err("verify_gid shared with forbidden UID must be refused (INV-2B-4)");
     assert_eq!(shared_err.kind(), std::io::ErrorKind::PermissionDenied);
 
-    // An unused high GID with no non-existent/shared users passes.
     let unused_gid = 65_432u32;
     if !lyse_trust::crypto::is_uid_in_gid(current_uid, unused_gid) {
         lyse_trust::crypto::validate_verify_gid_exclusive(unused_gid, &[current_uid])
             .expect("dedicated unused verify_gid should pass");
     }
 
-    // 2. Per-check Zone 2B socket enforces `peer_uid == expected_peer_uid` BEFORE writing
-    //    the nonce and seed (`INV-2B-4`).
     let sock_root = std::path::PathBuf::from(format!("/tmp/lyse-s24-{}", std::process::id()));
     let _ = fs::remove_dir_all(&sock_root);
     fs::create_dir_all(&sock_root).unwrap();
@@ -3795,7 +3578,6 @@ fn s24_inv_2b_4_rejects_unauthorized_peer_uid_on_per_check_socket_and_shared_ver
             .expect("expected SpawnVmm");
         match req {
             lyse_trust::spawner::SpawnerRequest::SpawnVmm(_) => {
-                // Drain the 3 SCM_RIGHTS FDs (kernel, rootfs, sample).
                 for _ in 0..3 {
                     let mut buf = [0u8; 16];
                     let _ = lyse_proto::scm::recv_with_fd(&server_ctrl, &mut buf).unwrap();
@@ -3807,8 +3589,6 @@ fn s24_inv_2b_4_rejects_unauthorized_peer_uid_on_per_check_socket_and_shared_ver
             other => panic!("expected SpawnVmm, got {other:?}"),
         }
 
-        // Simulate an attacker running under a non-`lyse-verify` UID connecting to the
-        // per-check socket before the real VM and attempting to read the nonce/seed.
         let mut attacker = UnixStream::connect(&vsock_for_attacker).unwrap();
         attacker
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -3820,7 +3600,6 @@ fn s24_inv_2b_4_rejects_unauthorized_peer_uid_on_per_check_socket_and_shared_ver
             saw_clone.store(true, Ordering::SeqCst);
         }
 
-        // Expect `VmKillGuard` to send `KillVm` on rejection.
         let kill_req = lyse_trust::spawner::SpawnerRequest::decode_opt(&mut server_ctrl)
             .unwrap()
             .expect("expected KillVm");
@@ -3833,8 +3612,6 @@ fn s24_inv_2b_4_rejects_unauthorized_peer_uid_on_per_check_socket_and_shared_ver
             .unwrap();
     });
 
-    // Configure expected peer UID to a distinct UID (`current_uid + 1`) so the connecting
-    // `current_uid` process is rejected as an unauthorized non-verifier peer.
     let runner = SpawnerZone2BRunner::new_for_test(IsolationTier::MicrovmStrict, client_ctrl)
         .with_expected_peer_uid(current_uid.wrapping_add(1));
 
@@ -3908,8 +3685,6 @@ fn s25_const_claim_ignores_lyse_fnhash_v1_and_passes_with_range_v1() {
     let store = TrustStore::open(tmp.path(), secrets, Duration::ZERO).unwrap();
     let mut engine = TrustEngine::new(store, cfg, runner as Arc<dyn Zone2BRunner>);
 
-    // Even if a caller submits a `LyseFnHashV1` hash alongside a `const` claim, trustd ignores
-    // mismatched algorithms and sends zero `RangeV1` so `w-verify` binds the range hash cleanly.
     let const_val = ClaimValue::Const(ConstClaimValue {
         va: 0x403000,
         len: 4,
@@ -3958,9 +3733,6 @@ fn s25_const_claim_ignores_lyse_fnhash_v1_and_passes_with_range_v1() {
         ClaimTier::Verified
     );
 
-    // S28: a buggy `w-verify` that answers the zero `RangeV1` sentinel of a `const` claim
-    // with a `LyseFnHashV1` hash is never bound. The algorithm must match the expected one
-    // even when the expected hash is the zero sentinel.
     let tmp = TempDir::new("s28-const-wrong-alg");
     let (secrets, cfg) = setup_trust_env(tmp.path(), sample, 1001, 1002, 1003, 1004);
     let runner = MockZone2BRunner::new(IsolationTier::MicrovmStrict, move |inp| {
@@ -4013,10 +3785,6 @@ fn s25_const_claim_ignores_lyse_fnhash_v1_and_passes_with_range_v1() {
     assert_eq!(claim.attested_fn_hash, None);
 }
 
-// ===========================================================================
-// Wave 2: `fn_content_hash` Claim Transfer Invariants (ARCHITECTURE.md §4.3)
-// ===========================================================================
-
 #[test]
 fn w2_transfer_unique_hash_downgrades_verified_and_human_without_copying_attestations() {
     let tmp = TempDir::new("w2-transfer-unique");
@@ -4038,7 +3806,6 @@ fn w2_transfer_unique_hash_downgrades_verified_and_human_without_copying_attesta
     let store = TrustStore::open(tmp.path(), secrets.clone(), Duration::ZERO).unwrap();
     let mut engine = TrustEngine::new(store, cfg, runner);
 
-    // 1. Create a `Verified` Impl claim on `src_fn` (with a real signed Zone 2B attestation).
     let impl_val = sample_impl_value();
     let impl_claim_id = match engine.handle_trust_request(
         1002,
@@ -4081,7 +3848,6 @@ fn w2_transfer_unique_hash_downgrades_verified_and_human_without_copying_attesta
         ClaimTier::Verified
     );
 
-    // 2. Create a `Human` Name claim on `src_fn` via dedicated operator confirmation.
     let name_val = ClaimValue::Name("parse_frame".to_string());
     let proposal_id = match engine.handle_trust_request(
         1002,
@@ -4101,7 +3867,7 @@ fn w2_transfer_unique_hash_downgrades_verified_and_human_without_copying_attesta
         other => panic!("expected ClaimCommitted, got {other:?}"),
     };
     let confirm_resp = engine.handle_human_request(
-        1003, // dedicated operator UID
+        1003,
         HumanRequest::ConfirmProposal {
             proposal_id,
             signature: None,
@@ -4134,8 +3900,6 @@ fn w2_transfer_unique_hash_downgrades_verified_and_human_without_copying_attesta
     assert_eq!(att_count_before, 1);
     assert_eq!(check_count_before, 1);
 
-    // The `impl` claim transfers only with closure evidence: publish `facts.db` for both
-    // slices (one function, no callees, no data references).
     write_closure_facts(
         tmp.path(),
         src_slice,
@@ -4153,7 +3917,6 @@ fn w2_transfer_unique_hash_downgrades_verified_and_human_without_copying_attesta
         },
     );
 
-    // 3. Transfer claims from `src_slice` to `dst_slice`.
     let transfer_req = TransferClaimsRequest {
         src_slice_sha256: src_slice,
         dst_slice_sha256: dst_slice,
@@ -4186,11 +3949,6 @@ fn w2_transfer_unique_hash_downgrades_verified_and_human_without_copying_attesta
     assert_eq!(resp.skipped_refuted, 0);
     assert_eq!(resp.skipped_invalid_hash, 0);
 
-    // Verify all transferred claims on `dst_slice`:
-    // - Both downgraded to `Evidenced` (NEVER `Verified` or `Human`)
-    // - Both have `attested_fn_hash == None`
-    // - `origin_human == false`
-    // - ZERO new rows in `attestation` or `"check"`!
     let dst_claims = engine.store().list_claims_for_slice(&dst_slice).unwrap();
     assert_eq!(dst_claims.len(), 2);
     for c in &dst_claims {
@@ -4237,7 +3995,6 @@ fn w2_transfer_unique_hash_downgrades_verified_and_human_without_copying_attesta
         "transferred claims must have attestation_id = None"
     );
 
-    // 4. Re-running the same transfer is idempotent: skips existing claims and adds 0 rows.
     let seq_before_retry = engine.store().head_seq();
     let retry = match engine
         .handle_trust_request(1002, TrustRequest::TransferClaims(Box::new(transfer_req)))
@@ -4257,7 +4014,6 @@ fn w2_transfer_unique_hash_downgrades_verified_and_human_without_copying_attesta
         2
     );
 
-    // 5. Hash chain + CHECKPOINT verify cleanly after transfer.
     let priv_db = engine.store().private_db_path();
     let cp_path = engine.store().checkpoint_path().to_path_buf();
     let ver = verify_database_chain(&priv_db, &cp_path, &secrets.verifying_key()).unwrap();
@@ -4311,7 +4067,6 @@ fn w2_transfer_refuses_duplicate_or_invalid_hashes_in_source_or_destination() {
     let store = TrustStore::open(tmp.path(), secrets, Duration::ZERO).unwrap();
     let mut engine = TrustEngine::new(store, cfg, runner);
 
-    // Attach claims to every source function.
     for (fn_id, name) in [
         (src_fn_a, "fn_dup_src_a"),
         (src_fn_b, "fn_dup_src_b"),
@@ -4329,7 +4084,6 @@ fn w2_transfer_refuses_duplicate_or_invalid_hashes_in_source_or_destination() {
         src_slice_sha256: src_slice,
         dst_slice_sha256: dst_slice,
         src_fns: vec![
-            // Duplicate in source (appears twice in src, once in dst)
             TransferFnEntry {
                 fn_id: src_fn_a,
                 fn_content_hash: dup_src_hash,
@@ -4338,22 +4092,18 @@ fn w2_transfer_refuses_duplicate_or_invalid_hashes_in_source_or_destination() {
                 fn_id: src_fn_b,
                 fn_content_hash: dup_src_hash,
             },
-            // Duplicate in destination (appears once in src, twice in dst)
             TransferFnEntry {
                 fn_id: src_fn_c,
                 fn_content_hash: dup_dst_hash,
             },
-            // Zero hash (present in both, must NEVER match!)
             TransferFnEntry {
                 fn_id: src_fn_zero,
                 fn_content_hash: zero_hash,
             },
-            // RangeV1 hash (present in both, must NEVER match!)
             TransferFnEntry {
                 fn_id: src_fn_range,
                 fn_content_hash: range_hash,
             },
-            // Missing in destination
             TransferFnEntry {
                 fn_id: src_fn_unmatched,
                 fn_content_hash: unmatched_hash,
@@ -4404,7 +4154,6 @@ fn w2_transfer_refuses_duplicate_or_invalid_hashes_in_source_or_destination() {
             .is_empty()
     );
 
-    // Self-transfer (src == dst) is rejected with E_INVALID_REQUEST.
     let self_req = TransferClaimsRequest {
         src_slice_sha256: src_slice,
         dst_slice_sha256: src_slice,
@@ -4437,12 +4186,10 @@ fn w2_transfer_preserves_guess_skips_refuted_verifies_chain_and_honors_dry_run()
     let store = TrustStore::open(tmp.path(), secrets.clone(), Duration::ZERO).unwrap();
     let mut engine = TrustEngine::new(store, cfg, runner);
 
-    // 1. `Guess` Name claim -> must stay `Guess`.
     let r_guess =
         engine.handle_trust_request(1002, submit_name_req(src_fn, src_slice, "guess_fn", 0));
     assert!(matches!(r_guess, TrustResponse::ClaimCommitted { .. }));
 
-    // 2. `Evidenced` Type claim -> must stay `Evidenced`.
     let type_val = ClaimValue::Type("struct hdr { uint32_t magic; };".to_string());
     let r_ev = engine.handle_trust_request(
         1002,
@@ -4464,7 +4211,6 @@ fn w2_transfer_preserves_guess_skips_refuted_verifies_chain_and_honors_dry_run()
     );
     assert!(matches!(r_ev, TrustResponse::ClaimCommitted { .. }));
 
-    // 3. Refuted (contradicted via failed mechanical check) Sig claim -> must NOT transfer!
     let bad_sig = ClaimValue::Sig("int wrong_sig(int a, int b, int c)".to_string());
     let r_refuted = engine.handle_trust_request(
         1002,
@@ -4486,7 +4232,6 @@ fn w2_transfer_preserves_guess_skips_refuted_verifies_chain_and_honors_dry_run()
     );
     assert!(matches!(r_refuted, TrustResponse::ClaimCommitted { .. }));
 
-    // 4. Retracted Note claim -> must NOT transfer!
     let note_val = ClaimValue::Note(NoteClaimValue {
         tag: NoteTag::Todo,
         text: "retracted note".to_string(),
@@ -4516,7 +4261,6 @@ fn w2_transfer_preserves_guess_skips_refuted_verifies_chain_and_honors_dry_run()
     let seq_before = engine.store().head_seq();
     let cp_before = CheckpointRecord::read_file(engine.store().checkpoint_path()).unwrap();
 
-    // Dry run MUST report exact counts while mutating NOTHING!
     let dry_req = TransferClaimsRequest {
         src_slice_sha256: src_slice,
         dst_slice_sha256: dst_slice,
@@ -4555,7 +4299,6 @@ fn w2_transfer_preserves_guess_skips_refuted_verifies_chain_and_honors_dry_run()
             .is_empty()
     );
 
-    // Real transfer commits exactly the 2 positive claims (`Guess` + `Evidenced`).
     let mut real_req = dry_req;
     real_req.dry_run = false;
     let real_resp =
@@ -4586,7 +4329,6 @@ fn w2_transfer_preserves_guess_skips_refuted_verifies_chain_and_honors_dry_run()
     assert_eq!(type_c.value, type_val);
     assert!(!dst_claims.iter().any(|c| c.value == bad_sig));
 
-    // Reopen fresh TrustStore from disk and verify full hash chain + CHECKPOINT!
     let priv_db = engine.store().private_db_path();
     let cp_path = engine.store().checkpoint_path().to_path_buf();
     drop(engine);
@@ -4620,7 +4362,6 @@ fn w2_transfer_skips_const_claims_and_caps_human_notes_at_guess() {
     let store = TrustStore::open(tmp.path(), secrets, Duration::ZERO).unwrap();
     let mut engine = TrustEngine::new(store, cfg, runner);
 
-    // 1. Evidenced Const claim on source: must be SKIPPED on transfer (S3).
     let const_val = ClaimValue::Const(ConstClaimValue {
         va: src_fn.entry_va,
         len: 4,
@@ -4648,8 +4389,6 @@ fn w2_transfer_skips_const_claims_and_caps_human_notes_at_guess() {
         TrustResponse::ClaimCommitted { .. }
     ));
 
-    // 2. Human-confirmed Note claim on source: must transfer capped at `Guess`,
-    //    never `Evidenced` (S4, §4.4).
     let note_val = ClaimValue::Note(NoteClaimValue {
         tag: NoteTag::Crypto,
         text: "aes round key schedule".to_string(),
@@ -4717,11 +4456,6 @@ fn w2_transfer_skips_const_claims_and_caps_human_notes_at_guess() {
     );
 }
 
-// ===========================================================================
-// 29b. V3-1C: `impl` transfer requires an unchanged closure (callees + referenced data)
-// ===========================================================================
-
-/// `facts.db` tables read by the `impl` closure check, copied from `lysed`'s DDL.
 const CLOSURE_FACTS_DDL: &str = r#"
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE seg (
@@ -4757,20 +4491,14 @@ CREATE TABLE sym (
 );
 "#;
 
-/// Rows of one published `facts.db`.
 #[derive(Default)]
 struct ClosureFacts<'a> {
-    /// `(entry_va, size, fn_content_hash)`.
     fns: &'a [(u64, u64, FnContentHash)],
-    /// `(caller_va, site_va, callee_va, kind)`.
     calls: &'a [(u64, u64, u64, &'a str)],
-    /// `(fn_va, from_va, to_va, kind)`.
     xrefs: &'a [(u64, u64, u64, &'a str)],
-    /// `(va, size, file_off, file_size, perm, kind)`.
     segs: &'a [(u64, u64, u64, u64, &'a str, &'a str)],
 }
 
-/// Publish `<state>/ws/<slice>/facts.db` the way `lysed` lays it out.
 fn write_closure_facts(state: &Path, slice: SliceSha256, facts: &ClosureFacts<'_>) {
     let dir = state.join("ws").join(slice.to_string());
     fs::create_dir_all(&dir).unwrap();
@@ -4832,13 +4560,6 @@ fn write_closure_facts(state: &Path, slice: SliceSha256, facts: &ClosureFacts<'_
 const CL_CODE_SIZE: u64 = 0x400;
 const CL_RO_SIZE: u64 = 0x100;
 
-/// A thin slice for the closure scenarios:
-/// - `caller` at `code_va` calls `helper` at `code_va + 0x100` and reads a 256-byte table
-///   at `ro_va`;
-/// - `helper` tail-calls `caller` and calls itself (a cyclic call graph).
-///
-/// `code_fill` stands in for code bytes that differ between builds (displacements), so the
-/// two slices have different `slice_sha256` even when the closure is unchanged.
 struct ClosureSlice {
     bytes: Vec<u8>,
     caller: FnId,
@@ -4856,7 +4577,6 @@ fn closure_slice(
     publish_facts: bool,
 ) -> ClosureSlice {
     assert_eq!(table.len() as u64, CL_RO_SIZE);
-    // `caller` is byte-identical (equal `fn_content_hash`) in every scenario.
     let caller_hash = FnContentHash {
         alg: FnHashAlg::LyseFnHashV1,
         hash: Sha256::digest(b"closure-caller-body"),
@@ -4869,7 +4589,6 @@ fn closure_slice(
         ..caller
     };
 
-    // Content-addressed slice copy, as `lysed` stores it under `<state>/samples/`.
     let samples = state.join("samples");
     fs::create_dir_all(&samples).unwrap();
     fs::write(samples.join(slice.to_string()), &bytes).unwrap();
@@ -4942,8 +4661,6 @@ enum DstChange {
     MissingFacts,
 }
 
-/// Run one source -> destination transfer where `caller` carries a `Name` and an `impl`
-/// claim. Returns the dry-run outcome (closure decisions) and the committed wire summary.
 fn run_closure_transfer(
     label: &str,
     change: DstChange,
@@ -4979,7 +4696,6 @@ fn run_closure_transfer(
         &table,
         true,
     );
-    // The destination build moves both code and data.
     let dst = closure_slice(
         tmp.path(),
         0x50_2000,
@@ -5017,7 +4733,6 @@ fn run_closure_transfer(
         dry_run: true,
     };
 
-    // Dry run through the library API to read the closure decisions.
     let state = tmp.path().to_path_buf();
     let samples = state.join("samples");
     let outcome = execute_transfer(
@@ -5031,7 +4746,6 @@ fn run_closure_transfer(
     .unwrap();
     assert!(!outcome.mutated);
 
-    // Real transfer through `trustd.sock` semantics.
     req.dry_run = false;
     let resp = match engine.handle_trust_request(1002, TrustRequest::TransferClaims(Box::new(req)))
     {
@@ -5118,11 +4832,6 @@ fn v3_missing_closure_evidence_refuses_impl_but_transfers_name() {
     assert!(!dst_values.contains(&sample_impl_value()));
 }
 
-// ===========================================================================
-// 30. D6 `--trust-uid` check and the test-only `local-process` Zone 2B runner
-// ===========================================================================
-
-/// Submit `value` for `fn_id` as `uid` and return the committed claim ID.
 fn submit_evidenced(
     engine: &mut TrustEngine,
     uid: u32,
@@ -5154,7 +4863,6 @@ fn d6_trust_uid_must_be_the_effective_uid() {
     let e = check_trust_uid(Some(1001), 501).unwrap_err();
     assert!(e.contains("--trust-uid 1001") && e.contains("501"), "{e}");
 
-    // The daemon refuses a forged `--trust-uid` before it touches any state.
     let euid = unsafe { libc::geteuid() };
     let tmp = TempDir::new("d6-trust-uid");
     let trustd = env!("CARGO_BIN_EXE_lyse-trustd");
@@ -5173,7 +4881,6 @@ fn d6_trust_uid_must_be_the_effective_uid() {
     assert!(stderr.contains("INV-TIER-3"), "{stderr}");
     assert!(!tmp.path().join("state").exists(), "no state was created");
 
-    // Its own UID passes the check (and then fails on the missing state, not on the UID).
     let out = Command::new(trustd)
         .args(["--state", tmp.path().join("state").to_str().unwrap()])
         .args(["--trust-uid", &euid.to_string()])
@@ -5195,7 +4902,6 @@ fn local_verify_flags_are_refused_by_release_builds() {
         lld: None,
         allow_single_uid_for_test: single,
     };
-    // A production release build (no `local-verify-test`) refuses every test-only flag.
     assert_eq!(
         validate_local_verify_flags(&local(false), false, false),
         Err(LocalVerifyFlagError::NotCompiled("--zone2b"))
@@ -5225,7 +4931,6 @@ fn local_verify_flags_are_refused_by_release_builds() {
     let msg = LocalVerifyFlagError::NotCompiled("--zone2b").to_string();
     assert!(msg.starts_with("E_UNSUPPORTED:") && msg.contains("local-verify-test"));
 
-    // A test build: the single-UID override needs the local runner.
     assert_eq!(
         validate_local_verify_flags(&single_only, true, false),
         Err(LocalVerifyFlagError::SingleUidNeedsLocalProcess)
@@ -5255,8 +4960,6 @@ fn local_verify_flags_are_refused_by_release_builds() {
         Err(LocalVerifyFlagError::Missing("--sleigh-dir"))
     );
 
-    // `--clang` / `--lld`: refused by release builds, need the local runner, and carried
-    // into the setup unchanged.
     for (flags, flag) in [
         (
             LocalVerifyFlags {
@@ -5292,7 +4995,6 @@ fn local_verify_flags_are_refused_by_release_builds() {
     assert_eq!(setup.lld, Some(PathBuf::from("/tc/ld.lld")));
 }
 
-/// The daemon binary itself: what this build does with the test-only flags.
 #[test]
 fn lyse_trustd_validates_local_verify_flags() {
     let tmp = TempDir::new("trustd-local-flags");
@@ -5332,7 +5034,6 @@ fn lyse_trustd_validates_local_verify_flags() {
         let (code, err) = run(&with_spawner);
         assert_eq!(code, Some(2));
         assert!(err.contains("--spawner-bin"), "{err}");
-        // Toolchain flags need the local runner and must name executable files.
         let (code, err) = run(&["--clang", "/bin/sh"]);
         assert_eq!(code, Some(2));
         assert!(
@@ -5356,7 +5057,6 @@ fn lyse_trustd_validates_local_verify_flags() {
             );
         }
     } else {
-        // Release build without `local-verify-test`: every test-only flag is refused, typed.
         for args in [
             &local[..],
             &["--allow-single-uid-for-test"][..],
@@ -5375,15 +5075,12 @@ fn lyse_trustd_validates_local_verify_flags() {
     );
 }
 
-/// INV-TIER-3 on a single-UID install: the override needs BOTH the flag and the
-/// test-only local runner; nothing else ever signs.
 #[test]
 #[cfg(any(debug_assertions, feature = "local-verify-test"))]
 fn inv_tier_3_single_uid_signs_only_with_override_and_local_runner() {
     let tmp = TempDir::new("tier3-override");
     let sample = b"sample-tier3-override";
     let (fn_id, slice) = sample_fn_id(sample, 0x401000);
-    // Every role is the same UID: no separation.
     let (secrets, mut cfg) = setup_trust_env(tmp.path(), sample, 1001, 1001, 1001, 1001);
     cfg.check_lyse_users_group = false;
     assert!(!cfg.has_uid_separation());
@@ -5423,7 +5120,6 @@ fn inv_tier_3_single_uid_signs_only_with_override_and_local_runner() {
         );
     };
 
-    // 1. Local runner, no override: unsupported, the runner is never reached.
     let store = TrustStore::open(tmp.path(), secrets.clone(), Duration::ZERO).unwrap();
     let mut engine = TrustEngine::new(store, cfg.clone(), local.clone() as Arc<dyn Zone2BRunner>);
     assert!(!engine.single_uid_test_override_active());
@@ -5431,7 +5127,6 @@ fn inv_tier_3_single_uid_signs_only_with_override_and_local_runner() {
     unsupported(&mut engine, claim_id);
     drop(engine);
 
-    // 2. Override, but a runner that is not the local test runner: still unsupported.
     let mut cfg_override = cfg.clone();
     cfg_override.allow_single_uid_for_test = true;
     let store = TrustStore::open(tmp.path(), secrets.clone(), Duration::ZERO).unwrap();
@@ -5445,8 +5140,6 @@ fn inv_tier_3_single_uid_signs_only_with_override_and_local_runner() {
     assert_eq!(called.load(Ordering::SeqCst), 0);
     drop(engine);
 
-    // 3. Override and the local runner: the gate opens and the check reaches the runner
-    //    (whose w-verify is missing here, so the check fails without any attestation).
     let store = TrustStore::open(tmp.path(), secrets, Duration::ZERO).unwrap();
     let mut engine = TrustEngine::new(store, cfg_override, local as Arc<dyn Zone2BRunner>);
     assert!(engine.single_uid_test_override_active());
@@ -5463,8 +5156,6 @@ fn inv_tier_3_single_uid_signs_only_with_override_and_local_runner() {
     );
 }
 
-/// Real `w-verify` `equiv` and `bytes` checks through `LocalProcessZone2BRunner` on a
-/// single-UID install with the override: both are signed, both `process-jailed-degraded`.
 #[test]
 #[cfg(any(debug_assertions, feature = "local-verify-test"))]
 fn local_process_runner_signs_real_equiv_and_bytes_checks_as_degraded() {
@@ -5528,16 +5219,12 @@ fn local_process_runner_signs_real_equiv_and_bytes_checks_as_degraded() {
                 .contains(&AssumptionCode::ProcessJailedDegraded)
         );
     }
-    // INV-2B-1: every per-check scratch directory was removed.
     let left: Vec<_> = fs::read_dir(&scratch_root)
         .map(|d| d.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
     assert!(left.is_empty(), "leftover scratch: {left:?}");
 }
 
-/// The rootless evaluation stack end to end: a real `lyse-trustd` process with
-/// `--zone2b local-process --allow-single-uid-for-test` signs a real `w-verify` check as
-/// `process-jailed-degraded`; the same daemon without the override refuses (INV-TIER-3).
 #[test]
 #[cfg(any(debug_assertions, feature = "local-verify-test"))]
 fn lyse_trustd_local_process_signs_single_uid_checks_only_with_override() {
@@ -5658,7 +5345,6 @@ fn lyse_trustd_local_process_signs_single_uid_checks_only_with_override() {
             panic!("expected a signed pass, got {resp:?}");
         };
         drop(daemon);
-        // Read the signed attestation back from the published snapshot.
         let conn = Connection::open_with_flags(
             state.join("trust-pub/claims.db"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -5677,7 +5363,6 @@ fn lyse_trustd_local_process_signs_single_uid_checks_only_with_override() {
         assert_eq!(p.verdict, Verdict::Pass);
         assert_eq!(p.isolation_tier, IsolationTier::ProcessJailedDegraded);
         assert_eq!(p.entry_va, entry_va);
-        // The verifier image hash is the hash of the w-verify that ran.
         assert_eq!(
             p.verifier_image_hash,
             Sha256::digest(&fs::read(fs::canonicalize(&w_verify_bin).unwrap()).unwrap())

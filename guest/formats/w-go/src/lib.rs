@@ -1,16 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-go`: the lyse Wave 2 Go format worker (§9.4).
-//!
-//! - [`pclntab`]: function and file tables (Go 1.2 to 1.20+).
-//! - [`buildinfo`]: toolchain version and module information.
-//! - [`garble`]: obfuscation heuristics, reported as counts and a verdict.
-//!
-//! Sections are located through `object` (ELF, Mach-O, PE), with a raw
-//! scan as fallback for stripped section tables. Reports go through
-//! [`out::JsonOut`], which accepts only closed names, numbers, digests, and
-//! canonical handles (INV-RED-2..5).
-
 pub mod buildinfo;
 #[doc(hidden)]
 pub mod fixture;
@@ -80,10 +69,8 @@ pub struct Report {
 
 struct Layout {
     container: Container,
-    /// `(name match index, file offset, size)` per Go section.
     pcln: Option<(usize, usize)>,
     binfo: Option<(usize, usize)>,
-    /// `(address, size, file offset)` of sections with file data.
     map: Vec<(u64, u64, usize)>,
 }
 
@@ -129,7 +116,6 @@ fn layout(file: &[u8]) -> Layout {
     l
 }
 
-/// Analyze one target file. Malformed content becomes numeric error codes.
 pub fn analyze(file: &[u8]) -> Report {
     let l = layout(file);
     let pcln = match l.pcln {
@@ -237,7 +223,6 @@ impl Report {
     }
 }
 
-/// Read a target file with the [`MAX_INPUT`] cap.
 pub fn read_target(path: &std::path::Path) -> Result<Vec<u8>, TypedError> {
     use std::io::Read;
     let f = std::fs::File::open(path).map_err(|_| TypedError::new(ErrorCode::NotFound, 1))?;

@@ -1,9 +1,9 @@
 # `engines/binja`: read-only Binary Ninja engine for lyse
 
-`w-binja` is the Wave 2 T3 engine backed by Binary Ninja's headless core,
+`w-binja` is an optional T3 engine backed by Binary Ninja's headless core,
 through the `binaryninja` Rust crate at tag `stable/6.0.10905` (Apache-2.0
 bindings), with library matching from Vector35 WARP `1.0.1` (Apache-2.0).
-See `docs/ARCHITECTURE.md` §8.2 (tier ladder), §9.4 (Wave 2 scope), and §6
+See `docs/ARCHITECTURE.md` §8.2 (tier ladder), §9.4 (optional engines), and §6
 (closed typed-token redaction).
 
 Binary Ninja is **provided and licensed by the user**. lyse never bundles,

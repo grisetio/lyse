@@ -3,7 +3,7 @@ name = "w-jvm"
 version = "0.1.0"
 edition = "2024"
 license-file = "../../../LICENSE"
-description = "lyse Wave 2 format worker: JVM classfile (0xCAFEBABE, major 45-69), JAR archive parser, and Vineflower Token IR adapter"
+description = "lyse format worker: JVM classfile (0xCAFEBABE, major 45-69), JAR archive parser, and Vineflower Token IR adapter"
 publish = false
 
 [lib]

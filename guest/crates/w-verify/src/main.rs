@@ -1,25 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-verify` CLI entrypoint.
-//!
-//! - Default mode (Zone 2B worker invoked by `lyse-guest`): reads one closed
-//!   `WorkerRequest::VerifyCheck` frame from stdin, verifies it against the
-//!   read-only sample device/file, and writes one `WorkerResponse::TypedVerdict`
-//!   (or `WorkerResponse::Error`) frame to stdout.
-//! - Internal `--role harness | target-emu | candidate-emu` modes: isolated
-//!   child processes spawned by the coordinator for `equiv` mode (`INV-2B-5`).
-//!
-//! Toolchain pins: `--clang <path>` (or `$LYSE_CLANG`) and `--lld <path>` (or
-//! `$LYSE_LLD` / `$LYSE_VERIFY_LLD`). A Nix wrapper script given for either is
-//! replaced by the real binary it runs. The verifier compiles candidates with
-//! `clang -c` and relocates the object itself, so `ld.lld` is never run here; a
-//! pinned one is still checked at start so a broken image fails with its own
-//! detail code instead of later and less clearly.
-//!
-//! A failed check is answered with `WorkerFailed` and the
-//! [`w_verify::coordinator::verify_detail`] code of its class, and a one-line
-//! reason goes to stderr (never to the host, INV-RED-5).
-
 use std::io::{self, BufReader, BufWriter};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -120,8 +100,6 @@ fn parse_args() -> Result<CliArgs, String> {
     })
 }
 
-/// The pinned `ld.lld` (`--lld`, `$LYSE_LLD`, `$LYSE_VERIFY_LLD`), resolved, if
-/// one is pinned and it is not an executable file.
 fn broken_lld_pin(explicit: Option<&std::path::Path>) -> Option<VerifyError> {
     let pinned = explicit.is_some()
         || ["LYSE_LLD", "LYSE_VERIFY_LLD"]
@@ -138,8 +116,6 @@ fn broken_lld_pin(explicit: Option<&std::path::Path>) -> Option<VerifyError> {
     (!runnable).then(|| VerifyError::LldUnavailable(lld.display().to_string()))
 }
 
-/// One line for stderr: the detail code and the error text, printable ASCII
-/// only and capped, so it stays a short operator hint.
 fn stderr_reason(e: &VerifyError) -> String {
     const MAX: usize = 240;
     let text: String = e

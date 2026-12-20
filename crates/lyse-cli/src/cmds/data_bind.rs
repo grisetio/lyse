@@ -1,20 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `--data [name=]0xVA:LEN[:type]`: bind a static table of the target as a C array for
-//! `lyse calc` and `lyse claim impl`.
-//!
-//! An agent porting a cipher or checksum otherwise copies an S-box or CRC table out of
-//! `lyse mem --u32` by hand. `--data` reads the exact bytes from the workspace sample
-//! and hands them to the C source as `const <type> <name>[N]` plus `const size_t
-//! <name>_len = N` (element count). The reader fails closed: every SQLite error,
-//! arithmetic overflow, unmapped or zero-filled (`.bss`) range, segment crossing,
-//! code range inside a function body, or overlap with a sample-backed `sym` / `imp`
-//! byte range is an error, never a silent skip.
-//!
-//! Bytes only ever become hex numeric literals (`0x..`). A range that T0 also lists in
-//! `str` (a ChaCha constant, an AES S-box) is allowed: `calc` stdout is gated to
-//! `[0-9a-fx\n]` (INV-RED-7) and `claim impl` source is shown framed (INV-RED-6).
-
 use std::fs::File;
 
 use lyse_proto::exit_code::ExitCode;
@@ -26,19 +11,13 @@ use crate::db::{SegRow, WorkspaceSnapshot};
 use crate::env::LyseEnv;
 use crate::error::CliError;
 
-/// Most `--data` bindings on one command.
 pub const MAX_BINDINGS: usize = 16;
-/// Most bytes in one binding.
 pub const MAX_BINDING_BYTES: u64 = 16_384;
-/// Most bytes across all bindings of one command.
 pub const MAX_TOTAL_BYTES: u64 = 65_536;
-/// Longest binding name (the `^[A-Za-z_][A-Za-z0-9_]{0,31}$` rule).
 const MAX_NAME_LEN: usize = 32;
 
-/// The `--data` grammar, for usage text and errors.
 pub const SPEC_HINT: &str = "[name=]0xVA:LEN[:u8|u16|u32|u64|u16be|u32be|u64be]";
 
-/// C17 / C23 keywords and common compiler extension keywords.
 const C_KEYWORDS: &[&str] = &[
     "auto",
     "break",
@@ -99,27 +78,19 @@ const C_KEYWORDS: &[&str] = &[
     "fortran",
 ];
 
-/// Typedefs and macros of the four allowed headers that a binding name would shadow
-/// or break (`_t`, `_MAX`, `_MIN`, `_C`, and `_WIDTH` suffixes are rejected by rule).
 const HEADER_NAMES: &[&str] = &["NULL", "offsetof", "CHAR_BIT", "MB_LEN_MAX", "noreturn"];
 
-/// Names the `calc` prelude declares (besides the Ghidra intrinsics and the crypto
-/// helpers of [`calc::CRYPTO_HELPERS`]).
 const PRELUDE_NAMES: &[&str] = &[
     "out_hex", "out_u64", "memcpy", "memset", "memmove", "memcmp", "strlen", "calc",
 ];
 
-/// Ghidra / Kuna intrinsic families defined in the `calc` prelude.
 const INTRINSIC_PREFIXES: &[&str] = &[
     "CONCAT", "ZEXT", "SEXT", "SUB", "CARRY", "SCARRY", "SBORROW",
 ];
 
-/// Element type of a binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ElemType {
-    /// Bytes per element: 1, 2, 4, or 8.
     pub width: usize,
-    /// Big-endian decoding (`u16be`, `u32be`, `u64be`).
     pub big_endian: bool,
 }
 
@@ -138,7 +109,6 @@ impl ElemType {
         Some(Self { width, big_endian })
     }
 
-    /// The C element type.
     pub fn c_type(self) -> &'static str {
         match self.width {
             1 => "uint8_t",
@@ -148,7 +118,6 @@ impl ElemType {
         }
     }
 
-    /// Elements per initializer line.
     fn per_line(self) -> usize {
         match self.width {
             1 | 2 => 16,
@@ -158,7 +127,6 @@ impl ElemType {
     }
 }
 
-/// One parsed `--data` spec (not yet checked against the workspace).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataSpec {
     pub name: String,
@@ -168,13 +136,11 @@ pub struct DataSpec {
 }
 
 impl DataSpec {
-    /// Number of `elem` elements.
     pub fn count(&self) -> u64 {
         self.len / self.elem.width as u64
     }
 }
 
-/// A spec bound to the exact sample bytes at `[va, va + len)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedBinding {
     pub spec: DataSpec,
@@ -182,7 +148,6 @@ pub struct ResolvedBinding {
 }
 
 impl ResolvedBinding {
-    /// The decoded element values in order.
     pub fn values(&self) -> impl Iterator<Item = u64> + '_ {
         let elem = self.spec.elem;
         self.bytes.chunks_exact(elem.width).map(move |chunk| {
@@ -205,7 +170,6 @@ fn usage(msg: impl std::fmt::Display) -> CliError {
     CliError::usage(format!("E_INVALID_REQUEST: --data {msg}"))
 }
 
-/// Appends a one-line `# hint:` recovery example to a `--data` usage error that has none.
 pub fn with_data_hint(mut e: CliError, hint: &str) -> CliError {
     if e.code == ExitCode::UsageError && !e.message.contains("\n# hint:") {
         e.message.push('\n');
@@ -214,8 +178,6 @@ pub fn with_data_hint(mut e: CliError, hint: &str) -> CliError {
     e
 }
 
-/// Parse every `--data` spec and enforce the count, size, and name rules. Touches no
-/// file: callers run this before opening any workspace.
 pub fn parse_data_specs(specs: &[String]) -> Result<Vec<DataSpec>, CliError> {
     if specs.len() > MAX_BINDINGS {
         return Err(usage(format!(
@@ -245,7 +207,6 @@ pub fn parse_data_specs(specs: &[String]) -> Result<Vec<DataSpec>, CliError> {
     Ok(out)
 }
 
-/// Parse one `[name=]0xVA:LEN[:type]` spec.
 pub fn parse_data_spec(raw: &str) -> Result<DataSpec, CliError> {
     let (name, rest) = match raw.split_once('=') {
         Some((n, r)) => (Some(n), r),
@@ -318,8 +279,6 @@ pub fn parse_data_spec(raw: &str) -> Result<DataSpec, CliError> {
     })
 }
 
-/// Enforce `^[A-Za-z_][A-Za-z0-9_]{0,31}$` and reject names that collide with C,
-/// the allowed headers, the `calc` prelude and runner, or `calc`'s banned identifiers.
 fn validate_name(name: &str) -> Result<(), CliError> {
     let b = name.as_bytes();
     let shaped = !b.is_empty()
@@ -337,7 +296,6 @@ fn validate_name(name: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Why `ident` cannot name a binding, if it cannot.
 fn reserved_reason(ident: &str) -> Option<&'static str> {
     if C_KEYWORDS.contains(&ident) {
         return Some("C keyword");
@@ -368,7 +326,6 @@ fn reserved_reason(ident: &str) -> Option<&'static str> {
     None
 }
 
-/// `CONCAT44`, `SUB168`, ...: an intrinsic family prefix followed by digits only.
 fn is_intrinsic_name(ident: &str) -> bool {
     INTRINSIC_PREFIXES.iter().any(|p| {
         ident
@@ -377,12 +334,6 @@ fn is_intrinsic_name(ident: &str) -> bool {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Fail-closed workspace reader
-// ---------------------------------------------------------------------------
-
-/// Parse `specs`, open the workspace read-only, check every range, and read its
-/// exact bytes from the sample. Any doubt is an error.
 pub fn resolve_data_bindings(
     env: &LyseEnv,
     specs: &[String],
@@ -415,13 +366,9 @@ pub fn resolve_data_bindings(
         .collect()
 }
 
-/// Facts the range checks need, loaded once per command.
 #[derive(Debug)]
 struct RangeChecker {
-    /// The `seg` permission column (`perm` in the daemon schema, `perms` in older
-    /// fixtures), if any.
     perm_col: Option<&'static str>,
-    /// Sample-backed `sym` / `imp` byte ranges `[lo, hi)`.
     sample_ranges: Vec<(&'static str, u64, u64)>,
 }
 
@@ -431,7 +378,6 @@ fn sql_err(what: &str, e: rusqlite::Error) -> CliError {
     ))
 }
 
-/// Column names of `table`, lowercased (empty when the table does not exist).
 fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, CliError> {
     let mut stmt = conn
         .prepare("SELECT name FROM pragma_table_info(?1)")
@@ -507,7 +453,6 @@ impl RangeChecker {
         })
     }
 
-    /// Check one range and return its sample file offset.
     fn check(&self, snap: &WorkspaceSnapshot, spec: &DataSpec) -> Result<u64, CliError> {
         let va = spec.va;
         let len = spec.len;
@@ -583,7 +528,6 @@ impl RangeChecker {
         Ok(file_off)
     }
 
-    /// The segment's permission string has `x`.
     fn seg_is_exec(&self, snap: &WorkspaceSnapshot, seg: &SegRow) -> Result<bool, CliError> {
         let Some(col) = self.perm_col else {
             return Ok(false);
@@ -597,8 +541,6 @@ impl RangeChecker {
     }
 }
 
-/// The entry of a function whose body overlaps `[lo, hi)`, if any. A function with
-/// size 0 counts as covering its entry byte.
 fn overlapping_fn(conn: &Connection, lo: u64, hi: u64) -> Result<Option<u64>, CliError> {
     let mut stmt = conn
         .prepare("SELECT entry_va, size FROM fn")
@@ -622,11 +564,6 @@ fn overlapping_fn(conn: &Connection, lo: u64, hi: u64) -> Result<Option<u64>, Cl
     Ok(None)
 }
 
-// ---------------------------------------------------------------------------
-// C renderers (hex numeric literals only)
-// ---------------------------------------------------------------------------
-
-/// The initializer body: hex literals, `per_line` per line.
 fn initializer(b: &ResolvedBinding) -> String {
     let digits = b.spec.elem.width * 2;
     let per_line = b.spec.elem.per_line();
@@ -640,7 +577,6 @@ fn initializer(b: &ResolvedBinding) -> String {
     out
 }
 
-/// Trusted `calc` prelude declarations of every binding (`extern const`).
 pub fn render_calc_extern_decls(bindings: &[ResolvedBinding]) -> String {
     let mut out = String::new();
     for b in bindings {
@@ -656,8 +592,6 @@ pub fn render_calc_extern_decls(bindings: &[ResolvedBinding]) -> String {
     out
 }
 
-/// One-line `# data: ...` receipt of resolved bindings (element count and byte
-/// length, zero target bytes) so agents catch byte-vs-element mistakes immediately.
 pub fn format_binding_summary(bindings: &[ResolvedBinding]) -> String {
     let items: Vec<String> = bindings
         .iter()
@@ -676,7 +610,6 @@ pub fn format_binding_summary(bindings: &[ResolvedBinding]) -> String {
     format!("# data: {}", items.join(", "))
 }
 
-/// The separate trusted translation unit (`lyse_data.c`) defining every binding.
 pub fn render_calc_data_unit(bindings: &[ResolvedBinding]) -> String {
     let mut out = String::from("#include <stdint.h>\n#include <stddef.h>\n");
     for b in bindings {
@@ -694,8 +627,6 @@ pub fn render_calc_data_unit(bindings: &[ResolvedBinding]) -> String {
     out
 }
 
-/// `static const` definitions prepended to a `claim impl` source. The two headers
-/// come first so the element types exist; the candidate may include them again.
 pub fn render_claim_static_decls(bindings: &[ResolvedBinding]) -> String {
     if bindings.is_empty() {
         return String::new();
@@ -800,7 +731,6 @@ mod tests {
             );
             assert!(err.message.contains(needle), "{bad}: {}", err.message);
         }
-        // 32 characters is the longest name.
         assert!(spec("abcdefghijklmnopqrstuvwxyzABCDEF=0x1000:4").is_ok());
     }
 
@@ -857,7 +787,6 @@ mod tests {
                 err.message
             );
         }
-        // The crypto helpers are reserved too, at any table size.
         for name in [
             "rotl32", "rotr32", "rotl64", "rotr64", "bswap16", "bswap32", "bswap64", "modinv32",
             "modinv64", "inv_sbox",
@@ -875,7 +804,6 @@ mod tests {
             "{}",
             err.message
         );
-        // `CONCAT` alone, `SUBkey`, and lowercase helper names stay usable.
         for name in ["CONCAT", "SUBkey", "concat44", "sub84", "sbox", "_x"] {
             assert!(spec(&format!("{name}=0x1000:4")).is_ok(), "{name}");
         }
@@ -887,7 +815,6 @@ mod tests {
         assert!(err.message.contains("collide"), "{}", err.message);
         let err = parse_data_specs(&s(&["t_len=0x1000:4", "t=0x2000:4"])).unwrap_err();
         assert!(err.message.contains("collide"), "{}", err.message);
-        // Default names collide when the same VA is bound twice.
         let err = parse_data_specs(&s(&["0x1000:4", "0x1000:8"])).unwrap_err();
         assert!(err.message.contains("collide"), "{}", err.message);
         assert_eq!(
@@ -968,11 +895,9 @@ mod tests {
             "#include <stdint.h>\n#include <stddef.h>\nstatic const uint32_t dat_402100[2] = {\n"
         ));
         assert!(claim.contains("static const size_t key_len = 2;\n"));
-        // Only the two header names carry `<`; the planted `<<` became 0x3c literals.
         assert_eq!(claim.matches('<').count(), 2, "{claim}");
         assert_eq!(render_claim_static_decls(&[]), "");
 
-        // 16 u8 per line; u64 is 16 hex digits wide, 4 per line.
         let wide = bind("0x1000:32:u64", &[0xff; 32]);
         assert_eq!(
             initializer(&wide),
@@ -986,14 +911,12 @@ mod tests {
     fn rejects_naked_and_corrupt_sym_imp_fn_metadata() {
         assert!(parse_data_spec("naked=0x1000:4").is_err());
 
-        // Missing file_off on non-empty `sym` schema must fail closed.
         let c1 = Connection::open_in_memory().unwrap();
         c1.execute_batch("CREATE TABLE seg(va INT, perm TEXT); CREATE TABLE sym(name TEXT);")
             .unwrap();
         let err = RangeChecker::load(&c1).unwrap_err();
         assert_eq!(err.code, lyse_proto::exit_code::ExitCode::IntegrityFailure);
 
-        // Negative length or NULL file_off with positive length must fail closed.
         let c2 = Connection::open_in_memory().unwrap();
         c2.execute_batch(
             "CREATE TABLE seg(va INT, perm TEXT);
@@ -1014,7 +937,6 @@ mod tests {
         let err = RangeChecker::load(&c3).unwrap_err();
         assert_eq!(err.code, lyse_proto::exit_code::ExitCode::IntegrityFailure);
 
-        // Negative function size in `fn` must fail closed.
         let c4 = Connection::open_in_memory().unwrap();
         c4.execute_batch(
             "CREATE TABLE fn(entry_va INT, size INT); INSERT INTO fn VALUES (4096, -1);",

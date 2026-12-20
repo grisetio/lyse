@@ -1,14 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-jvm`: Wave 2 JVM classfile (`0xCAFEBABE`, major versions 45–69), JAR
-//! archive parser, and headless `Vineflower` (`1.12.0`) decompiler adapter.
-//!
-//! Every constant-pool string, class name, field name, method name, descriptor,
-//! JAR entry path, and manifest value is emitted strictly as a canonical
-//! [`lyse_proto::handle::Handle`] (`str@cp:<idx>#...`, `sym@cp:<idx>#...`,
-//! `str@fo:0x<off>#...`) or closed [`lyse_proto::token::Token`] stream
-//! (INV-RED-1..7).
-
 pub mod classfile;
 pub mod decompile;
 pub mod jar;
@@ -16,7 +7,6 @@ pub mod jar;
 use lyse_proto::hash::sha256;
 use lyse_proto::wire::{ErrorCode, TypedError};
 
-/// Resource caps for JVM classfile and JAR parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JvmLimits {
     pub max_jar_entries: usize,
@@ -40,14 +30,12 @@ impl Default for JvmLimits {
     }
 }
 
-/// Closed report for either a standalone `.class` file or a `.jar` archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JvmWorkerReport {
     Class(classfile::ClassReport),
     Jar(jar::JarReport),
 }
 
-/// Detect `.class` (`0xCAFEBABE`) or `.jar` (ZIP) and parse into a redacted report.
 pub fn analyze_bytes(data: &[u8], limits: &JvmLimits) -> Result<JvmWorkerReport, TypedError> {
     if data.len() < 4 {
         return Err(TypedError::new(ErrorCode::ValidationFailed, 1));
@@ -63,8 +51,6 @@ pub fn analyze_bytes(data: &[u8], limits: &JvmLimits) -> Result<JvmWorkerReport,
     Err(TypedError::new(ErrorCode::Unsupported, 100))
 }
 
-/// Format a closed tab-separated report containing strictly enums, numbers,
-/// hex hashes, and canonical handles (zero raw target text).
 pub fn format_closed_report(report: &JvmWorkerReport, sample_bytes: &[u8]) -> String {
     use core::fmt::Write as _;
     let mut out = String::new();

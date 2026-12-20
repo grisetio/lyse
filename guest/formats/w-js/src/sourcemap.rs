@@ -1,24 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Source map v3 reader with a clean-room Base64 VLQ decoder.
-//!
-//! Every `file`, `sourceRoot`, `sources[]`, `names[]`, and `sourcesContent[]`
-//! string becomes a canonical `ro:` handle at its byte offset. Mappings are
-//! decoded into numeric segments and checked against the source and name
-//! tables. Embedded `sourcesContent` scripts are lexed with the JS lexer and
-//! summarized as counts only.
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 
 use crate::js_ast;
 use crate::json::{self, JsonError, Span, Value};
 use crate::out::JsonOut;
 
-/// Maximum decoded mapping segments.
 pub const MAX_SEGMENTS: usize = 8_000_000;
-/// Maximum `sections` in an index map.
 pub const MAX_SECTIONS: usize = 4096;
-/// Maximum size of an inline `data:` source map after Base64 decoding.
 pub const MAX_INLINE: usize = 32 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,12 +35,10 @@ impl MapError {
     }
 }
 
-/// One decoded mapping segment (absolute values, 0-based).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Segment {
     pub gen_line: u32,
     pub gen_col: u32,
-    /// `(source index, original line, original column)`.
     pub orig: Option<(u32, u32, u32)>,
     pub name: Option<u32>,
 }
@@ -67,7 +54,6 @@ fn b64(c: u8) -> Option<u32> {
     } as u32)
 }
 
-/// Decode one Base64 VLQ value starting at `*pos`.
 pub fn vlq(s: &[u8], pos: &mut usize) -> Option<i64> {
     let mut result: i64 = 0;
     let mut shift = 0u32;
@@ -88,7 +74,6 @@ pub fn vlq(s: &[u8], pos: &mut usize) -> Option<i64> {
     Some(if neg { -mag } else { mag })
 }
 
-/// Encode one value as Base64 VLQ (fixture builder for tests).
 pub fn vlq_encode(v: i64, out: &mut String) {
     const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut n: u64 = if v < 0 {
@@ -109,7 +94,6 @@ pub fn vlq_encode(v: i64, out: &mut String) {
     }
 }
 
-/// Decode a `mappings` string into absolute segments.
 pub fn decode_mappings(m: &[u8]) -> Result<Vec<Segment>, MapError> {
     let mut out = Vec::new();
     let (mut src, mut ol, mut oc, mut name) = (0i64, 0i64, 0i64, 0i64);
@@ -141,7 +125,6 @@ pub fn decode_mappings(m: &[u8]) -> Result<Vec<Segment>, MapError> {
         if out.len() >= MAX_SEGMENTS {
             return Err(MapError::TooManySegments);
         }
-        // The generated column is relative within a line.
         if out.last().is_some_and(|s: &Segment| s.gen_line == line) {
             col = i64::from(out.last().map_or(0, |s: &Segment| s.gen_col));
         }
@@ -304,9 +287,7 @@ impl Ctx<'_> {
     }
 }
 
-/// Parse a source map document. `base` is the `ro:` offset of `src[0]`.
 pub fn parse(src: &[u8], base: u64) -> Result<MapReport, MapError> {
-    // Strip the XSSI guard `)]}'` some servers prepend.
     let (src, base) = match src.strip_prefix(b")]}'") {
         Some(rest) => {
             let skip = rest
@@ -321,7 +302,6 @@ pub fn parse(src: &[u8], base: u64) -> Result<MapReport, MapError> {
     Ctx { src, base }.map(&v, 0)
 }
 
-/// Decode standard Base64 (padding optional). Returns `None` on bad input.
 pub fn base64_decode(s: &[u8], cap: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() / 4 * 3);
     let mut acc = 0u32;
@@ -343,7 +323,6 @@ pub fn base64_decode(s: &[u8], cap: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decode an inline `data:...;base64,<payload>` source map URL.
 pub fn inline_payload(url: &[u8]) -> Option<Vec<u8>> {
     let comma = url.iter().position(|&c| c == b',')?;
     if !url[..comma].ends_with(b";base64") {
@@ -424,7 +403,6 @@ mod tests {
             assert_eq!(vlq(s.as_bytes(), &mut pos), Some(v), "{v}");
             assert_eq!(pos, s.len());
         }
-        // Known encodings from the source map v3 proposal examples.
         let mut pos = 0;
         assert_eq!(vlq(b"D", &mut pos), Some(-1));
         pos = 0;

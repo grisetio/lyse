@@ -1,8 +1,3 @@
-//! Jump-table recovery on code compiled by clang 21 (`switch.c`) and on hand-written copies of
-//! gcc, MSVC, Apple arm64e, and rustc switch idioms (`gcc_*.s`), linked by ld.lld (see
-//! `gen_fixtures.py`), checked against the case labels of the assembly and `llvm-objdump`
-//! instruction boundaries.
-
 mod fixtures;
 
 use std::collections::HashSet;
@@ -12,15 +7,12 @@ use crate::{
     decoder_for,
 };
 
-/// A jump table of the compiler output.
 pub(super) struct Table {
     pub function: &'static str,
     pub table_va: u64,
-    /// Case targets in table order.
     pub targets: &'static [u64],
 }
 
-/// One linked fixture binary.
 pub(super) struct Fixture {
     pub name: &'static str,
     pub isa: Isa,
@@ -28,10 +20,8 @@ pub(super) struct Fixture {
     pub text: &'static str,
     pub rodata_va: u64,
     pub rodata: &'static str,
-    /// `(name, st_value, st_size)`; Thumb functions have the low bit set.
     pub functions: &'static [(&'static str, u64, u64)],
     pub tables: &'static [Table],
-    /// Instruction start addresses reported by `llvm-objdump`.
     pub insn_starts: &'static [u64],
 }
 
@@ -78,7 +68,6 @@ fn function<'a>(fx: &Fixture, a: &'a Analysis, name: &str) -> (&'a Function, u64
     (f, entry, size)
 }
 
-/// Check one compiled table; returns the mismatches.
 fn check_table(
     fx: &Fixture,
     a: &Analysis,
@@ -107,7 +96,6 @@ fn check_table(
             "{ctx}: function still has an unresolved indirect jump"
         ));
     }
-    // Every case starts a block that is a successor of the dispatch block.
     let Some(dispatch) = f.block_containing(jt.jump_va) else {
         errors.push(format!("{ctx}: no dispatch block"));
         return errors;
@@ -120,7 +108,6 @@ fn check_table(
             errors.push(format!("{ctx}: no edge to case {target:#x}"));
         }
     }
-    // Data tables get a jump-table reference from the dispatch.
     if jt.is_data
         && !f.xrefs.iter().any(|x| {
             x.kind == MemRefKind::JumpTable && x.from_va == jt.jump_va && x.to_va == t.table_va
@@ -128,7 +115,6 @@ fn check_table(
     {
         errors.push(format!("{ctx}: no jump-table xref"));
     }
-    // No false targets: every recovered instruction is a real one inside the symbol.
     for insn in f.insns() {
         if !starts.contains(&insn.va) {
             errors.push(format!("{ctx}: bogus instruction at {:#x}", insn.va));
@@ -140,8 +126,6 @@ fn check_table(
             ));
         }
     }
-    // Every instruction of the symbol is recovered (all switch arms reached), except alignment
-    // padding in front of a table placed inside the function.
     let covered: HashSet<u64> = f.insns().map(|i| i.va).collect();
     let padding =
         |va: u64| decoder_for(fx.isa).padding_len(&text[(va - fx.text_va) as usize..]) > 0;
@@ -170,7 +154,6 @@ fn compiled_switch_tables_are_recovered_exactly() {
             errors.extend(check_table(fx, &a, &text, t, &starts));
             checked += 1;
         }
-        // No function anywhere in the binary contains a bogus instruction.
         for f in &a.functions {
             for insn in f.insns().filter(|i| !starts.contains(&i.va)) {
                 errors.push(format!(
@@ -226,7 +209,6 @@ fn tables_in_unreadable_data_stay_unresolved() {
             };
             let (f, _, _) = function(fx, &a, t.function);
             if in_text {
-                // Inline tables (A32, T32) live in the code region and stay readable.
                 assert!(f.jump_tables.iter().any(|j| j.table_va == t.table_va));
             } else {
                 assert!(

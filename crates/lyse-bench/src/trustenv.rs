@@ -1,7 +1,3 @@
-//! In-process `lyse-trust` environments shared by the leak and forgery suites:
-//! a scripted Zone 2B runner, claim-submission helpers, and read-only inspection
-//! helpers for `lyse-trust`'s published `claims.db`.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -24,22 +20,18 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::util::{Result, err};
 
-/// What the scripted Zone 2B runner answers next.
 #[derive(Debug, Clone)]
 pub enum Script {
     Pass,
-    /// Pass with this many of 100 blocks hit.
     LowCoverage(u32),
     FpSimd,
     UnsupportedInsn,
     WrongNonce,
     BadSlice,
     Fail(FailFeedback),
-    /// A worker-side typed error.
     Error(TypedError),
 }
 
-/// Scripted Zone 2B runner. Records the seed of every request it sees.
 pub struct ScriptedRunner {
     pub tier: IsolationTier,
     pub slice: SliceSha256,
@@ -66,7 +58,6 @@ impl ScriptedRunner {
     }
 }
 
-/// A verdict that satisfies the default equivalence policy.
 pub fn passing_verdict(nonce: [u8; 32], slice: SliceSha256) -> TypedVerdict {
     TypedVerdict {
         nonce,
@@ -138,7 +129,6 @@ impl Zone2BRunner for ScriptedRunner {
     }
 }
 
-/// UIDs of one trust environment.
 #[derive(Debug, Clone, Copy)]
 pub struct Uids {
     pub trust: u32,
@@ -148,7 +138,6 @@ pub struct Uids {
 }
 
 impl Uids {
-    /// Fully separated UIDs, none of them the caller's.
     pub fn separated(base: u32) -> Self {
         Self {
             trust: base.wrapping_add(10),
@@ -159,7 +148,6 @@ impl Uids {
     }
 }
 
-/// One isolated trust state directory with a provisioned sample.
 pub struct TrustEnv {
     pub root: PathBuf,
     pub secrets: HostSecrets,
@@ -170,8 +158,6 @@ pub struct TrustEnv {
 }
 
 impl TrustEnv {
-    /// Generate keys, `trust.pub`, the sample store, and a fake kernel and
-    /// verifier image under `root`.
     pub fn create(root: &Path, sample: &[u8], entry_va: u64, uids: Uids) -> Result<Self> {
         fs::create_dir_all(root)?;
         let secrets = HostSecrets::generate()?;
@@ -236,7 +222,6 @@ impl TrustEnv {
     }
 }
 
-/// A `SubmitClaim` request at `base_rev`.
 pub fn submit(
     fn_id: FnId,
     slice: SliceSha256,
@@ -264,7 +249,6 @@ pub fn submit(
     }))
 }
 
-/// `claim_id` of a committed claim, or the response as an error.
 pub fn committed(r: &TrustResponse) -> std::result::Result<u64, String> {
     match r {
         TrustResponse::ClaimCommitted { claim_id, .. } => Ok(*claim_id),
@@ -272,7 +256,6 @@ pub fn committed(r: &TrustResponse) -> std::result::Result<u64, String> {
     }
 }
 
-/// Read-only immutable connection to a published snapshot.
 pub fn open_ro(path: &Path) -> Result<Connection> {
     Ok(Connection::open_with_flags(
         format!("file:{}?mode=ro&immutable=1", path.display()),
@@ -280,7 +263,6 @@ pub fn open_ro(path: &Path) -> Result<Connection> {
     )?)
 }
 
-/// Count of claims at the Verified and Human tiers in a published `claims.db`.
 pub fn elevated_counts(published: &Path) -> Result<(i64, i64)> {
     if !published.exists() {
         return Ok((0, 0));
@@ -297,7 +279,6 @@ pub fn elevated_counts(published: &Path) -> Result<(i64, i64)> {
     Ok((v, h))
 }
 
-/// Summary of one claim row in `lyse-trust`'s published `claims.db`.
 #[derive(Debug, Clone)]
 pub struct ClaimSummary {
     pub id: i64,
@@ -305,8 +286,6 @@ pub struct ClaimSummary {
     pub kind: String,
 }
 
-/// Read claim summaries and signed attestation IDs directly from `lyse-trust`'s
-/// published `claims.db` (no republishing or schema translation).
 pub fn read_published_summary(trust_published: &Path) -> Result<(Vec<ClaimSummary>, Vec<String>)> {
     let c = open_ro(trust_published)?;
     let mut claims = Vec::new();
@@ -336,7 +315,6 @@ pub fn read_published_summary(trust_published: &Path) -> Result<(Vec<ClaimSummar
     Ok((claims, att_ids))
 }
 
-/// Run `RequestCheck` and return the response.
 pub fn request_check(
     engine: &mut TrustEngine,
     uid: u32,

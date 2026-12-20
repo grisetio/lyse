@@ -1,11 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse mem <va> [len] [--hex | --ascii | --u8|--u16|--u32|--u64 [--be]] [--max-bytes <n>]`
-//! (§3.3, §6.5, INV-RED-6, INV-RED-7).
-//!
-//! `--u8`..`--u64` print the bytes as a paste-ready C array initializer of hex numbers,
-//! never decoded to text, so no target text reaches the output (INV-RED-7).
-
 use std::fs::File;
 use std::io::{self, Write};
 
@@ -23,10 +17,8 @@ use crate::output::{BoundedSpillWriter, DEFAULT_MAX_BYTES as OUT_MAX_BYTES, DEFA
 
 const DEFAULT_MEM_LEN: usize = 64;
 const MAX_MEM_LEN: usize = 64 * 1024;
-/// Stdout bytes kept free for the `# spilled ... to <path>` line.
 const SPILL_NOTICE_BYTES: usize = 320;
 
-/// Flag summary printed after a parse error (one line).
 const FLAGS_HINT: &str =
     "<va> [len] [--hex | --ascii | --u8|--u16|--u32|--u64 [--be]] [--max-bytes <n>]";
 
@@ -37,7 +29,6 @@ usage: lyse mem <va> [len] [--hex | --ascii | --u8|--u16|--u32|--u64 [--be]] [--
   --u8|--u16|--u32|--u64: C array initializer (little-endian; --be for big-endian),
     trailing bytes short of one element are dropped with a note";
 
-/// Element width of a typed `--u8`..`--u64` dump.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Width {
     U8,
@@ -74,7 +65,6 @@ impl Width {
         }
     }
 
-    /// Elements per initializer line (about 100 bytes each).
     fn per_line(self) -> usize {
         match self {
             Self::U8 => 16,
@@ -84,7 +74,6 @@ impl Width {
     }
 }
 
-/// Output format picked by the mode flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Hex,
@@ -197,7 +186,6 @@ pub fn execute(
         return Ok(ExitCode::Success);
     }
 
-    // Lazily open the sample file only if any byte comes from a file-backed region.
     let mut sample_file: Option<File> = None;
     let mut bytes = Vec::with_capacity(req_len);
     let mut is_bss = Vec::with_capacity(req_len);
@@ -252,8 +240,6 @@ pub fn execute(
         remaining -= read_len;
     }
 
-    // Keep one line and the notice bytes free so the `# spilled` line stays inside
-    // INV-OUT-1 too.
     let mut spill = BoundedSpillWriter::with_limits(
         snap.ws_dir.clone(),
         "mem",
@@ -270,7 +256,6 @@ pub fn execute(
         return Ok(ExitCode::Success);
     }
 
-    // §6.5: hex-only by default, ZERO ASCII gutter. Mark `.bss` lines with `bss`.
     let mut pos = 0usize;
     while pos < bytes.len() {
         let end = (pos + 16).min(bytes.len());
@@ -294,7 +279,6 @@ pub fn execute(
     let mut out = io::stdout().lock();
     spill.finish(&mut out)?;
 
-    // §6.5: `--ascii` is an intentional disclosure framed strictly via `lyse_frame`.
     if show_ascii {
         let framed = frame(FrameKind::MemAscii, &bytes, max_bytes)
             .map_err(|e| CliError::usage(format!("E_INVALID_REQUEST: {e}")))?;
@@ -304,8 +288,6 @@ pub fn execute(
     Ok(ExitCode::Success)
 }
 
-/// Check the mode flags: one element width at most, `--be` only with one, and a typed
-/// dump never combined with `--hex` or `--ascii`.
 fn resolve_mode(
     hex: bool,
     ascii: bool,
@@ -326,11 +308,6 @@ fn resolve_mode(
     }
 }
 
-/// Render `bytes` read at `va` as a C array initializer of `width` elements.
-///
-/// Only hex numbers, the VA, byte counts, and closed tag labels are printed (INV-RED-7).
-/// `req_len` is the requested length (more than `bytes.len()` when the read ran off the
-/// mapped segments) and `bss` the number of zero-filled `.bss` bytes.
 pub fn render_c_array(
     va: u64,
     bytes: &[u8],
@@ -433,7 +410,6 @@ mod tests {
         out
     }
 
-    /// Only hex numbers, C punctuation, and the fixed header words (INV-RED-7).
     fn assert_numeric_only(lines: &[String]) {
         const WORDS: [&str; 22] = [
             "mem", "le", "be", "static", "const", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
@@ -480,7 +456,6 @@ mod tests {
         assert!(cost.lines <= DEFAULT_MAX_LINES && cost.bytes <= OUT_MAX_BYTES);
         assert!(lines.iter().all(|l| l.len() <= 130), "{lines:?}");
         assert_numeric_only(&lines);
-        // Every element round-trips to the source bytes (no transcription slips).
         let words: Vec<u32> = lines[2..34]
             .iter()
             .flat_map(|l| {
@@ -557,7 +532,6 @@ mod tests {
         );
         let zeros = render_c_array(0x602000, &[0u8; 8], 8, 8, Width::U64, false);
         assert_eq!(zeros[1], "// note: 8 bytes are zero-filled .bss");
-        // Fewer bytes than one element: an empty initializer, still valid C.
         let tiny = render_c_array(0x400, &[7u8; 3], 3, 0, Width::U64, false);
         assert_eq!(tiny[1], "static const uint64_t dat_400[0] = {");
         assert_eq!(tiny[2], "};");

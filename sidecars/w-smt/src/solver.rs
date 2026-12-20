@@ -1,11 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Out-of-process `z3` SMT-LIB2 runner strictly over stdin/stdout (INV-LIC-6).
-//!
-//! Never links `z3` via FFI and never forwards raw `z3` stderr or unstructured
-//! stdout text to callers (INV-RED-5). Enforces wall-clock timeout, `-memory:<mb>`,
-//! input script byte cap, and stdout byte cap.
-
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -23,25 +17,16 @@ use crate::smtlib::{
     parse_status_line,
 };
 
-/// Default maximum SMT-LIB2 script size written to solver stdin (256 KiB).
 pub const DEFAULT_MAX_INPUT_BYTES: usize = 256 * 1024;
-/// Default maximum bytes read from solver stdout (64 KiB).
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
-/// Maximum bytes drained from solver stderr before closing the pipe (never exposed).
 const STDERR_DRAIN_CAP: usize = 16 * 1024;
 
-/// Configuration for the out-of-process `z3` solver.
 #[derive(Debug, Clone)]
 pub struct SolverConfig {
-    /// Executable name or path (default: `"z3"`).
     pub z3_bin: PathBuf,
-    /// Extra arguments inserted before `-in -smt2` (used for mock tests or wrapper flags).
     pub extra_args: Vec<OsString>,
-    /// Whether to pass `-in -smt2 -memory:<mb>` flags to the solver binary.
     pub pass_z3_flags: bool,
-    /// Maximum SMT-LIB2 bytes sent to solver stdin.
     pub max_input_bytes: usize,
-    /// Maximum bytes accepted from solver stdout before aborting with `E_SIZE_LIMIT_EXCEEDED`.
     pub max_output_bytes: usize,
 }
 
@@ -64,7 +49,6 @@ enum LineEvent {
     IoErr,
 }
 
-/// Execute one closed [`SmtRequest`] against an external `z3` process over stdin/stdout.
 pub fn solve(cfg: &SolverConfig, req: &SmtRequest) -> SmtResponse {
     let start = Instant::now();
     let timeout_ms = req.effective_timeout_ms();
@@ -119,8 +103,6 @@ pub fn solve(cfg: &SolverConfig, req: &SmtRequest) -> SmtResponse {
     };
     let child_stderr = child.stderr.take();
 
-    // Drain and discard stderr so the child cannot block on a full pipe and raw
-    // diagnostics never escape the sidecar (INV-RED-5).
     let stderr_handle = thread::spawn(move || {
         if let Some(err_stream) = child_stderr {
             let mut limited = err_stream.take(STDERR_DRAIN_CAP as u64);
@@ -179,7 +161,6 @@ pub fn solve(cfg: &SolverConfig, req: &SmtRequest) -> SmtResponse {
         return SmtResponse::Error(TypedError::new(ErrorCode::WorkerFailed, 2));
     }
 
-    // Step 1: read `(check-sat)` verdict line.
     let status = match recv_nonempty_line(&rx, deadline) {
         Ok(line) => match parse_status_line(&line) {
             Ok(s) => s,
@@ -196,7 +177,6 @@ pub fn solve(cfg: &SolverConfig, req: &SmtRequest) -> SmtResponse {
         }
     };
 
-    // Step 2: collect bounded model or closed unknown-reason, then terminate cleanly.
     let mut model = Vec::new();
     let mut unknown_reason = None;
 
@@ -248,7 +228,6 @@ pub fn solve(cfg: &SolverConfig, req: &SmtRequest) -> SmtResponse {
             let _ = child_stdin.write_all(b"(exit)\n");
             let _ = child_stdin.flush();
             drop(child_stdin);
-            // Drain any remaining lines up to deadline to catch cap overflow cleanly.
             if let Err(err) = recv_until_eof(&rx, deadline)
                 && err.code == ErrorCode::SizeLimitExceeded
             {
@@ -311,7 +290,10 @@ fn read_bounded_line<R: BufRead>(
     }
 }
 
-fn recv_nonempty_line(rx: &mpsc::Receiver<LineEvent>, deadline: Instant) -> Result<String, TypedError> {
+fn recv_nonempty_line(
+    rx: &mpsc::Receiver<LineEvent>,
+    deadline: Instant,
+) -> Result<String, TypedError> {
     loop {
         let now = Instant::now();
         if now >= deadline {

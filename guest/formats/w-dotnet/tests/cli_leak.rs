@@ -14,10 +14,8 @@ impl TempDir {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "lyse_wdotnet_cli_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("lyse_wdotnet_cli_{}_{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -83,11 +81,9 @@ fn build_canary_dotnet_pe() -> Vec<u8> {
     tables.extend_from_slice(&0u64.to_le_bytes());
     tables.extend_from_slice(&1u32.to_le_bytes());
     tables.extend_from_slice(&1u32.to_le_bytes());
-    // Module row
     tables.extend_from_slice(&0u16.to_le_bytes());
     tables.extend_from_slice(&mod_i.to_le_bytes());
     tables.extend_from_slice(&[0; 6]);
-    // TypeDef row
     tables.extend_from_slice(&1u32.to_le_bytes());
     tables.extend_from_slice(&td_name.to_le_bytes());
     tables.extend_from_slice(&td_ns.to_le_bytes());

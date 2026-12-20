@@ -1,13 +1,3 @@
-//! Closed wire format for the trace collector (INV-RED-1).
-//!
-//! `lyse-proto` has no trace message types yet, and its `Encoder` primitives
-//! are private, so this module defines the messages and a hand-written codec
-//! in the same style: `<u32_le payload_len><payload>`, little-endian scalars,
-//! one tag byte per enum. The decoder rejects unknown tags, out-of-range
-//! enums, non-0/1 booleans, over-cap counts, and trailing bytes. Every field
-//! is a number, a closed enum, a hash, or a [`Handle`]; no message can carry
-//! free text.
-
 use std::io::{self, Read, Write};
 
 use lyse_proto::claim::SubmittableClaimTier;
@@ -19,7 +9,6 @@ use crate::events::{CommId, EventKind, PayloadRef, TraceEvent};
 use crate::layout::ARG_COUNT;
 use crate::probe::{Capture, KernelProbe, KprobeSpec, MAX_PROBES, TracePlan, UprobeSpec};
 
-/// Largest frame either side accepts.
 pub const MAX_TRACE_FRAME: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,31 +22,25 @@ pub enum CodecError {
     TooLarge,
 }
 
-/// Requests from the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TraceRequest {
-    /// Run one scripted trace to completion (NG-5).
     Start {
         slice_sha256: SliceSha256,
         plan: TracePlan,
     },
 }
 
-/// Totals for a finished trace. Numbers only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TraceStats {
     pub events: u64,
     pub decode_errors: u64,
-    /// Records past `max_events`.
     pub dropped: u64,
-    /// Payloads that could not be written to the blob store.
     pub blob_errors: u64,
     pub hit_event_limit: bool,
     pub timed_out: bool,
     pub target_exited: bool,
 }
 
-/// Responses to the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TraceResponse {
     Started { probes: u16 },
@@ -387,7 +370,6 @@ impl<'a> Dec<'a> {
             _ => return Err(CodecError::BadTag),
         };
         let payload_read_failed = self.bool()?;
-        // Structural cap: only Guess (1) and Evidenced (2) decode.
         let tier = SubmittableClaimTier::from_u8(self.u8()?).ok_or(CodecError::BadEnum)?;
         Ok(TraceEvent {
             seq,
@@ -431,7 +413,6 @@ impl TraceRequest {
         frame(e.0)
     }
 
-    /// Decode a frame payload (without the length prefix).
     pub fn decode_payload(buf: &[u8]) -> Result<Self, CodecError> {
         let mut d = Dec { buf, pos: 0 };
         let msg = match d.u8()? {
@@ -477,7 +458,6 @@ impl TraceResponse {
         frame(e.0)
     }
 
-    /// Decode a frame payload (without the length prefix).
     pub fn decode_payload(buf: &[u8]) -> Result<Self, CodecError> {
         let mut d = Dec { buf, pos: 0 };
         let msg = match d.u8()? {
@@ -503,17 +483,13 @@ impl TraceResponse {
     }
 }
 
-/// One inbound frame.
 pub enum Inbound<T> {
     Msg(T),
-    /// The payload was read in full but does not decode. Framing is intact.
     Malformed,
-    /// The length prefix exceeds the cap. Framing is lost; the caller stops.
     Oversized,
     Eof,
 }
 
-/// Read one length-prefixed frame and decode it with `decode`.
 pub fn read_inbound<R: Read, T>(
     input: &mut R,
     decode: fn(&[u8]) -> Result<T, CodecError>,
@@ -536,8 +512,6 @@ pub fn read_inbound<R: Read, T>(
     })
 }
 
-/// Write one response frame. A response that cannot be framed is replaced
-/// by a typed error so the stream never carries a partial frame.
 pub fn write_response<W: Write>(out: &mut W, resp: &TraceResponse) -> io::Result<()> {
     let bytes = match resp.encode_frame() {
         Ok(b) => b,
@@ -659,12 +633,10 @@ mod tests {
         };
         let f = req.encode_frame().unwrap();
         let mut p = payload(&f).to_vec();
-        // Uprobe count lives right after tag (1) + slice (32) + tgid (4).
         p[37..41].copy_from_slice(&(MAX_PROBES as u32 + 1).to_le_bytes());
         assert_eq!(TraceRequest::decode_payload(&p), Err(CodecError::TooMany));
 
         let mut p = payload(&f).to_vec();
-        // on_return bool of the first uprobe.
         p[41 + 4 + 8 + 8] = 2;
         assert_eq!(TraceRequest::decode_payload(&p), Err(CodecError::BadBool));
     }

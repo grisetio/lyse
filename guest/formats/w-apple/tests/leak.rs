@@ -1,17 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Unique-marker leak suite for `w-apple` (INV-RED-7, INV-RED-5).
-//!
-//! A fresh marker `LYSE_MK_<random>` goes into every target-controlled
-//! channel: Objective-C class, method, selector, and type-encoding strings;
-//! Swift module, type, field, and protocol names; segment and section names;
-//! CodeDirectory identifier and team ID; XML and DER entitlement keys and
-//! values; XML and binary plist keys, strings, data, and comments; fat and
-//! malformed inputs; target file names and arguments; and the stdout and
-//! stderr of a hostile `ipsw` mock. The built binary runs on each, and its
-//! stdout and stderr are searched for the marker and both halves of it in
-//! UTF-8, UTF-16LE, and UTF-16BE.
-
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
@@ -140,7 +128,6 @@ fn signature(mk: &str) -> Vec<u8> {
     ])
 }
 
-/// A signed image whose segment and section names carry the marker tail.
 fn signed_macho(mk: &str) -> Vec<u8> {
     let tail = &mk.as_bytes()["LYSE_MK_".len()..];
     let cstr = format!("{mk}\0{mk} cstring\0");
@@ -214,7 +201,6 @@ fn targets(mk: &str) -> Vec<(String, Vec<u8>)> {
         ("signed", &signed),
     ] {
         t.push((tag.to_string(), b.clone()));
-        // Truncations cut through load commands, metadata, and signature.
         for frac in [3usize, 2] {
             let mut x = b.clone();
             x.truncate(b.len() * (frac - 1) / frac);

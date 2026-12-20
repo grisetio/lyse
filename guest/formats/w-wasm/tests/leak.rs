@@ -1,15 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Unique-marker leak suite for `w-wasm` (INV-RED-7, INV-RED-5).
-//!
-//! A fresh marker `LYSE_MK_<random>` goes into import module and field names,
-//! export names, active and passive data segments (UTF-8 and UTF-16), the
-//! module, function, and local names of the `name` section, custom section
-//! names and contents, and a duplicate export whose validator error message
-//! quotes the name. Valid, invalid, truncated, and corrupt modules run
-//! through the built binary, and its stdout and stderr are searched for the
-//! marker and both halves of it in UTF-8, UTF-16LE, and UTF-16BE.
-
 use std::ffi::OsStr;
 use std::fs;
 use std::path::PathBuf;
@@ -108,7 +98,6 @@ fn targets(mk: &str) -> Vec<(&'static str, Vec<u8>)> {
     };
     let good = module(&names);
     let mut t = vec![("valid", good.clone())];
-    // Duplicate export names: the validator's message quotes the name.
     let dup = Names {
         export_memory: &ef,
         ..names
@@ -117,12 +106,10 @@ fn targets(mk: &str) -> Vec<(&'static str, Vec<u8>)> {
     let mut trunc = good.clone();
     trunc.truncate(good.len() * 3 / 4);
     t.push(("truncated", trunc));
-    // Type error inside a body.
     let mut bad = good.clone();
     let p = bad.windows(3).position(|x| x == [0x20, 1, 0x6a]).unwrap();
     bad[p + 2] = 0x7c;
     t.push(("type_error", bad));
-    // Unknown section id carrying the marker, and a corrupt name section length.
     let mut unk = good.clone();
     unk.push(0x2a);
     unk.push(mk.len() as u8);

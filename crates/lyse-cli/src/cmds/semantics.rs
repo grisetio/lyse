@@ -1,14 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Deterministic crypto / hash / algorithm and defensive memory-safety indexer.
-//!
-//! Scans cached function `asm`/`c` streams, `.rodata` references, import call edges,
-//! and (on small/medium workspaces without cached renders) raw code bytes using pure
-//! immediate-constant and instruction-pattern matching.
-//!
-//! Emits ONLY closed enum tags (`AlgoTag`, `AuditTag`), allowlisted safe import tokens,
-//! and hex virtual addresses; zero raw target text ever reaches the output (INV-RED-6/7).
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::Path;
@@ -22,7 +13,6 @@ use crate::db::{FactsSchema, WorkspaceSnapshot, has, pick, sql_flags, sql_u64};
 use crate::env::LyseEnv;
 use crate::graph::SegInfo;
 
-/// Closed set of recognized crypto, hash, checksum, PRNG, and structural patterns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AlgoTag {
     Xxhash64,
@@ -108,7 +98,6 @@ impl AlgoTag {
         }
     }
 
-    /// Priority weight for ranking top algorithm hits (specific crypto/hash > generic).
     pub const fn weight(self) -> u32 {
         match self {
             Self::SimdVector | Self::JumpTable => 2,
@@ -117,13 +106,11 @@ impl AlgoTag {
         }
     }
 
-    /// Structural tags that name no specific algorithm.
     pub const fn is_generic(self) -> bool {
         matches!(self, Self::SimdVector | Self::JumpTable)
     }
 }
 
-/// Closed set of defensive memory-safety and process-boundary audit tags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AuditTag {
     UnboundedCopy,
@@ -144,7 +131,6 @@ impl AuditTag {
         }
     }
 
-    /// Severity weight for ranking top audit hits.
     pub const fn weight(self) -> u32 {
         match self {
             Self::UnboundedCopy | Self::ProcessApi => 8,
@@ -155,15 +141,12 @@ impl AuditTag {
     }
 }
 
-/// Semantic tags detected for a single function.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FnSemantics {
     pub va: u64,
     pub algos: Vec<AlgoTag>,
     pub audits: Vec<AuditTag>,
-    /// Normalized closed API names called by this function (allowlisted libc/POSIX names only).
     pub apis: Vec<String>,
-    /// Number of conditional guard / branch instructions seen in cached renders.
     pub guard_count: usize,
 }
 
@@ -176,9 +159,6 @@ impl FnSemantics {
         self.algos.iter().map(|t| t.weight()).sum()
     }
 
-    /// Ranking key for algorithm hits, best first: the most specific tag, then the sum of
-    /// specific tags, then generic (`simd-vector`/`jump-table`) tags, then VA. A function
-    /// with any specific crypto/hash tag always outranks one with only generic tags.
     fn algo_rank(&self) -> (std::cmp::Reverse<(u32, u32, u32)>, u64) {
         let (mut best, mut specific, mut generic) = (0u32, 0u32, 0u32);
         for t in &self.algos {
@@ -213,7 +193,6 @@ impl FnSemantics {
     }
 }
 
-/// Workspace-wide semantic index keyed by function entry VA.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceSemantics {
     pub by_fn: BTreeMap<u64, FnSemantics>,
@@ -224,8 +203,6 @@ impl WorkspaceSemantics {
         self.by_fn.get(&va)
     }
 
-    /// Union the algorithm tags of `other` into this index per function VA, keeping each
-    /// function's audit tags, API names, and guard count.
     pub fn merge_algos(&mut self, other: WorkspaceSemantics) {
         for (va, o) in other.by_fn {
             if o.algos.is_empty() {
@@ -241,7 +218,6 @@ impl WorkspaceSemantics {
         }
     }
 
-    /// Top `limit` functions with algorithm hits, highest specificity first.
     pub fn top_algo_fns(&self, limit: usize) -> Vec<&FnSemantics> {
         let mut hits: Vec<&FnSemantics> = self
             .by_fn
@@ -253,7 +229,6 @@ impl WorkspaceSemantics {
         hits
     }
 
-    /// Top `limit` functions with audit hints, highest severity first.
     pub fn top_audit_fns(&self, limit: usize) -> Vec<&FnSemantics> {
         let mut hits: Vec<&FnSemantics> = self
             .by_fn
@@ -265,7 +240,6 @@ impl WorkspaceSemantics {
         hits
     }
 
-    /// One-line `algo:` summary for `lyse status`, or `None` if empty.
     pub fn format_status_algo(&self, limit: usize) -> Option<String> {
         let top = self.top_algo_fns(limit);
         if top.is_empty() {
@@ -278,7 +252,6 @@ impl WorkspaceSemantics {
         Some(format!("algo: {}", items.join(" ")))
     }
 
-    /// One-line `audit_hints:` summary for `lyse status`, or `None` if empty.
     pub fn format_status_audit(&self, limit: usize) -> Option<String> {
         let top = self.top_audit_fns(limit);
         if top.is_empty() {
@@ -292,7 +265,6 @@ impl WorkspaceSemantics {
     }
 }
 
-/// Identify a well-known algorithm constant directly (used by `query consts 0xIMM`).
 pub fn algo_for_imm(v: u64) -> Option<AlgoTag> {
     match v {
         0x9e37_79b1_85eb_ca87
@@ -341,10 +313,6 @@ pub fn algo_for_imm(v: u64) -> Option<AlgoTag> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Pure function-level semantic analyzer
-// ---------------------------------------------------------------------------
-
 const UNBOUNDED_COPY_APIS: &[&str] = &["strcpy", "strcat", "sprintf", "gets", "vsprintf"];
 const COPY_SINK_APIS: &[&str] = &[
     "memcpy", "memmove", "strncpy", "read", "recv", "recvfrom", "pread",
@@ -364,8 +332,6 @@ const PROCESS_APIS: &[&str] = &[
     "posix_spawnp",
 ];
 
-/// Normalize an import / libc token name to a closed lowercase base name, returning it
-/// ONLY when it belongs to one of the audited defensive API families.
 fn normalize_audit_api(raw: &str) -> Option<&'static str> {
     let mut n = raw.trim_start_matches('_').to_ascii_lowercase();
     if let Some(rest) = n.strip_prefix("isoc99_") {
@@ -387,7 +353,6 @@ fn normalize_audit_api(raw: &str) -> Option<&'static str> {
     None
 }
 
-/// Inputs to the pure function-level semantic analyzer.
 #[derive(Debug, Default)]
 pub struct FnEvidence<'a> {
     pub asm: Option<&'a str>,
@@ -399,8 +364,6 @@ pub struct FnEvidence<'a> {
     pub extra_imms32: &'a [u32],
 }
 
-/// Analyze a single function from its cached `asm`/`c` streams, `fn.flags`, imported
-/// API safe tokens, `.rodata` tags, and optional raw byte constants.
 pub fn analyze_function(va: u64, ev: &FnEvidence<'_>) -> FnSemantics {
     let mut imms64: HashSet<u64> = ev.extra_imms64.iter().copied().collect();
     let mut imms32: HashSet<u32> = ev.extra_imms32.iter().copied().collect();
@@ -520,7 +483,6 @@ pub fn analyze_function(va: u64, ev: &FnEvidence<'_>) -> FnSemantics {
                 if saw_mul {
                     has_mul_before_call = true;
                 }
-                // Detect calls to allowlisted audited APIs mentioned directly in asm.
                 for tok in ops.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
                     if let Some(norm) = normalize_audit_api(tok) {
                         apis.insert(norm);
@@ -538,7 +500,6 @@ pub fn analyze_function(va: u64, ev: &FnEvidence<'_>) -> FnSemantics {
                 {
                     has_loop = true;
                 }
-                // Backward branch heuristic: compare line address to branch target if hex.
                 if let (Some(cur_va), Some(tgt_va)) =
                     (parse_line_addr(trimmed), parse_first_hex(ops))
                     && tgt_va < cur_va
@@ -626,7 +587,6 @@ pub fn analyze_function(va: u64, ev: &FnEvidence<'_>) -> FnSemantics {
                     has_c_signed_guard = true;
                 }
             }
-            // Detect direct calls to audited libc APIs in C text (closed allowlist only).
             for call_name in extract_c_call_names(trimmed) {
                 if let Some(norm) = normalize_audit_api(call_name) {
                     apis.insert(norm);
@@ -641,14 +601,12 @@ pub fn analyze_function(va: u64, ev: &FnEvidence<'_>) -> FnSemantics {
         }
     }
 
-    // Also inspect rodata tags supplied from `rodata::crypto_tags`.
     let has_ro = |label: &str| ev.rodata_tags.contains(&label);
     let has64 = |v: u64| imms64.contains(&v);
     let has32 = |v: u32| imms32.contains(&v);
 
     let mut algos: BTreeSet<AlgoTag> = BTreeSet::new();
 
-    // Hashes & crypto primitives.
     let is_xxhash64 = has64(0x9e37_79b1_85eb_ca87)
         || has64(0xc2b2_ae3d_27d4_eb4f)
         || has64(0x1656_67b1_9e37_79f9)
@@ -772,9 +730,6 @@ pub fn analyze_function(va: u64, ev: &FnEvidence<'_>) -> FnSemantics {
         algos.insert(AlgoTag::AesNi);
     }
 
-    // TEA / XTEA: exact 32-bit golden ratio delta `0x9e3779b9` + shifts (4 and 5),
-    // explicitly distinct from `xxhash64` (`0x9e3779b185ebca87`), `xxhash32` (`0x9e3779b1`),
-    // and `splitmix64` (`0x9e3779b97f4a7c15`).
     if has32(0x9e37_79b9) && !is_splitmix64 && (has_shift_4 && has_shift_5) {
         if has_shift_11 {
             algos.insert(AlgoTag::Xtea);
@@ -808,7 +763,6 @@ pub fn analyze_function(va: u64, ev: &FnEvidence<'_>) -> FnSemantics {
         algos.insert(AlgoTag::JumpTable);
     }
 
-    // Defensive memory-safety & process-boundary audit patterns.
     let mut audits: BTreeSet<AuditTag> = BTreeSet::new();
     let has_unbounded = apis.iter().any(|a| UNBOUNDED_COPY_APIS.contains(a));
     let has_copy = apis.iter().any(|a| COPY_SINK_APIS.contains(a));
@@ -840,21 +794,12 @@ pub fn analyze_function(va: u64, ev: &FnEvidence<'_>) -> FnSemantics {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Workspace-wide & single-function scanners
-// ---------------------------------------------------------------------------
-
-/// Cap full-workspace scan on huge snapshots so `lyse status` stays within G-READ latency.
 const MAX_FULL_SCAN_FNS: u64 = 2_000;
-/// Cap raw code-byte scanning to small/medium binaries without cached renders.
 const MAX_CODE_SCAN_FNS: usize = 512;
 const MAX_CODE_SCAN_FN_BYTES: u64 = 65_536;
-/// Cap cached `fn/` files read during one workspace scan.
 const MAX_CACHED_FN_FILES: usize = 512;
-/// Cap unique `.rodata` data_refs read during one workspace scan.
 const MAX_RODATA_SCAN_REFS: usize = 256;
 
-/// Strong 64-bit / 32-bit constants safe to scan in raw code or `.rodata` bytes (LE/BE).
 const RAW_CONSTS_64: &[u64] = &[
     0x9e37_79b1_85eb_ca87,
     0xc2b2_ae3d_27d4_eb4f,
@@ -883,10 +828,8 @@ const RAW_CONSTS_64: &[u64] = &[
     BLAKE2B_256_H0,
 ];
 
-/// BLAKE2b-512 / BLAKE2b-256 unkeyed `h[0]` (`IV[0] ^ 0x0101_00{40,20}`) as compilers fold it.
 const BLAKE2B_512_H0: u64 = 0x6a09_e667_f2bd_c948;
 const BLAKE2B_256_H0: u64 = 0x6a09_e667_f2bd_c928;
-/// BLAKE2s-256 unkeyed `h[0]` (`IV[0] ^ 0x0101_0020`).
 const BLAKE2S_256_H0: u32 = 0x6b08_e647;
 
 const RAW_CONSTS_32: &[u32] = &[
@@ -927,19 +870,12 @@ const RAW_CONSTS_32: &[u32] = &[
     BLAKE2S_256_H0,
 ];
 
-// ---------------------------------------------------------------------------
-// AArch64 split-immediate (`movz`/`movn` + `movk`) constant decoder
-// ---------------------------------------------------------------------------
-
-/// Target formats whose code is AArch64.
 const AARCH64_FORMATS: &[&str] = &["elf-aarch64", "macho-arm64", "macho-arm64e"];
 
-/// `true` for `meta.format` values of AArch64 targets.
 pub(crate) fn is_aarch64_format(format: Option<&str>) -> bool {
     format.is_some_and(|f| AARCH64_FORMATS.contains(&f))
 }
 
-/// `meta.format` of the workspace, when recorded.
 pub(crate) fn workspace_format(snap: &WorkspaceSnapshot) -> Option<String> {
     snap.facts
         .query_row("SELECT value FROM meta WHERE key = 'format'", [], |r| {
@@ -948,36 +884,23 @@ pub(crate) fn workspace_format(snap: &WorkspaceSnapshot) -> Option<String> {
         .ok()
 }
 
-/// A `movk` continues a register's sequence only within this many instructions of the
-/// previous `movz`/`movn`/`movk` on that register...
 const MOV_LINK_MAX: u32 = 16;
-/// ...and within this many instructions of the sequence's `movz`/`movn`, so the value a
-/// `movk` completes depends only on the `MOV_SPAN_MAX` words before it. That bound lets
-/// [`scan_aarch64_mov_imms_chunk`] skip whole blocks and still decode exactly.
 const MOV_SPAN_MAX: u32 = 64;
-/// Words per prefilter block; one block of lookback primes the register state.
 const MOV_BLOCK_WORDS: usize = MOV_SPAN_MAX as usize;
 
-/// One constant built by a `movz`/`movn` (+ `movk`) sequence in AArch64 code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MovImm {
-    /// VA of the sequence's first instruction (its `movz`/`movn`).
     pub va: u64,
-    /// Register value after the latest instruction of the sequence.
     pub val: u64,
-    /// `x` register (64-bit) rather than `w` (32-bit).
     pub is64: bool,
-    /// Bit `i` set when halfword `i` was written by the sequence.
     pub lanes: u8,
 }
 
-/// Per-register state of the linear `movz`/`movn`/`movk` decoder (`x0..x30`).
 struct MovDecoder {
     val: [u64; 31],
     start: [u32; 31],
     last: [u32; 31],
     lanes: [u8; 31],
-    /// Bit `rd` set while register `rd` holds a known sequence value.
     active: u32,
 }
 
@@ -992,11 +915,6 @@ impl MovDecoder {
         }
     }
 
-    /// Feed instruction word `w` at word index `idx`. Returns `(start index, value,
-    /// is64, lanes)` when a `movk` extends a sequence, or for a lone `movz`/`movn` when
-    /// `singles` is set. Unconditional branches (`b`, `bl`, `br`, `blr`, `ret`, and
-    /// their pointer-authenticated forms) end every sequence, so constants never bleed
-    /// across function boundaries.
     #[inline(always)]
     fn step(&mut self, idx: u32, w: u32, singles: bool) -> Option<(u32, u64, bool, u8)> {
         if (w & 0x1f80_0000) == 0x1280_0000 {
@@ -1004,7 +922,6 @@ impl MovDecoder {
             let opc = (w >> 29) & 3;
             let hw = (w >> 21) & 3;
             let rd = (w & 31) as usize;
-            // `xzr`/`wzr`, the unallocated `opc=01`, and 32-bit `hw >= 2` decode to nothing.
             if rd == 31 || opc == 1 || (!is64 && hw > 1) {
                 return None;
             }
@@ -1014,7 +931,6 @@ impl MovDecoder {
             let bit = 1u32 << rd;
             let lane = 1u8 << hw;
             if opc != 3 {
-                // MOVN (`opc=00`) or MOVZ (`opc=10`) starts a sequence.
                 let v = if opc == 0 { !imm & width } else { imm };
                 self.val[rd] = v;
                 self.start[rd] = idx;
@@ -1023,7 +939,6 @@ impl MovDecoder {
                 self.active |= bit;
                 return singles.then_some((idx, v, is64, lane));
             }
-            // MOVK keeps the other halfwords; a `w` destination zeroes bits 32..64.
             if self.active & bit == 0
                 || idx - self.last[rd] > MOV_LINK_MAX
                 || idx - self.start[rd] >= MOV_SPAN_MAX
@@ -1049,8 +964,6 @@ impl MovDecoder {
     }
 }
 
-/// Every constant built by `movz`/`movn` (+ `movk`) sequences in little-endian AArch64
-/// `code` mapped at `base_va` (4-byte aligned). See [`scan_aarch64_mov_imms_chunk`].
 pub(crate) fn scan_aarch64_mov_imms(
     code: &[u8],
     base_va: u64,
@@ -1060,17 +973,6 @@ pub(crate) fn scan_aarch64_mov_imms(
     scan_aarch64_mov_imms_chunk(code, base_va, 0, singles, emit);
 }
 
-/// Linear `movz`/`movn`/`movk` decoder over the instruction words of `code` (mapped at
-/// `base_va`), calling `emit` for each `movk` that extends a live sequence (the value
-/// then spans two or more halfwords) and, when `singles` is set, for each lone
-/// `movz`/`movn` too. Words before word index `emit_from` only prime register state, so
-/// a caller reading code in chunks overlaps them by [`MOV_BLOCK_WORDS`] words and gets
-/// exactly the hits of one pass over the whole range.
-///
-/// A vectorized prefilter skips every [`MOV_BLOCK_WORDS`]-word block without a `movk`
-/// (or any move-wide when `singles`); a hit block is decoded with one block of lookback,
-/// which is exact because a sequence spans fewer than [`MOV_SPAN_MAX`] words. The loop
-/// allocates nothing.
 pub(crate) fn scan_aarch64_mov_imms_chunk(
     code: &[u8],
     base_va: u64,
@@ -1079,7 +981,6 @@ pub(crate) fn scan_aarch64_mov_imms_chunk(
     mut emit: impl FnMut(MovImm),
 ) {
     let (words, _) = code.as_chunks::<4>();
-    // MOVK of either width, or any move-wide instruction.
     let (mask, want) = if singles {
         (0x1f80_0000u32, 0x1280_0000u32)
     } else {
@@ -1121,7 +1022,6 @@ pub(crate) fn scan_aarch64_mov_imms_chunk(
     }
 }
 
-/// `RAW_CONSTS_64` and `RAW_CONSTS_32` as hash sets, built once per process.
 fn raw_const_sets() -> &'static (HashSet<u64>, HashSet<u32>) {
     static SETS: OnceLock<(HashSet<u64>, HashSet<u32>)> = OnceLock::new();
     SETS.get_or_init(|| {
@@ -1132,8 +1032,6 @@ fn raw_const_sets() -> &'static (HashSet<u64>, HashSet<u32>) {
     })
 }
 
-/// Map a decoded multi-halfword `mov` constant onto the raw-constant sets; returns the
-/// matching evidence. Lone `movz`/`movn` values (one halfword) never match.
 fn mov_imm_evidence(m: &MovImm) -> Option<LargeEvidence> {
     if m.lanes.count_ones() < 2 {
         return None;
@@ -1148,7 +1046,6 @@ fn mov_imm_evidence(m: &MovImm) -> Option<LargeEvidence> {
         .map(LargeEvidence::Imm32)
 }
 
-/// Every raw constant that AArch64 `movz`/`movn` + `movk` sequences in `code` build.
 fn scan_mov_imm_constants(code: &[u8], base_va: u64, out64: &mut Vec<u64>, out32: &mut Vec<u32>) {
     scan_aarch64_mov_imms(code, base_va, false, |m| match mov_imm_evidence(&m) {
         Some(LargeEvidence::Imm64(c)) => out64.push(c),
@@ -1157,7 +1054,6 @@ fn scan_mov_imm_constants(code: &[u8], base_va: u64, out64: &mut Vec<u64>, out32
     });
 }
 
-/// Scan a single function thoroughly (used by `lyse dossier 0xVA`).
 pub fn scan_function(env: &LyseEnv, snap: &WorkspaceSnapshot, va: u64) -> FnSemantics {
     let schema = FactsSchema::load(&snap.facts);
     let flags = snap
@@ -1174,7 +1070,6 @@ pub fn scan_function(env: &LyseEnv, snap: &WorkspaceSnapshot, va: u64) -> FnSema
     let asm = read_fresh_fn_file(&snap.ws_dir, va, FnRenderKind::Asm, 0).map(|(_, c)| c);
     let c = read_fresh_fn_file(&snap.ws_dir, va, FnRenderKind::C, 0).map(|(_, c)| c);
 
-    // Load imports called directly or via 1-hop PLT thunk.
     let mut imports = Vec::new();
     if let Ok(Some(ctx)) = snap.load_fn_context(va) {
         for (_, name) in &ctx.callees {
@@ -1203,9 +1098,6 @@ pub fn scan_function(env: &LyseEnv, snap: &WorkspaceSnapshot, va: u64) -> FnSema
                     scan_raw_constants(&raw, &mut extra64, &mut extra32);
                 }
             }
-            // Without cached asm/c, scan the function's raw machine code bytes. AArch64
-            // code is always decoded: its renders show `movz`/`movk` halves, never the
-            // constant they build.
             let aarch64 = is_aarch64_format(workspace_format(snap).as_deref());
             if (aarch64 || (asm.is_none() && c.is_none()))
                 && ctx.size > 0
@@ -1220,7 +1112,6 @@ pub fn scan_function(env: &LyseEnv, snap: &WorkspaceSnapshot, va: u64) -> FnSema
                 }
             }
         }
-        // Also scan inline `dat_<hex>` `.rodata` constants referenced in cached renders.
         scan_dat_refs_in_text(
             sample_file,
             &segs,
@@ -1246,15 +1137,10 @@ pub fn scan_function(env: &LyseEnv, snap: &WorkspaceSnapshot, va: u64) -> FnSema
     )
 }
 
-/// Scan the workspace for algorithm and defensive audit tags.
 pub fn scan_workspace(env: &LyseEnv, snap: &WorkspaceSnapshot) -> WorkspaceSemantics {
     scan_workspace_with(env, snap, true)
 }
 
-/// [`scan_workspace`] for audit hints only: imports and cached renders, no `.rodata`
-/// table reads, raw code-byte constant scans, or large-binary algorithm pass. For
-/// snapshots whose indexed `fn_algo` table already answers `algo:`; the returned
-/// algorithm tags are cleared so they never mix with the indexed ones.
 pub fn scan_workspace_audits(env: &LyseEnv, snap: &WorkspaceSnapshot) -> WorkspaceSemantics {
     let mut sem = scan_workspace_with(env, snap, false);
     for s in sem.by_fn.values_mut() {
@@ -1271,7 +1157,6 @@ fn scan_workspace_with(env: &LyseEnv, snap: &WorkspaceSnapshot, algos: bool) -> 
     }
     let large = snap.manifest.app_fns > MAX_FULL_SCAN_FNS;
 
-    // 1. Load application functions (va -> (size, flags)).
     let lib = schema.lib_expr("f");
     let sql = format!(
         "SELECT f.entry_va, {size}, {flags} FROM fn f WHERE {lib} = 0 ORDER BY f.entry_va {lim}",
@@ -1297,7 +1182,6 @@ fn scan_workspace_with(env: &LyseEnv, snap: &WorkspaceSnapshot, algos: bool) -> 
         return WorkspaceSemantics::default();
     }
 
-    // 2. Load import calls per app function (with 1-hop thunk resolution).
     let mut fn_imports: HashMap<u64, Vec<String>> = HashMap::new();
     if !large
         && schema.has_call_graph()
@@ -1348,10 +1232,8 @@ fn scan_workspace_with(env: &LyseEnv, snap: &WorkspaceSnapshot, algos: bool) -> 
         }
     }
 
-    // 3. Load cached `fn/*.asm` and `fn/*.c` streams for app functions.
     let cached = load_cached_fn_renders(&snap.ws_dir, &app_fns);
 
-    // 4. Load `.rodata` tags and constants referenced by app functions (bulk query).
     let sample = algos
         .then(|| File::open(env.sample_path(&snap.slice_sha256)).ok())
         .flatten();
@@ -1438,7 +1320,6 @@ fn scan_workspace_with(env: &LyseEnv, snap: &WorkspaceSnapshot, algos: bool) -> 
         }
     }
 
-    // 5. Analyze each app function.
     let can_scan_code = !large && app_fns.len() <= MAX_CODE_SCAN_FNS && sample.is_some();
     let aarch64 = is_aarch64_format(workspace_format(snap).as_deref());
     let mut by_fn: BTreeMap<u64, FnSemantics> = BTreeMap::new();
@@ -1457,8 +1338,6 @@ fn scan_workspace_with(env: &LyseEnv, snap: &WorkspaceSnapshot, algos: bool) -> 
             if cached {
                 scan_dat_refs_in_text(sample_file, &segs, asm, c, &mut ro, &mut e64, &mut e32);
             }
-            // Raw code bytes: x86-style inline constants when nothing is cached, and on
-            // AArch64 always the `movz`/`movk` decoder (renders show only the halves).
             if can_scan_code
                 && (aarch64 || !cached)
                 && size > 0
@@ -1491,9 +1370,6 @@ fn scan_workspace_with(env: &LyseEnv, snap: &WorkspaceSnapshot, algos: bool) -> 
         }
     }
 
-    // Past the per-function code-scan cap, or once the `.rodata` reference cap cut the
-    // table scan short, the bounded one-pass constant scan covers the rest, so no
-    // workspace size falls between the two scanners.
     let mut sem = WorkspaceSemantics { by_fn };
     if algos && (!can_scan_code || scanned_refs >= MAX_RODATA_SCAN_REFS) {
         sem.merge_algos(scan_large_binary_algos(env, snap));
@@ -1501,33 +1377,15 @@ fn scan_workspace_with(env: &LyseEnv, snap: &WorkspaceSnapshot, algos: bool) -> 
     sem
 }
 
-// ---------------------------------------------------------------------------
-// Large-binary fast path (`lyse status` above `MAX_FULL_SCAN_FNS` functions)
-// ---------------------------------------------------------------------------
-
-/// Total code + `.rodata` bytes one large-binary scan reads (8 MiB).
 const LARGE_SCAN_MAX_BYTES: u64 = 8 * 1024 * 1024;
-/// Most raw pattern hits mapped back to functions per workspace.
 const LARGE_SCAN_MAX_HITS: usize = 256;
-/// Most hits kept per pattern, so one repeated constant cannot crowd out the rest.
 const LARGE_SCAN_MAX_HITS_PER_PATTERN: u16 = 16;
-/// Most functions credited through the `xref`s of one data hit.
 const LARGE_SCAN_MAX_REFS: usize = 8;
-/// How far below a data hit the referenced table base may start.
 const LARGE_SCAN_TABLE_WINDOW: u64 = rodata::RODATA_TABLE_MAX;
-/// Reused read buffer: stays cache-resident and never page-faults a fresh 8 MiB.
 const LARGE_SCAN_CHUNK: usize = 256 * 1024;
-/// Longest large-scan pattern (the 16-byte ChaCha constants); chunks overlap by one less.
 const LARGE_SCAN_PATTERN_MAX: usize = 16;
-/// AArch64 code bytes one large-binary scan decodes for `movz`/`movk` constants (2 MiB),
-/// on top of [`LARGE_SCAN_MAX_BYTES`]; keeps `lyse status` inside G-READ on 20k-fn
-/// snapshots.
 const LARGE_SCAN_AARCH64_CODE_MAX: u64 = 2 * 1024 * 1024;
 
-/// Target formats whose code never holds a 32-bit or 64-bit constant as contiguous
-/// bytes: AArch64, RISC-V, and MIPS build immediates from split instruction fields
-/// (`movz/movk`, `lui/addi`) or load them from data sections, which are still scanned.
-/// x86 encodes `imm32`/`imm64` inline and ARM32 keeps literal pools inside `.text`.
 const SPLIT_IMMEDIATE_FORMATS: &[&str] = &[
     "elf-aarch64",
     "macho-arm64",
@@ -1537,8 +1395,6 @@ const SPLIT_IMMEDIATE_FORMATS: &[&str] = &[
     "elf-mips",
 ];
 
-/// Byte tables recognized by the large-binary scan, with their closed `.rodata` labels
-/// (same signatures as `rodata::crypto_tags`).
 const LARGE_SCAN_TABLES: &[(&str, &[u8])] = &[
     (
         "aes-sbox",
@@ -1556,7 +1412,6 @@ const LARGE_SCAN_TABLES: &[(&str, &[u8])] = &[
     ),
 ];
 
-/// What a large-scan pattern contributes to the function that owns a hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LargeEvidence {
     Imm64(u64),
@@ -1568,46 +1423,26 @@ enum LargeEvidence {
 struct LargePattern {
     bytes: Vec<u8>,
     evidence: LargeEvidence,
-    /// Printable-ASCII 4-byte word constants (`expa`, `nd 3`, ...) also occur inside
-    /// ordinary strings, so they only count as instruction immediates inside code segments.
     code_only: bool,
 }
 
-/// One-pass multi-pattern matcher for [`scan_large_binary_algos`] and
-/// [`scan_raw_constants`].
-///
-/// Every pattern is at least 4 bytes long. For each pattern we pick a window of 4 bytes,
-/// i.e. three consecutive 2-byte grams at pattern offsets `j, j+1, j+2`. Any occurrence
-/// at file offset `p` puts one of those grams at an offset divisible by 3, so probing a
-/// 65,536-bit gram bitmap only at every third byte finds every occurrence exactly once.
 struct LargeMatcher {
     patterns: Vec<LargePattern>,
-    /// One bit per 2-byte gram (big-endian `u16` of the two bytes).
     bitmap: Box<[u64; 1024]>,
-    /// Second stage: one bit per [`window_hash`] of each pattern's 4-byte window, so a
-    /// common gram only reaches the pattern lookup when a whole window may match.
     windows: Box<[u64; 1024]>,
-    /// `(gram, offset of gram in pattern, pattern index)`, sorted by gram.
     grams: Vec<(u16, u8, u16)>,
-    /// Patterns with no padding-free window, matched only by [`scan_raw_constants`] on
-    /// its small buffers (only the FNV-1a 64 prime).
     unindexed: Vec<LargePattern>,
 }
 
-/// The matcher, built once per process.
 fn raw_matcher() -> &'static LargeMatcher {
     static MATCHER: OnceLock<LargeMatcher> = OnceLock::new();
     MATCHER.get_or_init(LargeMatcher::new)
 }
 
-/// Grams that are everywhere in padding and zero-filled data; a pattern window made of
-/// them would turn the prefilter into a full verify on most offsets.
 fn is_padding_gram(a: u8, b: u8) -> bool {
     a == b && matches!(a, 0x00 | 0x90 | 0xcc | 0xff)
 }
 
-/// Grams frequent in code and text (small or all-ones bytes, ASCII pairs); windows
-/// avoid them when a pattern offers a choice.
 fn is_common_gram(a: u8, b: u8) -> bool {
     let printable = |c: u8| (0x20..0x7f).contains(&c);
     matches!(a, 0x00 | 0x01 | 0xff)
@@ -1615,7 +1450,6 @@ fn is_common_gram(a: u8, b: u8) -> bool {
         || (printable(a) && printable(b))
 }
 
-/// 16-bit multiplicative hash of a 4-byte window.
 fn window_hash(w: [u8; 4]) -> u16 {
     (u32::from_le_bytes(w).wrapping_mul(0x9e37_79b1) >> 16) as u16
 }
@@ -1631,8 +1465,6 @@ impl LargeMatcher {
         for &c in RAW_CONSTS_64 {
             let (le, be) = (c.to_le_bytes(), c.to_be_bytes());
             for bytes in [le, be] {
-                // 8-byte constants (including SipHash's 8-byte IVs like "somepseu") are
-                // specific enough to scan in `.rodata` and Mach-O `__TEXT,__const` too.
                 patterns.push(LargePattern {
                     code_only: false,
                     bytes: bytes.to_vec(),
@@ -1666,9 +1498,6 @@ impl LargeMatcher {
         let mut unindexed: Vec<LargePattern> = Vec::new();
         for p in patterns {
             let b = &p.bytes;
-            // Window with no padding gram and the fewest common grams. A pattern with no
-            // padding-free window (only the FNV-1a 64 prime) stays out of the bitmap; the
-            // large scan then relies on the FNV-1a 64 offset basis instead.
             let Some(j) = (0..=b.len() - 4)
                 .filter(|&j| (j..j + 3).all(|k| !is_padding_gram(b[k], b[k + 1])))
                 .min_by_key(|&j| {
@@ -1704,9 +1533,6 @@ impl LargeMatcher {
         bit(&self.bitmap, u16::from_be_bytes([a, b]))
     }
 
-    /// Single pass over `bytes`, probing every third offset; appends `(offset, pattern
-    /// index)` for each verified hit that starts below `accept_below`, while
-    /// `per_pattern` and `max_hits` allow.
     fn scan(
         &self,
         bytes: &[u8],
@@ -1716,7 +1542,6 @@ impl LargeMatcher {
         max_hits: usize,
         out: &mut Vec<(usize, u16)>,
     ) {
-        // Eight probes per 24-byte block and one branch on their union.
         let (blocks, _) = bytes.as_chunks::<24>();
         let mut base = 0usize;
         for blk in blocks {
@@ -1754,7 +1579,6 @@ impl LargeMatcher {
         }
     }
 
-    /// Checks every pattern that has the gram at `q`; `false` once `max_hits` is reached.
     #[allow(clippy::too_many_arguments)]
     fn verify(
         &self,
@@ -1766,8 +1590,6 @@ impl LargeMatcher {
         max_hits: usize,
         out: &mut Vec<(usize, u16)>,
     ) -> bool {
-        // Stage 2: the gram sits at window offset 0, 1, or 2; skip unless one of those
-        // 4-byte windows hashes into the window bitmap.
         let window_at = |d: usize| {
             let s = q.checked_sub(d)?;
             let w = bytes.get(s..s + 4)?;
@@ -1803,14 +1625,6 @@ impl LargeMatcher {
     }
 }
 
-/// Algorithm tags for `lyse status` on workspaces too large for [`scan_workspace`].
-///
-/// Reads at most [`LARGE_SCAN_MAX_BYTES`] of code and `.rodata` from the sample, finds
-/// every raw constant and table signature in one prefiltered pass, and maps each hit to
-/// its owning non-library function: code hits by the enclosing `fn` range, data hits by
-/// the `xref`s to the nearest referenced address at or below the hit. Each function's
-/// evidence is then classified by [`analyze_function`], so multi-constant rules still
-/// apply. Emits only closed `AlgoTag`s keyed by function VA (INV-RED-6/7).
 pub fn scan_large_binary_algos(env: &LyseEnv, snap: &WorkspaceSnapshot) -> WorkspaceSemantics {
     let Ok(sample) = File::open(env.sample_path(&snap.slice_sha256)) else {
         return WorkspaceSemantics::default();
@@ -1838,10 +1652,7 @@ pub fn scan_large_binary_algos(env: &LyseEnv, snap: &WorkspaceSnapshot) -> Works
     let mut max_fn_stmt = is_macho_split
         .then(|| snap.facts.prepare(&max_fn_end_sql).ok())
         .flatten();
-    // Cap Mach-O `__TEXT,__const` tail scan to 256 KiB so synthetic 20k-fn perf fixtures
-    // stay well inside G-READ (<= 5 ms) while real Mach-O constant tables are covered.
     const MACHO_TEXT_TAIL_MAX: u64 = 256 * 1024;
-    // `(va, file_off, file_len, in_code)` slices to scan.
     let mut scan_slices: Vec<(u64, u64, u64, bool)> = Vec::new();
     for s in &segs {
         if s.file_size == 0 || s.file_off >= sample_len {
@@ -1854,9 +1665,6 @@ pub fn scan_large_binary_algos(env: &LyseEnv, snap: &WorkspaceSnapshot) -> Works
             if scan_code {
                 scan_slices.push((s.va, s.file_off, avail, true));
             } else if let Some(stmt) = max_fn_stmt.as_mut() {
-                // On Mach-O arm64, `__TEXT,__const` lives inside the `r-x` segment after
-                // `__TEXT,__text`. Scan only the non-function tail as data (`in_code=false`)
-                // so constant tables are found without scanning megabytes of split-imm code.
                 let seg_end = s.va.saturating_add(avail);
                 let tail_va = stmt
                     .query_row([s.va as i64, seg_end as i64], |r| {
@@ -1876,9 +1684,7 @@ pub fn scan_large_binary_algos(env: &LyseEnv, snap: &WorkspaceSnapshot) -> Works
             }
         }
     }
-    // `.rodata` and `__TEXT,__const` tails first: far smaller than code and hold dense tables.
     scan_slices.sort_by_key(|&(va, _, _, in_code)| (in_code, va));
-    // AArch64 code (4-byte aligned `(va, file_off, file_len)`) for the `movz`/`movk` decoder.
     let mut mov_slices: Vec<(u64, u64, u64)> = Vec::new();
     if is_aarch64_format(format.as_deref()) {
         for s in segs.iter().filter(|s| s.is_code()) {
@@ -1897,7 +1703,6 @@ pub fn scan_large_binary_algos(env: &LyseEnv, snap: &WorkspaceSnapshot) -> Works
         return WorkspaceSemantics::default();
     }
 
-    // 1. One prefiltered byte pass per slice, within the byte and hit caps.
     let matcher = raw_matcher();
     let mut per_pattern = vec![0u16; matcher.patterns.len()];
     let mut hits: Vec<(u64, bool, bool, LargeEvidence)> = Vec::new();
@@ -1914,8 +1719,6 @@ pub fn scan_large_binary_algos(env: &LyseEnv, snap: &WorkspaceSnapshot) -> Works
     'segs: for (seg_va, seg_off, seg_len, in_code) in scan_slices {
         let n = seg_len.min(budget);
         budget -= n;
-        // Chunks overlap by `LARGE_SCAN_PATTERN_MAX - 1` bytes; each keeps only hits that
-        // start before the next chunk, so a hit across a boundary is reported once.
         let mut pos = 0u64;
         while pos < n {
             if hits.len() >= LARGE_SCAN_MAX_HITS {
@@ -1951,9 +1754,6 @@ pub fn scan_large_binary_algos(env: &LyseEnv, snap: &WorkspaceSnapshot) -> Works
             break;
         }
     }
-    // 1b. AArch64 builds 32/64-bit constants with `movz`/`movn` + `movk`, so they never
-    // appear as bytes: decode the first `LARGE_SCAN_AARCH64_CODE_MAX` bytes of code.
-    // Chunks overlap by one decoder block of lookback, so hits match a single pass.
     if !mov_slices.is_empty() && hits.len() < LARGE_SCAN_MAX_HITS {
         let lookback = MOV_BLOCK_WORDS * 4;
         let mut code_budget = LARGE_SCAN_AARCH64_CODE_MAX;
@@ -2007,7 +1807,6 @@ pub fn scan_large_binary_algos(env: &LyseEnv, snap: &WorkspaceSnapshot) -> Works
         return WorkspaceSemantics::default();
     }
 
-    // 2. Map each hit to the non-library functions that own or reference it.
     let owner_sql = format!(
         "SELECT f.entry_va, {size}, {lib} FROM fn f WHERE f.entry_va <= ?1 \
          ORDER BY f.entry_va DESC LIMIT 1",
@@ -2017,7 +1816,6 @@ pub fn scan_large_binary_algos(env: &LyseEnv, snap: &WorkspaceSnapshot) -> Works
     let Ok(mut owner_stmt) = snap.facts.prepare(&owner_sql) else {
         return WorkspaceSemantics::default();
     };
-    // `Some(Some(fn))`: inside app fn; `Some(None)`: inside a library fn; `None`: no fn.
     let mut owner_of = |va: u64| -> Option<Option<u64>> {
         let (entry, size, lib) = owner_stmt
             .query_row([va as i64], |r| {
@@ -2108,7 +1906,6 @@ pub fn scan_large_binary_algos(env: &LyseEnv, snap: &WorkspaceSnapshot) -> Works
         }
     }
 
-    // 3. Classify with the same closed rules as the full scan.
     let mut by_fn: BTreeMap<u64, FnSemantics> = BTreeMap::new();
     for (va, ev) in ev_by_fn {
         let sem = analyze_function(
@@ -2231,8 +2028,6 @@ fn read_va_bytes(sample: &File, segs: &[SegInfo], va: u64, size: u64) -> Option<
     Some(buf)
 }
 
-/// Every `RAW_CONSTS_64` / `RAW_CONSTS_32` value present in `bytes` (either byte order),
-/// found in one pass of the shared matcher.
 fn scan_raw_constants(bytes: &[u8], out64: &mut Vec<u64>, out32: &mut Vec<u32>) {
     let m = raw_matcher();
     let mut per_pattern = vec![0u16; m.patterns.len()];
@@ -2270,10 +2065,6 @@ fn scan_raw_constants(bytes: &[u8], out64: &mut Vec<u64>, out32: &mut Vec<u32>) 
     out64.extend(c64);
     out32.extend(c32);
 }
-
-// ---------------------------------------------------------------------------
-// Text / instruction token helpers (pure, zero raw text emitted)
-// ---------------------------------------------------------------------------
 
 fn strip_asm_addr_prefix(line: &str) -> &str {
     let Some((prefix, rest)) = line.split_once(':') else {
@@ -2316,12 +2107,10 @@ fn parse_first_hex(s: &str) -> Option<u64> {
     }
 }
 
-/// Extract hex and key decimal immediates from a single asm or C line.
 fn extract_immediates_from_line(line: &str, out64: &mut HashSet<u64>, out32: &mut HashSet<u32>) {
     let b = line.as_bytes();
     let mut i = 0usize;
     while i < b.len() {
-        // Hex literal: optional leading `-`, then `0x<hex>`.
         if b[i] == b'0' && matches!(b.get(i + 1), Some(b'x' | b'X')) {
             let neg = i > 0 && b[i - 1] == b'-';
             let prev_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
@@ -2332,7 +2121,6 @@ fn extract_immediates_from_line(line: &str, out64: &mut HashSet<u64>, out32: &mu
                     j += 1;
                 }
                 let hex_len = j - start;
-                // Consume C integer suffixes (`u`, `U`, `l`, `L`).
                 let mut k = j;
                 while k < b.len() && matches!(b[k], b'u' | b'U' | b'l' | b'L') {
                     k += 1;
@@ -2348,7 +2136,6 @@ fn extract_immediates_from_line(line: &str, out64: &mut HashSet<u64>, out32: &mu
                 continue;
             }
         }
-        // Decimal literal (capture notable constants like 65521, 256, 255, LCG/FNV/TEA primes).
         if b[i].is_ascii_digit()
             && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
         {
@@ -2457,7 +2244,6 @@ fn is_simd_mnemonic(mnem: &str, ops: &str) -> bool {
             return true;
         }
     }
-    // ARM64 NEON vector register operands (`v0.4s`, `q0`).
     if matches!(mnem, "ldr" | "str") && (ops.starts_with("q") || ops.contains(", q")) {
         return true;
     }
@@ -2620,7 +2406,6 @@ fn is_c_cond_line(line: &str) -> bool {
 }
 
 fn line_has_arith_mul(line: &str) -> bool {
-    // Match binary `*` while ignoring comments (`/*`, `*/`) and pointer types (`void *`, `char *`).
     let stripped = line.split("//").next().unwrap_or(line);
     if stripped.contains("/*") || stripped.contains("*/") {
         return false;
@@ -2676,7 +2461,6 @@ fn line_has_arith_mul(line: &str) -> bool {
     false
 }
 
-/// Extract identifier names immediately preceding `(` in a C line (for allowlist lookup only).
 fn extract_c_call_names(line: &str) -> Vec<&str> {
     let b = line.as_bytes();
     let mut out = Vec::new();
@@ -2967,7 +2751,6 @@ void ksa(uint8_t *s, uint8_t *k) {
     #[test]
     fn large_matcher_finds_every_pattern_once_at_every_alignment() {
         let m = raw_matcher();
-        // Only the FNV-1a 64 prime has no window free of padding grams.
         let dropped: Vec<u64> = RAW_CONSTS_64
             .iter()
             .copied()
@@ -3044,7 +2827,6 @@ void ksa(uint8_t *s, uint8_t *k) {
                     buf[at..at + 4].copy_from_slice(&b);
                 }
             }
-            // The unindexed FNV-1a 64 prime still counts on small buffers.
             if round.is_multiple_of(3) {
                 buf[700..708].copy_from_slice(&0x0000_0100_0000_01b3u64.to_le_bytes());
             }
@@ -3056,9 +2838,6 @@ void ksa(uint8_t *s, uint8_t *k) {
         }
     }
 
-    /// Sample + facts for a large (>2,000 fn) workspace:
-    /// code `[0x400000, +16 * n_fns)` at file offset 0 (one 16-byte fn each, the last
-    /// one library), `.rodata` at `0x500000` right after it.
     struct LargeFixture {
         dir: std::path::PathBuf,
         env: LyseEnv,
@@ -3086,8 +2865,6 @@ void ksa(uint8_t *s, uint8_t *k) {
         sized_fixture(name, LF_FNS, None, code_patch, ro, xrefs, write_sample)
     }
 
-    /// [`large_fixture`] with `n_fns` functions (the last one library) and an optional
-    /// `meta.format`.
     fn sized_fixture(
         name: &str,
         n_fns: u64,
@@ -3217,7 +2994,6 @@ void ksa(uint8_t *s, uint8_t *k) {
             0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7,
             0xab, 0x76,
         ]);
-        // Plain text holding `expa` + `nd 3` (ChaCha sigma words) must not tag anything.
         ro[0x40..0x52].copy_from_slice(b"expand 3 columns\0\0");
         let fx = large_fixture(
             "aes",
@@ -3252,11 +3028,8 @@ void ksa(uint8_t *s, uint8_t *k) {
     fn large_scan_skips_code_only_cstring_in_rx_and_detects_rodata_siphash() {
         let str_fn = LF_CODE_VA + 300 * 16;
         let sip_fn = LF_CODE_VA + 400 * 16;
-        // Put plain text containing "expa" + "nd 3" outside any function inside the `r-x`
-        // segment (modeling Mach-O `__TEXT,__cstring`), referenced by `str_fn`.
         let cstr_va = LF_CODE_VA + 350 * 16;
         let mut ro = vec![0u8; 0x200];
-        // Put two 8-byte SipHash IVs in `.rodata`, referenced by `sip_fn`.
         ro[0x80..0x88].copy_from_slice(&0x736f_6d65_7073_6575u64.to_le_bytes());
         ro[0x88..0x90].copy_from_slice(&0x646f_7261_6e64_6f6du64.to_le_bytes());
         let fx = large_fixture(
@@ -3275,10 +3048,6 @@ void ksa(uint8_t *s, uint8_t *k) {
         assert_eq!(sem.get(sip_fn).unwrap().algos, vec![AlgoTag::Siphash]);
     }
 
-    // -----------------------------------------------------------------------
-    // AArch64 `movz`/`movn`/`movk` decoder
-    // -----------------------------------------------------------------------
-
     const MOVZ_X: u32 = 0xd280_0000;
     const MOVN_X: u32 = 0x9280_0000;
     const MOVK_X: u32 = 0xf280_0000;
@@ -3292,7 +3061,6 @@ void ksa(uint8_t *s, uint8_t *k) {
         op | (hw << 21) | (u32::from(imm) << 5) | rd
     }
 
-    /// `movz xR, lane0` + `movk xR, laneN` for every lane, the way clang builds `v`.
     fn mov_x(rd: u32, v: u64) -> Vec<u32> {
         let lane = |i: u32| ((v >> (16 * i)) & 0xffff) as u16;
         let mut w = vec![mw(MOVZ_X, rd, lane(0), 0)];
@@ -3310,7 +3078,6 @@ void ksa(uint8_t *s, uint8_t *k) {
         out
     }
 
-    /// Reference: the decoder fed every word, with no prefilter or block skipping.
     fn decode_naive(words: &[u32], base: u64, singles: bool) -> Vec<MovImm> {
         let mut d = MovDecoder::new();
         let mut out = Vec::new();
@@ -3330,22 +3097,22 @@ void ksa(uint8_t *s, uint8_t *k) {
     #[test]
     fn mov_decoder_tracks_interleaved_32_and_64_bit_sequences() {
         let words = [
-            mw(MOVZ_X, 0, 0x67c5, 0), // 0x1000
-            mw(MOVZ_W, 1, 0x9dc5, 0), // 0x1004
-            mw(MOVK_X, 0, 0x1656, 1), // 0x1008
-            mw(MOVK_W, 1, 0x811c, 1), // 0x100c
-            NOP,                      // 0x1010
-            mw(MOVK_X, 0, 0xeb2f, 2), // 0x1014
-            mw(MOVK_X, 0, 0x27d4, 3), // 0x1018
-            mw(MOVN_X, 2, 0, 0),      // 0x101c: x2 = !0
-            mw(MOVK_X, 2, 0x1234, 0), // 0x1020
-            mw(MOVZ_W, 3, 0x1, 2),    // 0x1024: 32-bit hw=2 is unallocated
-            mw(MOVK_W, 3, 0x2, 1),    // 0x1028: x3 never started
-            mw(MOVZ_X, 31, 0x1, 0),   // 0x102c: xzr
-            mw(MOVK_X, 31, 0x2, 1),   // 0x1030
-            mw(MOVN_W, 4, 0x1, 1),    // 0x1034: w4 = 0x0001ffff ^ ... = 0xfffeffff
-            mw(MOVK_W, 4, 0x5678, 0), // 0x1038
-            mw(MOVK_W, 0, 0xaaaa, 0), // 0x103c: w write zeroes x0's upper half
+            mw(MOVZ_X, 0, 0x67c5, 0),
+            mw(MOVZ_W, 1, 0x9dc5, 0),
+            mw(MOVK_X, 0, 0x1656, 1),
+            mw(MOVK_W, 1, 0x811c, 1),
+            NOP,
+            mw(MOVK_X, 0, 0xeb2f, 2),
+            mw(MOVK_X, 0, 0x27d4, 3),
+            mw(MOVN_X, 2, 0, 0),
+            mw(MOVK_X, 2, 0x1234, 0),
+            mw(MOVZ_W, 3, 0x1, 2),
+            mw(MOVK_W, 3, 0x2, 1),
+            mw(MOVZ_X, 31, 0x1, 0),
+            mw(MOVK_X, 31, 0x2, 1),
+            mw(MOVN_W, 4, 0x1, 1),
+            mw(MOVK_W, 4, 0x5678, 0),
+            mw(MOVK_W, 0, 0xaaaa, 0),
         ];
         let m = |va, val, is64, lanes| MovImm {
             va,
@@ -3366,7 +3133,6 @@ void ksa(uint8_t *s, uint8_t *k) {
                 m(0x1000, 0x1656_aaaa, false, 0b11),
             ]
         );
-        // `singles` adds every lone `movz`/`movn` (never `xzr` or unallocated forms).
         let singles = decode(&words, true);
         let lone: Vec<MovImm> = singles
             .iter()
@@ -3390,22 +3156,20 @@ void ksa(uint8_t *s, uint8_t *k) {
         let tail = [mw(MOVK_X, 5, 0x1656, 1)];
         for boundary in [
             RET,
-            0xd65f_0fff, // retab
-            0x1400_0010, // b
-            0x9400_0010, // bl
-            0xd61f_0200, // br x16
-            0xd63f_0100, // blr x8
-            0xd73f_0811, // blraa x0, x17
+            0xd65f_0fff,
+            0x1400_0010,
+            0x9400_0010,
+            0xd61f_0200,
+            0xd63f_0100,
+            0xd73f_0811,
         ] {
             let mut w = vec![mw(MOVZ_X, 5, 0x67c5, 0), boundary];
             w.extend_from_slice(&tail);
             assert!(decode(&w, false).is_empty(), "{boundary:#x}");
         }
-        // Conditional branches and other instructions keep the sequence alive.
         let w = [mw(MOVZ_X, 5, 0x67c5, 0), 0x5400_0040, NOP, tail[0]];
         assert_eq!(decode(&w, false).len(), 1);
 
-        // Each `movk` must follow within 16 instructions of the previous one...
         let gap = |n: usize| {
             let mut w = vec![mw(MOVZ_X, 5, 0x67c5, 0)];
             w.extend(std::iter::repeat_n(NOP, n));
@@ -3414,7 +3178,6 @@ void ksa(uint8_t *s, uint8_t *k) {
         };
         assert_eq!(gap(15), 1);
         assert_eq!(gap(16), 0);
-        // ...and within 64 instructions of the sequence start.
         let span = |links: u32| {
             let mut w = vec![mw(MOVZ_X, 5, 0x1, 0)];
             for k in 0..links {
@@ -3438,7 +3201,6 @@ void ksa(uint8_t *s, uint8_t *k) {
         };
         for round in 0..40 {
             let n = 64 + (next() % 3000) as usize;
-            // Sparser `mov`s in later rounds, so whole blocks get skipped.
             let density = 64u64 << (round % 4);
             let mut words: Vec<u32> = Vec::with_capacity(n);
             while words.len() < n {
@@ -3454,7 +3216,6 @@ void ksa(uint8_t *s, uint8_t *k) {
                     5..=6 => mw(MOVK_X, rd, imm, hw),
                     7 => mw(MOVK_W, rd, imm, hw & 1),
                     8 => RET,
-                    // Long runs of plain code let whole blocks be skipped.
                     _ => NOP,
                 });
             }
@@ -3465,7 +3226,6 @@ void ksa(uint8_t *s, uint8_t *k) {
                 scan_aarch64_mov_imms(&code, 0x8000, singles, |m| got.push(m));
                 assert_eq!(got, want, "round {round} singles {singles}");
 
-                // Chunked like `scan_large_binary_algos`: one block of lookback.
                 let lookback = MOV_BLOCK_WORDS * 4;
                 let chunk = 4 * (1 + (next() % 700) as usize);
                 let mut got = Vec::new();
@@ -3504,8 +3264,6 @@ void ksa(uint8_t *s, uint8_t *k) {
             },
         );
         assert_eq!(sem.algos, vec![AlgoTag::Xxhash64, AlgoTag::Fnv1a]);
-        // A 64-bit constant is built low halfword first, so its partial values are its
-        // low halves: none may alias a 32-bit constant.
         let (_, set32) = raw_const_sets();
         for &c in RAW_CONSTS_64 {
             assert!(!set32.contains(&(c as u32)), "{c:#x}");
@@ -3514,8 +3272,6 @@ void ksa(uint8_t *s, uint8_t *k) {
 
     #[test]
     fn large_scan_decodes_aarch64_mov_sequences_across_chunks() {
-        // 20,000 fns: 320,000 code bytes, past the 256 KiB read chunk. The sequence at
-        // `straddle` starts in the last word of the first chunk.
         let n_fns = 20_000;
         let app_fn = LF_CODE_VA + 1_500 * 16;
         let lib_fn = LF_CODE_VA + (n_fns - 1) * 16;
@@ -3538,7 +3294,6 @@ void ksa(uint8_t *s, uint8_t *k) {
         assert!(sem.get(lib_fn).is_none());
         assert_eq!(sem.by_fn.len(), 2);
 
-        // Not decoded on other formats: the same words are no constant there.
         drop(fx);
         let fx = sized_fixture(
             "a64-x86",
@@ -3554,7 +3309,6 @@ void ksa(uint8_t *s, uint8_t *k) {
 
     #[test]
     fn workspace_scan_merges_large_scan_in_the_dead_zone() {
-        // 1,000 fns: above the 512-fn raw code-scan cap, below the 2,000-fn status cap.
         let n_fns = 1_000;
         let xxh_fn = LF_CODE_VA + 700 * 16;
         let a64_fn = LF_CODE_VA + 800 * 16;
@@ -3568,7 +3322,6 @@ void ksa(uint8_t *s, uint8_t *k) {
             &[],
             true,
         );
-        // The cached render of `xxh_fn` holds an audit hint the merge must keep.
         std::fs::create_dir_all(fx.snap.ws_dir.join("fn")).unwrap();
         std::fs::write(
             fx.snap.ws_dir.join("fn").join(format!("0x{xxh_fn:x}.asm")),
@@ -3582,7 +3335,6 @@ void ksa(uint8_t *s, uint8_t *k) {
         assert_eq!(s.apis, vec!["strcpy".to_string()]);
         drop(fx);
 
-        // Same on AArch64, where the constant is a `movz`/`movk` sequence.
         let seq = a64(&mov_x(3, 0x9e37_79b1_85eb_ca87));
         let fx = sized_fixture(
             "deadzone-a64",
@@ -3597,7 +3349,6 @@ void ksa(uint8_t *s, uint8_t *k) {
         assert_eq!(sem.get(a64_fn).unwrap().algos, vec![AlgoTag::Xxhash64]);
         drop(fx);
 
-        // At or below 512 fns the per-function scan decodes AArch64 code itself.
         let fx = sized_fixture(
             "small-a64",
             400,
@@ -3616,8 +3367,6 @@ void ksa(uint8_t *s, uint8_t *k) {
 
     #[test]
     fn workspace_scan_merges_large_scan_past_the_rodata_ref_cap() {
-        // 300 fns can be code-scanned, but fn 0 references 300 `.rodata` objects, so the
-        // AES S-box behind the 260th reference is past `MAX_RODATA_SCAN_REFS`.
         let sbox_fn = LF_CODE_VA + 200 * 16;
         let mut ro = vec![0u8; 300 * 16];
         ro[259 * 16..259 * 16 + 16].copy_from_slice(&[
@@ -3660,7 +3409,6 @@ void ksa(uint8_t *s, uint8_t *k) {
             )
         );
 
-        // Merging unions algo tags and keeps audit tags, APIs, and guards.
         let mut other = WorkspaceSemantics::default();
         for (va, algos) in [
             (0x20, vec![AlgoTag::Sha256, AlgoTag::Lcg]),

@@ -1,19 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room Component #3 (`docs/ARCHITECTURE.md` §8.3; see `PROVENANCE.md`):
-//! - Mach-O `LC_DYLD_CHAINED_FIXUPS` header, imports, segment starts, and pointer chain walker
-//!   covering `DYLD_CHAINED_PTR_64`, `DYLD_CHAINED_PTR_64_OFFSET`, `DYLD_CHAINED_PTR_ARM64E`,
-//!   `DYLD_CHAINED_PTR_ARM64E_USERLAND`, and `DYLD_CHAINED_PTR_ARM64E_USERLAND24` (with PAC metadata).
-//! - Mach-O `LC_FUNCTION_STARTS` ULEB128 function-start decoder.
-//! - Mach-O `LC_CODE_SIGNATURE` `CS_SuperBlob`, `CS_BlobIndex`, `CS_CodeDirectory`, and
-//!   entitlement presence parser.
-//! - Mach-O `LC_ENCRYPTION_INFO` / `LC_ENCRYPTION_INFO_64` FairPlay detection for 32-bit and
-//!   64-bit, little- and big-endian thin slices (fail-closed gate, `E_FAIRPLAY_ENCRYPTED`).
-//!
-//! Redaction guarantee (`INV-RED-1..7`): raw symbol names, code-directory identifiers, and
-//! entitlement payloads NEVER leave this module as raw text. Only canonical `Handle`s,
-//! `SAFE_TOKENS` indices, addresses, and closed enums/flags are exposed.
-
 use std::collections::BTreeSet;
 
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
@@ -21,7 +7,6 @@ use lyse_proto::wire::{ErrorCode, TypedError};
 
 use crate::demangle::{Demangler, canonical_sym_handle, is_known_noreturn, match_safe_token};
 
-// Public Mach-O load command constants (`mach-o/loader.h`).
 const MH_MAGIC: u32 = 0xfeed_face;
 const MH_CIGAM: u32 = 0xcefa_edfe;
 const MH_MAGIC_64: u32 = 0xfeed_facf;
@@ -30,16 +15,13 @@ const MACH_HEADER_SIZE: usize = 28;
 const MACH_HEADER_64_SIZE: usize = 32;
 const LC_ENCRYPTION_INFO: u32 = 0x21;
 const LC_ENCRYPTION_INFO_64: u32 = 0x2c;
-/// `sizeof(struct encryption_info_command)`.
 const ENCRYPTION_INFO_SIZE: usize = 20;
-/// `sizeof(struct encryption_info_command_64)` (includes trailing `pad`).
 const ENCRYPTION_INFO_64_SIZE: usize = 24;
 const LC_SEGMENT_64: u32 = 0x19;
 const LC_CODE_SIGNATURE: u32 = 0x1d;
 const LC_FUNCTION_STARTS: u32 = 0x26;
 const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
 
-// Public chained fixup constants (`mach-o/fixup-chains.h`).
 const DYLD_CHAINED_IMPORT: u32 = 1;
 const DYLD_CHAINED_IMPORT_ADDEND: u32 = 2;
 const DYLD_CHAINED_IMPORT_ADDEND64: u32 = 3;
@@ -48,7 +30,6 @@ const DYLD_CHAINED_PTR_START_NONE: u16 = 0xFFFF;
 const DYLD_CHAINED_PTR_START_MULTI: u16 = 0x8000;
 const DYLD_CHAINED_PTR_START_LAST: u16 = 0x8000;
 
-// Public code-signature constants (`osfmk/kern/cs_blobs.h`, `Security/CSCommon.h`).
 pub const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
 pub const CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02;
 pub const CSMAGIC_REQUIREMENTS: u32 = 0xfade_0c01;
@@ -64,18 +45,12 @@ const CSSLOT_ALTERNATE_CODEDIRECTORIES: u32 = 0x1000;
 const CSSLOT_ALTERNATE_CODEDIRECTORIES_LIMIT: u32 = 0x1005;
 const CSSLOT_SIGNATURESLOT: u32 = 0x10000;
 
-/// Cap on total chained fixup entries walked per binary (guards hostile circular chains).
 const MAX_CHAINED_FIXUPS: usize = 524_288;
-/// Cap on function starts decoded from `LC_FUNCTION_STARTS`.
 const MAX_FUNCTION_STARTS: usize = 262_144;
-/// Cap on SuperBlob index entries.
 const MAX_SUPERBLOB_SLOTS: u32 = 1024;
-/// Cap on chained import table entries.
 const MAX_CHAINED_IMPORTS: u32 = 131_072;
-/// Cap on load commands walked by the strict FairPlay gate (larger `ncmds` fails closed).
 const MAX_LOAD_COMMANDS: u32 = 4096;
 
-// `E_VALIDATION_FAILED` details for the strict encryption load-command walker.
 const ENC_DETAIL_TRUNCATED_HEADER: u64 = 0x2c01;
 const ENC_DETAIL_TOO_MANY_CMDS: u64 = 0x2c02;
 const ENC_DETAIL_CMDS_OUT_OF_BOUNDS: u64 = 0x2c03;
@@ -83,7 +58,6 @@ const ENC_DETAIL_BAD_CMDSIZE: u64 = 0x2c04;
 const ENC_DETAIL_TRUNCATED_ENCRYPTION_CMD: u64 = 0x2c05;
 const ENC_DETAIL_ENCRYPTED_RANGE_OUT_OF_BOUNDS: u64 = 0x2c06;
 
-/// Chained pointer format (`mach-o/fixup-chains.h`).
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ChainedPtrFormat {
@@ -106,7 +80,6 @@ impl ChainedPtrFormat {
         }
     }
 
-    /// Stride in bytes multiplied by the `next` delta field.
     pub const fn stride(self) -> u64 {
         match self {
             Self::Arm64e => 8,
@@ -115,7 +88,6 @@ impl ChainedPtrFormat {
     }
 }
 
-/// ARM64e Pointer Authentication key identifier.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PacKey {
@@ -136,7 +108,6 @@ impl PacKey {
     }
 }
 
-/// Typed Pointer Authentication signing metadata carried on authenticated ARM64e fixups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PacMetadata {
     pub key: PacKey,
@@ -144,7 +115,6 @@ pub struct PacMetadata {
     pub diversity: u16,
 }
 
-/// One chained rebase fixup location and resolved target VA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainedRebase {
     pub va: u64,
@@ -154,7 +124,6 @@ pub struct ChainedRebase {
     pub pac: Option<PacMetadata>,
 }
 
-/// One chained bind fixup location with redacted symbol handle and optional allowlist index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainedBind {
     pub va: u64,
@@ -167,26 +136,20 @@ pub struct ChainedBind {
     pub pac: Option<PacMetadata>,
     pub sym_handle: Handle,
     pub safe_token: Option<u16>,
-    /// True if the bound symbol matches a known non-returning library function.
     pub is_noreturn: bool,
-    /// Slice-relative file offset of the import name bytes hashed into `sym_handle`.
     pub name_file_off: u64,
-    /// Length of those name bytes; `0` when the import has no name in the file.
     pub name_len: u32,
 }
 
-/// Parsed `LC_DYLD_CHAINED_FIXUPS` summary.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChainedFixupsInfo {
     pub pointer_formats: BTreeSet<ChainedPtrFormat>,
     pub rebases: Vec<ChainedRebase>,
     pub binds: Vec<ChainedBind>,
-    /// `(va, 8)` relocation ranges for `lyse-disasm` `fn_content_hash` v1 normalization.
     pub fixup_ranges: Vec<(u64, u8)>,
     pub pac_fixup_count: u32,
 }
 
-/// Hash algorithm declared by `CS_CodeDirectory` (`CS_HASHTYPE_*`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CsHashType {
@@ -211,7 +174,6 @@ impl CsHashType {
     }
 }
 
-/// Typed `CS_CodeDirectory` flags (`Security/CSCommon.h`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CodeDirFlags {
     pub raw: u32,
@@ -235,7 +197,6 @@ impl CodeDirFlags {
     }
 }
 
-/// Parsed `LC_CODE_SIGNATURE` SuperBlob metadata (strictly redacted; zero raw strings).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodeSignatureInfo {
     pub version: u32,
@@ -251,33 +212,24 @@ pub struct CodeSignatureInfo {
     pub has_der_entitlements: bool,
     pub has_requirements: bool,
     pub has_cms_signature: bool,
-    /// Canonical redacted handle of the CodeDirectory identifier (`sym@fo:0x...#...`), if present.
     pub ident_handle: Option<Handle>,
-    /// Canonical redacted handle of the XML entitlements blob (`str@fo:0x...#...`), if present.
     pub entitlements_handle: Option<Handle>,
 }
 
-/// Combined clean-room Mach-O metadata extracted from a single 64-bit Mach-O slice.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MachoCleanroomFacts {
     pub text_vmaddr: u64,
     pub function_starts: Vec<u64>,
     pub chained_fixups: Option<ChainedFixupsInfo>,
     pub code_signature: Option<CodeSignatureInfo>,
-    /// `LC_ENCRYPTION_INFO{,_64}` summary (first with `cryptid != 0`, else first seen).
     pub encryption_info: Option<EncryptionInfo>,
 }
 
-/// Typed `LC_ENCRYPTION_INFO` / `LC_ENCRYPTION_INFO_64` contents (numeric fields only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncryptionInfo {
-    /// File offset of the encrypted range, relative to the slice start.
     pub cryptoff: u32,
-    /// Length of the encrypted range in bytes.
     pub cryptsize: u32,
-    /// FairPlay encryption system id; `0` means not encrypted (or already decrypted).
     pub cryptid: u32,
-    /// `true` for `LC_ENCRYPTION_INFO_64`, `false` for `LC_ENCRYPTION_INFO`.
     pub is_64: bool,
 }
 
@@ -432,7 +384,6 @@ fn parse_layout(bytes: &[u8]) -> Option<MachoLayout> {
     })
 }
 
-/// Decode `LC_FUNCTION_STARTS` ULEB128 delta-encoded function entry addresses.
 pub fn parse_function_starts(blob: &[u8], text_vmaddr: u64) -> Vec<u64> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -602,7 +553,6 @@ fn sign_extend(val: u64, bits: u32) -> i64 {
     ((val << shift) as i64) >> shift
 }
 
-/// Result of decoding one 64-bit chained pointer word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodedChainedPtr {
     Rebase {
@@ -618,7 +568,6 @@ pub enum DecodedChainedPtr {
     },
 }
 
-/// Decode one 64-bit chained pointer word for the given [`ChainedPtrFormat`].
 pub fn decode_chained_ptr(
     raw: u64,
     format: ChainedPtrFormat,
@@ -638,7 +587,7 @@ pub fn decode_chained_ptr(
                     next,
                 }
             } else {
-                let target = raw & 0x000f_ffff_ffff; // 36 bits
+                let target = raw & 0x000f_ffff_ffff;
                 let high8 = (raw >> 36) & 0xff;
                 let base_target = if format == ChainedPtrFormat::Ptr64Offset {
                     text_vmaddr.wrapping_add(target)
@@ -688,7 +637,6 @@ pub fn decode_chained_ptr(
                     next,
                 }
             } else if auth {
-                // Authenticated rebase always encodes a 32-bit offset from `__TEXT` base.
                 let target_off = raw & 0xffff_ffff;
                 DecodedChainedPtr::Rebase {
                     target_va: text_vmaddr.wrapping_add(target_off),
@@ -696,7 +644,6 @@ pub fn decode_chained_ptr(
                     next,
                 }
             } else {
-                // Unauthenticated ARM64e rebase: 43-bit target + 8-bit high8.
                 let target = raw & 0x07ff_ffff_ffff;
                 let high8 = (raw >> 43) & 0xff;
                 let base_target = if matches!(
@@ -850,7 +797,6 @@ fn parse_chained_fixups(
     let imports_format = read_u32(blob, 20, be)?;
     let symbols_format = read_u32(blob, 24, be)?;
 
-    // Only uncompressed symbols (0) are supported directly; if compressed, still parse fixup ranges.
     let imports = if symbols_format == 0 {
         parse_chained_imports(
             blob,
@@ -897,7 +843,6 @@ fn parse_chained_fixups(
         };
         info.pointer_formats.insert(format);
 
-        // Locate matching LC_SEGMENT_64 (by index first, fallback by fileoff == segment_offset).
         let seg = layout
             .segments
             .get(seg_idx)
@@ -944,7 +889,6 @@ fn parse_chained_fixups(
             };
 
             if (page_start & DYLD_CHAINED_PTR_START_MULTI) != 0 {
-                // Overflow table of multiple chain starts for one page.
                 let first_idx = usize::from(page_start & !DYLD_CHAINED_PTR_START_MULTI);
                 for overflow_idx in (first_idx..).take(256) {
                     let entry_off = page_starts_base.checked_add(overflow_idx.saturating_mul(2))?;
@@ -975,9 +919,6 @@ fn parse_chained_fixups(
     Some(info)
 }
 
-/// Parse an `LC_CODE_SIGNATURE` SuperBlob (`0xfade0cc0`) into typed, redacted metadata.
-///
-/// Never emits raw identifier text or raw entitlement XML/DER bytes.
 pub fn parse_code_signature_superblob(
     blob: &[u8],
     blob_file_off: u64,
@@ -1050,7 +991,6 @@ pub fn parse_code_signature_superblob(
                 has_requirements = true;
             }
             CSSLOT_SIGNATURESLOT if slot_magic == CSMAGIC_BLOBWRAPPER => {
-                // An empty CMS wrapper (length == 8) indicates ad-hoc / unsigned.
                 has_cms_signature = slot_len > 8;
             }
             _ => {
@@ -1120,12 +1060,6 @@ pub fn parse_code_signature_superblob(
     })
 }
 
-/// Strictly walk every load command of a thin Mach-O (32/64-bit, either endianness) and
-/// collect all `LC_ENCRYPTION_INFO{,_64}` commands.
-///
-/// Returns `Ok(vec![])` if `bytes` does not start with a thin Mach-O magic. Any structural
-/// defect that prevents a complete walk fails closed with `E_VALIDATION_FAILED`, because an
-/// incomplete walk cannot prove the absence of an encryption command.
 fn collect_encryption_commands(bytes: &[u8]) -> Result<Vec<EncryptionInfo>, TypedError> {
     let invalid = |detail| TypedError::new(ErrorCode::ValidationFailed, detail);
 
@@ -1207,11 +1141,6 @@ fn collect_encryption_commands(bytes: &[u8]) -> Result<Vec<EncryptionInfo>, Type
     Ok(out)
 }
 
-/// Inspect a thin Mach-O slice for `LC_ENCRYPTION_INFO{,_64}`.
-///
-/// Returns the first command with `cryptid != 0`, else the first command seen. Returns `None`
-/// if the slice is not a thin Mach-O, has no encryption command, or its load commands are
-/// malformed (use [`check_macho_not_fairplay_encrypted`] for the fail-closed gate).
 pub fn inspect_macho_encryption(slice_bytes: &[u8]) -> Option<EncryptionInfo> {
     let infos = collect_encryption_commands(slice_bytes).ok()?;
     infos
@@ -1221,14 +1150,6 @@ pub fn inspect_macho_encryption(slice_bytes: &[u8]) -> Option<EncryptionInfo> {
         .copied()
 }
 
-/// Fail-closed FairPlay gate for a thin Mach-O slice.
-///
-/// - Any `LC_ENCRYPTION_INFO{,_64}` with `cryptid != 0` -> `E_FAIRPLAY_ENCRYPTED` (detail =
-///   `cryptid`).
-/// - Malformed header or load commands (`ncmds > 4096`, `cmdsize < 8`, overflowing or
-///   out-of-bounds `cmdsize`, truncated encryption command, out-of-file encrypted range) ->
-///   `E_VALIDATION_FAILED`.
-/// - Non-Mach-O input passes (there is nothing to check).
 pub fn check_macho_not_fairplay_encrypted(slice_bytes: &[u8]) -> Result<(), TypedError> {
     let infos = collect_encryption_commands(slice_bytes)?;
     match infos.iter().find(|i| i.cryptid != 0) {
@@ -1240,8 +1161,6 @@ pub fn check_macho_not_fairplay_encrypted(slice_bytes: &[u8]) -> Result<(), Type
     }
 }
 
-/// Extract all Clean-room #3 Mach-O facts from a 64-bit Mach-O slice.
-/// Returns `None` if `slice_bytes` is not a 64-bit Mach-O binary.
 pub fn parse_macho_cleanroom(
     slice_bytes: &[u8],
     demangler: &dyn Demangler,
@@ -1285,7 +1204,6 @@ mod tests {
 
     #[test]
     fn decodes_uleb128_function_starts() {
-        // Deltas: 0x400 (0x80 0x08), 0x40 (0x40), 0x100 (0x80 0x02), terminator 0x00
         let blob = [0x80, 0x08, 0x40, 0x80, 0x02, 0x00, 0x20];
         let starts = parse_function_starts(&blob, 0x1_0000_0000);
         assert_eq!(starts, vec![0x1_0000_0400, 0x1_0000_0440, 0x1_0000_0540]);
@@ -1295,7 +1213,6 @@ mod tests {
     fn decodes_all_five_chained_pointer_formats_and_pac() {
         let base = 0x1_0000_0000u64;
 
-        // 1. DYLD_CHAINED_PTR_64 rebase + bind
         let ptr64_rebase: u64 = (2u64 << 51) | (0x12u64 << 36) | 0x0000_4000;
         match decode_chained_ptr(ptr64_rebase, ChainedPtrFormat::Ptr64, base) {
             DecodedChainedPtr::Rebase {
@@ -1326,7 +1243,6 @@ mod tests {
             _ => panic!("expected bind"),
         }
 
-        // 2. DYLD_CHAINED_PTR_64_OFFSET rebase
         let ptr64_off_rebase: u64 = (1u64 << 51) | 0x2000;
         match decode_chained_ptr(ptr64_off_rebase, ChainedPtrFormat::Ptr64Offset, base) {
             DecodedChainedPtr::Rebase {
@@ -1338,7 +1254,6 @@ mod tests {
             _ => panic!("expected rebase"),
         }
 
-        // 3. DYLD_CHAINED_PTR_ARM64E auth rebase (key = IB (1), addrDiv = 1, diversity = 0x1234)
         let arm64e_auth_rebase: u64 = (1u64 << 63)
             | (4u64 << 51)
             | (1u64 << 49)
@@ -1365,7 +1280,6 @@ mod tests {
             _ => panic!("expected auth rebase"),
         }
 
-        // 4. DYLD_CHAINED_PTR_ARM64E_USERLAND unauth rebase (offset from base)
         let userland_rebase: u64 = (2u64 << 51) | 0x3400;
         match decode_chained_ptr(userland_rebase, ChainedPtrFormat::Arm64eUserland, base) {
             DecodedChainedPtr::Rebase {
@@ -1380,11 +1294,10 @@ mod tests {
             _ => panic!("expected userland rebase"),
         }
 
-        // 5. DYLD_CHAINED_PTR_ARM64E_USERLAND24 auth bind with 24-bit ordinal > 65535
         let userland24_auth_bind: u64 = (1u64 << 63)
             | (1u64 << 62)
             | (1u64 << 51)
-            | (2u64 << 49) // DA
+            | (2u64 << 49)
             | (0xabcd_u64 << 32)
             | 0x0012_3456;
         match decode_chained_ptr(
@@ -1413,7 +1326,6 @@ mod tests {
     #[test]
     fn parses_synthetic_superblob_and_redacts_entitlements() {
         let mut blob = Vec::new();
-        // SuperBlob header: magic, length (patch later), count = 2
         blob.extend_from_slice(&CSMAGIC_EMBEDDED_SIGNATURE.to_be_bytes());
         blob.extend_from_slice(&0u32.to_be_bytes());
         blob.extend_from_slice(&2u32.to_be_bytes());
@@ -1425,31 +1337,27 @@ mod tests {
         let ent_xml = b"<plist><key>CANARY_ENTITLEMENT_SECRET</key><true/></plist>";
         let ent_len = 8 + ent_xml.len();
 
-        // Slot 0: CodeDirectory
         blob.extend_from_slice(&CSSLOT_CODEDIRECTORY.to_be_bytes());
         blob.extend_from_slice(&(cd_off as u32).to_be_bytes());
-        // Slot 5: Entitlements
         blob.extend_from_slice(&CSSLOT_ENTITLEMENTS.to_be_bytes());
         blob.extend_from_slice(&(ent_off as u32).to_be_bytes());
 
-        // CodeDirectory body
         blob.extend_from_slice(&CSMAGIC_CODEDIRECTORY.to_be_bytes());
         blob.extend_from_slice(&(cd_len as u32).to_be_bytes());
-        blob.extend_from_slice(&0x0002_0400u32.to_be_bytes()); // version
-        blob.extend_from_slice(&0x0001_0002u32.to_be_bytes()); // adhoc | runtime
-        blob.extend_from_slice(&44u32.to_be_bytes()); // hashOffset
-        blob.extend_from_slice(&44u32.to_be_bytes()); // identOffset
-        blob.extend_from_slice(&5u32.to_be_bytes()); // nSpecialSlots
-        blob.extend_from_slice(&12u32.to_be_bytes()); // nCodeSlots
-        blob.extend_from_slice(&0x8000u32.to_be_bytes()); // codeLimit
-        blob.push(32); // hashSize
-        blob.push(2); // SHA-256
-        blob.push(0); // platform
-        blob.push(12); // pageSize log2 -> 4096
-        blob.extend_from_slice(&0u32.to_be_bytes()); // spare2
+        blob.extend_from_slice(&0x0002_0400u32.to_be_bytes());
+        blob.extend_from_slice(&0x0001_0002u32.to_be_bytes());
+        blob.extend_from_slice(&44u32.to_be_bytes());
+        blob.extend_from_slice(&44u32.to_be_bytes());
+        blob.extend_from_slice(&5u32.to_be_bytes());
+        blob.extend_from_slice(&12u32.to_be_bytes());
+        blob.extend_from_slice(&0x8000u32.to_be_bytes());
+        blob.push(32);
+        blob.push(2);
+        blob.push(0);
+        blob.push(12);
+        blob.extend_from_slice(&0u32.to_be_bytes());
         blob.extend_from_slice(ident);
 
-        // Entitlements blob
         blob.extend_from_slice(&CSMAGIC_EMBEDDED_ENTITLEMENTS.to_be_bytes());
         blob.extend_from_slice(&(ent_len as u32).to_be_bytes());
         blob.extend_from_slice(ent_xml);
@@ -1469,7 +1377,6 @@ mod tests {
         assert!(cs.ident_handle.is_some());
         assert!(cs.entitlements_handle.is_some());
 
-        // Verify debug representation never contains raw identifier or entitlement canary!
         let dbg = format!("{cs:?}");
         assert!(!dbg.contains("CANARY_IDENT"));
         assert!(!dbg.contains("CANARY_ENTITLEMENT_SECRET"));
@@ -1482,7 +1389,7 @@ mod tests {
         assert!(parse_macho_cleanroom(&[0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0], &d).is_none());
         let mut bogus = vec![0u8; 64];
         bogus[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
-        bogus[16..20].copy_from_slice(&999u32.to_le_bytes()); // huge ncmds
+        bogus[16..20].copy_from_slice(&999u32.to_le_bytes());
         bogus[20..24].copy_from_slice(&32u32.to_le_bytes());
         let _ = parse_macho_cleanroom(&bogus, &d);
     }

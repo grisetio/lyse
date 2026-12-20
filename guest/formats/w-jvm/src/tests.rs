@@ -25,10 +25,8 @@ impl TempDir {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "lyse_wjvm_{tag}_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("lyse_wjvm_{tag}_{}_{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -64,12 +62,11 @@ fn assert_zero_leaks(what: &str, bytes: &[u8]) {
 }
 
 fn push_utf8(cp: &mut Vec<u8>, s: &str) {
-    cp.push(1); // CONSTANT_Utf8
+    cp.push(1);
     cp.extend_from_slice(&(s.len() as u16).to_be_bytes());
     cp.extend_from_slice(s.as_bytes());
 }
 
-/// Build a valid JVM classfile with 2-slot Long constant, field, method with Code, and SourceFile.
 fn build_synthetic_classfile(
     major: u16,
     class_name: &str,
@@ -79,81 +76,64 @@ fn build_synthetic_classfile(
     source_file: &str,
 ) -> Vec<u8> {
     let mut cp = Vec::new();
-    // #1: Utf8(class_name)
     push_utf8(&mut cp, class_name);
-    // #2: Class(#1)
     cp.push(7);
     cp.extend_from_slice(&1u16.to_be_bytes());
-    // #3: Utf8("java/lang/Object")
     push_utf8(&mut cp, "java/lang/Object");
-    // #4: Class(#3)
     cp.push(7);
     cp.extend_from_slice(&3u16.to_be_bytes());
-    // #5: Utf8(field_name)
     push_utf8(&mut cp, field_name);
-    // #6: Utf8("I")
     push_utf8(&mut cp, "I");
-    // #7: Utf8(method_name)
     push_utf8(&mut cp, method_name);
-    // #8: Utf8("()V")
     push_utf8(&mut cp, "()V");
-    // #9: Utf8("Code")
     push_utf8(&mut cp, "Code");
-    // #10: Utf8(const_string)
     push_utf8(&mut cp, const_string);
-    // #11: String(#10)
     cp.push(8);
     cp.extend_from_slice(&10u16.to_be_bytes());
-    // #12 & #13: CONSTANT_Long (takes 2 slots!)
     cp.push(5);
     cp.extend_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
-    // #14: Utf8("SourceFile")
     push_utf8(&mut cp, "SourceFile");
-    // #15: Utf8(source_file)
     push_utf8(&mut cp, source_file);
-    let cp_count: u16 = 16; // indices 1..=15
+    let cp_count: u16 = 16;
 
     let mut out = Vec::new();
     out.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
-    out.extend_from_slice(&0u16.to_be_bytes()); // minor
+    out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&major.to_be_bytes());
     out.extend_from_slice(&cp_count.to_be_bytes());
     out.extend_from_slice(&cp);
 
-    out.extend_from_slice(&0x0021u16.to_be_bytes()); // PUBLIC | SUPER
-    out.extend_from_slice(&2u16.to_be_bytes()); // this_class = #2
-    out.extend_from_slice(&4u16.to_be_bytes()); // super_class = #4
-    out.extend_from_slice(&0u16.to_be_bytes()); // interfaces_count
+    out.extend_from_slice(&0x0021u16.to_be_bytes());
+    out.extend_from_slice(&2u16.to_be_bytes());
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
 
-    // 1 field
     out.extend_from_slice(&1u16.to_be_bytes());
-    out.extend_from_slice(&0x0002u16.to_be_bytes()); // PRIVATE
-    out.extend_from_slice(&5u16.to_be_bytes()); // name = #5
-    out.extend_from_slice(&6u16.to_be_bytes()); // desc = #6
-    out.extend_from_slice(&0u16.to_be_bytes()); // attrs = 0
+    out.extend_from_slice(&0x0002u16.to_be_bytes());
+    out.extend_from_slice(&5u16.to_be_bytes());
+    out.extend_from_slice(&6u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
 
-    // 1 method with Code attribute (`nop; return`)
     out.extend_from_slice(&1u16.to_be_bytes());
-    out.extend_from_slice(&0x0009u16.to_be_bytes()); // PUBLIC | STATIC
-    out.extend_from_slice(&7u16.to_be_bytes()); // name = #7
-    out.extend_from_slice(&8u16.to_be_bytes()); // desc = #8
-    out.extend_from_slice(&1u16.to_be_bytes()); // 1 attr (Code)
+    out.extend_from_slice(&0x0009u16.to_be_bytes());
+    out.extend_from_slice(&7u16.to_be_bytes());
+    out.extend_from_slice(&8u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
     let mut code_attr = Vec::new();
-    code_attr.extend_from_slice(&2u16.to_be_bytes()); // max_stack
-    code_attr.extend_from_slice(&1u16.to_be_bytes()); // max_locals
-    code_attr.extend_from_slice(&2u32.to_be_bytes()); // code_length
-    code_attr.extend_from_slice(&[0x00, 0xb1]); // nop; return
-    code_attr.extend_from_slice(&0u16.to_be_bytes()); // exception_table_length
-    code_attr.extend_from_slice(&0u16.to_be_bytes()); // nested attrs
-    out.extend_from_slice(&9u16.to_be_bytes()); // attr_name = #9 ("Code")
+    code_attr.extend_from_slice(&2u16.to_be_bytes());
+    code_attr.extend_from_slice(&1u16.to_be_bytes());
+    code_attr.extend_from_slice(&2u32.to_be_bytes());
+    code_attr.extend_from_slice(&[0x00, 0xb1]);
+    code_attr.extend_from_slice(&0u16.to_be_bytes());
+    code_attr.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&9u16.to_be_bytes());
     out.extend_from_slice(&(code_attr.len() as u32).to_be_bytes());
     out.extend_from_slice(&code_attr);
 
-    // 1 class attribute: SourceFile
     out.extend_from_slice(&1u16.to_be_bytes());
-    out.extend_from_slice(&14u16.to_be_bytes()); // "SourceFile"
+    out.extend_from_slice(&14u16.to_be_bytes());
     out.extend_from_slice(&2u32.to_be_bytes());
-    out.extend_from_slice(&15u16.to_be_bytes()); // source_file
+    out.extend_from_slice(&15u16.to_be_bytes());
     out
 }
 
@@ -236,18 +216,27 @@ fn parses_jvm_classfiles_versions_45_through_69_with_const_pool_handles() {
         assert_eq!(code.max_locals, 1);
         assert!(report.source_file_handle.is_some());
 
-        // Check HandleLoc::ConstPool formatting
         assert_eq!(report.this_class_handle.kind, HandleKind::Sym);
         assert_eq!(report.this_class_handle.loc, HandleLoc::ConstPool(1));
-        assert!(report.this_class_handle.to_string().starts_with("sym@cp:1#"));
+        assert!(
+            report
+                .this_class_handle
+                .to_string()
+                .starts_with("sym@cp:1#")
+        );
         assert!(is_valid_handle_str(&report.this_class_handle.to_string()));
-        assert!(report.string_const_handles[0].to_string().starts_with("str@cp:10#"));
+        assert!(
+            report.string_const_handles[0]
+                .to_string()
+                .starts_with("str@cp:10#")
+        );
     }
 
-    // Unsupported major version 70 is rejected with E_UNSUPPORTED
     let bad_ver = build_synthetic_classfile(70, "A", "f", "m", "s", "A.java");
     assert_eq!(
-        parse_classfile(&bad_ver, &JvmLimits::default()).unwrap_err().code,
+        parse_classfile(&bad_ver, &JvmLimits::default())
+            .unwrap_err()
+            .code,
         ErrorCode::Unsupported
     );
 }
@@ -312,7 +301,9 @@ fn vineflower_adapter_returns_unsupported_when_absent_and_translates_when_presen
     let mut slow_cfg = VineflowerConfig::new(Some(slow));
     slow_cfg.timeout = Duration::from_millis(80);
     assert_eq!(
-        decompile_java_to_tokens(&slow_cfg, &sample).unwrap_err().code,
+        decompile_java_to_tokens(&slow_cfg, &sample)
+            .unwrap_err()
+            .code,
         ErrorCode::Timeout
     );
 }
@@ -342,7 +333,8 @@ fn inv_red_7_unique_marker_leak_test_jvm_jar() {
     assert_zero_leaks("closed jar report", closed.as_bytes());
     assert_zero_leaks("debug jar report", format!("{report:?}").as_bytes());
 
-    let toks = translate_java_to_tokens(&format!("// {m}\nint {m}_v = 1; String s = \"{m}\";"), 512);
+    let toks =
+        translate_java_to_tokens(&format!("// {m}\nint {m}_v = 1; String s = \"{m}\";"), 512);
     assert!(!toks.is_empty());
     assert_zero_leaks("java tokens", format!("{toks:?}").as_bytes());
 }

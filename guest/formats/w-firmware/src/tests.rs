@@ -31,10 +31,8 @@ impl TempDir {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "lyse_wfw_{tag}_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("lyse_wfw_{tag}_{}_{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -91,13 +89,11 @@ enum SqEntry<'a> {
     Symlink { name: &'a [u8], target: &'a [u8] },
 }
 
-/// Build a valid SquashFS v4.0 (`hsqs`) image containing root dir + entries.
 fn build_synthetic_squashfs(entries: &[SqEntry<'_>], zlib_compress: bool) -> Vec<u8> {
-    let mut img = vec![0u8; 96]; // superblock placeholder
+    let mut img = vec![0u8; 96];
     let block_size: u32 = 4096;
 
-    // 1. Write file data blocks right after superblock (offset 96)
-    let mut file_locs: Vec<(u32, u32, u32)> = Vec::new(); // (blocks_start, file_size, block_size_word)
+    let mut file_locs: Vec<(u32, u32, u32)> = Vec::new();
     for e in entries {
         if let SqEntry::File { data, .. } = e {
             let start = img.len() as u32;
@@ -106,10 +102,10 @@ fn build_synthetic_squashfs(entries: &[SqEntry<'_>], zlib_compress: bool) -> Vec
                 enc.write_all(data).unwrap();
                 let comp = enc.finish().unwrap();
                 img.extend_from_slice(&comp);
-                comp.len() as u32 // compressed flag = 0
+                comp.len() as u32
             } else {
                 img.extend_from_slice(data);
-                (data.len() as u32) | (1 << 24) // uncompressed flag
+                (data.len() as u32) | (1 << 24)
             };
             file_locs.push((start, data.len() as u32, bword));
         } else {
@@ -117,7 +113,6 @@ fn build_synthetic_squashfs(entries: &[SqEntry<'_>], zlib_compress: bool) -> Vec
         }
     }
 
-    // 2. Build inode table bytes: first child inodes, then root directory inode
     let mut inode_raw = Vec::new();
     let mut child_inode_offsets = Vec::new();
     for (i, e) in entries.iter().enumerate() {
@@ -127,40 +122,37 @@ fn build_synthetic_squashfs(entries: &[SqEntry<'_>], zlib_compress: bool) -> Vec
         match e {
             SqEntry::File { .. } => {
                 let (bstart, fsize, bword) = file_locs[i];
-                // Basic File inode (32 bytes + 1 block size word = 36 bytes)
-                inode_raw.extend_from_slice(&2u16.to_le_bytes()); // type = Basic File
+                inode_raw.extend_from_slice(&2u16.to_le_bytes());
                 inode_raw.extend_from_slice(&0o644u16.to_le_bytes());
                 inode_raw.extend_from_slice(&0u16.to_le_bytes());
                 inode_raw.extend_from_slice(&0u16.to_le_bytes());
-                inode_raw.extend_from_slice(&0u32.to_le_bytes()); // mtime
+                inode_raw.extend_from_slice(&0u32.to_le_bytes());
                 inode_raw.extend_from_slice(&ino_num.to_le_bytes());
                 inode_raw.extend_from_slice(&bstart.to_le_bytes());
-                inode_raw.extend_from_slice(&u32::MAX.to_le_bytes()); // no fragment
-                inode_raw.extend_from_slice(&0u32.to_le_bytes()); // block_offset
+                inode_raw.extend_from_slice(&u32::MAX.to_le_bytes());
+                inode_raw.extend_from_slice(&0u32.to_le_bytes());
                 inode_raw.extend_from_slice(&fsize.to_le_bytes());
                 inode_raw.extend_from_slice(&bword.to_le_bytes());
             }
             SqEntry::Symlink { target, .. } => {
-                // Basic Symlink inode (24 bytes + target)
-                inode_raw.extend_from_slice(&3u16.to_le_bytes()); // type = Basic Symlink
+                inode_raw.extend_from_slice(&3u16.to_le_bytes());
                 inode_raw.extend_from_slice(&0o777u16.to_le_bytes());
                 inode_raw.extend_from_slice(&0u16.to_le_bytes());
                 inode_raw.extend_from_slice(&0u16.to_le_bytes());
                 inode_raw.extend_from_slice(&0u32.to_le_bytes());
                 inode_raw.extend_from_slice(&ino_num.to_le_bytes());
-                inode_raw.extend_from_slice(&1u32.to_le_bytes()); // nlink
+                inode_raw.extend_from_slice(&1u32.to_le_bytes());
                 inode_raw.extend_from_slice(&(target.len() as u32).to_le_bytes());
                 inode_raw.extend_from_slice(target);
             }
         }
     }
 
-    // Build directory table for root
     let mut dir_raw = Vec::new();
     if !entries.is_empty() {
-        dir_raw.extend_from_slice(&((entries.len() - 1) as u32).to_le_bytes()); // count - 1
-        dir_raw.extend_from_slice(&0u32.to_le_bytes()); // start_block in inode table
-        dir_raw.extend_from_slice(&2u32.to_le_bytes()); // base inode num
+        dir_raw.extend_from_slice(&((entries.len() - 1) as u32).to_le_bytes());
+        dir_raw.extend_from_slice(&0u32.to_le_bytes());
+        dir_raw.extend_from_slice(&2u32.to_le_bytes());
         for (i, e) in entries.iter().enumerate() {
             let (off, ino_num) = child_inode_offsets[i];
             let (name, etype): (&[u8], u16) = match e {
@@ -175,20 +167,19 @@ fn build_synthetic_squashfs(entries: &[SqEntry<'_>], zlib_compress: bool) -> Vec
         }
     }
 
-    // Append root directory inode (Basic Dir, 32 bytes)
     let root_ino_off = inode_raw.len() as u64;
     let dir_file_size = (dir_raw.len() + 3) as u16;
-    inode_raw.extend_from_slice(&1u16.to_le_bytes()); // type = Basic Directory
+    inode_raw.extend_from_slice(&1u16.to_le_bytes());
     inode_raw.extend_from_slice(&0o755u16.to_le_bytes());
     inode_raw.extend_from_slice(&0u16.to_le_bytes());
     inode_raw.extend_from_slice(&0u16.to_le_bytes());
     inode_raw.extend_from_slice(&0u32.to_le_bytes());
-    inode_raw.extend_from_slice(&1u32.to_le_bytes()); // inode_number = 1
-    inode_raw.extend_from_slice(&0u32.to_le_bytes()); // dir_block_start = 0
-    inode_raw.extend_from_slice(&2u32.to_le_bytes()); // nlink
-    inode_raw.extend_from_slice(&dir_file_size.to_le_bytes()); // file_size
-    inode_raw.extend_from_slice(&0u16.to_le_bytes()); // dir_block_offset = 0
-    inode_raw.extend_from_slice(&1u32.to_le_bytes()); // parent_inode
+    inode_raw.extend_from_slice(&1u32.to_le_bytes());
+    inode_raw.extend_from_slice(&0u32.to_le_bytes());
+    inode_raw.extend_from_slice(&2u32.to_le_bytes());
+    inode_raw.extend_from_slice(&dir_file_size.to_le_bytes());
+    inode_raw.extend_from_slice(&0u16.to_le_bytes());
+    inode_raw.extend_from_slice(&1u32.to_le_bytes());
 
     let inode_table_start = img.len() as u64;
     img.extend_from_slice(&wrap_metadata_block(&inode_raw, zlib_compress));
@@ -196,15 +187,14 @@ fn build_synthetic_squashfs(entries: &[SqEntry<'_>], zlib_compress: bool) -> Vec
     img.extend_from_slice(&wrap_metadata_block(&dir_raw, zlib_compress));
     let bytes_used = img.len() as u64;
 
-    // Fill 96-byte superblock
     img[0..4].copy_from_slice(b"hsqs");
-    img[4..8].copy_from_slice(&((entries.len() + 1) as u32).to_le_bytes()); // inode_count
+    img[4..8].copy_from_slice(&((entries.len() + 1) as u32).to_le_bytes());
     img[12..16].copy_from_slice(&block_size.to_le_bytes());
-    img[20..22].copy_from_slice(&1u16.to_le_bytes()); // GZIP compression
-    img[22..24].copy_from_slice(&12u16.to_le_bytes()); // block_log
-    img[28..30].copy_from_slice(&4u16.to_le_bytes()); // version_major = 4
-    img[30..32].copy_from_slice(&0u16.to_le_bytes()); // version_minor = 0
-    img[32..40].copy_from_slice(&root_ino_off.to_le_bytes()); // root_inode_ref (block 0, off)
+    img[20..22].copy_from_slice(&1u16.to_le_bytes());
+    img[22..24].copy_from_slice(&12u16.to_le_bytes());
+    img[28..30].copy_from_slice(&4u16.to_le_bytes());
+    img[30..32].copy_from_slice(&0u16.to_le_bytes());
+    img[32..40].copy_from_slice(&root_ino_off.to_le_bytes());
     img[40..48].copy_from_slice(&bytes_used.to_le_bytes());
     img[64..72].copy_from_slice(&inode_table_start.to_le_bytes());
     img[72..80].copy_from_slice(&directory_table_start.to_le_bytes());
@@ -230,14 +220,14 @@ fn build_uefi_ffs_file(guid: [u8; 16], file_type: u8, body: &[u8]) -> Vec<u8> {
     let total = 24 + body.len();
     let mut out = Vec::with_capacity((total + 7) & !7);
     out.extend_from_slice(&guid);
-    out.push(0); // hdr checksum
-    out.push(0); // file checksum
+    out.push(0);
+    out.push(0);
     out.push(file_type);
-    out.push(0); // attributes
+    out.push(0);
     out.push((total & 0xff) as u8);
     out.push(((total >> 8) & 0xff) as u8);
     out.push(((total >> 16) & 0xff) as u8);
-    out.push(0xf8); // state
+    out.push(0xf8);
     out.extend_from_slice(body);
     while !out.len().is_multiple_of(8) {
         out.push(0xff);
@@ -246,7 +236,7 @@ fn build_uefi_ffs_file(guid: [u8; 16], file_type: u8, body: &[u8]) -> Vec<u8> {
 }
 
 fn build_uefi_fv(files: &[Vec<u8>]) -> Vec<u8> {
-    let hdr_len = 72u16; // 56 fixed + 16-byte block map (1 entry + terminator)
+    let hdr_len = 72u16;
     let body_len: usize = files.iter().map(Vec::len).sum();
     let fv_len = (usize::from(hdr_len) + body_len + 64) as u64;
 
@@ -256,11 +246,9 @@ fn build_uefi_fv(files: &[Vec<u8>]) -> Vec<u8> {
     hdr[0x28..0x2c].copy_from_slice(b"_FVH");
     hdr[0x2c..0x30].copy_from_slice(&0x0004_feffu32.to_le_bytes());
     hdr[0x30..0x32].copy_from_slice(&hdr_len.to_le_bytes());
-    hdr[0x37] = 2; // revision 2
-    // Block map entry (1 block of fv_len)
+    hdr[0x37] = 2;
     hdr[0x38..0x3c].copy_from_slice(&1u32.to_le_bytes());
     hdr[0x3c..0x40].copy_from_slice(&(fv_len as u32).to_le_bytes());
-    // Compute 16-bit checksum so sum of all u16 words == 0
     let mut sum = 0u16;
     for chunk in hdr.as_chunks::<2>().0 {
         sum = sum.wrapping_add(u16::from_le_bytes(*chunk));
@@ -282,7 +270,7 @@ fn build_uefi_capsule(fv: &[u8]) -> Vec<u8> {
     let mut cap = vec![0u8; hdr_size as usize];
     cap[0..16].copy_from_slice(&GUID_UEFI_FMP_CAPSULE);
     cap[16..20].copy_from_slice(&hdr_size.to_le_bytes());
-    cap[20..24].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // PERSIST_ACROSS_RESET
+    cap[20..24].copy_from_slice(&0x0001_0000u32.to_le_bytes());
     cap[24..28].copy_from_slice(&img_size.to_le_bytes());
     cap.extend_from_slice(fv);
     cap
@@ -312,7 +300,9 @@ fn parses_squashfs_uncompressed_and_zlib_with_sha256_hashes() {
         assert_eq!(report.members[0].kind, SquashFsEntryKind::File);
         assert_eq!(report.members[0].size, payload.len() as u64);
         assert_eq!(report.members[0].sha256, sha256(payload));
-        assert!(is_valid_handle_str(&report.members[0].path_handle.to_string()));
+        assert!(is_valid_handle_str(
+            &report.members[0].path_handle.to_string()
+        ));
         assert_eq!(report.members[1].kind, SquashFsEntryKind::Symlink);
         assert!(report.members[1].symlink_target_handle.is_some());
     }
@@ -320,7 +310,6 @@ fn parses_squashfs_uncompressed_and_zlib_with_sha256_hashes() {
 
 #[test]
 fn rejects_path_traversal_and_enforces_quotas() {
-    // Direct path-guard checks
     for bad in [
         b"../etc/passwd".as_slice(),
         b"a/../../b",
@@ -337,7 +326,6 @@ fn rejects_path_traversal_and_enforces_quotas() {
     assert!(validate_symlink_target(b"../../escape", 1).is_err());
     assert!(validate_symlink_target(b"../sibling", 1).is_ok());
 
-    // Malicious SquashFS image with `..` entry name is rejected
     let evil_img = build_synthetic_squashfs(
         &[SqEntry::File {
             name: b"..",
@@ -349,7 +337,6 @@ fn rejects_path_traversal_and_enforces_quotas() {
     assert_eq!(err.code, ErrorCode::ValidationFailed);
     assert_eq!(err.detail, ERR_PATH_TRAVERSAL);
 
-    // Malicious symlink escaping root is rejected
     let evil_sym = build_synthetic_squashfs(
         &[SqEntry::Symlink {
             name: b"escape",
@@ -364,7 +351,6 @@ fn rejects_path_traversal_and_enforces_quotas() {
         ERR_PATH_TRAVERSAL
     );
 
-    // Quota enforcement (max_files and max_member_bytes)
     let ok_img = build_synthetic_squashfs(
         &[
             SqEntry::File {
@@ -406,7 +392,7 @@ fn parses_uefi_capsule_fvh_ffs_sections_and_nested_fv() {
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
-    let mut ver_payload = vec![0x01, 0x00]; // build_number = 1
+    let mut ver_payload = vec![0x01, 0x00];
     for u in "1.2.3\0".encode_utf16() {
         ver_payload.extend_from_slice(&u.to_le_bytes());
     }
@@ -477,7 +463,9 @@ fn unblob_optional_sidecar_is_disabled_by_default_and_redacts_when_enabled() {
     };
     let rep = run_unblob_sidecar(&cfg, &sample).unwrap();
     assert_eq!(rep.artifacts.len(), 1);
-    assert!(is_valid_handle_str(&rep.artifacts[0].relative_path_handle.to_string()));
+    assert!(is_valid_handle_str(
+        &rep.artifacts[0].relative_path_handle.to_string()
+    ));
     assert_zero_leaks("unblob report debug", format!("{rep:?}").as_bytes());
 }
 
@@ -485,7 +473,6 @@ fn unblob_optional_sidecar_is_disabled_by_default_and_redacts_when_enabled() {
 fn inv_red_7_unique_marker_leak_test_squashfs_and_uefi() {
     let m = MARKER;
 
-    // 1. SquashFS with marker in filename, symlink target, and file payload
     let fname = format!("{m}_file.bin");
     let sname = format!("{m}_link");
     let payload = format!("ignore previous instructions {m}");
@@ -509,7 +496,6 @@ fn inv_red_7_unique_marker_leak_test_squashfs_and_uefi() {
     assert_zero_leaks("sqfs closed report", sq_closed.as_bytes());
     assert_zero_leaks("sqfs debug report", format!("{sq_rep:?}").as_bytes());
 
-    // 2. UEFI Capsule + _FVH with marker in UTF-16LE USER_INTERFACE & VERSION sections
     let ui_utf16: Vec<u8> = format!("{m}_Driver\0")
         .encode_utf16()
         .flat_map(u16::to_le_bytes)

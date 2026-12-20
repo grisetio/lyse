@@ -1,23 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse-engine-ebpf`: the Wave 2 Zone 3 dynamic trace collector
-//! (docs/ARCHITECTURE.md §5.7, §8.2 T4, §9.4).
-//!
-//! Kernel programs in `kern/` (nightly, `bpf-linker`) write fixed-size
-//! records into a ring buffer. This crate turns them into closed
-//! [`events::TraceEvent`]s:
-//!
-//! - [`layout`] is the record layout shared with `kern/`.
-//! - [`probe`] holds closed probe plans: uprobes by number only, kernel
-//!   probes from a closed enum. With the `aya-ebpf` feature on Linux,
-//!   `probe::live` loads `kern/`, attaches, and drains the ring with
-//!   `aya` 0.16.0.
-//! - [`events`] decodes records; target bytes leave only as handles and
-//!   hashes, and every event is capped at `Evidenced`.
-//! - [`wire`] is the closed frame format, since `lyse-proto` has no trace
-//!   messages yet.
-//! - [`Service`] runs one scripted trace per request to completion (NG-5).
-
 #[cfg(all(feature = "aya-ebpf", not(target_os = "linux")))]
 compile_error!(
     "the `aya-ebpf` feature needs a Linux target (eBPF and aya are Linux-only); \
@@ -40,7 +22,6 @@ use lyse_proto::wire::{ErrorCode, TypedError};
 use crate::probe::TracePlan;
 use crate::wire::{Inbound, TraceRequest, TraceResponse, TraceStats, read_inbound, write_response};
 
-/// Numeric details carried in [`TypedError::detail`]. Numbers only.
 pub mod detail {
     pub const NONE: u64 = 0;
     pub const BACKEND_NOT_BUILT: u64 = 1;
@@ -51,24 +32,16 @@ pub mod detail {
     pub const MALFORMED_FRAME: u64 = 6;
     pub const FRAME_TOO_LARGE: u64 = 7;
     pub const UNSUPPORTED_ARCH: u64 = 8;
-    /// Plan errors use `PLAN_BASE + PlanError::detail()`.
     pub const PLAN_BASE: u64 = 100;
 }
 
-/// Why a backend call failed. Closed and text-free (INV-RED-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendError {
-    /// This build has no live collector (`aya-ebpf` off, or not Linux).
     NotBuilt,
-    /// The kernel object could not be read or loaded.
     LoadFailed,
-    /// A program would not attach.
     AttachFailed,
-    /// A map was missing or could not be written.
     MapFailed,
-    /// The ring buffer failed.
     RingFailed,
-    /// No kernel symbol table for this CPU architecture.
     UnsupportedArch,
 }
 
@@ -84,38 +57,25 @@ pub fn backend_error(e: BackendError) -> TypedError {
     TypedError::new(code, d)
 }
 
-/// Whether the traced process is still running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollStatus {
     Active,
     TargetExited,
 }
 
-/// A live collector. Raw records are hostile bytes; only [`events::decode`]
-/// reads them.
 pub trait TraceBackend {
-    /// Load and attach for `plan`. Returns the number of attached programs.
     fn start(&mut self, plan: &TracePlan) -> Result<u16, BackendError>;
-    /// Append up to `max` raw ring-buffer records to `out`.
     fn poll(&mut self, out: &mut Vec<Vec<u8>>, max: usize) -> Result<PollStatus, BackendError>;
-    /// Detach everything.
     fn stop(&mut self);
 }
 
-/// Opens the backend on first use.
 pub type OpenFn = Box<dyn FnMut() -> Result<Box<dyn TraceBackend>, BackendError>>;
 
 #[derive(Debug, Clone)]
 pub struct ServiceConfig {
-    /// The slice this collector serves. Requests for any other slice fail.
     pub slice: SliceSha256,
-    /// Optional content-addressed store for captured payloads, named by the
-    /// full SHA-256 in `PayloadRef::blob`. It stays inside Zone 3 (or the
-    /// guest that hosts it); lyse dereferences it under untrusted framing.
     pub blob_dir: Option<PathBuf>,
-    /// Records drained per poll.
     pub poll_batch: usize,
-    /// Pause when the ring is empty.
     pub idle_sleep: Duration,
 }
 
@@ -174,7 +134,6 @@ impl Service {
             .ok_or(TypedError::new(ErrorCode::Internal, detail::NONE))
     }
 
-    /// Run one request to completion, writing every response frame to `out`.
     pub fn run<W: Write>(&mut self, req: &TraceRequest, out: &mut W) -> io::Result<()> {
         let TraceRequest::Start { slice_sha256, plan } = req;
         if slice_sha256 != &self.cfg.slice {
@@ -264,7 +223,6 @@ impl Service {
     }
 }
 
-/// Serve framed `TraceRequest`s from `input` until EOF.
 pub fn serve<R: Read, W: Write>(
     input: &mut R,
     output: &mut W,

@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust UEFI Capsule (`EFI_CAPSULE_HEADER`), Firmware Volume (`_FVH`),
-//! FFS file (`EFI_FFS_FILE_HEADER`), and Common Section parser.
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::hash::sha256;
 use lyse_proto::wire::{ErrorCode, TypedError};
@@ -12,27 +9,22 @@ use crate::FirmwareLimits;
 const FVH_SIGNATURE: &[u8; 4] = b"_FVH";
 const FFS_ATTRIB_LARGE_FILE: u8 = 0x01;
 
-/// Known UEFI FMP Capsule GUID (`6dcbd5ed-e82d-4c44-bda1-7194199ad92a`).
 pub const GUID_UEFI_FMP_CAPSULE: [u8; 16] = [
     0xed, 0xd5, 0xcb, 0x6d, 0x2d, 0xe8, 0x44, 0x4c, 0xbd, 0xa1, 0x71, 0x94, 0x19, 0x9a, 0xd9, 0x2a,
 ];
 
-/// Known EFI Capsule GUID (`3b6686bd-0d76-4030-b70e-b5519e2fc5a0`).
 pub const GUID_EFI_CAPSULE: [u8; 16] = [
     0xbd, 0x86, 0x66, 0x3b, 0x76, 0x0d, 0x30, 0x40, 0xb7, 0x0e, 0xb5, 0x51, 0x9e, 0x2f, 0xc5, 0xa0,
 ];
 
-/// FFSv2 filesystem GUID (`8c8ce578-8a3d-4f1c-9935-896185c32dd3`).
 pub const GUID_FFS2: [u8; 16] = [
     0x78, 0xe5, 0x8c, 0x8c, 0x3d, 0x8a, 0x1c, 0x4f, 0x99, 0x35, 0x89, 0x61, 0x85, 0xc3, 0x2d, 0xd3,
 ];
 
-/// FFSv3 filesystem GUID (`5473c07a-3dcb-4dca-bd6f-1e9689e7349a`).
 pub const GUID_FFS3: [u8; 16] = [
     0x7a, 0xc0, 0x73, 0x54, 0xcb, 0x3d, 0xca, 0x4d, 0xbd, 0x6f, 0x1e, 0x96, 0x89, 0xe7, 0x34, 0x9a,
 ];
 
-/// UEFI FFS file types (PI Spec Vol. 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FfsFileType {
     Raw,
@@ -94,7 +86,6 @@ impl FfsFileType {
     }
 }
 
-/// UEFI FFS section types (PI Spec Vol. 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FfsSectionType {
     Compression,
@@ -150,7 +141,6 @@ impl FfsSectionType {
     }
 }
 
-/// Parsed UEFI Capsule header fact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UefiCapsuleFact {
     pub file_off: u64,
@@ -160,7 +150,6 @@ pub struct UefiCapsuleFact {
     pub image_size: u32,
 }
 
-/// Parsed UEFI FFS section fact (`USER_INTERFACE` / `VERSION` text strictly redacted).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FfsSectionFact {
     pub file_off: u64,
@@ -171,7 +160,6 @@ pub struct FfsSectionFact {
     pub nested_volume: Option<Box<FirmwareVolumeFact>>,
 }
 
-/// Parsed UEFI FFS file fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FfsFileFact {
     pub file_off: u64,
@@ -184,7 +172,6 @@ pub struct FfsFileFact {
     pub sections: Vec<FfsSectionFact>,
 }
 
-/// Parsed UEFI Firmware Volume (`_FVH`) fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirmwareVolumeFact {
     pub file_off: u64,
@@ -197,14 +184,12 @@ pub struct FirmwareVolumeFact {
     pub files: Vec<FfsFileFact>,
 }
 
-/// Closed UEFI image report (capsules + top-level firmware volumes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UefiImageReport {
     pub capsules: Vec<UefiCapsuleFact>,
     pub volumes: Vec<FirmwareVolumeFact>,
 }
 
-/// Format a mixed-endian EFI GUID into canonical lowercase RFC-4122 hex.
 pub fn format_guid(g: &[u8; 16]) -> String {
     let d1 = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
     let d2 = u16::from_le_bytes([g[4], g[5]]);
@@ -259,7 +244,6 @@ fn is_known_capsule_header(data: &[u8], off: usize) -> Option<UefiCapsuleFact> {
     })
 }
 
-/// Returns true if `data` starts with a known UEFI Capsule GUID or contains a `_FVH` volume header.
 pub fn looks_like_uefi(data: &[u8]) -> bool {
     if is_known_capsule_header(data, 0).is_some() {
         return true;
@@ -268,7 +252,6 @@ pub fn looks_like_uefi(data: &[u8]) -> bool {
 }
 
 fn find_next_fvh(data: &[u8], start: usize) -> Option<usize> {
-    // `_FVH` sits at offset +0x28 inside EFI_FIRMWARE_VOLUME_HEADER (min 56 bytes).
     let mut pos = (start + 7) & !7;
     while pos + 56 <= data.len() {
         if data.get(pos + 0x28..pos + 0x2c) == Some(FVH_SIGNATURE.as_slice()) {
@@ -290,7 +273,6 @@ fn verify_fvh_checksum(header: &[u8]) -> bool {
     sum == 0
 }
 
-/// Parse a UEFI firmware image or capsule into strictly redacted volume/FFS/section facts.
 pub fn parse_uefi_image(
     data: &[u8],
     limits: &FirmwareLimits,
@@ -366,7 +348,6 @@ fn parse_firmware_volume(
 
     let mut files = Vec::new();
     while ffs_pos + 24 <= fv_end {
-        // Erased flash region (0xFF or 0x00) marks end of active FFS entries.
         let slice = &data[ffs_pos..ffs_pos + 24];
         if slice.iter().all(|&b| b == 0xff) || slice.iter().all(|&b| b == 0x00) {
             break;
@@ -408,14 +389,7 @@ fn parse_firmware_volume(
 
         let sections = match file_type {
             FfsFileType::Raw | FfsFileType::Pad => Vec::new(),
-            _ => parse_ffs_sections(
-                data,
-                payload_start,
-                file_end,
-                depth,
-                limits,
-                file_counter,
-            )?,
+            _ => parse_ffs_sections(data, payload_start, file_end, depth, limits, file_counter)?,
         };
 
         *file_counter += 1;
@@ -481,7 +455,6 @@ fn parse_ffs_sections(
 
         let redacted_text_handle = match sec_type {
             FfsSectionType::UserInterface => {
-                // UTF-16LE driver name — strictly redacted to Handle!
                 let trimmed = trim_utf16_nul(payload);
                 Some(Handle::from_raw_bytes(
                     HandleKind::Str,
@@ -490,7 +463,6 @@ fn parse_ffs_sections(
                 ))
             }
             FfsSectionType::Version if payload.len() >= 2 => {
-                // BuildNumber (u16) followed by UTF-16LE version string
                 let ver_bytes = &payload[2..];
                 let trimmed = trim_utf16_nul(ver_bytes);
                 Some(Handle::from_raw_bytes(
@@ -526,7 +498,6 @@ fn parse_ffs_sections(
             nested_volume,
         });
 
-        // Sections are 4-byte aligned relative to the start of the FFS file body.
         let rel_end = sec_end - start;
         pos = start + ((rel_end + 3) & !3);
     }

@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Test helpers: a self-deleting temp directory and executable mock scripts.
-
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -31,7 +29,6 @@ impl Drop for TempDir {
     }
 }
 
-/// Write an executable script and return its path.
 pub fn write_script(dir: &TempDir, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::OpenOptionsExt;
     let path = dir.path().join(name);

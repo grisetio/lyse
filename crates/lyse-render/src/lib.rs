@@ -1,29 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Trusted host renderer for `lyse` (clean-room component #2, §8.3).
-//!
-//! `lyse-render` produces every display byte of the `fn/` and `idx/` files of a
-//! workspace (§3.5). Its inputs are limited to (INV-RED-4):
-//!
-//! - the closed Token IR of [`lyse_proto::token`],
-//! - host-owned tables ([`SAFE_TOKENS`](lyse_proto::token::SAFE_TOKENS),
-//!   [`MNEMONICS`](lyse_proto::token::MNEMONICS),
-//!   [`REGISTERS`](lyse_proto::token::REGISTERS)),
-//! - numbers, closed enums, and canonical handles,
-//! - winning claim values held by a [`ClaimsOverlay`], which re-validates each
-//!   value against the INV-CLM-1 grammar and never stores a tier.
-//!
-//! Every table index is bounds-checked (INV-RED-3). Rendered files never carry
-//! tier labels (INV-CLM-3): the overlay has no tier field, the host vocabulary
-//! contains no tier word, and a claim value that spells a tier word is masked
-//! and falls back to the host-generated default name.
-//!
-//! Publication writes a temporary file in the destination directory, sets the
-//! final mode, then `rename()`s it (INV-GEN-1, INV-DB-1). [`write_atomic`] adds
-//! `sync_all()` for durable files; [`write_atomic_synced_data`] and
-//! [`write_atomic_batch_file`] + [`sync_dir_data`] are the cheaper levels for
-//! rebuildable workspace caches (`fn/`, `idx/`, `MANIFEST`).
-
 use core::fmt;
 
 use lyse_proto::manifest::FnRenderKind;
@@ -50,7 +26,6 @@ pub use render::{
     render_tokens,
 };
 
-/// Host-owned lookup table addressed by a token index (INV-RED-3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HostTable {
     SafeToken,
@@ -74,14 +49,13 @@ impl fmt::Display for HostTable {
     }
 }
 
-/// Typed rendering errors. Every variant carries enums and numbers only (INV-RED-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderError {
-    /// A token or row referenced an index outside a host table (INV-RED-3).
-    InvalidTableIndex { table: HostTable, index: u16 },
-    /// A `Number` token carried a bit width outside `1..=64`.
+    InvalidTableIndex {
+        table: HostTable,
+        index: u16,
+    },
     InvalidNumberWidth(u8),
-    /// The header kind does not match the requested rendering.
     HeaderKindMismatch {
         expected: FnRenderKind,
         found: FnRenderKind,
@@ -127,7 +101,6 @@ impl From<TokenError> for RenderError {
     }
 }
 
-/// Resolve a safe-token index against the host allowlist (INV-RED-3).
 pub(crate) fn safe_token(index: u16) -> Result<&'static str, RenderError> {
     lyse_proto::token::safe_token_name(index).ok_or(RenderError::InvalidTableIndex {
         table: HostTable::SafeToken,
@@ -135,12 +108,8 @@ pub(crate) fn safe_token(index: u16) -> Result<&'static str, RenderError> {
     })
 }
 
-/// Lowercase tier words. `verified-stale` and `verified(degraded)` contain `verified`.
 pub const TIER_WORDS: [&str; 4] = ["guess", "evidenced", "verified", "human"];
 
-/// True when `text` contains a tier word, compared case-insensitively as a
-/// substring (INV-CLM-3). This is deliberately stricter than a word match, so
-/// that a plain `grep -i` over rendered files can never find a tier label.
 pub fn contains_tier_word(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     TIER_WORDS.iter().any(|w| lower.contains(w))

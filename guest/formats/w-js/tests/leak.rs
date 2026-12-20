@@ -1,17 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Unique-marker leak suite for `w-js` (INV-RED-7, INV-RED-5).
-//!
-//! Every target-controlled channel carries a fresh random marker
-//! `LYSE_MK_<random>`: ASAR names, link targets, member contents, integrity
-//! strings; Electron, SEA, Bun, and Deno payloads; JS identifiers, private
-//! names, strings, templates, regexes, comments; source map fields and
-//! embedded sources; malformed inputs that hit error paths; target file
-//! names; command-line arguments; and the stdout, stderr, and output files of
-//! hostile `wakaru` and `webcrack` mocks. The built binary runs on each one,
-//! and its stdout and stderr are searched for the marker and for each half of
-//! it, in UTF-8, UTF-16LE, and UTF-16BE.
-
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -28,7 +16,6 @@ fn marker() -> String {
         std::time::SystemTime::now(),
         std::process::id()
     );
-    // Letters G..Z only, so no half of the marker can match hex digests.
     let tail: String = sha256(seed.as_bytes())
         .iter()
         .take(16)
@@ -92,7 +79,6 @@ fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     p
 }
 
-/// Run the binary and return (stdout ++ stderr, exit code).
 fn run(args: &[&std::ffi::OsStr]) -> (Vec<u8>, Option<i32>) {
     let o = Command::new(BIN).args(args).output().unwrap();
     let mut all = o.stdout.clone();
@@ -159,7 +145,6 @@ fn targets(m: &str) -> Vec<(&'static str, Vec<u8>)> {
     let map = hostile_map(m);
     let mut t: Vec<(&'static str, Vec<u8>)> = Vec::new();
 
-    // ASAR: names, nested dirs, links, unsafe names, integrity strings, members.
     let member = js.as_bytes();
     let header = format!(
         r#"{{"files":{{"{m}_dir":{{"files":{{"{m}.js":{{"size":{len},"offset":"0","integrity":{{"algorithm":"SHA256","hash":"{m}","blockSize":4,"blocks":["{m}"]}}}},"{m}.node":{{"size":3,"unpacked":true}}}}}},"{m}_link":{{"link":"../{m}/../../etc"}},"../{m}":{{"size":1,"offset":"0"}},"{m}/x":{{"size":1,"offset":"0"}},"{m}_oob":{{"size":999999,"offset":"{m}"}},"{m}_bad":{m}}}}}"#,
@@ -172,7 +157,6 @@ fn targets(m: &str) -> Vec<(&'static str, Vec<u8>)> {
     trunc.truncate(40);
     t.push(("asar_truncated", trunc));
 
-    // Source maps, plain and malformed.
     t.push(("map", map.clone().into_bytes()));
     t.push((
         "map_bad_vlq",
@@ -184,7 +168,6 @@ fn targets(m: &str) -> Vec<(&'static str, Vec<u8>)> {
         format!(r#"{{"version":3,"mappings":"{m}"#).into_bytes(),
     ));
 
-    // Scripts, including an inline source map.
     t.push(("script", js.clone().into_bytes()));
     let inline = format!(
         "var {m}_a = 1;\n//# sourceMappingURL=data:application/json;base64,{}\n",
@@ -194,7 +177,6 @@ fn targets(m: &str) -> Vec<(&'static str, Vec<u8>)> {
     let bad_inline = format!("var a;\n//# sourceMappingURL=data:application/json;base64,{m}!!\n");
     t.push(("script_bad_inline_map", bad_inline.into_bytes()));
 
-    // Executables: Electron fuses, Node SEA, Bun, Deno, UTF-16 text.
     let mut exe = b"\x7fELF\x02\x01\x01\0".to_vec();
     exe.extend_from_slice(format!("{m}\0").as_bytes());
     exe.extend_from_slice(b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX");
@@ -218,7 +200,6 @@ fn targets(m: &str) -> Vec<(&'static str, Vec<u8>)> {
     exe.extend_from_slice(&utf16(m, true));
     t.push(("electron_sea", exe.clone()));
 
-    // Bun graph: names and contents carry the marker.
     let mut data = Vec::new();
     let name = format!("/$bunfs/root/{m}.js");
     let (no, nl) = (0u32, name.len() as u32);
@@ -241,7 +222,6 @@ fn targets(m: &str) -> Vec<(&'static str, Vec<u8>)> {
     bun.extend_from_slice(b"\n---- Bun! ----\n");
     t.push(("bun", bun));
 
-    // Deno trailer whose segments hold the marker, and a corrupt one.
     let mut deno = b"\x7fELF\0deno-host".to_vec();
     let e = deno.len() as u64;
     deno.extend_from_slice(format!("ESZIP2.3{m}").as_bytes());
@@ -256,7 +236,6 @@ fn targets(m: &str) -> Vec<(&'static str, Vec<u8>)> {
     deno_bad[n - 1] = 0xff;
     t.push(("deno_bad", deno_bad));
 
-    // Binary noise that is none of the formats.
     let mut junk = vec![0u8; 64];
     junk.extend_from_slice(m.as_bytes());
     t.push(("junk", junk));
@@ -269,7 +248,6 @@ fn marker_never_leaks_from_analyze() {
     let dir = Dir::new("analyze");
     let mut total = 0;
     for (tag, bytes) in targets(&m) {
-        // The target file name carries the marker too.
         let path = dir.0.join(format!("{m}-{tag}"));
         fs::write(&path, &bytes).unwrap();
         for extra in [&[][..], &["--tokens"][..]] {
@@ -343,7 +321,6 @@ fn marker_never_leaks_from_errors_and_args() {
         assert_eq!(leaks(&out, &m), 0, "args {:?}", args.len());
         assert!(!out.is_empty());
     }
-    // An absent tool is a typed E_UNSUPPORTED.
     let (out, _) = run(&[
         "tool".as_ref(),
         "wakaru".as_ref(),
@@ -391,7 +368,6 @@ fn marker_never_leaks_from_hostile_tools() {
         assert!(s.contains("\"exit_code\":3"), "{tool}");
         assert_eq!(leaks(&out, &m), 0, "{tool}");
 
-        // A mock that reports the wrong version (and the marker) is unsupported.
         let bad = script(
             &sub,
             "bad",
@@ -408,7 +384,6 @@ fn marker_never_leaks_from_hostile_tools() {
         assert!(String::from_utf8_lossy(&out).contains("E_UNSUPPORTED(2)"));
         assert_eq!(leaks(&out, &m), 0, "{tool} bad version");
 
-        // A hanging mock times out without leaking.
         let hang = script(
             &sub,
             "hang",

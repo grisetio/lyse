@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Typed CLI error and exit-code mapping (§3.8, INV-RED-5).
-
 use lyse_proto::exit_code::ExitCode;
 use lyse_proto::wire::{ErrorCode, TypedError};
 

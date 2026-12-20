@@ -1,18 +1,3 @@
-//! Decode kernel ring-buffer records into closed [`TraceEvent`]s.
-//!
-//! A record is [`RAW_EVENT_SIZE`] bytes laid out as [`crate::layout::RawEvent`].
-//! The decoder reads it field by field, little-endian, with bounds checks; it
-//! never casts bytes to a struct. Everything the traced process controls
-//! (payload bytes, the task name) leaves this module only as a hash:
-//!
-//! - payload bytes become `str@<user_ptr>#<hash>` ([`Handle`], §6.3) plus the
-//!   full SHA-256 that names the bytes in the optional blob store;
-//! - the task name (`comm`) becomes a 6-byte domain-separated hash
-//!   ([`CommId`]), because it has no address to anchor a handle.
-//!
-//! Every event is capped at [`SubmittableClaimTier::Evidenced`]: a dynamic
-//! trace is evidence, never a verified fact (§4.4, §5.7).
-
 use lyse_proto::claim::SubmittableClaimTier;
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::hash::sha256;
@@ -27,11 +12,9 @@ use crate::layout::{
 };
 use crate::probe::{KernelProbe, TracePlan, UPROBE_ID_LIMIT};
 
-/// Syscall numbers at or above this are rejected as malformed.
 pub const MAX_SYSCALL_NR: u32 = 1024;
 const COMM_DOMAIN: &[u8] = b"lyse/engine-ebpf/comm/v1\0";
 
-/// Why a record was rejected. Closed and text-free.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
     WrongSize,
@@ -44,7 +27,6 @@ pub enum DecodeError {
     BadSyscallNr,
 }
 
-/// Hash of a task name. Lets lyse tell processes apart without the name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CommId(pub [u8; 6]);
 
@@ -60,20 +42,15 @@ impl CommId {
     }
 }
 
-/// Captured target bytes, by reference only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PayloadRef {
-    /// `str@<user_ptr>#<sha256[..6]>` of the captured bytes.
     pub handle: Handle,
-    /// Full SHA-256 of the captured bytes: the blob-store key.
     pub blob: Sha256,
     pub captured_len: u32,
     pub requested_len: u32,
-    /// The capture rule asked for more than was copied.
     pub truncated: bool,
 }
 
-/// What fired. Numbers and closed enums only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
     SyscallEnter {
@@ -101,7 +78,6 @@ pub enum EventKind {
     },
 }
 
-/// One closed Zone 3 trace event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TraceEvent {
     pub seq: u64,
@@ -109,14 +85,11 @@ pub struct TraceEvent {
     pub pid: u32,
     pub tid: u32,
     pub kind: EventKind,
-    /// Runtime instruction pointer at the probe (ASLR-relative to the run).
     pub runtime_ip: u64,
     pub args: [u64; ARG_COUNT],
     pub comm: Option<CommId>,
     pub payload: Option<PayloadRef>,
-    /// The capture rule was set but reading user memory failed.
     pub payload_read_failed: bool,
-    /// Always `Evidenced`: the type cannot express `Verified` or `Human`.
     pub tier: SubmittableClaimTier,
 }
 
@@ -136,15 +109,12 @@ fn u64_at(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(a)
 }
 
-/// A decoded event and the captured bytes it refers to. The bytes stay in
-/// this process; only the blob store (if any) may persist them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decoded<'a> {
     pub event: TraceEvent,
     pub payload: &'a [u8],
 }
 
-/// Decode one ring-buffer record against the plan that produced it.
 pub fn decode<'a>(rec: &'a [u8], plan: &TracePlan) -> Result<Decoded<'a>, DecodeError> {
     if rec.len() != RAW_EVENT_SIZE {
         return Err(DecodeError::WrongSize);
@@ -252,8 +222,6 @@ pub fn decode<'a>(rec: &'a [u8], plan: &TracePlan) -> Result<Decoded<'a>, Decode
     })
 }
 
-/// Build a record in the kernel layout. Used by tests and by tooling that
-/// replays captured rings; production records come from `kern/`.
 #[derive(Debug, Clone)]
 pub struct RawRecord {
     pub kind: u16,
@@ -294,7 +262,6 @@ impl RawRecord {
         }
     }
 
-    /// Serialize. `comm` and `payload` are truncated to their fields.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = vec![0u8; RAW_EVENT_SIZE];
         b[OFF_VERSION..OFF_VERSION + 2].copy_from_slice(&LAYOUT_VERSION.to_le_bytes());

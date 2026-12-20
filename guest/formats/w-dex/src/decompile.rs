@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Subprocess adapters for `jadx` (`v1.5.7`, primary) and `ddc` (`v0.1.35`,
-//! secondary fast path) with strict wall-clock timeouts, output byte caps,
-//! stderr suppression (INV-RED-5), and closed Token IR translation (INV-RED-2).
-
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,12 +10,9 @@ use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::token::{Keyword, Layout, Operator, Punct, Radix, Token, lookup_safe_token};
 use lyse_proto::wire::{ErrorCode, TypedError};
 
-/// Pinned primary and secondary DEX decompiler engines (`docs/SOTA-STACK.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DexDecompilerKind {
-    /// `jadx` v1.5.7 (primary reference engine).
     Jadx,
-    /// `ddc` v0.1.35 (secondary fast path).
     Ddc,
 }
 
@@ -39,7 +32,6 @@ impl DexDecompilerKind {
     }
 }
 
-/// Configuration for running `jadx` or `ddc` as a bounded subprocess.
 #[derive(Debug, Clone)]
 pub struct DecompilerConfig {
     pub kind: DexDecompilerKind,
@@ -71,9 +63,6 @@ impl DecompilerConfig {
     }
 }
 
-/// Run the configured DEX decompiler subprocess and translate its stdout
-/// strictly into closed [`Token`] IR. Returns `E_UNSUPPORTED` when the binary
-/// is absent.
 pub fn decompile_to_tokens(
     cfg: &DecompilerConfig,
     sample_path: &Path,
@@ -92,8 +81,7 @@ pub fn decompile_to_tokens(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        std::fs::create_dir_all(&dir)
-            .map_err(|_| TypedError::new(ErrorCode::WorkerFailed, 509))?;
+        std::fs::create_dir_all(&dir).map_err(|_| TypedError::new(ErrorCode::WorkerFailed, 509))?;
         Some(dir)
     } else {
         None
@@ -115,7 +103,7 @@ pub fn decompile_to_tokens(
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null()); // INV-RED-5: never expose decompiler stderr
+        .stderr(Stdio::null());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -245,10 +233,6 @@ pub fn decompile_to_tokens(
     Ok(translate_source_to_tokens(&text, cfg.max_tokens))
 }
 
-/// Strictly translate arbitrary decompiler source text into closed [`Token`] IR.
-///
-/// Comments are dropped, every string/char literal becomes `Token::StrRef`,
-/// every non-keyword, non-allowlisted identifier becomes `Token::SymRef`.
 pub fn translate_source_to_tokens(src: &str, max_tokens: usize) -> Vec<Token> {
     let bytes = src.as_bytes();
     let mut tokens = Vec::new();
@@ -272,14 +256,12 @@ pub fn translate_source_to_tokens(src: &str, max_tokens: usize) -> Vec<Token> {
                 tokens.push(Token::Layout(Layout::Newline));
             }
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                // Drop line comments completely (INV-RED-2).
                 i += 2;
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }
             }
             b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                // Drop block comments completely (INV-RED-2).
                 i += 2;
                 while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                     i += 1;
@@ -310,22 +292,24 @@ pub fn translate_source_to_tokens(src: &str, max_tokens: usize) -> Vec<Token> {
             }
             b'0'..=b'9' => {
                 let start = i;
-                let radix = if b == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X')
-                {
-                    i += 2;
-                    while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-                        i += 1;
-                    }
-                    Radix::Hex
-                } else {
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    Radix::Dec
-                };
+                let radix =
+                    if b == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X') {
+                        i += 2;
+                        while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                            i += 1;
+                        }
+                        Radix::Hex
+                    } else {
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                        Radix::Dec
+                    };
                 let slice = &src[start..i];
                 let val = match radix {
-                    Radix::Hex => u64::from_str_radix(slice.get(2..).unwrap_or("0"), 16).unwrap_or(0),
+                    Radix::Hex => {
+                        u64::from_str_radix(slice.get(2..).unwrap_or("0"), 16).unwrap_or(0)
+                    }
                     _ => slice.parse::<u64>().unwrap_or(0),
                 };
                 tokens.push(Token::Number {

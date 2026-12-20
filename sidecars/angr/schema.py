@@ -335,7 +335,6 @@ def redact_raw_result(
                 constraint_count = 0
                 constraint_hash = sha256_hex(b"lyse-angr-constraints-v1\x00")
 
-            # Concrete stdin bytes encoded strictly as lowercase hex and capped.
             stdin_raw = entry.get("concrete_stdin_hex", "")
             stdin_bytes = b""
             if isinstance(stdin_raw, str):
@@ -347,7 +346,6 @@ def redact_raw_result(
                 stdin_bytes = bytes(stdin_raw)[: req.max_stdin_bytes]
             concrete_stdin_hex = stdin_bytes.hex()
 
-            # Redact all referenced target strings / symbols into canonical handles.
             ref_handles: set[str] = set()
             raw_refs = entry.get("references", [])
             if isinstance(raw_refs, list):
@@ -443,7 +441,6 @@ def validate_response(resp: Any) -> None:
         raise ValueError("invalid schema_version")
     if resp.get("sidecar") != SIDECAR_NAME:
         raise ValueError("invalid sidecar name")
-    # Epistemic ceiling: never Verified or Human (INV-3-1).
     if resp.get("max_tier") != MAX_TIER:
         raise ValueError("max_tier must be strictly 'Evidenced'")
 

@@ -1,37 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! Deterministic algebraic annotations for cached C pseudocode (`view --c`, `dossier`).
-//!
-//! Appends at most one compact trailing `/* ... */` comment to a line, and only when the
-//! line contains one of these idioms:
-//!
-//! - **Negative hex constants** (`x + -0x61c88647`): the two's-complement value that the
-//!   machine actually adds (`u32=0x9e3779b9 [tea]`), tagged with a known algorithm
-//!   constant when [`algo_for_imm`] recognizes it.
-//! - **Modular range checks** (`v30 - 0x41 < 0xffffffffffffffc0ULL`,
-//!   `(uint32_t)(x - 1) <= 63`): `-O2` folds `x == 0 || x > 64` into one unsigned compare.
-//!   The compare is solved exactly modulo 2^W into the set of `x` values that make it
-//!   true (`true: 0, >=65; false: 1..=64 (u64)`).
-//!
-//! Line count and every original token stay unchanged. Comments only hold numbers derived
-//! from the line itself and closed algorithm tags, never other target text.
-
 use std::collections::HashMap;
 
 use crate::cmds::semantics::algo_for_imm;
 
-/// Byte cap of the comment appended to one line, including ` /* ` and ` */`.
 const MAX_COMMENT_LEN: usize = 96;
-/// Distinct negative-hex annotations per line.
 const MAX_NEG_HEX: usize = 2;
-/// Range-check annotations per line.
 const MAX_RANGE: usize = 2;
-/// `x - A <op> B` with small `A`, `B` counts as a range idiom only when `A + B` is at most this.
 const SMALL_SUB_MAX: u64 = 1_000_000;
-/// Values below this print in decimal, the rest in hex.
 const DECIMAL_BELOW: u64 = 0x1_0000;
 
-/// Annotate every line of rendered C `text`; the result has the same lines in the same order.
 pub fn annotate_c_lines(text: &str) -> String {
     let vars = collect_var_types(text);
     let mut out = String::with_capacity(text.len() + 64);
@@ -49,7 +27,6 @@ pub fn annotate_c_lines(text: &str) -> String {
     out
 }
 
-/// The ` /* ... */` comment for one line, or `None` when nothing applies.
 fn line_comment(line: &str, vars: &HashMap<&str, VarTy>) -> Option<String> {
     let trimmed = line.trim_start();
     if trimmed.starts_with("//") || trimmed.starts_with('#') {
@@ -77,19 +54,11 @@ fn line_comment(line: &str, vars: &HashMap<&str, VarTy>) -> Option<String> {
     (!body.is_empty()).then(|| format!(" /* {body} */"))
 }
 
-// ---------------------------------------------------------------------------
-// Tokenizer
-// ---------------------------------------------------------------------------
-
-/// An integer literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Lit {
     val: u64,
-    /// Hex digits as written (`0x` excluded), `None` for decimal.
     hex_digits: Option<usize>,
-    /// The suffix has `l`/`L` (`long`, `long long`).
     long: bool,
-    /// The suffix has `u`/`U` (`unsigned`).
     unsigned: bool,
 }
 
@@ -98,20 +67,15 @@ enum Tok<'a> {
     Ident(&'a str),
     Num(Lit),
     Punct(&'static str),
-    /// String or char literal, handle, float, octal, or any other opaque run.
     Other,
 }
 
-/// Longest match first.
 const PUNCTS: &[&str] = &[
     "<<=", ">>=", "...", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+=",
     "-=", "*=", "/=", "%=", "&=", "|=", "^=", "(", ")", "[", "]", "{", "}", "<", ">", "+", "-",
     "*", "/", "%", "&", "|", "^", "!", "~", "?", ":", ";", ",", "=", ".",
 ];
 
-/// Split one C line into tokens, dropping comments and making string literals opaque.
-///
-/// Only ASCII ranges are ever sliced, so any UTF-8 input is safe.
 fn tokenize(line: &str) -> Vec<Tok<'_>> {
     let b = line.as_bytes();
     let mut out = Vec::new();
@@ -143,7 +107,6 @@ fn tokenize(line: &str) -> Vec<Tok<'_>> {
                 i += 1;
             }
             if i < b.len() && matches!(b[i], b'@' | b'#' | b'$') {
-                // `sym@...`/`str@...#...` handles: one opaque token.
                 while i < b.len()
                     && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'@' | b'#' | b':'))
                 {
@@ -174,8 +137,6 @@ fn tokenize(line: &str) -> Vec<Tok<'_>> {
     out
 }
 
-/// Parse a decimal or hex integer literal with an optional `u`/`l` suffix. Octal,
-/// floats, and values above `u64::MAX` are not literals here.
 fn parse_lit(s: &str) -> Option<Lit> {
     let (digits, radix, hex) = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         Some(rest) => (rest, 16, true),
@@ -209,15 +170,10 @@ fn parse_lit(s: &str) -> Option<Lit> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Rule A: negative hex constants
-// ---------------------------------------------------------------------------
-
 fn algo_suffix(v: u64) -> String {
     algo_for_imm(v).map_or_else(String::new, |t| format!(" [{}]", t.as_str()))
 }
 
-/// `u64=0x...`/`u32=0x...` for each negated hex constant with magnitude `>= 0x0100_0000`.
 fn neg_hex_items(toks: &[Tok<'_>]) -> Vec<String> {
     let mut items: Vec<String> = Vec::new();
     for i in 0..toks.len().saturating_sub(1) {
@@ -227,8 +183,6 @@ fn neg_hex_items(toks: &[Tok<'_>]) -> Vec<String> {
         if lit.hex_digits.is_none() {
             continue;
         }
-        // In `a - 0x61c88647 / 2` (or `*`, `%`), the multiplicative op binds tighter than
-        // binary `-`, so the literal is positive rather than negated.
         let binary_minus = i > 0
             && match toks[i - 1] {
                 Tok::Num(_) | Tok::Other | Tok::Punct(")" | "]" | "++" | "--") => true,
@@ -258,10 +212,6 @@ fn neg_hex_items(toks: &[Tok<'_>]) -> Vec<String> {
     items
 }
 
-// ---------------------------------------------------------------------------
-// Rule B: modular unsigned range checks
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rel {
     Lt,
@@ -281,7 +231,6 @@ impl Rel {
         }
     }
 
-    /// `B op r` as `r flip(op) B`.
     fn flip(self) -> Self {
         match self {
             Self::Lt => Self::Gt,
@@ -292,16 +241,11 @@ impl Rel {
     }
 }
 
-/// Exact solution set of a range check over `x` modulo 2^W.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sol {
     Never,
     Always,
-    /// Circular interval: `lo..=hi`, or `x >= lo || x <= hi` when `lo > hi`.
-    Range {
-        lo: u64,
-        hi: u64,
-    },
+    Range { lo: u64, hi: u64 },
 }
 
 impl Sol {
@@ -316,7 +260,6 @@ impl Sol {
     }
 }
 
-/// One parsed `x +/- A <op> B` (or reversed) range check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RangeCheck {
     width: u32,
@@ -331,11 +274,8 @@ fn mask_of(width: u32) -> u64 {
     }
 }
 
-/// Solve `((x + delta) mod 2^W) <op> b` for `x` in `0..2^W`. `b` is compared at full
-/// width, as C does when the constant is wider than the arithmetic.
 fn solve(width: u32, delta: u64, op: Rel, b: u64) -> Sol {
     let mask = mask_of(width);
-    // Set of results `r` that satisfy the compare, as `rlo..=rhi` within `0..=mask`.
     let r = match op {
         Rel::Lt => (b > 0).then(|| (0, (b - 1).min(mask))),
         Rel::Le => Some((0, b.min(mask))),
@@ -360,7 +300,6 @@ fn fmt_num(v: u64) -> String {
     }
 }
 
-/// `lo..=hi`, or one value.
 fn fmt_span(lo: u64, hi: u64) -> String {
     if lo == hi {
         fmt_num(lo)
@@ -398,8 +337,6 @@ fn fmt_check(c: RangeCheck) -> String {
     }
 }
 
-/// Tokens that end an operand of a relational operator: every operator of lower
-/// precedence, statement punctuation, and keywords that start an expression.
 fn is_delim(t: &Tok<'_>) -> bool {
     match t {
         Tok::Punct(p) => matches!(
@@ -432,13 +369,10 @@ fn is_delim(t: &Tok<'_>) -> bool {
     }
 }
 
-/// Relational and shift operators: a neighbour of either kind changes how the compare
-/// groups, so the check is skipped.
 fn is_rel_or_shift(t: &Tok<'_>) -> bool {
     matches!(t, Tok::Punct("<" | "<=" | ">" | ">=" | "<<" | ">>"))
 }
 
-/// The token can end an operand, so a `&` after it is binary (lower precedence than `<`).
 fn ends_operand(t: &Tok<'_>) -> bool {
     match t {
         Tok::Ident(s) => !is_delim(t) && !matches!(*s, "sizeof"),
@@ -447,7 +381,6 @@ fn ends_operand(t: &Tok<'_>) -> bool {
     }
 }
 
-/// Start index of the left operand of the relational operator at `i`.
 fn left_span(toks: &[Tok<'_>], i: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut j = i;
@@ -462,7 +395,6 @@ fn left_span(toks: &[Tok<'_>], i: usize) -> Option<usize> {
                 depth -= 1;
             }
             Tok::Punct("&") if depth == 0 => {
-                // Binary `&` binds looser than `<`; unary `&` makes the operand an address.
                 if j >= 2 && ends_operand(&toks[j - 2]) {
                     break;
                 }
@@ -477,7 +409,6 @@ fn left_span(toks: &[Tok<'_>], i: usize) -> Option<usize> {
     Some(j)
 }
 
-/// End index (exclusive) of the right operand of the relational operator at `i`.
 fn right_span(toks: &[Tok<'_>], i: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut j = i + 1;
@@ -507,11 +438,8 @@ fn right_span(toks: &[Tok<'_>], i: usize) -> Option<usize> {
 }
 
 enum Cast {
-    /// No cast at the start.
     None,
-    /// An unsigned cast of this width spanning this many tokens.
     Unsigned(u32, usize),
-    /// A signed or unknown-width cast: the compare is not modular.
     Other,
 }
 
@@ -569,14 +497,10 @@ const TYPE_WORDS: &[&str] = &[
     "_QWORD",
 ];
 
-/// Declared type of an identifier for C integer promotion / signedness tracking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VarTy {
-    /// 32- or 64-bit unsigned integer (stays unsigned under C integer promotions).
     Unsigned(u32),
-    /// Signed `<= 32`-bit or narrow unsigned (`uint8_t`/`uint16_t`), which promotes to signed `int`.
     Signed32OrNarrow,
-    /// Signed 64-bit (`int64_t`/`long`), pointer, array, or conflicting declarations.
     Other,
 }
 
@@ -628,7 +552,6 @@ fn record_var<'a>(vars: &mut HashMap<&'a str, VarTy>, name: &'a str, ty: VarTy) 
         .or_insert(ty);
 }
 
-/// Collect leading type words (ignoring qualifiers) from `toks`; returns `(words, next_idx)`.
 fn consume_type_words<'a>(toks: &[Tok<'a>]) -> (Vec<&'a str>, usize) {
     let mut words: Vec<&'a str> = Vec::new();
     let mut i = 0;
@@ -645,7 +568,6 @@ fn consume_type_words<'a>(toks: &[Tok<'a>]) -> (Vec<&'a str>, usize) {
     (words, i)
 }
 
-/// Scan parameter list tokens inside `(...)` for `type name` declarations.
 fn scan_params<'a>(inner: &[Tok<'a>], vars: &mut HashMap<&'a str, VarTy>) {
     let mut start = 0;
     let mut depth = 0usize;
@@ -683,7 +605,6 @@ fn scan_params<'a>(inner: &[Tok<'a>], vars: &mut HashMap<&'a str, VarTy>) {
     }
 }
 
-/// Scan a comma-separated list of declarators up to `;` for `type [init,] ...;`.
 fn scan_declarators<'a>(rest: &[Tok<'a>], base_ty: VarTy, vars: &mut HashMap<&'a str, VarTy>) {
     let mut i = 0;
     while i < rest.len() && rest[i] != Tok::Punct(";") {
@@ -728,9 +649,6 @@ fn scan_declarators<'a>(rest: &[Tok<'a>], base_ty: VarTy, vars: &mut HashMap<&'a
     }
 }
 
-/// If `toks` looks like a function header or prototype (`<ret-type...> ident ( <params> ) [{|;]`),
-/// return the token slice inside `(...)`. Handles `void`, `struct`, typedef, and calling-convention
-/// return prefixes as well as built-in `TYPE_WORDS`.
 fn fn_header_params<'a, 's>(toks: &'s [Tok<'a>]) -> Option<&'s [Tok<'a>]> {
     if matches!(
         toks.first(),
@@ -781,8 +699,6 @@ fn fn_header_params<'a, 's>(toks: &'s [Tok<'a>]) -> Option<&'s [Tok<'a>]> {
     }
 }
 
-/// Scan function parameters and local declarations in `text` to map each identifier to
-/// its declared signedness and width (fail-closed on conflicting declarations).
 fn collect_var_types(text: &str) -> HashMap<&str, VarTy> {
     let mut vars: HashMap<&str, VarTy> = HashMap::new();
     for line in text.lines() {
@@ -809,7 +725,6 @@ fn collect_var_types(text: &str) -> HashMap<&str, VarTy> {
     vars
 }
 
-/// Classify a leading `(type)` cast.
 fn cast_prefix(s: &[Tok<'_>]) -> Cast {
     if s.first() != Some(&Tok::Punct("(")) {
         return Cast::None;
@@ -830,7 +745,6 @@ fn cast_prefix(s: &[Tok<'_>]) -> Cast {
     Cast::None
 }
 
-/// `s` is one parenthesized group: `( ... )` with the first `(` closed by the last `)`.
 fn is_wrapped(s: &[Tok<'_>]) -> bool {
     if s.len() < 2 || s[0] != Tok::Punct("(") || s[s.len() - 1] != Tok::Punct(")") {
         return false;
@@ -851,8 +765,6 @@ fn is_wrapped(s: &[Tok<'_>]) -> bool {
     depth == 0
 }
 
-/// Peel parentheses and unsigned casts that wrap all of `s`. Returns the inner tokens
-/// and the narrowest cast width, or `None` on a signed or unknown cast.
 fn peel<'s, 'a>(mut s: &'s [Tok<'a>]) -> Option<(&'s [Tok<'a>], Option<u32>)> {
     let mut cast: Option<u32> = None;
     loop {
@@ -871,8 +783,6 @@ fn peel<'s, 'a>(mut s: &'s [Tok<'a>]) -> Option<(&'s [Tok<'a>], Option<u32>)> {
     }
 }
 
-/// A constant operand: a literal, maybe parenthesized or cast unsigned. Returns the
-/// value (truncated by its cast), the literal, and any unsigned cast width.
 fn parse_const(s: &[Tok<'_>]) -> Option<(u64, Lit, Option<u32>)> {
     let (s, cast) = peel(s)?;
     let [Tok::Num(lit)] = s else {
@@ -881,15 +791,11 @@ fn parse_const(s: &[Tok<'_>]) -> Option<(u64, Lit, Option<u32>)> {
     Some((lit.val & mask_of(cast.unwrap_or(64)), *lit, cast))
 }
 
-/// `x +/- A`: the variable is one identifier.
 struct Linear<'a> {
     var: &'a str,
-    /// The arithmetic subtracts `A` (`x - A`, `x + -A`, `x + (-A)`).
     sub: bool,
     a: Lit,
-    /// Unsigned cast around the whole `x +/- A`.
     outer_cast: Option<u32>,
-    /// Unsigned cast on `x` alone.
     var_cast: Option<u32>,
 }
 
@@ -927,13 +833,10 @@ fn parse_linear<'a>(s: &[Tok<'a>]) -> Option<Linear<'a>> {
     })
 }
 
-/// C17 LP64: literal has unsigned 64-bit type (`UL`/`ULL`, or value above `i64::MAX`).
 fn lit_is_u64(l: &Lit) -> bool {
     l.val > i64::MAX as u64 || (l.long && l.unsigned)
 }
 
-/// C17 LP64: literal has signed 64-bit type (`L`/`LL` without `U`, value in `(u32::MAX, i64::MAX]`,
-/// or unsuffixed decimal in `(i32::MAX, i64::MAX]`).
 fn lit_is_s64(l: &Lit) -> bool {
     !lit_is_u64(l)
         && (l.long
@@ -941,16 +844,12 @@ fn lit_is_s64(l: &Lit) -> bool {
             || (l.hex_digits.is_none() && !l.unsigned && l.val > i32::MAX as u64))
 }
 
-/// C17 LP64: literal has unsigned 32-bit type (`u`/`U` without `L`, or hex in `[2^31, 2^32)`).
 fn lit_is_u32(l: &Lit) -> bool {
     !l.long
         && l.val <= u64::from(u32::MAX)
         && (l.unsigned || (l.hex_digits.is_some() && l.val >= 0x8000_0000))
 }
 
-/// Width W of the `x +/- A` arithmetic and whether there is positive unsigned evidence
-/// (an unsigned cast, an explicit `u`/`U` suffix, or a declared 32/64-bit unsigned `var`).
-/// Returns `None` when LP64 usual arithmetic conversions widen a 32-bit unsigned `x` to signed `long`.
 fn arith_width_and_unsigned(
     lin: &Linear<'_>,
     b: &Lit,
@@ -994,7 +893,6 @@ fn arith_width_and_unsigned(
             }
         }
         Some(VarTy::Other) => {
-            // `int64_t - 1u` widens `1u` to signed `int64_t`: only a 64-bit unsigned operand makes it unsigned.
             if lit_is_u64(&lin.a) || b_u64 {
                 Some((64, lin.a.unsigned || b_explicit_u))
             } else {
@@ -1003,7 +901,6 @@ fn arith_width_and_unsigned(
         }
         None => {
             if lit_is_u32(&lin.a) && (b_u64 || lit_is_s64(b)) {
-                // Unknown width of `x`: `int - 0x41u` wraps in u32 while `uint64_t - 0x41u` wraps in u64.
                 return None;
             }
             if lit_is_u64(&lin.a) || b_u64 {
@@ -1017,7 +914,6 @@ fn arith_width_and_unsigned(
     }
 }
 
-/// Analyze the compare `lhs <op> rhs`, where one side is linear and the other constant.
 fn analyze_cmp(
     lhs: &[Tok<'_>],
     op: Rel,
@@ -1047,7 +943,6 @@ fn analyze_cmp(
     })
 }
 
-/// Every modular range check on the line, in order.
 fn range_checks(toks: &[Tok<'_>], vars: &HashMap<&str, VarTy>) -> Vec<RangeCheck> {
     let mut out = Vec::new();
     for (i, t) in toks.iter().enumerate() {
@@ -1199,11 +1094,9 @@ mod tests {
 
     #[test]
     fn small_sub_requires_positive_unsigned_evidence_and_respects_declarations() {
-        // Without unsigned evidence, bare `x - A < B` could be signed and must stay quiet.
         assert_eq!(ann("if (n - 1 < 64)"), "if (n - 1 < 64)");
         assert_eq!(ann("if (n - 0x30 > 9)"), "if (n - 0x30 > 9)");
 
-        // Signed and narrow unsigned types (which promote to signed `int`) must stay quiet.
         for decl in [
             "int n;",
             "int32_t n;",
@@ -1219,7 +1112,6 @@ mod tests {
             assert_eq!(annotate_c_lines(&src), src, "decl={decl}");
         }
 
-        // LP64 trap: `(uint32_t)x - 1L < 64` widens `(uint32_t)x` to signed `long`.
         assert_eq!(
             ann("if ((uint32_t)x - 1L < 64)"),
             "if ((uint32_t)x - 1L < 64)"
@@ -1227,11 +1119,9 @@ mod tests {
         let u32_long = "uint32_t n;\nif (n - 1L < 64)";
         assert_eq!(annotate_c_lines(u32_long), u32_long);
 
-        // `int64_t n; n - 1u < 64` widens `1u` to signed `int64_t`.
         let i64_u32 = "int64_t n;\nif (n - 1u < 64)";
         assert_eq!(annotate_c_lines(i64_u32), i64_u32);
 
-        // Declared 32-bit and 64-bit unsigned parameters and locals annotate at their width.
         let fn_src = "int f(uint32_t a, uint64_t b, int s) {\n\
             \x20   if (a - 1 < 64) return 1;\n\
             \x20   if (b - 0x30 > 9) return 2;\n\
@@ -1251,12 +1141,9 @@ mod tests {
         );
         assert_eq!(lines[3], "    if (s - 1 < 64) return 3;");
 
-        // Conflicting declarations fail closed.
         let conflict = "uint64_t n;\nint n;\nif (n - 1 < 64)";
         assert_eq!(annotate_c_lines(conflict), conflict);
 
-        // `void`, `void *`, `float`, `double`, typedef, and calling-convention function headers
-        // must all register their parameters.
         let void_signed = "void f(int64_t n) {\n\
             \x20   if (n - 1u < 64) return;\n\
             \x20   if (n - 0x41 < 0xffffffc0) return;\n\
@@ -1287,14 +1174,9 @@ mod tests {
             assert_eq!(annotate_c_lines(&src), src, "decl={fp_decl}");
         }
 
-        // Undeclared `x` with signed-64 `a` (`1L`) and 32-bit unsigned `b` (`64u`, `0xffffffc0`)
-        // promotes `b` to signed `long` under LP64 and must stay quiet.
         assert_eq!(ann("if (x - 1L < 64u)"), "if (x - 1L < 64u)");
         assert_eq!(ann("if (x - 1L < 0xffffffc0)"), "if (x - 1L < 0xffffffc0)");
 
-        // 32-bit unsigned subtraction (`n - 0x41u`) compared to a 64-bit unsigned bound:
-        // on `int n`, `n - 0x41u` wraps in u32 then zero-extends to u64 (`always true (u32)`).
-        // On undeclared `x`, width is ambiguous (`int` vs `uint64_t`), so fail closed.
         let i32_u32_u64 = "int n;\nif (n - 0x41u < 0xffffffffffffffc0ULL)";
         assert!(
             annotate_c_lines(i32_u32_u64)
@@ -1308,7 +1190,6 @@ mod tests {
             "if (x - 0x41u < 0xffffffffffffffc0ULL)"
         );
 
-        // Unsuffixed decimal literals in `[2^31, 2^32 - 1]` have type `long` (signed 64-bit) on LP64.
         assert_eq!(
             ann("if ((uint32_t)x - 2147483648 < 64)"),
             "if ((uint32_t)x - 2147483648 < 64)"
@@ -1317,7 +1198,6 @@ mod tests {
         assert_eq!(annotate_c_lines(u32_dec_long), u32_dec_long);
     }
 
-    /// Ground truth for one compare, independent of the parser and solver.
     fn truth(width: u32, sub: bool, a: u64, op: Rel, b: u64, x: u64) -> bool {
         let mask = mask_of(width);
         let r = if sub {
@@ -1414,7 +1294,6 @@ mod tests {
                                         c.sol
                                     );
                                 }
-                                // The rendered text names the same set.
                                 let text = fmt_check(*c);
                                 assert!(text.ends_with(&format!("(u{width})")), "{text}");
                             }
@@ -1428,7 +1307,6 @@ mod tests {
 
     #[test]
     fn brute_force_small_widths_exhaustively_match_solver() {
-        // `solve` is width-generic: check every delta, op, and bound exhaustively at 8 bits.
         for delta in 0..=255u64 {
             for b in 0..=300u64 {
                 for op in [Rel::Lt, Rel::Le, Rel::Gt, Rel::Ge] {
@@ -1459,7 +1337,6 @@ mod tests {
         assert_eq!(w("if ((uint32_t)x - 1ULL < 64)"), Some(64));
         assert_eq!(w("if ((undefined8)(x - 1) < 64)"), Some(64));
         assert_eq!(w("if ((uint64_t)((uint32_t)(x - 1)) < 64)"), Some(32));
-        // A 32-bit result compared against a wider constant compares at full width.
         let c = checks("if ((uint32_t)(x - 0x41) < 0xffffffffffffffc0ULL)")[0];
         assert_eq!((c.width, c.sol), (32, Sol::Always));
     }
@@ -1490,8 +1367,6 @@ mod tests {
             ann("v = x - 0x80000000;"),
             "v = x - 0x80000000; /* u32=0x80000000 */"
         );
-        // Out of range: too small (even with leading zeros), binary minus before `*`/`/`/`%`,
-        // or not a 32-bit two's complement.
         for line in [
             "v = x - 0x41;",
             "v = x - 0x123456;",
@@ -1562,7 +1437,6 @@ mod tests {
         assert_eq!(lines[6], "    return 'é' + \"\\\"<\";");
         assert_eq!(annotate_c_lines("x = 1;"), "x = 1;");
         assert_eq!(annotate_c_lines(""), "");
-        // Arbitrary bytes never panic.
         for s in [
             "\u{1F600}<\u{1F600}-0x",
             "\"unterminated -0x61c88647",

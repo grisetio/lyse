@@ -1,6 +1,3 @@
-//! Shared fixtures: an in-process target that holds the canary in its
-//! "memory", canary-laden seeds, and leak scanning helpers (INV-RED-7).
-
 #![allow(dead_code)]
 
 use lyse_engine_libafl::corpus::DiskStore;
@@ -9,14 +6,12 @@ use lyse_engine_libafl::wire::{CampaignSpec, CrashKind, FuzzResponse, InputId, L
 use lyse_engine_libafl::{EngineError, Service};
 use lyse_proto::id::SliceSha256;
 
-/// A unique marker planted in every target-controlled channel.
 pub const CANARY: &str = "LYSECANARY7f3a9c";
 
 pub fn utf16le(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 
-/// Panics if the canary appears in `bytes` as UTF-8 or UTF-16LE.
 pub fn assert_no_canary(channel: &str, bytes: &[u8]) {
     for n in [CANARY.as_bytes().to_vec(), utf16le(CANARY)] {
         assert!(
@@ -52,9 +47,6 @@ pub fn spec(seeds: Vec<InputId>) -> CampaignSpec {
     }
 }
 
-/// A target whose memory holds the canary. It crashes (write fault at a
-/// fixed pc) when the input contains `!`, after "copying" the canary next to
-/// the input, so crash inputs and the target state both carry it.
 pub fn canary_target() -> impl Target {
     let memory = format!("secret {CANARY} in .rodata").into_bytes();
     FnTarget(move |input: &[u8], cov: &mut Coverage<'_>| {
@@ -92,7 +84,6 @@ pub fn failing_service(e: EngineError) -> Service {
     Service::new(slice(), Box::new(move |_spec| Err(e)), None)
 }
 
-/// Split a byte stream into decoded response frames.
 pub fn responses(mut bytes: &[u8]) -> Vec<FuzzResponse> {
     let mut out = Vec::new();
     while !bytes.is_empty() {

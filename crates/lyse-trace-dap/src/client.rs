@@ -1,11 +1,3 @@
-//! Bounded `lldb-dap` client and the scripted trace driver (§8.2 T4, NG-5).
-//!
-//! The adapter runs inside a Zone 3 guest next to the target, so every message is
-//! hostile. The client keeps only closed values: stop reasons, thread IDs, PCs,
-//! register values for names in the host register table, bounded memory bytes,
-//! and exit codes. Output text goes straight into [`OutputCapture`]. Function
-//! names, variable names, source paths, and failure messages are dropped.
-
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -26,18 +18,12 @@ use crate::dap::{
 };
 use crate::redacted::{CapturedBlob, DEFAULT_CAPTURE_CAP, OutputCapture, stream_for_category};
 
-/// Grace period for `terminate` and `disconnect` after the trace budget is spent.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
-/// Maximum queued `stopped` events not yet consumed.
 const MAX_QUEUED_STOPS: usize = 1024;
-/// Maximum responses received but not yet awaited.
 const MAX_PENDING_RESPONSES: usize = 64;
-/// Maximum launch arguments and environment entries.
 pub const MAX_LAUNCH_ARGS: usize = 32;
-/// Maximum length of one launch argument, environment value, or path.
 pub const MAX_LAUNCH_STR: usize = 1024;
 
-/// Byte stream to an `lldb-dap` instance with a settable read timeout.
 pub trait DapIo: Read + Write {
     fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()>;
 }
@@ -60,24 +46,16 @@ impl<T: DapIo + ?Sized> DapIo for Box<T> {
     }
 }
 
-/// Arguments of the DAP `launch` (or `attach`, when `attach_pid` is `Some`) request for `lldb-dap`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchConfig {
-    /// Absolute path of the target inside the guest (optional when `attach_pid` is `Some`).
     pub program: String,
-    /// When `Some(pid)`, send DAP `attach` with `pid` instead of `launch` (used for Android APK apps).
     pub attach_pid: Option<u32>,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub cwd: Option<String>,
     pub stop_on_entry: bool,
     pub disable_aslr: bool,
-    /// `lldb-dap` launch/attach timeout in seconds.
     pub timeout_secs: u32,
-    /// SHA-256 of the basename of the module to trace (for example a JNI `.so` that
-    /// an attached app loads later). When `Some`, only a `module` event whose `name`
-    /// or `path` basename hashes to this value sets the load address; `program` is
-    /// not used for module matching.
     pub module_basename_sha256: Option<Sha256>,
 }
 
@@ -96,7 +74,6 @@ impl LaunchConfig {
         }
     }
 
-    /// Create an attach configuration targeting a live guest PID (`pid > 0`).
     pub fn attach(pid: u32) -> Self {
         Self {
             program: String::new(),
@@ -111,13 +88,11 @@ impl LaunchConfig {
         }
     }
 
-    /// Match the traced module by the SHA-256 of its basename instead of by `program`.
     pub fn with_module_basename_sha256(mut self, h: Sha256) -> Self {
         self.module_basename_sha256 = Some(h);
         self
     }
 
-    /// Bound every field. Paths must be absolute; environment names are `[A-Z_][A-Z0-9_]*`.
     pub fn validate(&self) -> Result<(), DapError> {
         let ok_str = |s: &str| s.len() <= MAX_LAUNCH_STR && !s.contains('\0');
         match self.attach_pid {
@@ -204,7 +179,6 @@ impl LaunchConfig {
     }
 }
 
-/// Adapter capabilities the client uses.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Capabilities {
     pub configuration_done: bool,
@@ -215,21 +189,16 @@ pub struct Capabilities {
     pub stepping_granularity: bool,
 }
 
-/// Result of waiting for the next stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopOrEnd {
     Stopped {
         reason: TraceStopReason,
         thread_id: u64,
     },
-    /// The module selected by [`LaunchConfig::module_basename_sha256`] was just
-    /// loaded; [`DapClient::module_base`] is now `Some`. Reported once, in order with
-    /// `stopped` events, and only when the hash is set. The debuggee may be running.
     ModuleLoaded,
     Ended,
 }
 
-/// Map a DAP `stopped.reason` string to the closed enum.
 pub fn map_stop_reason(reason: &str) -> TraceStopReason {
     match reason {
         "entry" => TraceStopReason::Entry,
@@ -245,13 +214,11 @@ pub fn map_stop_reason(reason: &str) -> TraceStopReason {
     }
 }
 
-/// Bounded DAP client over one transport.
 pub struct DapClient<T: DapIo> {
     io: T,
     decoder: FrameDecoder,
     next_seq: i64,
     deadline: Instant,
-    /// `stopped` events and the one-time [`StopOrEnd::ModuleLoaded`], in arrival order.
     stops: VecDeque<StopOrEnd>,
     responses: Vec<(i64, bool, Option<Json>)>,
     capture: OutputCapture,
@@ -264,7 +231,6 @@ pub struct DapClient<T: DapIo> {
 }
 
 impl<T: DapIo> DapClient<T> {
-    /// New client. Every read fails with [`DapError::Timeout`] once `deadline` passes.
     pub fn new(io: T, deadline: Instant) -> Self {
         Self {
             io,
@@ -283,7 +249,6 @@ impl<T: DapIo> DapClient<T> {
         }
     }
 
-    /// Replace the per-stream output capture cap.
     pub fn with_capture_cap(mut self, cap: usize) -> Self {
         self.capture = OutputCapture::new(cap);
         self
@@ -301,12 +266,10 @@ impl<T: DapIo> DapClient<T> {
         self.terminated
     }
 
-    /// Load address of the launched program, from the adapter's `module` event.
     pub fn module_base(&self) -> Option<u64> {
         self.module_base
     }
 
-    /// Consume the client and return the captured output blobs.
     pub fn into_blobs(self) -> Vec<CapturedBlob> {
         self.capture.finish()
     }
@@ -325,7 +288,6 @@ impl<T: DapIo> DapClient<T> {
         Ok(seq)
     }
 
-    /// Read and process exactly one message, honoring the deadline.
     fn pump(&mut self) -> Result<(), DapError> {
         loop {
             if let Some(body) = self.decoder.next_frame()? {
@@ -336,12 +298,6 @@ impl<T: DapIo> DapClient<T> {
             if remaining.is_zero() {
                 return Err(DapError::Timeout);
             }
-            // On macOS, a UnixStream whose peer already closed rejects `setsockopt`
-            // with `EINVAL` (`InvalidInput`) even when final reply bytes (such as
-            // `disconnect`) remain buffered in the kernel socket queue. Because the
-            // peer is already closed, `read` will not block: it drains buffered
-            // bytes and then returns EOF (`0` -> `Disconnected`). Any other error
-            // fails closed as `Disconnected`.
             if let Err(e) = self
                 .io
                 .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
@@ -372,7 +328,6 @@ impl<T: DapIo> DapClient<T> {
             }
             DapMessage::Event { event, body } => self.handle_event(&event, body)?,
             DapMessage::Request { seq, command } => {
-                // Reverse requests (`runInTerminal`, `startDebugging`) are always refused.
                 let reply = Json::obj([
                     ("seq", Json::int(self.next_seq)),
                     ("type", Json::str("response")),
@@ -434,12 +389,10 @@ impl<T: DapIo> DapClient<T> {
                         .and_then(Json::as_str)
                         .and_then(parse_u64_text);
                     if self.module_base.is_some() && self.module_basename_sha256.is_some() {
-                        // Queued in arrival order, at most once, so the stop bound still holds.
                         self.stops.push_back(StopOrEnd::ModuleLoaded);
                     }
                 }
             }
-            // `process`, `thread`, `breakpoint`, `capabilities`, `progress*`, and others.
             _ => {}
         }
         Ok(())
@@ -453,7 +406,6 @@ impl<T: DapIo> DapClient<T> {
             {
                 return true;
             }
-            // No fallback to `program` or to any other module.
             return m.get("path").and_then(Json::as_str).is_some_and(|path| {
                 let base = path.rsplit('/').next().unwrap_or(path);
                 Sha256::digest(base.as_bytes()) == want
@@ -482,13 +434,11 @@ impl<T: DapIo> DapClient<T> {
         }
     }
 
-    /// Send one request and wait for its response body.
     pub fn request(&mut self, cmd: DapCommand, args: Json) -> Result<Option<Json>, DapError> {
         let seq = self.send(cmd, args)?;
         self.await_response(seq, cmd)
     }
 
-    /// `initialize`: announce a minimal client and read the capabilities.
     pub fn initialize(&mut self) -> Result<Capabilities, DapError> {
         let body = self.request(
             DapCommand::Initialize,
@@ -521,9 +471,6 @@ impl<T: DapIo> DapClient<T> {
         })
     }
 
-    /// Send `launch` (or `attach` when `cfg.attach_pid` is `Some`) and wait for the
-    /// `initialized` event. Returns the request sequence number; `lldb-dap` answers it
-    /// only after `configurationDone`.
     pub fn launch(&mut self, cfg: &LaunchConfig) -> Result<i64, DapError> {
         cfg.validate()?;
         self.program = (!cfg.program.is_empty()).then(|| cfg.program.clone());
@@ -534,24 +481,19 @@ impl<T: DapIo> DapClient<T> {
         };
         let seq = self.send(cmd, args)?;
         while !self.initialized {
-            if let Some(i) = self.responses.iter().position(|(s, _, _)| *s == seq) {
-                // Older adapters answer `launch`/`attach` before `initialized`. A failure ends here.
-                if !self.responses[i].1 {
-                    return Err(DapError::RequestFailed(cmd));
-                }
+            if let Some((_, false, _)) = self.responses.iter().find(|(s, _, _)| *s == seq) {
+                return Err(DapError::RequestFailed(cmd));
             }
             self.pump()?;
         }
         Ok(seq)
     }
 
-    /// Wait for the response to an earlier `launch`.
     pub fn await_launch(&mut self, launch_seq: i64) -> Result<(), DapError> {
         self.await_response(launch_seq, DapCommand::Launch)
             .map(|_| ())
     }
 
-    /// Wait for the response to an earlier `attach`.
     pub fn await_attach(&mut self, attach_seq: i64) -> Result<(), DapError> {
         self.await_response(attach_seq, DapCommand::Attach)
             .map(|_| ())
@@ -576,7 +518,6 @@ impl<T: DapIo> DapClient<T> {
             .collect())
     }
 
-    /// `setInstructionBreakpoints` at runtime addresses. Returns per-breakpoint `verified`.
     pub fn set_instruction_breakpoints(&mut self, addrs: &[u64]) -> Result<Vec<bool>, DapError> {
         if addrs.len() > lyse_proto::wire::MAX_TRACE_BREAKPOINTS {
             return Err(DapError::InvalidArgument);
@@ -592,7 +533,6 @@ impl<T: DapIo> DapClient<T> {
         Self::verified_flags(body, DapCommand::SetInstructionBreakpoints, addrs.len())
     }
 
-    /// `setFunctionBreakpoints` by C identifier (`[A-Za-z_][A-Za-z0-9_]{0,127}`).
     pub fn set_function_breakpoints(&mut self, names: &[&str]) -> Result<Vec<bool>, DapError> {
         if names.len() > lyse_proto::wire::MAX_TRACE_BREAKPOINTS {
             return Err(DapError::InvalidArgument);
@@ -624,8 +564,6 @@ impl<T: DapIo> DapClient<T> {
             .map(|_| ())
     }
 
-    /// Wait for the next `stopped` event, for the hash-selected module to load
-    /// ([`StopOrEnd::ModuleLoaded`]), or for the debuggee to end.
     pub fn next_stop(&mut self) -> Result<StopOrEnd, DapError> {
         loop {
             if let Some(next) = self.stops.pop_front() {
@@ -646,7 +584,6 @@ impl<T: DapIo> DapClient<T> {
         .map(|_| ())
     }
 
-    /// Step over one instruction (`next` with instruction granularity).
     pub fn next(&mut self, thread_id: u64) -> Result<(), DapError> {
         self.request(
             DapCommand::Next,
@@ -658,7 +595,6 @@ impl<T: DapIo> DapClient<T> {
         .map(|_| ())
     }
 
-    /// Step into one instruction (`stepIn` with instruction granularity).
     pub fn step_in(&mut self, thread_id: u64) -> Result<(), DapError> {
         self.request(
             DapCommand::StepIn,
@@ -670,7 +606,6 @@ impl<T: DapIo> DapClient<T> {
         .map(|_| ())
     }
 
-    /// Frame PCs, innermost first, and the innermost frame ID. Frame names are dropped.
     pub fn stack_pcs(
         &mut self,
         thread_id: u64,
@@ -723,8 +658,6 @@ impl<T: DapIo> DapClient<T> {
         }
     }
 
-    /// Register values of `frame_id` whose names are in the host register table.
-    /// Descends into the first "General Purpose Registers" set when the adapter groups them.
     pub fn registers(&mut self, frame_id: i64, max: usize) -> Result<Vec<TraceRegister>, DapError> {
         let max = max.min(MAX_TRACE_REGS_PER_STOP);
         let body = self.request(
@@ -778,7 +711,6 @@ impl<T: DapIo> DapClient<T> {
         Ok(out)
     }
 
-    /// `readMemory` of at most [`MAX_TRACE_MEM_PROBE_LEN`] bytes. Unreadable bytes are omitted.
     pub fn read_memory(&mut self, addr: u64, len: u16) -> Result<Vec<u8>, DapError> {
         if len == 0 || len > MAX_TRACE_MEM_PROBE_LEN {
             return Err(DapError::InvalidArgument);
@@ -817,7 +749,6 @@ impl<T: DapIo> DapClient<T> {
         .map(|_| ())
     }
 
-    /// Best-effort `terminate` and `disconnect` within [`SHUTDOWN_GRACE`].
     pub fn shutdown(&mut self, caps: Option<Capabilities>) {
         self.deadline = Instant::now() + SHUTDOWN_GRACE;
         if !self.terminated && caps.is_some_and(|c| c.terminate) {
@@ -827,19 +758,16 @@ impl<T: DapIo> DapClient<T> {
     }
 }
 
-/// Result of one scripted trace.
 #[derive(Debug)]
 pub struct TraceOutcome {
     pub end: TraceEndReason,
     pub exit_code: Option<i32>,
     pub wall_ms: u32,
     pub stops: Vec<TraceStopEvent>,
-    /// Captured target output, for the content-addressed blob store only.
     pub blobs: Vec<CapturedBlob>,
 }
 
 impl TraceOutcome {
-    /// Closed summary for `backend` (INV-3-1 constants filled in) plus the blobs to store.
     pub fn into_summary(self, backend: TraceBackendKind) -> (TraceSummary, Vec<CapturedBlob>) {
         let mut s = TraceSummary::new(backend, self.end);
         s.exit_code = self.exit_code;
@@ -850,15 +778,6 @@ impl TraceOutcome {
     }
 }
 
-/// Run `script` against one adapter connection.
-///
-/// `image_base` is the workspace VA of the main image header. When it is `Some`, the
-/// client reads the program's load address from the adapter's `module` event and
-/// translates breakpoints, memory probes, and reported PCs by the slide. When it is
-/// `None`, the image is treated as not relocated.
-///
-/// Returns `Err` only for an invalid script or launch configuration. Adapter failures,
-/// timeouts, and disconnects end the trace with a [`TraceEndReason`].
 pub fn run_trace<T: DapIo>(
     io: T,
     script: &TraceScript,
@@ -869,16 +788,6 @@ pub fn run_trace<T: DapIo>(
     run_trace_with_hook(io, script, launch, image_base, capture_cap, || Ok(()))
 }
 
-/// [`run_trace`] with a hook that runs once, right after the first successful `continue`
-/// resumes the debuggee (skipped if the trace ends before any `continue`, for example
-/// `max_stops == 1` with `stop_on_entry`).
-///
-/// By then the initial breakpoints are placed (unless deferred until the module selected
-/// by [`LaunchConfig::module_basename_sha256`] loads) and the target's in-process threads
-/// are running. Use the hook to release a target waiting for a debugger (for example a
-/// JDWP-suspended Android app). An `Err` from the hook ends the trace with
-/// [`TraceEndReason::AdapterError`] (or the reason its error maps to) after a normal
-/// adapter shutdown.
 pub fn run_trace_with_hook<T, F>(
     io: T,
     script: &TraceScript,
@@ -925,10 +834,6 @@ where
     })
 }
 
-/// Rebase the script breakpoints by the current slide and send them.
-///
-/// The slide is taken from `(image_base, module_base)` when both are known; otherwise
-/// the breakpoints go out unrebased (slide 0), as for a non-relocated image.
 fn place_breakpoints<T: DapIo>(
     c: &mut DapClient<T>,
     script: &TraceScript,
@@ -962,7 +867,6 @@ fn drive<T: DapIo, F: FnOnce() -> Result<(), DapError>>(
 ) -> Result<TraceEndReason, DapError> {
     let caps = c.initialize()?;
     *caps_out = Some(caps);
-    // Always stop on entry so breakpoints are placed after the image is mapped.
     let mut cfg = launch.clone();
     cfg.stop_on_entry = true;
     let launch_seq = c.launch(&cfg)?;
@@ -975,12 +879,6 @@ fn drive<T: DapIo, F: FnOnce() -> Result<(), DapError>>(
         c.await_launch(launch_seq)?;
     }
 
-    // A dynamically loaded module (an Android JNI `.so` or an embedded iOS framework)
-    // may be mapped only after the first stop. Breakpoints rebased by an unknown slide
-    // would land on unrelated code, so they wait for `ModuleLoaded` instead (note:
-    // because `lldb-dap` resumes internally before emitting `module`, very early
-    // `JNI_OnLoad` / constructor instructions before the client round-trip may be
-    // missed unless `stop-on-sharedlibrary-events` is enabled in a future iteration).
     let defer_bps_for_module = cfg.module_basename_sha256.is_some() && image_base.is_some();
     let mut on_attached = Some(on_attached);
     let mut first = true;
@@ -998,7 +896,6 @@ fn drive<T: DapIo, F: FnOnce() -> Result<(), DapError>>(
                 });
             }
             StopOrEnd::ModuleLoaded => {
-                // Before the first stop, that stop places them with the known slide.
                 if !first && !bps_placed {
                     place_breakpoints(c, script, image_base, &mut slide, &mut va_known)?;
                     bps_placed = true;
@@ -1015,8 +912,6 @@ fn drive<T: DapIo, F: FnOnce() -> Result<(), DapError>>(
             }
             if !script.stop_on_entry {
                 c.continue_(thread_id)?;
-                // S23: Run post-attach release hook (JDWP Resume) ONLY after the first
-                // `continue_` resumes the target's in-process threads.
                 if let Some(hook) = on_attached.take() {
                     hook()?;
                 }
@@ -1067,7 +962,6 @@ fn drive<T: DapIo, F: FnOnce() -> Result<(), DapError>>(
             return Ok(TraceEndReason::MaxStops);
         }
         c.continue_(thread_id)?;
-        // S23: Release JDWP wait once the first `continue_` has resumed the process.
         if let Some(hook) = on_attached.take() {
             hook()?;
         }
@@ -1120,7 +1014,6 @@ mod tests {
 
         assert_eq!(out.end, TraceEndReason::Exited);
         assert_eq!(out.exit_code, Some(7));
-        // entry + two breakpoints, in hit order (the mock hits ascending runtime addresses).
         let reasons: Vec<_> = out.stops.iter().map(|s| s.reason).collect();
         assert_eq!(
             reasons,
@@ -1138,7 +1031,6 @@ mod tests {
         assert_eq!(out.stops[1].va, Some(0x1040));
         assert_eq!(out.stops[2].va, Some(0x1100));
         assert_eq!(out.stops[1].frames, vec![0x5555_1040, 0x5555_0f00]);
-        // Register snapshots on the first two stops only, unknown names dropped.
         assert!(!out.stops[0].regs.is_empty());
         assert!(!out.stops[1].regs.is_empty());
         assert!(out.stops[2].regs.is_empty());
@@ -1153,11 +1045,9 @@ mod tests {
                 .iter()
                 .all(|r| lyse_proto::token::register_name(r.reg).is_some())
         );
-        // Memory probes translated by the slide and returned as bytes.
         assert_eq!(report.memory_reads[0], (0x5555_4000, 8));
         assert_eq!(out.stops[0].mem[0].va, 0x4000);
         assert_eq!(out.stops[0].mem[0].bytes, vec![0xa5; 8]);
-        // Reverse request refused, launch forced stopOnEntry, clean disconnect.
         assert_eq!(report.reverse_request_refused, Some(true));
         assert_eq!(report.stop_on_entry, Some(true));
         assert!(report.disconnected);
@@ -1172,7 +1062,6 @@ mod tests {
         assert_eq!(stdout.bytes_for_blob_store(), expected.as_bytes());
         assert_eq!(stdout.sha256(), Sha256::digest(expected.as_bytes()));
 
-        // Zero raw leakage: the closed summary, its wire frame, and every Debug view are canary-free.
         let frame = summary.encode_frame().unwrap();
         assert_eq!(
             TraceSummary::decode_frame(&frame, MAX_FRAME_LEN).unwrap(),
@@ -1317,7 +1206,6 @@ mod tests {
         assert!(l.validate().is_err());
     }
 
-    /// Adapter end of a socket pair, driven step by step by a test thread.
     struct Peer {
         io: UnixStream,
         dec: crate::dap::FrameDecoder,
@@ -1326,7 +1214,6 @@ mod tests {
     }
 
     impl Peer {
-        /// Next request; terminate and disconnect are answered here and logged.
         fn recv(&mut self) -> Option<Json> {
             let mut buf = [0u8; 8192];
             loop {
@@ -1420,8 +1307,6 @@ mod tests {
             self.respond(req, true, Some(Json::obj([("stackFrames", frames)])));
         }
 
-        /// `initialize`, then an `attach` that fails unless `stopOnEntry` is `true` and
-        /// `program` is absent, then `configurationDone` and the attach stop.
         fn attach_handshake(&mut self, before_entry: impl FnOnce(&mut Self)) -> bool {
             let init = self.expect("initialize");
             self.respond(
@@ -1465,7 +1350,6 @@ mod tests {
         };
         let h = thread::spawn(move || {
             f(&mut peer);
-            // Drain until the client disconnects.
             while let Some(req) = peer.recv() {
                 peer.respond(&req, true, None);
                 if req.get("command").and_then(Json::as_str) == Some("disconnect") {
@@ -1516,7 +1400,6 @@ mod tests {
             p.stack(&st, 0x1000);
         });
         let mut launch = LaunchConfig::attach(4242);
-        // The trace forces `stopOnEntry: true` whatever the caller asked for.
         launch.stop_on_entry = false;
         let mut s = so_script();
         s.breakpoints.clear();
@@ -1538,18 +1421,14 @@ mod tests {
         let (io, log, h) = spawn_peer(|p| {
             assert!(
                 p.attach_handshake(|p| {
-                    // Decoy already mapped at attach: its directory is named like the
-                    // target but its basename is not.
                     p.module("libother.so", "/data/libtarget.so/libother.so", 0x6000_0000);
                 }),
                 "attach rejected"
             );
-            // Entry stop is recorded; no breakpoints may be sent before it.
             let st = p.expect("stackTrace");
             p.stack(&st, 0x7fff_0000);
             let cont = p.expect("continue");
             p.respond(&cont, true, None);
-            // The app runs and loads a decoy, then the target `.so`.
             p.module(
                 "libdecoy.so",
                 "/data/app/~~xyz/lib/arm64/libdecoy.so",
@@ -1725,7 +1604,6 @@ mod tests {
         let launch =
             LaunchConfig::attach(4242).with_module_basename_sha256(Sha256::digest(b"libtarget.so"));
         let out = run_trace_with_hook(io, &s, &launch, Some(SO_IMAGE_BASE), 1024, move || {
-            // S23: Mock JDWP peer only answers once DAP `continue` has resumed ART threads.
             if !resumed_hook.load(Ordering::SeqCst) {
                 return Err(DapError::Timeout);
             }
@@ -1762,7 +1640,6 @@ mod tests {
             let done = p.expect("configurationDone");
             p.respond(&done, true, None);
             p.respond(&launch_req, true, None);
-            // Only main app binary is loaded at entry; embedded framework `Kit` loads later.
             p.module(
                 "Demo",
                 "/var/containers/Bundle/Application/UUID/Demo.app/Demo",
@@ -1837,9 +1714,7 @@ mod tests {
         assert!(c.is_main_module(&m("x", Some("libtarget.so"))));
         assert!(!c.is_main_module(&m("libother.so", Some("/libtarget.so/libother.so"))));
         assert!(!c.is_main_module(&m("libtarget.so.1", None)));
-        // No fallback to `program`, even when the path is identical.
         assert!(!c.is_main_module(&m("other", Some("/data/app/~~xyz/lib/arm64/libtarget.so/"))));
-        // Without a hash, the `program` path match is unchanged.
         c.module_basename_sha256 = None;
         assert!(c.is_main_module(&m(
             "anything",

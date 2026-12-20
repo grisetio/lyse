@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Verification attestations, verdict semantics, policy validation, seed derivation,
-//! and stingy failure feedback (§5.8, §7.1–§7.5, INV-ATT-1..5).
-
 use core::fmt;
 use core::str::FromStr;
 
@@ -10,32 +7,23 @@ use crate::exit_code::ExitCode;
 use crate::hash::{HmacSha256, Sha256Hasher, hex_encode};
 use crate::id::{BinarySha256, FnContentHash, FnHashAlg, Sha256, SliceId};
 
-/// Domain prefix prepended to canonical attestation payload bytes before Ed25519 signing (§7.1).
 pub const ATTESTATION_DOMAIN: &[u8] = b"lyse-attest-v1";
 
-/// Domain prefix used for seed derivation and seed commitment (§7.1).
 pub const SEED_DOMAIN: &[u8] = b"lyse-seed-v1";
 
-/// Current attestation payload schema version.
 pub const ATTESTATION_SCHEMA_VERSION: u32 = 1;
 
-/// Default minimum target basic-block coverage for `equiv` `pass`: 0.90 (9000 basis points, §7.3).
 pub const DEFAULT_MIN_BLOCK_COVERAGE_BPS: u32 = 9000;
 pub const DEFAULT_MIN_BLOCK_COVERAGE: f64 = 0.90;
 
-/// Default minimum generated input corpus size for `equiv` `pass` (§7.3).
 pub const DEFAULT_MIN_CORPUS_CASES: u32 = 1024;
 
-/// Maximum length of a diverging input reported in [`FailFeedback`].
 pub const MAX_FAIL_INPUT_BYTES: usize = 4096;
 
-/// Maximum number of evidence zones in one attestation.
 pub const MAX_EVIDENCE_ZONES: usize = 8;
 
-/// Maximum number of assumptions in one attestation.
 pub const MAX_ASSUMPTIONS: usize = 32;
 
-/// Errors when encoding, decoding, or validating an attestation payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttestError {
     InvalidDomainPrefix,
@@ -81,7 +69,6 @@ impl fmt::Display for AttestError {
 
 impl std::error::Error for AttestError {}
 
-/// Host/guest isolation tier (§5.8).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IsolationTier {
@@ -128,7 +115,6 @@ impl FromStr for IsolationTier {
     }
 }
 
-/// Evidence zone contributing to an attestation (§5.2, §7.1). Wave 1 uses `Zone2B` only.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvidenceZone {
@@ -154,7 +140,6 @@ impl EvidenceZone {
     }
 }
 
-/// Verification check mode (§3.1, §7.3, §7.4).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CheckMode {
@@ -201,7 +186,6 @@ impl FromStr for CheckMode {
     }
 }
 
-/// Typed reason explaining an `Inconclusive` verdict (§7.2).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InconclusiveReason {
@@ -211,9 +195,7 @@ pub enum InconclusiveReason {
     BudgetExhausted = 4,
     UnstubbedCall = 5,
     FnHashMismatch = 6,
-    /// The candidate implementation failed to compile in Zone 2B; no case ran.
     CompileError = 7,
-    /// The compiled candidate could not be relocated or linked against its stubs; no case ran.
     RelocError = 8,
 }
 
@@ -285,7 +267,6 @@ impl FromStr for InconclusiveReason {
     }
 }
 
-/// Typed verification verdict (§7.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Verdict {
     Pass,
@@ -311,7 +292,6 @@ impl Verdict {
         }
     }
 
-    /// Map verdict to its CLI `--wait` exit code (§3.8).
     pub const fn exit_code(self) -> ExitCode {
         match self {
             Self::Pass => ExitCode::Success,
@@ -333,7 +313,6 @@ impl fmt::Display for Verdict {
     }
 }
 
-/// Observable class compared by `check --mode equiv` (§7.3, INV-ATT-5).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ObservableKind {
@@ -385,7 +364,6 @@ impl fmt::Display for ObservableKind {
     }
 }
 
-/// Typed assumption code recorded in an attestation (§7.1, §7.3).
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AssumptionCode {
@@ -447,7 +425,6 @@ impl fmt::Display for AssumptionCode {
     }
 }
 
-/// Closed target triple identifier for Zone 2B candidate compilation (INV-2B-5, §7.1).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TargetTriple {
@@ -488,7 +465,6 @@ impl TargetTriple {
     }
 }
 
-/// C ABI data model (INV-2B-5, §7.1).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataModel {
@@ -520,14 +496,12 @@ impl DataModel {
     }
 }
 
-/// Structured `target_arch_abi` field (§7.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TargetArchAbi {
     pub triple: TargetTriple,
     pub data_model: DataModel,
 }
 
-/// Target basic-block coverage recorded in an attestation (§7.1, §7.3, §7.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockCoverage {
     pub hit_blocks: u32,
@@ -539,7 +513,6 @@ impl BlockCoverage {
         self.hit_blocks <= self.total_blocks
     }
 
-    /// True iff `total_blocks > 0` and `hit_blocks / total_blocks >= min_bps / 10_000`.
     pub const fn meets_threshold_bps(self, min_bps: u32) -> bool {
         if self.total_blocks == 0 || self.hit_blocks > self.total_blocks {
             return false;
@@ -548,53 +521,31 @@ impl BlockCoverage {
     }
 }
 
-/// Complete 20-field attestation payload in exact §7.1 order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttestationPayload {
-    // 1
     pub schema_version: u32,
-    // 2
     pub key_id: [u8; 16],
-    // 3
     pub nonce: [u8; 32],
-    // 4
     pub binary_sha256: BinarySha256,
-    // 5
     pub slice_id: SliceId,
-    // 6
     pub entry_va: u64,
-    // 7
     pub fn_content_hash: FnContentHash,
-    // 8
     pub claim_hash: Sha256,
-    // 9
     pub verifier_image_hash: Sha256,
-    // 10
     pub sleigh_spec_hash: Sha256,
-    // 11
     pub check_spec_hash: Sha256,
-    // 12
     pub stub_spec_hash: Sha256,
-    // 13
     pub input_domain_hash: Sha256,
-    // 14
     pub seed_commitment: Sha256,
-    // 15
     pub target_arch_abi: TargetArchAbi,
-    // 16
     pub isolation_tier: IsolationTier,
-    // 17
     pub evidence_zones: Vec<EvidenceZone>,
-    // 18
     pub coverage: BlockCoverage,
-    // 19
     pub assumptions: Vec<AssumptionCode>,
-    // 20
     pub verdict: Verdict,
 }
 
 impl AttestationPayload {
-    /// Validate canonical invariants of the payload fields.
     pub fn validate(&self) -> Result<(), AttestError> {
         if self.schema_version != ATTESTATION_SCHEMA_VERSION {
             return Err(AttestError::UnsupportedSchemaVersion(self.schema_version));
@@ -624,61 +575,39 @@ impl AttestationPayload {
         Ok(())
     }
 
-    /// Produce the canonical bytes signed by Ed25519:
-    /// `b"lyse-attest-v1"` followed by length-prefixed binary encoding of all 20 fields in §7.1 order.
     pub fn encode_signing_bytes(&self) -> Result<Vec<u8>, AttestError> {
         self.validate()?;
         let mut body = Vec::with_capacity(512);
 
-        // 1. schema_version
         body.extend_from_slice(&self.schema_version.to_le_bytes());
-        // 2. key_id
         body.extend_from_slice(&self.key_id);
-        // 3. nonce
         body.extend_from_slice(&self.nonce);
-        // 4. binary_sha256
         body.extend_from_slice(self.binary_sha256.as_bytes());
-        // 5. slice_id (length-prefixed canonical ASCII)
         let slice_str = self.slice_id.to_string();
         put_len_bytes(&mut body, slice_str.as_bytes())?;
-        // 6. entry_va
         body.extend_from_slice(&self.entry_va.to_le_bytes());
-        // 7. fn_content_hash
         body.push(self.fn_content_hash.alg as u8);
         body.extend_from_slice(self.fn_content_hash.hash.as_bytes());
-        // 8. claim_hash
         body.extend_from_slice(self.claim_hash.as_bytes());
-        // 9. verifier_image_hash
         body.extend_from_slice(self.verifier_image_hash.as_bytes());
-        // 10. sleigh_spec_hash
         body.extend_from_slice(self.sleigh_spec_hash.as_bytes());
-        // 11. check_spec_hash
         body.extend_from_slice(self.check_spec_hash.as_bytes());
-        // 12. stub_spec_hash
         body.extend_from_slice(self.stub_spec_hash.as_bytes());
-        // 13. input_domain_hash
         body.extend_from_slice(self.input_domain_hash.as_bytes());
-        // 14. seed_commitment
         body.extend_from_slice(self.seed_commitment.as_bytes());
-        // 15. target_arch_abi
         body.push(self.target_arch_abi.triple.as_u8());
         body.push(self.target_arch_abi.data_model.as_u8());
-        // 16. isolation_tier
         body.push(self.isolation_tier.as_u8());
-        // 17. evidence_zones (u32 count + items)
         body.extend_from_slice(&(self.evidence_zones.len() as u32).to_le_bytes());
         for &z in &self.evidence_zones {
             body.push(z.as_u8());
         }
-        // 18. coverage
         body.extend_from_slice(&self.coverage.hit_blocks.to_le_bytes());
         body.extend_from_slice(&self.coverage.total_blocks.to_le_bytes());
-        // 19. assumptions (u32 count + sorted u16 codes)
         body.extend_from_slice(&(self.assumptions.len() as u32).to_le_bytes());
         for &a in &self.assumptions {
             body.extend_from_slice(&a.as_u16().to_le_bytes());
         }
-        // 20. verdict
         match self.verdict {
             Verdict::Pass => body.push(1),
             Verdict::Fail => body.push(2),
@@ -697,7 +626,6 @@ impl AttestationPayload {
         Ok(out)
     }
 
-    /// Decode and validate canonical signing bytes (`b"lyse-attest-v1" || len || payload`).
     pub fn decode_signing_bytes(bytes: &[u8]) -> Result<Self, AttestError> {
         let rest = bytes
             .strip_prefix(ATTESTATION_DOMAIN)
@@ -716,31 +644,23 @@ impl AttestationPayload {
 
         let mut r = SliceReader(body);
 
-        // 1. schema_version
         let schema_version = r.u32()?;
         if schema_version != ATTESTATION_SCHEMA_VERSION {
             return Err(AttestError::UnsupportedSchemaVersion(schema_version));
         }
-        // 2. key_id
         let key_id = r.fixed::<16>()?;
-        // 3. nonce
         let nonce = r.fixed::<32>()?;
-        // 4. binary_sha256
         let binary_sha256 = BinarySha256::from_bytes(r.fixed::<32>()?);
-        // 5. slice_id
         let slice_bytes = r.len_bytes(64)?;
         let slice_str =
             core::str::from_utf8(slice_bytes).map_err(|_| AttestError::InvalidSliceId)?;
         let slice_id = slice_str
             .parse::<SliceId>()
             .map_err(|_| AttestError::InvalidSliceId)?;
-        // 6. entry_va
         let entry_va = r.u64()?;
-        // 7. fn_content_hash
         let alg = FnHashAlg::from_u8(r.u8()?).ok_or(AttestError::InvalidEnum)?;
         let hash = Sha256::from_bytes(r.fixed::<32>()?);
         let fn_content_hash = FnContentHash { alg, hash };
-        // 8..14 hashes
         let claim_hash = Sha256::from_bytes(r.fixed::<32>()?);
         let verifier_image_hash = Sha256::from_bytes(r.fixed::<32>()?);
         let sleigh_spec_hash = Sha256::from_bytes(r.fixed::<32>()?);
@@ -748,13 +668,10 @@ impl AttestationPayload {
         let stub_spec_hash = Sha256::from_bytes(r.fixed::<32>()?);
         let input_domain_hash = Sha256::from_bytes(r.fixed::<32>()?);
         let seed_commitment = Sha256::from_bytes(r.fixed::<32>()?);
-        // 15. target_arch_abi
         let triple = TargetTriple::from_u8(r.u8()?).ok_or(AttestError::InvalidEnum)?;
         let data_model = DataModel::from_u8(r.u8()?).ok_or(AttestError::InvalidEnum)?;
         let target_arch_abi = TargetArchAbi { triple, data_model };
-        // 16. isolation_tier
         let isolation_tier = IsolationTier::from_u8(r.u8()?).ok_or(AttestError::InvalidEnum)?;
-        // 17. evidence_zones
         let zone_count = r.u32()? as usize;
         if zone_count > MAX_EVIDENCE_ZONES {
             return Err(AttestError::SizeLimitExceeded);
@@ -764,12 +681,10 @@ impl AttestationPayload {
             let z = EvidenceZone::from_u8(r.u8()?).ok_or(AttestError::InvalidEnum)?;
             evidence_zones.push(z);
         }
-        // 18. coverage
         let coverage = BlockCoverage {
             hit_blocks: r.u32()?,
             total_blocks: r.u32()?,
         };
-        // 19. assumptions
         let assump_count = r.u32()? as usize;
         if assump_count > MAX_ASSUMPTIONS {
             return Err(AttestError::SizeLimitExceeded);
@@ -779,7 +694,6 @@ impl AttestationPayload {
             let a = AssumptionCode::from_u16(r.u16()?).ok_or(AttestError::InvalidEnum)?;
             assumptions.push(a);
         }
-        // 20. verdict
         let verdict = match r.u8()? {
             1 => Verdict::Pass,
             2 => Verdict::Fail,
@@ -879,11 +793,6 @@ impl<'a> SliceReader<'a> {
     }
 }
 
-/// Stingy failure feedback (INV-ATT-5).
-///
-/// Carries ONLY the first diverging input bytes (formatted as hex for display),
-/// the diverging [`ObservableKind`], and the target-side PC. Never carries
-/// expected outputs, target observables, or the verification seed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailFeedback {
     pub diverging_input: Vec<u8>,
@@ -904,12 +813,9 @@ impl FailFeedback {
     }
 }
 
-/// Host policy constants governing `check --mode equiv` pass conditions (§7.3, INV-ATT-3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EquivPolicy {
-    /// Minimum basic-block coverage in basis points (default `9000` = `0.90`).
     pub min_block_coverage_bps: u32,
-    /// Minimum number of generated corpus cases executed (default `1024`).
     pub min_corpus_cases: u32,
 }
 
@@ -922,7 +828,6 @@ impl Default for EquivPolicy {
     }
 }
 
-/// Typed numeric measurements reported by Zone 2B `w-verify` for INV-ATT-3 validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EquivMetrics {
     pub cases_run: u32,
@@ -935,16 +840,6 @@ pub struct EquivMetrics {
     pub has_divergence: bool,
 }
 
-/// Recompute the final `equiv` verdict strictly from typed measurements (INV-ATT-3, §7.3).
-///
-/// Even if a compromised or buggy worker claims `Verdict::Pass`, `lyse-trustd`
-/// downgrades it to `Inconclusive(...)` whenever coverage is below policy,
-/// unsupported/FP/SIMD instructions were executed, or any other condition fails.
-///
-/// `Inconclusive(CompileError | RelocError)` is kept as reported: those runs execute
-/// zero cases by construction, so the coverage check below would otherwise mask the
-/// real cause as `LowCoverage`. Both are already non-passing, so keeping them never
-/// elevates a verdict.
 pub fn validate_equiv_verdict(
     claimed: Verdict,
     metrics: &EquivMetrics,
@@ -987,8 +882,6 @@ pub fn validate_equiv_verdict(
     claimed
 }
 
-/// Derive the per-check `proptest` seed (§7.1):
-/// `HMAC-SHA256(host_secret, "lyse-seed-v1" || nonce || claim_hash || check_spec_hash || input_domain_hash)`.
 pub fn derive_check_seed(
     host_secret: &[u8],
     nonce: &[u8; 32],
@@ -1005,7 +898,6 @@ pub fn derive_check_seed(
     mac.finalize()
 }
 
-/// Compute `seed_commitment = SHA-256("lyse-seed-v1" || seed)` (§7.1).
 pub fn compute_seed_commitment(seed: &[u8; 32]) -> Sha256 {
     let mut h = Sha256Hasher::new();
     h.update(SEED_DOMAIN);
@@ -1013,7 +905,6 @@ pub fn compute_seed_commitment(seed: &[u8; 32]) -> Sha256 {
     Sha256(h.finalize())
 }
 
-/// Compute canonical `check_spec_hash` over check mode, observables, and policy constants (§7.1).
 pub fn compute_check_spec_hash(
     mode: CheckMode,
     policy: &EquivPolicy,
@@ -1095,7 +986,6 @@ mod tests {
         let decoded = AttestationPayload::decode_signing_bytes(&encoded).unwrap();
         assert_eq!(decoded, payload);
 
-        // Reject truncation, trailing byte, and corrupted domain
         assert_eq!(
             AttestationPayload::decode_signing_bytes(&encoded[..encoded.len() - 1]),
             Err(AttestError::UnexpectedEof)
@@ -1120,109 +1010,91 @@ mod tests {
         let base_bytes = base.encode_signing_bytes().unwrap();
 
         let mutations: Vec<AttestationPayload> = vec![
-            // field 2: key_id
             {
                 let mut p = base.clone();
                 p.key_id[0] ^= 1;
                 p
             },
-            // field 3: nonce
             {
                 let mut p = base.clone();
                 p.nonce[31] ^= 1;
                 p
             },
-            // field 4: binary_sha256
             {
                 let mut p = base.clone();
                 p.binary_sha256 = BinarySha256::digest(b"other");
                 p
             },
-            // field 5: slice_id
             {
                 let mut p = base.clone();
                 p.slice_id = SliceId::Thin;
                 p
             },
-            // field 6: entry_va
             {
                 let mut p = base.clone();
                 p.entry_va += 4;
                 p
             },
-            // field 7: fn_content_hash
             {
                 let mut p = base.clone();
                 p.fn_content_hash.alg = FnHashAlg::RangeV1;
                 p
             },
-            // field 8: claim_hash
             {
                 let mut p = base.clone();
                 p.claim_hash = Sha256::digest(b"claim2");
                 p
             },
-            // field 9: verifier_image_hash
             {
                 let mut p = base.clone();
                 p.verifier_image_hash = Sha256::digest(b"vimg2");
                 p
             },
-            // field 10: sleigh_spec_hash
             {
                 let mut p = base.clone();
                 p.sleigh_spec_hash = Sha256::digest(b"sleigh2");
                 p
             },
-            // field 11: check_spec_hash
             {
                 let mut p = base.clone();
                 p.check_spec_hash = Sha256::digest(b"cs2");
                 p
             },
-            // field 12: stub_spec_hash
             {
                 let mut p = base.clone();
                 p.stub_spec_hash = Sha256::digest(b"ss2");
                 p
             },
-            // field 13: input_domain_hash
             {
                 let mut p = base.clone();
                 p.input_domain_hash = Sha256::digest(b"id2");
                 p
             },
-            // field 14: seed_commitment
             {
                 let mut p = base.clone();
                 p.seed_commitment = Sha256::digest(b"sc2");
                 p
             },
-            // field 15: target_arch_abi
             {
                 let mut p = base.clone();
                 p.target_arch_abi.data_model = DataModel::Llp64;
                 p
             },
-            // field 16: isolation_tier
             {
                 let mut p = base.clone();
                 p.isolation_tier = IsolationTier::ProcessJailedDegraded;
                 p
             },
-            // field 18: coverage
             {
                 let mut p = base.clone();
                 p.coverage.hit_blocks = 18;
                 p
             },
-            // field 19: assumptions
             {
                 let mut p = base.clone();
                 p.assumptions.push(AssumptionCode::SingleThreaded);
                 p
             },
-            // field 20: verdict
             {
                 let mut p = base.clone();
                 p.verdict = Verdict::Inconclusive(InconclusiveReason::LowCoverage);
@@ -1260,7 +1132,6 @@ mod tests {
             Verdict::Pass
         );
 
-        // Below 0.90 coverage -> Inconclusive(LowCoverage) even if worker claims Pass
         let mut low_cov = good.clone();
         low_cov.coverage = BlockCoverage {
             hit_blocks: 89,
@@ -1271,7 +1142,6 @@ mod tests {
             Verdict::Inconclusive(InconclusiveReason::LowCoverage)
         );
 
-        // Non-zero unsupported_insns -> Inconclusive(UnsupportedInsn)
         let mut unsup = good.clone();
         unsup.unsupported_insns = 1;
         assert_eq!(
@@ -1279,7 +1149,6 @@ mod tests {
             Verdict::Inconclusive(InconclusiveReason::UnsupportedInsn)
         );
 
-        // Non-zero fp_simd_insns -> Inconclusive(FpSimd)
         let mut fp = good.clone();
         fp.fp_simd_insns = 2;
         assert_eq!(
@@ -1287,7 +1156,6 @@ mod tests {
             Verdict::Inconclusive(InconclusiveReason::FpSimd)
         );
 
-        // Fn hash mismatch -> Inconclusive(FnHashMismatch)
         let mut mismatch = good.clone();
         mismatch.fn_hash_matched = false;
         assert_eq!(
@@ -1330,12 +1198,10 @@ mod tests {
                 );
             }
 
-            // A zero-coverage Pass is still downgraded to LowCoverage.
             assert_eq!(
                 validate_equiv_verdict(Verdict::Pass, metrics, &policy),
                 Verdict::Inconclusive(InconclusiveReason::LowCoverage)
             );
-            // Other worker-reported reasons are still recomputed from metrics.
             assert_eq!(
                 validate_equiv_verdict(
                     Verdict::Inconclusive(InconclusiveReason::BudgetExhausted),
@@ -1346,7 +1212,6 @@ mod tests {
             );
         }
 
-        // Stronger trusted findings still take precedence over the preserved reasons.
         let mut mismatch = nothing_ran.clone();
         mismatch.fn_hash_matched = false;
         assert_eq!(
@@ -1397,7 +1262,6 @@ mod tests {
         assert_eq!(InconclusiveReason::from_u8(0), None);
         assert_eq!(InconclusiveReason::from_u8(9), None);
 
-        // Every reason survives the signed attestation encoding.
         for reason in InconclusiveReason::ALL {
             let mut payload = sample_payload();
             payload.verdict = Verdict::Inconclusive(reason);
@@ -1465,7 +1329,6 @@ mod tests {
             Err(AttestError::UnsortedOrDuplicateAssumptions)
         );
 
-        // FailFeedback enforces INV-ATT-5 input cap
         let mut fb = FailFeedback {
             diverging_input: vec![0xab; MAX_FAIL_INPUT_BYTES + 1],
             observable: ObservableKind::OutBuffer,

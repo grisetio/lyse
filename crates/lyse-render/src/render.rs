@@ -1,5 +1,3 @@
-//! Token IR to text for `fn/<addr>.c` and `fn/<addr>.asm` (§3.5, §6.2, INV-RED-4).
-
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -13,7 +11,6 @@ use crate::{HostTable, RenderError, safe_token};
 
 const INDENT: &str = "    ";
 
-/// Text sink that applies indentation lazily at the first visible token of a line.
 struct Out {
     buf: String,
     indent: usize,
@@ -53,7 +50,6 @@ impl Out {
     }
 }
 
-/// Check every token against host tables before any byte is produced (INV-RED-3).
 fn validate_all(tokens: &[Token]) -> Result<(), RenderError> {
     for t in tokens {
         t.validate()?;
@@ -143,8 +139,6 @@ fn emit_all(out: &mut Out, tokens: &[Token], overlay: &ClaimsOverlay) -> Result<
     Ok(())
 }
 
-/// Render a token stream to text. Every index is validated first, so an error
-/// never leaves partial output (INV-RED-3).
 pub fn render_tokens(tokens: &[Token], overlay: &ClaimsOverlay) -> Result<String, RenderError> {
     validate_all(tokens)?;
     let mut out = Out::new(String::new());
@@ -163,7 +157,6 @@ fn check_kind(header: &FnFileHeader, expected: FnRenderKind) -> Result<(), Rende
 }
 
 fn note_line(note: &NoteClaimValue) -> String {
-    // The note grammar excludes `*`, so the text cannot close the comment.
     format!("/* note({}): {} */\n", note.tag.as_str(), note.text)
 }
 
@@ -176,12 +169,6 @@ fn preamble(header: &FnFileHeader, overlay: &ClaimsOverlay) -> String {
     s
 }
 
-/// Render `fn/<addr>.c`.
-///
-/// Line 1 is the §3.5 header. The worker prototype is the token prefix before
-/// the first `{`. When the function has a winning `sig`, that prefix is replaced
-/// by the claimed prototype, with any winning `name` put into its name slot.
-/// Without a `sig`, a winning `name` reaches the prototype through `FnRef`.
 pub fn render_function_c(
     header: &FnFileHeader,
     tokens: &[Token],
@@ -212,8 +199,6 @@ pub fn render_function_c(
     Ok(out.finish())
 }
 
-/// Render `fn/<addr>.asm`: header, optional note and prototype comments, the
-/// host-generated function label, then the instruction tokens.
 pub fn render_function_asm(
     header: &FnFileHeader,
     tokens: &[Token],
@@ -223,7 +208,6 @@ pub fn render_function_asm(
     validate_all(tokens)?;
     let mut s = preamble(header, overlay);
     if let Some(sig) = overlay.display_sig(header.entry_va) {
-        // The sig grammar excludes `/`, so the text cannot close the comment.
         s.push_str(&format!("/* {sig} */\n"));
     }
     s.push_str(&overlay.display_fn_name(header.entry_va));
@@ -233,16 +217,10 @@ pub fn render_function_asm(
     Ok(out.finish())
 }
 
-/// File name of a rendered function inside `fn/`: `0x<entry_va_hex>.<c|asm>`,
-/// matching the `fn=0x<entry_va_hex>` header field.
 pub fn fn_file_name(entry_va: u64, kind: FnRenderKind) -> String {
     format!("0x{entry_va:x}.{}", kind.as_str())
 }
 
-/// Publish a rendered function file into `fn_dir` with [`write_atomic`] and mode `0444`.
-///
-/// The first line of `contents` must parse as `header`, so a file can never be
-/// published under a name that disagrees with its own header.
 pub fn publish_fn_file(
     fn_dir: &Path,
     header: &FnFileHeader,
@@ -253,8 +231,6 @@ pub fn publish_fn_file(
     write_atomic(fn_dir, &name, contents.as_bytes(), PublishMode::ReadOnly)
 }
 
-/// Like [`publish_fn_file`], but one file of a batch: no per-file sync. Call
-/// [`sync_dir_data`](crate::sync_dir_data) on `fn_dir` once after the batch.
 pub fn publish_fn_file_batch(
     fn_dir: &Path,
     header: &FnFileHeader,

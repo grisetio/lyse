@@ -1,10 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse open <path> [--wait] [--timeout <s>] [--preanalyze]` (§3.6, INV-OUT-2).
-//!
-//! `--preanalyze` waits for the open, then asks `lysed` for eager whole-binary T2
-//! decompilation of the opened slice (`DaemonRequest::Preanalyze`) and prints its job.
-
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::AsFd;
@@ -25,7 +20,6 @@ use crate::db::{WorkspaceSnapshot, load_job_outcome};
 use crate::env::LyseEnv;
 use crate::error::CliError;
 
-/// Flag summary printed after a parse error (one line).
 const FLAGS_HINT: &str = "<path> [--wait] [--timeout <s>] [--preanalyze]";
 
 pub fn execute(
@@ -77,10 +71,8 @@ pub fn execute(
             "E_INVALID_REQUEST: usage: lyse open <path> [--wait] [--timeout <s>] [--preanalyze]",
         )
     })?;
-    // The slice to preanalyze is known only once the open job is done.
     let wait = wait || preanalyze;
 
-    // §3.6 step 1: CLI opens target with O_RDONLY and passes FD via SCM_RIGHTS.
     let file = File::open(&target_path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             CliError::not_found(format!(
@@ -186,8 +178,6 @@ pub fn execute(
     }
 }
 
-/// Queue `Preanalyze` for the opened slice without waiting on it. The open itself
-/// succeeded, so a refusal is reported on the result line, never as a failed open.
 fn request_preanalyze(env: &LyseEnv, snap: &WorkspaceSnapshot) -> String {
     let req = DaemonRequest::Preanalyze {
         slice_sha256: snap.slice_sha256,
@@ -214,10 +204,6 @@ fn request_preanalyze(env: &LyseEnv, snap: &WorkspaceSnapshot) -> String {
     }
 }
 
-/// Workspace of a finished `open` job: the slice the job recorded in `pub/jobs.db`,
-/// else the SHA-256 of a thin (single-slice) sample, else `pub/jobs.db` again after a
-/// bounded grace poll. `--ws`/`LYSE_WS` never applies: it names the workspace other
-/// commands read, not the file this command just opened.
 fn resolve_opened_snapshot(env: &LyseEnv, job_id: JobId, file: &File) -> Option<WorkspaceSnapshot> {
     let from_jobs = || {
         load_job_outcome(&env.jobs_db(), &job_id)
@@ -236,7 +222,6 @@ fn resolve_opened_snapshot(env: &LyseEnv, job_id: JobId, file: &File) -> Option<
     if let Some(snap) = sha256_file(file).and_then(open_slice) {
         return Some(snap);
     }
-    // `pub/jobs.db` is published on a short rate limit; give it a moment to catch up.
     let deadline = Instant::now() + Duration::from_millis(JOBS_SNAPSHOT_GRACE_MS);
     while Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
@@ -247,14 +232,8 @@ fn resolve_opened_snapshot(env: &LyseEnv, job_id: JobId, file: &File) -> Option<
     None
 }
 
-/// Hex digits of a workspace named in the `prev_ws=` line (as `lyse status` lists them).
 const WS_PREFIX_LEN: usize = 16;
 
-/// One line pointing from the previously selected workspace to the one just opened:
-/// when `--ws`, `LYSE_WS`, or cwd pins a different workspace, how to diff against it
-/// and how to select the new one (later commands still read the pinned one); otherwise
-/// the newest sibling workspace and how to diff against it. Only 16-hex slice prefixes
-/// and static text are printed, never the target path (INV-RED-6/7).
 fn prev_ws_line(env: &LyseEnv, snap: &WorkspaceSnapshot) -> Option<String> {
     let new_full = snap.slice_sha256.to_string();
     let new16 = &new_full[..WS_PREFIX_LEN];
@@ -272,10 +251,8 @@ fn prev_ws_line(env: &LyseEnv, snap: &WorkspaceSnapshot) -> Option<String> {
     Some(format!("prev_ws={sib16}; diff: lyse diff {sib16} {new16}"))
 }
 
-/// Upper bound on waiting for `pub/jobs.db` to record an opened job's slice.
 const JOBS_SNAPSHOT_GRACE_MS: u64 = 1000;
 
-/// SHA-256 of the whole sample read through the already-open descriptor.
 fn sha256_file(file: &File) -> Option<SliceSha256> {
     let mut hasher = Sha256Hasher::new();
     let mut buf = vec![0u8; 256 * 1024];

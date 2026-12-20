@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-dex` CLI binary: analyzes APK/DEX/AXML/ARSC files and writes strictly
-//! closed handle-only summaries to stdout, with typed error codes only on stderr.
-//!
-//! With `--wire`, it instead reads one length-prefixed Zone 2A `WorkerRequest` frame
-//! from stdin and writes exactly one `WorkerResponse` frame to stdout. Wire mode never
-//! writes text to stdout or stderr.
-
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -151,8 +144,6 @@ fn main() -> ExitCode {
     }
 }
 
-/// Read up to `max_bytes` from `path` (works for regular files and read-only `/dev/vdb`
-/// block devices). Fails closed with `SizeLimitExceeded` if more bytes are present.
 fn read_sample_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, TypedError> {
     let file = File::open(path).map_err(|_| TypedError::new(ErrorCode::NotFound, 1))?;
     let mut buf = Vec::new();
@@ -169,8 +160,6 @@ fn read_sample_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, TypedErr
     Ok(buf)
 }
 
-/// Zone 2A wire mode: one request frame in, one response frame out, exit 0 once the
-/// response is written. Failures become closed `WorkerResponse::Error` frames.
 fn run_wire(sample: &Path) -> ExitCode {
     let limits = DexLimits::default();
     let response =
@@ -181,8 +170,6 @@ fn run_wire(sample: &Path) -> ExitCode {
                 Err(err) => WorkerResponse::Error(err),
             },
         };
-    // Encode before writing so a response the codec refuses is replaced whole, never
-    // after a partial frame.
     let frame = response
         .encode_frame()
         .or_else(|_| WorkerResponse::Error(TypedError::new(ErrorCode::Internal, 1)).encode_frame());

@@ -1,13 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Candidate-only `compile_error` diagnostics for `lyse check` and `lyse claim --check`
-//! (INV-ATT-5, F12).
-//!
-//! When a check comes back `inconclusive(compile_error)`, the agent's own C source is
-//! run through a bounded local `clang -fsyntax-only` so the first compiler errors can be
-//! shown next to the generic freestanding hint. Only the candidate string reaches clang,
-//! on stdin: no target binary, workspace file, or target byte is ever passed or read.
-
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -16,22 +8,13 @@ use std::time::{Duration, Instant};
 
 use lyse_proto::claim::{ImplClaimValue, validate_impl};
 
-/// Longest the local syntax check may run.
 pub const CLANG_TIMEOUT: Duration = Duration::from_secs(3);
-/// Most compiler error lines shown.
 const MAX_ERROR_LINES: usize = 5;
-/// Most bytes of compiler error text shown, over all lines.
 const MAX_ERROR_BYTES: usize = 600;
-/// Most stderr bytes kept from clang.
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 
-/// The headers `w-verify` prepends to every candidate (`CANDIDATE_PREAMBLE`). The
-/// `#line 1` after them keeps line numbers relative to the candidate's own text.
 const PREAMBLE: &str = "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n#include <limits.h>\n#line 1\n";
 
-/// Flags mirroring the `w-verify` compile (`-std=c17 -ffreestanding`, no libc headers),
-/// reading the source from stdin. `-nostdlibinc` keeps only clang's own freestanding
-/// headers (`stdint.h`, `stddef.h`, `stdbool.h`, `limits.h`).
 pub const CLANG_ARGS: [&str; 10] = [
     "-fsyntax-only",
     "-ffreestanding",
@@ -45,7 +28,6 @@ pub const CLANG_ARGS: [&str; 10] = [
     "c",
 ];
 
-/// Environment variables that could add include paths or flags to clang.
 const AMBIENT_COMPILER_ENV: [&str; 7] = [
     "NIX_CFLAGS_COMPILE",
     "NIX_LDFLAGS",
@@ -56,18 +38,12 @@ const AMBIENT_COMPILER_ENV: [&str; 7] = [
     "CCC_OVERRIDE_OPTIONS",
 ];
 
-/// `# compile_error: ...` lines for a candidate whose check ended in `compile_error`.
-///
-/// Empty when no local clang can run (or it times out): the generic hint then stands
-/// alone.
 pub fn candidate_diagnostics(source: &str) -> Vec<String> {
     let probe = ImplClaimValue {
         source: source.to_string(),
         stub_spec: Vec::new(),
         input_domain: Vec::new(),
     };
-    // The construct check also gates clang: an accepted source includes only the four
-    // freestanding headers, so clang never opens a file named by the candidate.
     if let Err(e) = validate_impl(&probe) {
         return vec![format!(
             "# compile_error: freestanding or disallowed construct check failed ({e})"
@@ -96,7 +72,6 @@ struct ClangResult {
     stderr: String,
 }
 
-/// `$LYSE_VERIFY_CLANG`, else `clang` from `PATH`.
 pub fn clang_program() -> PathBuf {
     std::env::var_os("LYSE_VERIFY_CLANG")
         .filter(|v| !v.is_empty())
@@ -104,14 +79,12 @@ pub fn clang_program() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("clang"))
 }
 
-/// The syntax-check command: [`CLANG_ARGS`] plus `-` (stdin), and nothing else.
 fn clang_command() -> Command {
     let mut cmd = Command::new(clang_program());
     cmd.args(CLANG_ARGS).arg("-");
     for var in AMBIENT_COMPILER_ENV {
         cmd.env_remove(var);
     }
-    // A neutral working directory: nothing of the workspace is in reach.
     cmd.current_dir(std::env::temp_dir());
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -119,7 +92,6 @@ fn clang_command() -> Command {
     cmd
 }
 
-/// Run clang on `source` (with [`PREAMBLE`]) via stdin, bounded by [`CLANG_TIMEOUT`].
 fn run_clang(source: &str) -> Option<ClangResult> {
     let mut child = clang_command().spawn().ok()?;
     let mut stdin = child.stdin.take()?;
@@ -154,8 +126,6 @@ fn run_clang(source: &str) -> Option<ClangResult> {
     })
 }
 
-/// Up to [`MAX_ERROR_LINES`] `L:C: error: ...` lines from clang's stderr, at most
-/// [`MAX_ERROR_BYTES`] in total, with file paths removed.
 fn error_lines(stderr: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut total = 0usize;
@@ -174,9 +144,6 @@ fn error_lines(stderr: &str) -> Vec<String> {
     out
 }
 
-/// `L:C: error: msg` for a clang error line on the candidate (`<stdin>:L:C: error: msg`),
-/// `<header>:L:C: error: msg` for one in a freestanding header (base name only), and
-/// `error: msg` for one without a location. Any other line is `None`.
 fn scrub_error_line(line: &str) -> Option<String> {
     let line = line.trim_end();
     for kind in ["error: ", "fatal error: "] {
@@ -188,7 +155,6 @@ fn scrub_error_line(line: &str) -> Option<String> {
         let pos = line.find(&format!(": {kind}"))?;
         Some((&line[..pos], *kind, &line[pos + 2 + kind.len()..]))
     })?;
-    // `file:L:C` (or `file:L`): the line and column must be numbers.
     let mut parts = loc.rsplitn(3, ':');
     let col = parts.next()?;
     let row = parts.next()?;
@@ -212,7 +178,6 @@ fn scrub_error_line(line: &str) -> Option<String> {
     Some(format!("{prefix}{pos}: {kind}{}", scrub_paths(msg)))
 }
 
-/// Replace absolute paths inside a message by their base name.
 fn scrub_paths(msg: &str) -> String {
     msg.split(' ')
         .map(|word| {
@@ -264,7 +229,6 @@ mod tests {
             scrub_error_line("error: unable to open '/Users/x/ws/secret.bin'").as_deref(),
             Some("error: unable to open 'secret.bin'")
         );
-        // Warnings, notes, source snippets, and summary lines are dropped.
         for line in [
             "<stdin>:1:5: warning: unused variable 'x'",
             "<stdin>:1:5: note: previous definition is here",
@@ -296,7 +260,6 @@ mod tests {
         );
     }
 
-    /// The command handed to clang carries only fixed flags and `-` (stdin): no path.
     #[test]
     fn clang_command_names_no_file() {
         let cmd = clang_command();
@@ -321,7 +284,6 @@ mod tests {
         );
     }
 
-    /// With a local clang, a missing semicolon yields its exact `line:col: error:` line.
     #[test]
     fn syntax_error_is_located_when_clang_is_available() {
         if Command::new(clang_program())

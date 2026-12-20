@@ -1,6 +1,3 @@
-//! Closed protocol tests for `w-ebpf`: the in-process service over framed
-//! byte streams, and the built binary without the live collector.
-
 mod common;
 
 use std::io::Cursor;

@@ -26,7 +26,7 @@ fn direct_branches_targets_and_masks() {
         .cbz_x(3, T::A(va + 0x7FFFC))
         .cbnz_w(4, T::A(va + 0x10))
         .tbnz(5, 33, T::A(va - 0x20))
-        .b_cond(0xE, T::A(va + 0x100)); // b.al
+        .b_cond(0xE, T::A(va + 0x100));
     let code = a.finish();
     let words: Vec<u32> = code
         .chunks(4)
@@ -55,15 +55,12 @@ fn direct_branches_targets_and_masks() {
 
     let tbnz = dec(at(5), words[5]);
     assert_eq!(tbnz.flow, FlowKind::CondBranch(Some(va - 0x20)));
-    // bit number (b5:b40) and Rt survive, imm14 is zeroed
     assert_eq!(masked_word(&tbnz), 0xB708_0005);
 
     let bal = dec(at(6), words[6]);
     assert_eq!(bal.flow, FlowKind::UncondBranch(Some(va + 0x100)));
 }
 
-/// The raw classifier and `yaxpeax-arm` are independent decoders; their PC-relative targets
-/// must agree on every PC-relative form.
 #[test]
 fn raw_targets_agree_with_yaxpeax() {
     let va = 0x40_0ffc;
@@ -115,40 +112,39 @@ fn indirect_returns_and_pac_forms() {
     let va = 0x1000;
     let cases: &[(u32, FlowKind)] = &[
         (RET, FlowKind::Return),
-        (0xD65F_0220, FlowKind::Return), // ret x17
+        (0xD65F_0220, FlowKind::Return),
         (RETAA, FlowKind::Return),
         (RETAB, FlowKind::Return),
-        (0xD69F_0BFF, FlowKind::Return), // eretaa
+        (0xD69F_0BFF, FlowKind::Return),
         (BLR_X8, FlowKind::IndirectCall),
-        (0xD73F_0909, FlowKind::IndirectCall), // blraa x8, x9
-        (0xD73F_0D09, FlowKind::IndirectCall), // blrab x8, x9
-        (0xD63F_091F, FlowKind::IndirectCall), // blraaz x8
+        (0xD73F_0909, FlowKind::IndirectCall),
+        (0xD73F_0D09, FlowKind::IndirectCall),
+        (0xD63F_091F, FlowKind::IndirectCall),
         (BR_X16, FlowKind::IndirectBranch),
-        (0xD71F_0A11, FlowKind::IndirectBranch), // braa x16, x17
-        (0xD71F_0E11, FlowKind::IndirectBranch), // brab x16, x17
-        (0xD61F_0A1F, FlowKind::IndirectBranch), // braaz x16
+        (0xD71F_0A11, FlowKind::IndirectBranch),
+        (0xD71F_0E11, FlowKind::IndirectBranch),
+        (0xD61F_0A1F, FlowKind::IndirectBranch),
         (PACIASP, FlowKind::Fallthrough),
         (AUTIASP, FlowKind::Fallthrough),
         (PACIBSP, FlowKind::Fallthrough),
         (AUTIBSP, FlowKind::Fallthrough),
         (BTI_C, FlowKind::Fallthrough),
         (BTI_J, FlowKind::Fallthrough),
-        (0xD503_249F | 0x40, FlowKind::Fallthrough), // bti jc
-        (0xD503_23DF, FlowKind::Fallthrough),        // autiaz
-        (0xD503_20FF, FlowKind::Fallthrough),        // xpaclri
+        (0xD503_249F | 0x40, FlowKind::Fallthrough),
+        (0xD503_23DF, FlowKind::Fallthrough),
+        (0xD503_20FF, FlowKind::Fallthrough),
         (NOP, FlowKind::Fallthrough),
-        (0xD400_0001, FlowKind::Fallthrough), // svc #0
+        (0xD400_0001, FlowKind::Fallthrough),
         (BRK_1, FlowKind::Trap),
-        (0xD440_0000, FlowKind::Trap), // hlt #0
-        (0x0000_0000, FlowKind::Trap), // udf #0
-        (0x0000_BEEF, FlowKind::Trap), // udf #0xbeef
+        (0xD440_0000, FlowKind::Trap),
+        (0x0000_0000, FlowKind::Trap),
+        (0x0000_BEEF, FlowKind::Trap),
     ];
     for &(w, flow) in cases {
         let insn = dec(va, w);
         assert_eq!(insn.flow, flow, "word {w:08x}");
         assert!(insn.is_valid());
         assert_eq!(insn.len, 4);
-        // No PC-relative fields: the normalized word is the raw word.
         assert_eq!(masked_word(&insn), w, "word {w:08x}");
     }
 }
@@ -187,7 +183,6 @@ fn adr_adrp_and_literal_references() {
     assert!(!lit.mem_refs[0].addr_taken);
     assert_eq!(masked_word(&lit), 0x5800_0001);
 
-    // ADD and LDR carry their page offset but are only masked once paired by the analysis.
     let add = dec(va + 12, w(3));
     assert_eq!(
         add.page_op,
@@ -214,13 +209,11 @@ fn adr_adrp_and_literal_references() {
 
 #[test]
 fn sve_and_sme_are_valid_fp_simd() {
-    // add z0.d, z1.d, z2.d (SVE): yaxpeax-arm 0.5 reports IncompleteDecoder
     let sve = dec(0x1000, 0x04E2_0020);
     assert!(sve.is_valid());
     assert_eq!(sve.flow, FlowKind::Fallthrough);
     assert_eq!(sve.mnemonic_id, MNEMONIC_UNKNOWN);
     assert!(sve.is_fp_simd);
-    // smstart (SME)
     let sme = dec(0x1000, 0xD503_477F);
     assert!(sme.is_valid());
 }
@@ -240,34 +233,23 @@ fn padding_and_prologues() {
     assert_eq!(D.prologue(&PACIASP.to_le_bytes()), Prologue::Strong);
     assert_eq!(D.prologue(&PACIBSP.to_le_bytes()), Prologue::Strong);
     assert_eq!(D.prologue(&STP_FP_LR.to_le_bytes()), Prologue::Strong);
-    // stp x29, x30, [sp, #-96]!
     assert_eq!(D.prologue(&0xA9BA_7BFDu32.to_le_bytes()), Prologue::Strong);
-    // sub sp, sp, #0x40
     assert_eq!(D.prologue(&0xD101_03FFu32.to_le_bytes()), Prologue::Weak);
-    // sub sp, sp, #1, lsl #12 (after ___chkstk_darwin inside a prologue)
     assert_eq!(D.prologue(&0xD140_07FFu32.to_le_bytes()), Prologue::None);
-    // stp x20, x19, [sp, #-32]!
     assert_eq!(D.prologue(&0xA9BE_4FF4u32.to_le_bytes()), Prologue::Weak);
-    // str x30, [sp, #-16]!
     assert_eq!(D.prologue(&0xF81F_0FFEu32.to_le_bytes()), Prologue::Weak);
     assert_eq!(D.prologue(&MOV_X0_1.to_le_bytes()), Prologue::None);
 }
 
 #[test]
 fn rare_system_instructions() {
-    // msr daifset, #2 is PSTATE (op0 = 0): ordinary
     assert!(!dec(0x1000, 0xD503_42DF).rare);
-    // mrs x0, tpidr_el0 / mrs x0, fpcr: ordinary
     assert!(!dec(0x1000, 0xD53B_D040).rare);
     assert!(!dec(0x1000, 0xD53B_4400).rare);
-    // mrs x0, sctlr_el1: privileged
     assert!(dec(0x1000, 0xD538_1000).rare);
-    // tlbi vmalle1
     assert!(dec(0x1000, 0xD508_871F).rare);
-    // hvc #0, eret
     assert!(dec(0x1000, 0xD400_0002).rare);
     assert!(dec(0x1000, 0xD69F_03E0).rare);
-    // svc #0 is ordinary
     assert!(!dec(0x1000, 0xD400_0001).rare);
 }
 
@@ -284,17 +266,14 @@ fn newer_extensions_rejected_by_yaxpeax_still_decode() {
         assert_eq!(insn.mnemonic_id, MNEMONIC_UNKNOWN, "{name}");
         assert_eq!(insn.gpr_writes, 1, "{name}: writes x0");
     }
-    // Unallocated top-level groups stay invalid.
     assert!(!dec(0x1000, 0x0200_0000).is_valid());
     assert!(!dec(0x1000, 0x0600_0000).is_valid());
 }
 
 #[test]
 fn pauth_lr_forms() {
-    // PACIBSPPC / PACIASPPC are function prologues
     assert_eq!(D.prologue(&0xDAC1_A7FEu32.to_le_bytes()), Prologue::Strong);
     assert_eq!(D.prologue(&0xDAC1_A3FEu32.to_le_bytes()), Prologue::Strong);
-    // AUTIASPPC <label> and RETABSPPC <label> carry a PC-relative imm16
     for (w, flow, name) in [
         (
             0xF380_001F | (0x1234 << 5),

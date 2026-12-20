@@ -1,67 +1,37 @@
-//! Engine backends. A backend opens one sample read-only and hands raw,
-//! untrusted engine output to [`crate::translate`].
-//!
-//! Everything in this module that holds text ([`RawFacts`], [`RawPseudocode`])
-//! is hostile target-derived data. It never leaves the process: the only
-//! consumer is the closed translator, and [`BackendError`] carries no text.
-//!
-//! - [`UnavailableBackend`] is the default build. It answers every call with
-//!   [`BackendError::SdkNotBuilt`], so `w-ida` speaks the full protocol on any
-//!   host without an IDA installation.
-//! - `IdaBackend` (feature `ida-sdk`) drives the user's IDA Pro 9.5 through
-//!   `idalib` 0.11.1. It is a read-only producer of facts (NG-3).
-
 use lyse_proto::caps::TargetFormatIsa;
 use lyse_proto::wire::{SegKind, XrefKind};
 
-/// Why a backend call failed. Closed and text-free (INV-RED-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendError {
-    /// This build has no live engine (the `ida-sdk` feature is off).
     SdkNotBuilt,
-    /// The engine library or its license could not be initialized.
     InitFailed,
-    /// The sample or database could not be staged or opened.
     OpenFailed,
-    /// The Hex-Rays decompiler is not available for this database.
     DecompilerUnavailable,
-    /// No function starts at the requested address.
     NotFound,
-    /// The engine reported a failure for this function.
     EngineFailed,
 }
 
-/// Segment as reported by the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawSegment {
     pub start: u64,
     pub end: u64,
-    /// Bit 0 = R, bit 1 = W, bit 2 = X.
     pub perms: u8,
     pub kind: SegKind,
-    /// File offset of `start`, when the engine knows it.
     pub file_off: Option<u64>,
     pub file_size: u64,
-    /// Imports or externs live here.
     pub is_import: bool,
 }
 
-/// Function as reported by the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawFunction {
     pub start: u64,
     pub end: u64,
-    /// Basic blocks as `[start, end)` ranges.
     pub blocks: Vec<(u64, u64)>,
-    /// The engine marked this a library function (FLIRT or similar).
     pub is_lib: bool,
-    /// Engine name. Untrusted target text.
     pub name: Option<String>,
-    /// Function bytes `[start, end)`, capped by the backend.
     pub bytes: Vec<u8>,
 }
 
-/// A string the engine found. `bytes` is untrusted target data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawString {
     pub va: u64,
@@ -69,7 +39,6 @@ pub struct RawString {
     pub file_off: Option<u64>,
 }
 
-/// A name the engine knows at an address. `name` is untrusted target text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawName {
     pub va: u64,
@@ -83,7 +52,6 @@ pub struct RawXref {
     pub kind: XrefKind,
 }
 
-/// Whole-database facts for T0+T1 and for symbol resolution in T3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawFacts {
     pub format: TargetFormatIsa,
@@ -91,10 +59,8 @@ pub struct RawFacts {
     pub functions: Vec<RawFunction>,
     pub names: Vec<RawName>,
     pub strings: Vec<RawString>,
-    /// Imported names. Untrusted target text.
     pub imports: Vec<RawName>,
     pub xrefs: Vec<RawXref>,
-    /// Names of local types (structs, unions, enums, typedefs). Untrusted.
     pub type_names: Vec<String>,
 }
 
@@ -113,22 +79,17 @@ impl RawFacts {
     }
 }
 
-/// Hex-Rays output for one function. `text` is untrusted target text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawPseudocode {
     pub entry_va: u64,
     pub text: String,
 }
 
-/// A read-only engine session over one sample.
 pub trait Backend {
-    /// Whole-database facts. Called once per session; the service caches it.
     fn facts(&mut self) -> Result<RawFacts, BackendError>;
-    /// Hex-Rays pseudocode for the function that starts at `entry_va`.
     fn decompile(&mut self, entry_va: u64) -> Result<RawPseudocode, BackendError>;
 }
 
-/// The default backend when the `ida-sdk` feature is off.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UnavailableBackend;
 
@@ -142,7 +103,6 @@ impl Backend for UnavailableBackend {
     }
 }
 
-/// Most bytes read per function for the `range-v1` content hash.
 pub const MAX_FN_BYTES: usize = 1 << 20;
 
 #[cfg(feature = "ida-sdk")]
@@ -150,22 +110,6 @@ pub use ida::{IdaBackend, IdaConfig};
 
 #[cfg(feature = "ida-sdk")]
 mod ida {
-    //! Live IDA Pro 9.5 backend over `idalib` 0.11.1.
-    //!
-    //! Read-only by construction (NG-3):
-    //!
-    //! - The input (a raw sample or an existing `.i64`/`.idb`) is copied into a
-    //!   private scratch directory, and IDA opens the copy. IDA's unpacked
-    //!   database files are created next to the copy, never next to the
-    //!   user's file.
-    //! - The database is opened with `save = false`, so IDA discards every
-    //!   in-memory change on close. The scratch directory is deleted on drop.
-    //! - This module calls no `idalib` mutator (`set_cmt*`, `append_cmt*`,
-    //!   `remove_cmt*`, `add_function*`, `remove_function`, `set_name`,
-    //!   `make_signatures`, `save_on_close(true)`, `modify_*_config`). The unit
-    //!   test `backend_source_has_no_idb_writes` enforces this.
-    //! - IDA console output is disabled so target names that IDA would print
-    //!   never reach stdout, which carries closed frames only (INV-RED-5).
 
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -183,14 +127,10 @@ mod ida {
     };
     use crate::translate::parse_type_names;
 
-    /// How to open the user's sample.
     #[derive(Debug, Clone)]
     pub struct IdaConfig {
-        /// The raw sample.
         pub sample: PathBuf,
-        /// An existing IDA database to read instead of re-analysing `sample`.
         pub idb: Option<PathBuf>,
-        /// Parent of the private scratch directory.
         pub scratch_root: PathBuf,
     }
 
@@ -223,8 +163,6 @@ mod ida {
     }
 
     pub struct IdaBackend {
-        // Field order matters: the database closes before the scratch
-        // directory is removed.
         idb: IDB,
         _scratch: Scratch,
     }
@@ -250,8 +188,6 @@ mod ida {
             let staged = scratch.0.join(format!("input.{ext}"));
             fs::copy(input, &staged).map_err(|_| BackendError::OpenFailed)?;
             let mut opts = IDBOpenOptions::new();
-            // Never persist anything (NG-3). An existing database is read as
-            // is; a raw sample gets IDA's auto-analysis in memory only.
             opts.save(false).auto_analyse(!is_db);
             let mut idb = opts.open(&staged).map_err(|_| BackendError::OpenFailed)?;
             idb.save_on_close(false);
@@ -356,7 +292,6 @@ mod ida {
                     bytes: idb.get_bytes(start, len),
                 });
 
-                // Code and data references out of every head in the function.
                 let mut ea = start;
                 while ea < end {
                     let mut xr = idb.first_xref_from(ea, XRefQuery::ALL);
@@ -439,8 +374,6 @@ mod tests {
         assert_eq!(b.decompile(0x1000), Err(BackendError::SdkNotBuilt));
     }
 
-    /// NG-3: the live backend must never call an idalib API that writes to the
-    /// database. This scans the source of this module, feature on or off.
     #[test]
     fn backend_source_has_no_idb_writes() {
         let src = include_str!("backend.rs");

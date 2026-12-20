@@ -1,6 +1,6 @@
 # `engines/ebpf`: Zone 3 eBPF trace collector for lyse
 
-`w-ebpf` is the Wave 2 dynamic trace collector for Zone 3 (detonation VM,
+`w-ebpf` is the dynamic trace collector for Zone 3 (detonation VM,
 `docs/ARCHITECTURE.md` §5.7, §8.2 T4, §9.4). It attaches uprobes, kernel
 probes, and raw syscall tracepoints with [`aya`](https://aya-rs.dev) `0.16.0`
 (MIT OR Apache-2.0), runs one scripted trace to completion per request (NG-5),

@@ -37,7 +37,6 @@ from .schema import (
     validate_response,
 )
 
-# Report metadata map: relative_path -> (offset, raw_magic_label)
 ReportIndex = dict[str, tuple[int, str]]
 ExtractFn = Callable[[UnblobRequest, str, str], None]
 
@@ -84,7 +83,6 @@ def _parse_unblob_report(report_path: str, extract_root_real: str) -> ReportInde
 
         rel = node.get("rel_path") or node.get("path")
         if isinstance(rel, str) and rel:
-            # If unblob wrote an absolute path inside extract_root, convert strictly.
             if os.path.isabs(rel):
                 norm_abs = os.path.normpath(rel)
                 prefix = extract_root_real.rstrip(os.sep) + os.sep
@@ -142,7 +140,6 @@ def _walk_and_collect_members(
                 raise SchemaError("E_INTEGRITY_FAILURE", 21) from exc
 
             mode = st.st_mode
-            # Never follow symlinks and reject special files (FIFO, device, socket).
             if stat.S_ISLNK(mode):
                 raise SchemaError("E_INTEGRITY_FAILURE", 22)
             if stat.S_ISDIR(mode):
@@ -185,7 +182,6 @@ def _walk_and_collect_members(
 
     _scan_dir(extract_dir, "", 1)
 
-    # Deterministic ordering independent of raw filenames.
     collected.sort(key=lambda m: (m["offset"], m["depth"], m["slice_sha256"], m["name_handle"]))
     members: list[dict[str, Any]] = []
     for idx, item in enumerate(collected):

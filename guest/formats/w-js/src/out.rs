@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Closed JSON report writer (INV-RED-2, INV-RED-4).
-//!
-//! Every key and every name value must be a `&'static str` from this crate, so
-//! the writer has no way to accept bytes read from a target. The only other
-//! values it writes are numbers, booleans, canonical handles (`str@...#...`,
-//! `sym@...#...`), SHA-256 digests in hex, and closed [`Token`] values.
-
 use lyse_proto::handle::Handle;
 use lyse_proto::hash::hex_encode;
 use lyse_proto::token::Token;
@@ -14,7 +7,6 @@ use lyse_proto::token::Token;
 #[derive(Default)]
 pub struct JsonOut {
     buf: String,
-    /// One entry per open container: `true` once it holds a value.
     filled: Vec<bool>,
     after_key: bool,
 }
@@ -88,7 +80,6 @@ impl JsonOut {
         self.buf.push_str("null");
     }
 
-    /// A closed enum name or other literal owned by this crate.
     pub fn name(&mut self, v: &'static str) {
         debug_assert!(
             v.bytes()
@@ -142,7 +133,6 @@ impl JsonOut {
         self.digest(d);
     }
 
-    /// One closed token as a compact array, for example `["sym","sym@ro:0x4#..."]`.
     pub fn token(&mut self, t: &Token) {
         self.begin_arr();
         match *t {

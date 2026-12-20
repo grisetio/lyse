@@ -12,11 +12,8 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# Repository root (scripts/zword-bench -> repo).
 LYSE_REPO = Path(os.environ.get("LYSE_REPO") or HERE.parents[1]).resolve()
-# Pinned inputs shipped with these scripts: corpus ground-truth symbols and the DecBench sample.
 DATA_DIR = HERE / "data"
-# Where suite JSON/CSV results and per-run Ghidra scratch files are written.
 OUT_DIR = Path(os.environ.get("OUT_DIR") or LYSE_REPO / "target" / "zword-bench").resolve()
 
 
@@ -41,26 +38,19 @@ def _resolve_tool(env_var, name):
 
 CORPUS_BIN = _resolve_corpus_bin()
 
-# Engines under test. Phase 1 used zword 28de3719 and kuna v1.1013 (2331e627) release builds.
 ZWORD_BIN = _resolve_tool("ZWORD_BIN", "zword")
 KUNA_BIN = _resolve_tool("KUNA_BIN", "kuna")
-# Compiled SLEIGH specs for kuna. Optional: a nix/kuna.nix build finds `specs/` next to its binary,
-# but that build ships only x86 and AARCH64, and the DecBench ARM32 rows need ARM specs too.
 KUNA_SPECS = os.environ.get("KUNA_SPECS")
 
-# DecBench sample-set evalkit (prepared by scripts/eval-benchmarks/prepare-external.py).
 DECBENCH_KIT = Path(
     os.environ.get("DECBENCH_KIT")
     or Path(os.environ.get("LYSE_EVAL_EXT_DIR") or OUT_DIR / "external-datasets") / "decbench-evalkit-sample-set"
 )
 
-# Ghidra 12.2 install root (the directory holding `Ghidra/` and `support/`) and a JDK 25 home.
 GHIDRA_DIR = Path(os.environ["GHIDRA_DIR"]) if os.environ.get("GHIDRA_DIR") else None
 JDK_HOME = Path(os.environ.get("JDK_HOME") or os.environ.get("JAVA_HOME") or "")
-# BenchDecompile.java ships here; LysePreAnalysis.java is w-ghidra's own analyzer filter.
 GHIDRA_SCRIPTS = f"{HERE / 'ghidra-scripts'};{LYSE_REPO / 'guest/crates/w-ghidra/java'}"
 
-# JVM flags of Ghidra's headless launcher, pinned to one core (Phase 1 `headless-1core.args`).
 GHIDRA_JVM_ARGS = [
     "-Djava.system.class.loader=ghidra.GhidraClassLoader",
     "-Dfile.encoding=UTF8",
@@ -276,7 +266,6 @@ def analyze_c_metrics(code):
     lines = [ln for ln in code.splitlines() if ln.strip()]
     gotos = len(re.findall(r"\bgoto\b", code))
     labels = len(re.findall(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s*:\s*$", code, re.M))
-    # Exclude default: / case labels
     labels -= len(re.findall(r"^\s*default\s*:\s*$", code, re.M))
     casts = len(re.findall(r"\(\s*(?:unsigned\s+|signed\s+|const\s+|struct\s+)?[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+)*\s*\)", code))
     unknowns = len(re.findall(r"\b(?:unknown|undefined\d*|unk_[0-9a-fA-F]+|UNK)\b", code))

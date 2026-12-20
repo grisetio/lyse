@@ -3,7 +3,7 @@ name = "w-dotnet"
 version = "0.1.0"
 edition = "2024"
 license-file = "../../../LICENSE"
-description = "lyse Wave 2 format worker: ECMA-335 PE/CLI metadata parser (#~, #Strings, #US, #GUID, #Blob) and ilspycmd Token IR adapter"
+description = "lyse format worker: ECMA-335 PE/CLI metadata parser (#~, #Strings, #US, #GUID, #Blob) and ilspycmd Token IR adapter"
 publish = false
 
 [lib]

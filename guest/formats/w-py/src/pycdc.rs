@@ -1,17 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Subprocess adapter for the pinned `pycdc` decompiler (ejfkdev Rust port,
-//! `0.8.4`).
-//!
-//! - A missing binary, or one whose `--version` lacks the pinned version,
-//!   yields a typed `E_UNSUPPORTED`.
-//! - The child gets an empty environment, a fresh working directory, no stdin,
-//!   a wall-clock timeout, and output caps.
-//! - Its stdout (decompiled Python, derived from the target) is never
-//!   forwarded. The adapter reports the byte count, a SHA-256, and closed
-//!   syntax counts from a small Python scanner. Stderr is counted and dropped
-//!   (INV-RED-5).
-
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -50,7 +38,6 @@ impl Default for Config {
     }
 }
 
-/// Closed counts over decompiled Python text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PySummary {
     pub lines: u64,
@@ -64,7 +51,6 @@ pub struct PySummary {
     pub incomplete_markers: u64,
 }
 
-/// Count Python syntax without keeping any text.
 pub fn summarize_python(src: &[u8]) -> PySummary {
     let mut s = PySummary {
         lines: src.iter().filter(|&&c| c == b'\n').count() as u64,
@@ -119,7 +105,6 @@ pub fn summarize_python(src: &[u8]) -> PySummary {
                 b"class" => s.classes += 1,
                 b"import" => s.imports += 1,
                 b"lambda" => s.lambdas += 1,
-                // String prefixes (r, b, f, u, rb, ...) glued to a quote.
                 w if w.len() <= 2 && src.get(i).is_some_and(|&q| q == b'"' || q == b'\'') => {}
                 _ => s.identifiers += 1,
             }
@@ -154,7 +139,6 @@ pub struct Report {
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
     pub output_truncated: bool,
-    /// SHA-256 of the kept (capped) stdout.
     pub output_sha256: [u8; 32],
     pub summary: PySummary,
     pub elapsed_ms: u64,
@@ -259,7 +243,6 @@ fn spawn_retry(c: &mut Command) -> std::io::Result<Child> {
     c.spawn()
 }
 
-/// Check that the binary exists and reports the pinned version.
 pub fn probe(cfg: &Config) -> Result<(), TypedError> {
     let unsupported = |d| TypedError::new(ErrorCode::Unsupported, d);
     if !fs::metadata(&cfg.bin).is_ok_and(|m| m.is_file()) {
@@ -278,7 +261,6 @@ pub fn probe(cfg: &Config) -> Result<(), TypedError> {
     }
 }
 
-/// Decompile one `.pyc` file.
 pub fn run(cfg: &Config, input: &Path) -> Result<Report, TypedError> {
     probe(cfg)?;
     let input = fs::canonicalize(input).map_err(|_| TypedError::new(ErrorCode::NotFound, 1))?;

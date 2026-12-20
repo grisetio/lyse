@@ -3,7 +3,7 @@ name = "w-yara"
 version = "0.1.0"
 edition = "2024"
 license-file = "../../../LICENSE"
-description = "lyse Wave 2 format worker: isolated pure-Rust YARA rule parser and bounded matcher with handle-only match output"
+description = "lyse format worker: isolated pure-Rust YARA rule parser and bounded matcher with handle-only match output"
 publish = false
 
 [lib]

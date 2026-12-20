@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Safe bounded JAR archive parser extracting `.class` reports and redacted
-//! `META-INF/MANIFEST.MF` handles.
-
 use std::io::Read;
 
 use flate2::read::DeflateDecoder;
@@ -17,7 +14,6 @@ const SIG_LFH: u32 = 0x0403_4b50;
 const SIG_CDH: u32 = 0x0201_4b50;
 const SIG_EOCD: u32 = 0x0605_4b50;
 
-/// Redacted JAR member fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JarEntryFact {
     pub name_handle: Handle,
@@ -27,7 +23,6 @@ pub struct JarEntryFact {
     pub payload_sha256: [u8; 32],
 }
 
-/// Closed JAR analysis report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JarReport {
     pub entries: Vec<JarEntryFact>,
@@ -88,8 +83,6 @@ fn inflate_bounded(compressed: &[u8], limit: usize) -> Result<Vec<u8>, TypedErro
     Ok(out)
 }
 
-/// Parse a JAR archive into strictly handle-redacted entries, parsed classfiles,
-/// and redacted manifest line handles.
 pub fn parse_jar(data: &[u8], limits: &JvmLimits) -> Result<JarReport, TypedError> {
     let eocd_off =
         find_eocd(data).ok_or_else(|| TypedError::new(ErrorCode::ValidationFailed, 300))?;
@@ -158,7 +151,8 @@ pub fn parse_jar(data: &[u8], limits: &JvmLimits) -> Result<JarReport, TypedErro
             let lfh_nlen = u16_le(data, lfh_off + 26).unwrap_or(0) as usize;
             let lfh_elen = u16_le(data, lfh_off + 28).unwrap_or(0) as usize;
             let payload_start = lfh_off + 30 + lfh_nlen + lfh_elen;
-            if let Some(comp_slice) = data.get(payload_start..payload_start.saturating_add(comp_size))
+            if let Some(comp_slice) =
+                data.get(payload_start..payload_start.saturating_add(comp_size))
             {
                 let budget = limits
                     .max_uncompressed_entry

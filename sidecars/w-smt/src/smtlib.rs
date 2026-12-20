@@ -1,16 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Deterministic `QF_BV` SMT-LIB2 generator and strict model/verdict parser.
-//!
-//! All emitted symbols are strictly `v<u16>`. All parsed outputs are closed
-//! enums and numeric bitvector values (`u64`); raw solver text is never
-//! returned to callers (INV-RED-1, INV-RED-5).
-
 use core::fmt::Write as _;
 
 use crate::expr::{BoolExpr, BvCmpOp, BvExpr, BvVarDecl, QueryError, SmtQuery, width_mask};
 
-/// Closed satisfiability status returned by `z3`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SmtStatus {
@@ -42,7 +35,6 @@ impl SmtStatus {
     }
 }
 
-/// Closed reason enum when a solver returns `unknown`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnknownReason {
@@ -69,8 +61,6 @@ impl UnknownReason {
         }
     }
 
-    /// Map a raw `z3` `:reason-unknown` line to a closed enum variant.
-    /// Raw text is immediately discarded and never propagates (INV-RED-5).
     pub fn classify_raw(raw: &str) -> Self {
         let lower = raw.to_ascii_lowercase();
         if lower.contains("timeout") || lower.contains("rlimit") {
@@ -87,7 +77,6 @@ impl UnknownReason {
     }
 }
 
-/// Concrete numeric bitvector assignment from a `sat` model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BvAssignment {
     pub var_id: u16,
@@ -95,7 +84,6 @@ pub struct BvAssignment {
     pub value: u64,
 }
 
-/// Parse errors for SMT-LIB2 solver stdout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseError {
     UnexpectedStatus,
@@ -107,8 +95,6 @@ pub enum ParseError {
     DuplicateAssignment,
 }
 
-/// Emit the SMT-LIB2 prelude, declarations, assertions, and `(check-sat)`
-/// for a validated [`SmtQuery`].
 pub fn emit_check_sat_script(
     query: &SmtQuery,
     produce_models: bool,
@@ -162,7 +148,6 @@ pub fn emit_check_sat_script(
     Ok(out)
 }
 
-/// Emit a `(get-value (v0 v1 ...))` command for all declared variables in sorted order.
 pub fn emit_get_value_cmd(vars: &[BvVarDecl]) -> String {
     let mut sorted: Vec<BvVarDecl> = vars.to_vec();
     sorted.sort_by_key(|v| v.id);
@@ -313,7 +298,6 @@ fn write_bool(out: &mut String, expr: &BoolExpr) {
     }
 }
 
-/// Parse the single status line returned by `(check-sat)`.
 pub fn parse_status_line(line: &str) -> Result<SmtStatus, ParseError> {
     match line.trim() {
         "sat" => Ok(SmtStatus::Sat),
@@ -323,9 +307,6 @@ pub fn parse_status_line(line: &str) -> Result<SmtStatus, ParseError> {
     }
 }
 
-/// Parse a `z3` `(get-value ...)` S-expression response into bounded numeric assignments.
-///
-/// Accepts `#x<hex>`, `#b<bits>`, and `(_ bv<dec> <width>)` bitvector numerals.
 pub fn parse_get_value_response(
     raw: &str,
     declared_vars: &[BvVarDecl],
@@ -452,7 +433,6 @@ impl<'a> SexprParser<'a> {
     fn read_bv_literal(&mut self) -> Result<(u64, u8), ParseError> {
         match self.peek_byte() {
             Some(b'(') => {
-                // (_ bv<dec> <width>)
                 self.expect_lparen()?;
                 if self.read_atom()? != "_" {
                     return Err(ParseError::InvalidBitVecLiteral);
@@ -481,16 +461,16 @@ impl<'a> SexprParser<'a> {
                         return Err(ParseError::InvalidBitVecLiteral);
                     }
                     let width = (hex.len() * 4) as u8;
-                    let value =
-                        u64::from_str_radix(hex, 16).map_err(|_| ParseError::InvalidBitVecLiteral)?;
+                    let value = u64::from_str_radix(hex, 16)
+                        .map_err(|_| ParseError::InvalidBitVecLiteral)?;
                     Ok((value, width))
                 } else if let Some(bits) = atom.strip_prefix("#b") {
                     if bits.is_empty() || bits.len() > 64 {
                         return Err(ParseError::InvalidBitVecLiteral);
                     }
                     let width = bits.len() as u8;
-                    let value =
-                        u64::from_str_radix(bits, 2).map_err(|_| ParseError::InvalidBitVecLiteral)?;
+                    let value = u64::from_str_radix(bits, 2)
+                        .map_err(|_| ParseError::InvalidBitVecLiteral)?;
                     Ok((value, width))
                 } else {
                     Err(ParseError::InvalidBitVecLiteral)

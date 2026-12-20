@@ -1,11 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! T1 semantic fact extraction: `fn_imms`, `fn_algos`, and `fn_profiles` (V10 Wave 2).
-//!
-//! Runs in a single pass per function inside `analyze_t1` over already-decoded instructions,
-//! CFG structure, xrefs, and `.rodata` slices. Emits only closed enum tags and numeric values
-//! (`INV-RED-1..7`, `INV-DB-5`).
-
 use std::collections::{HashMap, HashSet};
 
 use iced_x86::{
@@ -28,16 +22,9 @@ use yaxpeax_arm::armv8::a64::{
 
 use crate::t0::{CodeRegionSpan, read_virtual_bytes};
 
-/// Maximum distinct immediate constants emitted per function in `fn_imms`.
 pub const MAX_IMMS_PER_FN: usize = 32;
-/// Maximum total `FnImmRecord`s emitted across one slice (keeps wire frames well under 16 MiB).
 pub const MAX_TOTAL_FN_IMMS: usize = 64_000;
-/// Maximum `.rodata` bytes inspected per distinct xref target for algorithm signatures.
 const RODATA_ALGO_WINDOW: usize = 4096;
-
-// ===========================================================================
-// Algorithm Constant Catalog
-// ===========================================================================
 
 const XXH64_PRIMES: [u64; 5] = [
     0x9e37_79b1_85eb_ca87,
@@ -127,8 +114,6 @@ const ZLIB_ORDER_U8: &[u8] = &[
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
-/// Returns `true` when `val` (or its 32/64-bit additive inverse) matches a well-known
-/// cryptographic or hash constant from our catalog.
 pub(crate) fn is_known_algo_const(val: u64, width: u8) -> bool {
     let neg64 = 0u64.wrapping_sub(val);
     let hit64 = |c: u64| val == c || neg64 == c;
@@ -182,11 +167,6 @@ pub(crate) fn is_known_algo_const(val: u64, width: u8) -> bool {
     false
 }
 
-// ===========================================================================
-// Slice-Wide Context & `.rodata` Signature Cache
-// ===========================================================================
-
-/// Cached algorithm-signature matches discovered inside one `.rodata` object.
 #[derive(Debug, Default, Clone, Copy)]
 struct RodataAlgoHits {
     aes_sbox: bool,
@@ -250,14 +230,11 @@ impl RodataAlgoHits {
     }
 }
 
-/// Shared read-only view and `.rodata` scan cache used across all functions in `analyze_t1`.
 pub(crate) struct SemanticsCtx<'a> {
     segs: &'a [SegRecord],
     slice_bytes: &'a [u8],
     code_spans: Vec<(u64, u64)>,
     str_len_by_va: HashMap<u64, u32>,
-    /// Sorted data-table boundary VAs (xref targets + symbol VAs, excluding raw string runs
-    /// so random printable bytes inside a binary S-box or CRC table never split it).
     table_starts: Vec<u64>,
     rodata_cache: HashMap<u64, RodataAlgoHits>,
 }
@@ -311,7 +288,6 @@ impl<'a> SemanticsCtx<'a> {
         self.seg_of(va).is_some() && !self.in_code(va)
     }
 
-    /// True when T0 recorded a NUL-terminated string at `va`.
     fn is_string(&self, va: u64) -> bool {
         let Some(&len) = self.str_len_by_va.get(&va) else {
             return false;
@@ -386,7 +362,6 @@ fn scan_rodata_window(w: &[u8]) -> RodataAlgoHits {
         h.zlib = true;
     }
 
-    // Standard 8-byte paired prefixes for word tables (prevents single-word coincidence).
     if contains_bytes(w, &[0x00, 0x00, 0x00, 0x00, 0x96, 0x30, 0x07, 0x77])
         || contains_bytes(w, &[0x00, 0x00, 0x00, 0x00, 0x77, 0x07, 0x30, 0x96])
     {
@@ -403,7 +378,6 @@ fn scan_rodata_window(w: &[u8]) -> RodataAlgoHits {
         h.crc32c_table = true;
     }
 
-    // 32-bit word scan (4-byte aligned steps cover all standard tables cleanly and fast).
     let mut seen_md5_iv: u8 = 0;
     for chunk in w.as_chunks::<4>().0 {
         let le = u32::from_le_bytes(*chunk);
@@ -436,7 +410,6 @@ fn scan_rodata_window(w: &[u8]) -> RodataAlgoHits {
         h.md5_iv = true;
     }
 
-    // 64-bit word scan (4-byte aligned windows catch both 4- and 8-byte aligned constants).
     if w.len() >= 8 {
         let mut off = 0usize;
         while off + 8 <= w.len() {
@@ -473,25 +446,16 @@ fn scan_rodata_window(w: &[u8]) -> RodataAlgoHits {
     h
 }
 
-// ===========================================================================
-// Per-Function Single-Pass Extractor
-// ===========================================================================
-
-/// Per-function extraction result emitted into `T0T1Facts`.
 pub(crate) struct FnSemanticsOut {
     pub imms: Vec<FnImmRecord>,
     pub algos: Vec<FnAlgoRecord>,
     pub profile: Option<FnProfileRecord>,
 }
 
-/// Internal accumulator collected during the single instruction pass over one function.
 #[derive(Default)]
 struct FnScanAcc {
-    /// All kept nontrivial immediates (`val -> (earliest_insn_va, width)`).
     imms: HashMap<u64, (u64, u8)>,
-    /// All observed 64-bit values (including unfiltered for algorithm matching).
     all_imms64: HashSet<u64>,
-    /// All observed <=32-bit values (for 32-bit algorithm matching).
     all_imms32: HashSet<u32>,
     n_mul: u16,
     n_rot: u16,
@@ -551,7 +515,6 @@ fn should_keep_imm(val: u64, width: u8, ctx: &SemanticsCtx<'_>) -> bool {
     if val < 0x100 {
         return false;
     }
-    // Skip tiny sign-extended negatives (-1 .. -256) that appear as stack/index adjustments.
     if width == 4 && (0xffff_ff00..=0xffff_ffff).contains(&val) {
         return false;
     }
@@ -564,7 +527,6 @@ fn should_keep_imm(val: u64, width: u8, ctx: &SemanticsCtx<'_>) -> bool {
     true
 }
 
-/// Extract `fn_imms`, `fn_algos`, and `fn_profiles` for one function in one pass.
 pub(crate) fn extract_fn_semantics(
     ctx: &mut SemanticsCtx<'_>,
     func: &Function,
@@ -583,7 +545,6 @@ pub(crate) fn extract_fn_semantics(
 
     let n_loops = count_cfg_back_edges(func);
 
-    // Distinct non-code, non-string table xrefs + `.rodata` algorithm signatures.
     let mut seen_tbl: HashSet<u64> = HashSet::new();
     let mut ro_hits = RodataAlgoHits::default();
     for xr in fn_xrefs {
@@ -623,8 +584,6 @@ pub(crate) fn extract_fn_semantics(
 
     let algos = classify_algos(func, fn_flags, n_loops, &acc, &ro_hits);
 
-    // Select up to MAX_IMMS_PER_FN immediates, prioritizing known crypto/hash constants first
-    // so the per-function cap can never drop an algorithm signature constant.
     let mut entries: Vec<(bool, u64, u64, u8)> = acc
         .imms
         .into_iter()
@@ -650,7 +609,6 @@ pub(crate) fn extract_fn_semantics(
     }
 }
 
-/// Append one function's semantic records to the slice accumulators while honoring wire caps.
 pub(crate) fn push_fn_semantics(
     out: FnSemanticsOut,
     fn_imms: &mut Vec<FnImmRecord>,
@@ -670,11 +628,6 @@ pub(crate) fn push_fn_semantics(
     }
 }
 
-// ===========================================================================
-// CFG Back-Edge Counter
-// ===========================================================================
-
-/// Count intra-function CFG back-edges (DFS retreating edges, including self-loops).
 fn count_cfg_back_edges(func: &Function) -> u16 {
     const NEW: u8 = 0;
     const ON_STACK: u8 = 1;
@@ -725,10 +678,6 @@ fn count_cfg_back_edges(func: &Function) -> u16 {
     count
 }
 
-// ===========================================================================
-// ISA-Specific Instruction Scanners
-// ===========================================================================
-
 fn scan_x86(func: &Function, bitness: u32, ctx: &SemanticsCtx<'_>, acc: &mut FnScanAcc) {
     for blk in &func.blocks {
         for insn in &blk.insns {
@@ -743,7 +692,6 @@ fn scan_x86(func: &Function, bitness: u32, ctx: &SemanticsCtx<'_>, acc: &mut FnS
             }
             let m = ins.mnemonic();
 
-            // Immediates.
             for i in 0..ins.op_count() {
                 match ins.op_kind(i) {
                     OpKind::Immediate16 => {
@@ -783,7 +731,6 @@ fn scan_x86(func: &Function, bitness: u32, ctx: &SemanticsCtx<'_>, acc: &mut FnS
                 }
             }
 
-            // Profile counters.
             if matches!(
                 m,
                 IcedMnemonic::Imul | IcedMnemonic::Mul | IcedMnemonic::Mulx
@@ -830,7 +777,6 @@ fn scan_x86(func: &Function, bitness: u32, ctx: &SemanticsCtx<'_>, acc: &mut FnS
                 acc.n_simd = acc.n_simd.saturating_add(1);
             }
 
-            // Shift amounts for TEA / XTEA.
             if matches!(m, IcedMnemonic::Shl | IcedMnemonic::Sal)
                 && x86_imm_shift_amount(&ins) == Some(4)
             {
@@ -844,7 +790,6 @@ fn scan_x86(func: &Function, bitness: u32, ctx: &SemanticsCtx<'_>, acc: &mut FnS
                 }
             }
 
-            // Byte-oriented memory/swap ops (RC4).
             if matches!(m, IcedMnemonic::Movzx | IcedMnemonic::Xchg)
                 || (m == IcedMnemonic::Mov
                     && (0..ins.op_count())
@@ -853,7 +798,6 @@ fn scan_x86(func: &Function, bitness: u32, ctx: &SemanticsCtx<'_>, acc: &mut FnS
                 acc.byte_mem_ops = acc.byte_mem_ops.saturating_add(1);
             }
 
-            // Crypto ISA.
             match m {
                 IcedMnemonic::Aesdec
                 | IcedMnemonic::Aesdeclast
@@ -936,7 +880,6 @@ fn x86_has_vector_reg(ins: &IcedInsn) -> bool {
     })
 }
 
-/// In-flight AArch64 `MOVZ`/`MOVN` + `MOVK` chain for one general register.
 #[derive(Clone, Copy)]
 struct PendingArm64Mov {
     start_va: u64,
@@ -970,7 +913,6 @@ fn scan_arm64(func: &Function, ctx: &SemanticsCtx<'_>, acc: &mut FnScanAcc) {
             let raw = insn.raw();
             let word = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
 
-            // 1. Track MOVZ/MOVN + MOVK chains (emit only final completed value).
             if (word & 0x1F80_0000) == 0x1280_0000 {
                 let is64 = (word >> 31) != 0;
                 let opc = (word >> 29) & 3;
@@ -981,7 +923,6 @@ fn scan_arm64(func: &Function, ctx: &SemanticsCtx<'_>, acc: &mut FnScanAcc) {
                     let imm = u64::from((word >> 5) & 0xFFFF) << shift;
                     let mask = if is64 { u64::MAX } else { 0xFFFF_FFFF };
                     if opc == 0 || opc == 2 {
-                        // MOVN (0) or MOVZ (2): flush any previous unconsumed chain in rd.
                         flush_arm64_slot(&mut regs[rd], ctx, acc);
                         let val = if opc == 0 { !imm & mask } else { imm };
                         regs[rd] = Some(PendingArm64Mov {
@@ -991,7 +932,6 @@ fn scan_arm64(func: &Function, ctx: &SemanticsCtx<'_>, acc: &mut FnScanAcc) {
                             flushed: false,
                         });
                     } else if opc == 3 {
-                        // MOVK: extend an existing MOVZ/MOVN chain on rd (ignored if none).
                         if let Some(p) = regs[rd].as_mut() {
                             let mut v = (p.val & !(0xFFFF_u64 << shift)) | imm;
                             if !is64 {
@@ -1006,7 +946,6 @@ fn scan_arm64(func: &Function, ctx: &SemanticsCtx<'_>, acc: &mut FnScanAcc) {
                 }
             }
 
-            // 2. AArch64 PC-relative literal pool loads: LDR Wt/Xt/St/Dt/Qt, #literal.
             if let Some((lit_va, lit_width)) = arm64_literal_load(insn.va, word)
                 && let Some(bytes) =
                     read_virtual_bytes(ctx.segs, ctx.slice_bytes, lit_va, lit_width)
@@ -1039,12 +978,10 @@ fn scan_arm64(func: &Function, ctx: &SemanticsCtx<'_>, acc: &mut FnScanAcc) {
                 }
             }
 
-            // 3. Decode instruction for reads/writes, profile counters, and crypto ISA.
             let mut reader = U8Reader::new(raw);
             let decoded = decoder.decode(&mut reader).ok();
 
             if let Some(ref dec) = decoded {
-                // Flush any pending register read by this instruction.
                 let touched = arm64_referenced_gprs(&dec.operands);
                 for (r, slot) in regs.iter_mut().enumerate() {
                     if touched & (1u32 << r) != 0 {
@@ -1052,7 +989,6 @@ fn scan_arm64(func: &Function, ctx: &SemanticsCtx<'_>, acc: &mut FnScanAcc) {
                     }
                 }
 
-                // Standalone logical/arithmetic immediates (excluding ADRP/ADD page pairs).
                 let is_page_pair = insn
                     .mem_refs
                     .iter()
@@ -1074,7 +1010,6 @@ fn scan_arm64(func: &Function, ctx: &SemanticsCtx<'_>, acc: &mut FnScanAcc) {
                     }
                 }
 
-                // Profile counters.
                 if matches!(
                     dec.opcode,
                     ArmOpcode::MADD
@@ -1121,27 +1056,23 @@ fn scan_arm64(func: &Function, ctx: &SemanticsCtx<'_>, acc: &mut FnScanAcc) {
                     acc.n_simd = acc.n_simd.saturating_add(1);
                 }
 
-                // Shift amounts for TEA / XTEA (`lsl`/`lsr`/`asr` aliases via `UBFM`/`SBFM`).
                 if matches!(dec.opcode, ArmOpcode::UBFM | ArmOpcode::SBFM) {
                     let top = if (word >> 31) != 0 { 63 } else { 31 };
                     let immr = (word >> 16) & 0x3F;
                     let imms = (word >> 10) & 0x3F;
                     if imms == top {
-                        // LSR / ASR by immr
                         match immr {
                             5 => acc.has_shift_5 = true,
                             11 => acc.has_shift_11 = true,
                             _ => {}
                         }
                     } else if dec.opcode == ArmOpcode::UBFM && imms + 1 == immr {
-                        // LSL by (top + 1 - immr)
                         if top + 1 - immr == 4 {
                             acc.has_shift_4 = true;
                         }
                     }
                 }
 
-                // Byte loads/stores for RC4.
                 if matches!(
                     dec.opcode,
                     ArmOpcode::LDRB | ArmOpcode::LDURB | ArmOpcode::STRB | ArmOpcode::STURB
@@ -1149,7 +1080,6 @@ fn scan_arm64(func: &Function, ctx: &SemanticsCtx<'_>, acc: &mut FnScanAcc) {
                     acc.byte_mem_ops = acc.byte_mem_ops.saturating_add(1);
                 }
 
-                // Crypto ISA.
                 match dec.opcode {
                     ArmOpcode::AESE | ArmOpcode::AESD | ArmOpcode::AESMC | ArmOpcode::AESIMC => {
                         acc.has_aes_isa = true;
@@ -1182,7 +1112,6 @@ fn scan_arm64(func: &Function, ctx: &SemanticsCtx<'_>, acc: &mut FnScanAcc) {
                 acc.n_simd = acc.n_simd.saturating_add(1);
             }
 
-            // Flush & clear registers overwritten by this instruction or across calls.
             if matches!(insn.flow, FlowKind::Call(_) | FlowKind::IndirectCall) {
                 for slot in &mut regs {
                     flush_arm64_slot(slot, ctx, acc);
@@ -1197,14 +1126,12 @@ fn scan_arm64(func: &Function, ctx: &SemanticsCtx<'_>, acc: &mut FnScanAcc) {
                 }
             }
         }
-        // Flush any completed constants still live at basic-block end.
         for slot in &mut regs {
             flush_arm64_slot(slot, ctx, acc);
         }
     }
 }
 
-/// Decode AArch64 PC-relative `LDR (literal)` (`Wt`/`Xt`/`LDRSW`/`St`/`Dt`/`Qt`) -> `(va, width)`.
 fn arm64_literal_load(insn_va: u64, word: u32) -> Option<(u64, usize)> {
     let width = match word & 0xFF00_0000 {
         0x1800_0000 | 0x9800_0000 | 0x1C00_0000 => 4,
@@ -1280,7 +1207,6 @@ fn arm64_has_simd_operand(ops: &[ArmOperand; 4]) -> bool {
     })
 }
 
-/// In-flight ARM32/Thumb `MOVW` + `MOVT` chain for one register.
 #[derive(Clone, Copy)]
 struct PendingArm32Mov {
     start_va: u64,
@@ -1316,11 +1242,8 @@ fn scan_arm32(func: &Function, ctx: &SemanticsCtx<'_>, acc: &mut FnScanAcc) {
             if insn.is_fp_simd {
                 acc.n_simd = acc.n_simd.saturating_add(1);
             }
-            if arm32_is_aes_or_sha_isa(func.isa, insn, acc) {
-                // Flags updated inside helper.
-            }
+            if arm32_is_aes_or_sha_isa(func.isa, insn, acc) {}
 
-            // PC-relative literal pool loads (`ldr rN, [pc, #imm]`).
             for m in &insn.mem_refs {
                 if m.kind == MemRefKind::PcRelative
                     && !m.addr_taken
@@ -1336,7 +1259,6 @@ fn scan_arm32(func: &Function, ctx: &SemanticsCtx<'_>, acc: &mut FnScanAcc) {
                 continue;
             };
 
-            // MOVW + MOVT pair synthesis.
             match (dec.opcode, dec.operands[0], dec.operands[1]) {
                 (A32Opcode::MOV, A32Operand::Reg(rd), A32Operand::Imm32(v)) => {
                     let r = usize::from(rd.number() & 0xF);
@@ -1365,7 +1287,6 @@ fn scan_arm32(func: &Function, ctx: &SemanticsCtx<'_>, acc: &mut FnScanAcc) {
                 _ => {}
             }
 
-            // Flush any register referenced by this instruction.
             for op in dec.operands {
                 match op {
                     A32Operand::Reg(r)
@@ -1381,7 +1302,6 @@ fn scan_arm32(func: &Function, ctx: &SemanticsCtx<'_>, acc: &mut FnScanAcc) {
                 }
             }
 
-            // Profile counters.
             if matches!(
                 dec.opcode,
                 A32Opcode::MUL
@@ -1477,10 +1397,6 @@ fn arm32_is_aes_or_sha_isa(isa: Isa, insn: &DecodedInsn, acc: &mut FnScanAcc) ->
     false
 }
 
-// ===========================================================================
-// Algorithm Classifier (All 27 `AlgoTag` Variants with Exact `hits`/`total`)
-// ===========================================================================
-
 fn classify_algos(
     func: &Function,
     fn_flags: u32,
@@ -1505,13 +1421,11 @@ fn classify_algos(
         }
     };
 
-    // 1. XxHash64 (5 primes)
     let xxh64_hits = XXH64_PRIMES.iter().filter(|&&c| has64(c)).count() as u16;
     if xxh64_hits > 0 {
         push(AlgoTag::XxHash64, xxh64_hits, 5);
     }
 
-    // 2. XxHash32 (5 primes; suppressed when XxHash64 matched)
     if xxh64_hits == 0 {
         let xxh32_hits = XXH32_PRIMES.iter().filter(|&&c| has32(c)).count() as u16;
         if xxh32_hits > 0 {
@@ -1519,7 +1433,6 @@ fn classify_algos(
         }
     }
 
-    // 3. Murmur3 (32-bit or 64-bit constant set)
     let m3_32 = MURMUR3_32.iter().filter(|&&c| has32(c)).count() as u16;
     let m3_64 = MURMUR3_64.iter().filter(|&&c| has64(c)).count() as u16;
     let m3_hits = m3_32.max(m3_64);
@@ -1527,7 +1440,6 @@ fn classify_algos(
         push(AlgoTag::Murmur3, m3_hits, 4);
     }
 
-    // 4. SipHash (4 IVs via imm or `.rodata`)
     let mut sip_mask: u8 = ro.siphash_mask;
     for (i, &c) in SIPHASH_IVS.iter().enumerate() {
         if has64(c) {
@@ -1539,7 +1451,6 @@ fn classify_algos(
         push(AlgoTag::SipHash, sip_hits, 4);
     }
 
-    // 5. Fnv1a (32-bit or 64-bit basis + prime)
     let fnv32 = FNV1A_32.iter().filter(|&&c| has32(c)).count() as u16;
     let fnv64 = FNV1A_64.iter().filter(|&&c| has64(c)).count() as u16;
     let fnv_hits = fnv32.max(fnv64);
@@ -1547,13 +1458,11 @@ fn classify_algos(
         push(AlgoTag::Fnv1a, fnv_hits, 2);
     }
 
-    // 6. SplitMix64 (3 constants)
     let sm_hits = SPLITMIX64_CONSTS.iter().filter(|&&c| has64(c)).count() as u16;
     if sm_hits > 0 {
         push(AlgoTag::SplitMix64, sm_hits, 3);
     }
 
-    // 7. Crc32 (IEEE poly, IEEE table, AArch64 IEEE CRC32 ISA)
     let crc32_hits = u16::from(CRC32_POLYS.iter().any(|&c| has32(c)) || ro.crc32_poly)
         + u16::from(ro.crc32_table_1)
         + u16::from(ro.crc32_table_2 || acc.has_crc32_ieee_isa);
@@ -1561,7 +1470,6 @@ fn classify_algos(
         push(AlgoTag::Crc32, crc32_hits, 3);
     }
 
-    // 8. Crc32c (Castagnoli poly, CRC32C table, hardware CRC32C ISA)
     let crc32c_hits = u16::from(CRC32C_POLYS.iter().any(|&c| has32(c)) || ro.crc32c_poly)
         + u16::from(ro.crc32c_table)
         + u16::from(acc.has_crc32c_isa);
@@ -1569,12 +1477,10 @@ fn classify_algos(
         push(AlgoTag::Crc32c, crc32c_hits, 3);
     }
 
-    // 9. Adler32 (0xfff1 + loop)
     if acc.all_imms32.contains(&ADLER32_MOD) && n_loops > 0 {
         push(AlgoTag::Adler32, 2, 2);
     }
 
-    // 10. Blake2 (checked before SHA-256 / SHA-512 to disambiguate shared IVs)
     let blake2_param = has32(0x0101_0000) || has32(0x0101_0020) || has32(0x0101_0040);
     let blake2_iv_param = (has64(SHA512_H0) && blake2_param)
         || (has32(SHA256_H0) && has32(SHA256_H1) && has32(0x3c6e_f372) && blake2_param);
@@ -1586,7 +1492,6 @@ fn classify_algos(
         push(AlgoTag::Blake2, blake2_hits, 4);
     }
 
-    // 11. Sha256
     let sha256_k =
         u16::from(has32(SHA256_K0) || ro.sha256_k0) + u16::from(has32(SHA256_K1) || ro.sha256_k1);
     let sha256_iv = if blake2_hits == 0 {
@@ -1599,7 +1504,6 @@ fn classify_algos(
         push(AlgoTag::Sha256, sha256_hits, 5);
     }
 
-    // 12. Sha1
     let sha1_k_hits = SHA1_K.iter().filter(|&&c| has32(c)).count() as u16;
     let sha1_extra = u16::from(has32(SHA1_H4) || acc.has_sha1_isa);
     let sha1_hits = sha1_k_hits + sha1_extra;
@@ -1607,7 +1511,6 @@ fn classify_algos(
         push(AlgoTag::Sha1, sha1_hits, 5);
     }
 
-    // 13. Sha512
     let sha512_k =
         u16::from(has64(SHA512_K0) || ro.sha512_k0) + u16::from(has64(SHA512_K1) || ro.sha512_k1);
     let sha512_iv = if blake2_hits == 0 {
@@ -1620,7 +1523,6 @@ fn classify_algos(
         push(AlgoTag::Sha512, sha512_hits, 4);
     }
 
-    // 14. Md5
     let md5_iv_imm = MD5_SHA1_IV.iter().all(|&c| has32(c));
     let md5_hits = u16::from(has32(MD5_T1) || ro.md5_t1)
         + u16::from(has32(MD5_T2) || ro.md5_t2)
@@ -1630,7 +1532,6 @@ fn classify_algos(
         push(AlgoTag::Md5, md5_hits, 4);
     }
 
-    // 15. Aes
     let aes_hits = u16::from(ro.aes_sbox)
         + u16::from(ro.aes_inv_sbox)
         + u16::from(ro.aes_te0 || has32(AES_TE0_0))
@@ -1639,7 +1540,6 @@ fn classify_algos(
         push(AlgoTag::Aes, aes_hits, 4);
     }
 
-    // 16 & 17. ChaCha / Salsa20
     let sigma_imm_hits = CHACHA_SIGMA_WORDS
         .iter()
         .zip(CHACHA_TAU_WORDS.iter())
@@ -1653,7 +1553,6 @@ fn classify_algos(
         0
     };
     if chacha_salsa_hits > 0 {
-        // Salsa20 uses rotations (7, 9, 13, 18); ChaCha uses (16, 12, 8, 7).
         let salsa_rots = (acc.rot_counts & (1 << 13) != 0)
             && ((acc.rot_counts & (1 << 9) != 0) || (acc.rot_counts & (1 << 18) != 0));
         if salsa_rots {
@@ -1663,7 +1562,6 @@ fn classify_algos(
         }
     }
 
-    // 18 & 19. Xtea / Tea
     if has32(TEA_DELTA) && sm_hits == 0 && acc.has_shift_4 && acc.has_shift_5 {
         if acc.has_shift_11 {
             push(AlgoTag::Xtea, 3, 3);
@@ -1672,18 +1570,15 @@ fn classify_algos(
         }
     }
 
-    // 20. Rc4
     if n_loops > 0 && acc.saw_0x100 && acc.saw_0xff && acc.byte_mem_ops >= 2 {
         push(AlgoTag::Rc4, 3, 3);
     }
 
-    // 21. Des
     let des_hits = u16::from(ro.des_sbox) + u16::from(ro.des_ip);
     if des_hits > 0 {
         push(AlgoTag::Des, des_hits, 2);
     }
 
-    // 22. Blowfish (require >= 2 distinct pi words to avoid single-word coincidences)
     let mut bf_mask = ro.blowfish_mask;
     for (i, &c) in BLOWFISH_P.iter().enumerate() {
         if has32(c) {
@@ -1695,27 +1590,22 @@ fn classify_algos(
         push(AlgoTag::Blowfish, bf_hits, 4);
     }
 
-    // 23. Base64
     if ro.base64 {
         push(AlgoTag::Base64, 1, 1);
     }
 
-    // 24. Zlib
     if ro.zlib {
         push(AlgoTag::Zlib, 1, 1);
     }
 
-    // 25. SimdVector
     if acc.n_simd >= 8 {
         push(AlgoTag::SimdVector, 1, 1);
     }
 
-    // 26. JumpTable
     if !func.jump_tables.is_empty() || (fn_flags & FN_FLAG_SWITCH) != 0 {
         push(AlgoTag::JumpTable, 1, 1);
     }
 
-    // 27. BitmixLoop
     if n_loops > 0 && (fn_flags & FN_FLAG_BITMIX) != 0 {
         push(AlgoTag::BitmixLoop, 1, 1);
     }
@@ -1758,7 +1648,6 @@ mod tests {
 
     #[test]
     fn x86_64_xxhash64_hits_5_of_5() {
-        // movabs rax..r8 with all 5 XXH64 primes; ret
         let mut code = Vec::new();
         for (op, prime) in [
             ([0x48u8, 0xb8], XXH64_PRIMES[0]),
@@ -1815,7 +1704,6 @@ mod tests {
             code.extend_from_slice(&encode_arm64_movk(rd, ((prime >> 32) & 0xFFFF) as u16, 2));
             code.extend_from_slice(&encode_arm64_movk(rd, ((prime >> 48) & 0xFFFF) as u16, 3));
         }
-        // ret (0xd65f03c0)
         code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
 
         let segs = [SegRecord {
@@ -1830,7 +1718,6 @@ mod tests {
         let func = analyze_code(Isa::Aarch64, 0x400000, &code);
         let out = run_semantics(&func, &segs, &code);
 
-        // Exactly the 5 final 64-bit primes (no partial MOVZ/MOVK intermediates).
         assert_eq!(out.imms.len(), 5);
         for &prime in &XXH64_PRIMES {
             assert!(
@@ -1850,9 +1737,7 @@ mod tests {
 
     #[test]
     fn aarch64_literal_pool_load_extracts_constant() {
-        // ldr x8, #8 (PC+8); ret; .quad 0x9e3779b185ebca87
         let mut code = Vec::new();
-        // LDR Xt: 0x58000000 | ((imm19 = 2) << 5) | rd=8
         code.extend_from_slice(&(0x5800_0000u32 | (2 << 5) | 8).to_le_bytes());
         code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
         code.extend_from_slice(&XXH64_PRIMES[0].to_le_bytes());
@@ -1880,24 +1765,9 @@ mod tests {
 
     #[test]
     fn x86_64_profile_counts_and_excludes_self_zeroing_xor() {
-        // xor eax, eax         (self-zeroing -> NOT counted)
-        // xorps xmm0, xmm0     (self-zeroing -> NOT counted as xor, IS counted as simd)
-        // loop:
-        //   imul eax, edi      (mul +1)
-        //   rol eax, 5         (rot +1)
-        //   xor eax, esi       (xor +1)
-        //   dec ecx
-        //   jne loop           (loop +1)
-        // ret
         let code: Vec<u8> = vec![
-            0x31, 0xc0, // xor eax, eax
-            0x0f, 0x57, 0xc0, // xorps xmm0, xmm0
-            0x0f, 0xaf, 0xc7, // imul eax, edi
-            0xc1, 0xc0, 0x05, // rol eax, 5
-            0x31, 0xf0, // xor eax, esi
-            0xff, 0xc9, // dec ecx
-            0x75, 0xf4, // jne -12 (back to imul)
-            0xc3, // ret
+            0x31, 0xc0, 0x0f, 0x57, 0xc0, 0x0f, 0xaf, 0xc7, 0xc1, 0xc0, 0x05, 0x31, 0xf0, 0xff,
+            0xc9, 0x75, 0xf4, 0xc3,
         ];
         let segs = [SegRecord {
             va: 0x401000,
@@ -1922,14 +1792,12 @@ mod tests {
 
     #[test]
     fn x86_64_negated_const_and_per_fn_cap_prioritizes_crypto() {
-        // 40 ordinary nontrivial immediates followed by negated XXH64_PRIME1 and TEA_DELTA.
         let mut code = Vec::new();
         for i in 0u32..40 {
             let v = 0x1000_0000u32 + i;
-            code.push(0xb8); // mov eax, imm32
+            code.push(0xb8);
             code.extend_from_slice(&v.to_le_bytes());
         }
-        // movabs rax, -XXH64_PRIMES[0]
         let neg_p1 = 0u64.wrapping_sub(XXH64_PRIMES[0]);
         code.extend_from_slice(&[0x48, 0xb8]);
         code.extend_from_slice(&neg_p1.to_le_bytes());
@@ -1963,12 +1831,10 @@ mod tests {
 
     #[test]
     fn rodata_aes_sbox_and_crc32_table_detected_with_n_tbl() {
-        // Minimal function: ret (with xrefs to two `.rodata` tables).
         let code = [0xc3u8];
         let mut rodata = Vec::new();
         rodata.extend_from_slice(AES_SBOX_PREFIX);
         rodata.resize(32, 0);
-        // CRC32 table at offset 32: table[0]=0, table[1]=0x77073096, table[2]=0xee0e612c, table[3]=0x990951ba
         rodata.extend_from_slice(&0u32.to_le_bytes());
         rodata.extend_from_slice(&0x7707_3096u32.to_le_bytes());
         rodata.extend_from_slice(&0xee0e_612cu32.to_le_bytes());
@@ -2036,11 +1902,6 @@ mod tests {
 
     #[test]
     fn aarch64_profile_mul_rot_xor_and_zero_eor() {
-        // eor w0, w0, w0       (0x4a000000) -> self-zeroing, NOT counted
-        // eor x0, x0, x1       (0xca010000) -> xor +1
-        // mul x0, x0, x1       (0x9b017c00 = madd x0, x0, x1, xzr) -> mul +1
-        // ror x0, x0, #7       (0x93c01c00 = extr x0, x0, x0, #7)  -> rot +1
-        // ret                  (0xd65f03c0)
         let mut code = Vec::new();
         for w in [
             0x4a00_0000u32,
@@ -2083,7 +1944,6 @@ mod tests {
             }
             rodata.extend_from_slice(&c.to_le_bytes());
         }
-        // Sanity check table[1] == 0xF26B8303 and table[128] == 0x82F63B78.
         assert_eq!(
             u32::from_le_bytes([rodata[4], rodata[5], rodata[6], rodata[7]]),
             0xf26b_8303

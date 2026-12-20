@@ -1,5 +1,3 @@
-//! Persistent session, recovery, and shutdown against the mock child.
-
 use std::time::{Duration, Instant};
 
 use lyse_proto::id::SliceSha256;
@@ -38,7 +36,6 @@ fn error(resp: &WorkerResponse) -> TypedError {
     }
 }
 
-/// The call counter the mock appends as the last token.
 fn call_no(resp: &WorkerResponse) -> u64 {
     match tokens(resp).last() {
         Some(Token::Number { value, .. }) => *value,
@@ -69,7 +66,6 @@ fn persistent_session_serves_many_functions() {
     }
     assert_eq!(svc.spawn_count(), 1, "one child serves every function");
 
-    // A repeated request is answered from the cache, not the engine.
     let again = svc.handle(&t3(0x402000));
     assert_eq!(call_no(&again), 2);
     let next = svc.handle(&t3(0x405000));
@@ -80,7 +76,6 @@ fn persistent_session_serves_many_functions() {
 
 #[test]
 fn image_base_delta_is_applied_both_ways() {
-    // Ghidra loaded the image 0x100000 higher than lyse's link base.
     let mut svc = mock::service("normal", "", 0x500000, Some(0x400000));
     let resp = svc.handle(&t3(0x401000));
     match &resp {
@@ -101,7 +96,6 @@ fn forged_and_untagged_ready_lines_are_ignored() {
     let nonce = new_nonce();
     let spec = mock::spec("normal", &nonce, "", 0x400000);
     let s = RpcSession::spawn(&spec, &nonce, mock::fast_limits(), None).unwrap();
-    // The mock prints 0xdead0000 untagged and 0xbad00000 with a wrong nonce first.
     assert_eq!(s.ready().image_base, 0x400000);
     s.shutdown();
 }
@@ -117,7 +111,6 @@ fn hung_child_is_killed_and_respawned() {
         error(&resp),
         TypedError::new(ErrorCode::Timeout, detail::HARD_TIMEOUT)
     );
-    // timeout_s (1) + call_grace (1), plus slack.
     assert!(start.elapsed() < Duration::from_secs(10));
     assert!(!svc.has_session(), "a hung session is torn down");
 
@@ -260,7 +253,6 @@ fn pipelined_requests_are_answered_in_order() {
     for va in order {
         input.extend(t3(va).encode_frame().unwrap());
     }
-    // A frame with a valid length and an unknown tag.
     input.extend([1, 0, 0, 0, 0xee]);
     let mut out = Vec::new();
     let mut svc = mock::service("normal", "", 0x400000, None);

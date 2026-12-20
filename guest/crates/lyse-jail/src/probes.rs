@@ -1,68 +1,36 @@
-//! The self-test plan: which syscalls `--self-test` issues for each profile
-//! and what each must return. The plan is data so it can be unit-tested on
-//! any host; `linux::selftest` executes it.
-//!
-//! Arguments are chosen so that, without the filter, the kernel would give a
-//! different answer (success, `EBADF`, `EFAULT`, `EINVAL`, ...). The self-test
-//! also runs every probe once without a filter as a control and reports
-//! which probes discriminate on the running kernel.
-
 use crate::arch::Arch;
 use crate::bpf::{ENOSYS, EPERM};
 use crate::profile::{CLONE_NEWUSER, PROT_EXEC, Profile};
 use crate::syscalls::Sys;
 
-/// `AF_UNIX`.
 pub const AF_UNIX: u64 = 1;
-/// `AF_INET`.
 pub const AF_INET: u64 = 2;
-/// `AF_INET6`.
 pub const AF_INET6: u64 = 10;
-/// `SOCK_STREAM`.
 pub const SOCK_STREAM: u64 = 1;
-/// `SOCK_DGRAM`.
 pub const SOCK_DGRAM: u64 = 2;
-/// `PROT_READ`.
 pub const PROT_READ: u64 = 1;
-/// `PROT_WRITE`.
 pub const PROT_WRITE: u64 = 2;
-/// `MAP_PRIVATE`.
 pub const MAP_PRIVATE: u64 = 0x02;
-/// `MAP_ANONYMOUS`.
 pub const MAP_ANONYMOUS: u64 = 0x20;
-/// `SIGCHLD`, used as the exit signal of a fork-style `clone`.
 pub const SIGCHLD: u64 = 17;
-/// `READ_IMPLIES_EXEC` from `linux/personality.h`.
 pub const READ_IMPLIES_EXEC: u64 = 0x0040_0000;
-/// `PTRACE_PEEKDATA`.
 pub const PTRACE_PEEKDATA: u64 = 2;
-/// The value of `-1` as a raw syscall argument.
 pub const NEG1: u64 = u64::MAX;
 
-/// One syscall argument of a probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeArg {
-    /// A literal value.
     Imm(u64),
-    /// The address of a page that the runner mapped read-write beforehand.
     Page,
 }
 
-/// What a probe must observe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Expect {
-    /// The syscall fails with this errno.
     Errno(u16),
-    /// The syscall succeeds.
     Success,
-    /// The syscall reaches the kernel: it succeeds or fails with anything
-    /// other than `EPERM`.
     Allowed,
 }
 
 impl Expect {
-    /// Check a raw syscall result (`ret` and `errno` as returned by libc's
-    /// `syscall()`).
     pub fn check(self, ret: i64, errno: i32) -> bool {
         match self {
             Expect::Errno(e) => ret == -1 && errno == e as i32,
@@ -72,16 +40,11 @@ impl Expect {
     }
 }
 
-/// One self-test probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Probe {
-    /// Short name for the report.
     pub name: &'static str,
-    /// The syscall.
     pub sys: Sys,
-    /// Its arguments.
     pub args: [ProbeArg; 6],
-    /// Required result under the profile.
     pub expect: Expect,
 }
 
@@ -116,7 +79,6 @@ const fn denied(name: &'static str, sys: Sys, args: [u64; 6]) -> Probe {
     }
 }
 
-/// Probes shared by both profiles: no sockets, no escape syscalls.
 fn common_denied() -> Vec<Probe> {
     vec![
         denied(
@@ -215,8 +177,6 @@ fn common_denied() -> Vec<Probe> {
     ]
 }
 
-/// The seccomp probes for `profile` on `arch`. Probes whose syscall does
-/// not exist on `arch` are left out.
 pub fn seccomp_probes(profile: Profile, arch: Arch) -> Vec<Probe> {
     let mut v = common_denied();
     match profile {
@@ -315,7 +275,6 @@ mod tests {
         })
     }
 
-    /// Every probe's expectation agrees with what the compiled filter does.
     #[test]
     fn probes_agree_with_filters() {
         for profile in Profile::ALL {

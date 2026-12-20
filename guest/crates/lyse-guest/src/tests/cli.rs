@@ -1,6 +1,3 @@
-//! End-to-end tests of the `lyse-guest` binary over the degraded-tier
-//! transports (`--socket-fd`, `--unix-sock`) with `#!/bin/sh` mock workers.
-
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -30,8 +27,6 @@ struct Fixture {
     verify: PathBuf,
 }
 
-/// All mock scripts are written once, before any test spawns a process, so
-/// no concurrent fork can hold a script open for writing (ETXTBSY).
 fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
@@ -61,9 +56,6 @@ fn fixture() -> &'static Fixture {
     })
 }
 
-/// A resident `w-kuna` mock: it serves frames until its stdin closes. Its
-/// first argument, when given, is a directory where it records each start
-/// (`spawns`) and its clean exit (`clean-exit`).
 fn write_resident(dir: &Path, path: &str, resp: &WorkerResponse) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let resp_path = dir.join("w-kuna.resp");
@@ -168,7 +160,6 @@ fn recv(s: &mut UnixStream) -> Option<WorkerResponse> {
 }
 
 fn assert_quiet(out: &Output) {
-    // INV-RED-5: worker stderr is swallowed inside the guest.
     for stream in [&out.stdout, &out.stderr] {
         assert!(
             !stream.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()),
@@ -199,8 +190,6 @@ fn zone_2a_over_an_inherited_socket_fd() {
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    // SAFETY: dup2 is async-signal-safe; the new fd 3 is not close-on-exec,
-    // while `raw` itself stays close-on-exec for every other spawn.
     unsafe {
         cmd.pre_exec(move || {
             if libc::dup2(raw, 3) < 0 {
@@ -214,7 +203,6 @@ fn zone_2a_over_an_inherited_socket_fd() {
 
     write_frame(&mut host, &t2()).unwrap();
     assert_eq!(recv(&mut host), Some(decompiled()));
-    // Zone 2A never runs a verifier job.
     write_frame(&mut host, &verify_check()).unwrap();
     assert_eq!(
         recv(&mut host),
@@ -223,7 +211,6 @@ fn zone_2a_over_an_inherited_socket_fd() {
             6
         )))
     );
-    // Oversized frame: typed refusal, then the guest closes the channel.
     host.write_all(&(64u32 * 1024 * 1024).to_le_bytes())
         .unwrap();
     assert_eq!(
@@ -265,14 +252,12 @@ fn zone_2a_exits_cleanly_when_the_host_closes() {
         write_frame(&mut host, &t2()).unwrap();
         assert_eq!(recv(&mut host), Some(decompiled()));
     }
-    // w-kuna is resident: one process answered all three T2 requests.
     let spawns = std::fs::read_to_string(log.join("spawns")).unwrap();
     assert_eq!(spawns.lines().count(), 1, "one w-kuna per VM");
     drop(host);
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert_quiet(&out);
-    // The guest shut its resident worker down before it exited.
     assert!(log.join("clean-exit").exists());
 }
 
@@ -296,7 +281,6 @@ fn zone_2b_over_a_unix_socket_path_is_single_shot() {
         .unwrap();
     write_frame(&mut host, &verify_check()).unwrap();
     assert_eq!(recv(&mut host), Some(verdict()));
-    // The guest exits on its own after one check (INV-2B-1).
     assert_eq!(recv(&mut host), None);
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(0));
@@ -325,7 +309,6 @@ fn usage() {
         status(&["--zone", "2a", "--init", "--no-jail-for-test"]),
         Some(2)
     );
-    // fd 0 is /dev/null, not a socket: the channel cannot be opened.
     assert_eq!(
         status(&["--zone", "2a", "--socket-fd", "0", "--no-jail-for-test"]),
         Some(3)

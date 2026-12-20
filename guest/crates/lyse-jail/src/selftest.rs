@@ -1,27 +1,3 @@
-//! `lyse-jail --self-test <profile>` (Linux only).
-//!
-//! Every check runs in a forked child so the reporting process stays
-//! unfiltered. The command exits 0 iff no check fails:
-//!
-//! 1. Control: run every probe of [`crate::probes`] without any filter.
-//! 2. Jailed: `no_new_privs`, a Landlock layer that grants read access to
-//!    one temporary directory only, the profile filter in
-//!    [`Mode::InProcess`], then every probe. Each must give its expected
-//!    result (`EPERM` for denied syscalls).
-//! 3. Landlock: inside the same child, writing into the read-only directory
-//!    and opening `/` must fail with `EACCES`; `jvm-decompiler` also checks
-//!    that `execve` outside the executable paths fails with `EACCES`.
-//!    Skipped when the kernel does not enforce Landlock.
-//! 4. `KILL_PROCESS`: with `--kill-on-violation` semantics, `socket()`
-//!    kills the child with `SIGSYS`. On x86_64, an x32-ABI syscall also
-//!    kills the child.
-//! 5. `strict-rust` only: the exec gate end to end. A child installs the
-//!    gate, this process supervises it, the child's first `execve` (of
-//!    this binary in `--self-test-gate` mode) is let through, and that
-//!    image's own `execve` and `execveat` must fail with `EPERM`. If the
-//!    binary is statically linked, the full launcher path also runs with
-//!    `--self-test-probe`.
-
 use crate::arch::Arch;
 use crate::bpf::SockFilter;
 use crate::config::{FsRules, LandlockMode, Limits, RunConfig};
@@ -38,9 +14,6 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-/// Argument that makes `lyse-jail` exit with a usage error. Used as the
-/// argument of exec attempts that must fail: if one succeeds, the new image
-/// exits 2 and the check fails instead of passing silently.
 pub const ESCAPE_SENTINEL: &str = "--exec-escape-sentinel";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,7 +78,6 @@ impl Report {
     }
 }
 
-/// Symbolic name for common errno values in reports.
 pub fn errno_name(e: i32) -> String {
     let name = match e {
         libc::EPERM => "EPERM",
@@ -133,20 +105,14 @@ fn describe(ret: i64, errno: i32) -> String {
     }
 }
 
-/// Fork, run `f` in the child with the write end of a pipe, and return what
-/// the child wrote plus its wait status. A panic in the child exits 101 and
-/// never unwinds into the caller's frames.
 fn fork_collect<F: FnOnce(RawFd) -> i32>(f: F) -> (String, libc::c_int) {
     let mut fds = [0; 2];
-    // SAFETY: valid out-array.
     assert_eq!(
         unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) },
         0,
         "pipe2"
     );
-    // SAFETY: fresh fds.
     let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    // SAFETY: the child runs `f` and then `_exit`s.
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0, "fork");
     if pid == 0 {
@@ -159,13 +125,11 @@ fn fork_collect<F: FnOnce(RawFd) -> i32>(f: F) -> (String, libc::c_int) {
     let mut out = String::new();
     let _ = std::fs::File::from(r).read_to_string(&mut out);
     let mut status = 0;
-    // SAFETY: our own child.
     unsafe { libc::waitpid(pid, &mut status, 0) };
     (out, status)
 }
 
 fn map_page() -> u64 {
-    // SAFETY: anonymous private mapping.
     let p = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -181,8 +145,6 @@ fn map_page() -> u64 {
 }
 
 fn raw_syscall(nr: u32, a: [u64; 6]) -> (i64, i32) {
-    // SAFETY: probes pass integers or a pointer to a page we own; the
-    // syscalls are expected to be refused or to be harmless.
     let ret = unsafe {
         libc::syscall(
             nr as libc::c_long,
@@ -198,9 +160,7 @@ fn raw_syscall(nr: u32, a: [u64; 6]) -> (i64, i32) {
     (ret as i64, errno)
 }
 
-/// Run the probes and write `P <index> <ret> <errno>` lines to `fd`.
 fn run_probes(probes: &[Probe], arch: Arch, page: u64, fd: RawFd) {
-    // SAFETY: trivial getter.
     let me = unsafe { libc::getpid() };
     for (i, p) in probes.iter().enumerate() {
         let args = p.args.map(|a| match a {
@@ -208,7 +168,6 @@ fn run_probes(probes: &[Probe], arch: Arch, page: u64, fd: RawFd) {
             ProbeArg::Page => page,
         });
         let (ret, errno) = raw_syscall(p.sys.nr(arch).expect("probe filtered by arch"), args);
-        // A fork-style probe that succeeded: the copy leaves at once.
         if unsafe { libc::getpid() } != me {
             unsafe { libc::_exit(0) };
         }
@@ -243,7 +202,6 @@ fn cpath(p: &Path) -> CString {
 }
 
 fn open_probe(path: &CString, flags: libc::c_int) -> (i64, i32) {
-    // SAFETY: valid C string; the fd, if any, is closed right away.
     let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC, 0o600) };
     let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
     if fd >= 0 {
@@ -257,7 +215,6 @@ fn exec_probe(path: &CString) -> (i64, i32) {
     let arg1 = CString::new(ESCAPE_SENTINEL).expect("no NUL");
     let argv = [arg0.as_ptr(), arg1.as_ptr(), std::ptr::null()];
     let envp: [*const libc::c_char; 1] = [std::ptr::null()];
-    // SAFETY: NULL-terminated arrays of valid C strings.
     let r = unsafe { libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
     (
         r as i64,
@@ -270,7 +227,6 @@ fn execveat_probe(path: &CString) -> (i64, i32) {
     let arg1 = CString::new(ESCAPE_SENTINEL).expect("no NUL");
     let argv = [arg0.as_ptr(), arg1.as_ptr(), std::ptr::null()];
     let envp: [*const libc::c_char; 1] = [std::ptr::null()];
-    // SAFETY: as above.
     let r = unsafe {
         libc::syscall(
             libc::SYS_execveat,
@@ -288,7 +244,6 @@ fn execveat_probe(path: &CString) -> (i64, i32) {
 }
 
 fn uname_release() -> String {
-    // SAFETY: utsname is plain data filled by the kernel.
     unsafe {
         let mut u: libc::utsname = std::mem::zeroed();
         if libc::uname(&mut u) != 0 {
@@ -300,7 +255,6 @@ fn uname_release() -> String {
     }
 }
 
-/// Run the self-test for `profile` and return the exit status.
 pub fn run_self_test(profile: Profile) -> i32 {
     let arch = match linux::native_arch() {
         Ok(a) => a,
@@ -326,7 +280,6 @@ pub fn run_self_test(profile: Profile) -> i32 {
         .ok()
         .and_then(|p| std::fs::canonicalize(p).ok());
 
-    // 1. Control.
     let (control_out, _) = fork_collect(|fd| {
         let page = map_page();
         run_probes(&probes, arch, page, fd);
@@ -334,7 +287,6 @@ pub fn run_self_test(profile: Profile) -> i32 {
     });
     let control = probe_results(&parse_lines(&control_out), probes.len());
 
-    // 2 and 3. Jailed.
     let tmp = std::env::temp_dir().join(format!("lyse-jail-selftest-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let setup = std::fs::create_dir(&tmp).and_then(|_| std::fs::write(tmp.join("readable"), b"ok"));
@@ -482,7 +434,6 @@ pub fn run_self_test(profile: Profile) -> i32 {
         None => report.check(false, "landlock", "ruleset status", "no result"),
     }
 
-    // 4. KILL_PROCESS.
     let kill_prog = filter_spec(profile, arch, Mode::InProcess, Violation::KillProcess).compile();
     match kill_prog {
         Ok(kp) => {
@@ -516,7 +467,6 @@ pub fn run_self_test(profile: Profile) -> i32 {
         );
     }
 
-    // 5. Exec gate.
     if profile == Profile::StrictRust {
         gate_checks(arch, self_exe.as_deref(), &mut report);
     }
@@ -531,8 +481,6 @@ fn signal_text(s: Option<libc::c_int>) -> String {
     }
 }
 
-/// Install `prog` in a child, issue one syscall, and return the signal that
-/// killed the child, if any.
 fn killed_by(prog: &[SockFilter], nr: u32, args: [u64; 6]) -> Option<libc::c_int> {
     let (_, status) = fork_collect(|_| {
         let _ = apply_rlimits(&Limits::none());
@@ -577,7 +525,6 @@ fn gate_checks(arch: Arch, self_exe: Option<&Path>, report: &mut Report) {
     };
     let exe_c = cpath(exe);
     let mut fds = [0; 2];
-    // SAFETY: valid out-array.
     if unsafe {
         libc::socketpair(
             libc::AF_UNIX,
@@ -595,9 +542,7 @@ fn gate_checks(arch: Arch, self_exe: Option<&Path>, report: &mut Report) {
         );
         return;
     }
-    // SAFETY: fresh fds.
     let (sp, sc) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    // SAFETY: the child only installs the gate, sends the fd, and execs.
     let pid = unsafe { libc::fork() };
     if pid == 0 {
         drop(sp);
@@ -609,7 +554,6 @@ fn gate_checks(arch: Arch, self_exe: Option<&Path>, report: &mut Report) {
             let arg1 = CString::new("--self-test-gate").ok()?;
             let argv = [arg0.as_ptr(), arg1.as_ptr(), std::ptr::null()];
             let envp: [*const libc::c_char; 1] = [std::ptr::null()];
-            // SAFETY: NULL-terminated arrays of valid C strings.
             unsafe { libc::execve(exe_c.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
             Some(126)
         })()
@@ -635,7 +579,6 @@ fn gate_checks(arch: Arch, self_exe: Option<&Path>, report: &mut Report) {
         Err(e) => report.check(false, "exec-gate", "supervise", e.to_string()),
     }
 
-    // Full launcher path, which needs a statically linked lyse-jail.
     match linux::check_strict_target(exe, arch) {
         Ok(()) => {
             let cfg = RunConfig {
@@ -676,8 +619,6 @@ fn gate_checks(arch: Arch, self_exe: Option<&Path>, report: &mut Report) {
     }
 }
 
-/// `--self-test-gate`: running under the exec gate only. Both exec forms
-/// must fail with `EPERM`.
 pub fn run_gate_probe() -> i32 {
     let path = CString::new("/proc/self/exe").expect("no NUL");
     let (r1, e1) = exec_probe(&path);
@@ -689,9 +630,6 @@ pub fn run_gate_probe() -> i32 {
     }
 }
 
-/// `--self-test-probe <profile>`: running as the jailed target of the
-/// launcher. Runs the profile's probes without installing anything, plus an
-/// exec-escape attempt, and prints one line per probe.
 pub fn run_probe(profile: Profile) -> i32 {
     let Ok(arch) = linux::native_arch() else {
         return 4;
@@ -699,7 +637,6 @@ pub fn run_probe(profile: Profile) -> i32 {
     let probes = seccomp_probes(profile, arch);
     let page = map_page();
     let mut failed = 0;
-    // SAFETY: trivial getter.
     let me = unsafe { libc::getpid() };
     for p in &probes {
         let args = p.args.map(|a| match a {

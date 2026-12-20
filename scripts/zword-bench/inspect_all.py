@@ -9,7 +9,6 @@ from pathlib import Path
 
 from bench_common import CORPUS_BIN, DATA_DIR, KUNA_BIN, OUT_DIR, ZWORD_BIN, run_ghidra, run_timed
 
-# 1. Suite 4 full summary + compile error classification
 db = json.loads((OUT_DIR / "suite4_decbench.json").read_text())
 db_code = json.loads((OUT_DIR / "suite4_decbench_code.json").read_text())
 
@@ -43,7 +42,6 @@ for opt in ["O0", "O2-noinline", "O2"]:
         part = sum(1 for r in ok_sub if r["status"] == "partial")
         print(f"    {eng:14s}: ok={len(ok_sub)}/{len(sub)} partial={part} lines={lines:4d} gotos={gotos:2d} unk={unks:3d} DAT={dats:3d} unaff={unaff:2d}")
 
-# 2. Check Suite 2 Lua sweep complete/partial/failed breakdown
 s2 = json.loads((OUT_DIR / "suite2_lua.json").read_text())
 print("\n=== SUITE 2 LUA SWEEP STATUS BREAKDOWN ===")
 for sw in s2["sweeps"]:
@@ -57,7 +55,6 @@ for sw in s2["sweeps"]:
         f"ghidra: {gh['cold_ms']:.0f}ms ({gh['peak_rss_mib']}MiB) ok={gh['decompiled_ok']}/{gh['recovered_funcs']} fail={gh['failed']} recall={gh['gt_recall']}"
     )
 
-# 3. Inspect luaV_execute on elf-x86_64-lua-stripped across all 3 engines
 syms = json.loads((DATA_DIR / "corpus_symbols.json").read_text())
 luav_va = next(f["va"] for f in syms["elf-x86_64-lua-debug"] if f["name"] == "luaV_execute")
 bin_lua = CORPUS_BIN / "elf-x86_64-lua-stripped"
@@ -85,7 +82,6 @@ try:
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
-# 4. Verify rotl13 with zword rotate macros
 print("\n=== VERIFY ROTL13 WITH ZWORD ROTATE HELPERS ===")
 vcode = json.loads((OUT_DIR / "suite3_verify_code.json").read_text())
 rot_shim = """

@@ -1,5 +1,3 @@
-//! x86-64 and 32-bit x86 backends on `iced-x86` (decoder + instr_info features only).
-
 use iced_x86::{
     CpuidFeature, Decoder as IcedDecoder, DecoderOptions, EncodingKind, FlowControl, Instruction,
     Mnemonic, OpKind, Register,
@@ -7,17 +5,13 @@ use iced_x86::{
 
 use crate::{DecodedInsn, Decoder, FlowKind, Isa, MemRef, MemRefKind, Prologue};
 
-/// Longest x86 instruction.
 const MAX_X86_LEN: usize = 15;
 
-/// Immediates below this value are never reported as possible pointers.
 const MIN_POINTER_IMM: u64 = 0x1_0000;
 
-/// x86-64 decoder backed by `iced-x86`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct X86_64Decoder;
 
-/// 32-bit x86 decoder backed by `iced-x86`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct X86Decoder;
 
@@ -36,24 +30,18 @@ impl Decoder for X86_64Decoder {
 
     fn prologue(&self, bytes: &[u8]) -> Prologue {
         match bytes {
-            // endbr64
             [0xF3, 0x0F, 0x1E, 0xFA, ..] => Prologue::LandingPad,
-            // push rbp; mov rbp, rsp (both encodings)
             [0x55, 0x48, 0x89, 0xE5, ..] | [0x55, 0x48, 0x8B, 0xEC, ..] => Prologue::Strong,
-            // push r12..r15
             [0x41, 0x54..=0x57, ..] => Prologue::Weak,
-            // push rbx / push rbp followed by another push or a stack adjustment
             [0x53 | 0x55, 0x41, 0x54..=0x57, ..]
             | [0x53 | 0x55, 0x53 | 0x55, ..]
             | [0x53 | 0x55, 0x48, 0x83 | 0x81, 0xEC, ..] => Prologue::Weak,
-            // sub rsp, imm8 / imm32
             [0x48, 0x83, 0xEC, ..] | [0x48, 0x81, 0xEC, ..] => Prologue::Weak,
             _ => Prologue::None,
         }
     }
 
     fn mask_relocation(&self, insn: &mut DecodedInsn, lo: usize, hi: usize) {
-        // x86 relocations patch exactly the operand bytes they cover.
         insn.mask_bytes(lo, hi);
     }
 }
@@ -69,8 +57,6 @@ impl Decoder for X86Decoder {
 
     fn padding_len(&self, bytes: &[u8]) -> usize {
         match bytes {
-            // gcc's 32-bit padding: `mov esi, esi`, `lea esi, [esi]`, `lea edi, [edi]`, and
-            // `lea esi, [esi + eiz]` in their disp8 and disp32 forms.
             [0x89, 0xF6, ..] => 2,
             [0x8D, 0x76 | 0x7F, 0x00, ..] => 3,
             [0x8D, 0x74 | 0x7C, 0x26 | 0x27, 0x00, ..] => 4,
@@ -82,15 +68,10 @@ impl Decoder for X86Decoder {
 
     fn prologue(&self, bytes: &[u8]) -> Prologue {
         match bytes {
-            // endbr32
             [0xF3, 0x0F, 0x1E, 0xFB, ..] => Prologue::LandingPad,
-            // push ebp; mov ebp, esp (both encodings)
             [0x55, 0x89, 0xE5, ..] | [0x55, 0x8B, 0xEC, ..] => Prologue::Strong,
-            // push of a callee-saved register (ebx, ebp, esi, edi) followed by another push or a
-            // stack adjustment
             [0x53 | 0x55..=0x57, 0x53 | 0x55..=0x57, ..]
             | [0x53 | 0x55..=0x57, 0x83 | 0x81, 0xEC, ..] => Prologue::Weak,
-            // sub esp, imm8 / imm32
             [0x83, 0xEC, ..] | [0x81, 0xEC, ..] => Prologue::Weak,
             _ => Prologue::None,
         }
@@ -101,7 +82,6 @@ impl Decoder for X86Decoder {
     }
 }
 
-/// Decode one instruction in 64-bit or 32-bit mode.
 fn decode(bitness: u32, va: u64, bytes: &[u8]) -> DecodedInsn {
     let window = &bytes[..bytes.len().min(MAX_X86_LEN)];
     let mut decoder = IcedDecoder::with_ip(bitness, window, va, DecoderOptions::NONE);
@@ -118,8 +98,6 @@ fn decode(bitness: u32, va: u64, bytes: &[u8]) -> DecodedInsn {
 
     let offsets = decoder.get_constant_offsets(&ins);
 
-    // Branch and call targets: iced reports the relative displacement of near branches as an
-    // immediate operand.
     if has_near_branch(&ins) && offsets.has_immediate() {
         let lo = offsets.immediate_offset();
         out.mask_bytes(lo, lo + offsets.immediate_size());
@@ -163,14 +141,11 @@ fn decode(bitness: u32, va: u64, bytes: &[u8]) -> DecodedInsn {
     out
 }
 
-/// Length of the padding instruction or run at `bytes[0]` in 64-bit or 32-bit mode.
 fn padding_len(bitness: u32, bytes: &[u8]) -> usize {
     match bytes {
         [] => 0,
         [0xCC, ..] | [0x90, ..] => 1,
-        // Zero fill; shorter runs are usually the tail of an immediate.
         [0x00, 0x00, 0x00, 0x00, ..] => bytes.iter().take_while(|&&b| b == 0).count(),
-        // Multi-byte nops start with 0F 1F or with prefixes (66, segment overrides).
         [0x0F | 0x66 | 0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65, ..] => {
             let window = &bytes[..bytes.len().min(MAX_X86_LEN)];
             let mut decoder = IcedDecoder::with_ip(bitness, window, 0, DecoderOptions::NONE);
@@ -206,8 +181,6 @@ fn flow_of(ins: &Instruction) -> FlowKind {
         },
         FlowControl::UnconditionalBranch => FlowKind::UncondBranch(near_target(ins)),
         FlowControl::ConditionalBranch => FlowKind::CondBranch(near_target(ins)),
-        // `syscall`, `sysenter`, and `vmcall` are classed as calls by iced but continue at the
-        // next instruction from the analysis point of view.
         FlowControl::Call => match near_target(ins) {
             Some(t) => FlowKind::Call(Some(t)),
             None if ins
@@ -224,7 +197,6 @@ fn flow_of(ins: &Instruction) -> FlowKind {
         FlowControl::Exception => FlowKind::Trap,
         FlowControl::Interrupt => match ins.mnemonic() {
             Mnemonic::Int3 | Mnemonic::Int1 => FlowKind::Trap,
-            // int 3 and int 0x29 (__fastfail) never return; other vectors are system calls.
             Mnemonic::Int if matches!(ins.immediate8(), 0x03 | 0x29) => FlowKind::Trap,
             _ => FlowKind::Fallthrough,
         },
@@ -251,7 +223,6 @@ fn is_fp_simd(ins: &Instruction) -> bool {
             return true;
         }
     }
-    // x87, MMX, and 3DNow! instructions with only implicit register operands (fld1, fninit, emms).
     if ins.cpuid_features().iter().any(|f| {
         matches!(
             f,
@@ -268,7 +239,6 @@ fn is_fp_simd(ins: &Instruction) -> bool {
     }) {
         return true;
     }
-    // FP/SIMD state instructions without SIMD register operands.
     matches!(
         ins.mnemonic(),
         Mnemonic::Ldmxcsr
@@ -293,7 +263,6 @@ fn is_rare(ins: &Instruction) -> bool {
     if ins.mnemonic() == Mnemonic::Int && !matches!(ins.immediate8(), 0x03 | 0x29 | 0x80 | 0x2E) {
         return true;
     }
-    // Far branches and moves to segment registers.
     if ins
         .op_kinds()
         .any(|k| matches!(k, OpKind::FarBranch16 | OpKind::FarBranch32))
@@ -333,7 +302,6 @@ fn is_rare(ins: &Instruction) -> bool {
     )
 }
 
-/// The value of a `mov reg, imm` or `push imm` immediate that could be a pointer.
 fn pointer_immediate(ins: &Instruction) -> Option<u64> {
     let idx = match ins.mnemonic() {
         Mnemonic::Mov if ins.op_count() == 2 && ins.op_kind(0) == OpKind::Register => 1,

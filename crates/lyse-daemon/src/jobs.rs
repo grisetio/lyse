@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Durable job queue, atomic coalescing (`INV-JOB-1`, `INV-JOB-2`), crash recovery,
-//! and immutable rollback-journal snapshot publication (`INV-DB-1`, `INV-DB-2`).
-
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,23 +19,14 @@ use crate::util::{
     publish_sqlite_snapshot, stage_sqlite_snapshot,
 };
 
-/// Default rate-limit interval for `<state>/pub/jobs.db` snapshot publication (§4.2: 50 ms).
 pub const DEFAULT_JOBS_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Interactive priority (open, view miss, claim, check).
 pub const PRIORITY_INTERACTIVE: i64 = 0;
 
-/// Background T2 warm-up (`lysed --bg-t2`). A job at this priority is claimed only
-/// while no foreground job (priority below this) is `queued` or `running`.
 pub const PRIORITY_BACKGROUND_T2: i64 = 5;
 
-/// Background priority (T3 Ghidra decompilation scheduler).
 pub const PRIORITY_BACKGROUND: i64 = 10;
 
-/// Authoritative DDL for `jobs.db`.
-///
-/// The `job` table matches `lyse-cli/src/db.rs::load_job_from_snapshot`:
-/// `SELECT job_id, kind, slice_sha256, state, error_code, created_ms, updated_ms FROM job WHERE job_id = ?1`.
 const JOBS_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS job (
     job_id TEXT PRIMARY KEY,
@@ -63,7 +51,6 @@ CREATE INDEX IF NOT EXISTS idx_job_queue
     ON job(state, priority, created_ms, job_id);
 "#;
 
-/// Errors produced by [`JobStore`].
 #[derive(Debug)]
 pub enum JobStoreError {
     Io(io::Error),
@@ -104,28 +91,24 @@ impl From<SnapshotError> for JobStoreError {
     }
 }
 
-/// Durable typed payload stored in `job.payload` so jobs survive `SIGKILL` (`INV-JOB-1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobPayload {
-    /// Initial `lyse open` job committed before streaming from the caller's `SCM_RIGHTS` FD.
-    OpenPending { expected_size: u64 },
-    /// `lyse open` job after immutable sample copy is stored at `samples/<binary_sha256>`.
+    OpenPending {
+        expected_size: u64,
+    },
     OpenSample {
         binary_sha256: BinarySha256,
         file_size: u64,
     },
-    /// On-demand `lyse view` miss materialization (T2 pseudocode or ASM re-render).
     ViewMiss {
         slice_sha256: SliceSha256,
         entry_va: u64,
         kind: FnRenderKind,
     },
-    /// Non-blocking background T3 deep decompilation (`w-ghidra`).
     DecompT3 {
         slice_sha256: SliceSha256,
         entry_va: u64,
     },
-    /// Agent claim write (`lyse claim ...`).
     Claim {
         fn_id: FnId,
         slice_sha256: SliceSha256,
@@ -134,30 +117,28 @@ pub enum JobPayload {
         value: ClaimValue,
         propose_human: bool,
     },
-    /// Agent claim retraction (`lyse claim --retract <id>`).
     RetractClaim {
         slice_sha256: SliceSha256,
         claim_id: u64,
     },
-    /// Zone 2B verification check forwarded to `lyse-trustd` (`lyse check`).
-    Check { claim_id: u64, mode: CheckMode },
-    /// Background T2 warm-up of `1..=MAX_T2_BATCH_VAS` functions in one worker round trip.
+    Check {
+        claim_id: u64,
+        mode: CheckMode,
+    },
     DecompT2Batch {
         slice_sha256: SliceSha256,
         entry_vas: Vec<u64>,
     },
-    /// Explicit interactive T3 (`w-ghidra`) decompilation (`lyse view 0xVA --c --t3`).
-    /// Unlike [`JobPayload::DecompT3`], library functions are decompiled too.
     ViewDeep {
         slice_sha256: SliceSha256,
         entry_va: u64,
     },
-    /// Opt-in eager whole-binary T2 decompilation (`lyse open --preanalyze`).
-    Preanalyze { slice_sha256: SliceSha256 },
+    Preanalyze {
+        slice_sha256: SliceSha256,
+    },
 }
 
 impl JobPayload {
-    /// Encode to deterministic binary bytes.
     pub fn encode(&self) -> Result<Vec<u8>, JobStoreError> {
         let mut out = Vec::with_capacity(64);
         match self {
@@ -256,7 +237,6 @@ impl JobPayload {
         Ok(out)
     }
 
-    /// Decode from deterministic binary bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, JobStoreError> {
         let (&tag, rest) = bytes
             .split_first()
@@ -403,7 +383,6 @@ impl JobPayload {
     }
 }
 
-/// Summary of one row in `jobs.db` returned to callers and `JobStatus` queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobRecord {
     pub job_id: JobId,
@@ -417,7 +396,6 @@ pub struct JobRecord {
     pub updated_ms: u64,
 }
 
-/// A dequeued job claimed by a worker thread (`state = 'running'`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedJob {
     pub job_id: JobId,
@@ -426,8 +404,6 @@ pub struct QueuedJob {
     pub payload: JobPayload,
 }
 
-/// Durable Zone 1B job queue backed by `<state>/daemon/jobs.db` and published to
-/// `<state>/pub/jobs.db` (`INV-JOB-1`, `INV-JOB-2`, `INV-DB-1`, `INV-DB-2`).
 pub struct JobStore {
     conn: Connection,
     daemon_dir: PathBuf,
@@ -438,7 +414,6 @@ pub struct JobStore {
 }
 
 impl JobStore {
-    /// Open or create `<state>/daemon/jobs.db` (`0700`) and ensure `<state>/pub/` (`0755`).
     pub fn open(state_dir: &Path, publish_min_interval: Duration) -> Result<Self, JobStoreError> {
         let daemon_dir = state_dir.join("daemon");
         let pub_dir = state_dir.join("pub");
@@ -450,8 +425,6 @@ impl JobStore {
             &db_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
-        // WAL + NORMAL gives crash safety across SIGKILL (`INV-JOB-1`: power-loss durability
-        // is explicitly not required for ack, §3.4) while keeping commit latency well under 1 ms (`G-ACK`).
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -483,8 +456,6 @@ impl JobStore {
         self.pub_dir.join("jobs.db")
     }
 
-    /// `INV-JOB-1`: reset any `running` jobs back to `queued` on daemon startup so
-    /// jobs interrupted by `SIGKILL` are re-dispatched and reach a terminal state.
     pub fn reset_running_to_queued(&mut self) -> Result<usize, JobStoreError> {
         let now = now_unix_ms() as i64;
         let updated = self.conn.execute(
@@ -497,11 +468,6 @@ impl JobStore {
         Ok(updated)
     }
 
-    /// Atomically enqueue a job OR coalesce with an existing non-terminal (`queued` | `running`)
-    /// job having the same `job_key` (`INV-JOB-1`, `INV-JOB-2`).
-    ///
-    /// Commits the SQLite transaction BEFORE returning so callers can safely acknowledge
-    /// the returned `JobId` over `lysed.sock`.
     pub fn enqueue_or_coalesce(
         &mut self,
         kind: JobKind,
@@ -559,11 +525,6 @@ impl JobStore {
         Ok((new_id, false))
     }
 
-    /// Claim the highest-priority oldest `queued` job, transitioning it atomically to `running`.
-    ///
-    /// A [`PRIORITY_BACKGROUND_T2`] job is skipped while any foreground job (lower
-    /// priority value) is `queued` or `running`, so warm-up never competes with an
-    /// interactive request for the Zone 2A session.
     pub fn claim_next_queued(&mut self) -> Result<Option<QueuedJob>, JobStoreError> {
         let now = now_unix_ms() as i64;
         let tx = self
@@ -620,7 +581,6 @@ impl JobStore {
         }))
     }
 
-    /// Return a `running` job back to `queued` (used on VM eviction per §5.5).
     pub fn requeue_job(&mut self, job_id: JobId) -> Result<(), JobStoreError> {
         let now = now_unix_ms() as i64;
         self.conn.execute(
@@ -632,7 +592,6 @@ impl JobStore {
         Ok(())
     }
 
-    /// Update a job's persisted payload (e.g. once an `Open` FD has been staged to disk).
     pub fn update_payload(
         &mut self,
         job_id: JobId,
@@ -648,7 +607,6 @@ impl JobStore {
         Ok(())
     }
 
-    /// Associate a discovered `slice_sha256` with a job (e.g. primary slice of `Open`).
     pub fn update_slice(
         &mut self,
         job_id: JobId,
@@ -663,7 +621,6 @@ impl JobStore {
         Ok(())
     }
 
-    /// Mark a job `done` with an optional numeric result ID (claim ID / check exit code).
     pub fn mark_done(
         &mut self,
         job_id: JobId,
@@ -680,7 +637,6 @@ impl JobStore {
         Ok(())
     }
 
-    /// Mark a job `failed` with a closed [`TypedError`].
     pub fn mark_failed(&mut self, job_id: JobId, err: TypedError) -> Result<(), JobStoreError> {
         let now = now_unix_ms() as i64;
         self.conn.execute(
@@ -698,7 +654,6 @@ impl JobStore {
         Ok(())
     }
 
-    /// Mark a job `canceled`.
     pub fn mark_canceled(&mut self, job_id: JobId) -> Result<(), JobStoreError> {
         let now = now_unix_ms() as i64;
         self.conn.execute(
@@ -709,7 +664,6 @@ impl JobStore {
         Ok(())
     }
 
-    /// Look up one job row by ID.
     pub fn get_job(&self, job_id: JobId) -> Result<Option<JobRecord>, JobStoreError> {
         let row = self
             .conn
@@ -787,7 +741,6 @@ impl JobStore {
         }
     }
 
-    /// Count total rows in `jobs.db` (useful for INV-JOB-2 assertions and diagnostics).
     pub fn count_jobs(&self) -> Result<u64, JobStoreError> {
         let count: i64 = self
             .conn
@@ -795,9 +748,6 @@ impl JobStore {
         Ok(count.max(0) as u64)
     }
 
-    /// Stage `<state>/pub/jobs.db` via `VACUUM INTO` if dirty and rate-limit interval has elapsed.
-    /// Call [`StagedSnapshot::finalize`] after dropping any mutex around [`JobStore`] so `fsync`
-    /// and `rename` never block `lysed.sock` acknowledgements (`G-ACK <= 15 ms`).
     pub fn stage_snapshot_rate_limited(&mut self) -> Result<Option<StagedSnapshot>, JobStoreError> {
         if !self.dirty && self.published_db_path().exists() {
             return Ok(None);
@@ -813,8 +763,6 @@ impl JobStore {
         Ok(Some(staged))
     }
 
-    /// Stage `<state>/pub/jobs.db` if it lags the private database, ignoring the rate limit.
-    /// Used before answering a terminal `WaitJob`, so the snapshot already shows the result.
     pub fn stage_snapshot_if_dirty(&mut self) -> Result<Option<StagedSnapshot>, JobStoreError> {
         if !self.dirty && self.published_db_path().exists() {
             return Ok(None);
@@ -822,7 +770,6 @@ impl JobStore {
         self.stage_snapshot_now().map(Some)
     }
 
-    /// Stage `<state>/pub/jobs.db` immediately via `VACUUM INTO` so callers can finalize outside locks.
     pub fn stage_snapshot_now(&mut self) -> Result<StagedSnapshot, JobStoreError> {
         let staged = stage_sqlite_snapshot(&self.conn, &self.pub_dir, "jobs.db")?;
         self.last_published_at = Some(Instant::now());
@@ -830,7 +777,6 @@ impl JobStore {
         Ok(staged)
     }
 
-    /// Publish `<state>/pub/jobs.db` if dirty and rate-limit interval has elapsed (§4.2).
     pub fn publish_snapshot_rate_limited(&mut self) -> Result<bool, JobStoreError> {
         match self.stage_snapshot_rate_limited()? {
             Some(staged) => {
@@ -841,7 +787,6 @@ impl JobStore {
         }
     }
 
-    /// Immediately publish immutable rollback-journal `<state>/pub/jobs.db` (`0444`, `INV-DB-1`).
     pub fn publish_snapshot_now(&mut self) -> Result<(), JobStoreError> {
         publish_sqlite_snapshot(&self.conn, &self.pub_dir, "jobs.db")?;
         self.last_published_at = Some(Instant::now());
@@ -961,12 +906,10 @@ mod tests {
             )
             .unwrap();
 
-        // Foreground first; while it runs, the T2 warm-up is held back (T3 is not).
         assert_eq!(js.claim_next_queued().unwrap().unwrap().job_id, fg_id);
         assert_eq!(js.claim_next_queued().unwrap().unwrap().job_id, t3_id);
         assert!(js.claim_next_queued().unwrap().is_none());
 
-        // Once the foreground job is terminal, the warm-up runs.
         js.mark_done(fg_id, None).unwrap();
         let next = js.claim_next_queued().unwrap().unwrap();
         assert_eq!(next.job_id, bg_id);

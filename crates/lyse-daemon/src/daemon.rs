@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Core Zone 1B daemon (`LyseDaemon`): fast `lysed.sock` accept loop (`G-ACK <= 15 ms`),
-//! durable job execution (`INV-JOB-1`, `INV-JOB-2`), §8.2 engine routing, `trustd.sock`
-//! forwarding, and background T3 scheduler + idle VM eviction.
-
 use std::collections::HashMap;
 use std::fs::{self, Permissions};
 use std::io::{self, Read};
@@ -49,7 +45,6 @@ use crate::util::{ensure_dir_mode, fill_random, is_regular_file_fd, poll_listene
 use crate::zone2a::{Zone2ATransport, publish_caps_tsv};
 use crate::zone3::{TraceContext, TraceRefused, Zone3Service, image_base_from_facts};
 
-/// Runtime configuration for [`LyseDaemon`].
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub state_dir: PathBuf,
@@ -60,42 +55,21 @@ pub struct DaemonConfig {
     pub jobs_publish_interval: Duration,
     pub facts_publish_interval: Duration,
     pub enable_background_t3: bool,
-    /// When `true` (default), claim writes re-render already-cached `fn/` files for affected
-    /// functions at the new generation `G` before marking the claim job `done`.
-    /// Set to `false` only in tests that want to observe a pure miss on old `fn/` files.
     pub rerender_cached_fn_on_claim: bool,
     pub claims_sync_timeout: Duration,
-    /// Zone 3 trace service (`lyse run`, §5.7). `None` loads `<state>/zone3/zone3.conf`
-    /// at start; without that file every `RunTrace` is `unsupported`.
     pub zone3: Option<Arc<Zone3Service>>,
-    /// Background T2 warm-up (`lysed --bg-t2`): after `AnalyzeT0T1`, queue
-    /// [`BG_T2_BATCH`]-function `DecompileT2Batch` jobs for up to [`BG_T2_MAX_FNS`]
-    /// application functions, run only while no foreground job is queued or running.
-    /// Default `false`, so a cold `lyse view` miss stays a miss.
     pub bg_t2: bool,
-    /// Concrete `w-sleigh` micro-emulation (`EvalFn`, §8.1 `eval-fn`): `lysed --enable-eval`
-    /// or `LYSE_ENABLE_EVAL=1`. Default `false`, so a strict static-only daemon answers
-    /// every `EvalFn` `unsupported`. `SolveTransform` never needs it.
     pub enable_eval: bool,
 }
 
-/// Functions per background T2 warm-up job.
 pub const BG_T2_BATCH: usize = 8;
 
-/// Application functions warmed by background T2 per opened slice.
 pub const BG_T2_MAX_FNS: usize = 48;
 
-/// Upper bound on one `WaitJob` block.
 pub const MAX_WAIT_JOB_SECS: u32 = 3600;
 
-/// Application functions decompiled by one opt-in `Preanalyze` job (`lyse open
-/// --preanalyze`). Bounds the job's run time; already-cached functions are not counted,
-/// so a repeated `Preanalyze` continues where the last one stopped.
 pub const PREANALYZE_MAX_FNS: usize = 16_384;
 
-/// Functions per `DecompileT2Batch` round trip inside a `Preanalyze` job. Larger than
-/// [`BG_T2_BATCH`] because the user asked for the whole binary, so fewer published
-/// generations matter more than the latency a concurrent view miss sees.
 pub const PREANALYZE_BATCH: usize = lyse_proto::wire::MAX_T2_BATCH_VAS;
 
 impl DaemonConfig {
@@ -128,9 +102,6 @@ struct SharedState {
     config: DaemonConfig,
     caps: CapabilityMatrix,
     jobs: Mutex<JobStore>,
-    /// Serializes `pub/jobs.db` staging and `finalize()` (`fsync`+`rename`) outside `jobs`
-    /// so concurrent publishers never overwrite newer snapshots with older ones and
-    /// `wait_job` always observes the finalized snapshot. Lock order: `jobs_publish_lock` -> `jobs`.
     jobs_publish_lock: Mutex<()>,
     samples: SampleStore,
     workspaces: Mutex<HashMap<SliceSha256, Arc<Mutex<WorkspaceStore>>>>,
@@ -138,21 +109,15 @@ struct SharedState {
     transport: Arc<dyn Zone2ATransport>,
     zone3: Arc<Zone3Service>,
     work_notify: (Mutex<u64>, Condvar),
-    /// `WaitJob` waiters keyed by job; the flag is set and the `Condvar` notified when
-    /// the job reaches `done`, `failed`, or `canceled`.
     job_waiters: Mutex<HashMap<JobId, JobWaiter>>,
     shutdown: AtomicBool,
 }
 
 type JobWaiter = Arc<(Mutex<bool>, Condvar)>;
 
-/// Decompiler route for one `FnRenderKind::C` view (see [`SharedState::c_route`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CRoute {
-    /// T2 (`w-kuna`). With `t3_fallback`, a T2 error, timeout, or empty token stream
-    /// retries on T3 (`w-ghidra`); the T2 result stands when T3 also fails.
     T2 { t3_fallback: bool },
-    /// The row has no T2 engine (`decomp-fast` unsupported): T3 only.
     T3Only,
 }
 
@@ -188,8 +153,6 @@ impl SharedState {
         }
     }
 
-    /// Wake every `WaitJob` blocked on `job_id`. Call after the job's terminal state is
-    /// committed to `jobs.db`.
     fn notify_job_terminal(&self, job_id: JobId) {
         let waiter = self
             .job_waiters
@@ -237,7 +200,6 @@ impl SharedState {
             .is_file()
     }
 
-    /// Return the cached [`TargetFormatIsa`] of an existing workspace without creating one.
     fn workspace_target_format(&self, slice_sha256: SliceSha256) -> Option<TargetFormatIsa> {
         if !self.workspace_exists_on_disk(slice_sha256) {
             return None;
@@ -247,8 +209,6 @@ impl SharedState {
         ws.target_format()
     }
 
-    /// Return the originating mobile container `(kind, binary_sha256)` of an existing workspace
-    /// without creating one.
     fn workspace_container_info(
         &self,
         slice_sha256: SliceSha256,
@@ -261,8 +221,6 @@ impl SharedState {
         ws.container_info().ok().flatten()
     }
 
-    /// Return `(slice_basename_sha256, container_package_sha256)` of an existing workspace
-    /// without creating one.
     fn workspace_mobile_trace_hashes(
         &self,
         slice_sha256: SliceSha256,
@@ -281,12 +239,6 @@ impl SharedState {
         (basename, pkg)
     }
 
-    /// Enforce the effective [`CapabilityMatrix`] derived from `Sandbox::prove()` at startup
-    /// (`INV-TIER-1`, `INV-OUT-3`, §8.1).
-    ///
-    /// When `target` is known, checks that exact `(host, guest, target, op)` cell.
-    /// When `target` is not yet known (e.g. `Open`), checks whether any target on this
-    /// host/guest supports `op` (so an empty matrix from an unproven tier rejects everything).
     fn check_capability(
         &self,
         op: Operation,
@@ -324,19 +276,12 @@ impl SharedState {
         Err(Vec::new())
     }
 
-    /// T3 (`w-ghidra`) may be used without an explicit request: background T3 and the
-    /// automatic `T2 -> T3` view fallback. A transport that knows whether `w-ghidra` is
-    /// present decides; otherwise `--disable-bg-t3` (`enable_background_t3 = false`)
-    /// means the operator did not provision T3.
     fn t3_provisioned(&self) -> bool {
         self.transport
             .t3_provisioned()
             .unwrap_or(self.config.enable_background_t3)
     }
 
-    /// Route a `FnRenderKind::C` view of `target` (§8.2): T2 when the row supports
-    /// `decomp-fast`, with T3 as fallback when T3 is provisioned and the row supports
-    /// `decomp-deep`; T3 alone when only `decomp-deep` is supported (RISC-V, MIPS).
     fn c_route(&self, target: Option<TargetFormatIsa>) -> Result<CRoute, Vec<DegradedReason>> {
         let t3 =
             self.t3_provisioned() && self.check_capability(Operation::DecompDeep, target).is_ok();
@@ -347,9 +292,6 @@ impl SharedState {
         }
     }
 
-    /// Validate agent-supplied `(binary_sha256, slice_id, slice_sha256)` strictly against
-    /// the authoritative `meta` table stored in the workspace's own `facts.db`, and return
-    /// the authoritative identity together with `fn.fn_content_hash` if present.
     fn validate_claim_workspace_identity(
         &self,
         fn_id: &FnId,
@@ -380,8 +322,6 @@ impl SharedState {
         Ok((auth_bin, auth_slice_id, auth_slice_sha, fn_hash))
     }
 
-    /// Validate that `RetractClaim`'s workspace exists with valid `facts.db` identity and
-    /// does not disagree with the claim's recorded `slice_sha256` in `claims.db`.
     fn validate_retract_workspace_identity(
         &self,
         slice_sha256: SliceSha256,
@@ -415,7 +355,6 @@ impl SharedState {
     }
 }
 
-/// Running Zone 1B `lysed` daemon handle.
 pub struct LyseDaemon {
     shared: Arc<SharedState>,
     sock_path: PathBuf,
@@ -426,10 +365,6 @@ pub struct LyseDaemon {
 }
 
 impl LyseDaemon {
-    /// Start `lysed` by binding `config.sock_path` (`0660`).
-    ///
-    /// The socket is bound only after `pub/caps.tsv` is published and `jobs.db` is open
-    /// and recovered, so a client that can connect is always served.
     pub fn start(config: DaemonConfig, transport: Arc<dyn Zone2ATransport>) -> io::Result<Self> {
         let shared = Self::prepare_shared(config, transport)?;
         let sock_path = &shared.config.sock_path;
@@ -444,7 +379,6 @@ impl LyseDaemon {
         Self::launch(shared, listener, true)
     }
 
-    /// Start `lysed` using a pre-bound or socket-activated [`UnixListener`].
     pub fn start_with_listener(
         config: DaemonConfig,
         transport: Arc<dyn Zone2ATransport>,
@@ -455,8 +389,6 @@ impl LyseDaemon {
         Self::launch(shared, listener, owns_sock_file)
     }
 
-    /// Prove capabilities, publish `pub/caps.tsv`, open the sample store and `jobs.db`,
-    /// and recover interrupted jobs. Binds nothing.
     fn prepare_shared(
         config: DaemonConfig,
         transport: Arc<dyn Zone2ATransport>,
@@ -465,11 +397,7 @@ impl LyseDaemon {
         ensure_dir_mode(&config.state_dir.join("pub"), 0o755)?;
         ensure_dir_mode(&config.state_dir.join("ws"), 0o755)?;
 
-        // INV-CAP-1 & INV-TIER-1: prove sandbox tier and publish `pub/caps.tsv` at startup.
         let caps = transport.prove_capabilities();
-        // Zone 3 (`lyse run`): a provisioned backend that proves itself marks the `run`
-        // cells of its targets `supported`. Only on a host whose Zone 2A tier proved itself,
-        // because a trace needs an opened workspace.
         let zone3 = config
             .zone3
             .clone()
@@ -478,8 +406,6 @@ impl LyseDaemon {
             Some(host) if host_has_proven_tier(&caps, host) => zone3.augment_caps(&caps, host),
             _ => caps,
         };
-        // Zone 2A `w-sleigh`: `solve-transform` on every proven native row when the worker
-        // is provisioned, and `eval-fn` only with `--enable-eval` as well.
         let caps = if transport.sleigh_provisioned() {
             caps.with_sleigh(config.enable_eval)
         } else {
@@ -491,7 +417,6 @@ impl LyseDaemon {
         let mut jobs = JobStore::open(&config.state_dir, config.jobs_publish_interval)
             .map_err(|e| io::Error::other(e.to_string()))?;
 
-        // INV-JOB-1: reset any `running` jobs from a previous crashed/SIGKILLed run back to `queued`.
         let recovered = jobs
             .reset_running_to_queued()
             .map_err(|e| io::Error::other(e.to_string()))?;
@@ -515,7 +440,6 @@ impl LyseDaemon {
         }))
     }
 
-    /// Spawn worker, housekeeper, and accept threads over a prepared [`SharedState`].
     fn launch(
         shared: Arc<SharedState>,
         listener: UnixListener,
@@ -549,7 +473,6 @@ impl LyseDaemon {
                 .spawn(move || accept_loop(listener, st))?
         };
 
-        // Wake workers immediately in case `reset_running_to_queued` recovered pending work.
         shared.wake_workers();
 
         Ok(Self {
@@ -570,7 +493,6 @@ impl LyseDaemon {
         &self.shared.transport
     }
 
-    /// Trigger graceful shutdown, flush snapshots, reap worker threads, and stop Zone 2A sessions.
     pub fn stop(mut self) {
         self.stop_inner();
     }
@@ -603,10 +525,6 @@ impl Drop for LyseDaemon {
         self.stop_inner();
     }
 }
-
-// ===========================================================================
-// Fast `lysed.sock` Accept & Dispatch Loop (`G-ACK <= 15 ms`)
-// ===========================================================================
 
 fn accept_loop(listener: UnixListener, shared: Arc<SharedState>) {
     while !shared.shutdown.load(Ordering::Relaxed) {
@@ -701,8 +619,6 @@ fn handle_client_connection(mut stream: UnixStream, shared: Arc<SharedState>) {
     };
 
     if let DaemonRequest::RunTrace(trace) = req {
-        // Zone 3 traces run to completion on this connection thread within the script's
-        // wall-clock budget and answer with the closed `RunTraceResponse` frame.
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
         let resp = run_trace_request(&shared, &trace);
         let _ = write_frame(&mut stream, &resp);
@@ -725,22 +641,16 @@ fn handle_client_connection(mut stream: UnixStream, shared: Arc<SharedState>) {
     let _ = write_frame(&mut stream, &resp);
 }
 
-/// `true` when any cell of `host` is not `unsupported` (the Zone 2A tier proved itself).
 fn host_has_proven_tier(caps: &CapabilityMatrix, host: HostOsIsa) -> bool {
     caps.iter()
         .any(|(k, c)| k.host == host && c.level != SupportLevel::Unsupported)
 }
 
-/// Handle `DaemonRequest::RunTrace` (§5.7, INV-3-1, INV-OUT-3). Creates no job row: an
-/// `unsupported` request returns before anything is started, and a supported one returns
-/// the bounded summary when the disposable VM has been reverted.
 fn run_trace_request(shared: &SharedState, req: &Zone3TraceRequest) -> RunTraceResponse {
     if req.script.validate().is_err() {
         return RunTraceResponse::Error(TypedError::new(ErrorCode::InvalidRequest, 300));
     }
     if !shared.workspace_exists_on_disk(req.slice_sha256) {
-        // Without a provisioned backend the answer is `unsupported`, as for every host
-        // where the capability matrix marks `run` unsupported (§3.4).
         if !shared.zone3.is_enabled() {
             return RunTraceResponse::Unsupported {
                 reasons: Vec::new(),
@@ -763,9 +673,6 @@ fn run_trace_request(shared: &SharedState, req: &Zone3TraceRequest) -> RunTraceR
         if let Some((kind, container_sha)) = container_info {
             match kind {
                 ContainerKind::Ipa => {
-                    // S15 & S25: Refuse container-only IPAs with zero extracted native Mach-O slices.
-                    // When a native slice exists and an iOS target is selected, pass the full `.ipa`
-                    // (`samples/<container_sha>`) so Vphone/IosDevice install the full `.app` bundle.
                     if req.slice_sha256 == SliceSha256(*container_sha.as_sha256()) {
                         return RunTraceResponse::Error(TypedError::new(
                             ErrorCode::Unsupported,
@@ -829,8 +736,6 @@ fn run_trace_request(shared: &SharedState, req: &Zone3TraceRequest) -> RunTraceR
     if let Err(reasons) = shared.check_capability(Operation::Run, Some(target)) {
         return RunTraceResponse::Unsupported { reasons };
     }
-    // S33: Pass `module_basename_sha256` and `expected_package_sha256` only when running
-    // the container sample; on the native fallback path the slice is staged as `/run/lyse/target`.
     let (module_basename_sha256, expected_package_sha256) = if use_container_sample {
         shared.workspace_mobile_trace_hashes(req.slice_sha256)
     } else {
@@ -856,8 +761,6 @@ fn run_trace_request(shared: &SharedState, req: &Zone3TraceRequest) -> RunTraceR
     }
 }
 
-/// Read the authoritative `(fn_id, fn_content_hash)` table from one workspace's private
-/// `facts.db` so `lyse-trustd` can enforce §4.3 uniqueness without trusting the CLI.
 fn read_workspace_fn_hashes(
     shared: &SharedState,
     slice_sha256: SliceSha256,
@@ -925,9 +828,6 @@ fn read_workspace_fn_hashes(
     Ok(out)
 }
 
-/// Handle `DaemonRequest::TransferClaims` (§4.3): gather authoritative `(fn_id, fn_content_hash)`
-/// tables for both slices from `facts.db`, forward to Zone 1A `lyse-trustd`, and on mutation
-/// synchronize & republish the destination workspace (INV-GEN-3).
 fn run_transfer_claims_request(
     shared: &SharedState,
     src_slice_sha256: SliceSha256,
@@ -966,8 +866,6 @@ fn run_transfer_claims_request(
         _ => return TransferClaimsDaemonResponse::Error(TypedError::new(ErrorCode::Internal, 160)),
     };
 
-    // INV-GEN-3: when claims were transferred, wait for `trust-pub/claims.db` to cover
-    // `resp.claims_seq` and republish the destination workspace before replying.
     if !resp.dry_run && resp.transferred_claims > 0 {
         let claims_db = shared.config.claims_db_path();
         let observed_seq = match wait_for_claims_seq(
@@ -1027,32 +925,21 @@ fn run_transfer_claims_request(
     TransferClaimsDaemonResponse::TransferCompleted(resp)
 }
 
-/// `lysed` error details for `SolveTransform` and `EvalFn`.
 mod sleigh_detail {
-    /// The request failed its closed-schema validation.
     pub const INVALID: u64 = 400;
-    /// No workspace for `slice_sha256`.
     pub const NO_WORKSPACE: u64 = 401;
-    /// The workspace has no recorded target format.
     pub const NO_FORMAT: u64 = 402;
-    /// The workspace identity could not be read.
     pub const IDENTITY: u64 = 403;
-    /// `w-sleigh` answered with a result that does not answer the request.
     pub const MISMATCH: u64 = 404;
-    /// Zone 2A answered with another response kind.
     pub const KIND: u64 = 405;
 }
 
-/// Resolve the Zone 2A session of a `w-sleigh` request for `slice_sha256`: enforce `op`'s
-/// capability cell for the workspace's target (`INV-TIER-1`, `INV-OUT-3`) and return the
-/// workspace's `binary_sha256`. Creates no job row and never starts a worker on refusal.
 fn sleigh_session(
     shared: &SharedState,
     op: Operation,
     slice_sha256: SliceSha256,
 ) -> Result<BinarySha256, DaemonResponse> {
     if !shared.workspace_exists_on_disk(slice_sha256) {
-        // Without the operation anywhere the answer is `unsupported`, whatever the slice.
         return Err(match shared.check_capability(op, None) {
             Err(reasons) => DaemonResponse::Unsupported { reasons },
             Ok(()) => DaemonResponse::Error(TypedError::new(
@@ -1084,9 +971,6 @@ fn sleigh_session(
     Ok(binary)
 }
 
-/// One `w-sleigh` round trip on the slice's Zone 2A session (`INV-2A-1`). The RPC is
-/// bounded by the transport's per-request timeout; the request's own budgets
-/// (`timeout_ms`, `max_insns`) are capped by its closed schema.
 fn sleigh_round_trip(
     shared: &SharedState,
     op: Operation,
@@ -1101,8 +985,6 @@ fn sleigh_round_trip(
     }
 }
 
-/// Handle `DaemonRequest::SolveTransform` (§8.1 `solve-transform`): a pure-static solve
-/// on `w-sleigh`, answered on the connection thread without a job row.
 fn run_solve_transform(shared: &SharedState, req: &SolveTransformRequest) -> DaemonResponse {
     if req.validate().is_err() {
         return DaemonResponse::Error(TypedError::new(
@@ -1117,7 +999,6 @@ fn run_solve_transform(shared: &SharedState, req: &SolveTransformRequest) -> Dae
         req.slice_sha256,
         worker_req,
     ) {
-        // Zone 2A is not trusted to answer the request it was sent.
         Ok(WorkerResponse::SolveTransform(res)) if res.answers(req) => {
             DaemonResponse::SolveTransform(res)
         }
@@ -1133,9 +1014,6 @@ fn run_solve_transform(shared: &SharedState, req: &SolveTransformRequest) -> Dae
     }
 }
 
-/// Handle `DaemonRequest::EvalFn` (§8.1 `eval-fn`): concrete micro-emulation on
-/// `w-sleigh`, only when `lysed` runs with `--enable-eval` (the `eval-fn` cells are
-/// `unsupported` otherwise). Answered on the connection thread without a job row.
 fn run_eval_fn(shared: &SharedState, req: &EvalFnRequest) -> DaemonResponse {
     if req.validate().is_err() {
         return DaemonResponse::Error(TypedError::new(
@@ -1164,7 +1042,6 @@ fn dispatch_request(
     maybe_fd: Option<OwnedFd>,
 ) -> DaemonResponse {
     match req {
-        // Wave 1: `lyse run` is unsupported and creates NO job (§3.4, §8.1, INV-OUT-3).
         DaemonRequest::Run { slice_sha256, .. } => {
             let target = shared.workspace_target_format(slice_sha256);
             match shared.check_capability(Operation::Run, target) {
@@ -1175,12 +1052,10 @@ fn dispatch_request(
             }
         }
 
-        // Answered by `run_trace_request` on the connection thread; never reaches here.
         DaemonRequest::RunTrace(_) => {
             DaemonResponse::Error(TypedError::new(ErrorCode::Internal, 9))
         }
 
-        // Answered by `run_transfer_claims_request` on the connection thread; never reaches here.
         DaemonRequest::TransferClaims { .. } => {
             DaemonResponse::Error(TypedError::new(ErrorCode::Internal, 10))
         }
@@ -1196,9 +1071,6 @@ fn dispatch_request(
             timeout_secs,
         } => wait_job(shared, job_id, timeout_secs),
 
-        // §3.6: Receive target FD via SCM_RIGHTS ONLY (never open an agent-supplied path, INV-OPEN-1).
-        // Enforce CapabilityMatrix BEFORE creating any job row (`INV-TIER-1`, `INV-OUT-3`).
-        // Commit job row to `jobs.db` BEFORE acknowledging (`INV-JOB-1`, `G-ACK <= 15 ms`).
         DaemonRequest::Open { expected_size } => {
             if let Err(reasons) = shared.check_capability(Operation::Index, None) {
                 return DaemonResponse::Unsupported { reasons };
@@ -1244,10 +1116,6 @@ fn dispatch_request(
                         return DaemonResponse::Error(TypedError::new(ErrorCode::Internal, 5));
                     }
                 };
-                // Register the caller's FD while still holding `shared.jobs` so no worker
-                // thread can claim `OpenPending` before `pending_open_fds` contains `job_id`.
-                // Lock order: `shared.jobs` -> `shared.pending_open_fds` (`run_open_pending`
-                // locks `pending_open_fds` without holding `shared.jobs`).
                 if !coalesced && let Ok(mut map) = shared.pending_open_fds.lock() {
                     map.insert(job_id, fd);
                 }
@@ -1290,8 +1158,6 @@ fn dispatch_request(
             enqueue_interactive(shared, job_kind, Some(slice_sha256), key, &payload)
         }
 
-        // Explicit T3 of one function. Library functions are decompiled too (§8.2 Rule 4
-        // only limits background T3).
         DaemonRequest::ViewDeep {
             slice_sha256,
             entry_va,
@@ -1320,8 +1186,6 @@ fn dispatch_request(
             wait_if_requested(shared, resp, wait, timeout_secs)
         }
 
-        // Opt-in eager T2 of the whole binary. `Open` stays lazy; only this request
-        // decompiles functions nobody has viewed.
         DaemonRequest::Preanalyze {
             slice_sha256,
             wait,
@@ -1453,8 +1317,6 @@ fn job_status_response(shared: &SharedState, job_id: JobId) -> DaemonResponse {
     }
 }
 
-/// With `wait`, turn a `JobAccepted` into the `JobStatus` that [`wait_job`] returns once
-/// the job is terminal or `timeout_secs` elapses. Other answers pass through.
 fn wait_if_requested(
     shared: &SharedState,
     resp: DaemonResponse,
@@ -1469,12 +1331,7 @@ fn wait_if_requested(
     }
 }
 
-/// `DaemonRequest::WaitJob`: block on the job's waiter until it is terminal, the timeout
-/// (capped at [`MAX_WAIT_JOB_SECS`]) elapses, or the daemon shuts down, then answer
-/// `JobStatus`. A terminal answer also flushes `pub/jobs.db` when it is behind, so a
-/// client that next reads the snapshot (e.g. `job.slice_sha256` of an `open`) sees it.
 fn wait_job(shared: &SharedState, job_id: JobId, timeout_secs: u32) -> DaemonResponse {
-    // Register before the first status check so a transition in between is not missed.
     let waiter: JobWaiter = match shared.job_waiters.lock() {
         Ok(mut m) => Arc::clone(
             m.entry(job_id)
@@ -1503,12 +1360,10 @@ fn wait_job(shared: &SharedState, job_id: JobId, timeout_secs: u32) -> DaemonRes
         let Ok(guard) = lock.lock() else {
             break resp;
         };
-        // Bounded slices keep shutdown responsive; a notification ends the wait at once.
         let slice = (deadline - now).min(Duration::from_millis(250));
         let _ = cvar.wait_timeout_while(guard, slice, |done| !*done);
     };
 
-    // Drop the map entry unless another `WaitJob` on the same job still holds it.
     if let Ok(mut m) = shared.job_waiters.lock()
         && m.get(&job_id)
             .is_some_and(|w| Arc::ptr_eq(w, &waiter) && Arc::strong_count(&waiter) <= 2)
@@ -1518,8 +1373,6 @@ fn wait_job(shared: &SharedState, job_id: JobId, timeout_secs: u32) -> DaemonRes
     resp
 }
 
-/// Publish `pub/jobs.db` now if it lags the private database, ignoring the rate limit.
-/// Serialized by `jobs_publish_lock` so any in-flight `finalize()` finishes first.
 fn flush_jobs_snapshot_if_dirty(shared: &SharedState) {
     let Ok(_pub_guard) = shared.jobs_publish_lock.lock() else {
         return;
@@ -1534,8 +1387,6 @@ fn flush_jobs_snapshot_if_dirty(shared: &SharedState) {
     }
 }
 
-/// Best-effort rate-limited `pub/jobs.db` publication, serialized by `jobs_publish_lock`
-/// while keeping `fsync`+`rename` outside `shared.jobs` (`G-ACK`).
 fn publish_jobs_snapshot_rate_limited(shared: &SharedState) {
     let Ok(_pub_guard) = shared.jobs_publish_lock.try_lock() else {
         return;
@@ -1575,10 +1426,6 @@ fn enqueue_interactive(
     }
 }
 
-// ===========================================================================
-// Background Worker Loop & Housekeeper
-// ===========================================================================
-
 fn worker_loop(shared: Arc<SharedState>) {
     loop {
         if shared.shutdown.load(Ordering::Relaxed) {
@@ -1611,10 +1458,8 @@ fn housekeeper_loop(shared: Arc<SharedState>) {
             break;
         }
 
-        // Flush rate-limited `pub/jobs.db` snapshot with `fsync`+`rename` OUTSIDE `jobs` mutex (`G-ACK`).
         publish_jobs_snapshot_rate_limited(&shared);
 
-        // Evict idle Zone 2A VMs/sessions (§5.5).
         let _evicted = shared.transport.evict_idle();
     }
 }
@@ -1677,15 +1522,9 @@ fn execute_job(shared: &SharedState, job: QueuedJob) {
             }
         }
     }
-    // Rate-limited staging (`§4.2` 50 ms) with `fsync`+`rename` performed OUTSIDE `shared.jobs`
-    // and serialized by `jobs_publish_lock` so `G-ACK <= 15 ms` and snapshots stay monotonic.
     publish_jobs_snapshot_rate_limited(shared);
     shared.notify_job_terminal(job.job_id);
 }
-
-// ===========================================================================
-// §8.2 Routing Implementations
-// ===========================================================================
 
 fn run_open_pending(shared: &SharedState, job_id: JobId) -> Result<Option<u64>, TypedError> {
     let fd_opt = shared
@@ -1694,7 +1533,6 @@ fn run_open_pending(shared: &SharedState, job_id: JobId) -> Result<Option<u64>, 
         .ok()
         .and_then(|mut m| m.remove(&job_id));
     let Some(fd) = fd_opt else {
-        // The daemon restarted before the caller's FD could be copied to disk.
         return Err(TypedError::new(ErrorCode::DaemonUnavailable, 1));
     };
 
@@ -1703,7 +1541,6 @@ fn run_open_pending(shared: &SharedState, job_id: JobId) -> Result<Option<u64>, 
         .ingest_from_fd(fd)
         .map_err(|e| e.to_typed_error())?;
 
-    // Persist `OpenSample` payload immediately so a subsequent `SIGKILL` recovers cleanly (INV-JOB-1).
     if let Ok(mut jobs) = shared.jobs.lock() {
         let _ = jobs.update_payload(
             job_id,
@@ -1728,7 +1565,6 @@ fn run_open_sample(
         return Err(TypedError::new(ErrorCode::NotFound, 1));
     }
 
-    // Step 1: SliceScan in Zone 2A (`w-native`) — `lysed` never parses binary formats (INV-OPEN-3).
     let scan_resp = shared.transport.send_request(
         binary_sha256,
         &sample_path,
@@ -1802,8 +1638,6 @@ fn index_native_slices(
     let tier = shared.transport.isolation_tier();
     let claims_db = shared.config.claims_db_path();
 
-    // Step 2: Validate every slice range with checked arithmetic, store immutable slice copies,
-    // run AnalyzeT0T1 in Zone 2A, populate `facts.db`, render `idx/` + `.asm`, and publish!
     for slice_rec in slices {
         let stored_slice = shared
             .samples
@@ -1842,9 +1676,6 @@ fn index_native_slices(
             let mut ws = ws_arc
                 .lock()
                 .map_err(|_| TypedError::new(ErrorCode::Internal, 102))?;
-            // INV-GEN-3 & S19: load ClaimsOverlay AFTER Zone 2A RPC completes, WHILE holding the
-            // per-workspace lock, and enforce monotonic `claims_seq`. Never publish an empty
-            // overlay if `claims.db` exists but cannot be read/parsed.
             let (claims_seq, overlay) = load_claims_overlay_checked(
                 &claims_db,
                 &stored_slice.slice_sha256,
@@ -1898,14 +1729,9 @@ fn index_native_slices(
             (t3, t2)
         };
 
-        // The decoded `T0T1Facts` frame (token streams, xrefs, strings) is now in
-        // `facts.db`. Drop it and hand its freed pages back to the OS so `lysed` RSS
-        // falls back to its idle baseline instead of holding the peak ingest heap.
         drop(facts);
         crate::util::release_allocator_pages();
 
-        // Background T2 warm-up: batches of `BG_T2_BATCH` functions by centrality and
-        // size, claimed only while no foreground job is queued or running.
         if !t2_candidates.is_empty()
             && let Ok(mut jobs) = shared.jobs.lock()
         {
@@ -1931,8 +1757,6 @@ fn index_native_slices(
             shared.wake_workers();
         }
 
-        // §8.2 Rule 3 & 4: queue non-blocking background T3 jobs for application functions
-        // ordered by call-graph centrality; library functions are excluded.
         if !t3_candidates.is_empty()
             && let Ok(mut jobs) = shared.jobs.lock()
         {
@@ -1968,9 +1792,6 @@ fn run_open_mobile_container(
     file_size: u64,
     sample_path: &Path,
 ) -> Result<Option<u64>, TypedError> {
-    // Step 1: Try InspectApk first; on `Unsupported` or `SizeLimitExceeded`, fall back to
-    // InspectIpa. Any other error (including FairplayEncrypted, SampleHashMismatch, etc.)
-    // fails closed immediately.
     let apk_res = shared.transport.send_request(
         binary_sha256,
         sample_path,
@@ -2016,7 +1837,6 @@ fn run_open_mobile_container(
         Ok(_) => return Err(TypedError::new(ErrorCode::WorkerFailed, 108)),
     };
 
-    // Step 2: Enforce container indexing capability.
     let container_target = match facts.kind {
         ContainerKind::Apk => TargetFormatIsa::AndroidApk,
         ContainerKind::Ipa => TargetFormatIsa::IosIpa,
@@ -2034,7 +1854,6 @@ fn run_open_mobile_container(
     let tier = shared.transport.isolation_tier();
     let claims_db = shared.config.claims_db_path();
 
-    // Step 3: Container with zero embedded native slices (e.g. pure DEX/Kotlin APK).
     if facts.embedded_slices.is_empty() {
         let container_slice = SliceSha256(*binary_sha256.as_sha256());
         if let Ok(mut jobs) = shared.jobs.lock() {
@@ -2062,9 +1881,6 @@ fn run_open_mobile_container(
         return Ok(None);
     }
 
-    // Step 4: Extract each embedded native slice (primary FIRST so `job.slice_sha256` points at
-    // the primary native slice), verify its SHA-256 in `SampleStore`, and run standard native
-    // SliceScan + AnalyzeT0T1 + mobile container fact recording.
     let mut ordered_slices = facts.embedded_slices.clone();
     ordered_slices.sort_by_key(|s| !s.is_primary);
 
@@ -2103,7 +1919,6 @@ fn run_open_mobile_container(
                 _ => return Err(TypedError::new(ErrorCode::WorkerFailed, 109)),
             };
             if bytes.is_empty() && !eof {
-                // Guard against infinite loop from a non-advancing worker.
                 return Err(TypedError::new(ErrorCode::WorkerFailed, 110));
             }
             let next_offset = offset
@@ -2164,10 +1979,6 @@ fn run_open_mobile_container(
     Ok(None)
 }
 
-/// Open the workspace of `slice_sha256` for one function and return it with the
-/// sample's `binary_sha256` and the slice's data model. Fails `NotFound(not_found)`
-/// without a workspace and `NotFound(entry_va)` without the function; internal errors
-/// use `internal..=internal + 2`.
 fn open_fn_workspace(
     shared: &SharedState,
     slice_sha256: SliceSha256,
@@ -2221,8 +2032,6 @@ fn run_view_miss(
             let mut ws = ws_arc
                 .lock()
                 .map_err(|_| TypedError::new(ErrorCode::Internal, 113))?;
-            // INV-GEN-3 & S19: load ClaimsOverlay WHILE holding the per-workspace lock and enforce
-            // monotonic `claims_seq`. Never publish an empty overlay if `claims.db` is unreadable.
             let (claims_seq, overlay) =
                 load_claims_overlay_checked(&claims_db, &slice_sha256, data_model, 113)?;
             let effective_claims_seq = claims_seq.max(ws.current_claims_seq());
@@ -2245,8 +2054,6 @@ fn run_view_miss(
                             (engine, tokens)
                         }
                         Err(err) if !t3_fallback => return Err(err),
-                        // T2 failed, timed out, or produced no tokens: retry on T3 and keep
-                        // the T2 outcome when T3 has nothing better.
                         t2 => {
                             match request_t3_tokens(shared, binary_sha256, slice_sha256, entry_va) {
                                 Ok(tokens) if !tokens.is_empty() => (RenderEngine::Ghidra, tokens),
@@ -2256,7 +2063,6 @@ fn run_view_miss(
                     }
                 }
             };
-            // INV-GEN-3 & S19: the overlay is loaded AFTER the long-running Zone 2A RPC.
             publish_c_tokens(
                 shared,
                 &ws_arc,
@@ -2272,7 +2078,6 @@ fn run_view_miss(
     }
 }
 
-/// One `DecompileT2` round trip to `w-kuna`.
 fn request_t2_tokens(
     shared: &SharedState,
     binary_sha256: BinarySha256,
@@ -2304,8 +2109,6 @@ fn request_t2_tokens(
     }
 }
 
-/// One `DecompileT3` round trip to `w-ghidra`; only a `Ghidra` result for `entry_va`
-/// is accepted.
 fn request_t3_tokens(
     shared: &SharedState,
     binary_sha256: BinarySha256,
@@ -2332,11 +2135,6 @@ fn request_t3_tokens(
     }
 }
 
-/// Store and publish one decompiled C token stream. Locks the workspace FIRST, then
-/// loads the ClaimsOverlay under that lock with a monotonic `claims_seq` (INV-GEN-3,
-/// S19). A T3 (`Ghidra`) result raises `c_need_gen` (§8.2 Rule 3). An empty token
-/// stream is a worker failure (`WorkerFailed(119)`); other errors use `Internal(detail)`
-/// and `Internal(detail + 1)`.
 #[allow(clippy::too_many_arguments)]
 fn publish_c_tokens(
     shared: &SharedState,
@@ -2373,7 +2171,6 @@ fn publish_c_tokens(
     Ok(())
 }
 
-/// `true` when `entry_va` already has T3 (`Ghidra`) C tokens cached.
 fn has_t3_c_tokens(
     ws_arc: &Mutex<WorkspaceStore>,
     entry_va: u64,
@@ -2388,9 +2185,6 @@ fn has_t3_c_tokens(
         .is_some_and(|c| c.engine == RenderEngine::Ghidra))
 }
 
-/// Background T2 warm-up of several functions in one `DecompileT2Batch` round trip,
-/// published as one generation. Library functions and functions that already have
-/// C tokens (from a view miss or T3 in the meantime) are skipped.
 fn run_decomp_t2_batch(
     shared: &SharedState,
     slice_sha256: SliceSha256,
@@ -2455,8 +2249,6 @@ fn run_decomp_t2_batch(
     let mut ws = ws_arc
         .lock()
         .map_err(|_| TypedError::new(ErrorCode::Internal, 136))?;
-    // INV-GEN-3 & S19: load ClaimsOverlay AFTER the Zone 2A RPC, WHILE holding the
-    // per-workspace lock, and enforce monotonic `claims_seq`.
     let (claims_seq, overlay) =
         load_claims_overlay_checked(&claims_db, &slice_sha256, data_model, 136)?;
     let effective_claims_seq = claims_seq.max(ws.current_claims_seq());
@@ -2511,8 +2303,6 @@ fn run_decomp_t3(
         (bin, dm, is_lib)
     };
 
-    // §8.2 Rule 4: library functions are skipped by background T3. A function that an
-    // explicit `ViewDeep` or a `T2 -> T3` fallback already decompiled is skipped too.
     if is_lib || has_t3_c_tokens(&ws_arc, entry_va, 126)? {
         return Ok(None);
     }
@@ -2531,7 +2321,6 @@ fn run_decomp_t3(
     Ok(None)
 }
 
-/// Explicit T3 (`ViewDeep`) of one function, library functions included.
 fn run_view_deep(
     shared: &SharedState,
     slice_sha256: SliceSha256,
@@ -2556,11 +2345,6 @@ fn run_view_deep(
     Ok(None)
 }
 
-/// Opt-in eager T2 (`Preanalyze`): decompile up to [`PREANALYZE_MAX_FNS`] application
-/// functions without cached C, in [`PREANALYZE_BATCH`]-function `DecompileT2Batch`
-/// round trips ordered by centrality and size. A failed batch does not stop the run;
-/// the job fails only when every batch failed. Daemon shutdown ends the run with
-/// `DaemonUnavailable`; a later `Preanalyze` skips the functions already done.
 fn run_preanalyze(
     shared: &SharedState,
     slice_sha256: SliceSha256,
@@ -2608,8 +2392,6 @@ fn run_claim(
         .validate()
         .map_err(|_| TypedError::new(ErrorCode::ValidationFailed, 1))?;
 
-    // Validate authoritative workspace identity from `facts.db` `meta` and retrieve
-    // `fn.fn_content_hash` for `fn_id.entry_va` (S4, S2, S17).
     let (auth_bin, auth_slice_id, auth_slice_sha, fn_content_hash) =
         shared.validate_claim_workspace_identity(&fn_id, slice_sha256)?;
     let auth_fn_id = FnId {
@@ -2618,7 +2400,6 @@ fn run_claim(
         entry_va: fn_id.entry_va,
     };
 
-    // §4.4: write-time mechanical checks in Zone 2A for `sig`, `type`, `const`.
     let (tier, mech_check) = if value.kind().supports_mech_check() {
         let sample_path = shared.samples.binary_path(&auth_fn_id.binary_sha256);
         if sample_path.is_file() {
@@ -2655,8 +2436,6 @@ fn run_claim(
         (SubmittableClaimTier::Guess, None)
     };
 
-    // Forward typed `TrustRequest::SubmitClaim` to `lyse-trustd` over `trustd.sock` (INV-AUTH-1, S17, S25).
-    // Only `impl` claims carry a `LyseFnHashV1` function hash; `const` claims use `RangeV1` computed in Zone 2B.
     let claimed_fn_hash = if matches!(value, lyse_proto::claim::ClaimValue::Impl(_)) {
         fn_content_hash
     } else {
@@ -2685,9 +2464,6 @@ fn run_claim(
         _ => return Err(TypedError::new(ErrorCode::Internal, 131)),
     };
 
-    // INV-GEN-3: wait until `trust-pub/claims.db` snapshot covers `committed_seq`,
-    // then publish a workspace generation with `MANIFEST.claims_seq >= committed_seq`
-    // BEFORE marking the claim job `done`!
     let claims_db = shared.config.claims_db_path();
     let observed_seq =
         wait_for_claims_seq(&claims_db, committed_seq, shared.config.claims_sync_timeout)
@@ -2791,7 +2567,6 @@ fn run_check(
         ws.fn_content_hash(entry_va).ok().flatten()
     });
 
-    // §5.6: `lysed` forwards ONLY `claim_id` and `mode` to `lyse-trustd`.
     let trust_resp = send_trust_request(
         &shared.config.trust_sock_path,
         &TrustRequest::RequestCheck { claim_id, mode },
@@ -2826,7 +2601,6 @@ fn run_check(
             .map_err(|_| TypedError::new(ErrorCode::Internal, 154))?;
     }
 
-    // Encode §3.8 check exit code in `result_id` for `lyse check --wait` fallback.
     let exit_code: u64 = match verdict {
         Verdict::Pass => 0,
         Verdict::Unsupported => 4,
@@ -2836,10 +2610,6 @@ fn run_check(
     Ok(Some(exit_code))
 }
 
-/// Load `ClaimsOverlay` from `trust-pub/claims.db`, returning an empty overlay ONLY when
-/// `claims.db` does not exist yet (`NotFound`). If `claims.db` exists and cannot be opened
-/// or parsed, return `E_INTEGRITY_FAILURE` so we never publish an empty overlay stamped with
-/// a non-zero `claims_seq` (S19).
 fn load_claims_overlay_checked(
     claims_db: &Path,
     slice_sha256: &SliceSha256,
@@ -2925,7 +2695,6 @@ mod run_trace_tests {
         }
     }
 
-    /// Publish a one-segment ELF workspace and its immutable sample copy.
     pub(super) fn make_workspace(state: &Path) -> SliceSha256 {
         let bytes = b"\x7fELF lyse zone3 daemon test sample";
         let slice = SliceSha256::digest(bytes);
@@ -3038,7 +2807,6 @@ mod run_trace_tests {
         let s = &done.summary;
         assert_eq!(s.end, TraceEndReason::Exited);
         assert_eq!(s.stops.len(), 2);
-        // image_base 0 from facts.db plus the mock's load base gives the slide.
         assert_eq!(s.stops[1].va, Some(0x1100));
         assert_eq!(s.stops[1].pc, 0x5555_1100);
         assert_eq!(s.max_tier.into_claim_tier(), ClaimTier::Evidenced);
@@ -3051,7 +2819,6 @@ mod run_trace_tests {
         assert!(!format!("{done:?}").contains(MOCK_CANARY));
         assert!(backend.launched.lock().unwrap().iter().all(|d| !d.exists()));
 
-        // Unknown workspace, legacy Wave 1 `Run`, and no job rows.
         let unknown = send_trace(daemon.sock_path(), &trace_req(SliceSha256::digest(b"none")));
         assert_eq!(
             unknown,
@@ -3193,7 +2960,6 @@ mod run_trace_tests {
             }],
         );
 
-        // Mock `trustd.sock` capturing the forwarded `TrustRequest::TransferClaims`.
         fs::create_dir_all(state.join("run")).unwrap();
         let trust_sock = state.join("run/trustd.sock");
         let trust_listener = UnixListener::bind(&trust_sock).unwrap();
@@ -3275,7 +3041,6 @@ mod sleigh_dispatch_tests {
         SolveStatus, SolveTransformResult, SolveUnknownReason, SolvedArg,
     };
 
-    /// A Zone 2A transport that records every request and answers with `reply`.
     struct SleighZone2A {
         provisioned: bool,
         reply: Mutex<Option<WorkerResponse>>,
@@ -3411,7 +3176,6 @@ mod sleigh_dispatch_tests {
         let state = tmp.0.as_path();
         let slice = make_workspace(state);
         let z = SleighZone2A::new(false);
-        // Even `--enable-eval` cannot enable `eval-fn` without the worker.
         let daemon = start(state, &z, true);
         let wave1 = CapabilityMatrix::wave1_default().to_tsv();
         assert_eq!(
@@ -3454,17 +3218,14 @@ mod sleigh_dispatch_tests {
         {
             let seen = z.seen.lock().unwrap();
             assert_eq!(seen.len(), 1);
-            // The slice's own Zone 2A session (INV-2A-1) gets the request unchanged.
             assert_eq!(seen[0].0, BinarySha256(*slice.as_sha256()));
             assert_eq!(seen[0].1, WorkerRequest::SolveTransform(solve_req(slice)));
         }
 
-        // `eval-fn` is refused before Zone 2A is reached.
         let eval = send_generic(sock, &DaemonRequest::EvalFn(eval_req(slice)));
         assert_eq!(eval, unsupported());
         assert_eq!(z.calls(), 1);
 
-        // A result that does not answer the request never reaches the client.
         z.answer(WorkerResponse::SolveTransform(Box::new(sat(b"TOO-LONG"))));
         let resp = send_generic(sock, &DaemonRequest::SolveTransform(solve_req(slice)));
         assert_eq!(
@@ -3483,13 +3244,11 @@ mod sleigh_dispatch_tests {
                 sleigh_detail::KIND
             ))
         );
-        // A typed Zone 2A error passes through.
         let typed = TypedError::new(ErrorCode::Unsupported, 11);
         z.answer(WorkerResponse::Error(typed));
         let resp = send_generic(sock, &DaemonRequest::SolveTransform(solve_req(slice)));
         assert_eq!(resp, DaemonResponse::Error(typed));
 
-        // An unknown workspace is `not found`; nothing is sent.
         let before = z.calls();
         let missing = SliceSha256::digest(b"missing");
         let resp = send_generic(sock, &DaemonRequest::SolveTransform(solve_req(missing)));
@@ -3524,7 +3283,6 @@ mod sleigh_dispatch_tests {
             z.seen.lock().unwrap()[0].1,
             WorkerRequest::EvalFn(eval_req(slice))
         );
-        // An output buffer for a non-buffer argument does not answer the request.
         let mut bad = eval_ok();
         bad.out_bufs[0].0 = 1;
         z.answer(WorkerResponse::EvalFn(Box::new(bad)));

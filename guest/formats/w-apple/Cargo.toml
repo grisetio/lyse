@@ -3,7 +3,7 @@ name = "w-apple"
 version = "0.1.0"
 edition = "2024"
 license-file = "../../../LICENSE"
-description = "lyse Wave 2 Apple format worker: ObjC/Swift metadata, clean-room code-signature, entitlements, and plist reader, and ipsw adapter"
+description = "lyse Apple format worker: ObjC/Swift metadata, clean-room code-signature, entitlements, and plist reader, and ipsw adapter"
 publish = false
 
 [lib]
@@ -14,9 +14,6 @@ path = "src/lib.rs"
 name = "w-apple"
 path = "src/main.rs"
 
-# Mach-O, SuperBlob, entitlements (XML and DER), and plist parsing are
-# clean-room code in this crate (§8.3 component 4); `apple-codesign` and
-# `plist` are not used. `ipsw` runs as a pinned subprocess.
 [dependencies]
 lyse-proto = { path = "../../../crates/lyse-proto" }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }

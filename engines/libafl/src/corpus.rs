@@ -1,10 +1,3 @@
-//! Content-addressed corpus and crash-input minimization.
-//!
-//! Inputs are identified only by [`InputId`] (SHA-256 plus length). The bytes
-//! live in memory and, optionally, in a [`DiskStore`] directory where each file
-//! is named by its lowercase hex digest. lyse reads those files only through
-//! an explicit, framed dereference; the wire never carries them.
-
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
@@ -15,11 +8,9 @@ use lyse_proto::id::Sha256;
 
 use crate::wire::InputId;
 
-/// Default caps for the in-memory queue.
 pub const DEFAULT_MAX_ENTRIES: usize = 4096;
 pub const DEFAULT_MAX_BYTES: usize = 64 << 20;
 
-/// In-memory, deduplicated corpus.
 #[derive(Debug, Clone)]
 pub struct Corpus {
     entries: Vec<Vec<u8>>,
@@ -46,7 +37,6 @@ impl Corpus {
         }
     }
 
-    /// Add an input. Returns its id when it was new and fit the caps.
     pub fn add(&mut self, input: &[u8]) -> Option<InputId> {
         let id = InputId::of(input);
         if self.ids.contains(&id.sha256)
@@ -78,14 +68,12 @@ impl Corpus {
     }
 }
 
-/// Directory of inputs named by the hex SHA-256 of their bytes.
 #[derive(Debug, Clone)]
 pub struct DiskStore {
     dir: PathBuf,
 }
 
 impl DiskStore {
-    /// Use `dir`, creating it with mode `0700` if it does not exist.
     pub fn open(dir: &Path) -> io::Result<Self> {
         if !dir.exists() {
             fs::create_dir_all(dir)?;
@@ -104,7 +92,6 @@ impl DiskStore {
         self.dir.join(hex_encode(&id.sha256.0))
     }
 
-    /// Store `bytes` under their content address. Idempotent.
     pub fn put(&self, bytes: &[u8]) -> io::Result<InputId> {
         let id = InputId::of(bytes);
         let path = self.path_of(&id);
@@ -121,8 +108,6 @@ impl DiskStore {
         Ok(id)
     }
 
-    /// Load the input named by `id`. Missing, oversized, or corrupt files
-    /// (content that does not hash to `id`) return `None`.
     pub fn get(&self, id: &InputId, max_len: u32) -> Option<Vec<u8>> {
         if id.len > max_len {
             return None;
@@ -132,10 +117,6 @@ impl DiskStore {
     }
 }
 
-/// Delta-debugging (ddmin) minimizer. `still_fails` must return true when an
-/// input keeps the crash signature of the original. Runs at most `max_tests`
-/// oracle calls. The result always satisfies `still_fails` unless the
-/// original itself does not, in which case the original is returned.
 pub fn minimize(
     input: &[u8],
     max_tests: usize,
@@ -149,7 +130,6 @@ pub fn minimize(
     let mut n = 2usize;
     'outer: while cur.len() >= 2 && tests < max_tests {
         let chunk = cur.len().div_ceil(n);
-        // Try removing each chunk (testing the complement).
         let mut start = 0;
         while start < cur.len() {
             if tests >= max_tests {
@@ -172,8 +152,6 @@ pub fn minimize(
         }
         n = (n * 2).min(cur.len());
     }
-    // Then try zeroing bytes, which keeps lengths stable for length-checked
-    // parsers and makes the minimized input more canonical.
     for i in 0..cur.len() {
         if tests >= max_tests {
             break;
@@ -228,7 +206,6 @@ mod tests {
 
     #[test]
     fn ddmin_finds_the_needle() {
-        // Crashes iff the input contains both b'X' and b'Y' in order.
         let input = b"aaaaXbbbbbbbbbbbbbbYcccc";
         let oracle = |i: &[u8]| {
             let x = i.iter().position(|&b| b == b'X');

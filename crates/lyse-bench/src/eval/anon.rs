@@ -1,10 +1,3 @@
-//! Transcript anonymization, redaction, SHA-256 digesting, and gzip storage.
-//!
-//! Removes `$RUN_DIR`, `$HOME`, username/hostname leakage, API keys (`sk-...`,
-//! `ANTHROPIC_*`, `OPENAI_*`, `Bearer ...`), latch lease tokens (`X-Latch-Lease: ...`,
-//! `ANTHROPIC_CUSTOM_HEADERS`), email addresses, and driver session/request IDs before
-//! persisting transcripts as `.jsonl.gz`.
-
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -15,17 +8,13 @@ use lyse_proto::id::Sha256;
 
 use crate::util::{Result, err, run_capture, which};
 
-/// Compute lowercase hex SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).to_hex()
 }
 
-/// Scrub sensitive host, path, credential, email, and session-ID fields from a
-/// raw driver transcript while keeping JSONL syntax intact.
 pub fn scrub_transcript(raw: &str, run_dir: &Path) -> String {
     let mut s = raw.to_string();
 
-    // 1. Replace run_dir (canonical and literal forms, longest first).
     let mut run_paths = vec![run_dir.display().to_string()];
     if let Ok(canon) = run_dir.canonicalize() {
         let c = canon.display().to_string();
@@ -40,7 +29,6 @@ pub fn scrub_transcript(raw: &str, run_dir: &Path) -> String {
         }
     }
 
-    // 2. Replace $HOME.
     if let Ok(home) = env::var("HOME")
         && home.len() >= 2
         && home != "/"
@@ -48,7 +36,6 @@ pub fn scrub_transcript(raw: &str, run_dir: &Path) -> String {
         s = s.replace(&home, "<HOME>");
     }
 
-    // 3. Replace username in path prefixes and standalone environment values.
     for var in ["USER", "LOGNAME"] {
         if let Ok(user) = env::var(var)
             && user.len() >= 3
@@ -59,7 +46,6 @@ pub fn scrub_transcript(raw: &str, run_dir: &Path) -> String {
         }
     }
 
-    // 4. Replace hostname when known.
     if let Some(host) = detect_hostname()
         && host.len() >= 4
     {
@@ -71,15 +57,12 @@ pub fn scrub_transcript(raw: &str, run_dir: &Path) -> String {
         }
     }
 
-    // 5. Redact API keys and secrets.
     s = redact_prefixed_tokens(&s, "sk-ant-", 12, "<REDACTED_KEY>");
     s = redact_prefixed_tokens(&s, "sk-proj-", 12, "<REDACTED_KEY>");
     s = redact_prefixed_tokens(&s, "sk-", 16, "<REDACTED_KEY>");
     s = redact_prefixed_tokens(&s, "ghp_", 16, "<REDACTED_KEY>");
     s = redact_prefixed_tokens(&s, "hf_", 16, "<REDACTED_KEY>");
     s = redact_bearer_tokens(&s);
-    // Before the env assignments: `ANTHROPIC_CUSTOM_HEADERS=X-Latch-Lease: <token>` has a
-    // space before the token, where an env value ends.
     s = redact_latch_lease_headers(&s);
     s = redact_json_string_field(&s, "ANTHROPIC_CUSTOM_HEADERS", "<REDACTED>");
     for env_key in [
@@ -95,10 +78,8 @@ pub fn scrub_transcript(raw: &str, run_dir: &Path) -> String {
         s = redact_env_assignment(&s, env_key);
     }
 
-    // 6. Redact email addresses.
     s = redact_emails(&s);
 
-    // 7. Redact JSON session/thread/request ID fields while preserving JSON validity.
     for field in ["session_id", "thread_id", "request_id", "conversation_id"] {
         s = redact_json_string_field(&s, field, "<REDACTED_ID>");
     }
@@ -173,12 +154,8 @@ fn redact_bearer_tokens(input: &str) -> String {
     out
 }
 
-/// Header carrying a latch lease token to the latch reverse proxy, matched without case.
 const LATCH_LEASE_HEADER: &str = "x-latch-lease";
 
-/// Replace the token of every `X-Latch-Lease: <token>` (header name in any case, spaces
-/// or tabs around `:`, a `"` or `\"` around the name or the value as in a JSON header map)
-/// with `<REDACTED_KEY>`. The token is `[A-Za-z0-9._~+/-]+=*`.
 fn redact_latch_lease_headers(input: &str) -> String {
     let bytes = input.as_bytes();
     let lower = input.to_ascii_lowercase();
@@ -271,14 +248,12 @@ fn redact_emails(input: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'@' && !out.is_empty() {
-            // Walk back into `out` to find local part.
             let out_bytes = out.as_bytes();
             let mut local_start = out_bytes.len();
             while local_start > 0 && is_email_local(out_bytes[local_start - 1]) {
                 local_start -= 1;
             }
             let local_len = out_bytes.len() - local_start;
-            // Walk forward in `input` to find domain part.
             let mut dom_end = i + 1;
             while dom_end < bytes.len() && is_email_domain(bytes[dom_end]) {
                 dom_end += 1;
@@ -351,9 +326,6 @@ fn redact_json_string_field(input: &str, field: &str, repl: &str) -> String {
     out
 }
 
-/// Write a scrubbed transcript as `.jsonl.gz` (using system `gzip -c` with a
-/// pure-Rust RFC 1952 stored-deflate fallback when `gzip` is unavailable).
-/// Returns the lowercase hex SHA-256 of the scrubbed UTF-8 bytes.
 pub fn write_scrubbed_gzip(scrubbed: &str, dest: &Path) -> Result<String> {
     let digest = sha256_hex(scrubbed.as_bytes());
     if let Some(parent) = dest.parent()
@@ -366,7 +338,6 @@ pub fn write_scrubbed_gzip(scrubbed: &str, dest: &Path) -> Result<String> {
     Ok(digest)
 }
 
-/// Compress bytes into a valid RFC 1952 gzip stream.
 pub fn gzip_compress(data: &[u8]) -> Result<Vec<u8>> {
     if let Some(gzip_bin) = which("gzip") {
         let cap = run_capture(
@@ -381,7 +352,6 @@ pub fn gzip_compress(data: &[u8]) -> Result<Vec<u8>> {
     Ok(gzip_store_fallback(data))
 }
 
-/// Decompress a gzip stream (used by the replay driver for `.jsonl.gz` fixtures).
 pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>> {
     if !data.starts_with(&[0x1f, 0x8b]) {
         return Ok(data.to_vec());
@@ -398,10 +368,8 @@ pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>> {
     Ok(cap.stdout)
 }
 
-/// Pure-Rust RFC 1952 gzip writer using uncompressed DEFLATE blocks (BTYPE=00).
 fn gzip_store_fallback(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 32);
-    // GZIP header: ID1, ID2, CM=8 (deflate), FLG=0, MTIME=0, XFL=0, OS=3 (Unix)
     out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03]);
     let chunks: Vec<&[u8]> = if data.is_empty() {
         vec![&[][..]]
@@ -410,7 +378,7 @@ fn gzip_store_fallback(data: &[u8]) -> Vec<u8> {
     };
     for (idx, chunk) in chunks.iter().enumerate() {
         let bfinal: u8 = if idx + 1 == chunks.len() { 1 } else { 0 };
-        out.push(bfinal); // BFINAL=bfinal, BTYPE=00 (stored)
+        out.push(bfinal);
         let len = chunk.len() as u16;
         let nlen = !len;
         out.extend_from_slice(&len.to_le_bytes());
@@ -467,7 +435,6 @@ mod tests {
             scrubbed.contains(r#""thread_id":"<REDACTED_ID>""#),
             "{scrubbed}"
         );
-        // Must remain valid JSON!
         assert!(
             crate::eval::json::parse_json(&scrubbed).is_ok(),
             "{scrubbed}"
@@ -504,7 +471,6 @@ mod tests {
             r#"{"text":"sent X-Latch-Lease: <REDACTED_KEY> to the proxy"}"#
         );
         assert!(crate::eval::json::parse_json(&scrubbed).is_ok());
-        // A mention without a value is left alone.
         let mention = "the X-Latch-Lease header";
         assert_eq!(scrub_transcript(mention, run_dir), mention);
     }

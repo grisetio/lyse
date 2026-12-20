@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust, zero-dependency FIPS 180-4 SHA-256 implementation.
-
 const INITIAL_STATE: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
@@ -80,7 +78,6 @@ const K: [u32; 64] = [
     0xc671_78f2,
 ];
 
-/// Incremental SHA-256 hasher.
 #[derive(Clone)]
 pub struct Sha256Hasher {
     state: [u32; 8],
@@ -219,14 +216,12 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(h);
 }
 
-/// Compute SHA-256 over a byte slice.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256Hasher::new();
     h.update(data);
     h.finalize()
 }
 
-/// Encode bytes as lowercase hex.
 pub fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -237,7 +232,6 @@ pub fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// Return the first 12 lowercase hex digits of SHA-256 of `data`.
 pub fn sha256_hex12(data: &[u8]) -> String {
     let digest = sha256(data);
     hex_lower(&digest[..6])

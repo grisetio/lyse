@@ -1,64 +1,36 @@
-//! Closed WARP library matching (Vector35 WARP 1.0.1).
-//!
-//! A WARP signature file maps function GUIDs (UUIDv5 over masked basic-block
-//! bytes) to symbol names. The user provides the file; lyse never ships one.
-//!
-//! Names from a signature file are never shown as text (INV-RED-3). The index
-//! keeps only `GUID -> allowlist index`: a name becomes a
-//! [`lyse_proto::token::SAFE_TOKENS`] index when it is allowlisted, and is
-//! otherwise forgotten. A matched function is still marked as a library
-//! function (`is_lib = true`) so T2 and T3 skip it (§8.2 rule 4).
-//!
-//! - Always built: [`WarpIndex`], [`WarpMatch`], and [`match_functions`].
-//! - Feature `warp`: [`WarpIndex::from_warp_bytes`] parses `.warp` files with
-//!   the `warp` crate, and [`function_guid_from_blocks`] computes WARP GUIDs
-//!   from already-masked basic-block bytes. The live backend uses
-//!   `warp_ninja::function_guid`, which applies WARP's own masking.
-
 use std::collections::HashMap;
 
 use lyse_proto::token::lookup_safe_token;
 
 use crate::backend::RawFacts;
 
-/// A 16-byte WARP function GUID.
 pub type Guid = [u8; 16];
 
-/// Largest signature file accepted, in bytes.
 pub const MAX_WARP_FILE_BYTES: usize = 256 << 20;
-/// Most distinct GUIDs kept in an index.
 pub const MAX_WARP_ENTRIES: usize = 4 << 20;
 
-/// What a GUID resolves to. Closed: an allowlist index or nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Entry {
-    /// Every name seen for this GUID maps to the same allowlist index.
     Safe(u16),
-    /// The GUID is a known library function whose name is not shown.
     Library,
 }
 
-/// GUID to allowlist-index lookup. Holds no target or signature text.
 #[derive(Debug, Default, Clone)]
 pub struct WarpIndex {
     by_guid: HashMap<Guid, Entry>,
-    /// Entries dropped by [`MAX_WARP_ENTRIES`].
     pub dropped: u64,
 }
 
-/// Why a signature file was rejected. Closed and text-free.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WarpError {
     TooLarge,
     Malformed,
 }
 
-/// One closed library match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WarpMatch {
     pub entry_va: u64,
     pub guid: Guid,
-    /// Allowlist index of the matched name, if allowlisted (INV-RED-3).
     pub lib_safe_token: Option<u16>,
 }
 
@@ -75,8 +47,6 @@ impl WarpIndex {
         self.by_guid.is_empty()
     }
 
-    /// Add one `(GUID, name)` pair. The name is only looked up in the
-    /// allowlist and is not stored.
     pub fn insert(&mut self, guid: Guid, name: &str) {
         let new = match lookup_safe_token(name) {
             Some(idx) => Entry::Safe(idx),
@@ -85,7 +55,6 @@ impl WarpIndex {
         self.insert_entry(guid, new);
     }
 
-    /// Fold another index into this one, with the same conflict rule.
     pub fn merge(&mut self, other: WarpIndex) {
         self.dropped = self.dropped.saturating_add(other.dropped);
         for (g, e) in other.by_guid {
@@ -97,8 +66,6 @@ impl WarpIndex {
         let len = self.by_guid.len();
         match self.by_guid.get_mut(&guid) {
             Some(e) => {
-                // Conflicting names for one GUID: keep it a library function
-                // but show no name.
                 if *e != new {
                     *e = Entry::Library;
                 }
@@ -118,7 +85,6 @@ impl WarpIndex {
         idx
     }
 
-    /// `None`: no match. `Some(None)`: library function with no shown name.
     pub fn lookup(&self, guid: &Guid) -> Option<Option<u16>> {
         self.by_guid.get(guid).map(|e| match e {
             Entry::Safe(i) => Some(*i),
@@ -126,8 +92,6 @@ impl WarpIndex {
         })
     }
 
-    /// Parse a WARP signature file and index every function in its signature
-    /// chunks.
     #[cfg(feature = "warp")]
     pub fn from_warp_bytes(bytes: &[u8]) -> Result<Self, WarpError> {
         use ::warp::WarpFile;
@@ -149,9 +113,6 @@ impl WarpIndex {
     }
 }
 
-/// WARP function GUID from basic blocks whose bytes are already masked, in
-/// ascending address order, per the WARP specification:
-/// `UUIDv5(NS_FUNCTION, concat(UUIDv5(NS_BASICBLOCK, block_bytes)))`.
 #[cfg(feature = "warp")]
 pub fn function_guid_from_blocks<B: AsRef<[u8]>>(blocks: &[B]) -> Guid {
     use ::warp::signature::basic_block::BasicBlockGUID;
@@ -164,7 +125,6 @@ pub fn function_guid_from_blocks<B: AsRef<[u8]>>(blocks: &[B]) -> Guid {
     *FunctionGUID::from_basic_blocks(&bbs).guid.as_bytes()
 }
 
-/// Match every function that carries a WARP GUID against the index.
 pub fn match_functions(facts: &RawFacts, index: &WarpIndex) -> Vec<WarpMatch> {
     facts
         .functions
@@ -249,7 +209,6 @@ mod tests {
     #[cfg(feature = "warp")]
     #[test]
     fn guid_matches_warp_reference_vector() {
-        // Reference vector from the warp crate's own test suite.
         use ::warp::signature::basic_block::BasicBlockGUID;
         use ::warp::signature::function::FunctionGUID;
         use std::str::FromStr;
@@ -262,7 +221,6 @@ mod tests {
         let want = FunctionGUID::from_str("1bef6187-74d9-5ebe-a0eb-4dbe6a97e578").unwrap();
         assert_eq!(FunctionGUID::from_basic_blocks(&bbs), want);
 
-        // Our helper hashes block bytes first, then the function.
         let blocks: [&[u8]; 2] = [&[0x55, 0x48, 0x89, 0xe5], &[0xc3]];
         let manual = FunctionGUID::from_basic_blocks(&[
             BasicBlockGUID::from(blocks[0]),

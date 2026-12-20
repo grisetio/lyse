@@ -1,17 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end mobile static ingestion and Zone 3 integration tests:
-//! - `.apk` with embedded native ELF slices (`is_primary` ordering, chunked extraction,
-//!   SHA-256 verification, `facts.db` closed `mobile_fact` + `meta`, zero canary leaks)
-//! - Pure-DEX `.apk` (zero embedded native slices -> container-only workspace)
-//! - Decrypted `.ipa` (`InspectApk` -> `Unsupported` / `SizeLimitExceeded` -> `InspectIpa`,
-//!   Mach-O extraction, Apple metadata + `mobile_fact`, zero canary leaks)
-//! - FairPlay-encrypted `.ipa` fail-closed (both container-level and `w-native` defense-in-depth)
-//!   plus extracted-slice SHA-256 mismatch fail-closed (zero broken workspace)
-//! - Mobile Zone 3 trace (`lyse run` on `.apk`, pure-DEX `.apk`, and `.ipa` workspaces,
-//!   container sample resolution, `INV-3-1` `Evidenced` cap, blob-only output, VM revert,
-//!   and `lyse_trace_dap::LaunchConfig::validate` on launched `guest_program` paths)
-
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -60,8 +48,6 @@ use lyse_vmm::zone3_mobile::valid_ios_guest_executable_path;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Short temporary directory under `/tmp` so Unix socket paths stay well below macOS's
-/// 104-byte `sun_path` limit.
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -101,10 +87,6 @@ fn make_tree_writable(dir: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Socket Client & Tree Inspection Helpers
-// ---------------------------------------------------------------------------
 
 fn send_daemon_req(sock: &Path, req: &DaemonRequest) -> DaemonResponse {
     let mut stream = UnixStream::connect(sock).expect("connect lysed.sock");
@@ -184,7 +166,6 @@ fn job_slice_from_jobs_db(state_dir: &Path, job_id: JobId) -> Option<SliceSha256
     raw.and_then(|s| s.parse::<SliceSha256>().ok())
 }
 
-/// Recursively scan every regular file under `dir` and assert `needle` never appears.
 fn assert_no_canary_in_tree(dir: &Path, needle: &[u8]) {
     if !dir.exists() {
         return;
@@ -310,20 +291,13 @@ fn make_native_facts(format: TargetFormatIsa, entry_va: u64, str_seed: &[u8]) ->
     }
 }
 
-// ---------------------------------------------------------------------------
-// Configurable Mock Mobile Zone 2A Transport
-// ---------------------------------------------------------------------------
-
 enum ContainerRoute {
     Apk {
         facts: MobileContainerFacts,
-        /// Uncompressed bytes keyed by `entry_index`.
         slices: HashMap<u32, Vec<u8>>,
-        /// Max bytes per `SliceChunk` reply to exercise multi-chunk extraction.
         chunk_size: usize,
     },
     Ipa {
-        /// Error returned by `InspectApk` before `lysed` falls back to `InspectIpa`.
         apk_error: TypedError,
         inspect_result: Result<MobileContainerFacts, TypedError>,
         slices: HashMap<u32, Vec<u8>>,
@@ -396,8 +370,6 @@ impl Zone2ATransport for MockMobileZone2A {
                     WorkerResponse::MobileContainerResult(Box::new(facts.clone())),
                 ),
                 Some(ContainerRoute::Ipa { apk_error, .. }) => {
-                    // `w-dex` returns `Unsupported` (or `SizeLimitExceeded`) for non-APK
-                    // ZIP containers, causing `lysed` to fall back to `InspectIpa`.
                     Ok(WorkerResponse::Error(*apk_error))
                 }
                 None => Ok(WorkerResponse::Error(TypedError::new(
@@ -467,10 +439,6 @@ impl Zone2ATransport for MockMobileZone2A {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// In-test DAP Server Supporting Both `launch` and `attach` (Unix or TCP)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default)]
 struct DapTraceReport {
@@ -622,7 +590,6 @@ fn serve_dap_session<S: Read + Write>(
                     );
                 }
                 if deferred_module.is_some() {
-                    // Emit an unrelated process image first; traced JNI `.so` loads later.
                     send(
                         &mut stream,
                         &mut seq,
@@ -1013,8 +980,6 @@ fn serve_mock_jdwp<S: Read + Write>(mut stream: S) {
     stream.flush().unwrap();
 }
 
-/// Pure-Rust mock JDWP responder synchronized with a stub `adb` script via `target_file` /
-/// `ready_file`. Supports both `tcp:<port>` and `localfilesystem:<path>`.
 fn spawn_mock_jdwp_server(
     target_file: PathBuf,
     ready_file: PathBuf,
@@ -1052,10 +1017,6 @@ fn spawn_mock_jdwp_server(
         resumed.store(true, Ordering::SeqCst);
     })
 }
-
-// ---------------------------------------------------------------------------
-// Mock Mobile Zone 3 Backend (used for daemon container dispatch tests)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 struct MockMobileZone3Backend {
@@ -1156,17 +1117,12 @@ impl Zone3Backend for MockMobileZone3Backend {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Integration Tests
-// ---------------------------------------------------------------------------
-
 #[test]
 fn apk_with_embedded_native_slices_indexes_primary_and_leaks_zero_canaries() {
     let tmp = TempDir::new("apk");
     let state = tmp.path();
 
     let canary = "CANARY_MOBILE_APK_882211";
-    // Synthetic APK bytes embedding the canary string in manifest/DEX/entry metadata.
     let apk_bytes =
         format!("PK\x03\x04AndroidManifest.xml {canary} classes.dex lib/arm64-v8a/libprimary.so")
             .into_bytes();
@@ -1174,7 +1130,6 @@ fn apk_with_embedded_native_slices_indexes_primary_and_leaks_zero_canaries() {
     let apk_file_path = state.join("input.apk");
     fs::write(&apk_file_path, &apk_bytes).unwrap();
 
-    // Two embedded native slices: secondary at entry_index=2, primary at entry_index=4.
     let secondary_so = b"\x7fELF-secondary-helper-library-bytes-0123456789".to_vec();
     let primary_so =
         format!("\x7fELF-primary-app-library-{canary}-payload-9876543210").into_bytes();
@@ -1254,7 +1209,6 @@ fn apk_with_embedded_native_slices_indexes_primary_and_leaks_zero_canaries() {
         ContainerRoute::Apk {
             facts: apk_facts.clone(),
             slices: HashMap::from([(2, secondary_so.clone()), (4, primary_so.clone())]),
-            // Small chunk size forces multiple `ExtractContainerSlice` round-trips.
             chunk_size: 16,
         },
     );
@@ -1287,16 +1241,13 @@ fn apk_with_embedded_native_slices_indexes_primary_and_leaks_zero_canaries() {
         wait_for_job_terminal(daemon.sock_path(), job_id, Duration::from_secs(10));
     assert_eq!(job_state, JobState::Done, "APK open failed: {err:?}");
 
-    // Multi-chunk extraction ran more than once per slice.
     assert!(*transport.extract_calls.lock().unwrap() > 2);
 
-    // Job slice MUST point to the primary native `.so` slice even though secondary had a lower entry_index.
     assert_eq!(
         job_slice_from_jobs_db(state, job_id),
         Some(primary_slice_sha)
     );
 
-    // Both extracted `.so` slices are stored immutably at `samples/<slice_sha256>` with mode 0444.
     for (slice_sha, expected_bytes) in [
         (primary_slice_sha, &primary_so),
         (secondary_slice_sha, &secondary_so),
@@ -1309,7 +1260,6 @@ fn apk_with_embedded_native_slices_indexes_primary_and_leaks_zero_canaries() {
         );
     }
 
-    // Verify published primary workspace: MANIFEST, facts.db (INV-DB-5), native + mobile rows.
     let ws_pub = state.join("ws").join(primary_slice_sha.to_string());
     let manifest_text = fs::read_to_string(ws_pub.join("MANIFEST")).unwrap();
     let manifest = Manifest::parse(&manifest_text).unwrap();
@@ -1368,7 +1318,6 @@ fn apk_with_embedded_native_slices_indexes_primary_and_leaks_zero_canaries() {
     assert_eq!(mobile_rows[3].0, "embedded_slice");
     drop(conn);
 
-    // `WorkspaceStore::container_info` + S24 hash accessors resolve back to the original `.apk`.
     let ws_store = WorkspaceStore::open(state, primary_slice_sha, Duration::ZERO).unwrap();
     assert_eq!(
         ws_store.container_info().unwrap(),
@@ -1383,7 +1332,6 @@ fn apk_with_embedded_native_slices_indexes_primary_and_leaks_zero_canaries() {
         Some(primary_basename_sha)
     );
 
-    // INV-RED-1..7 & INV-DB-5: zero canary bytes anywhere in `ws/` or `pub/`.
     assert_no_canary_in_tree(&state.join("ws"), canary.as_bytes());
     assert_no_canary_in_tree(&state.join("pub"), canary.as_bytes());
 
@@ -1617,7 +1565,6 @@ fn decrypted_ipa_extracts_macho_and_records_apple_facts() {
 
 #[test]
 fn fairplay_encrypted_ipa_and_corrupted_slice_fail_closed_with_zero_workspace() {
-    // Subtest A: `InspectIpa` reports FairPlay encryption (`ErrorCode::FairplayEncrypted`).
     {
         let tmp = TempDir::new("fp-ipa");
         let state = tmp.path();
@@ -1652,7 +1599,6 @@ fn fairplay_encrypted_ipa_and_corrupted_slice_fail_closed_with_zero_workspace() 
         assert_eq!(job_state, JobState::Failed);
         assert_eq!(err, Some(TypedError::new(ErrorCode::FairplayEncrypted, 1)));
 
-        // Zero broken workspaces or disassembly under `ws/`.
         let ws_entries: Vec<_> = fs::read_dir(state.join("ws")).unwrap().collect();
         assert!(
             ws_entries.is_empty(),
@@ -1661,7 +1607,6 @@ fn fairplay_encrypted_ipa_and_corrupted_slice_fail_closed_with_zero_workspace() 
         daemon.stop();
     }
 
-    // Subtest B: defense-in-depth — `w-native` `SliceScan` detects FairPlay on extracted Mach-O.
     {
         let tmp = TempDir::new("fp-native");
         let state = tmp.path();
@@ -1740,7 +1685,6 @@ fn fairplay_encrypted_ipa_and_corrupted_slice_fail_closed_with_zero_workspace() 
         daemon.stop();
     }
 
-    // Subtest C: extracted slice SHA-256 mismatch fails closed with `SampleHashMismatch`.
     {
         let tmp = TempDir::new("hash-bad");
         let state = tmp.path();
@@ -1820,7 +1764,6 @@ fn mobile_zone3_trace_resolves_container_enforces_inv_3_1_and_reverts() {
     let tmp = TempDir::new("z3-mob");
     let state = tmp.path();
 
-    // 1. Prepare both an APK (with embedded native ELF slice) and a decrypted IPA.
     let apk_bytes = b"PK\x03\x04zone3-android-container.apk".to_vec();
     let apk_sha = BinarySha256::digest(&apk_bytes);
     let apk_path = state.join("app.apk");
@@ -2006,8 +1949,6 @@ fn mobile_zone3_trace_resolves_container_enforces_inv_3_1_and_reverts() {
     ])));
     let daemon = LyseDaemon::start(cfg, Arc::new(mock2a)).unwrap();
 
-    // Verify published `pub/caps.tsv` marks both mobile container `run` cells `supported`,
-    // and leaves native ELF/Mach-O `run` cells `unsupported` (S8).
     let caps = CapabilityMatrix::from_tsv(&fs::read_to_string(state.join("pub/caps.tsv")).unwrap())
         .unwrap();
     let host = current_host_os_isa();
@@ -2053,7 +1994,6 @@ fn mobile_zone3_trace_resolves_container_enforces_inv_3_1_and_reverts() {
         );
     }
 
-    // Open APK, IPA (with Mach-O slice), and container-only IPA via `lysed.sock`.
     for path in [&apk_path, &ipa_path, &empty_ipa_path] {
         let f = File::open(path).unwrap();
         let DaemonResponse::JobAccepted { job_id, .. } = send_daemon_open(daemon.sock_path(), &f)
@@ -2070,7 +2010,6 @@ fn mobile_zone3_trace_resolves_container_enforces_inv_3_1_and_reverts() {
         );
     }
 
-    // Trace APK workspace with explicit `--backend android-emu` AND with `--backend auto`.
     for backend_req in [TraceBackendKind::AndroidEmulator, TraceBackendKind::Auto] {
         let req = Zone3TraceRequest {
             slice_sha256: so_slice_sha,
@@ -2092,14 +2031,12 @@ fn mobile_zone3_trace_resolves_container_enforces_inv_3_1_and_reverts() {
         assert_eq!(done.slice_sha256, so_slice_sha);
         assert_eq!(done.summary.backend, TraceBackendKind::AndroidEmulator);
         assert_eq!(done.summary.end, TraceEndReason::Exited);
-        // INV-3-1: capped at Evidenced, zone 3.
         assert_eq!(done.summary.evidence_zone, 3);
         assert_eq!(
             done.summary.max_tier.into_claim_tier(),
             ClaimTier::Evidenced
         );
 
-        // Zero raw canary leakage on the wire or in TraceSummary.
         let wire_bytes = RunTraceResponse::TraceCompleted(done.clone())
             .encode_frame()
             .unwrap();
@@ -2110,7 +2047,6 @@ fn mobile_zone3_trace_resolves_container_enforces_inv_3_1_and_reverts() {
         );
         assert!(!format!("{done:?}").contains(MOCK_CANARY));
 
-        // Stdout/stderr captured strictly as 0444 content-addressed blobs.
         let blob_dir = state.join("ws").join(so_slice_sha.to_string()).join("blob");
         assert!(
             done.summary
@@ -2135,10 +2071,6 @@ fn mobile_zone3_trace_resolves_container_enforces_inv_3_1_and_reverts() {
         }
     }
 
-    // Confirm the Android Zone 3 backend received the original `.apk` container sample
-    // + expected_package_sha256 (S24/S28), drove DAP `attach` with `pid = 4242`,
-    // `stopOnEntry == true`, omitted `program` (S22), deferred breakpoint placement until
-    // `libapp.so` loaded, and reverted every per-run directory.
     {
         let specs = android_backend.recorded_specs.lock().unwrap();
         assert_eq!(specs.len(), 2);
@@ -2177,9 +2109,6 @@ fn mobile_zone3_trace_resolves_container_enforces_inv_3_1_and_reverts() {
         }
     }
 
-    // Trace IPA workspace with `--backend vphone`: S25 passes the FULL `.ipa` container
-    // (`samples/<ipa_sha>`) so `VphoneZone3` installs the complete `.app` bundle (with
-    // `Frameworks/` and `Info.plist`) and launches the installed bundle executable.
     let ipa_req = Zone3TraceRequest {
         slice_sha256: macho_slice_sha,
         backend: TraceBackendKind::Vphone,
@@ -2229,8 +2158,6 @@ fn mobile_zone3_trace_resolves_container_enforces_inv_3_1_and_reverts() {
         assert_eq!(reports[0].breakpoints_placed, vec![0x5555_1200]);
     }
 
-    // S15: Container-only IPA workspace (no extracted Mach-O slice) MUST be refused so a
-    // raw `.ipa` ZIP is never handed to `lldb-dap`.
     let empty_ipa_req = Zone3TraceRequest {
         slice_sha256: empty_ipa_slice_sha,
         backend: TraceBackendKind::Vphone,
@@ -2470,9 +2397,6 @@ fn mobile_zone3_launched_guest_programs_pass_dap_launch_config_validate() {
         expected_package_sha256: None,
     };
 
-    // 1. Real `AndroidDeviceZone3`: launch validates LaunchConfig (empty program + attach_pid)
-    // AND runs end-to-end through `Zone3Service::run` verifying real DAP `attach { pid, stopOnEntry: true }`
-    // + real JDWP handshake/resume release.
     let and_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let and_port = and_listener.local_addr().unwrap().port();
     let and_jdwp_target = root.join("and-jdwp.target");
@@ -2545,8 +2469,6 @@ fn mobile_zone3_launched_guest_programs_pass_dap_launch_config_validate() {
     assert!(and_rep.commands.iter().any(|c| c == "attach"));
     assert!(!and_rep.commands.iter().any(|c| c == "launch"));
 
-    // 2. Real `IosDeviceZone3`: launch validates installed bundle executable path AND runs
-    // end-to-end through `Zone3Service::run` verifying real DAP `launch`.
     let ios_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let ios_port = ios_listener.local_addr().unwrap().port();
     let ios_dev = Arc::new(IosDeviceZone3::new(
@@ -2604,8 +2526,6 @@ fn mobile_zone3_launched_guest_programs_pass_dap_launch_config_validate() {
     assert!(!ios_rep.commands.iter().any(|c| c == "attach"));
     assert_eq!(ios_rep.launch_program.as_deref(), Some(installed_ios_exec));
 
-    // 3. Real `AndroidEmulatorZone3` (AVD): runs natively with Seatbelt `-p` on macOS or
-    // `ip netns exec` on Linux (no mock shortcut).
     let free_console_port = (5554..=5682)
         .step_by(2)
         .find(|&p| {
@@ -2662,8 +2582,6 @@ fn mobile_zone3_launched_guest_programs_pass_dap_launch_config_validate() {
     drop(avd_vm);
 
     if cfg!(target_os = "macos") {
-        // End-to-end `Zone3Service::run` with real `AndroidEmulatorZone3` (AVD + Seatbelt -p)
-        // -> DAP attach + real JDWP handshake/resume.
         let avd_jdwp_resumed = Arc::new(AtomicBool::new(false));
         let avd_jdwp_handle = spawn_mock_jdwp_server(
             avd_jdwp_target,
@@ -2710,8 +2628,6 @@ fn mobile_zone3_launched_guest_programs_pass_dap_launch_config_validate() {
         drop(avd_listener);
     }
 
-    // 4. Real `AndroidEmulatorZone3` (Cuttlefish): Linux-only; real netns launch on Linux,
-    // fail-closed `UnsupportedPlatform` on macOS.
     let cvd_home = root.join("cvd-home");
     fs::create_dir_all(&cvd_home).unwrap();
     let cf_jdwp_target = root.join("cf-jdwp.target");
@@ -2762,9 +2678,6 @@ fn mobile_zone3_launched_guest_programs_pass_dap_launch_config_validate() {
         );
     }
 
-    // 5. Real `VphoneZone3`: verify installed bundle executable path validates under
-    // `valid_ios_guest_executable_path` + `LaunchConfig::validate`, and real `probe()`
-    // fails closed without a live `pf` anchor (or on non-Apple-Silicon hosts).
     let vphone_vm_dir = root.join("vphone-vm");
     fs::create_dir_all(&vphone_vm_dir).unwrap();
     let vphone_backend = VphoneZone3::new(
@@ -2803,7 +2716,6 @@ fn mobile_zone3_e2e_deferred_so_jdwp_and_full_ipa_bundle() {
         p
     };
 
-    // --- Prepare Android APK with embedded JNI `.so` and manifest package hash ---
     let apk_bytes = b"PK\x03\x04e2e-deferred-so-android.apk".to_vec();
     let apk_sha = BinarySha256::digest(&apk_bytes);
     let apk_path = state.join("deferred.apk");
@@ -2818,7 +2730,6 @@ fn mobile_zone3_e2e_deferred_so_jdwp_and_full_ipa_bundle() {
     let so_basename = "libnative_e2e.so";
     let so_basename_sha = Sha256::digest(so_basename.as_bytes());
 
-    // --- Prepare iOS IPA with embedded Mach-O slice ---
     let ipa_bytes = b"PK\x03\x04Payload/BundleDemo.app/Info.plist+Frameworks+MachO".to_vec();
     let ipa_sha = BinarySha256::digest(&ipa_bytes);
     let ipa_path = state.join("bundle.ipa");
@@ -2931,7 +2842,6 @@ fn mobile_zone3_e2e_deferred_so_jdwp_and_full_ipa_bundle() {
         },
     );
 
-    // --- Real `AndroidDeviceZone3` with stub `adb` + real JDWP handshake/resume ---
     let and_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let and_dap_port = and_listener.local_addr().unwrap().port();
     let and_flag = state.join("e2e-and.flag");
@@ -2978,7 +2888,6 @@ fn mobile_zone3_e2e_deferred_so_jdwp_and_full_ipa_bundle() {
             .with_adb_binary(adb_bin),
     ));
 
-    // --- Real `IosDeviceZone3` verifying full `.ipa` staged bytes & bundle exec launch ---
     let ios_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let ios_dap_port = ios_listener.local_addr().unwrap().port();
     let installed_bundle_exec = "/var/containers/Bundle/Application/DEADBEEF-1111-2222-3333-444455556666/BundleDemo.app/BundleDemo";
@@ -3019,7 +2928,6 @@ fn mobile_zone3_e2e_deferred_so_jdwp_and_full_ipa_bundle() {
     ])));
     let daemon = LyseDaemon::start(cfg, Arc::new(mock2a)).unwrap();
 
-    // Open both containers via `lysed.sock`.
     for path in [&apk_path, &ipa_path] {
         let f = File::open(path).unwrap();
         let DaemonResponse::JobAccepted { job_id, .. } = send_daemon_open(daemon.sock_path(), &f)
@@ -3031,7 +2939,6 @@ fn mobile_zone3_e2e_deferred_so_jdwp_and_full_ipa_bundle() {
         assert_eq!(st, JobState::Done, "open failed: {err:?}");
     }
 
-    // --- Part A: Android APK trace with deferred `.so` load + real JDWP resume ---
     let jdwp_resumed = Arc::new(AtomicBool::new(false));
     let jdwp_handle = spawn_mock_jdwp_server(jdwp_target, jdwp_ready, Arc::clone(&jdwp_resumed));
     let and_dap_handle = spawn_dap_tcp(
@@ -3108,7 +3015,6 @@ fn mobile_zone3_e2e_deferred_so_jdwp_and_full_ipa_bundle() {
         "am start must NOT pass -W:\n{adb_log_text}"
     );
 
-    // --- Part B: iOS IPA trace verifying full `.ipa` install + bundle executable launch ---
     let ios_dap_handle = spawn_dap_tcp(
         ios_listener,
         installed_bundle_exec.to_string(),
@@ -3149,7 +3055,6 @@ fn mobile_zone3_e2e_deferred_so_jdwp_and_full_ipa_bundle() {
         "expected rebased iOS breakpoint stop at va=0x1200, got {:?}",
         ios_done.summary.stops
     );
-    // Verify the exact full `.ipa` bundle bytes (not the raw Mach-O slice) were passed to `--install`.
     assert_eq!(fs::read(&captured_ipa_copy).unwrap(), ipa_bytes);
     let deploy_lines: Vec<String> = fs::read_to_string(&deploy_log)
         .unwrap()

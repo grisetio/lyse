@@ -1,16 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Write-time mechanical checks in Zone 2A (`docs/ARCHITECTURE.md` §4.4).
-//!
-//! - `sig`: ABI arity check via live-in register analysis (SysV AMD64, AAPCS64, Win64, AAPCS32
-//!   core registers) or stack argument slot analysis (i386 cdecl).
-//! - `type`: C struct/union/enum field offset check against observed non-stack memory displacements
-//!   (LP64, LLP64, and the ILP32 models of i386 SysV, i386 MSVC, and AAPCS32).
-//! - `const`: direct virtual-address byte comparison via the T0 segment mapping (including `.bss`).
-//!
-//! All results are strictly typed [`MechCheckResult`] records with numeric reason codes;
-//! zero raw target prose is ever returned (`INV-RED-5`).
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use iced_x86::{
@@ -29,7 +18,6 @@ use yaxpeax_arm::armv8::a64::{
 
 use crate::t0::{T0Output, read_virtual_bytes};
 
-/// Typed reason codes for [`MechCheckResult::reason_code`].
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MechReason {
@@ -56,28 +44,15 @@ enum Abi {
     SysvAmd64,
     Win64,
     Aapcs64,
-    /// i386 System V `cdecl`: every argument on the stack, 8-byte scalars 4-byte aligned.
     Cdecl32Sysv,
-    /// i386 Microsoft `cdecl`: every argument on the stack, 8-byte scalars 8-byte aligned.
     Cdecl32Msvc,
-    /// AAPCS32: the first four argument words in `r0`..`r3`. With `hard_float` (VFP calling
-    /// convention, `EF_ARM_ABI_FLOAT_HARD`) floating-point arguments travel in VFP registers and
-    /// are not checked; otherwise (base standard / softfp) they take core registers too.
-    Aapcs32 {
-        hard_float: bool,
-    },
+    Aapcs32 { hard_float: bool },
 }
 
-/// C data model: type sizes and alignments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DataModel {
-    /// `long` and pointers are 8 bytes (SysV AMD64, AAPCS64).
     Lp64,
-    /// `long` is 4 bytes, pointers 8 (Win64).
     Llp64,
-    /// `int`, `long`, and pointers are 4 bytes; `long long` and `double` are aligned to
-    /// `i64_align`; `long double` is `long_double` bytes with that size's alignment capped at
-    /// `i64_align`.
     Ilp32 { i64_align: u64, long_double: u64 },
 }
 
@@ -103,7 +78,6 @@ impl DataModel {
         }
     }
 
-    /// `(size, align)` of `long double`.
     const fn long_double(self) -> (u64, u64) {
         match self {
             Self::Lp64 | Self::Llp64 => (16, 16),
@@ -115,7 +89,6 @@ impl DataModel {
     }
 }
 
-/// `e_flags` bit of an ELF32 ARM image built for the VFP calling convention.
 const EF_ARM_ABI_FLOAT_HARD: u32 = 0x400;
 
 impl Abi {
@@ -129,7 +102,6 @@ impl Abi {
             TargetFormatIsa::ElfX86 => Some(Self::Cdecl32Sysv),
             TargetFormatIsa::PeX86 => Some(Self::Cdecl32Msvc),
             TargetFormatIsa::ElfArm32 => {
-                // ELF32 header: `e_flags` at offset 36 (little-endian; `ElfArm32` is LE only).
                 let e_flags = slice_bytes
                     .get(36..40)
                     .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
@@ -137,7 +109,6 @@ impl Abi {
                     hard_float: e_flags & EF_ARM_ABI_FLOAT_HARD != 0,
                 })
             }
-            // No native disassembler: `sig` and `type` cannot be checked.
             TargetFormatIsa::ElfRiscv64
             | TargetFormatIsa::ElfRiscv32
             | TargetFormatIsa::ElfMips => None,
@@ -179,10 +150,6 @@ impl Abi {
     }
 }
 
-/// Dispatch a Zone 2A mechanical check against T0+T1 analysis state.
-///
-/// `analysis` is `None` for a slice without a native disassembler; `sig` and `type` then report
-/// [`MechReason::UnsupportedClaimKind`] and `const` still runs.
 pub fn run_mech_check(
     t0: &T0Output,
     analysis: Option<&Analysis>,
@@ -212,10 +179,6 @@ pub fn run_mech_check(
         },
     }
 }
-
-// ===========================================================================
-// 1. `const` byte constant check
-// ===========================================================================
 
 fn check_const(t0: &T0Output, slice_bytes: &[u8], claim: &ConstClaimValue) -> MechCheckResult {
     if claim.validate().is_err() {
@@ -247,10 +210,6 @@ fn check_const(t0: &T0Output, slice_bytes: &[u8], claim: &ConstClaimValue) -> Me
         }
     }
 }
-
-// ===========================================================================
-// Minimal C subset parser shared by `sig` and `type` checks
-// ===========================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok<'a> {
@@ -606,7 +565,6 @@ fn parse_type_info(tokens: &[Tok<'_>], pos: &mut usize, dm: DataModel) -> Option
                     is_void: false,
                     is_ptr: false,
                 },
-                // Unknown typedef names: assume a pointer-sized scalar.
                 _ => TypeInfo {
                     size: dm.ptr_size(),
                     align: dm.ptr_size(),
@@ -664,7 +622,6 @@ fn parse_array_multiplier(tokens: &[Tok<'_>], pos: &mut usize) -> Option<(u64, b
                 *pos += 1;
             }
             Some(Tok::RBracket) => {
-                // Unsized array parameter decays to pointer.
                 mult = 0;
             }
             _ => return None,
@@ -677,17 +634,11 @@ fn parse_array_multiplier(tokens: &[Tok<'_>], pos: &mut usize) -> Option<(u64, b
     Some((mult, is_array))
 }
 
-// ===========================================================================
-// 2. `sig` ABI arity check
-// ===========================================================================
-
 #[derive(Debug, Clone)]
 struct ParsedSig {
     returns_void: bool,
     returns_float: bool,
-    /// Parameter classes in declaration order (`true` = float/double, `false` = integer/pointer).
     param_is_float: Vec<bool>,
-    /// Parameter sizes in bytes after array decay (for stack slot and core register counting).
     param_sizes: Vec<u64>,
     variadic: bool,
 }
@@ -696,7 +647,6 @@ fn parse_sig_claim(sig: &str, dm: DataModel) -> Option<ParsedSig> {
     let tokens = lex_c(sig)?;
     let mut pos = 0usize;
     let ret = parse_type_info(&tokens, &mut pos, dm)?;
-    // Function name
     match tokens.get(pos) {
         Some(Tok::Ident(_)) => pos += 1,
         _ => return None,
@@ -735,7 +685,6 @@ fn parse_sig_claim(sig: &str, dm: DataModel) -> Option<ParsedSig> {
                 pos += 1;
             }
             let (_, is_arr) = parse_array_multiplier(&tokens, &mut pos)?;
-            // Array parameters decay to pointers (integer register class).
             param_is_float.push(!is_arr && ptype.is_float);
             param_sizes.push(if is_arr {
                 dm.ptr_size()
@@ -769,11 +718,8 @@ fn parse_sig_claim(sig: &str, dm: DataModel) -> Option<ParsedSig> {
 
 #[derive(Debug, Default, Clone, Copy)]
 struct LiveInArgs {
-    /// Bit `k` set if integer argument register `k` is read before being written.
     int_mask: u16,
-    /// Bit `k` set if FP argument register `k` is read before being written.
     fp_mask: u16,
-    /// True if the function executes a tail call (arguments may pass through untouched).
     has_tail_call: bool,
 }
 
@@ -868,7 +814,6 @@ fn analyze_live_in_x86(func: &Function, abi: Abi) -> LiveInArgs {
     let all_int_mask: u16 = (1u16 << abi.max_int_regs()) - 1;
     let all_fp_mask: u16 = (1u16 << abi.max_fp_regs()) - 1;
 
-    // Precompute per-block (gen_int, gen_fp) and (kill_int, kill_fp) for live-in detection.
     let mut info_factory = InstructionInfoFactory::new();
     let mut blk_gen_int = vec![0u16; n];
     let mut blk_gen_fp = vec![0u16; n];
@@ -948,7 +893,6 @@ fn analyze_live_in_x86(func: &Function, abi: Abi) -> LiveInArgs {
                 insn.flow,
                 lyse_disasm::FlowKind::Call(_) | lyse_disasm::FlowKind::IndirectCall
             ) {
-                // Non-tail calls clobber caller-saved argument registers on return.
                 written_int |= all_int_mask;
                 written_fp |= all_fp_mask;
             }
@@ -960,7 +904,6 @@ fn analyze_live_in_x86(func: &Function, abi: Abi) -> LiveInArgs {
         blk_kill_fp[bi] = written_fp;
     }
 
-    // Standard backward liveness fixpoint: live_in[b] = gen[b] | (live_out[b] & !kill[b]).
     let mut live_in_int = blk_gen_int.clone();
     let mut live_in_fp = blk_gen_fp.clone();
     for _ in 0..64 {
@@ -1070,7 +1013,6 @@ fn arm64_op_reads_writes(decoded: &yaxpeax_arm::armv8::a64::Instruction) -> (u16
         _ => {}
     };
 
-    // Self-zeroing `eor rd, rn, rn` or `sub rd, rn, rn`
     if matches!(
         decoded.opcode,
         ArmOpcode::EOR | ArmOpcode::SUB | ArmOpcode::SUBS
@@ -1135,11 +1077,7 @@ fn arm64_op_reads_writes(decoded: &yaxpeax_arm::armv8::a64::Instruction) -> (u16
         decoded.opcode,
         ArmOpcode::RET | ArmOpcode::B | ArmOpcode::BL | ArmOpcode::HINT
     ) {
-        // Handled separately by control-flow / return rules.
     } else {
-        // Standard ARM64 instruction: operand 0 is destination (note CMP/CMN/TST are
-        // aliases of SUBS/ADDS/ANDS with destination xzr/wzr = reg 31, which has `n >= 8`
-        // so `add_op_write` naturally ignores xzr/wzr and reads operands 1..4!).
         add_op_write(decoded.operands[0], &mut write_int, &mut write_fp);
         for op in &decoded.operands[1..] {
             if matches!(op, ArmOperand::Nothing) {
@@ -1178,7 +1116,7 @@ fn analyze_live_in_arm64(func: &Function, sig: &ParsedSig) -> LiveInArgs {
         .collect();
     let entry_idx = block_idx_by_va.get(&func.entry_va).copied().unwrap_or(0);
 
-    let all_mask: u16 = 0x00ff; // x0..x7 / v0..v7
+    let all_mask: u16 = 0x00ff;
     let mut blk_gen_int = vec![0u16; n];
     let mut blk_gen_fp = vec![0u16; n];
     let mut blk_kill_int = vec![0u16; n];
@@ -1204,8 +1142,6 @@ fn analyze_live_in_arm64(func: &Function, sig: &ParsedSig) -> LiveInArgs {
             }
 
             if insn.flow == lyse_disasm::FlowKind::Return && !sig.returns_void {
-                // On ARM64, an identity function `int id(int x) { return x; }` compiles
-                // to a single `ret` instruction where `x0` (or `d0`) flows straight through.
                 if sig.returns_float {
                     if (written_fp & 1) == 0 {
                         used_fp |= 1;
@@ -1261,9 +1197,6 @@ fn analyze_live_in_arm64(func: &Function, sig: &ParsedSig) -> LiveInArgs {
     res
 }
 
-/// `SigArityTooLow` when fewer argument slots are claimed than the code reads (unless variadic),
-/// `SigArityTooHigh` when more are claimed than it reads (unless it tail-calls, which can pass
-/// arguments through untouched), `Ok` otherwise.
 fn arity_result(
     variadic: bool,
     has_tail_call: bool,
@@ -1285,9 +1218,6 @@ fn arity_result(
     }
 }
 
-/// Core registers (`r0`..`r3`) that the AAPCS32 assigns to the claimed parameters: one per word,
-/// 8-byte scalars start at an even register, and assignment stops at `r4` (the rest go on the
-/// stack). Under the VFP variant floating-point parameters use VFP registers instead.
 fn aapcs32_core_regs(sig: &ParsedSig, hard_float: bool) -> usize {
     let mut ncrn = 0usize;
     for (&size, &is_float) in sig.param_sizes.iter().zip(&sig.param_is_float) {
@@ -1306,20 +1236,12 @@ fn aapcs32_core_regs(sig: &ParsedSig, hard_float: bool) -> usize {
     ncrn
 }
 
-/// Stack argument slots read by an i386 `cdecl` function.
 #[derive(Debug, Default, Clone, Copy)]
 struct StackArgs {
-    /// One past the highest 4-byte argument slot read (`[esp+4]` at entry is slot 0).
     slots: usize,
     has_tail_call: bool,
 }
 
-/// Forward walk of an i386 function tracking `esp` and `ebp` relative to the entry `esp`, so a
-/// read of `[esp+d]` or `[ebp+d]` resolves to an entry-relative offset; offsets `>= 4` (above the
-/// return address) are argument slots. `push`/`pop`, `sub`/`add`/`lea` of `esp`, `mov ebp, esp`,
-/// `mov esp, ebp`, and `leave` are tracked; any other write loses the register. Calls keep `esp`
-/// (`cdecl` callers pop their own arguments) except, under MSVC, indirect calls, which commonly
-/// reach `stdcall` imports that pop theirs.
 fn analyze_stack_args_x86_32(func: &Function, msvc: bool) -> StackArgs {
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct Frame {
@@ -1386,8 +1308,6 @@ fn analyze_stack_args_x86_32(func: &Function, msvc: bool) -> StackArgs {
                     IcedReg::EBP => frame.ebp,
                     _ => None,
                 };
-                // `push [esp+d]` reads before decrementing `esp`; iced reports the operand
-                // displacement as encoded, relative to the pre-instruction `esp`.
                 if let Some(b) = base {
                     let off = b + i64::from(mem.displacement() as u32 as i32);
                     if off >= 4 {
@@ -1397,7 +1317,6 @@ fn analyze_stack_args_x86_32(func: &Function, msvc: bool) -> StackArgs {
                 }
             }
 
-            // Track `esp` / `ebp`.
             let op0_reg = (ins.op_count() > 0 && ins.op_kind(0) == OpKind::Register)
                 .then(|| ins.op0_register());
             let imm = |i: u32| -> Option<i64> {
@@ -1501,12 +1420,6 @@ fn analyze_stack_args_x86_32(func: &Function, msvc: bool) -> StackArgs {
     res
 }
 
-/// AArch32 core registers read and written by one instruction, as `r0..=r15` bit sets.
-///
-/// Writes come from `lyse-disasm` (`gpr_writes`; none when the instruction is conditional, since
-/// it may not execute). A register operand is a read unless it is a destination: the first
-/// operand of a writing instruction that is not a store or compare, or the second operand of a
-/// dual-destination load or long multiply.
 fn arm32_reads_writes(decoded: &yaxpeax_arm::armv7::Instruction, insn_writes: u32) -> (u32, u32) {
     use A32Opcode as O;
     let is_store = matches!(
@@ -1576,8 +1489,6 @@ fn arm32_reads_writes(decoded: &yaxpeax_arm::armv7::Instruction, insn_writes: u3
     (reads, insn_writes)
 }
 
-/// AAPCS32 live-in argument registers (`r0`..`r3` in `int_mask` bits 0..=3) by backward liveness,
-/// with calls clobbering `r0`..`r3`.
 fn analyze_live_in_arm32(func: &Function) -> LiveInArgs {
     const ARGS: u32 = 0xF;
     let mut res = LiveInArgs {
@@ -1618,8 +1529,6 @@ fn analyze_live_in_arm32(func: &Function) -> LiveInArgs {
             let mut reader = U8Reader::new(insn.raw());
             let (reads, writes) = match decoder.decode(&mut reader) {
                 Ok(decoded) => arm32_reads_writes(&decoded, writes),
-                // VFP / Advanced SIMD and other encodings yaxpeax-arm 0.5 cannot decode read
-                // no core argument register we can see.
                 Err(_) => (0, writes),
             };
             used |= reads & ARGS & !written;
@@ -1659,7 +1568,6 @@ fn analyze_live_in_arm32(func: &Function) -> LiveInArgs {
     res
 }
 
-/// Byte width of an AArch32 load or store.
 fn arm32_access_size(op: A32Opcode) -> Option<u8> {
     use A32Opcode as O;
     match op {
@@ -1671,8 +1579,6 @@ fn arm32_access_size(op: A32Opcode) -> Option<u8> {
     }
 }
 
-/// Non-stack immediate-offset memory accesses per base register, and immediates, of an AArch32
-/// function. `sp`, `fp` (r11, also r7 as the Thumb frame pointer), and `pc` bases are skipped.
 fn collect_mem_accesses_arm32(
     func: &Function,
 ) -> (BTreeMap<u16, Vec<ObservedMemAccess>>, BTreeSet<i64>) {
@@ -1714,7 +1620,6 @@ fn collect_mem_accesses_arm32(
                                 size,
                             });
                         if size == Some(8) {
-                            // `ldrd`/`strd` touch two consecutive words.
                             by_base.entry(u16::from(r.number())).or_default().push(
                                 ObservedMemAccess {
                                     offset: u64::from(imm) + 4,
@@ -1820,7 +1725,6 @@ fn check_sig(
 
     match abi {
         Abi::Win64 => {
-            // Win64 uses positional slots 0..4 (either GPR or XMM per slot).
             let observed_slots = highest_bit_count(live.int_mask | live.fp_mask);
             let claimed_slots = parsed.param_is_float.len().min(4);
             if !parsed.variadic && claimed_slots < observed_slots {
@@ -1882,10 +1786,6 @@ fn check_sig(
     }
 }
 
-// ===========================================================================
-// 3. `type` field offset check
-// ===========================================================================
-
 #[derive(Debug, Clone)]
 struct FieldLayout {
     offset: u64,
@@ -1918,7 +1818,6 @@ fn parse_type_claim(type_str: &str, dm: DataModel) -> Option<ParsedTypeClaim> {
         Tok::Ident(kind @ ("struct" | "union")) => {
             let is_union = *kind == "union";
             pos += 1;
-            // Name
             if !matches!(tokens.get(pos), Some(Tok::Ident(_))) {
                 return None;
             }
@@ -1938,7 +1837,6 @@ fn parse_type_claim(type_str: &str, dm: DataModel) -> Option<ParsedTypeClaim> {
                 }
                 pos += 1;
                 let (mult, is_array) = parse_array_multiplier(&tokens, &mut pos)?;
-                // Optional bitfield width `: <int>`
                 if matches!(tokens.get(pos), Some(Tok::Colon)) {
                     pos += 1;
                     if !matches!(tokens.get(pos), Some(Tok::Int(_))) {
@@ -1974,7 +1872,7 @@ fn parse_type_claim(type_str: &str, dm: DataModel) -> Option<ParsedTypeClaim> {
                     cur_offset = field_offset.checked_add(total_size)?;
                 }
             }
-            pos += 1; // '}'
+            pos += 1;
             if matches!(tokens.get(pos), Some(Tok::Semi)) {
                 pos += 1;
             }
@@ -2075,7 +1973,6 @@ fn collect_mem_accesses_x86(
                     ) {
                         continue;
                     }
-                    // i386 displacements are 32-bit: sign-extend them like x86-64's.
                     let disp = if bitness == 32 {
                         i64::from(ins.memory_displacement32() as i32)
                     } else {
@@ -2161,7 +2058,6 @@ fn collect_mem_accesses_arm64(
         if insn.raw().len() < 4 {
             continue;
         }
-        // Skip paired ADRP+LDR global loads (those are global symbols, not struct fields).
         if insn
             .mem_refs
             .iter()
@@ -2179,7 +2075,6 @@ fn collect_mem_accesses_arm64(
         for op in decoded.operands {
             match op {
                 ArmOperand::RegPreIndex(base, offset, _) => {
-                    // Exclude stack pointer (31) and frame pointer (29).
                     if base == 31 || base == 29 || !(0..=0x10_0000).contains(&offset) {
                         continue;
                     }
@@ -2187,7 +2082,6 @@ fn collect_mem_accesses_arm64(
                         offset: offset as u64,
                         size: acc_size,
                     });
-                    // For LDP/STP, also record the second element's offset.
                     if matches!(decoded.opcode, ArmOpcode::LDP | ArmOpcode::STP) {
                         let elem_sz = match decoded.operands[0] {
                             ArmOperand::Register(yaxpeax_arm::armv8::a64::SizeCode::W, _) => 4u64,
@@ -2291,8 +2185,6 @@ fn check_type(
                 };
             }
 
-            // Deduplicate accesses per base register and check whether any base register's
-            // observed field offsets match the claimed layout.
             let mut best_match_count = 0usize;
             let mut matched = false;
             let mut total_checked = 0u32;

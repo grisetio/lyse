@@ -1,20 +1,3 @@
-//! icicle-vm target: runs one function of the sample per input (feature
-//! `libafl-fuzz`).
-//!
-//! Harness ABI, modelled on `LLVMFuzzerTestOneInput(data, size)`:
-//!
-//! - The sample's loadable segments are mapped with their own permissions.
-//! - The input is written at the **end** of a read-write region followed by an
-//!   unmapped guard page, so any over-read faults.
-//! - Argument 0 is the input pointer, argument 1 its length (SysV AMD64,
-//!   Microsoft x64 for PE, or AAPCS64). The return address is a sentinel page
-//!   with a breakpoint; reaching it is a normal return.
-//! - Each block entry is recorded by a block hook and replayed into the edge
-//!   map. Exits map onto the closed [`CrashKind`] set.
-//!
-//! icicle runs as a pure interpreter (`enable_jit = false`), as in
-//! `guest/crates/w-verify`. Target code never runs natively.
-
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -34,14 +17,12 @@ pub const STACK_BASE: u64 = 0x0000_7fff_f000_0000;
 pub const STACK_SIZE: u64 = 0x0010_0000;
 pub const STACK_TOP: u64 = STACK_BASE + STACK_SIZE - 0x1000;
 pub const INPUT_BASE: u64 = 0x0000_7000_0000_0000;
-/// Most block entries recorded per execution.
 pub const MAX_TRACE: usize = 1 << 20;
 const PAGE: u64 = 0x1000;
 
 #[derive(Debug, Clone)]
 pub struct IcicleConfig {
     pub sample: PathBuf,
-    /// Ghidra `Processors` directory holding the SLEIGH specs.
     pub sleigh_dir: Option<PathBuf>,
     pub entry_va: u64,
     pub max_input_len: u32,
@@ -65,8 +46,8 @@ impl Abi {
 
     const fn sentinel(self) -> &'static [u8] {
         match self {
-            Self::SysV | Self::Win64 => &[0xF4],        // hlt
-            Self::Aapcs64 => &[0x00, 0x00, 0x20, 0xD4], // brk #0
+            Self::SysV | Self::Win64 => &[0xF4],
+            Self::Aapcs64 => &[0x00, 0x00, 0x20, 0xD4],
         }
     }
 
@@ -173,7 +154,6 @@ impl IcicleTarget {
         vm.enable_jit = false;
         vm.enable_recompilation = false;
 
-        // Union page permissions across segments, then map contiguous runs.
         let mut pages: BTreeMap<u64, u8> = BTreeMap::new();
         let mut entry_exec = false;
         let mut images = Vec::new();
@@ -181,7 +161,7 @@ impl IcicleTarget {
             let p = seg_perms(seg.flags());
             let (va, size) = (seg.address(), seg.size());
             if p == 0 || size == 0 {
-                continue; // e.g. __PAGEZERO
+                continue;
             }
             if p & perm::EXEC != 0 && (va..va.saturating_add(size)).contains(&cfg.entry_va) {
                 entry_exec = true;
@@ -279,8 +259,6 @@ impl IcicleTarget {
         cpu.write_reg(self.arg1, input.len() as u64);
         match self.abi {
             Abi::SysV | Abi::Win64 => {
-                // RSP % 16 == 8 at entry, return address at [RSP]; Win64
-                // also reserves 32 bytes of home space above it.
                 let home = if self.abi == Abi::Win64 { 32 } else { 0 };
                 let sp = STACK_TOP - home - 8;
                 cpu.mem

@@ -1,9 +1,3 @@
-//! `lysed` — Zone 1B daemon binary (`docs/ARCHITECTURE.md` §3.4–§3.9, §5.4–§5.5).
-//!
-//! Accepts a socket-activated listening FD (`LISTEN_FDS` / `LISTEN_PID`) or binds
-//! `<state>/run/lysed.sock` (`0660`), recovers interrupted `running` jobs (`INV-JOB-1`),
-//! publishes `pub/caps.tsv` (`INV-CAP-1`), and serves `lyse` CLI requests over `lysed.sock`.
-
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -292,7 +286,6 @@ fn run() -> Result<(), (u8, String)> {
             lcfg.w_ghidra_bin = w_ghidra_bin;
             lcfg.w_dex_bin = w_dex_bin;
             lcfg.w_apple_bin = w_apple_bin;
-            // Without `--w-sleigh`, keep the `w-sleigh` found next to `--w-native`.
             if let Some(p) = w_sleigh_bin {
                 lcfg.w_sleigh_bin = Some(p);
             }
@@ -383,7 +376,6 @@ fn run() -> Result<(), (u8, String)> {
     }
     .map_err(|e| (1, format!("failed to start lysed: {e}")))?;
 
-    // SAFETY: installing standard async-signal-safe atomic flag handler for SIGINT/SIGTERM.
     unsafe {
         libc::signal(
             libc::SIGINT,

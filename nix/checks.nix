@@ -1,15 +1,3 @@
-# Closure and signature checks for the host packages. Called from flake.nix as
-#   import ./nix/checks.nix { pkgs, lib, self, system, packages }
-# where `packages` is the merged packages.<system> attrset.
-#
-#   inv-lic-4-no-libkrunfw   no host package has libkrunfw in its runtime
-#                            closure, and no Mach-O or ELF file in them loads
-#                            it or searches a libkrunfw directory (INV-LIC-4)
-#   inv-vmm-1-entitlements   macOS only: lyse-vmm is the one binary with
-#                            com.apple.security.hypervisor (INV-VMM-1)
-#
-# Both checks read files directly with Python and need neither /usr/bin
-# tools nor an unsandboxed builder.
 {
   pkgs,
   lib,
@@ -21,7 +9,6 @@
 let
   isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
 
-  # Host packages covered by INV-LIC-4.
   licNames = [
     "lyse"
     "lyse-cli"
@@ -34,7 +21,6 @@ let
   ];
   licPackages = lib.filterAttrs (name: _: builtins.elem name licNames) packages;
 
-  # Mach-O and ELF reader shared by both checks. Standard library only.
   binScan = pkgs.writeText "lyse-binscan.py" ''
     import plistlib
     import struct
@@ -48,7 +34,6 @@ let
     CSMAGIC_EMBEDDED_ENTITLEMENTS = 0xFADE7171
     CSMAGIC_EMBEDDED_DER_ENTITLEMENTS = 0xFADE7172
 
-
     def macho_slices(data):
         """Offsets of the 64-bit little-endian Mach-O images in `data`."""
         if len(data) < 8:
@@ -58,7 +43,7 @@ let
         if data[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
             wide = data[3] == 0xBF
             (n,) = struct.unpack_from(">I", data, 4)
-            if n > 64:  # Java class files share the 0xcafebabe magic.
+            if n > 64:
                 return []
             out, off = [], 8
             for _ in range(n):
@@ -73,7 +58,6 @@ let
             return out
         return []
 
-
     def load_commands(data, base):
         ncmds, = struct.unpack_from("<I", data, base + 16)
         off = base + 32
@@ -82,11 +66,9 @@ let
             yield cmd, off, size
             off += size
 
-
     def cstr(data, off, end):
         raw = data[off:end]
         return raw.split(b"\0", 1)[0].decode("utf-8", "replace")
-
 
     def macho_deps(data):
         """Dynamic library names and rpaths of every slice."""
@@ -97,7 +79,6 @@ let
                     (name_off,) = struct.unpack_from("<I", data, off + 8)
                     deps.append(cstr(data, off + name_off, off + size))
         return deps
-
 
     def elf_deps(data):
         """DT_NEEDED, DT_RPATH and DT_RUNPATH strings of a 64-bit LE ELF."""
@@ -135,7 +116,6 @@ let
             return []
         return [cstr(data, strtab + v, len(data)) for v in entries]
 
-
     def entitlements(data):
         """(xml_dict_or_None, der_bytes_or_None) for each Mach-O slice."""
         out = []
@@ -159,10 +139,6 @@ let
         return out
   '';
 
-  # INV-LIC-4. `exportReferencesGraph` writes the runtime closure of each
-  # package to a file named after it; any store path whose name mentions
-  # libkrunfw fails the check, and so does any dependency or rpath of a
-  # Mach-O or ELF file in those closures that mentions it.
   inv-lic-4-no-libkrunfw =
     pkgs.runCommand "lyse-check-inv-lic-4-no-libkrunfw"
       {
@@ -218,11 +194,6 @@ let
         touch $out
       '';
 
-  # INV-VMM-1. Every Mach-O file in the bin/ and lib/ directories of the
-  # lyse packages is read; lyse-vmm must carry the hypervisor entitlement and
-  # nothing else may carry it. sigtool writes only the XML entitlements blob;
-  # hv_vm_create() accepts it (tested on macOS 27), so a DER blob is checked
-  # when present but not required.
   vmmPackages = {
     inherit (packages)
       lyse-vmm

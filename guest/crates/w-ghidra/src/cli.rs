@@ -1,6 +1,3 @@
-//! Command-line parsing for the `w-ghidra` binary. Usage errors are fixed
-//! strings and never echo argument values.
-
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -40,7 +37,6 @@ options:
   --help
 ";
 
-/// Parsed configuration.
 #[derive(Debug, Clone)]
 pub struct Cli {
     pub launch: LaunchConfig,
@@ -77,7 +73,6 @@ fn num<T: std::str::FromStr>(v: &OsString) -> Result<T, CliError> {
         .ok_or(CliError::BadValue)
 }
 
-/// Parse arguments, excluding the program name.
 pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Cli, CliError> {
     let mut it = args.into_iter();
     let mut sample = None;

@@ -44,12 +44,10 @@ BINS = {
     "w-kuna": GUEST / "w-kuna",
 }
 
-# Ceilings: (max lines, max bytes).
 STATUS_SMALL = (32, 3500)
 STATUS_SHIM = (35, 4000)
 DOSSIER = (150, 10240)
 TOOL_DESC_MAX = 820
-# Declarations substituted into the tip's placeholder variables p, n and v.
 TIP_DECLS = "uint8_t p[1]={0}; size_t n=1; uint64_t v=0;"
 CMD_TIMEOUT = 60
 
@@ -58,9 +56,6 @@ class SetupError(Exception):
     pass
 
 
-# ---------------------------------------------------------------------------
-# Clean-room fixture
-# ---------------------------------------------------------------------------
 
 
 def aes_sbox() -> list[int]:
@@ -81,7 +76,7 @@ def aes_sbox() -> list[int]:
             if mul(a, b) == 1:
                 inv[a] = b
                 break
-    rotl = lambda x, k: ((x << k) | (x >> (8 - k))) & 0xFF  # noqa: E731
+    rotl = lambda x, k: ((x << k) | (x >> (8 - k))) & 0xFF
     return [x ^ rotl(x, 1) ^ rotl(x, 2) ^ rotl(x, 3) ^ rotl(x, 4) ^ 0x63 for x in inv]
 
 
@@ -152,9 +147,6 @@ def build_fixture(work: Path) -> Path:
     return out
 
 
-# ---------------------------------------------------------------------------
-# Harness
-# ---------------------------------------------------------------------------
 
 
 class Run:
@@ -256,7 +248,6 @@ def shim_tools_list() -> tuple[str, float]:
     ms = (time.monotonic() - t0) * 1000
     if p.returncode != 0:
         raise SetupError(f"lyse-shim exited {p.returncode}: {p.stderr.decode(errors='replace')[-800:]}")
-    # Parse the Content-Length framed responses.
     buf, replies = p.stdout, {}
     while buf.strip():
         head, sep, rest = buf.partition(b"\r\n\r\n")
@@ -333,7 +324,6 @@ def check_binary(chk: Check, env: dict, label: str, path: Path, ws: str, status_
     chk.gate(st.lines <= lines_cap and st.nbytes <= bytes_cap, f"a.status {label}",
              f"{st.lines} L / {st.nbytes} B  (cap {lines_cap} L / {bytes_cap} B)")
 
-    # Dossier target: the fixture's root (top_fn with in=0), lyse-shim's first top_fn.
     va = (first_va(r"^top_fn 0x([0-9a-f]+) .*\bin=0\b", st.out) if small else None) \
         or first_va(r"^top_fn 0x([0-9a-f]+)", st.out)
     if not chk.need(va is not None, f"a.dossier {label}", "no top_fn line in status"):
@@ -351,7 +341,6 @@ def check_binary(chk: Check, env: dict, label: str, path: Path, ws: str, status_
         hit = m and re.search(r"\[[^\]]*\b(xxhash64|crc32|aes-sbox)\b", m.group(1))
         chk.gate(bool(hit), f"c.algo {label}", m.group(0)[:90] if m else "no `algo:` line in status")
 
-    # Data VA: first data_refs= in the rodata view, else the first xref target.
     v = lyse(env, "view", "--all", "--asm", "--rodata", ws=ws)
     chk.lat[("view", label)] = v.ms
     dva = first_va(r"\bdata_refs=0x([0-9a-f]+)", v.out)

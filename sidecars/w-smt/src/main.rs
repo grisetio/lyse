@@ -1,11 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Framed stdio worker binary for `w-smt` (INV-LIC-6).
-//!
-//! Reads length-prefixed [`SmtRequest`] frames from stdin, executes `z3 -in -smt2`
-//! out-of-process over pipes, and writes length-prefixed [`SmtResponse`] frames
-//! to stdout. Zero raw solver diagnostics or target strings ever cross stdout.
-
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;

@@ -14,10 +14,8 @@ impl TempDir {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "lyse_wjvm_cli_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("lyse_wjvm_cli_{}_{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -69,15 +67,15 @@ fn build_canary_classfile() -> Vec<u8> {
     out.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&69u16.to_be_bytes());
-    out.extend_from_slice(&7u16.to_be_bytes()); // cp_count
+    out.extend_from_slice(&7u16.to_be_bytes());
     out.extend_from_slice(&cp);
     out.extend_from_slice(&0x0021u16.to_be_bytes());
     out.extend_from_slice(&2u16.to_be_bytes());
     out.extend_from_slice(&4u16.to_be_bytes());
-    out.extend_from_slice(&0u16.to_be_bytes()); // interfaces
-    out.extend_from_slice(&0u16.to_be_bytes()); // fields
-    out.extend_from_slice(&0u16.to_be_bytes()); // methods
-    out.extend_from_slice(&0u16.to_be_bytes()); // attrs
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
     out
 }
 

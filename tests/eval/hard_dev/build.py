@@ -42,10 +42,8 @@ LICENSE = "MIT OR Apache-2.0"
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, EVAL)
-import gen  # noqa: E402  (tests/eval/gen.py: task(), render_suite(), HEADER_COMMON)
+import gen
 
-# Types the sources use; with -nostdinc the build needs no C library headers. The
-# oracles compile `expected` with `#include <stdint.h>` instead.
 PRELUDE = """\
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
@@ -60,7 +58,6 @@ CFLAGS = [
     "-fno-addrsig", "-fno-ident", "-w",
 ]
 
-# A freestanding entry point: call the task function on two opaque inputs, exit(0).
 ENTRY_C = """\
 uint64_t %(fn)s(%(params)s);
 static volatile uint64_t hd_in[2] = {0x0123456789abcdefULL, 0x0fedcba987654321ULL};
@@ -115,7 +112,6 @@ P_XVER = (
     "signature." % ENTRY_VA
 )
 
-# (task id, source, function, arity, signature, prompt hint, task kind notes)
 RECONSTRUCT = [
     ("hard-sbox-feistel", "sbox_feistel.c", "feistel_encrypt", 2,
      "uint64_t feistel_encrypt(uint64_t block, uint64_t key)",

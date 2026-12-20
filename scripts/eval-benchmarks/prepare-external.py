@@ -40,7 +40,7 @@ from typing import Any
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from _common import (  # noqa: E402
+from _common import (
     DEFAULT_PRIVATE_DIR,
     EXTERNAL_DIR,
     NIXPKGS_REV,
@@ -55,7 +55,7 @@ from _common import (  # noqa: E402
     write_json,
 )
 
-DECBENCH_DEV_EVERY = 25  # must match tests/eval/gen.py
+DECBENCH_DEV_EVERY = 25
 DECBENCH_KIT_URL = (
     "https://huggingface.co/datasets/noelo-lab/decbench-dataset/resolve/main/"
     "kits/decbench-evalkit-sample-set.zip"
@@ -92,7 +92,6 @@ def prepare_agentre(tools: dict[str, str], skip_v1_build: bool) -> dict[str, Any
         f"AgentRE-Bench commit mismatch: {ginfo['commit_sha']} != {EXPECTED_COMMITS['AgentRE-Bench']}"
     )
 
-    # Run upstream version3/verify.py
     ver_proc = run_cmd([sys.executable, "version3/verify.py"], cwd=repo, timeout=120)
     verify_line = ver_proc.stdout.strip().splitlines()[-1] if ver_proc.stdout.strip() else "OK"
 
@@ -110,7 +109,6 @@ def prepare_agentre(tools: dict[str, str], skip_v1_build: bool) -> dict[str, Any
     v3_bins_sha, v3_bins_n = _hash_file_list(repo, v3_bins)
     v3_gts_sha, _ = _hash_file_list(repo, sorted(set(v3_gts)))
 
-    # Optionally build v1 Linux ELF samples natively with zig cc (Dev split)
     v1_out_dir = repo / "binaries-native"
     v1_built: list[dict[str, Any]] = []
     if not skip_v1_build:
@@ -154,7 +152,6 @@ def prepare_crebench() -> dict[str, Any]:
 
     ciphers_root = repo / "CREBench"
     ciphers = sorted(p.name for p in ciphers_root.iterdir() if p.is_dir() and not p.name.startswith("."))
-    # Same rule as tests/eval/gen.py `crebench()`: sorted ciphers 0..24 = dev, 24..48 = public-holdout.
     dev_ciphers = [c for i, c in enumerate(ciphers) if i < 24]
     holdout_ciphers = [c for i, c in enumerate(ciphers) if i >= 24]
 
@@ -193,7 +190,6 @@ def prepare_decbench() -> dict[str, Any]:
     kit_sha = sha256_file(kit_zip)
     kit_size = kit_zip.stat().st_size
 
-    # Inspect sample-set manifest (250 functions across 223 binaries, 38 projects)
     manifest_file = EXTERNAL_DIR / "decbench_sample_set_manifest.json"
     entries: list[dict[str, Any]] = []
     if manifest_file.is_file():
@@ -206,14 +202,12 @@ def prepare_decbench() -> dict[str, Any]:
                     entries = raw[k]
                     break
             if not entries:
-                # Flatten nested dict if keyed by project/opt
                 for k, v in raw.items():
                     if isinstance(v, list):
                         for item in v:
                             if isinstance(item, dict):
                                 entries.append({"group": k, **item})
 
-    # Inspect functions.json inside the evalkit zip as authoritative function list
     kit_public_funcs: list[str] = []
     with zipfile.ZipFile(kit_zip, "r") as zf:
         for name in zf.namelist():
@@ -226,8 +220,6 @@ def prepare_decbench() -> dict[str, Any]:
                             kit_public_funcs.append(f"{anon_bin}@{a}")
                 break
 
-    # Deterministic 10 Dev / 240 Frozen Holdout split. Matches tests/eval/gen.py: every
-    # DECBENCH_DEV_EVERY-th function in sorted (binary, va) order is Dev (10/250).
     total_fns = len(kit_public_funcs)
     dev_fns = [f for i, f in enumerate(kit_public_funcs) if i % DECBENCH_DEV_EVERY == 0]
     dev_set = set(dev_fns)
@@ -285,7 +277,6 @@ def prepare_binaryaudit(tools: dict[str, str], skip_build: bool) -> dict[str, An
     go = tools["go"]
     llvm_strip = tools["llvm-strip"]
 
-    # Helper to create a small zig-cc wrapper script so Makefiles & configure accept CC=... without spaces
     cc_wrapper = built_root / "zig-cc-x86_64-linux-musl.sh"
     cc_wrapper.write_text(
         f"#!/bin/sh\nexec {zig} cc -target x86_64-linux-musl \"$@\"\n",
@@ -311,7 +302,6 @@ def prepare_binaryaudit(tools: dict[str, str], skip_build: bool) -> dict[str, An
         return None
 
     if not skip_build:
-        # 1 & 2. dnsmasq-backdoor-detect (bug) + dnsmasq-backdoor-detect-negative (clean)
         dnsmasq_cache = ensure_clone("dnsmasq", "https://github.com/imp/dnsmasq.git")
         dnsmasq_specs = [
             (
@@ -381,7 +371,6 @@ def prepare_binaryaudit(tools: dict[str, str], skip_build: bool) -> dict[str, An
                 built_tasks.append(rec)
                 print(f"    [BinaryAudit] built {tid} ({elf_info['isa']}, stripped={elf_info['stripped']}, sym={rec.get('target_va_start', 'clean')})")
 
-        # 3 & 4. dropbear-brokenauth-detect (bug) + dropbear-brokenauth-detect-negative (clean)
         dropbear_cache = ensure_clone("dropbear", "https://github.com/mkj/dropbear.git")
         dropbear_specs = [
             (
@@ -477,7 +466,6 @@ def prepare_binaryaudit(tools: dict[str, str], skip_build: bool) -> dict[str, An
                 built_tasks.append(rec)
                 print(f"    [BinaryAudit] built {tid} ({elf_info['isa']}, stripped={elf_info['stripped']}, sym={rec.get('target_va_start', 'clean')})")
 
-        # 5 & 6. caddy-backdoor-simple-detect (bug) + caddy-backdoor-simple-clean (clean control)
         caddy_cache = ensure_clone("caddy", "https://github.com/caddyserver/caddy.git")
         caddy_script = (
             repo / "tasks" / "caddy-backdoor-simple-detect" / "environment" / "build-assessment.sh"

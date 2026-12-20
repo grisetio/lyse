@@ -1,17 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Minimal strict JSON parser for `kuna --json` documents.
-//!
-//! It replaces `serde_json` so `w-kuna` has no external crates besides
-//! `lyse-proto` (INV-LIC-2, INV-LIC-3). It parses RFC 8259 JSON with a nesting
-//! cap, rejects trailing content, and keeps integers exact up to 64 bits so
-//! addresses survive. Every string it returns is target-derived and must never
-//! leave the worker; only `translate` turns them into closed tokens.
-
-/// Maximum nesting depth of arrays and objects.
 pub const MAX_DEPTH: usize = 128;
 
-/// A parsed JSON value. Object keys keep document order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
     Null,
@@ -22,21 +12,18 @@ pub enum Json {
     Obj(Vec<(String, Json)>),
 }
 
-/// A JSON number. `int` is set when the literal is an integer that fits in `i128`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Number {
     pub int: Option<i128>,
     pub float: f64,
 }
 
-/// Parse failure. Carries only a byte offset, never document text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseError {
     pub offset: usize,
 }
 
 impl Json {
-    /// Look up a key in an object. Returns `None` for other kinds or a missing key.
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Self::Obj(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -69,7 +56,6 @@ impl Json {
         matches!(self, Self::Null)
     }
 
-    /// Integer value as `i128`, if the value is an integral number.
     pub fn as_i128(&self) -> Option<i128> {
         match self {
             Self::Num(n) => n.int,
@@ -77,12 +63,10 @@ impl Json {
         }
     }
 
-    /// Non-negative integer that fits in `u64`.
     pub fn as_u64(&self) -> Option<u64> {
         self.as_i128().and_then(|v| u64::try_from(v).ok())
     }
 
-    /// An address given either as a JSON integer or as a `"0x..."` hex string.
     pub fn as_addr(&self) -> Option<u64> {
         match self {
             Self::Num(_) => self.as_u64(),
@@ -92,7 +76,6 @@ impl Json {
     }
 }
 
-/// Parse `0x<hex>` (1 to 16 digits, either case) into a `u64`.
 pub fn parse_hex_addr(s: &str) -> Option<u64> {
     let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
     if hex.is_empty() || hex.len() > 16 {
@@ -101,8 +84,6 @@ pub fn parse_hex_addr(s: &str) -> Option<u64> {
     u64::from_str_radix(hex, 16).ok()
 }
 
-/// Parse a complete JSON document. Leading and trailing whitespace is allowed;
-/// any other trailing content is an error.
 pub fn parse(input: &[u8]) -> Result<Json, ParseError> {
     let mut p = Parser { s: input, i: 0 };
     p.ws();
@@ -270,8 +251,6 @@ impl Parser<'_> {
         String::from_utf8(out).map_err(|_| self.err())
     }
 
-    /// Decode the digits after `\u`, joining surrogate pairs. A lone surrogate
-    /// decodes to U+FFFD instead of failing the whole document.
     fn unicode_escape(&mut self) -> Result<char, ParseError> {
         let hi = self.hex4()?;
         if (0xd800..0xdc00).contains(&hi) {
@@ -320,7 +299,6 @@ impl Parser<'_> {
             }
             self.digits();
         }
-        // The slice holds only ASCII digits, sign, '.', and exponent markers.
         let text = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| self.err())?;
         let float = text.parse::<f64>().map_err(|_| self.err())?;
         let int = if integral {

@@ -1,28 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! Closed bitvector (`QF_BV`) expression AST and query types for `w-smt`.
-//!
-//! Variables are strictly numeric IDs (`v0`, `v1`, ...). No target-derived text
-//! or arbitrary SMT-LIB2 strings can ever enter a query (INV-RED-1, INV-RED-2).
-
 use core::fmt;
 
-/// Maximum number of bitvector variables in a single query.
 pub const MAX_VARS: usize = 64;
-/// Maximum number of assertions / preconditions in a single query.
 pub const MAX_ASSERTIONS: usize = 256;
-/// Maximum nesting depth of any expression tree.
 pub const MAX_EXPR_DEPTH: usize = 64;
-/// Maximum total AST nodes across a query.
 pub const MAX_EXPR_NODES: usize = 4096;
-/// Maximum number of operands in a single `And` or `Or` node.
 pub const MAX_BOOL_ARITY: usize = 128;
-/// Minimum bitvector width supported by the closed schema.
 pub const MIN_BV_WIDTH: u8 = 1;
-/// Maximum bitvector width supported by the closed schema (fits in `u64`).
 pub const MAX_BV_WIDTH: u8 = 64;
 
-/// Validation error for closed SMT queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryError {
     TooManyVars,
@@ -47,7 +34,9 @@ impl fmt::Display for QueryError {
             Self::TooManyVars => f.write_str("variable count exceeds MAX_VARS"),
             Self::DuplicateVar(id) => write!(f, "duplicate variable id v{id}"),
             Self::UndeclaredVar(id) => write!(f, "undeclared variable id v{id}"),
-            Self::VarWidthMismatch(id) => write!(f, "variable v{id} width does not match declaration"),
+            Self::VarWidthMismatch(id) => {
+                write!(f, "variable v{id} width does not match declaration")
+            }
             Self::InvalidWidth(w) => write!(f, "bitvector width {w} outside 1..=64"),
             Self::TooManyAssertions => f.write_str("assertion count exceeds MAX_ASSERTIONS"),
             Self::DepthLimitExceeded => f.write_str("expression nesting exceeds MAX_EXPR_DEPTH"),
@@ -77,7 +66,6 @@ impl fmt::Display for QueryError {
 
 impl std::error::Error for QueryError {}
 
-/// Bitmask for a validated width `1..=64`.
 #[inline]
 pub const fn width_mask(width: u8) -> u64 {
     if width >= 64 {
@@ -89,14 +77,12 @@ pub const fn width_mask(width: u8) -> u64 {
     }
 }
 
-/// Declaration of one symbolic bitvector variable `v<id>` of width `1..=64`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BvVarDecl {
     pub id: u16,
     pub width: u8,
 }
 
-/// Closed unary bitvector operators in `QF_BV`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BvUnaryOp {
@@ -125,7 +111,6 @@ impl BvUnaryOp {
     }
 }
 
-/// Closed binary bitvector operators in `QF_BV`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BvBinaryOp {
@@ -187,7 +172,6 @@ impl BvBinaryOp {
     }
 }
 
-/// Closed bitvector comparison predicates in `QF_BV`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BvCmpOp {
@@ -225,7 +209,6 @@ impl BvCmpOp {
     }
 }
 
-/// Closed bitvector expression AST.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BvExpr {
     Const {
@@ -269,7 +252,6 @@ pub enum BvExpr {
     },
 }
 
-/// Closed boolean expression AST over bitvector comparisons.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoolExpr {
     Const(bool),
@@ -285,26 +267,14 @@ pub enum BoolExpr {
     },
 }
 
-/// Closed query types supported by `w-smt`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SmtQuery {
-    /// Checks whether `preconditions => (lhs == rhs)` holds for all variable assignments.
-    ///
-    /// Asserts `preconditions` and `(not (= lhs rhs))`:
-    /// - `Unsat`: equivalent on the constrained domain.
-    /// - `Sat`: non-equivalent, with a numeric counterexample assignment.
-    /// - `Unknown`: solver could not decide within resource limits.
     BvEquivalence {
         vars: Vec<BvVarDecl>,
         preconditions: Vec<BoolExpr>,
         lhs: BvExpr,
         rhs: BvExpr,
     },
-    /// Checks whether a conjunction of path constraints is satisfiable.
-    ///
-    /// - `Sat`: path is feasible, with a numeric witnessing assignment.
-    /// - `Unsat`: path is infeasible (dead branch).
-    /// - `Unknown`: solver could not decide within resource limits.
     PathFeasibility {
         vars: Vec<BvVarDecl>,
         constraints: Vec<BoolExpr>,
@@ -312,14 +282,12 @@ pub enum SmtQuery {
 }
 
 impl SmtQuery {
-    /// Return the variable declarations for this query.
     pub fn vars(&self) -> &[BvVarDecl] {
         match self {
             Self::BvEquivalence { vars, .. } | Self::PathFeasibility { vars, .. } => vars,
         }
     }
 
-    /// Strictly validate every variable, width, depth cap, and node cap.
     pub fn validate(&self) -> Result<(), QueryError> {
         let vars = self.vars();
         if vars.len() > MAX_VARS {

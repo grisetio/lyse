@@ -1,16 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-js`: the lyse Wave 2 JavaScript format worker (§9.4).
-//!
-//! - Clean-room extractors (§8.3 component 4): [`asar`], [`fuses`] (Electron),
-//!   [`sea`] (Node single executable applications), [`bun_deno`].
-//! - Static analysis with no evaluation of target code: [`js_ast`] (lexer,
-//!   closed tokens, syntax summary) and [`sourcemap`] (v3 maps, VLQ).
-//! - [`subprocess`] adapters for the pinned `wakaru` and `webcrack` CLIs.
-//!
-//! Every report is written through [`out::JsonOut`], which accepts only
-//! closed names, numbers, digests, and canonical handles (INV-RED-2..5).
-
 pub mod asar;
 pub mod bun_deno;
 pub mod fuses;
@@ -26,11 +15,8 @@ use lyse_proto::wire::{ErrorCode, TypedError};
 
 use out::JsonOut;
 
-/// Largest input file the worker reads.
 pub const MAX_INPUT: u64 = 1 << 30;
-/// Cap on JS members of an ASAR archive that get a syntax summary.
 pub const MAX_JS_MEMBERS: usize = 4096;
-/// Cap on total ASAR member bytes that are lexed.
 pub const MAX_JS_MEMBER_BYTES: u64 = 256 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +42,6 @@ impl Kind {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
-    /// Emit the closed token stream for scripts.
     pub tokens: bool,
     pub max_tokens: usize,
 }
@@ -77,7 +62,6 @@ pub struct Report {
     pub sha256: [u8; 32],
     pub asar: Option<asar::Archive>,
     pub asar_error: Option<u64>,
-    /// `(entry index, summary)` for JS members of an ASAR archive.
     pub asar_js: Vec<(usize, js_ast::Summary)>,
     pub fuses: Option<fuses::Fuses>,
     pub sea: Option<sea::Sea>,
@@ -88,7 +72,6 @@ pub struct Report {
     pub tokens_truncated: bool,
     pub source_map: Option<sourcemap::MapReport>,
     pub source_map_error: Option<u64>,
-    /// Inline `data:` source maps found in the script.
     pub inline_maps: Vec<Result<sourcemap::MapReport, u64>>,
 }
 
@@ -112,8 +95,6 @@ fn js_like_name(decoded: &[u8]) -> bool {
     .any(|ext| decoded.ends_with(ext))
 }
 
-/// Analyze one target file. Never fails on malformed content: parse errors
-/// become numeric codes in the report.
 pub fn analyze(file: &[u8], opts: &Options) -> Report {
     let mut r = Report {
         size: file.len() as u64,
@@ -160,7 +141,6 @@ pub fn analyze(file: &[u8], opts: &Options) -> Report {
                 continue;
             }
             let res = match sourcemap::inline_payload(&file[off..off + len]) {
-                // Handles inside a decoded payload use offsets into that payload.
                 Some(map) => sourcemap::parse(&map, 0).map_err(|e| e.code()),
                 None => Err(sourcemap::MapError::Vlq.code()),
             };
@@ -299,7 +279,6 @@ impl Report {
     }
 }
 
-/// Read a target file with the [`MAX_INPUT`] cap.
 pub fn read_target(path: &std::path::Path) -> Result<Vec<u8>, TypedError> {
     use std::io::Read;
     let f = std::fs::File::open(path).map_err(|_| TypedError::new(ErrorCode::NotFound, 1))?;

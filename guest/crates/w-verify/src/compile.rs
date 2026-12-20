@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Candidate C compilation via `clang` and clean-room `.o` object extraction/relocation
-//! for both `bytes` mode (§7.4) and `equiv` mode (INV-2B-5, INV-2B-6).
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,27 +46,18 @@ impl std::fmt::Display for CompileError {
 
 impl std::error::Error for CompileError {}
 
-/// Extracted candidate function bytes and relocation ranges for `check --mode bytes` (§7.4).
 #[derive(Debug, Clone)]
 pub struct CompiledFunctionBytes {
     pub bytes: Vec<u8>,
-    /// Relocation byte ranges `(offset_from_fn_start, byte_len)` within `bytes`.
     pub reloc_ranges: Vec<(usize, usize)>,
 }
 
-/// Relocated candidate `.o` image ready to map into `candidate-emu` (INV-2B-6).
 #[derive(Debug, Clone)]
 pub struct RelocatedCandidate {
     pub entry_va: u64,
     pub segments: Vec<MappedSegment>,
 }
 
-/// Discover an unwrapped `clang` executable suitable for freestanding cross-target `-c` builds.
-///
-/// Order: `explicit` (`--clang`), then `$LYSE_CLANG`, then the first `clang` on `$PATH`.
-/// Whichever is chosen, a Nix `cc-wrapper` shell script is replaced by the real `clang` it
-/// execs, so cross-target `--target=...` builds get no host-target wrapper flags
-/// (`-mmacos-version-min`, `-fPIC` on MSVC, the host libc include path).
 pub fn resolve_clang_path(explicit: Option<&Path>) -> PathBuf {
     resolve_tool_path(
         explicit,
@@ -79,10 +67,6 @@ pub fn resolve_clang_path(explicit: Option<&Path>) -> PathBuf {
     )
 }
 
-/// Discover the `ld.lld` executable to link with.
-///
-/// Order: `explicit` (`--lld`), then `$LYSE_LLD`, then `$LYSE_VERIFY_LLD`, then the first
-/// `ld.lld` on `$PATH`. A Nix wrapper script is replaced by the real `ld.lld` it execs.
 pub fn resolve_lld_path(explicit: Option<&Path>) -> PathBuf {
     let env = [
         std::env::var_os("LYSE_LLD"),
@@ -99,8 +83,6 @@ pub fn resolve_lld_path(explicit: Option<&Path>) -> PathBuf {
     )
 }
 
-/// Pick `tool` from `explicit`, then `env`, then the first `tool` in the `path_var` directories,
-/// then the bare name; then unwrap a Nix wrapper script around it.
 pub fn resolve_tool_path(
     explicit: Option<&Path>,
     env: Option<&std::ffi::OsStr>,
@@ -119,10 +101,8 @@ pub fn resolve_tool_path(
     extract_unwrapped_nix_tool(&chosen, tool).unwrap_or(chosen)
 }
 
-/// If `wrapper` is a shell script that names an existing `/nix/store/.../bin/<tool>`, that path.
 fn extract_unwrapped_nix_tool(wrapper: &Path, tool: &str) -> Option<PathBuf> {
     let bytes = std::fs::read(wrapper).ok()?;
-    // ELF / Mach-O binary: not a shell wrapper.
     if bytes.starts_with(b"\x7fELF")
         || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
         || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
@@ -193,8 +173,6 @@ fn resolve_clang_resource_include_dir(clang: &Path) -> Result<PathBuf, CompileEr
     Ok(include_dir)
 }
 
-/// Apply C translation phase 2 backslash-newline splicing so tokens or
-/// preprocessor directives cannot be split across physical lines.
 fn splice_line_continuations(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len());
@@ -236,7 +214,6 @@ fn is_disallowed_ident(ident: &str) -> bool {
     )
 }
 
-/// Encoding prefixes allowed directly before a string or character literal.
 const CANDIDATE_LITERAL_PREFIXES: [&str; 4] = ["L", "u", "U", "u8"];
 
 fn is_allowed_freestanding_include(target: &str) -> bool {
@@ -279,7 +256,7 @@ fn skip_quoted_literal(src: &str, i: &mut usize) -> Result<(), CompileError> {
 }
 
 fn skip_block_comment(bytes: &[u8], i: &mut usize) -> Result<(), CompileError> {
-    *i += 2; // consume `/*`
+    *i += 2;
     while *i + 1 < bytes.len() {
         if bytes[*i] == b'*' && bytes[*i + 1] == b'/' {
             *i += 2;
@@ -310,9 +287,6 @@ fn check_single_code_token(src: &str, i: &mut usize) -> Result<(), CompileError>
                 "disallowed identifier `{ident}`"
             )));
         }
-        // Mirrors `lyse-proto` `scan_impl_source`: Clang accepts raw strings (`R"(...)"`)
-        // in GNU modes, which this scanner cannot lex, so only the standard C
-        // encoding prefixes may touch a quote.
         if matches!(bytes.get(*i), Some(b'"' | b'\''))
             && !CANDIDATE_LITERAL_PREFIXES.contains(&ident)
         {
@@ -323,7 +297,6 @@ fn check_single_code_token(src: &str, i: &mut usize) -> Result<(), CompileError>
         return Ok(());
     }
     if b.is_ascii_digit() || (b == b'.' && bytes.get(*i + 1).is_some_and(u8::is_ascii_digit)) {
-        // pp-number: digits, identifier characters, `.`, and signed exponents.
         *i += 1;
         while *i < bytes.len() {
             let d = bytes[*i];
@@ -337,7 +310,6 @@ fn check_single_code_token(src: &str, i: &mut usize) -> Result<(), CompileError>
                 break;
             }
         }
-        // C23 digit separators make `'` ambiguous between a number and a char literal.
         if bytes.get(*i) == Some(&b'\'') {
             return Err(CompileError::DisallowedSource(
                 "digit separators in numeric literals are disallowed".into(),
@@ -378,8 +350,6 @@ fn validate_code_fragment(fragment: &str) -> Result<(), CompileError> {
     Ok(())
 }
 
-/// Extract the remainder of a preprocessor directive line (after `#` or `%:`),
-/// replacing comments with single spaces while leaving string/char literals intact.
 fn extract_directive_line(src: &str, i: &mut usize) -> Result<String, CompileError> {
     let bytes = src.as_bytes();
     let mut out = String::new();
@@ -419,7 +389,6 @@ fn extract_directive_line(src: &str, i: &mut usize) -> Result<String, CompileErr
 fn validate_directive_line(dir_line: &str) -> Result<(), CompileError> {
     let trimmed = dir_line.trim();
     if trimmed.is_empty() {
-        // Null directive (`#`).
         return Ok(());
     }
     let bytes = trimmed.as_bytes();
@@ -454,13 +423,6 @@ fn validate_directive_line(dir_line: &str) -> Result<(), CompileError> {
     }
 }
 
-/// Independent Zone 2B defense-in-depth source check enforced before invoking `clang`
-/// (A3 threat model: never rely solely on Zone 1B / `lyse-proto` validation).
-///
-/// Rejects inline assembly (`asm`/`__asm`/`__asm__`), `naked`/`__naked__`,
-/// `#embed`, `#include_next`, `#pragma`/`_Pragma`, `__has_include`/`__has_embed`,
-/// token pasting (`##`/`%:%:`), trigraphs, universal character escapes, and any
-/// `#include` outside `<stdint.h>`, `<stddef.h>`, `<stdbool.h>`, `<limits.h>`.
 pub fn validate_candidate_source(source: &str) -> Result<(), CompileError> {
     if source.is_empty() || source.as_bytes().contains(&0) {
         return Err(CompileError::DisallowedSource(
@@ -508,19 +470,11 @@ pub fn validate_candidate_source(source: &str) -> Result<(), CompileError> {
     Ok(())
 }
 
-/// Prepended to every candidate before it is compiled, so a claim may use the
-/// fixed-width and boolean types and the integer limits (`uint64_t`, `size_t`,
-/// `bool`, `INT_MAX`) without spelling the includes itself.
 pub const CANDIDATE_PREAMBLE: &str = "#include <stdint.h>\n\
                                       #include <stddef.h>\n\
                                       #include <stdbool.h>\n\
                                       #include <limits.h>\n";
 
-/// Compile candidate C source into a freestanding object file `.o` for the exact
-/// target triple and data model (INV-2B-5, §7.4).
-///
-/// [`validate_candidate_source`] checks `source` as given; [`CANDIDATE_PREAMBLE`]
-/// is prepended only to the text handed to clang.
 pub fn compile_candidate_object(
     source: &str,
     arch_abi: TargetArchAbi,
@@ -539,9 +493,6 @@ pub fn compile_candidate_object(
     let src_path = base_dir.join(format!("lyse-cand-{pid}-{id}.c"));
     let obj_path = base_dir.join(format!("lyse-cand-{pid}-{id}.o"));
 
-    // Validation above saw only the caller's text; the preamble is fixed and uses only
-    // allowlisted freestanding headers (all include-guarded, so a candidate that also
-    // includes them still compiles).
     let mut text = String::with_capacity(CANDIDATE_PREAMBLE.len() + source.len());
     text.push_str(CANDIDATE_PREAMBLE);
     text.push_str(source);
@@ -551,8 +502,6 @@ pub fn compile_candidate_object(
     let mut cmd = Command::new(&clang);
     clear_ambient_compiler_env(&mut cmd);
     cmd.arg(format!("--target={}", arch_abi.triple.as_str()))
-        // Pin the dialect both source scanners assume (no C23 digit separators, no
-        // GNU raw strings) instead of inheriting Clang's default `gnu17`/`gnu23`.
         .arg("-std=c17")
         .arg("-ffreestanding")
         .arg("-nostdinc")
@@ -595,8 +544,6 @@ pub fn compile_candidate_object(
     obj_bytes
 }
 
-/// Extract the primary compiled function's bytes and relocation ranges from a `.o`
-/// object for `check --mode bytes` (§7.4).
 pub fn extract_candidate_function_bytes(
     obj_bytes: &[u8],
     isa: Isa,
@@ -604,7 +551,6 @@ pub fn extract_candidate_function_bytes(
     let file =
         File::parse(obj_bytes).map_err(|e| CompileError::ObjectParseFailed(e.to_string()))?;
 
-    // Find the first defined text function symbol (preferring global symbols).
     let mut best_sym: Option<(SectionIndex, u64, u64, bool)> = None;
     for sym in file.symbols() {
         if !sym.is_definition() {
@@ -658,8 +604,6 @@ pub fn extract_candidate_function_bytes(
     let func_len = if sym_size > 0 && func_off + (sym_size as usize) <= sec_data.len() {
         sym_size as usize
     } else {
-        // Mach-O `.o` symbols report size 0; determine exact function span via `lyse-disasm`
-        // so trailing section alignment padding is not included.
         let base_va = 0x10_0000u64;
         let mut input = AnalysisInput::new(isa, base_va, sec_data);
         input.seeds.push(Seed {
@@ -702,10 +646,9 @@ fn page_range(va: u64, size: u64) -> (u64, u64) {
     (lo, hi)
 }
 
-/// Choose a candidate code base VA disjoint from all existing data segments.
 fn pick_candidate_base(existing_data: &[MappedSegment]) -> u64 {
     let mut base = CANDIDATE_CODE_BASE;
-    let window = 0x0100_0000u64; // 16 MiB window
+    let window = 0x0100_0000u64;
     while existing_data.iter().any(|s| {
         let (a0, a1) = page_range(s.va, s.mem_size);
         a0 < base + window && base < a1
@@ -737,9 +680,6 @@ fn is_candidate_alloc_section(sec: &object::Section<'_, '_>) -> bool {
     }
 }
 
-/// Relocate a compiled candidate `.o` object into a disjoint VA range for `candidate-emu`,
-/// resolving local section references and binding external stub symbols to their
-/// deterministic trampoline VAs (`STUB_TRAMPOLINE_BASE + idx * 0x1000`).
 pub fn relocate_candidate_object(
     obj_bytes: &[u8],
     existing_data: &[MappedSegment],
@@ -756,7 +696,6 @@ pub fn relocate_candidate_object(
         stub_va_by_name.insert(format!("_{}", stub.candidate_name), va);
     }
 
-    // Layout each allocatable section at 64 KiB-aligned offsets from `base_va`.
     let mut cursor = base_va;
     let mut sec_va: HashMap<SectionIndex, u64> = HashMap::new();
     let mut sec_buffers: HashMap<SectionIndex, (u64, Vec<u8>, bool, bool)> = HashMap::new();
@@ -798,7 +737,6 @@ pub fn relocate_candidate_object(
         sec_order.push(sec.index());
     }
 
-    // Reserve a GOT page right after the sections for GOT-relative relocations.
     let got_base = cursor;
     let mut got_entries: Vec<u64> = Vec::new();
     let mut got_map: HashMap<u64, u64> = HashMap::new();
@@ -812,7 +750,6 @@ pub fn relocate_candidate_object(
         slot_va
     };
 
-    // Determine entry VA: first defined global text symbol (falling back to first text section).
     let mut entry_va: Option<(u64, bool)> = None;
     for sym in file.symbols() {
         if !sym.is_definition() {
@@ -854,7 +791,6 @@ pub fn relocate_candidate_object(
         })
         .ok_or(CompileError::NoFunctionFound)?;
 
-    // Resolve relocations across all loaded sections.
     let format = file.format();
     let arch = file.architecture();
     for &sidx in &sec_order {
@@ -974,7 +910,6 @@ fn apply_relocation(
 ) -> Result<(), CompileError> {
     let addend = reloc.addend();
     match (format, arch, reloc.flags()) {
-        // ELF x86-64
         (BinaryFormat::Elf, Architecture::X86_64, RelocationFlags::Elf { r_type }) => {
             match r_type {
                 object::elf::R_X86_64_NONE => Ok(()),
@@ -1011,7 +946,6 @@ fn apply_relocation(
                 ))),
             }
         }
-        // ELF AArch64
         (BinaryFormat::Elf, Architecture::Aarch64, RelocationFlags::Elf { r_type }) => {
             let sym_val = (target_va as i64).wrapping_add(addend) as u64;
             match r_type {
@@ -1036,7 +970,6 @@ fn apply_relocation(
                 object::elf::R_AARCH64_LDST64_ABS_LO12_NC => {
                     patch_arm64_ldst_lo12(buf, off, sym_val, 3)
                 }
-                // NEON `ldr qN, [xM, :lo12:.LCPI]` constant-pool loads in vectorized code.
                 object::elf::R_AARCH64_LDST128_ABS_LO12_NC => {
                     patch_arm64_ldst_lo12(buf, off, sym_val, 4)
                 }
@@ -1065,7 +998,6 @@ fn apply_relocation(
                 ))),
             }
         }
-        // Mach-O x86-64
         (
             BinaryFormat::MachO,
             Architecture::X86_64,
@@ -1122,7 +1054,6 @@ fn apply_relocation(
                 ))),
             }
         }
-        // Mach-O ARM64
         (
             BinaryFormat::MachO,
             Architecture::Aarch64,
@@ -1156,7 +1087,6 @@ fn apply_relocation(
                 ))),
             }
         }
-        // COFF / PE x86-64
         (
             BinaryFormat::Coff | BinaryFormat::Pe,
             Architecture::X86_64,
@@ -1294,11 +1224,9 @@ fn patch_arm64_macho_pageoff12(
     target_va: u64,
 ) -> Result<(), CompileError> {
     let insn = read_u32(buf, off)?;
-    // Distinguish ADD immediate (bits 28..24 == 0b10001) vs unsigned load/store.
     if ((insn >> 24) & 0x1f) == 0x11 {
         patch_arm64_add_lo12(buf, off, target_va)
     } else {
-        // Unsigned scaled offset load/store: scale is `size = insn[31:30]` (and V=1, opc=1x -> 16B).
         let size = (insn >> 30) & 0x3;
         let is_simd = ((insn >> 26) & 1) == 1;
         let opc = (insn >> 22) & 0x3;
@@ -1316,7 +1244,6 @@ mod tests {
     use super::*;
     use lyse_proto::attest::{DataModel, TargetTriple};
 
-    /// A real unwrapped `clang` from the Nix store, when the dev shell provides one.
     fn store_clang() -> Option<PathBuf> {
         let c = resolve_clang_path(None);
         (c.starts_with("/nix/store/") && c.is_file()).then_some(c)
@@ -1340,18 +1267,15 @@ mod tests {
         )
         .unwrap();
 
-        // `--clang <wrapper>` and `LYSE_CLANG=<wrapper>` both resolve to the real clang.
         assert_eq!(resolve_tool_path(Some(&wrapper), None, None, "clang"), real);
         assert_eq!(
             resolve_tool_path(None, Some(wrapper.as_os_str()), None, "clang"),
             real
         );
-        // `$PATH` lookup, as before.
         assert_eq!(
             resolve_tool_path(None, None, Some(dir.as_os_str()), "clang"),
             real
         );
-        // Explicit wins over env; an empty env value is ignored.
         let other = dir.join("other");
         assert_eq!(
             resolve_tool_path(Some(&other), Some(wrapper.as_os_str()), None, "clang"),
@@ -1366,14 +1290,11 @@ mod tests {
             ),
             real
         );
-        // A real binary is kept as is.
         assert_eq!(resolve_tool_path(Some(&real), None, None, "clang"), real);
-        // Nothing found: the bare name.
         assert_eq!(
             resolve_tool_path(None, None, Some(other.as_os_str()), "ld.lld"),
             PathBuf::from("ld.lld")
         );
-        // A wrapper for another tool does not unwrap to clang.
         assert_eq!(
             resolve_tool_path(Some(&wrapper), None, None, "ld.lld"),
             wrapper

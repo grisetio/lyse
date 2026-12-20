@@ -1,10 +1,3 @@
-//! Unique-marker leak suite for the IDA engine (INV-RED-7).
-//!
-//! The canary sits in every target-controlled channel IDA can surface:
-//! function, data, and import names, string literals (narrow and wide), type
-//! and field names, labels, comments, unknown helpers, preprocessor lines,
-//! raw function bytes, and garbage bytes. No output channel may contain it.
-
 mod common;
 
 use std::io::Cursor;
@@ -24,8 +17,6 @@ fn slice() -> SliceSha256 {
     SliceSha256::digest(b"sample")
 }
 
-/// Text a renderer could produce from a token without host overlays. Handles
-/// render as `str@...#hash`, so this covers every byte a token can surface.
 fn shown(tokens: &[Token]) -> String {
     let mut s = String::new();
     for t in tokens {
@@ -56,7 +47,6 @@ fn pseudocode_tokens_carry_no_canary() {
     assert_no_canary("token text", shown(&out.tokens).as_bytes());
     assert_no_canary("stats", format!("{:?}", out.stats).as_bytes());
 
-    // The hostile names still resolve to closed references.
     let narrow = Handle::from_raw_bytes(
         HandleKind::Str,
         HandleLoc::Va(common::STR_VA),
@@ -72,7 +62,6 @@ fn pseudocode_tokens_carry_no_canary() {
     );
     assert!(out.tokens.contains(&Token::SymRef(import)));
     assert!(out.stats.comments_dropped >= 3);
-    // "unmatched ..." and the "%s" format string are not in the database.
     assert_eq!(out.stats.literals_unresolved, 2);
 }
 
@@ -105,7 +94,6 @@ fn facts_carry_no_canary() {
 
 #[test]
 fn type_name_parser_output_stays_internal() {
-    // Type names are hostile; they only ever feed hashed IDs.
     let names = parse_type_names(&format!("struct {CANARY}_s {{ int x; }};\n"));
     assert_eq!(names, vec![format!("{CANARY}_s")]);
     let id = lyse_engine_ida::translate::type_id_for(&names[0]);
@@ -150,7 +138,6 @@ fn wire_frames_carry_no_canary_on_every_path() {
     for r in &reqs {
         input.extend(r.encode_frame().unwrap());
     }
-    // Malformed payload that embeds the canary.
     let junk = CANARY.as_bytes();
     input.extend(&(junk.len() as u32).to_le_bytes());
     input.extend(junk);

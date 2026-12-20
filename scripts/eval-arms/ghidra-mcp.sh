@@ -1,21 +1,7 @@
 #!/usr/bin/env bash
-# Eval arm "ghidra-mcp": the agent gets only the tools of a Ghidra MCP server
-# named `ghidra`. Two pinned open-source backends (LYSE_GHIDRA_MCP_BACKEND):
-#
-#   ghidramcp  LaurieWired/GhidraMCP 2.0 (Apache-2.0, 30 tools) in headless mode
-#              on GHIDRA_INSTALL_DIR via PyGhidra. setup starts the server in the
-#              background on a loopback Streamable HTTP port, imports and
-#              auto-analyzes the target into $RUN/ghidra-proj, and waits until a
-#              program call succeeds, so JVM start and analysis are setup_ms.
-#   rea        morluto/rea (rea-agents 7.0.0, MIT, 274 tools) over stdio, the
-#              mega-catalog baseline. GHIDRA_MCP_CMD is its launch command.
-#
-# Default: ghidramcp, or rea when GHIDRA_MCP_CMD is set.
-# Usage: ghidra-mcp.sh setup|teardown. Contract: scripts/eval-arms/README.md.
 set -euo pipefail
 
 ARM='ghidra-mcp'
-# shellcheck source-path=SCRIPTDIR source=lib/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
 GHIDRAMCP_COMMIT=1e980252087b2479a21b9ca6d82d5829538651a7

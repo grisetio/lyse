@@ -1,44 +1,14 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust Crypto-ISA mathematical primitives and `icicle-vm` SLEIGH `CALLOTHER`
-//! (`PcodeOp`) handlers for hardware cryptographic instructions.
-//!
-//! Covers:
-//! - x86 / x86-64 AES-NI & VAES (`aesenc`, `aesenclast`, `aesdec`, `aesdeclast`, `aesimc`,
-//!   `aeskeygenassist`, `vaesenc_vaes`, `vaesenclast_vaes`, `vaesdec_vaes`, `vaesdeclast_vaes`)
-//! - x86 / x86-64 carry-less multiply (`pclmulqdq`, `vpclmulqdq_vpclmulqdq`)
-//! - x86 / x86-64 SSE4.2 CRC32C (`crc32` 8/16/32/64-bit Castagnoli)
-//! - x86 / x86-64 SHA-NI (`sha256rnds2_sha`, `sha256msg1_sha`, `sha256msg2_sha`)
-//! - x86 / x86-64 SSE2/SSSE3/SSE4.1 integer SIMD (`psllw`, `psraw`, `pshufb`,
-//!   `pmovzx{bw,bd,bq,wd,wq,dq}`, `pmovsx{bw,bd,bq,wd,wq,dq}`, `pmulld`, `pmuldq`,
-//!   `pmulhw`, `pmulhuw`, `packsswb`, `packssdw`, `packusdw`, `pblendw`, `pblendvb`)
-//! - AArch64-only Crypto AES (`NEON_aese`, `NEON_aesd`, `NEON_aesmc`, `NEON_aesimc`)
-//! - AArch64-only Polynomial multiply (`NEON_pmull`, `NEON_pmull2`)
-//! - AArch64-only CRC32 & CRC32C (`crc32b`, `crc32h`, `crc32w`, `crc32x`)
-//! - AArch64-only SHA-256 (`NEON_sha256h`, `NEON_sha256h2`, `NEON_sha256su0`, `NEON_sha256su1`)
-//!
-//! Note: the ARM crypto userop handlers are AArch64-only; AArch32 uses different SLEIGH userop
-//! names and cleanly reports unsupported.
-//!
-//! All core mathematical transforms are exposed as pure functional Rust helpers so symbolic
-//! lifters and solvers can reuse the exact same semantics as `icicle-vm` execution.
-
 use icicle_vm::Vm;
 use icicle_vm::cpu::exec::helpers::PcodeOpHelper;
 use icicle_vm::cpu::{Cpu, ExceptionCode, ValueSource};
 use pcode::{Value, VarNode};
 
-/// Reflected IEEE 802.3 CRC-32 polynomial (`0x04C1_1DB7` bit-reversed).
 pub const CRC32_IEEE_POLY_REFLECTED: u32 = 0xEDB8_8320;
 
-/// Reflected Castagnoli CRC-32C polynomial (`0x1EDC_6F41` bit-reversed).
 pub const CRC32C_POLY_REFLECTED: u32 = 0x82F6_3B78;
 
-// ---------------------------------------------------------------------------
-// FIPS-197 AES primitives (GF(2^8) mod x^8 + x^4 + x^3 + x + 1)
-// ---------------------------------------------------------------------------
-
-/// Standard FIPS-197 AES forward S-box.
 #[rustfmt::skip]
 const SBOX: [u8; 256] = [
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
@@ -59,7 +29,6 @@ const SBOX: [u8; 256] = [
     0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
 ];
 
-/// Standard FIPS-197 AES inverse S-box.
 #[rustfmt::skip]
 const INV_SBOX: [u8; 256] = [
     0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
@@ -138,29 +107,22 @@ const fn inv_sub_bytes(s: [u8; 16]) -> [u8; 16] {
     out
 }
 
-/// FIPS-197 ShiftRows on column-major 4x4 state `s[col * 4 + row]`.
 #[inline]
 const fn shift_rows(s: [u8; 16]) -> [u8; 16] {
     [
-        s[0], s[5], s[10], s[15], // col 0
-        s[4], s[9], s[14], s[3], // col 1
-        s[8], s[13], s[2], s[7], // col 2
-        s[12], s[1], s[6], s[11], // col 3
+        s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3], s[8], s[13], s[2], s[7], s[12], s[1],
+        s[6], s[11],
     ]
 }
 
-/// FIPS-197 InvShiftRows on column-major 4x4 state `s[col * 4 + row]`.
 #[inline]
 const fn inv_shift_rows(s: [u8; 16]) -> [u8; 16] {
     [
-        s[0], s[13], s[10], s[7], // col 0
-        s[4], s[1], s[14], s[11], // col 1
-        s[8], s[5], s[2], s[15], // col 2
-        s[12], s[9], s[6], s[3], // col 3
+        s[0], s[13], s[10], s[7], s[4], s[1], s[14], s[11], s[8], s[5], s[2], s[15], s[12], s[9],
+        s[6], s[3],
     ]
 }
 
-/// FIPS-197 MixColumns on column-major 4x4 state.
 #[inline]
 const fn mix_columns(s: [u8; 16]) -> [u8; 16] {
     let mut out = [0u8; 16];
@@ -180,7 +142,6 @@ const fn mix_columns(s: [u8; 16]) -> [u8; 16] {
     out
 }
 
-/// FIPS-197 InvMixColumns on column-major 4x4 state.
 #[inline]
 const fn inv_mix_columns(s: [u8; 16]) -> [u8; 16] {
     let mut out = [0u8; 16];
@@ -200,17 +161,14 @@ const fn inv_mix_columns(s: [u8; 16]) -> [u8; 16] {
     out
 }
 
-/// x86 AES-NI `AESENC`: `MixColumns(SubBytes(ShiftRows(state))) ^ round_key`.
 pub const fn aesenc(state: [u8; 16], round_key: [u8; 16]) -> [u8; 16] {
     xor16(mix_columns(sub_bytes(shift_rows(state))), round_key)
 }
 
-/// x86 AES-NI `AESENCLAST`: `SubBytes(ShiftRows(state)) ^ round_key`.
 pub const fn aesenclast(state: [u8; 16], round_key: [u8; 16]) -> [u8; 16] {
     xor16(sub_bytes(shift_rows(state)), round_key)
 }
 
-/// x86 AES-NI `AESDEC`: `InvMixColumns(InvSubBytes(InvShiftRows(state))) ^ round_key`.
 pub const fn aesdec(state: [u8; 16], round_key: [u8; 16]) -> [u8; 16] {
     xor16(
         inv_mix_columns(inv_sub_bytes(inv_shift_rows(state))),
@@ -218,12 +176,10 @@ pub const fn aesdec(state: [u8; 16], round_key: [u8; 16]) -> [u8; 16] {
     )
 }
 
-/// x86 AES-NI `AESDECLAST`: `InvSubBytes(InvShiftRows(state)) ^ round_key`.
 pub const fn aesdeclast(state: [u8; 16], round_key: [u8; 16]) -> [u8; 16] {
     xor16(inv_sub_bytes(inv_shift_rows(state)), round_key)
 }
 
-/// x86 AES-NI `AESIMC`: `InvMixColumns(src)`.
 pub const fn aesimc(src: [u8; 16]) -> [u8; 16] {
     inv_mix_columns(src)
 }
@@ -243,8 +199,6 @@ const fn rot_word(w: [u8; 4]) -> [u8; 4] {
     [w[1], w[2], w[3], w[0]]
 }
 
-/// x86 AES-NI `AESKEYGENASSIST`: assists AES key expansion using `X1 = src[4..8]`,
-/// `X3 = src[12..16]`, and 8-bit round constant `rcon`.
 pub const fn aeskeygenassist(src: [u8; 16], rcon: u8) -> [u8; 16] {
     let x1 = [src[4], src[5], src[6], src[7]];
     let x3 = [src[12], src[13], src[14], src[15]];
@@ -272,31 +226,22 @@ pub const fn aeskeygenassist(src: [u8; 16], rcon: u8) -> [u8; 16] {
     ]
 }
 
-/// ARMv8 Crypto `AESE`: `SubBytes(ShiftRows(state ^ round_key))` (AddRoundKey-first, no MixColumns).
 pub const fn arm_aese(state: [u8; 16], round_key: [u8; 16]) -> [u8; 16] {
     sub_bytes(shift_rows(xor16(state, round_key)))
 }
 
-/// ARMv8 Crypto `AESD`: `InvSubBytes(InvShiftRows(state ^ round_key))` (AddRoundKey-first, no InvMixColumns).
 pub const fn arm_aesd(state: [u8; 16], round_key: [u8; 16]) -> [u8; 16] {
     inv_sub_bytes(inv_shift_rows(xor16(state, round_key)))
 }
 
-/// ARMv8 Crypto `AESMC`: `MixColumns(state)`.
 pub const fn arm_aesmc(state: [u8; 16]) -> [u8; 16] {
     mix_columns(state)
 }
 
-/// ARMv8 Crypto `AESIMC`: `InvMixColumns(state)`.
 pub const fn arm_aesimc(state: [u8; 16]) -> [u8; 16] {
     inv_mix_columns(state)
 }
 
-// ---------------------------------------------------------------------------
-// Carry-less polynomial multiplication over GF(2)[x]
-// ---------------------------------------------------------------------------
-
-/// 64x64 -> 128-bit carry-less multiplication over GF(2)[x].
 pub const fn clmul64(a: u64, b: u64) -> u128 {
     let mut res = 0u128;
     let a128 = a as u128;
@@ -310,7 +255,6 @@ pub const fn clmul64(a: u64, b: u64) -> u128 {
     res
 }
 
-/// 8x8 -> 16-bit carry-less multiplication over GF(2)[x].
 pub const fn clmul8(a: u8, b: u8) -> u16 {
     let mut res = 0u16;
     let a16 = a as u16;
@@ -324,8 +268,6 @@ pub const fn clmul8(a: u8, b: u8) -> u16 {
     res
 }
 
-/// x86 `PCLMULQDQ`: carry-less 64x64 -> 128-bit multiply selecting the low/high 64-bit
-/// lane of `a` via `imm8 & 0x01` and of `b` via `imm8 & 0x10`.
 pub const fn pclmulqdq(a: u128, b: u128, imm8: u8) -> u128 {
     let x = if (imm8 & 0x01) == 0 {
         a as u64
@@ -340,12 +282,10 @@ pub const fn pclmulqdq(a: u128, b: u128, imm8: u8) -> u128 {
     clmul64(x, y)
 }
 
-/// ARMv8 `PMULL Vd.1Q, Vn.1D, Vm.1D`: 64x64 -> 128-bit carry-less multiply.
 pub const fn arm_pmull(a: u64, b: u64) -> u128 {
     clmul64(a, b)
 }
 
-/// ARMv8 `PMULL Vd.8H, Vn.8B, Vm.8B`: 8 lanes of 8x8 -> 16-bit carry-less multiply.
 pub const fn arm_pmull_8b(a: u64, b: u64) -> u128 {
     let ab = a.to_le_bytes();
     let bb = b.to_le_bytes();
@@ -360,19 +300,13 @@ pub const fn arm_pmull_8b(a: u64, b: u64) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// ARMv8 `PMULL2 Vd.1Q, Vn.2D, Vm.2D`: upper 64-bit lane 64x64 -> 128-bit carry-less multiply.
 pub const fn arm_pmull2(a: u128, b: u128) -> u128 {
     clmul64((a >> 64) as u64, (b >> 64) as u64)
 }
 
-/// ARMv8 `PMULL2 Vd.8H, Vn.16B, Vm.16B`: upper 8 bytes, 8 lanes of 8x8 -> 16-bit carry-less multiply.
 pub const fn arm_pmull2_16b(a: u128, b: u128) -> u128 {
     arm_pmull_8b((a >> 64) as u64, (b >> 64) as u64)
 }
-
-// ---------------------------------------------------------------------------
-// CRC32 (IEEE 802.3) and CRC32C (Castagnoli)
-// ---------------------------------------------------------------------------
 
 #[inline]
 const fn crc32_step_byte(mut crc: u32, byte: u8, poly_reflected: u32) -> u32 {
@@ -389,7 +323,6 @@ const fn crc32_step_byte(mut crc: u32, byte: u8, poly_reflected: u32) -> u32 {
     crc
 }
 
-/// Fold `bytes` into `crc` using reflected (LSB-first) polynomial `poly_reflected`.
 pub fn crc32_with_poly_bytes(mut crc: u32, bytes: &[u8], poly_reflected: u32) -> u32 {
     for &b in bytes {
         crc = crc32_step_byte(crc, b, poly_reflected);
@@ -397,19 +330,16 @@ pub fn crc32_with_poly_bytes(mut crc: u32, bytes: &[u8], poly_reflected: u32) ->
     crc
 }
 
-/// x86 SSE4.2 `CRC32 r32/r64, r/m8` (Castagnoli).
 pub const fn crc32_u8(crc: u32, v: u8) -> u32 {
     crc32_step_byte(crc, v, CRC32C_POLY_REFLECTED)
 }
 
-/// x86 SSE4.2 `CRC32 r32, r/m16` (Castagnoli, little-endian byte order).
 pub const fn crc32_u16(mut crc: u32, v: u16) -> u32 {
     let bytes = v.to_le_bytes();
     crc = crc32_step_byte(crc, bytes[0], CRC32C_POLY_REFLECTED);
     crc32_step_byte(crc, bytes[1], CRC32C_POLY_REFLECTED)
 }
 
-/// x86 SSE4.2 `CRC32 r32, r/m32` (Castagnoli, little-endian byte order).
 pub const fn crc32_u32(mut crc: u32, v: u32) -> u32 {
     let bytes = v.to_le_bytes();
     let mut i = 0;
@@ -420,7 +350,6 @@ pub const fn crc32_u32(mut crc: u32, v: u32) -> u32 {
     crc
 }
 
-/// x86 SSE4.2 `CRC32 r64, r/m64` (Castagnoli, little-endian byte order).
 pub const fn crc32_u64(mut crc: u32, v: u64) -> u32 {
     let bytes = v.to_le_bytes();
     let mut i = 0;
@@ -431,19 +360,16 @@ pub const fn crc32_u64(mut crc: u32, v: u64) -> u32 {
     crc
 }
 
-/// ARMv8 `CRC32B` (IEEE 802.3).
 pub const fn arm_crc32b(crc: u32, v: u8) -> u32 {
     crc32_step_byte(crc, v, CRC32_IEEE_POLY_REFLECTED)
 }
 
-/// ARMv8 `CRC32H` (IEEE 802.3).
 pub const fn arm_crc32h(mut crc: u32, v: u16) -> u32 {
     let bytes = v.to_le_bytes();
     crc = crc32_step_byte(crc, bytes[0], CRC32_IEEE_POLY_REFLECTED);
     crc32_step_byte(crc, bytes[1], CRC32_IEEE_POLY_REFLECTED)
 }
 
-/// ARMv8 `CRC32W` (IEEE 802.3).
 pub const fn arm_crc32w(mut crc: u32, v: u32) -> u32 {
     let bytes = v.to_le_bytes();
     let mut i = 0;
@@ -454,7 +380,6 @@ pub const fn arm_crc32w(mut crc: u32, v: u32) -> u32 {
     crc
 }
 
-/// ARMv8 `CRC32X` (IEEE 802.3).
 pub const fn arm_crc32x(mut crc: u32, v: u64) -> u32 {
     let bytes = v.to_le_bytes();
     let mut i = 0;
@@ -465,29 +390,21 @@ pub const fn arm_crc32x(mut crc: u32, v: u64) -> u32 {
     crc
 }
 
-/// ARMv8 `CRC32CB` (Castagnoli).
 pub const fn arm_crc32cb(crc: u32, v: u8) -> u32 {
     crc32_u8(crc, v)
 }
 
-/// ARMv8 `CRC32CH` (Castagnoli).
 pub const fn arm_crc32ch(crc: u32, v: u16) -> u32 {
     crc32_u16(crc, v)
 }
 
-/// ARMv8 `CRC32CW` (Castagnoli).
 pub const fn arm_crc32cw(crc: u32, v: u32) -> u32 {
     crc32_u32(crc, v)
 }
 
-/// ARMv8 `CRC32CX` (Castagnoli).
 pub const fn arm_crc32cx(crc: u32, v: u64) -> u32 {
     crc32_u64(crc, v)
 }
-
-// ---------------------------------------------------------------------------
-// SHA-256 (x86 SHA-NI & ARMv8 Crypto)
-// ---------------------------------------------------------------------------
 
 #[inline]
 const fn sha256_ch(e: u32, f: u32, g: u32) -> u32 {
@@ -519,13 +436,6 @@ const fn sha256_small_sigma1(x: u32) -> u32 {
     x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10)
 }
 
-/// x86 SHA-NI `SHA256RNDS2`: performs two SHA-256 rounds.
-///
-/// Lane ordering matches Intel SDM (`[dword0, dword1, dword2, dword3]`):
-/// - `src1` = `[H0, G0, D0, C0]`
-/// - `src2` = `[F0, E0, B0, A0]`
-/// - `wk` = `[WK0, WK1, _, _]` (implicit `XMM0`)
-/// - returns `[F2, E2, B2, A2]`
 pub const fn sha256rnds2(src1: [u32; 4], src2: [u32; 4], wk: [u32; 4]) -> [u32; 4] {
     let a0 = src2[3];
     let b0 = src2[2];
@@ -565,7 +475,6 @@ pub const fn sha256rnds2(src1: [u32; 4], src2: [u32; 4], wk: [u32; 4]) -> [u32; 
     [f2, e2, b2, a2]
 }
 
-/// x86 SHA-NI `SHA256MSG1`: intermediate message schedule calculation over 4 words.
 pub const fn sha256msg1(src1: [u32; 4], src2: [u32; 4]) -> [u32; 4] {
     [
         src1[0].wrapping_add(sha256_small_sigma0(src1[1])),
@@ -575,7 +484,6 @@ pub const fn sha256msg1(src1: [u32; 4], src2: [u32; 4]) -> [u32; 4] {
     ]
 }
 
-/// x86 SHA-NI `SHA256MSG2`: final message schedule calculation over 4 words.
 pub const fn sha256msg2(src1: [u32; 4], src2: [u32; 4]) -> [u32; 4] {
     let w16 = src1[0].wrapping_add(sha256_small_sigma1(src2[2]));
     let w17 = src1[1].wrapping_add(sha256_small_sigma1(src2[3]));
@@ -606,23 +514,18 @@ const fn arm_sha256_4rounds(
     (x, y)
 }
 
-/// ARMv8 `SHA256H`: four SHA-256 rounds updating `hash_abcd = [a, b, c, d]`.
 pub const fn arm_sha256h(hash_abcd: [u32; 4], hash_efgh: [u32; 4], wk: [u32; 4]) -> [u32; 4] {
     arm_sha256_4rounds(hash_abcd, hash_efgh, wk).0
 }
 
-/// ARMv8 `SHA256H2`: four SHA-256 rounds updating `hash_efgh = [e, f, g, h]`
-/// (note operand order: `hash_efgh` first, `hash_abcd` second, matching `SHA256H2 Qd, Qn, Vm.4S`).
 pub const fn arm_sha256h2(hash_efgh: [u32; 4], hash_abcd: [u32; 4], wk: [u32; 4]) -> [u32; 4] {
     arm_sha256_4rounds(hash_abcd, hash_efgh, wk).1
 }
 
-/// ARMv8 `SHA256SU0`: first half of SHA-256 message schedule update.
 pub const fn arm_sha256su0(w0_3: [u32; 4], w4_7: [u32; 4]) -> [u32; 4] {
     sha256msg1(w0_3, w4_7)
 }
 
-/// ARMv8 `SHA256SU1`: second half of SHA-256 message schedule update.
 pub const fn arm_sha256su1(tw0_3: [u32; 4], w8_11: [u32; 4], w12_15: [u32; 4]) -> [u32; 4] {
     let t0 = [w8_11[1], w8_11[2], w8_11[3], w12_15[0]];
     let t1 = [
@@ -634,11 +537,6 @@ pub const fn arm_sha256su1(tw0_3: [u32; 4], w8_11: [u32; 4], w12_15: [u32; 4]) -
     sha256msg2(t1, w12_15)
 }
 
-// ---------------------------------------------------------------------------
-// x86 SSE2 / SSSE3 / SSE4.1 integer SIMD primitives
-// ---------------------------------------------------------------------------
-
-/// x86 MMX `PSLLW`: 4 packed 16-bit logical left shifts; count >= 16 yields 0.
 pub const fn x86_psllw_64(src: u64, count: u64) -> u64 {
     if count >= 16 {
         return 0;
@@ -657,7 +555,6 @@ pub const fn x86_psllw_64(src: u64, count: u64) -> u64 {
     u64::from_le_bytes(out)
 }
 
-/// x86 SSE2 `PSLLW`: 8 packed 16-bit logical left shifts; count >= 16 yields 0.
 pub const fn x86_psllw_128(src: u128, count: u64) -> u128 {
     if count >= 16 {
         return 0;
@@ -676,7 +573,6 @@ pub const fn x86_psllw_128(src: u128, count: u64) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 MMX `PSRAW`: 4 packed 16-bit arithmetic right shifts; count >= 15 saturates to sign fill.
 pub const fn x86_psraw_64(src: u64, count: u64) -> u64 {
     let sh = if count > 15 { 15 } else { count as u32 };
     let b = src.to_le_bytes();
@@ -692,7 +588,6 @@ pub const fn x86_psraw_64(src: u64, count: u64) -> u64 {
     u64::from_le_bytes(out)
 }
 
-/// x86 SSE2 `PSRAW`: 8 packed 16-bit arithmetic right shifts; count >= 15 saturates to sign fill.
 pub const fn x86_psraw_128(src: u128, count: u64) -> u128 {
     let sh = if count > 15 { 15 } else { count as u32 };
     let b = src.to_le_bytes();
@@ -708,7 +603,6 @@ pub const fn x86_psraw_128(src: u128, count: u64) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 SSSE3 MMX `PSHUFB`: 8-byte shuffle (`ctrl & 7`, bit 7 set -> 0).
 pub const fn x86_pshufb_64(src: [u8; 8], ctrl: [u8; 8]) -> [u8; 8] {
     let mut out = [0u8; 8];
     let mut i = 0;
@@ -724,7 +618,6 @@ pub const fn x86_pshufb_64(src: [u8; 8], ctrl: [u8; 8]) -> [u8; 8] {
     out
 }
 
-/// x86 SSSE3 XMM `PSHUFB`: 16-byte shuffle (`ctrl & 15`, bit 7 set -> 0).
 pub const fn x86_pshufb_128(src: [u8; 16], ctrl: [u8; 16]) -> [u8; 16] {
     let mut out = [0u8; 16];
     let mut i = 0;
@@ -740,7 +633,6 @@ pub const fn x86_pshufb_128(src: [u8; 16], ctrl: [u8; 16]) -> [u8; 16] {
     out
 }
 
-/// x86 SSE4.1 `PMOVZXBW`: zero-extend 8 packed 8-bit lanes to 16-bit lanes.
 pub const fn x86_pmovzxbw(src_lo64: u64) -> u128 {
     let b = src_lo64.to_le_bytes();
     let mut out = [0u8; 16];
@@ -753,7 +645,6 @@ pub const fn x86_pmovzxbw(src_lo64: u64) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 SSE4.1 `PMOVZXBD`: zero-extend 4 packed 8-bit lanes to 32-bit lanes.
 pub const fn x86_pmovzxbd(src_lo32: u32) -> u128 {
     let b = src_lo32.to_le_bytes();
     let mut out = [0u8; 16];
@@ -765,7 +656,6 @@ pub const fn x86_pmovzxbd(src_lo32: u32) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 SSE4.1 `PMOVZXBQ`: zero-extend 2 packed 8-bit lanes to 64-bit lanes.
 pub const fn x86_pmovzxbq(src_lo16: u16) -> u128 {
     let b = src_lo16.to_le_bytes();
     let mut out = [0u8; 16];
@@ -774,7 +664,6 @@ pub const fn x86_pmovzxbq(src_lo16: u16) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 SSE4.1 `PMOVZXWD`: zero-extend 4 packed 16-bit lanes to 32-bit lanes.
 pub const fn x86_pmovzxwd(src_lo64: u64) -> u128 {
     let b = src_lo64.to_le_bytes();
     let mut out = [0u8; 16];
@@ -787,7 +676,6 @@ pub const fn x86_pmovzxwd(src_lo64: u64) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 SSE4.1 `PMOVZXWQ`: zero-extend 2 packed 16-bit lanes to 64-bit lanes.
 pub const fn x86_pmovzxwq(src_lo32: u32) -> u128 {
     let b = src_lo32.to_le_bytes();
     let mut out = [0u8; 16];
@@ -798,7 +686,6 @@ pub const fn x86_pmovzxwq(src_lo32: u32) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 SSE4.1 `PMOVZXDQ`: zero-extend 2 packed 32-bit lanes to 64-bit lanes.
 pub const fn x86_pmovzxdq(src_lo64: u64) -> u128 {
     let b = src_lo64.to_le_bytes();
     let mut out = [0u8; 16];
@@ -813,7 +700,6 @@ pub const fn x86_pmovzxdq(src_lo64: u64) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 SSE4.1 `PMOVSXBW`: sign-extend 8 packed 8-bit lanes to 16-bit lanes.
 pub const fn x86_pmovsxbw(src_lo64: u64) -> u128 {
     let b = src_lo64.to_le_bytes();
     let mut out = [0u8; 16];
@@ -827,7 +713,6 @@ pub const fn x86_pmovsxbw(src_lo64: u64) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 SSE4.1 `PMOVSXBD`: sign-extend 4 packed 8-bit lanes to 32-bit lanes.
 pub const fn x86_pmovsxbd(src_lo32: u32) -> u128 {
     let b = src_lo32.to_le_bytes();
     let mut out = [0u8; 16];
@@ -843,7 +728,6 @@ pub const fn x86_pmovsxbd(src_lo32: u32) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 SSE4.1 `PMOVSXBQ`: sign-extend 2 packed 8-bit lanes to 64-bit lanes.
 pub const fn x86_pmovsxbq(src_lo16: u16) -> u128 {
     let b = src_lo16.to_le_bytes();
     let q0 = ((b[0] as i8) as i64).to_le_bytes();
@@ -854,7 +738,6 @@ pub const fn x86_pmovsxbq(src_lo16: u16) -> u128 {
     ])
 }
 
-/// x86 SSE4.1 `PMOVSXWD`: sign-extend 4 packed 16-bit lanes to 32-bit lanes.
 pub const fn x86_pmovsxwd(src_lo64: u64) -> u128 {
     let b = src_lo64.to_le_bytes();
     let mut out = [0u8; 16];
@@ -871,7 +754,6 @@ pub const fn x86_pmovsxwd(src_lo64: u64) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 SSE4.1 `PMOVSXWQ`: sign-extend 2 packed 16-bit lanes to 64-bit lanes.
 pub const fn x86_pmovsxwq(src_lo32: u32) -> u128 {
     let b = src_lo32.to_le_bytes();
     let q0 = (i16::from_le_bytes([b[0], b[1]]) as i64).to_le_bytes();
@@ -882,7 +764,6 @@ pub const fn x86_pmovsxwq(src_lo32: u32) -> u128 {
     ])
 }
 
-/// x86 SSE4.1 `PMOVSXDQ`: sign-extend 2 packed 32-bit lanes to 64-bit lanes.
 pub const fn x86_pmovsxdq(src_lo64: u64) -> u128 {
     let b = src_lo64.to_le_bytes();
     let q0 = (i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64).to_le_bytes();
@@ -893,7 +774,6 @@ pub const fn x86_pmovsxdq(src_lo64: u64) -> u128 {
     ])
 }
 
-/// x86 SSE4.1 `PMULLD`: 4 packed 32-bit low multiplies.
 pub const fn x86_pmulld(a: u128, b: u128) -> u128 {
     let ab = a.to_le_bytes();
     let bb = b.to_le_bytes();
@@ -912,7 +792,6 @@ pub const fn x86_pmulld(a: u128, b: u128) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 SSE4.1 `PMULDQ`: signed 32x32->64 multiply on even dwords (lanes 0 and 2).
 pub const fn x86_pmuldq(a: u128, b: u128) -> u128 {
     let ab = a.to_le_bytes();
     let bb = b.to_le_bytes();
@@ -928,7 +807,6 @@ pub const fn x86_pmuldq(a: u128, b: u128) -> u128 {
     ])
 }
 
-/// x86 MMX `PMULHW`: 4 packed signed 16-bit high multiplies.
 pub const fn x86_pmulhw_64(a: u64, b: u64) -> u64 {
     let ab = a.to_le_bytes();
     let bb = b.to_le_bytes();
@@ -946,7 +824,6 @@ pub const fn x86_pmulhw_64(a: u64, b: u64) -> u64 {
     u64::from_le_bytes(out)
 }
 
-/// x86 SSE2 `PMULHW`: 8 packed signed 16-bit high multiplies.
 pub const fn x86_pmulhw_128(a: u128, b: u128) -> u128 {
     let ab = a.to_le_bytes();
     let bb = b.to_le_bytes();
@@ -964,7 +841,6 @@ pub const fn x86_pmulhw_128(a: u128, b: u128) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 MMX `PMULHUW`: 4 packed unsigned 16-bit high multiplies.
 pub const fn x86_pmulhuw_64(a: u64, b: u64) -> u64 {
     let ab = a.to_le_bytes();
     let bb = b.to_le_bytes();
@@ -982,7 +858,6 @@ pub const fn x86_pmulhuw_64(a: u64, b: u64) -> u64 {
     u64::from_le_bytes(out)
 }
 
-/// x86 SSE2 `PMULHUW`: 8 packed unsigned 16-bit high multiplies.
 pub const fn x86_pmulhuw_128(a: u128, b: u128) -> u128 {
     let ab = a.to_le_bytes();
     let bb = b.to_le_bytes();
@@ -1033,7 +908,6 @@ const fn sat_i32_to_u16(v: i32) -> u16 {
     }
 }
 
-/// x86 MMX `PACKSSWB`: pack 4+4 signed 16-bit lanes into 8 signed 8-bit lanes with saturation.
 pub const fn x86_packsswb_64(a: u64, b: u64) -> u64 {
     let ab = a.to_le_bytes();
     let bb = b.to_le_bytes();
@@ -1047,7 +921,6 @@ pub const fn x86_packsswb_64(a: u64, b: u64) -> u64 {
     u64::from_le_bytes(out)
 }
 
-/// x86 SSE2 `PACKSSWB`: pack 8+8 signed 16-bit lanes into 16 signed 8-bit lanes with saturation.
 pub const fn x86_packsswb_128(a: u128, b: u128) -> u128 {
     let ab = a.to_le_bytes();
     let bb = b.to_le_bytes();
@@ -1061,7 +934,6 @@ pub const fn x86_packsswb_128(a: u128, b: u128) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 MMX `PACKSSDW`: pack 2+2 signed 32-bit lanes into 4 signed 16-bit lanes with saturation.
 pub const fn x86_packssdw_64(a: u64, b: u64) -> u64 {
     let ab = a.to_le_bytes();
     let bb = b.to_le_bytes();
@@ -1091,7 +963,6 @@ pub const fn x86_packssdw_64(a: u64, b: u64) -> u64 {
     u64::from_le_bytes(out)
 }
 
-/// x86 SSE2 `PACKSSDW`: pack 4+4 signed 32-bit lanes into 8 signed 16-bit lanes with saturation.
 pub const fn x86_packssdw_128(a: u128, b: u128) -> u128 {
     let ab = a.to_le_bytes();
     let bb = b.to_le_bytes();
@@ -1121,7 +992,6 @@ pub const fn x86_packssdw_128(a: u128, b: u128) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 SSE4.1 `PACKUSDW`: pack 4+4 signed 32-bit lanes into 8 unsigned 16-bit lanes with saturation.
 pub const fn x86_packusdw(a: u128, b: u128) -> u128 {
     let ab = a.to_le_bytes();
     let bb = b.to_le_bytes();
@@ -1151,7 +1021,6 @@ pub const fn x86_packusdw(a: u128, b: u128) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 SSE4.1 `PBLENDW`: select 8 packed 16-bit words from `a` (bit=0) or `b` (bit=1) via `imm8`.
 pub const fn x86_pblendw(a: u128, b: u128, imm8: u8) -> u128 {
     let ab = a.to_le_bytes();
     let bb = b.to_le_bytes();
@@ -1170,7 +1039,6 @@ pub const fn x86_pblendw(a: u128, b: u128, imm8: u8) -> u128 {
     u128::from_le_bytes(out)
 }
 
-/// x86 SSE4.1 `PBLENDVB`: select 16 packed bytes from `a` (mask MSB=0) or `b` (mask MSB=1).
 pub const fn x86_pblendvb(a: u128, b: u128, mask: u128) -> u128 {
     let ab = a.to_le_bytes();
     let bb = b.to_le_bytes();
@@ -1183,10 +1051,6 @@ pub const fn x86_pblendvb(a: u128, b: u128, mask: u128) -> u128 {
     }
     u128::from_le_bytes(out)
 }
-
-// ---------------------------------------------------------------------------
-// `icicle-vm` SLEIGH `CALLOTHER` (`PcodeOpHelper`) adapters
-// ---------------------------------------------------------------------------
 
 #[inline]
 fn u128_to_u32x4(v: u128) -> [u32; 4] {
@@ -1315,7 +1179,6 @@ fn op_x86_crc32(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
             return;
         }
     };
-    // SSE4.2 zero-extends the 32-bit CRC into the 64-bit destination register when `dst.size == 8`.
     cpu.write_trunc(dst, u64::from(result));
 }
 
@@ -1349,8 +1212,6 @@ fn op_x86_sha256msg2(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
     let src2 = u128_to_u32x4(cpu.read::<u128>(args[1]));
     cpu.write_var(dst, u32x4_to_u128(sha256msg2(src1, src2)));
 }
-
-// --- x86 SSE2 / SSSE3 / SSE4.1 integer SIMD SLEIGH userop handlers ---
 
 #[inline]
 fn read_low_u64(cpu: &Cpu, val: Value) -> u64 {
@@ -1407,8 +1268,6 @@ fn op_x86_pshufb(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
     }
 }
 
-/// Ghidra `ia.sinc` lifts all `PMOVZX*`/`PMOVSX*` as `XmmReg = op(XmmReg, src)` where `args[1]`
-/// is the memory (`m16`/`m32`/`m64`) or register (`XmmReg2`, 16 bytes) source operand.
 fn read_pmov_src_u16(cpu: &mut Cpu, dst: VarNode, src: Value) -> Option<u16> {
     if dst.size != 16 || (src.size() != 2 && src.size() != 16) {
         invalid_op_size(cpu, dst.size);
@@ -1641,8 +1500,6 @@ fn op_x86_pblendvb(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
     cpu.write_var(dst, x86_pblendvb(a, b, mask));
 }
 
-// --- AArch64 SLEIGH userop handlers ---
-
 fn op_arm_aese(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
     run_binary_aes128_lanes(cpu, dst, args, arm_aese);
 }
@@ -1651,8 +1508,6 @@ fn op_arm_aesd(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
     run_binary_aes128_lanes(cpu, dst, args, arm_aesd);
 }
 
-/// Ghidra `AARCH64neon.sinc` lifts `:aesmc Rd, Rn` as `Rd = NEON_aesmc(Rd, Rn)`,
-/// so the source register `Rn` is `args[1]` (not `args[0]`).
 fn op_arm_aesmc(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
     if dst.size != 16 || args[1].size() != 16 {
         invalid_op_size(cpu, dst.size);
@@ -1662,8 +1517,6 @@ fn op_arm_aesmc(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
     write_bytes16(cpu, dst, arm_aesmc(src));
 }
 
-/// Ghidra `AARCH64neon.sinc` lifts `:aesimc Rd, Rn` as `Rd = NEON_aesimc(Rd, Rn)`,
-/// so the source register `Rn` is `args[1]` (not `args[0]`).
 fn op_arm_aesimc(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
     if dst.size != 16 || args[1].size() != 16 {
         invalid_op_size(cpu, dst.size);
@@ -1713,8 +1566,6 @@ fn op_arm_pmull2(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
 
 #[inline]
 fn arm_crc32_poly_reflected(cpu: &Cpu) -> u32 {
-    // Ghidra `AARCH64base.sinc` passes normal-form polynomial in `cpu.args[0]`:
-    // `0x04C1_1DB7` (IEEE -> reflected `0xEDB8_8320`) or `0x1EDC_6F41` (Castagnoli -> `0x82F6_3B78`).
     (cpu.args[0] as u32).reverse_bits()
 }
 
@@ -1794,7 +1645,6 @@ fn op_arm_sha256su1(cpu: &mut Cpu, dst: VarNode, args: [Value; 2]) {
 }
 
 const CRYPTO_HELPERS: &[(&str, PcodeOpHelper)] = &[
-    // x86 / x86-64 AES-NI & VAES
     ("aesenc", op_x86_aesenc),
     ("aesenclast", op_x86_aesenclast),
     ("aesdec", op_x86_aesdec),
@@ -1805,15 +1655,11 @@ const CRYPTO_HELPERS: &[(&str, PcodeOpHelper)] = &[
     ("vaesenclast_vaes", op_x86_aesenclast),
     ("vaesdec_vaes", op_x86_aesdec),
     ("vaesdeclast_vaes", op_x86_aesdeclast),
-    // x86 / x86-64 EVEX VPCLMULQDQ (SSE/VEX PCLMULQDQ uses SLEIGH macro p-code directly)
     ("vpclmulqdq_vpclmulqdq", op_x86_vpclmulqdq),
-    // x86 / x86-64 SSE4.2 CRC32C
     ("crc32", op_x86_crc32),
-    // x86 / x86-64 SHA-NI
     ("sha256rnds2_sha", op_x86_sha256rnds2),
     ("sha256msg1_sha", op_x86_sha256msg1),
     ("sha256msg2_sha", op_x86_sha256msg2),
-    // x86 / x86-64 SSE2 / SSSE3 / SSE4.1 integer SIMD
     ("psllw", op_x86_psllw),
     ("psraw", op_x86_psraw),
     ("pshufb", op_x86_pshufb),
@@ -1838,31 +1684,22 @@ const CRYPTO_HELPERS: &[(&str, PcodeOpHelper)] = &[
     ("packusdw", op_x86_packusdw),
     ("pblendw", op_x86_pblendw),
     ("pblendvb", op_x86_pblendvb),
-    // AArch64-only Crypto AES
     ("NEON_aese", op_arm_aese),
     ("NEON_aesd", op_arm_aesd),
     ("NEON_aesmc", op_arm_aesmc),
     ("NEON_aesimc", op_arm_aesimc),
-    // AArch64-only Polynomial Multiply
     ("NEON_pmull", op_arm_pmull),
     ("NEON_pmull2", op_arm_pmull2),
-    // AArch64-only CRC32 / CRC32C
     ("crc32b", op_arm_crc32b),
     ("crc32h", op_arm_crc32h),
     ("crc32w", op_arm_crc32w),
     ("crc32x", op_arm_crc32x),
-    // AArch64-only SHA-256
     ("NEON_sha256h", op_arm_sha256h),
     ("NEON_sha256h2", op_arm_sha256h2),
     ("NEON_sha256su0", op_arm_sha256su0),
     ("NEON_sha256su1", op_arm_sha256su1),
 ];
 
-/// Install all pure-Rust Crypto-ISA SLEIGH `CALLOTHER` handlers on `vm` for any
-/// crypto userops present in the loaded SLEIGH architecture specification.
-///
-/// The ARM crypto userop handlers (`NEON_*`, `crc32{b,h,w,x}`) are AArch64-only;
-/// AArch32 uses different SLEIGH userop names and cleanly reports unsupported.
 pub fn install_crypto_userops(vm: &mut Vm) {
     for &(name, helper) in CRYPTO_HELPERS {
         if let Some(id) = vm.cpu.arch.sleigh.get_userop(name) {
@@ -1893,14 +1730,12 @@ mod tests {
         0xc67178f2,
     ];
 
-    /// Verify every entry of `SBOX` and `INV_SBOX` directly from the algebraic GF(2^8) definition.
     #[test]
     fn sbox_tables_match_gf256_definition() {
         fn gf_inv(a: u8) -> u8 {
             if a == 0 {
                 return 0;
             }
-            // Fermat's little theorem in GF(2^8): a^254 = a^-1.
             let mut acc = 1u8;
             let mut base = a;
             let mut exp = 254u8;
@@ -1927,7 +1762,6 @@ mod tests {
         }
     }
 
-    /// Expand an AES-128 key into 11 round keys using `aeskeygenassist`.
     fn aes128_expand_key(key: [u8; 16]) -> [[u8; 16]; 11] {
         const RCONS: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
         let mut rk = [[0u8; 16]; 11];
@@ -1936,7 +1770,6 @@ mod tests {
             let prev = rk[r];
             let kga = aeskeygenassist(prev, RCONS[r]);
             let mut next = [0u8; 16];
-            // word 0 = prev[0..4] ^ kga[12..16] (RotWord(SubWord(prev[12..16])) ^ Rcon)
             for i in 0..4 {
                 next[i] = prev[i] ^ kga[12 + i];
             }
@@ -1952,7 +1785,6 @@ mod tests {
 
     #[test]
     fn fips197_aes128_x86_and_arm_vectors() {
-        // FIPS-197 Appendix B test vector.
         let key: [u8; 16] = [
             0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
             0x4f, 0x3c,
@@ -1968,7 +1800,6 @@ mod tests {
 
         let rk = aes128_expand_key(key);
 
-        // x86 AES-NI encrypt
         let mut s = xor16(pt, rk[0]);
         for key_r in &rk[1..10] {
             s = aesenc(s, *key_r);
@@ -1976,7 +1807,6 @@ mod tests {
         let ct_x86 = aesenclast(s, rk[10]);
         assert_eq!(ct_x86, expected_ct);
 
-        // x86 AES-NI decrypt (equivalent inverse cipher using `aesimc`)
         let mut d = xor16(ct_x86, rk[10]);
         for r in (1..10).rev() {
             d = aesdec(d, aesimc(rk[r]));
@@ -1984,7 +1814,6 @@ mod tests {
         let pt_x86 = aesdeclast(d, rk[0]);
         assert_eq!(pt_x86, pt);
 
-        // ARMv8 Crypto encrypt (`aese` + `aesmc`, final `aese` + `eor`)
         let mut s_arm = pt;
         for key_r in &rk[0..9] {
             s_arm = arm_aesmc(arm_aese(s_arm, *key_r));
@@ -1992,7 +1821,6 @@ mod tests {
         let ct_arm = xor16(arm_aese(s_arm, rk[9]), rk[10]);
         assert_eq!(ct_arm, expected_ct);
 
-        // ARMv8 Crypto decrypt (`aesd` + `aesimc`, final `aesd` + `eor`)
         let mut d_arm = ct_arm;
         d_arm = arm_aesimc(arm_aesd(d_arm, rk[10]));
         for r in (2..10).rev() {
@@ -2001,7 +1829,6 @@ mod tests {
         let pt_arm = xor16(arm_aesd(d_arm, arm_aesimc(rk[1])), rk[0]);
         assert_eq!(pt_arm, pt);
 
-        // FIPS-197 Appendix C.1 vector as well.
         let key_c1: [u8; 16] = [
             0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
             0x0e, 0x0f,
@@ -2022,10 +1849,7 @@ mod tests {
         assert_eq!(aesenclast(s_c1, rk_c1[10]), expected_c1);
     }
 
-    /// Multiply two 128-bit GHASH elements in NIST SP 800-38D GF(2^128) using `pclmulqdq`
-    /// (and check `arm_pmull` / `arm_pmull2` produce the identical product).
     fn ghash_mul_pclmul(x_be: [u8; 16], y_be: [u8; 16]) -> [u8; 16] {
-        // Reflect bit order so polynomial x^0 is bit 0 (matches Intel GCM CLMUL paper).
         let x = u128::from_be_bytes(x_be).reverse_bits();
         let y = u128::from_be_bytes(y_be).reverse_bits();
 
@@ -2033,18 +1857,15 @@ mod tests {
         let hi = pclmulqdq(x, y, 0x11);
         let mid = pclmulqdq(x, y, 0x01) ^ pclmulqdq(x, y, 0x10);
 
-        // Verify `arm_pmull` / `arm_pmull2` match `pclmulqdq` lanes identically.
         assert_eq!(lo, arm_pmull(x as u64, y as u64));
         assert_eq!(hi, arm_pmull2(x, y));
 
         let full_lo = lo ^ (mid << 64);
         let full_hi = hi ^ (mid >> 64);
 
-        // Reduce 256-bit polynomial modulo P(t) = t^128 + t^7 + t^2 + t + 1 (0x87).
         let mut hi_part = full_hi;
         let mut lo_part = full_lo;
         for _ in 0..2 {
-            // Each step folds high bits through t^128 = t^7 + t^2 + t + 1.
             let fold_lo = hi_part ^ (hi_part << 1) ^ (hi_part << 2) ^ (hi_part << 7);
             let fold_hi = (hi_part >> 127) ^ (hi_part >> 126) ^ (hi_part >> 121);
             lo_part ^= fold_lo;
@@ -2055,11 +1876,6 @@ mod tests {
 
     #[test]
     fn nist_sp800_38d_ghash_via_pclmulqdq_and_pmull() {
-        // NIST SP 800-38D Test Case 2:
-        // K = 0^128 -> H = AES_K(0^128) = 66e94bd4ef8a2c3b884cfa59ca342b2e
-        // C = 0388dace60b6a392f328c2b971b2fe78
-        // len(A)=0, len(C)=128 -> L = 00000000000000000000000000000080
-        // GHASH(H, {}, C) = (C * H ^ L) * H = f38cbb1ad69223dcc3457ae5b6b0f885
         let rk = aes128_expand_key([0u8; 16]);
         let mut h = xor16([0u8; 16], rk[0]);
         for r in &rk[1..10] {
@@ -2092,9 +1908,7 @@ mod tests {
             ]
         );
 
-        // Sanity-check 8-bit lane `arm_pmull_8b` / `arm_pmull2_16b`.
         let p8 = arm_pmull_8b(0x0302_0100_0000_0005, 0x0706_0504_0000_0003);
-        // Lane 0: 0x05 * 0x03 over GF(2)[x] = (x^2+1)(x+1) = x^3+x^2+x+1 = 0x0f.
         assert_eq!((p8 & 0xffff) as u16, 0x000f);
         assert_eq!(
             arm_pmull2_16b((0x05u128) << 64, (0x03u128) << 64) & 0xffff,
@@ -2106,14 +1920,12 @@ mod tests {
     fn crc32c_rfc3720_and_crc32_ieee_vectors() {
         let msg = b"123456789";
 
-        // RFC 3720 CRC32C("123456789") == 0xe3069283.
         let mut c_u8 = 0xffff_ffffu32;
         for &b in msg {
             c_u8 = crc32_u8(c_u8, b);
         }
         assert_eq!(!c_u8, 0xe306_9283);
 
-        // Mixed 64-bit + 8-bit x86 CRC32C.
         let c_mix = crc32_u8(
             crc32_u64(
                 0xffff_ffff,
@@ -2123,7 +1935,6 @@ mod tests {
         );
         assert_eq!(!c_mix, 0xe306_9283);
 
-        // Mixed 32-bit + 16-bit + 16-bit + 8-bit ARMv8 CRC32C.
         let mut c_arm = 0xffff_ffffu32;
         c_arm = arm_crc32cw(c_arm, u32::from_le_bytes(msg[0..4].try_into().unwrap()));
         c_arm = arm_crc32ch(c_arm, u16::from_le_bytes(msg[4..6].try_into().unwrap()));
@@ -2131,7 +1942,6 @@ mod tests {
         c_arm = arm_crc32cb(c_arm, msg[8]);
         assert_eq!(!c_arm, 0xe306_9283);
 
-        // Standard IEEE 802.3 CRC32("123456789") == 0xcbf43926.
         let mut ieee_b = 0xffff_ffffu32;
         for &b in msg {
             ieee_b = arm_crc32b(ieee_b, b);
@@ -2150,8 +1960,6 @@ mod tests {
 
     #[test]
     fn fips180_4_sha256_abc_via_x86_shani_and_arm_sha256() {
-        // FIPS 180-4 SHA-256("abc") =
-        // ba7816bf 8f01cfea 414140de 5dae2223 b00361a3 96177a9c b410ff61 f20015ad
         let expected: [u32; 8] = [
             0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223, 0xb00361a3, 0x96177a9c, 0xb410ff61,
             0xf20015ad,
@@ -2160,12 +1968,10 @@ mod tests {
             0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
             0x5be0cd19,
         ];
-        // Padded 512-bit block for "abc" (16 big-endian u32 words).
         let mut block = [0u32; 16];
         block[0] = 0x6162_6380;
-        block[15] = 24; // bit length = 3 * 8
+        block[15] = 24;
 
-        // --- Path 1: x86 SHA-NI (`sha256msg1`, `sha256msg2`, `sha256rnds2`) ---
         let mut w_x86 = [[0u32; 4]; 16];
         for i in 0..4 {
             w_x86[i] = [
@@ -2177,7 +1983,6 @@ mod tests {
         }
         for i in 4..16 {
             let m1 = sha256msg1(w_x86[i - 4], w_x86[i - 3]);
-            // palignr(w[i-1], w[i-2], 4): [w_{t-7}, w_{t-6}, w_{t-5}, w_{t-4}]
             let w_m7 = [
                 w_x86[i - 2][1],
                 w_x86[i - 2][2],
@@ -2193,7 +1998,6 @@ mod tests {
             w_x86[i] = sha256msg2(sum, w_x86[i - 1]);
         }
 
-        // state0 = [F, E, B, A], state1 = [H, G, D, C]
         let mut state0 = [iv[5], iv[4], iv[1], iv[0]];
         let mut state1 = [iv[7], iv[6], iv[3], iv[2]];
         for grp in 0..16 {
@@ -2216,7 +2020,6 @@ mod tests {
         ];
         assert_eq!(digest_x86, expected);
 
-        // --- Path 2: ARMv8 Crypto (`arm_sha256su0`, `arm_sha256su1`, `arm_sha256h`, `arm_sha256h2`) ---
         let mut w_arm = [[0u32; 4]; 16];
         for i in 0..4 {
             w_arm[i] = [
@@ -2268,14 +2071,8 @@ mod tests {
         install_crypto_userops(&mut vm);
 
         let code_va = 0x10_0000u64;
-        // x86-64 machine bytes:
-        //   66 0f 38 dc c1     aesenc xmm0, xmm1
-        //   f2 0f 38 f1 c7     crc32 eax, edi
-        //   f4                 hlt
         let code: &[u8] = &[
-            0x66, 0x0f, 0x38, 0xdc, 0xc1, // aesenc xmm0, xmm1
-            0xf2, 0x0f, 0x38, 0xf1, 0xc7, // crc32 eax, edi
-            0xf4, // hlt
+            0x66, 0x0f, 0x38, 0xdc, 0xc1, 0xf2, 0x0f, 0x38, 0xf1, 0xc7, 0xf4,
         ];
         assert!(vm.cpu.mem.map_memory_len(
             code_va,
@@ -2333,12 +2130,6 @@ mod tests {
         install_crypto_userops(&mut vm);
 
         let code_va = 0x10_0000u64;
-        // AArch64 machine bytes (little-endian):
-        //   4e284820  aese  v0.16b, v1.16b   (Rd=0, Rn=1)
-        //   4e286802  aesmc v2.16b, v0.16b   (Rd=2, Rn=0 — tests Rd != Rn!)
-        //   1ac15800  crc32cw w0, w0, w1     (Rd=0, Rn=0, Rm=1, Castagnoli)
-        //   1ac14842  crc32w  w2, w2, w1     (Rd=2, Rn=2, Rm=1, IEEE)
-        //   d4200000  brk #0
         let insns: [u32; 5] = [
             0x4e28_4820,
             0x4e28_6802,
@@ -2379,7 +2170,6 @@ mod tests {
 
         vm.cpu.write_var(q0, u128::from_le_bytes(state));
         vm.cpu.write_var(q1, u128::from_le_bytes(rkey));
-        // Poison q2 so `aesmc v2.16b, v0.16b` proves it reads v0 (Rn), not v2 (Rd).
         vm.cpu.write_var(q2, u128::from_le_bytes([0xaa; 16]));
         vm.cpu.write_reg(x0, 0xffff_ffffu64);
         vm.cpu
@@ -2415,17 +2205,9 @@ mod tests {
         install_crypto_userops(&mut vm);
 
         let code_va = 0x10_0000u64;
-        //   66 0f 3a 44 c1 00   pclmulqdq xmm0, xmm1, 0x00
-        //   66 0f 3a df d9 01   aeskeygenassist xmm3, xmm1, 0x01
-        //   0f 38 cc d4         sha256msg1 xmm2, xmm4
-        //   0f 38 cb ec         sha256rnds2 xmm5, xmm4, xmm0
-        //   f4                  hlt
         let code: &[u8] = &[
-            0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00, // pclmulqdq xmm0, xmm1, 0x00
-            0x66, 0x0f, 0x3a, 0xdf, 0xd9, 0x01, // aeskeygenassist xmm3, xmm1, 0x01
-            0x0f, 0x38, 0xcc, 0xd4, // sha256msg1 xmm2, xmm4
-            0x0f, 0x38, 0xcb, 0xec, // sha256rnds2 xmm5, xmm4, xmm0
-            0xf4, // hlt
+            0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00, 0x66, 0x0f, 0x3a, 0xdf, 0xd9, 0x01, 0x0f, 0x38,
+            0xcc, 0xd4, 0x0f, 0x38, 0xcb, 0xec, 0xf4,
         ];
         assert!(vm.cpu.mem.map_memory_len(
             code_va,
@@ -2487,13 +2269,6 @@ mod tests {
         install_crypto_userops(&mut vm);
 
         let code_va = 0x10_0000u64;
-        //   0ee2e020  pmull     v0.1q, v1.1d, v2.1d
-        //   4ee2e023  pmull2    v3.1q, v1.2d, v2.2d
-        //   5e0640a4  sha256h   q4, q5, v6.4s        (Rd=4, Rn=5, Rm=6)
-        //   5e0650e5  sha256h2  q5, q7, v6.4s        (Rd=5, Rn=7, Rm=6)
-        //   5e282908  sha256su0 v8.4s, v8.4s         (Rd=8, Rn=8)
-        //   5e0a6128  sha256su1 v8.4s, v9.4s, v10.4s (Rd=8, Rn=9, Rm=10)
-        //   d4200000  brk #0
         let insns: [u32; 7] = [
             0x0ee2_e020,
             0x4ee2_e023,
@@ -2567,7 +2342,6 @@ mod tests {
 
     #[test]
     fn x86_sse_integer_simd_reference_vectors() {
-        // psllw: normal shifts and count >= 16 -> 0
         let v_w: u128 = 0x8001_ffff_0123_4567_89ab_cdef_00ff_1234;
         assert_eq!(
             x86_psllw_128(v_w, 3),
@@ -2581,7 +2355,6 @@ mod tests {
         );
         assert_eq!(x86_psllw_64(0x8001_00ff_1234_ffff, 16), 0);
 
-        // psraw: sign-extending right shift and saturation at count >= 15
         assert_eq!(
             x86_psraw_128(0x8000_7fff_fffe_0004_c000_4000_ffff_0001, 2),
             0xe000_1fff_ffff_0001_f000_1000_ffff_0000
@@ -2599,7 +2372,6 @@ mod tests {
             0xffff_0000_ffff_0000
         );
 
-        // pshufb: permutation, modulo masking, and bit-7 zeroing (128-bit & 64-bit)
         let src16: [u8; 16] = [
             0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
             0x1e, 0x1f,
@@ -2623,7 +2395,6 @@ mod tests {
             [0xa7, 0x00, 0xa7, 0xa0, 0x00, 0xa3, 0xa1, 0xa5]
         );
 
-        // pmovzxbw / pmovsxbw and siblings
         assert_eq!(
             x86_pmovzxbw(0x807f_ff01_fe02_8100),
             0x0080_007f_00ff_0001_00fe_0002_0081_0000
@@ -2673,27 +2444,20 @@ mod tests {
             0xffff_ffff_8000_0000_0000_0000_7fff_ffff
         );
 
-        // pmulld / pmuldq / pmulhw / pmulhuw
         let ma = u32x4_to_u128([3, 0xffff_fffe, 0x1_0001, 0x8000_0000]);
         let mb = u32x4_to_u128([7, 5, 0x1_0001, 3]);
         assert_eq!(
             u128_to_u32x4(x86_pmulld(ma, mb)),
             [21, (-10i32) as u32, 0x0002_0001, 0x8000_0000]
         );
-        // pmuldq uses EVEN dwords 0 and 2 (signed): 3*7=21, (-2)*(-5)=10
         let dq_a = u32x4_to_u128([3, 0xdead_beef, (-2i32) as u32, 0xcafe_babe]);
         let dq_b = u32x4_to_u128([7, 0x1111_2222, (-5i32) as u32, 0x3333_4444]);
         let dq_out = x86_pmuldq(dq_a, dq_b);
         assert_eq!(dq_out as u64, 21);
         assert_eq!((dq_out >> 64) as u64, 10);
 
-        // pmulhuw / pmulhw
         let hw_a: u128 = 0x8000_ffff_4000_0002_0000_0000_0000_0000;
         let hw_b: u128 = 0x8000_ffff_4000_0003_0000_0000_0000_0000;
-        // lane 7: unsigned 0x8000*0x8000 = 0x4000_0000 -> 0x4000; signed (-32768)*(-32768) = +0x4000_0000 -> 0x4000
-        // lane 6: unsigned 0xffff*0xffff = 0xfffe_0001 -> 0xfffe; signed (-1)*(-1) = 1 -> 0x0000
-        // lane 5: 0x4000*0x4000 = 0x1000_0000 -> 0x1000
-        // lane 4: 2*3 = 6 -> 0x0000
         assert_eq!(
             x86_pmulhuw_128(hw_a, hw_b),
             0x4000_fffe_1000_0000_0000_0000_0000_0000
@@ -2703,50 +2467,27 @@ mod tests {
             0x4000_0000_1000_0000_0000_0000_0000_0000
         );
 
-        // packsswb / packssdw / packusdw
         let p_a = u32x4_to_u128([(-10i32) as u32, 0, 70_000, 1234]);
         let p_b = u32x4_to_u128([65_535, (-100_000i32) as u32, 32_768, 42]);
         assert_eq!(
             x86_packusdw(p_a, p_b),
             u128::from_le_bytes([
-                0x00, 0x00, // -10 -> 0
-                0x00, 0x00, // 0 -> 0
-                0xff, 0xff, // 70000 -> 0xffff
-                0xd2, 0x04, // 1234 -> 0x04d2
-                0xff, 0xff, // 65535 -> 0xffff
-                0x00, 0x00, // -100000 -> 0
-                0x00, 0x80, // 32768 -> 0x8000
-                0x2a, 0x00, // 42 -> 0x002a
+                0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xd2, 0x04, 0xff, 0xff, 0x00, 0x00, 0x00, 0x80,
+                0x2a, 0x00,
             ])
         );
         assert_eq!(
             x86_packssdw_128(p_a, p_b),
             u128::from_le_bytes([
-                0xf6, 0xff, // -10
-                0x00, 0x00, // 0
-                0xff, 0x7f, // 70000 -> 32767
-                0xd2, 0x04, // 1234
-                0xff, 0x7f, // 65535 -> 32767
-                0x00, 0x80, // -100000 -> -32768
-                0xff, 0x7f, // 32768 -> 32767
-                0x2a, 0x00, // 42
+                0xf6, 0xff, 0x00, 0x00, 0xff, 0x7f, 0xd2, 0x04, 0xff, 0x7f, 0x00, 0x80, 0xff, 0x7f,
+                0x2a, 0x00,
             ])
         );
         assert_eq!(
             x86_packsswb_64(0x0080_ff7f_007f_ff80, 0x0000_0001_ffff_7fff),
-            u64::from_le_bytes([
-                0x80, // -128 -> -128
-                0x7f, // +127 -> +127
-                0x80, // -129 -> -128
-                0x7f, // +128 -> +127
-                0x7f, // +32767 -> +127
-                0xff, // -1 -> -1
-                0x01, // +1 -> +1
-                0x00, // 0 -> 0
-            ])
+            u64::from_le_bytes([0x80, 0x7f, 0x80, 0x7f, 0x7f, 0xff, 0x01, 0x00,])
         );
 
-        // pblendw / pblendvb
         let ba: u128 = 0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa;
         let bb: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
         assert_eq!(
@@ -2776,32 +2517,12 @@ mod tests {
         install_crypto_userops(&mut vm);
 
         let code_va = 0x10_0000u64;
-        // Machine bytes for x86-64 SSE2/SSSE3/SSE4.1:
-        //   66 0f 71 f1 03       psllw    xmm1, 3
-        //   66 0f 71 f2 10       psllw    xmm2, 16        (count >= 16 -> 0)
-        //   66 0f 71 e3 02       psraw    xmm3, 2
-        //   66 0f 38 00 e5       pshufb   xmm4, xmm5
-        //   66 0f 38 30 f7       pmovzxbw xmm6, xmm7      (xmm6 poisoned before!)
-        //   66 0f 38 20 ff       pmovsxbw xmm7, xmm7      (in-place dst == src!)
-        //   66 45 0f 38 40 c1    pmulld   xmm8, xmm9
-        //   66 45 0f e4 d3       pmulhuw  xmm10, xmm11
-        //   66 45 0f 38 2b e5    packusdw xmm12, xmm13
-        //   66 45 0f 3a 0e f7 a5 pblendw  xmm14, xmm15, 0xa5
-        //   66 45 0f 38 10 fd    pblendvb xmm15, xmm13    (implicit XMM0 mask)
-        //   f4                   hlt
         let code: &[u8] = &[
-            0x66, 0x0f, 0x71, 0xf1, 0x03, // psllw xmm1, 3
-            0x66, 0x0f, 0x71, 0xf2, 0x10, // psllw xmm2, 16
-            0x66, 0x0f, 0x71, 0xe3, 0x02, // psraw xmm3, 2
-            0x66, 0x0f, 0x38, 0x00, 0xe5, // pshufb xmm4, xmm5
-            0x66, 0x0f, 0x38, 0x30, 0xf7, // pmovzxbw xmm6, xmm7
-            0x66, 0x0f, 0x38, 0x20, 0xff, // pmovsxbw xmm7, xmm7
-            0x66, 0x45, 0x0f, 0x38, 0x40, 0xc1, // pmulld xmm8, xmm9
-            0x66, 0x45, 0x0f, 0xe4, 0xd3, // pmulhuw xmm10, xmm11
-            0x66, 0x45, 0x0f, 0x38, 0x2b, 0xe5, // packusdw xmm12, xmm13
-            0x66, 0x45, 0x0f, 0x3a, 0x0e, 0xf7, 0xa5, // pblendw xmm14, xmm15, 0xa5
-            0x66, 0x45, 0x0f, 0x38, 0x10, 0xfd, // pblendvb xmm15, xmm13 (<xmm0>)
-            0xf4, // hlt
+            0x66, 0x0f, 0x71, 0xf1, 0x03, 0x66, 0x0f, 0x71, 0xf2, 0x10, 0x66, 0x0f, 0x71, 0xe3,
+            0x02, 0x66, 0x0f, 0x38, 0x00, 0xe5, 0x66, 0x0f, 0x38, 0x30, 0xf7, 0x66, 0x0f, 0x38,
+            0x20, 0xff, 0x66, 0x45, 0x0f, 0x38, 0x40, 0xc1, 0x66, 0x45, 0x0f, 0xe4, 0xd3, 0x66,
+            0x45, 0x0f, 0x38, 0x2b, 0xe5, 0x66, 0x45, 0x0f, 0x3a, 0x0e, 0xf7, 0xa5, 0x66, 0x45,
+            0x0f, 0x38, 0x10, 0xfd, 0xf4,
         ];
         assert!(vm.cpu.mem.map_memory_len(
             code_va,

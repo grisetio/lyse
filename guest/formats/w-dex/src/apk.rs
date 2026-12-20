@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! BadPack-robust ZIP/APK central-directory parser, APK Signing Block
-//! (`APK Sig Block 42`) extractor, Zone 2A [`MobileContainerFacts`] builder, and
-//! bounded native `.so` slice extraction.
-
 use std::io::Read;
 
 use flate2::read::DeflateDecoder;
@@ -27,7 +23,6 @@ const SIG_ZIP64_LOCATOR: u32 = 0x0706_4b50;
 const SIG_ZIP64_EOCD: u32 = 0x0606_4b50;
 const APK_SIG_BLOCK_MAGIC: &[u8; 16] = b"APK Sig Block 42";
 
-/// Bitflags recording BadPack / ZIP structural tampering anomalies.
 pub mod badpack {
     pub const COMPRESSION_MISMATCH: u32 = 1 << 0;
     pub const SIZE_MISMATCH: u32 = 1 << 1;
@@ -40,7 +35,6 @@ pub mod badpack {
     pub const DUPLICATE_ENTRY_NAME: u32 = 1 << 8;
 }
 
-/// Known APK Signing Block v2/v3/SourceStamp scheme IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApkSigScheme {
     V2,
@@ -81,7 +75,6 @@ impl ApkSigScheme {
     }
 }
 
-/// One ID-value entry inside an APK Signing Block (strictly redacted).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApkSigEntry {
     pub id: u32,
@@ -91,7 +84,6 @@ pub struct ApkSigEntry {
     pub sha256: [u8; 32],
 }
 
-/// Parsed APK Signing Block (`APK Sig Block 42`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApkSigningBlock {
     pub file_off: u64,
@@ -99,7 +91,6 @@ pub struct ApkSigningBlock {
     pub entries: Vec<ApkSigEntry>,
 }
 
-/// Closed metadata for one Central Directory entry in a ZIP/APK.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZipEntryFact {
     pub name_handle: Handle,
@@ -115,7 +106,6 @@ pub struct ZipEntryFact {
     pub payload_sha256: [u8; 32],
 }
 
-/// Closed APK analysis report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApkReport {
     pub cd_offset: u64,
@@ -148,7 +138,6 @@ fn u64_le(data: &[u8], off: usize) -> Option<u64> {
     ]))
 }
 
-/// Returns true if bytes begin with PK local/CD/EOCD magic or contain an EOCD.
 pub fn looks_like_zip(data: &[u8]) -> bool {
     if data.len() >= 4 {
         let sig = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
@@ -159,7 +148,6 @@ pub fn looks_like_zip(data: &[u8]) -> bool {
     find_eocd(data).is_some()
 }
 
-/// Locate the End of Central Directory (EOCD) scanning backwards up to 64 KiB + 22 bytes.
 fn find_eocd(data: &[u8]) -> Option<usize> {
     if data.len() < 22 {
         return None;
@@ -175,19 +163,12 @@ fn find_eocd(data: &[u8]) -> Option<usize> {
             }
         }
     }
-    // BadPack fallback: accept last EOCD signature even if trailing junk follows.
     (end..=start)
         .rev()
         .find(|&pos| u32_le(data, pos) == Some(SIG_EOCD))
 }
 
-/// Parse an APK Signing Block immediately preceding `cd_offset`.
 pub fn parse_apk_signing_block(data: &[u8], cd_offset: usize) -> Option<ApkSigningBlock> {
-    // Layout:
-    //   [block_size_top: u64]
-    //   [id-value pairs...]
-    //   [block_size_bottom: u64]
-    //   [magic: 16 bytes = "APK Sig Block 42"]
     if cd_offset < 32 || cd_offset > data.len() {
         return None;
     }
@@ -279,8 +260,6 @@ fn extract_entry_payload(
         .get(data_start..data_start.saturating_add(comp_size))
         .ok_or_else(|| TypedError::new(ErrorCode::ValidationFailed, 204))?;
 
-    // BadPack defense: if LFH and CDH disagree on method, try the CDH method first
-    // (Android's zipflinger / libziparchive trusts CDH) and fall back to LFH / stored.
     let try_method = |m: u16| -> Result<Vec<u8>, TypedError> {
         match m {
             0 => {
@@ -311,7 +290,6 @@ fn extract_entry_payload(
                 detail,
             }) => Err(TypedError::new(ErrorCode::SizeLimitExceeded, detail)),
             Err(_) => {
-                // BadPack fallback: raw bytes if inflate fails despite method 8.
                 extra_anomaly |= badpack::UNKNOWN_COMPRESSION;
                 if slice.len() > max_uncompressed {
                     return Err(TypedError::new(ErrorCode::SizeLimitExceeded, 206));
@@ -329,8 +307,6 @@ fn extract_entry_payload(
     }
 }
 
-/// One Central Directory record with its local file header resolved. No payload is
-/// inflated at this stage.
 struct CdRecord {
     cdh_off: usize,
     name_start: usize,
@@ -343,14 +319,10 @@ struct CdRecord {
     uncomp_size: u64,
     lfh_off: u64,
     lfh_pos: usize,
-    /// Compressed payload byte range, present when the local header was found and the
-    /// payload lies inside the file.
     payload_range: Option<(usize, usize)>,
-    /// Header-level anomalies (payload-level anomalies are added when inflating).
     anomaly: u32,
 }
 
-/// Central Directory layout of a ZIP/APK container.
 struct ZipLayout {
     cd_offset: u64,
     cd_size: u64,
@@ -365,8 +337,6 @@ impl CdRecord {
     }
 }
 
-/// Walk the EOCD, optional ZIP64 locator, APK Signing Block, and every Central Directory
-/// header plus its local file header, without inflating any payload.
 fn scan_zip(data: &[u8], limits: &DexLimits) -> Result<ZipLayout, TypedError> {
     let eocd_off =
         find_eocd(data).ok_or_else(|| TypedError::new(ErrorCode::ValidationFailed, 200))?;
@@ -380,7 +350,6 @@ fn scan_zip(data: &[u8], limits: &DexLimits) -> Result<ZipLayout, TypedError> {
         .ok_or_else(|| TypedError::new(ErrorCode::ValidationFailed, 201))?
         as u64;
 
-    // Optional ZIP64 EOCD locator right before EOCD (20 bytes).
     if eocd_off >= 20
         && u32_le(data, eocd_off - 20) == Some(SIG_ZIP64_LOCATOR)
         && let Some(z64_off) = u64_le(data, eocd_off - 12).and_then(|v| usize::try_from(v).ok())
@@ -458,7 +427,6 @@ fn scan_zip(data: &[u8], limits: &DexLimits) -> Result<ZipLayout, TypedError> {
             anomaly |= badpack::DUPLICATE_ENTRY_NAME;
         }
         if flags & 0x0001 != 0 {
-            // Android APK BadPack trick: setting the encrypted GP flag bit 0 even on plaintext entries.
             anomaly |= badpack::ENCRYPTED_BIT_SPOOFED;
         }
 
@@ -533,9 +501,6 @@ fn scan_zip(data: &[u8], limits: &DexLimits) -> Result<ZipLayout, TypedError> {
     })
 }
 
-/// Inflate one record's payload under `max_uncompressed`. Returns `None` when the record
-/// has no in-file payload. Both `parse_apk` and slice extraction go through this function,
-/// so extracted bytes always match the SHA-256 reported in the facts.
 fn inflate_record(
     data: &[u8],
     rec: &CdRecord,
@@ -555,14 +520,11 @@ fn inflate_record(
     .map(Some)
 }
 
-/// Parse an APK or ZIP container with BadPack hardening and strict redaction.
 pub fn parse_apk(data: &[u8], limits: &DexLimits) -> Result<ApkReport, TypedError> {
     let layout = scan_zip(data, limits)?;
     parse_layout(data, &layout, limits, |_, _, _| {})
 }
 
-/// Inflate every entry of `layout` under the per-entry and total budgets, dispatch the
-/// known Android entries, and hand each payload to `on_payload(entry_index, name, payload)`.
 fn parse_layout(
     data: &[u8],
     layout: &ZipLayout,
@@ -602,7 +564,6 @@ fn parse_layout(
             }
             payload_sha256 = sha256(&payload);
 
-            // Dispatch known Android APK payload entries internally without emitting names.
             if name_bytes == b"AndroidManifest.xml" && manifest_axml.is_none() {
                 if let Ok(parsed) = axml::parse_axml(&payload, limits) {
                     manifest_axml = Some(parsed);
@@ -640,7 +601,6 @@ fn parse_layout(
         });
     }
 
-    // Detect overlapping local entries or unreferenced gap data before CD / signing block.
     byte_ranges.sort_unstable();
     let mut prev_end = 0usize;
     for &(start, end) in &byte_ranges {
@@ -671,11 +631,6 @@ fn parse_layout(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Zone 2A mobile container facts and native slice extraction
-// ---------------------------------------------------------------------------
-
-/// Signing scheme bits in [`MobileContainerFacts::signing_scheme_mask`].
 pub mod signing_scheme {
     pub const V2: u32 = 1 << 0;
     pub const V3: u32 = 1 << 1;
@@ -689,11 +644,6 @@ const EM_AARCH64: u16 = 183;
 const ET_DYN: u16 = 3;
 const ELF64_EHDR_LEN: usize = 64;
 
-/// Expected ISA of an Android native library entry named exactly `lib/<abi>/<file>.so`.
-///
-/// Hostile names are rejected: a leading `/`, backslashes, NUL bytes, empty, `.` or `..`
-/// components, and nested directories. Only the arm64-v8a and x86_64 ABIs map to a
-/// supported native ISA row.
 fn native_lib_abi(name: &[u8]) -> Option<TargetFormatIsa> {
     if name.first() == Some(&b'/') || name.contains(&b'\\') || name.contains(&0) {
         return None;
@@ -718,10 +668,8 @@ fn native_lib_abi(name: &[u8]) -> Option<TargetFormatIsa> {
     }
 }
 
-/// ISA of a 64-bit little-endian ELF shared object, read from its header only.
 fn elf64_shared_object_isa(payload: &[u8]) -> Option<TargetFormatIsa> {
     let h = payload.get(..ELF64_EHDR_LEN)?;
-    // EI_MAG, EI_CLASS = ELFCLASS64, EI_DATA = ELFDATA2LSB, EI_VERSION = EV_CURRENT.
     if h[..4] != *b"\x7fELF" || h[4] != 2 || h[5] != 1 || h[6] != 1 {
         return None;
     }
@@ -735,22 +683,17 @@ fn elf64_shared_object_isa(payload: &[u8]) -> Option<TargetFormatIsa> {
     }
 }
 
-/// Native ISA of an entry when both its path and its ELF header agree.
 fn classify_native_slice(name: &[u8], payload: &[u8]) -> Option<TargetFormatIsa> {
     let abi = native_lib_abi(name)?;
     (elf64_shared_object_isa(payload)? == abi).then_some(abi)
 }
 
-/// `classes.dex`, `classes2.dex`, ... at the archive root.
 fn is_classes_dex_name(name: &[u8]) -> bool {
     name.strip_prefix(b"classes")
         .and_then(|rest| rest.strip_suffix(b".dex"))
         .is_some_and(|mid| mid.iter().all(u8::is_ascii_digit))
 }
 
-/// `true` when the ZIP carries an Android marker: `AndroidManifest.xml`, an APK Signing
-/// Block, or a root `classes*.dex` whose payload has DEX magic. Plain ZIPs and IPAs have
-/// none of these.
 fn is_apk_container(data: &[u8], layout: &ZipLayout, limits: &DexLimits) -> bool {
     if layout.signing_block.is_some()
         || layout
@@ -778,7 +721,6 @@ fn is_apk_container(data: &[u8], layout: &ZipLayout, limits: &DexLimits) -> bool
                 remaining = remaining.saturating_sub(payload.len());
             }
             Err(_) => {
-                // Over-cap entry exhausts the probe budget instead of multiplying work.
                 remaining = remaining.saturating_sub(entry_cap);
             }
             Ok(None) => {}
@@ -795,8 +737,6 @@ fn sat_u32(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// First 6 bytes of SHA-256 of `name` in the string pool encoding, for comparing AXML
-/// element name handles against fixed manifest tag names.
 fn pool_hash6(name: &str, utf8: bool) -> [u8; 6] {
     let digest = if utf8 {
         sha256(name.as_bytes())
@@ -809,7 +749,6 @@ fn pool_hash6(name: &str, utf8: bool) -> [u8; 6] {
     out
 }
 
-/// Count manifest elements whose tag name is one of `tags`.
 fn count_manifest_elements(manifest: &AxmlReport, tags: &[&str]) -> u32 {
     let wanted: Vec<[u8; 6]> = tags
         .iter()
@@ -836,11 +775,6 @@ const COMPONENT_TAGS: &[&str] = &[
     "provider",
 ];
 
-/// Closed Zone 2A facts for an APK: counts, bitmasks, canonical handles, and verified
-/// native ELF slices. No target text leaves this function (INV-RED-1..7).
-///
-/// Returns `Unsupported(1)` for a ZIP that is not an APK so `lysed` can route it to
-/// `InspectIpa`.
 pub fn inspect_apk_facts(
     data: &[u8],
     limits: &DexLimits,
@@ -850,7 +784,6 @@ pub fn inspect_apk_facts(
         return Err(not_apk());
     }
 
-    // (entry index, ISA, uncompressed size, SHA-256 of the soname).
     let mut native: Vec<(usize, TargetFormatIsa, u64, Sha256)> = Vec::new();
     let report = parse_layout(data, &layout, limits, |index, name, payload| {
         if native.len() < MAX_SLICES_PER_BINARY
@@ -916,8 +849,6 @@ pub fn inspect_apk_facts(
         sat_u32(a.packages.iter().map(|p| p.key_string_handles.len()).sum())
     });
 
-    // Fact handles in priority order: manifest strings, DEX classes, ARSC package names,
-    // then entry names; truncated at the wire cap.
     let manifest_handles = report
         .manifest_axml
         .iter()
@@ -964,19 +895,10 @@ pub fn inspect_apk_facts(
     })
 }
 
-/// Bytes of a ZIP entry name after its last `/` (`libdemo.so` for
-/// `lib/arm64-v8a/libdemo.so`).
 fn entry_basename(name: &[u8]) -> &[u8] {
     name.rsplit(|&b| b == b'/').next().unwrap_or(name)
 }
 
-/// Read up to `max_len` bytes of the native ELF slice at Central Directory index
-/// `entry_index`, starting at `offset` of its uncompressed bytes. Returns `(chunk, eof)`;
-/// an empty chunk always has `eof == true`.
-///
-/// Only entries named `lib/<abi>/<file>.so` whose payload is a 64-bit little-endian ELF
-/// shared object of the matching ISA can be read. Every other entry is refused, so this
-/// call can never move manifest, DEX, or resource bytes out of the worker.
 pub fn extract_apk_slice_chunk(
     data: &[u8],
     entry_index: u32,
@@ -1007,7 +929,6 @@ pub fn extract_apk_slice_chunk(
     if offset >= len {
         return Ok((Vec::new(), true));
     }
-    // `offset < len <= usize::MAX`, so both conversions are lossless.
     let start = offset as usize;
     let take = (len - offset).min(u64::from(max_len)) as usize;
     let end = start + take;
@@ -1062,7 +983,6 @@ mod hash_fact_tests {
         c
     }
 
-    /// One attribute: (ns, name, raw value, typed data type, typed data).
     type Attr = (u32, u32, u32, u8, u32);
 
     fn start_element(ns: u32, name: u32, attrs: &[Attr]) -> Vec<u8> {
@@ -1071,14 +991,14 @@ mod hash_fact_tests {
         e.extend_from_slice(&RES_XML_START_ELEMENT_TYPE.to_le_bytes());
         e.extend_from_slice(&16u16.to_le_bytes());
         e.extend_from_slice(&size.to_le_bytes());
-        e.extend_from_slice(&1u32.to_le_bytes()); // line
-        e.extend_from_slice(&NO.to_le_bytes()); // comment
+        e.extend_from_slice(&1u32.to_le_bytes());
+        e.extend_from_slice(&NO.to_le_bytes());
         e.extend_from_slice(&ns.to_le_bytes());
         e.extend_from_slice(&name.to_le_bytes());
-        e.extend_from_slice(&20u16.to_le_bytes()); // attributeStart
-        e.extend_from_slice(&20u16.to_le_bytes()); // attributeSize
+        e.extend_from_slice(&20u16.to_le_bytes());
+        e.extend_from_slice(&20u16.to_le_bytes());
         e.extend_from_slice(&(attrs.len() as u16).to_le_bytes());
-        e.extend_from_slice(&[0; 6]); // id, class, style indices
+        e.extend_from_slice(&[0; 6]);
         for &(ans, aname, raw, dtype, data) in attrs {
             e.extend_from_slice(&ans.to_le_bytes());
             e.extend_from_slice(&aname.to_le_bytes());
@@ -1090,7 +1010,6 @@ mod hash_fact_tests {
         e
     }
 
-    /// AXML whose pool is `strings` and whose elements are `(ns, name, attrs)` in order.
     fn axml(strings: &[&str], utf8: bool, elements: &[(u32, u32, &[Attr])]) -> Vec<u8> {
         let mut body = string_pool(strings, utf8);
         for &(ns, name, attrs) in elements {
@@ -1104,8 +1023,6 @@ mod hash_fact_tests {
         out
     }
 
-    /// Pool used by most cases: 0 manifest, 1 package, 2 the package name, 3 an
-    /// Android namespace URI, 4 `application`.
     const POOL: &[&str] = &[
         "manifest",
         "package",
@@ -1130,7 +1047,6 @@ mod hash_fact_tests {
         h
     }
 
-    /// Stored (uncompressed) ZIP of `entries`.
     fn zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut cd = Vec::new();
@@ -1219,10 +1135,8 @@ mod hash_fact_tests {
     #[test]
     fn package_hash_reads_raw_or_typed_string_value() {
         let want = Some(Sha256::digest(PKG.as_bytes()));
-        // Raw value absent: the typed string reference carries the name.
         let typed: Attr = (NO, 1, NO, 0x03, 2);
         assert_eq!(package_hash(&axml(POOL, true, &[(NO, 0, &[typed])])), want);
-        // `package` after another attribute and with a following child element.
         let other: Attr = (3, 4, NO, 0x10, 7);
         assert_eq!(
             package_hash(&axml(
@@ -1237,19 +1151,12 @@ mod hash_fact_tests {
     #[test]
     fn package_hash_is_none_unless_root_manifest_has_a_valid_package() {
         let none = |doc: Vec<u8>| assert_eq!(package_hash(&doc), None);
-        // No package attribute.
         none(axml(POOL, true, &[(NO, 0, &[])]));
-        // Namespaced `android:package` is not the manifest package.
         none(axml(POOL, true, &[(NO, 0, &[(3, 1, 2, 0x03, 2)])]));
-        // Namespaced `<manifest>` tag.
         none(axml(POOL, true, &[(3, 0, &[PKG_ATTR])]));
-        // Root is not `<manifest>`; a later `<manifest>` does not count.
         none(axml(POOL, true, &[(NO, 4, &[]), (NO, 0, &[PKG_ATTR])]));
-        // Typed value that is not a string reference.
         none(axml(POOL, true, &[(NO, 0, &[(NO, 1, NO, 0x10, 2)])]));
-        // Value index past the pool.
         none(axml(POOL, true, &[(NO, 0, &[(NO, 1, 99, 0x03, 99)])]));
-        // Names Android rejects.
         for bad in [
             "",
             "demo",
