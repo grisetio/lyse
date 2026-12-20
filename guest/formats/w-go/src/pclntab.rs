@@ -1,17 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust Go `pclntab` reader (Go 1.2 through 1.20+).
-//!
-//! | Magic        | Go         | Layout |
-//! |--------------|------------|--------|
-//! | `0xfffffffb` | 1.2-1.15   | `nfunc`, functab of `(pc, funcoff)` pairs, `filetab` offset after it |
-//! | `0xfffffffa` | 1.16-1.17  | header offsets to funcname, cu, file, pc, and func tables |
-//! | `0xfffffff0` | 1.18-1.19  | as 1.16 plus `textStart`; functab holds `u32` offsets |
-//! | `0xfffffff1` | 1.20+      | as 1.18; `_func` gains `startLine` |
-//!
-//! Function and file names become canonical handles at their file offsets.
-//! Every table read is bounds-checked, and counts are capped.
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 
 use crate::out::JsonOut;
@@ -72,7 +60,6 @@ impl GoLayout {
     }
 }
 
-/// A raw byte span inside the table, kept for in-worker heuristics only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     pub off: usize,
@@ -146,7 +133,6 @@ impl R<'_> {
         usize::try_from(self.uptr(off)?).ok()
     }
 
-    /// NUL-terminated string at `off`, capped at [`MAX_NAME`].
     fn cstr(&self, off: usize) -> Option<Span> {
         let rest = self.b.get(off..)?;
         let len = rest.iter().take(MAX_NAME).position(|&c| c == 0)?;
@@ -154,7 +140,6 @@ impl R<'_> {
     }
 }
 
-/// Whether `b` starts with a plausible pclntab header.
 pub fn header_ok(b: &[u8]) -> bool {
     if b.len() < 16 {
         return false;
@@ -168,13 +153,11 @@ pub fn header_ok(b: &[u8]) -> bool {
         && matches!(b[7], 4 | 8)
 }
 
-/// Scan for a pclntab header (fallback when there is no section table).
 pub fn scan(file: &[u8]) -> Option<usize> {
     let mut i = 0;
     while i + 16 <= file.len() {
         let p = file[i..].windows(3).position(|w| w == [0xff, 0xff, 0xff])?;
         let at = i + p;
-        // The magic's 0xff bytes sit at 1..4 (little-endian) or 0..3 (big-endian).
         for start in [at.wrapping_sub(1), at] {
             if start < file.len()
                 && header_ok(&file[start..])
@@ -188,7 +171,6 @@ pub fn scan(file: &[u8]) -> Option<usize> {
     None
 }
 
-/// Parse a pclntab that starts at `b[0]`, located at `file_offset` in the file.
 pub fn parse(b: &[u8], file_offset: u64) -> Result<Pclntab, PclnError> {
     if b.len() < 16 {
         return Err(PclnError::Truncated);
@@ -335,14 +317,12 @@ fn parse_116(r: &R<'_>, t: &mut Pclntab) -> Result<(), PclnError> {
             continue;
         };
         let f = pcln + funcoff;
-        // `_func`: entry (uintptr in 1.16, u32 after), then nameoff and args.
         let head = if wide { p } else { 4 };
         let name = r
             .u32(f + head)
             .and_then(|off| r.cstr(funcname.checked_add(off as usize)?))
             .filter(|s| s.len > 0);
         let args = r.u32(f + head + 4).map_or(0, |v| v as i32);
-        // After nameoff, args, deferreturn, pcsp, pcfile, pcln, npcdata, cuOffset.
         let tail = f + head + 4 * 8;
         let (start_line, id_at) = if t.layout == GoLayout::Go120 {
             (r.u32(tail).map(|v| v as i32), tail + 4)
@@ -362,7 +342,6 @@ fn parse_116(r: &R<'_>, t: &mut Pclntab) -> Result<(), PclnError> {
             flag: r.b.get(id_at + 1).copied().unwrap_or(0),
         });
     }
-    // The file table is a run of NUL-terminated names ending at the pc table.
     let mut off = filetab;
     let end = if pctab > filetab { pctab } else { r.b.len() };
     while off < end && t.file_spans.len() < MAX_FILES {
@@ -417,8 +396,6 @@ impl Pclntab {
     }
 }
 
-/// Encode a pclntab (fixture builder for tests and the leak suite).
-/// `funcs`: `(entry, name)`; little-endian, 8-byte pointers.
 pub fn build(
     layout: GoLayout,
     text_start: u64,

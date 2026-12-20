@@ -1,31 +1,3 @@
-//! `lyse-bench corpus`: corpus conformance over the built fixtures of
-//! `tests/corpus/manifest.toml` (ARCHITECTURE.md 3.9, 8.1, 9.5 Steps 3 to 6).
-//!
-//! Gates, each run only when its fixtures and workers are present:
-//!
-//! - `manifest`: every `pinned` target present under `<corpus-dir>/bin/<id>`
-//!   matches its manifest `sha256` and `size`.
-//! - `slice-split`: the universal Mach-O splits into exactly the `x86_64` and
-//!   `arm64` slices, with the same slice IDs on a second scan.
-//! - `cap:<matrix_key>`: INV-CAP-1 `index` and `disasm` conformance. `w-native`
-//!   `SliceScan` and `AnalyzeT0T1` on every built target of the row give
-//!   functions, well-formed `fn_content_hash` values, and closed Token IR
-//!   listings, and Mach-O chained fixups (and PAC on arm64e) parse cleanly.
-//! - `boundary-recall:<isa>`: Step 3. DWARF `DW_TAG_subprogram` entry
-//!   addresses of each debug twin (from the `.dSYM` bundle on Mach-O) against
-//!   `w-native` T0+T1 `entry_va` on the stripped copy. Recall at least 0.95
-//!   per ISA; precision is reported.
-//! - `t0-timing`: Step 3. `AnalyzeT0T1` wall time on the Lua binaries, median
-//!   of three runs, under 2000 ms on every one.
-//! - `decomp-fast`: Step 5. `w-kuna` `DecompileT2` per-function latency on a
-//!   function sample of the Lua binary, closed Token IR output, p50 at most
-//!   100 ms (kill gate: p50 at least 1000 ms).
-//! - `decomp-deep`: Step 7. `w-ghidra` `DecompileT3` on a few functions of a
-//!   small target gives closed Token IR (needs headless Ghidra).
-//! - `mech-check`, `check-bytes`, `check-equiv`: Step 6 on the `verify`
-//!   fixtures. `const` claims over function entry bytes (true and mutated),
-//!   then `impl` claims from the known C sources (true and mutated).
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -87,24 +59,14 @@ listed as skipped. Exits 0 only when at least one gate ran and every gate that
 ran passed.
 ";
 
-/// Step 3 boundary-recall threshold per ISA.
 pub const RECALL_GATE: f64 = 0.95;
-/// Step 3 T0 budget on the corpus median binary, in ms.
 pub const T0_GATE_MS: f64 = 2000.0;
-/// Step 5 T2 p50 target, in ms.
 pub const T2_TARGET_MS: f64 = 100.0;
-/// Step 5 T2 kill gate, in ms.
 pub const T2_KILL_MS: f64 = 1000.0;
 
-/// Mach-O CPU types of the universal fixture's slices.
 const CPU_TYPE_X86_64: u32 = 0x0100_0007;
 const CPU_TYPE_ARM64: u32 = 0x0100_000c;
 
-// ---------------------------------------------------------------------------
-// Manifest
-// ---------------------------------------------------------------------------
-
-/// One `[[target]]` of the manifest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Target {
     pub id: String,
@@ -127,13 +89,11 @@ impl Target {
     }
 }
 
-/// The parts of `manifest.toml` the suites use.
 #[derive(Debug, Clone, Default)]
 pub struct Manifest {
     pub schema_version: u64,
     pub dir: Option<String>,
     pub leak_marker_seed: Option<String>,
-    /// `[[program]]` id to `source`.
     pub programs: BTreeMap<String, String>,
     pub targets: Vec<Target>,
 }
@@ -144,7 +104,6 @@ impl Manifest {
     }
 }
 
-/// A TOML value of the subset the manifest uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TomlValue {
     Str(String),
@@ -153,7 +112,6 @@ pub enum TomlValue {
     Array(Vec<String>),
 }
 
-/// Cut a `#` comment that is outside a string.
 fn strip_comment(line: &str) -> &str {
     let mut in_str = false;
     let mut esc = false;
@@ -175,7 +133,6 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
-/// Parse a basic TOML string starting at `s[0] == '"'`. Returns the string and the rest.
 fn parse_toml_str(s: &str) -> Option<(String, &str)> {
     let mut out = String::new();
     let mut chars = s.char_indices();
@@ -201,8 +158,6 @@ fn parse_toml_str(s: &str) -> Option<(String, &str)> {
     None
 }
 
-/// Parse the value side of `key = value` (strings, integers, booleans, and
-/// arrays of strings).
 pub fn parse_toml_value(v: &str) -> Option<TomlValue> {
     let v = v.trim();
     if v.starts_with('"') {
@@ -234,7 +189,6 @@ pub fn parse_toml_value(v: &str) -> Option<TomlValue> {
     v.replace('_', "").parse().ok().map(TomlValue::Int)
 }
 
-/// Parse the manifest. Unknown keys are ignored; malformed lines are errors.
 pub fn parse_manifest(text: &str) -> Result<Manifest> {
     let mut m = Manifest::default();
     let mut section = String::new();
@@ -247,7 +201,6 @@ pub fn parse_manifest(text: &str) -> Result<Manifest> {
         if line.is_empty() && pending.is_empty() {
             continue;
         }
-        // Multi-line arrays: accumulate until the brackets balance.
         if !pending.is_empty() {
             pending.push(' ');
             pending.push_str(line);
@@ -375,11 +328,6 @@ pub fn parse_manifest(text: &str) -> Result<Manifest> {
     Ok(m)
 }
 
-// ---------------------------------------------------------------------------
-// Minimal JSON reader (markers.json, shared with the leak suite)
-// ---------------------------------------------------------------------------
-
-/// A parsed JSON value. Numbers keep their source text.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
     Null,
@@ -534,7 +482,6 @@ impl JsonParser<'_> {
     }
 }
 
-/// Parse one JSON document.
 pub fn parse_json(text: &str) -> Option<Json> {
     let mut p = JsonParser {
         b: text.as_bytes(),
@@ -546,9 +493,6 @@ pub fn parse_json(text: &str) -> Option<Json> {
     (p.i == p.b.len()).then_some(v)
 }
 
-/// Fixture id to marker text from `markers.json`. Accepted shapes:
-/// `{"<id>": "<marker>"}`, `{"markers": {...}}`, `{"<id>": {"marker": ".."}}`,
-/// and `[{"id": "<id>", "marker": "<marker>"}]` (also under `"markers"`/`"targets"`).
 pub fn parse_markers(text: &str) -> Result<BTreeMap<String, String>> {
     let doc = parse_json(text).ok_or_else(|| err("markers.json: not valid JSON"))?;
     let root = doc
@@ -592,11 +536,6 @@ pub fn parse_markers(text: &str) -> Result<BTreeMap<String, String>> {
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
-// DWARF ground truth
-// ---------------------------------------------------------------------------
-
-/// Highest addresses linkers use as tombstones for discarded functions.
 fn is_tombstone(a: u64) -> bool {
     a == 0 || a >= 0xffff_ffff_ffff_fff0 || a == 0xffff_ffff
 }
@@ -608,9 +547,6 @@ fn parse_hex_prefix(s: &str) -> Option<u64> {
     u64::from_str_radix(&h[..end], 16).ok()
 }
 
-/// Address on a `DW_AT_low_pc` line of `llvm-dwarfdump` or Apple `dwarfdump`:
-/// `DW_AT_low_pc (0x0000000000401000)` or, for DWARF 5 `addrx` forms,
-/// `DW_AT_low_pc [DW_FORM_addrx] (indexed (00000000) address = 0x1130 ".text")`.
 fn low_pc_of(line: &str) -> Option<u64> {
     if let Some(i) = line.find("address = ") {
         return parse_hex_prefix(&line[i + "address = ".len()..]);
@@ -619,9 +555,6 @@ fn low_pc_of(line: &str) -> Option<u64> {
     parse_hex_prefix(&line[i + 1..])
 }
 
-/// Entry addresses of every concrete `DW_TAG_subprogram` in `dwarfdump
-/// --debug-info` output. Declarations, abstract instances (no `low_pc`), and
-/// linker tombstones are excluded.
 pub fn parse_dwarfdump_subprograms(text: &str) -> BTreeSet<u64> {
     let mut out = BTreeSet::new();
     let mut in_sub = false;
@@ -656,7 +589,6 @@ pub fn parse_dwarfdump_subprograms(text: &str) -> BTreeSet<u64> {
     out
 }
 
-/// Text-symbol addresses from `nm` output (`<addr> <type> <name>`, types `t`/`T`).
 pub fn parse_nm_text_symbols(text: &str) -> BTreeSet<u64> {
     let mut out = BTreeSet::new();
     for line in text.lines() {
@@ -676,8 +608,6 @@ pub fn parse_nm_text_symbols(text: &str) -> BTreeSet<u64> {
     out
 }
 
-/// DWARF files that hold the ground truth of `debug_bin`: the `.dSYM` bundle
-/// next to it when there is one, else the binary itself.
 fn dwarf_files(debug_bin: &Path) -> Vec<PathBuf> {
     let mut dsym = debug_bin.as_os_str().to_owned();
     dsym.push(".dSYM");
@@ -697,7 +627,6 @@ fn dwarf_files(debug_bin: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Ground-truth entry addresses and the tool that produced them.
 pub fn dwarf_truth(debug_bin: &Path) -> Result<(BTreeSet<u64>, String)> {
     let files = dwarf_files(debug_bin);
     let tools: Vec<PathBuf> = ["llvm-dwarfdump", "dwarfdump"]
@@ -757,7 +686,6 @@ pub fn dwarf_truth(debug_bin: &Path) -> Result<(BTreeSet<u64>, String)> {
     )))
 }
 
-/// Exact recall and precision of `recovered` against `truth`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Recall {
     pub truth: usize,
@@ -802,8 +730,6 @@ impl Recall {
     }
 }
 
-/// Truth restricted to executable segments of the analyzed slice, so data
-/// symbols and addresses outside the image do not count.
 pub fn truth_in_code(truth: &BTreeSet<u64>, facts: &T0T1Facts) -> BTreeSet<u64> {
     truth
         .iter()
@@ -816,10 +742,6 @@ pub fn truth_in_code(truth: &BTreeSet<u64>, facts: &T0T1Facts) -> BTreeSet<u64> 
         })
         .collect()
 }
-
-// ---------------------------------------------------------------------------
-// Gate results
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -875,7 +797,6 @@ impl GateResult {
     }
 }
 
-/// Step 3 recall gate for one ISA over its stripped/debug pairs.
 pub fn recall_gate(isa: &str, rows: &[(String, Recall)]) -> GateResult {
     let mut g = GateResult::new(format!("boundary-recall:{isa}"));
     let mut total = Recall::default();
@@ -924,7 +845,6 @@ pub fn recall_gate(isa: &str, rows: &[(String, Recall)]) -> GateResult {
     g
 }
 
-/// Nearest-rank percentile of an ascending slice.
 pub fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return f64::NAN;
@@ -943,7 +863,6 @@ pub fn median(v: &[f64]) -> f64 {
     }
 }
 
-/// Step 3 T0 gate: the median of runs of each binary under [`T0_GATE_MS`].
 pub fn t0_gate(rows: &[(String, Vec<f64>)]) -> GateResult {
     let mut g = GateResult::new("t0-timing");
     let mut worst = 0.0f64;
@@ -976,14 +895,11 @@ pub fn t0_gate(rows: &[(String, Vec<f64>)]) -> GateResult {
     g
 }
 
-/// Step 5 T2 gate over per-function latencies (ms) and output failures.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn t2_gate(lat_ms: &[f64], bad_outputs: usize, requested: usize) -> GateResult {
     t2_gate_for("decomp-fast", lat_ms, bad_outputs, requested, None)
 }
 
-/// Step 5 T2 gate for a named gate (e.g. `decomp-fast:<matrix_key>`) with
-/// optional warm-up / prepare latency recorded as `t2_prepare_ms`.
 pub fn t2_gate_for(
     name: impl Into<String>,
     lat_ms: &[f64],
@@ -1021,7 +937,6 @@ pub fn t2_gate_for(
             "p50 {p50:.1} ms above the {T2_TARGET_MS} ms target"
         ));
     }
-    // A decompiler may decline some functions; most must succeed with closed output.
     if bad_outputs * 10 > requested {
         g.fail(format!(
             "{bad_outputs}/{requested} functions gave an error or an invalid token stream"
@@ -1030,11 +945,6 @@ pub fn t2_gate_for(
     g
 }
 
-// ---------------------------------------------------------------------------
-// Worker plumbing
-// ---------------------------------------------------------------------------
-
-/// `w-native` output for one fixture.
 #[derive(Debug, Clone, Default)]
 pub struct NativeOut {
     pub scan_format: Option<TargetFormatIsa>,
@@ -1086,7 +996,6 @@ pub fn native(bin: &Path, sample: &Path) -> Result<NativeOut> {
     Ok(o)
 }
 
-/// A long-lived worker: one request at a time, each response timed.
 struct Session {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -1168,7 +1077,6 @@ impl Session {
     }
 }
 
-/// Every token of a stream passes the host-table checks (INV-RED-3).
 pub fn tokens_closed(tokens: &[Token]) -> std::result::Result<(), String> {
     if tokens.is_empty() {
         return Err("empty token stream".into());
@@ -1198,7 +1106,6 @@ fn expected_format(matrix_key: &str) -> Option<TargetFormatIsa> {
     })
 }
 
-/// File bytes at a virtual address of a thin slice.
 fn read_va(bytes: &[u8], facts: &T0T1Facts, va: u64, len: usize) -> Option<Vec<u8>> {
     let s = facts
         .segs
@@ -1208,8 +1115,6 @@ fn read_va(bytes: &[u8], facts: &T0T1Facts, va: u64, len: usize) -> Option<Vec<u
     bytes.get(off..off + len).map(<[u8]>::to_vec)
 }
 
-/// `imports_count` of the `LC_DYLD_CHAINED_FIXUPS` header of a thin 64-bit
-/// Mach-O, or `None` when the file has no chained fixups.
 pub fn macho_chained_imports(b: &[u8]) -> Option<u32> {
     const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
     let u32_at = |o: usize| {
@@ -1226,7 +1131,6 @@ pub fn macho_chained_imports(b: &[u8]) -> Option<u32> {
         let size = u32_at(off + 4)? as usize;
         if cmd == LC_DYLD_CHAINED_FIXUPS {
             let dataoff = u32_at(off + 8)? as usize;
-            // dyld_chained_fixups_header: version, starts, imports, symbols, imports_count.
             return u32_at(dataoff.checked_add(16)?);
         }
         if size < 8 {
@@ -1237,8 +1141,6 @@ pub fn macho_chained_imports(b: &[u8]) -> Option<u32> {
     None
 }
 
-/// INV-CAP-1 `index`/`disasm` checks of one target. `bytes` is the fixture
-/// file. Returns problems.
 pub fn check_capability(t: &Target, o: &NativeOut, bytes: &[u8]) -> Vec<String> {
     let mut p: Vec<String> = o.errors.clone();
     let want = expected_format(&t.matrix_key);
@@ -1323,11 +1225,6 @@ pub fn check_capability(t: &Target, o: &NativeOut, bytes: &[u8]) -> Vec<String> 
     p
 }
 
-// ---------------------------------------------------------------------------
-// Verify program sources
-// ---------------------------------------------------------------------------
-
-/// One top-level C function definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CFunc {
     pub name: String,
@@ -1337,7 +1234,6 @@ pub struct CFunc {
     pub reads_const: Option<String>,
 }
 
-/// Replace comments and preprocessor lines with spaces (offsets are kept).
 fn blank_comments(src: &str) -> String {
     let b = src.as_bytes();
     let mut out = b.to_vec();
@@ -1392,7 +1288,6 @@ fn blank_comments(src: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Top-level function definitions of a C file (no macros, no K&R).
 pub fn extract_c_functions(src: &str) -> Vec<CFunc> {
     let clean = blank_comments(src);
     let b = clean.as_bytes();
@@ -1404,7 +1299,6 @@ pub fn extract_c_functions(src: &str) -> Vec<CFunc> {
         match b[i] {
             b'{' if depth == 0 => {
                 let header = clean[stmt_start..i].trim();
-                // Matching close brace.
                 let mut d = 0usize;
                 let mut j = i;
                 while j < b.len() {
@@ -1444,7 +1338,6 @@ pub fn extract_c_functions(src: &str) -> Vec<CFunc> {
     out
 }
 
-/// `h` without `__attribute__((...))` specifiers.
 fn strip_attributes(h: &str) -> String {
     let mut out = String::new();
     let mut rest = h;
@@ -1524,7 +1417,6 @@ fn c_header(h: &str) -> Option<CFunc> {
             .split(',')
             .map(|p| {
                 let p = p.trim();
-                // Drop the parameter name.
                 let cut = p
                     .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                     .map_or(0, |k| k + 1);
@@ -1542,7 +1434,6 @@ fn c_header(h: &str) -> Option<CFunc> {
     })
 }
 
-/// Domain type and inclusive range of a C integer type.
 pub fn c_int_type(ty: &str) -> Option<(DomainParamType, i64, i64)> {
     let t: Vec<&str> = ty
         .split_whitespace()
@@ -1566,7 +1457,6 @@ pub fn c_int_type(ty: &str) -> Option<(DomainParamType, i64, i64)> {
     })
 }
 
-/// Input domain for every parameter, or `None` when a type is unsupported.
 pub fn input_domain(f: &CFunc) -> Option<Vec<InputParamDomain>> {
     c_int_type(&f.ret)?;
     f.params
@@ -1591,7 +1481,6 @@ pub fn input_domain(f: &CFunc) -> Option<Vec<InputParamDomain>> {
         .collect()
 }
 
-/// Mutate every `return E;` into `return (E) ^ 1;`: the result differs on every path.
 pub fn mutate_returns(text: &str) -> Option<String> {
     let b = text.as_bytes();
     let mut out = String::new();
@@ -1633,10 +1522,6 @@ pub fn mutate_returns(text: &str) -> Option<String> {
     out.push_str(&text[last..]);
     (n > 0).then_some(out)
 }
-
-// ---------------------------------------------------------------------------
-// Command
-// ---------------------------------------------------------------------------
 
 struct Opts {
     manifest: PathBuf,
@@ -1714,7 +1599,6 @@ pub fn cmd_corpus(args: &mut lexopt::Parser) -> Result<i32> {
     run(o)
 }
 
-/// Shared state of one run.
 struct Ctx {
     o: Opts,
     m: Manifest,
@@ -1762,7 +1646,6 @@ fn run(o: Opts) -> Result<i32> {
         .map_err(|e| err(format!("{}: {e}", o.manifest.display())))?;
     let m = parse_manifest(&text)?;
     let root = repo_root();
-    // `[corpus] dir` is `.../bin`; --corpus-dir names its parent.
     let corpus_dir = o.corpus_dir.clone().unwrap_or_else(|| {
         let d = root.join(m.dir.as_deref().unwrap_or("tests/corpus/bin"));
         d.parent().map(Path::to_path_buf).unwrap_or(d)
@@ -1808,7 +1691,6 @@ fn run(o: Opts) -> Result<i32> {
     gates.push(gate_t3(&mut cx)?);
     gates.extend(gates_verify(&mut cx)?);
 
-    // ---- report -----------------------------------------------------------
     let ran: Vec<&GateResult> = gates.iter().filter(|g| g.status != Status::Skip).collect();
     let pass = !ran.is_empty() && ran.iter().all(|g| g.status == Status::Pass);
     let w = gates.iter().map(|g| g.name.len()).max().unwrap_or(4).max(4);
@@ -1958,7 +1840,6 @@ fn gate_slice_split(cx: &mut Ctx) -> Result<GateResult> {
             g.fail(format!("slice {} has no functions", f.slice_id));
         }
     }
-    // Each slice is byte-identical to its thin twin when that is built.
     for twin in &t.slices {
         let p = cx.path(twin);
         if let Ok(b) = fs::read(&p) {
@@ -2220,7 +2101,6 @@ fn gates_t2(cx: &mut Ctx) -> Result<Vec<GateResult>> {
                     .arg("--facts")
                     .arg(&frame),
             )?;
-            // One untimed warm-up request fills the pool / store and is reported as t2_prepare_ms.
             if let Some(&va) = vas.first() {
                 let prep_start = Instant::now();
                 let _ = session.call(
@@ -2323,7 +2203,6 @@ fn kind_of(r: &WorkerResponse) -> &'static str {
     }
 }
 
-/// Up to `n` application functions spread evenly over the address range.
 pub fn sample_functions(fns: &[FnRecord], n: usize) -> Vec<u64> {
     let mut app: Vec<u64> = fns
         .iter()
@@ -2414,11 +2293,6 @@ fn gate_t3(cx: &mut Ctx) -> Result<GateResult> {
     Ok(g)
 }
 
-// ---------------------------------------------------------------------------
-// Step 6: mech-check, check-bytes, check-equiv
-// ---------------------------------------------------------------------------
-
-/// Entry-byte `const` claims (true and one-byte mutated) for up to `n` functions.
 fn const_claims(sf: &SliceFacts, n: usize) -> Vec<(u64, ConstClaimValue, ConstClaimValue)> {
     let mut out = Vec::new();
     for va in sample_functions(&sf.facts.fns, n) {
@@ -2515,7 +2389,6 @@ impl VerifyEnv {
     }
 }
 
-/// `verify-sources.json` (`{"functions": {"<name>": {"signature", "source"}}}`).
 pub fn parse_verify_sources(text: &str) -> Option<Vec<CFunc>> {
     let doc = parse_json(text)?;
     let Json::Obj(funcs) = doc.get("functions")? else {
@@ -2543,10 +2416,6 @@ pub fn parse_verify_sources(text: &str) -> Option<Vec<CFunc>> {
     Some(out)
 }
 
-/// Ground-truth sources of the verify program and where they came from:
-/// `<corpus-dir>/verify-sources.json`, then `--verify-src` (a JSON file or a
-/// directory), the manifest `[[program]]` source, and `<corpus-dir>/src/verify`.
-/// In a directory, `sources.json` wins over parsing `*.c`.
 fn verify_sources(cx: &Ctx) -> Option<(Vec<CFunc>, PathBuf)> {
     let corpus = cx.bin_dir.parent().unwrap_or(&cx.bin_dir).to_path_buf();
     let mut cands = vec![corpus.join("verify-sources.json")];
@@ -2599,9 +2468,6 @@ fn load_c_functions(dir: &Path) -> Vec<CFunc> {
         .collect()
 }
 
-/// Replace `extern const <ty> <sym>[<N>];` with a `static const` initializer populated
-/// directly from the target binary's `.rodata` bytes at `sym`'s virtual address so
-/// `w-verify` compiles a self-contained candidate object without unresolved externals.
 fn inline_const_table(src: &str, sym: &str, bin: &[u8], sf: &SliceFacts) -> String {
     let Some(va) = crate::eval::elf_symbol(bin, sym) else {
         return src.to_string();
@@ -2682,7 +2548,6 @@ fn gates_verify(cx: &mut Ctx) -> Result<Vec<GateResult>> {
             .map(|n| GateResult::skip(*n, "no verify fixture present"))
             .collect());
     }
-    // ---- mech-check (w-native) ----------------------------------------------
     let mut mech = GateResult::new("mech-check");
     let mut mech_n = 0usize;
     for t in &targets {
@@ -2752,7 +2617,6 @@ fn gates_verify(cx: &mut Ctx) -> Result<Vec<GateResult>> {
     );
     let mut out = vec![mech];
 
-    // ---- w-verify --------------------------------------------------------------
     let w_verify = match cx.o.w_verify.clone() {
         Some(p) if !p.is_file() => {
             let msg = format!("--w-verify path does not exist: {}", p.display());
@@ -2868,7 +2732,6 @@ fn gates_verify(cx: &mut Ctx) -> Result<Vec<GateResult>> {
                     stub_spec: Vec::new(),
                     input_domain: domain.clone(),
                 });
-                // bytes mode on impl: only the mutated source has a fixed answer.
                 if want == Verdict::Fail {
                     match env.check(&scratch, &sample, sf, va, CheckMode::Bytes, claim.clone()) {
                         Ok(Verdict::Fail) => nb += 1,
@@ -2922,10 +2785,6 @@ fn gates_verify(cx: &mut Ctx) -> Result<Vec<GateResult>> {
     }
     Ok(out)
 }
-
-// ---------------------------------------------------------------------------
-// JSON report
-// ---------------------------------------------------------------------------
 
 fn num(x: f64) -> String {
     if x.is_finite() {
@@ -3194,7 +3053,6 @@ size = 0
         assert_eq!(g.status, Status::Pass);
         let g = recall_gate("x86_64", &[("a".into(), rc(100, 94))]);
         assert_eq!(g.status, Status::Fail);
-        // Aggregated per ISA.
         let g = recall_gate(
             "aarch64",
             &[("a".into(), rc(100, 100)), ("b".into(), rc(100, 90))],
@@ -3391,13 +3249,11 @@ size = 0
         assert_eq!(check_capability(&t, &empty, &[]).len(), 2);
         let mut cf = t.clone();
         cf.purposes = vec!["chained-fixups".into()];
-        // No LC_DYLD_CHAINED_FIXUPS at all.
         assert!(
             check_capability(&cf, &ok, &[])
                 .iter()
                 .any(|p| p.contains("LC_DYLD_CHAINED_FIXUPS"))
         );
-        // Two imports declared, none resolved; zero imports declared is fine.
         let macho = |imports: u32| {
             let mut b = vec![0u8; 0x200];
             b[0..4].copy_from_slice(&0xfeed_facf_u32.to_le_bytes());
@@ -3534,7 +3390,6 @@ uint32_t none(void) { return 7; }
         assert_eq!(gates[1].get("status").and_then(Json::as_str), Some("fail"));
         assert_eq!(gates[2].get("status").and_then(Json::as_str), Some("skip"));
         assert_eq!(doc.get("pass"), Some(&Json::Bool(false)));
-        // p50 of no samples is NaN and must serialize as null.
         assert_eq!(
             gates[1].get("metrics").and_then(|m| m.get("p50_ms")),
             Some(&Json::Null)

@@ -1,17 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Objective-C runtime metadata from Mach-O sections.
-//!
-//! - `__objc_classlist` -> `class_t` -> `class_ro_t` (name, flags, instance
-//!   size, method, ivar, protocol, and property lists);
-//! - `__objc_methname` / `__objc_classname` / `__objc_methtype` strings;
-//! - `__objc_selrefs` and `__objc_classrefs` pointer tables;
-//! - `__objc_catlist`, `__objc_protolist`, `__objc_imageinfo`.
-//!
-//! Pointers go through [`Image::resolve_ptr`], which also handles the rebase
-//! forms of chained fixups. Every class, selector, and method name becomes a
-//! `sym@fo:` handle; method type encodings become `str@fo:` handles.
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 
 use crate::macho::Image;
@@ -20,7 +8,6 @@ use crate::out::JsonOut;
 pub const MAX_CLASSES: usize = 200_000;
 pub const MAX_METHODS_PER_LIST: u32 = 65_536;
 pub const MAX_NAME: usize = 4096;
-/// Method handles listed per class; counts stay exact.
 pub const MAX_LISTED_METHODS: usize = 1024;
 pub const MAX_LISTED_STRINGS: usize = 100_000;
 
@@ -46,7 +33,6 @@ pub struct Class {
     pub root: bool,
     pub swift: bool,
     pub instance_size: u32,
-    /// Index of the superclass in this list, when it is defined here.
     pub superclass: Option<usize>,
     pub superclass_external: bool,
     pub methods: Vec<Method>,
@@ -90,7 +76,6 @@ fn name_at(img: &Image<'_>, kind: HandleKind, raw: u64) -> Option<Handle> {
         .map(|s| handle(img, kind, s))
 }
 
-/// Read a pointer array section and resolve each entry.
 fn pointers(img: &Image<'_>, sect: &[u8]) -> Vec<Option<u64>> {
     let Some(s) = img.section(sect) else {
         return Vec::new();
@@ -106,7 +91,6 @@ fn pointers(img: &Image<'_>, sect: &[u8]) -> Vec<Option<u64>> {
 }
 
 fn count_list(img: &Image<'_>, raw: u64) -> u32 {
-    // method/ivar/property lists: entsize u32, count u32; protocol list: count uintptr.
     img.resolve_ptr(raw)
         .and_then(|va| img.u32_va(va + 4))
         .unwrap_or(0)
@@ -135,7 +119,6 @@ fn method_list(img: &Image<'_>, raw: u64, keep: usize) -> (Vec<Method>, u32, boo
     for i in 0..u64::from(count).min(keep as u64) {
         let m = list + 8 + i * entsize;
         let (name, types) = if relative {
-            // name: offset to a selector reference; types: offset to a C string.
             let name = img
                 .rel_va(m)
                 .and_then(|selref| img.ptr_va(selref))
@@ -159,7 +142,6 @@ fn method_list(img: &Image<'_>, raw: u64, keep: usize) -> (Vec<Method>, u32, boo
     (out, count, relative)
 }
 
-/// `class_ro_t` field offsets (64-bit and 32-bit).
 struct RoLayout {
     flags: u64,
     instance_size: u64,
@@ -209,7 +191,6 @@ fn class_at(img: &Image<'_>, va: u64) -> Option<Class> {
         .map_or((Vec::new(), 0, false), |raw| {
             method_list(img, raw, MAX_LISTED_METHODS)
         });
-    // Class methods live on the metaclass (`isa`).
     let class_method_count = img
         .ptr_va(va)
         .and_then(|raw| img.resolve_ptr(raw))
@@ -420,8 +401,6 @@ impl ObjcInfo {
     }
 }
 
-/// Build a Mach-O with one ObjC class (fixture for tests and the leak suite).
-/// `relative` selects the relative method-list format.
 pub fn fixture(class_name: &[u8], methods: &[&[u8]], types: &[u8], relative: bool) -> Vec<u8> {
     use crate::fixture::{Sect, macho64};
     const CLASSNAME: u64 = 0x1_0000_1000;
@@ -448,7 +427,6 @@ pub fn fixture(class_name: &[u8], methods: &[&[u8]], types: &[u8], relative: boo
     for v in &sel_vas {
         selrefs.extend_from_slice(&v.to_le_bytes());
     }
-    // __objc_const: class_ro_t at CONST, metaclass ro at CONST+0x48, method list at CONST+0x100.
     let mut cst = vec![0u8; 0x100];
     let ro = |flags: u32, name: u64, methods: u64| {
         let mut r = Vec::new();
@@ -485,8 +463,6 @@ pub fn fixture(class_name: &[u8], methods: &[&[u8]], types: &[u8], relative: boo
             cst.extend_from_slice(&0u64.to_le_bytes());
         }
     }
-    // __objc_data: class at DATA, metaclass at DATA+0x28. The class data
-    // pointer carries FAST_IS_SWIFT_STABLE to exercise the flag.
     let mut data = Vec::new();
     for v in [DATA + 0x28, 0, 0, 0, (CONST) | FAST_IS_SWIFT_STABLE] {
         data.extend_from_slice(&v.to_le_bytes());
@@ -576,7 +552,6 @@ mod tests {
             None,
         );
         assert!(analyze(&images(&m).unwrap()[0]).is_none());
-        // A classlist pointing nowhere.
         let m = macho64(
             &[Sect::new(
                 b"__DATA",

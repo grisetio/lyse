@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-jvm` CLI binary: analyzes `.class` and `.jar` files into closed
-//! handle-only summaries on stdout, with typed error codes only on stderr.
-
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;

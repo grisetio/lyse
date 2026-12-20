@@ -88,28 +88,24 @@ fn build_synthetic_dex(version: &[u8; 3], strings: &[&str]) -> Vec<u8> {
     buf[4..7].copy_from_slice(version);
     buf[7] = 0;
 
-    // string_ids at 0x70
     let string_ids_off = buf.len() as u32;
     let string_ids_size = strings.len() as u32;
     buf.resize(buf.len() + strings.len() * 4, 0);
 
-    // type_ids: point to strings[0] (class) and strings[1] (super)
     let type_ids_off = buf.len() as u32;
     let type_ids_size = strings.len().min(2) as u32;
     for i in 0..type_ids_size {
         buf.extend_from_slice(&i.to_le_bytes());
     }
 
-    // method_ids: 1 method on class 0 with name strings[2]
     let method_ids_off = buf.len() as u32;
     let method_ids_size = if strings.len() >= 3 { 1u32 } else { 0 };
     if method_ids_size == 1 {
-        buf.extend_from_slice(&0u16.to_le_bytes()); // class_idx
-        buf.extend_from_slice(&0u16.to_le_bytes()); // proto_idx
-        buf.extend_from_slice(&2u32.to_le_bytes()); // name_idx
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
     }
 
-    // class_defs: 1 class_def
     let class_defs_off = buf.len() as u32;
     let class_defs_size = if type_ids_size >= 1 { 1u32 } else { 0 };
     let class_def_pos = buf.len();
@@ -117,16 +113,15 @@ fn build_synthetic_dex(version: &[u8; 3], strings: &[&str]) -> Vec<u8> {
         buf.resize(buf.len() + 32, 0);
     }
 
-    // class_data_item
     let class_data_off = buf.len() as u32;
-    write_uleb128(&mut buf, 1); // static_fields
-    write_uleb128(&mut buf, 2); // instance_fields
-    write_uleb128(&mut buf, 3); // direct_methods
-    write_uleb128(&mut buf, 4); // virtual_methods
+    write_uleb128(&mut buf, 1);
+    write_uleb128(&mut buf, 2);
+    write_uleb128(&mut buf, 3);
+    write_uleb128(&mut buf, 4);
 
     if class_defs_size == 1 {
-        buf[class_def_pos..class_def_pos + 4].copy_from_slice(&0u32.to_le_bytes()); // class_idx
-        buf[class_def_pos + 4..class_def_pos + 8].copy_from_slice(&0x0001u32.to_le_bytes()); // PUBLIC
+        buf[class_def_pos..class_def_pos + 4].copy_from_slice(&0u32.to_le_bytes());
+        buf[class_def_pos + 4..class_def_pos + 8].copy_from_slice(&0x0001u32.to_le_bytes());
         let super_idx: u32 = if type_ids_size >= 2 { 1 } else { u32::MAX };
         buf[class_def_pos + 8..class_def_pos + 12].copy_from_slice(&super_idx.to_le_bytes());
         let src_idx: u32 = if strings.len() >= 4 { 3 } else { u32::MAX };
@@ -134,7 +129,6 @@ fn build_synthetic_dex(version: &[u8; 3], strings: &[&str]) -> Vec<u8> {
         buf[class_def_pos + 24..class_def_pos + 28].copy_from_slice(&class_data_off.to_le_bytes());
     }
 
-    // Write string data and patch string_ids table
     for (idx, s) in strings.iter().enumerate() {
         let data_off = buf.len() as u32;
         let id_pos = string_ids_off as usize + idx * 4;
@@ -193,10 +187,10 @@ fn build_string_pool_chunk(strings: &[&str], utf8: bool) -> Vec<u8> {
     chunk.extend_from_slice(&header_size.to_le_bytes());
     chunk.extend_from_slice(&chunk_size.to_le_bytes());
     chunk.extend_from_slice(&(strings.len() as u32).to_le_bytes());
-    chunk.extend_from_slice(&0u32.to_le_bytes()); // style_count
+    chunk.extend_from_slice(&0u32.to_le_bytes());
     chunk.extend_from_slice(&flags.to_le_bytes());
     chunk.extend_from_slice(&strings_start.to_le_bytes());
-    chunk.extend_from_slice(&0u32.to_le_bytes()); // styles_start
+    chunk.extend_from_slice(&0u32.to_le_bytes());
     for o in offsets {
         chunk.extend_from_slice(&o.to_le_bytes());
     }
@@ -207,38 +201,35 @@ fn build_string_pool_chunk(strings: &[&str], utf8: bool) -> Vec<u8> {
 fn build_synthetic_axml(strings: &[&str], utf8: bool) -> Vec<u8> {
     let sp = build_string_pool_chunk(strings, utf8);
 
-    // Resource map chunk
     let mut rmap = Vec::new();
     rmap.extend_from_slice(&RES_XML_RESOURCE_MAP_TYPE.to_le_bytes());
     rmap.extend_from_slice(&8u16.to_le_bytes());
     rmap.extend_from_slice(&12u32.to_le_bytes());
     rmap.extend_from_slice(&0x0101_0003u32.to_le_bytes());
 
-    // Start namespace chunk
     let mut ns = Vec::new();
     ns.extend_from_slice(&RES_XML_START_NAMESPACE_TYPE.to_le_bytes());
     ns.extend_from_slice(&16u16.to_le_bytes());
     ns.extend_from_slice(&24u32.to_le_bytes());
-    ns.extend_from_slice(&1u32.to_le_bytes()); // line
-    ns.extend_from_slice(&u32::MAX.to_le_bytes()); // comment
-    ns.extend_from_slice(&0u32.to_le_bytes()); // prefix
-    ns.extend_from_slice(&1u32.to_le_bytes()); // uri
+    ns.extend_from_slice(&1u32.to_le_bytes());
+    ns.extend_from_slice(&u32::MAX.to_le_bytes());
+    ns.extend_from_slice(&0u32.to_le_bytes());
+    ns.extend_from_slice(&1u32.to_le_bytes());
 
-    // Start element chunk
     let mut elem = Vec::new();
     elem.extend_from_slice(&RES_XML_START_ELEMENT_TYPE.to_le_bytes());
     elem.extend_from_slice(&16u16.to_le_bytes());
     elem.extend_from_slice(&36u32.to_le_bytes());
-    elem.extend_from_slice(&2u32.to_le_bytes()); // line
-    elem.extend_from_slice(&u32::MAX.to_le_bytes()); // comment
-    elem.extend_from_slice(&u32::MAX.to_le_bytes()); // ns
-    elem.extend_from_slice(&0u32.to_le_bytes()); // name idx
-    elem.extend_from_slice(&20u16.to_le_bytes()); // attr_start
-    elem.extend_from_slice(&20u16.to_le_bytes()); // attr_size
-    elem.extend_from_slice(&2u16.to_le_bytes()); // attr_count
-    elem.extend_from_slice(&0u16.to_le_bytes()); // id_idx
-    elem.extend_from_slice(&0u16.to_le_bytes()); // class_idx
-    elem.extend_from_slice(&0u16.to_le_bytes()); // style_idx
+    elem.extend_from_slice(&2u32.to_le_bytes());
+    elem.extend_from_slice(&u32::MAX.to_le_bytes());
+    elem.extend_from_slice(&u32::MAX.to_le_bytes());
+    elem.extend_from_slice(&0u32.to_le_bytes());
+    elem.extend_from_slice(&20u16.to_le_bytes());
+    elem.extend_from_slice(&20u16.to_le_bytes());
+    elem.extend_from_slice(&2u16.to_le_bytes());
+    elem.extend_from_slice(&0u16.to_le_bytes());
+    elem.extend_from_slice(&0u16.to_le_bytes());
+    elem.extend_from_slice(&0u16.to_le_bytes());
 
     let total = 8 + sp.len() + rmap.len() + ns.len() + elem.len();
     let mut out = Vec::with_capacity(total);
@@ -273,16 +264,16 @@ fn build_synthetic_arsc(pkg_name: &str, global_strs: &[&str], key_strs: &[&str])
     pkg.extend_from_slice(&RES_TABLE_PACKAGE_TYPE.to_le_bytes());
     pkg.extend_from_slice(&pkg_hdr_size.to_le_bytes());
     pkg.extend_from_slice(&pkg_size.to_le_bytes());
-    pkg.extend_from_slice(&0x7fu32.to_le_bytes()); // package_id
+    pkg.extend_from_slice(&0x7fu32.to_le_bytes());
     let mut name_utf16 = vec![0u8; 256];
     for (i, u) in pkg_name.encode_utf16().take(127).enumerate() {
         name_utf16[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
     }
     pkg.extend_from_slice(&name_utf16);
     pkg.extend_from_slice(&type_strings_off.to_le_bytes());
-    pkg.extend_from_slice(&0u32.to_le_bytes()); // lastPublicType
+    pkg.extend_from_slice(&0u32.to_le_bytes());
     pkg.extend_from_slice(&key_strings_off.to_le_bytes());
-    pkg.extend_from_slice(&0u32.to_le_bytes()); // lastPublicKey
+    pkg.extend_from_slice(&0u32.to_le_bytes());
     pkg.extend_from_slice(&type_sp);
     pkg.extend_from_slice(&key_sp);
     pkg.extend_from_slice(&tspec);
@@ -292,7 +283,7 @@ fn build_synthetic_arsc(pkg_name: &str, global_strs: &[&str], key_strs: &[&str])
     out.extend_from_slice(&RES_TABLE_TYPE.to_le_bytes());
     out.extend_from_slice(&12u16.to_le_bytes());
     out.extend_from_slice(&(total as u32).to_le_bytes());
-    out.extend_from_slice(&1u32.to_le_bytes()); // package_count
+    out.extend_from_slice(&1u32.to_le_bytes());
     out.extend_from_slice(&global_sp);
     out.extend_from_slice(&pkg);
     out
@@ -324,13 +315,12 @@ fn build_zip(specs: &[ZipSpec<'_>], sig_pairs: &[(u32, &[u8])]) -> Vec<u8> {
         let lfh_name = spec.lfh_name.unwrap_or(spec.name);
         let flags: u16 = if spec.spoof_encrypted { 1 } else { 0 };
 
-        // LFH
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes());
         out.extend_from_slice(&flags.to_le_bytes());
         out.extend_from_slice(&lfh_method.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // time/date
-        out.extend_from_slice(&0u32.to_le_bytes()); // crc
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&(comp_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&(spec.payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&(lfh_name.len() as u16).to_le_bytes());
@@ -338,7 +328,6 @@ fn build_zip(specs: &[ZipSpec<'_>], sig_pairs: &[(u32, &[u8])]) -> Vec<u8> {
         out.extend_from_slice(lfh_name);
         out.extend_from_slice(&comp_bytes);
 
-        // CDH
         cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
         cd.extend_from_slice(&20u16.to_le_bytes());
         cd.extend_from_slice(&20u16.to_le_bytes());
@@ -358,7 +347,6 @@ fn build_zip(specs: &[ZipSpec<'_>], sig_pairs: &[(u32, &[u8])]) -> Vec<u8> {
         cd.extend_from_slice(spec.name);
     }
 
-    // Optional APK Signing Block 42 immediately before CD
     if !sig_pairs.is_empty() {
         let mut pairs_buf = Vec::new();
         for &(id, val) in sig_pairs {
@@ -378,7 +366,6 @@ fn build_zip(specs: &[ZipSpec<'_>], sig_pairs: &[(u32, &[u8])]) -> Vec<u8> {
     let cd_size = cd.len() as u32;
     out.extend_from_slice(&cd);
 
-    // EOCD
     out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -494,8 +481,6 @@ fn badpack_malformed_zip_flags_tampering_and_recovers_dex() {
             "Hidden.java",
         ],
     );
-    // BadPack tampering: CDH says stored (0), LFH lies and says deflate (8),
-    // LFH filename differs, and encrypted GP flag bit is spoofed!
     let apk = build_zip(
         &[ZipSpec {
             name: b"classes.dex",
@@ -512,7 +497,6 @@ fn badpack_malformed_zip_flags_tampering_and_recovers_dex() {
     assert_ne!(report.badpack_flags & badpack::COMPRESSION_MISMATCH, 0);
     assert_ne!(report.badpack_flags & badpack::NAME_MISMATCH, 0);
     assert_ne!(report.badpack_flags & badpack::ENCRYPTED_BIT_SPOOFED, 0);
-    // Still recovered the embedded DEX via CDH-trusting BadPack extraction!
     assert_eq!(report.dex_files.len(), 1);
     assert_eq!(report.dex_files[0].classes.len(), 1);
 }
@@ -597,7 +581,6 @@ fn decompiler_adapters_return_unsupported_when_absent_and_translate_when_present
     assert!(toks.iter().any(|t| matches!(t, Token::SafeToken(_))));
     assert_zero_leaks("jadx token debug", format!("{toks:?}").as_bytes());
 
-    // Timeout test
     let slow_ddc = dir.path().join("ddc_slow");
     std::fs::write(&slow_ddc, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
     let mut perms = std::fs::metadata(&slow_ddc).unwrap().permissions();
@@ -679,7 +662,6 @@ fn inv_red_7_unique_marker_leak_test_apk_dex_axml_arsc() {
         &[(0x7109_871a, sig_payload.as_bytes())],
     );
 
-    // 1. Library report & debug formatting
     let report = analyze_bytes(&apk, &DexLimits::default()).unwrap();
     let DexWorkerReport::Apk(ref apk_rep) = report else {
         panic!("expected APK report");
@@ -695,7 +677,6 @@ fn inv_red_7_unique_marker_leak_test_apk_dex_axml_arsc() {
     assert_zero_leaks("closed report", closed_text.as_bytes());
     assert_zero_leaks("debug report", format!("{report:?}").as_bytes());
 
-    // 2. Token IR translation on hostile source
     let toks = translate_source_to_tokens(
         &format!("/* {m} */ class {m}_A {{ String s = \"{m}\"; }}"),
         1024,
@@ -703,7 +684,6 @@ fn inv_red_7_unique_marker_leak_test_apk_dex_axml_arsc() {
     assert!(!toks.is_empty());
     assert_zero_leaks("token stream", format!("{toks:?}").as_bytes());
 
-    // Verify expected Handle equality sanity
     let expected_str = Handle::from_raw_bytes(HandleKind::Str, HandleLoc::FileOff(0), b"probe");
     assert!(is_valid_handle_str(&expected_str.to_string()));
 }

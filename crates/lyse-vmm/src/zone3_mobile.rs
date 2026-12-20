@@ -1,22 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Mobile Zone 3 dynamic tracing backends (`docs/ARCHITECTURE.md` §5.4, §5.7, INV-3-1).
-//!
-//! | Target | Backends |
-//! |---|---|
-//! | iOS IPA / Mach-O (`aarch64`) | [`VphoneZone3`] (Apple Silicon VM via `vphone-cli` + `vphoned` + APFS snapshot revert + `pf` isolation), [`IosDeviceZone3`] (operator-provisioned physical device over `iproxy`) |
-//! | Android APK / ELF | [`AndroidEmulatorZone3`] (`Cuttlefish` or `Avd` with `-no-snapshot-save` and DNS pinned to `127.0.0.1`), [`AndroidDeviceZone3`] (operator-provisioned physical device over `adb`) |
-//!
-//! **Security invariants:**
-//! - **INV-3-1:** Every backend mints [`Zone3Evidence::new()`] (`evidence_zone = 3`,
-//!   `max_tier = Evidenced` only).
-//! - **INV-RED-5:** Closed errors only; backend tool stdout/stderr/paths are never returned.
-//! - **No DRM circumvention:** [`IosDeviceZone3`] is strictly an operator-provisioned
-//!   `lldb-dap` port-forwarding adapter over `iproxy` for unencrypted or developer-signed
-//!   iOS apps. It never implements FairPlay decryption or DRM stripping.
-//! - **No shell execution:** Every tool is invoked directly via [`Command::new`] with
-//!   strictly allow-listed identifiers and closed stdio.
-
 use core::fmt;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -42,26 +25,14 @@ use crate::zone3::{
     verify_pf_anchor_post_launch, verify_pf_anchor_pre_launch,
 };
 
-/// Default timeout for a `vphoned` JSON-RPC request over Unix socket.
 pub const DEFAULT_VPHONED_RPC_TIMEOUT: Duration = Duration::from_secs(5);
-/// Default deadline waiting for `vphoned` Unix socket to accept connections after VM start.
 pub const DEFAULT_VPHONED_READY_TIMEOUT: Duration = Duration::from_secs(15);
-/// Default deadline waiting for an Android app process PID after `am start -D`.
 pub const DEFAULT_ANDROID_PIDOF_TIMEOUT: Duration = Duration::from_secs(15);
-/// Deadline for connecting to a forwarded JDWP socket and completing JDWP resume.
 const JDWP_TIMEOUT: Duration = Duration::from_secs(5);
-/// Maximum response bytes read from `vphoned` JSON-RPC before failing closed.
 const MAX_VPHONED_RPC_RESPONSE_BYTES: u64 = 64 * 1024;
-/// Maximum allowed size of a macOS Seatbelt profile file (64 KiB).
 const MAX_SEATBELT_PROFILE_BYTES: u64 = 64 * 1024;
-/// Default macOS Seatbelt launcher binary.
 const DEFAULT_SANDBOX_EXEC_BINARY: &str = "/usr/bin/sandbox-exec";
 
-// ===========================================================================
-// Strict identifier validation (command injection / argument smuggling guards)
-// ===========================================================================
-
-/// Validate an APFS snapshot name (`[A-Za-z0-9._:-]`, 1..=128, no leading `-`, no `..`).
 pub fn valid_apfs_snapshot(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
@@ -71,7 +42,6 @@ pub fn valid_apfs_snapshot(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
-/// Validate an iOS device UDID (`[0-9A-Fa-f-]`, len 24..=45, no leading/trailing `-`).
 pub fn valid_ios_udid(s: &str) -> bool {
     (24..=45).contains(&s.len())
         && !s.starts_with('-')
@@ -80,7 +50,6 @@ pub fn valid_ios_udid(s: &str) -> bool {
         && s.bytes().any(|b| b.is_ascii_hexdigit())
 }
 
-/// Validate an Android AVD name (`[A-Za-z0-9._-]`, 1..=64, no leading `-`, no `..`).
 pub fn valid_avd_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -90,12 +59,10 @@ pub fn valid_avd_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Validate an Android emulator snapshot name (`[A-Za-z0-9._-]`, 1..=64, no leading `-`, no `..`).
 pub fn valid_snapshot_name(s: &str) -> bool {
     valid_avd_name(s)
 }
 
-/// Validate an `adb` device serial (`[A-Za-z0-9._:-]`, 1..=64, no leading `-`, no `..`).
 pub fn valid_adb_serial(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && !s.starts_with('-')
@@ -104,7 +71,6 @@ pub fn valid_adb_serial(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
-/// Validate an Android package name (`[A-Za-z][A-Za-z0-9_.]*`, 1..=128, no `..`, no trailing `.`).
 pub fn valid_android_package_name(s: &str) -> bool {
     let bytes = s.as_bytes();
     (1..=128).contains(&bytes.len())
@@ -116,7 +82,6 @@ pub fn valid_android_package_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
 }
 
-/// Validate a Linux network namespace name (`[A-Za-z0-9._-]`, 1..=64, no leading `-` or `.`, no `..`).
 pub fn valid_netns_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -127,11 +92,6 @@ pub fn valid_netns_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Validate an installed iOS guest Mach-O executable path returned by `vphone-cli install`
-/// or `deploy_binary --install`.
-///
-/// Requires an absolute path of length `2..=512`, not ending with `'/'`, with no `'\0'`,
-/// whitespace, control characters, quotes/backslashes, or `".."` path segments.
 pub fn valid_ios_guest_executable_path(s: &str) -> bool {
     (2..=512).contains(&s.len())
         && s.starts_with('/')
@@ -142,14 +102,11 @@ pub fn valid_ios_guest_executable_path(s: &str) -> bool {
         && !s.split('/').any(|seg| seg == "..")
 }
 
-/// Parse and validate the first non-empty trimmed stdout line as an installed iOS guest executable path.
 fn parse_installed_ios_executable(stdout: &str) -> Option<String> {
     let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
     valid_ios_guest_executable_path(line).then(|| line.to_string())
 }
 
-/// Release an Android process waiting for a JDWP debugger (`am start -D`) by completing
-/// the JDWP handshake, sending `VirtualMachine.Resume`, and sending `VirtualMachine.Dispose`.
 pub fn jdwp_resume_stream<S: Read + Write>(stream: &mut S) -> io::Result<()> {
     const HANDSHAKE: &[u8; 14] = b"JDWP-Handshake";
     const CMD_VM_RESUME: [u8; 11] = [0, 0, 0, 11, 0, 0, 0, 1, 0x00, 1, 9];
@@ -172,8 +129,6 @@ pub fn jdwp_resume_stream<S: Read + Write>(stream: &mut S) -> io::Result<()> {
         stream.write_all(&cmd)?;
         stream.flush()?;
         let mut matched = false;
-        // S31: Skip VM-initiated command/event packets (flags == 0x00, e.g. VMStart or
-        // DDM chunks) in a bounded loop until the matching reply packet arrives.
         for _ in 0..=MAX_JDWP_SKIP_PACKETS {
             let mut hdr = [0u8; 11];
             stream.read_exact(&mut hdr)?;
@@ -214,10 +169,6 @@ pub fn jdwp_resume_stream<S: Read + Write>(stream: &mut S) -> io::Result<()> {
     Ok(())
 }
 
-/// Parse an Android AVD console port from an `adb` serial (`"emulator-<N>"`).
-///
-/// Requires `N` to be an even port in `5554..=5682` (the standard Android AVD console
-/// port range; ADB uses `N + 1`).
 pub fn parse_avd_console_port(serial: &str) -> Option<u16> {
     let num_str = serial.strip_prefix("emulator-")?;
     if num_str.len() != 4 || !num_str.bytes().all(|b| b.is_ascii_digit()) {
@@ -227,7 +178,6 @@ pub fn parse_avd_console_port(serial: &str) -> Option<u16> {
     ((5554..=5682).contains(&port) && port.is_multiple_of(2)).then_some(port)
 }
 
-/// Parse `adb shell pm list packages` output into a set of package names.
 pub fn parse_pm_list_packages(stdout: &str) -> BTreeSet<String> {
     let mut pkgs = BTreeSet::new();
     for raw in stdout.lines() {
@@ -241,11 +191,6 @@ pub fn parse_pm_list_packages(stdout: &str) -> BTreeSet<String> {
     pkgs
 }
 
-/// Parse and strictly validate the main activity component printed by
-/// `adb shell cmd package resolve-activity --brief <pkg>`.
-///
-/// Takes the last non-empty line and requires `<pkg>/<activity>` using only
-/// `[A-Za-z0-9_./$]` (no leading `-`, no `..`, len <= 256).
 pub fn parse_resolved_activity(stdout: &str, pkg: &str) -> Option<String> {
     let line = stdout.lines().map(str::trim).rfind(|l| !l.is_empty())?;
     let prefix = format!("{pkg}/");
@@ -260,7 +205,6 @@ pub fn parse_resolved_activity(stdout: &str, pkg: &str) -> Option<String> {
     valid.then(|| line.to_string())
 }
 
-/// Parse a non-zero PID from `adb shell pidof -s <pkg>`.
 fn parse_pidof_output(stdout: &str) -> Option<u32> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
@@ -276,9 +220,6 @@ enum SeatbeltSexp {
     List(Vec<SeatbeltSexp>),
 }
 
-/// Parse a Seatbelt Scheme-like profile into top-level S-expressions, stripping
-/// `;...` line comments outside double-quoted strings. Fails closed on syntax errors,
-/// unbalanced parentheses, or excessive nesting.
 fn parse_seatbelt_sexps(profile: &str) -> Option<Vec<SeatbeltSexp>> {
     const MAX_DEPTH: usize = 32;
     let bytes = profile.as_bytes();
@@ -343,7 +284,6 @@ fn parse_seatbelt_sexps(profile: &str) -> Option<Vec<SeatbeltSexp>> {
             stack.last_mut()?.push(SeatbeltSexp::Str(s));
             continue;
         }
-        // Atom token
         let start = i;
         while i < bytes.len()
             && !bytes[i].is_ascii_whitespace()
@@ -401,17 +341,6 @@ fn seatbelt_nested_has_forbidden_form(sexp: &SeatbeltSexp) -> bool {
     items[1..].iter().any(seatbelt_nested_has_forbidden_form)
 }
 
-/// Pure validator verifying a macOS Seatbelt profile blocks all outbound network egress.
-///
-/// Strips `;...` line comments, parses S-expressions, and requires:
-/// - Every top-level form is an S-expression list starting with `version`, `deny`,
-///   `allow`, or `debug` (rejecting `define`, `define-macro`, `import`, `load`, `let`,
-///   `lambda`, or any other Scheme form).
-/// - An unconditional top-level `(deny default)`, `(deny network*)`, or `(deny network-outbound)`.
-/// - Zero `(allow ...)` rules whose operation is `default`, `*`, `network`, `network*`, or
-///   `network-outbound` (even with `(local ...)` filters, so SLIRP cannot hit host loopback
-///   `10.0.2.2` or host ADB port `5037`). Only `(allow network-bind ...)` and
-///   `(allow network-inbound ...)` are permitted for network.
 pub fn seatbelt_profile_denies_remote_egress(profile: &str) -> bool {
     let Some(forms) = parse_seatbelt_sexps(profile) else {
         return false;
@@ -479,8 +408,6 @@ pub fn seatbelt_profile_denies_remote_egress(profile: &str) -> bool {
     has_egress_deny
 }
 
-/// Returns `true` ONLY when `ip -o link show` lists at least one loopback interface (`lo`)
-/// and ZERO non-loopback interfaces.
 pub fn linux_netns_links_loopback_only(link_stdout: &str) -> bool {
     let mut saw_lo = false;
     for raw in link_stdout.lines() {
@@ -502,9 +429,6 @@ pub fn linux_netns_links_loopback_only(link_stdout: &str) -> bool {
     saw_lo
 }
 
-/// Returns `true` ONLY when every non-empty route line from `ip -o route show` /
-/// `ip -6 -o route show` is strictly loopback (`dev lo`) — zero `default` routes,
-/// zero `via` gateway routes, and zero non-loopback interfaces.
 pub fn linux_netns_routes_isolated(route_stdout: &str) -> bool {
     for raw in route_stdout.lines() {
         let line = raw.trim();
@@ -546,9 +470,6 @@ fn find_ip_binary(explicit: Option<&Path>) -> Option<PathBuf> {
         .or_else(|| find_executable_tool(Some(Path::new("/sbin/ip")), "ip"))
 }
 
-/// Verify that Linux network namespace `netns` exists, has ONLY the loopback interface
-/// (`ip -o link show`), and has strictly loopback-only IPv4 and IPv6 routing tables
-/// (`ip -o route show` and `ip -6 -o route show`).
 pub(crate) fn verify_linux_netns_isolated(ip_bin: &Path, netns: &str) -> bool {
     if !valid_netns_name(netns) {
         return false;
@@ -582,12 +503,10 @@ pub(crate) fn verify_linux_netns_isolated(ip_bin: &Path, netns: &str) -> bool {
     true
 }
 
-/// Reject relative paths, quotes/backslashes/control chars, and `..` traversal components.
 fn validate_safe_config_path(p: &Path) -> bool {
     validate_config_path(p) && !p.components().any(|c| matches!(c, Component::ParentDir))
 }
 
-/// Locate an executable tool binary (file exists and has at least one execute bit set).
 fn find_executable_tool(explicit: Option<&Path>, name: &str) -> Option<PathBuf> {
     let p = find_tool(explicit, name)?;
     let meta = fs::metadata(&p).ok()?;
@@ -606,32 +525,16 @@ fn loopback_tcp(port: u16) -> DapEndpoint {
     DapEndpoint::Tcp(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)))
 }
 
-// ===========================================================================
-// VphoneZone3 (Apple Silicon iOS VM via vphone-cli + vphoned + APFS revert)
-// ===========================================================================
-
-/// Configuration for [`VphoneZone3`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VphoneConfig {
-    /// Explicit path to `vphone-cli` (falls back to `PATH`).
     pub binary: Option<PathBuf>,
-    /// Absolute path to the provisioned VM bundle directory.
     pub vm_dir: PathBuf,
-    /// Optional absolute path to the `vphoned` Unix socket. When configured, `launch()`
-    /// waits with a bounded deadline for the socket to accept connections and fails closed
-    /// on timeout instead of skipping.
     pub vphoned_sock: Option<PathBuf>,
-    /// Clean APFS snapshot name reverted after every run.
     pub apfs_snapshot: String,
-    /// Address where the guest `lldb-dap` is reachable.
     pub dap_addr: SocketAddr,
-    /// Required macOS `pf` anchor name verified pre- and post-launch (same rules as [`LumeConfig`]).
     pub pf_anchor: Option<String>,
-    /// Per-run staging directory root.
     pub run_root: PathBuf,
-    /// Timeout for bounded `vphoned` JSON-RPC calls.
     pub rpc_timeout: Duration,
-    /// Bounded deadline waiting for `vphoned_sock` to become connectable after VM start.
     pub vphoned_ready_timeout: Duration,
 }
 
@@ -717,10 +620,6 @@ fn send_vphoned_install_rpc_on_stream(
     }
 }
 
-/// Send a bounded newline-delimited JSON-RPC 2.0 `app.install` request to `vphoned`.
-///
-/// Fails closed on I/O error, oversized/non-UTF-8 reply, or JSON-RPC error without
-/// leaking response content (INV-RED-5).
 pub fn send_vphoned_install_rpc(
     sock: &Path,
     sample_path: &Path,
@@ -751,7 +650,6 @@ fn wait_for_vphoned_socket(
 #[cfg(test)]
 type PfCheckHook = Arc<dyn Fn(&str, SocketAddr) -> bool + Send + Sync>;
 
-/// Apple Silicon iOS VM Zone 3 backend (`vphone-cli` + `vphoned` + APFS snapshot revert).
 #[derive(Clone)]
 pub struct VphoneZone3 {
     cfg: VphoneConfig,
@@ -836,7 +734,6 @@ impl VphoneZone3 {
         verify_pf_anchor_post_launch(anchor, self.cfg.dap_addr)
     }
 
-    /// Build the `vphone-cli start` command with closed stdio and no shell.
     pub fn start_command(&self, bin: &Path) -> Command {
         let mut cmd = Command::new(bin);
         cmd.arg("start")
@@ -850,7 +747,6 @@ impl VphoneZone3 {
         cmd
     }
 
-    /// Build `vphone-cli install --vm <vm_dir> --ipa <staged_ipa>` with closed stdin/stderr.
     pub fn install_command(&self, bin: &Path, staged_ipa: &Path) -> Command {
         let mut cmd = Command::new(bin);
         cmd.arg("install")
@@ -864,7 +760,6 @@ impl VphoneZone3 {
         cmd
     }
 
-    /// Revert steps for a Vphone run: stop VM, then revert the APFS snapshot.
     pub fn revert_steps(&self, bin: &Path) -> Vec<RevertStep> {
         vec![
             RevertStep::Command {
@@ -902,7 +797,6 @@ impl Zone3Backend for VphoneZone3 {
     }
 
     fn max_concurrency(&self) -> usize {
-        // Fixed `dap_addr` and single APFS VM bundle cannot be shared concurrently.
         1
     }
 
@@ -960,9 +854,6 @@ impl Zone3Backend for VphoneZone3 {
         vm = vm.with_child(child);
         vm.prepend_revert(self.revert_steps(&proof.tool));
 
-        // S19: When `vphoned_sock` is configured, wait with a bounded deadline for the
-        // VM's `vphoned` daemon to accept connections before installing, failing closed
-        // on timeout instead of skipping.
         if let Some(sock_path) = self.cfg.vphoned_sock.as_deref() {
             let _stream =
                 match wait_for_vphoned_socket(sock_path, self.cfg.vphoned_ready_timeout, &mut vm) {
@@ -974,8 +865,6 @@ impl Zone3Backend for VphoneZone3 {
                 };
         }
 
-        // S25 & S32: Single authoritative install step: install the full `.ipa` bundle and
-        // parse the installed guest Mach-O executable path from stdout.
         let install_out =
             match run_tool_stdout(self.install_command(&proof.tool, &staged), TOOL_TIMEOUT) {
                 Ok(Some(out)) => out,
@@ -994,8 +883,6 @@ impl Zone3Backend for VphoneZone3 {
         };
         vm.set_guest_program(guest_program);
 
-        // Re-verify post-launch `pf` isolation before returning the handle; kill VM
-        // and run every revert step immediately if isolation fails.
         if !self.check_pf_post(anchor) {
             let _ = vm.revert();
             return Err(Zone3Refusal::NetworkNotIsolated.into());
@@ -1017,30 +904,14 @@ impl Zone3Backend for VphoneZone3 {
     }
 }
 
-// ===========================================================================
-// IosDeviceZone3 (Operator-provisioned physical iOS device via iproxy)
-// ===========================================================================
-
-/// Configuration for [`IosDeviceZone3`].
-///
-/// Strictly an operator-provisioned `lldb-dap` port-forwarding adapter over `iproxy`
-/// for unencrypted or developer-signed iOS apps. No FairPlay decryption or DRM stripping
-/// is supported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IosDeviceConfig {
-    /// Explicit path to `iproxy` (falls back to `PATH`).
     pub iproxy_binary: Option<PathBuf>,
-    /// Required absolute path to operator-provisioned iOS sample deployment tool.
     pub deploy_binary: Option<PathBuf>,
-    /// Strictly validated iOS device UDID (`[0-9A-Fa-f-]`, len 24..=45).
     pub udid: String,
-    /// Local loopback TCP port forwarded by `iproxy` (`> 0`).
     pub local_dap_port: u16,
-    /// Remote device TCP port where `lldb-dap` listens (`> 0`).
     pub remote_dap_port: u16,
-    /// Explicit operator opt-in (must be `true` because a physical device is not ephemeral).
     pub operator_opt_in: bool,
-    /// Per-run staging directory root.
     pub run_root: PathBuf,
 }
 
@@ -1078,7 +949,6 @@ impl IosDeviceConfig {
     }
 }
 
-/// Physical iOS device Zone 3 backend (`iproxy` TCP forward to `lldb-dap`).
 #[derive(Debug, Clone)]
 pub struct IosDeviceZone3 {
     cfg: IosDeviceConfig,
@@ -1093,7 +963,6 @@ impl IosDeviceZone3 {
         &self.cfg
     }
 
-    /// Build `iproxy <local_dap_port>:<remote_dap_port> --udid <udid>` with closed stdio.
     pub fn iproxy_command(&self, bin: &Path) -> Command {
         let mut cmd = Command::new(bin);
         cmd.arg(format!(
@@ -1108,7 +977,6 @@ impl IosDeviceZone3 {
         cmd
     }
 
-    /// Build `<deploy_binary> --udid <udid> --install <staged_ipa> --run-id <run_id>`.
     pub fn deploy_install_command(
         &self,
         deploy_bin: &Path,
@@ -1128,7 +996,6 @@ impl IosDeviceZone3 {
         cmd
     }
 
-    /// Revert step uninstalling the per-run `.app` bundle from the physical iOS device.
     pub fn deploy_uninstall_revert_step(&self, deploy_bin: &Path, run_id: &str) -> RevertStep {
         RevertStep::Command {
             program: deploy_bin.to_path_buf(),
@@ -1206,13 +1073,10 @@ impl Zone3Backend for IosDeviceZone3 {
         let staged = run_dir.join("target.ipa");
         stage_sample(spec, &staged, 0o444)?;
 
-        // S27: Register `--uninstall-run <run_id>` BEFORE calling `--install` so a
-        // timeout or error mid-install still runs cleanup on drop.
         vm.prepend_revert(vec![
             self.deploy_uninstall_revert_step(&deploy_bin, &spec.run_id),
         ]);
 
-        // S25: Install the full `.ipa` bundle and capture the installed guest Mach-O executable path.
         let install_out = match run_tool_stdout(
             self.deploy_install_command(&deploy_bin, &staged, &spec.run_id),
             TOOL_TIMEOUT,
@@ -1239,14 +1103,8 @@ impl Zone3Backend for IosDeviceZone3 {
     }
 }
 
-// ===========================================================================
-// AndroidEmulatorZone3 (Cuttlefish or AVD)
-// ===========================================================================
-
-/// Underlying Android emulator runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AndroidEmuEngine {
-    /// Android Cuttlefish (`cvd start --daemon --resume=false ...` / `cvd stop ...`).
     Cuttlefish {
         cvd_binary: Option<PathBuf>,
         adb_binary: Option<PathBuf>,
@@ -1255,7 +1113,6 @@ pub enum AndroidEmuEngine {
         adb_serial: String,
         dap_port: u16,
     },
-    /// Android SDK AVD emulator (`emulator -avd ... -no-snapshot-save -read-only -dns-server 127.0.0.1`).
     Avd {
         emulator_binary: Option<PathBuf>,
         adb_binary: Option<PathBuf>,
@@ -1266,24 +1123,16 @@ pub enum AndroidEmuEngine {
     },
 }
 
-/// Configuration for [`AndroidEmulatorZone3`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AndroidEmulatorConfig {
     pub engine: AndroidEmuEngine,
     pub arch: GuestArch,
-    /// Required on macOS: absolute path to a validated Seatbelt profile denying outbound
-    /// network egress (enforced via `sandbox-exec -p <profile_text> -- <emulator>`).
     pub seatbelt_profile: Option<PathBuf>,
-    /// Optional override for `/usr/bin/sandbox-exec` (primarily for tests).
     pub sandbox_exec_binary: Option<PathBuf>,
-    /// Required on Linux: validated loopback-only network namespace (verified pre- and post-launch).
     pub netns: Option<String>,
-    /// Optional override for `ip` binary on Linux (defaults to `PATH` / `/usr/sbin/ip` / `/sbin/ip`).
     pub ip_binary: Option<PathBuf>,
     pub run_root: PathBuf,
-    /// Deadline waiting for `sys.boot_completed == 1` after `adb wait-for-device`.
     pub boot_timeout: Duration,
-    /// Deadline waiting for `pidof -s <pkg>` after `am start -D`.
     pub pidof_timeout: Duration,
 }
 
@@ -1492,8 +1341,6 @@ fn adb_poll_pidof(
     }
 }
 
-/// Forward `jdwp:<pid>` over `adb`, complete JDWP handshake + `VirtualMachine.Resume` +
-/// `VirtualMachine.Dispose`, and unconditionally remove the forward (and `jdwp.sock`).
 fn release_android_jdwp_wait(
     netns: Option<(PathBuf, String)>,
     adb_bin: PathBuf,
@@ -1592,7 +1439,6 @@ fn release_android_jdwp_wait(
 #[cfg(test)]
 type EmuIsolationHook = Arc<dyn Fn(&AndroidEmulatorConfig) -> bool + Send + Sync>;
 
-/// Android emulator Zone 3 backend (`Cuttlefish` or `Avd`).
 #[derive(Clone)]
 pub struct AndroidEmulatorZone3 {
     cfg: AndroidEmulatorConfig,
@@ -1648,9 +1494,6 @@ impl AndroidEmulatorZone3 {
         std::env::consts::OS
     }
 
-    /// Verify macOS `sandbox-exec` and `seatbelt_profile` (regular file <= 64 KiB
-    /// denying all outbound network egress), returning the validated profile text so
-    /// `launch()` passes it directly via `-p` without a TOCTOU window (S26).
     fn verify_macos_seatbelt(&self) -> Result<(PathBuf, String), Zone3Refusal> {
         let sandbox_exec_path = self
             .cfg
@@ -1688,8 +1531,6 @@ impl AndroidEmulatorZone3 {
         Ok((sandbox_exec, text))
     }
 
-    /// Resolve active Linux `netns` + `ip` binary when running on Linux.
-    /// Never disabled by test hooks (S14).
     fn launch_netns(&self) -> Result<Option<(PathBuf, String)>, Zone3Refusal> {
         if self.effective_os() != "linux" {
             return Ok(None);
@@ -1735,8 +1576,6 @@ impl AndroidEmulatorZone3 {
         }
     }
 
-    /// Build the AVD emulator command, wrapped in either macOS `sandbox-exec -p <profile_text> --`
-    /// or Linux `<ip_bin> netns exec <netns>`, always passing `-port <console_port>`.
     pub fn avd_command(
         emu_bin: &Path,
         avd_name: &str,
@@ -1772,7 +1611,6 @@ impl AndroidEmulatorZone3 {
         cmd
     }
 
-    /// Build the Cuttlefish `cvd start` command, wrapped in `<ip_bin> netns exec <netns>` on Linux.
     pub fn cvd_start_command(
         cvd_bin: &Path,
         home_dir: &Path,
@@ -1941,8 +1779,6 @@ impl Zone3Backend for AndroidEmulatorZone3 {
             .as_ref()
             .map(|(sb, prof)| (sb.as_path(), prof.as_str()));
 
-        // S16: Validate AVD console port and probe loopback ports (console + adb) before
-        // spawning when running outside a Linux netns (macOS host loopback).
         let avd_console_port = match &self.cfg.engine {
             AndroidEmuEngine::Avd { adb_serial, .. } => {
                 let port =
@@ -1980,8 +1816,6 @@ impl Zone3Backend for AndroidEmulatorZone3 {
 
         stage_sample(spec, &staged, 0o444)?;
 
-        // Start the emulator engine and register teardown immediately so any failure
-        // during isolation re-check/wait/boot/install/attach/forward cleans up on drop.
         match &self.cfg.engine {
             AndroidEmuEngine::Avd {
                 avd_name,
@@ -2024,14 +1858,11 @@ impl Zone3Backend for AndroidEmulatorZone3 {
             }
         }
 
-        // Re-verify network isolation after starting the emulator/Cuttlefish; kill and
-        // revert immediately if isolation fails before touching the guest.
         if let Err(r) = self.verify_post_launch_isolation() {
             let _ = vm.revert();
             return Err(r.into());
         }
 
-        // Wait for the emulated guest to come online.
         run_checked_tool(
             adb_command_wrapped(
                 netns,
@@ -2042,7 +1873,6 @@ impl Zone3Backend for AndroidEmulatorZone3 {
             2,
         )?;
 
-        // S17: Poll `sys.boot_completed` until Android package manager is ready.
         let boot_deadline = Instant::now() + self.cfg.boot_timeout;
         loop {
             if vm.child_exited() {
@@ -2075,7 +1905,6 @@ impl Zone3Backend for AndroidEmulatorZone3 {
             thread::sleep(Duration::from_millis(100));
         }
 
-        // S15: Real Android APK debug-attach lifecycle (never push raw `.apk` as guest_program).
         let before_pkgs = adb_list_packages(netns, &adb_bin, serial, 4)?;
         run_checked_tool(
             adb_command_wrapped(
@@ -2154,7 +1983,6 @@ impl Zone3Backend for AndroidEmulatorZone3 {
             }
         };
 
-        // Forward DAP (Unix socket across netns on Linux, loopback TCP on macOS).
         let remote_spec = OsString::from(format!("tcp:{dap_port}"));
         run_checked_tool(
             adb_command_wrapped(
@@ -2172,8 +2000,6 @@ impl Zone3Backend for AndroidEmulatorZone3 {
             vec!["forward".into(), "--remove".into(), forward_local],
         )]);
 
-        // S22 & S23: Leave `guest_program` empty for DAP attach and register a post-attach
-        // JDWP resume hook to release `am start -D` once `lldb-dap` has attached.
         let hook_netns = netns_owned.clone();
         let hook_adb = adb_bin.clone();
         let hook_serial = serial.to_string();
@@ -2186,28 +2012,15 @@ impl Zone3Backend for AndroidEmulatorZone3 {
     }
 }
 
-// ===========================================================================
-// AndroidDeviceZone3 (Operator-provisioned physical Android device via adb)
-// ===========================================================================
-
-/// Configuration for [`AndroidDeviceZone3`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AndroidDeviceConfig {
-    /// Explicit path to `adb` (falls back to `PATH`).
     pub adb_binary: Option<PathBuf>,
-    /// Strictly validated `adb` device serial (`[A-Za-z0-9._:-]`, len 1..=64).
     pub serial: String,
-    /// Loopback TCP port forwarded to the device (`> 0`).
     pub dap_port: u16,
-    /// Required validated Android package name (`[A-Za-z][A-Za-z0-9_.]*`) verified after install and uninstalled on revert.
     pub package_name: Option<String>,
-    /// Explicit operator opt-in (must be `true` because a physical device is not ephemeral).
     pub operator_opt_in: bool,
-    /// Target CPU architecture of the physical Android device.
     pub arch: GuestArch,
-    /// Per-run staging directory root.
     pub run_root: PathBuf,
-    /// Deadline waiting for `pidof -s <pkg>` after `am start -D`.
     pub pidof_timeout: Duration,
 }
 
@@ -2251,7 +2064,6 @@ impl AndroidDeviceConfig {
     }
 }
 
-/// Physical Android device Zone 3 backend (`adb`).
 #[derive(Debug, Clone)]
 pub struct AndroidDeviceZone3 {
     cfg: AndroidDeviceConfig,
@@ -2326,8 +2138,6 @@ impl Zone3Backend for AndroidDeviceZone3 {
             .filter(|p| valid_android_package_name(p))
             .ok_or(Zone3Refusal::NotProvisioned)?;
 
-        // S28: Verify the manifest package hash from Zone 2A matches the configured
-        // package BEFORE invoking `adb` so an operator's existing app can never be overwritten.
         let expected_pkg_hash = Sha256::digest(package_name.as_bytes());
         if spec.expected_package_sha256 != Some(expected_pkg_hash) {
             return Err(Zone3Refusal::BackendMismatch.into());
@@ -2345,16 +2155,12 @@ impl Zone3Backend for AndroidDeviceZone3 {
 
         stage_sample(spec, &staged, 0o444)?;
 
-        // S4: Query installed packages BEFORE touching the device and refuse if
-        // `package_name` is already present so we never uninstall an operator's app.
         let before_pkgs = adb_list_packages(None, &proof.tool, &self.cfg.serial, 1)?;
         if before_pkgs.contains(package_name) {
             let _ = vm.revert();
             return Err(Zone3Error::ToolFailed(2));
         }
 
-        // S4: Register force-stop + uninstall BEFORE calling `adb install -r` so an
-        // install timeout can never leak the package on the physical device.
         vm.prepend_revert(vec![
             self.adb_revert_step(
                 &proof.tool,
@@ -2386,8 +2192,6 @@ impl Zone3Backend for AndroidDeviceZone3 {
         let after_pkgs = adb_list_packages(None, &proof.tool, &self.cfg.serial, 4)?;
         let added: BTreeSet<String> = after_pkgs.difference(&before_pkgs).cloned().collect();
 
-        // S4: If the APK installed any unexpected package, register force-stop + uninstall
-        // for every added valid package immediately before failing closed.
         let mut extra_reverts = Vec::new();
         for extra in &added {
             if extra != package_name && valid_android_package_name(extra) {
@@ -2416,7 +2220,6 @@ impl Zone3Backend for AndroidDeviceZone3 {
             return Err(Zone3Error::ToolFailed(5));
         }
 
-        // S15: Resolve main activity, start waiting for debugger (`am start -D`), poll PID.
         let component =
             match adb_resolve_main_activity(None, &proof.tool, &self.cfg.serial, package_name, 6) {
                 Ok(c) => c,
@@ -2470,8 +2273,6 @@ impl Zone3Backend for AndroidDeviceZone3 {
             vec!["forward".into(), "--remove".into(), tcp_spec],
         )]);
 
-        // S22 & S23: Leave `guest_program` empty for DAP attach and register a post-attach
-        // JDWP resume hook to release `am start -D` once `lldb-dap` has attached.
         let hook_adb = proof.tool.clone();
         let hook_serial = self.cfg.serial.clone();
         let hook_run_dir = run_dir;
@@ -2482,10 +2283,6 @@ impl Zone3Backend for AndroidDeviceZone3 {
         Ok(vm)
     }
 }
-
-// ===========================================================================
-// Tests
-// ===========================================================================
 
 #[cfg(test)]
 mod tests {
@@ -2502,7 +2299,6 @@ mod tests {
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    /// Short temp directory under `/tmp` (Unix socket paths must stay below 104 bytes on macOS).
     struct TmpDir(PathBuf);
 
     impl TmpDir {
@@ -2521,7 +2317,6 @@ mod tests {
         }
     }
 
-    /// Write a clean executable script file and flush/close it before marking `0755`.
     fn write_script(path: &Path, body: &str) {
         {
             let mut f = fs::File::create(path).unwrap();
@@ -2551,7 +2346,6 @@ mod tests {
 
     #[test]
     fn identifier_validators_reject_injection_traversal_and_bad_formats() {
-        // APFS snapshot names
         assert!(valid_apfs_snapshot("clean-base_2026:01.0"));
         for bad in [
             "",
@@ -2574,7 +2368,6 @@ mod tests {
         }
         assert!(!valid_apfs_snapshot(&"a".repeat(129)));
 
-        // iOS UDIDs (legacy 40-hex and modern 25-char hyphenated)
         assert!(valid_ios_udid("00008110-001234567890001E"));
         assert!(valid_ios_udid("0123456789abcdef0123456789abcdef01234567"));
         for bad in [
@@ -2594,7 +2387,6 @@ mod tests {
             );
         }
 
-        // AVD and emulator snapshot names
         assert!(valid_avd_name("Pixel_8_API_35.clean"));
         assert!(valid_snapshot_name("clean-boot_1"));
         for bad in [
@@ -2611,7 +2403,6 @@ mod tests {
         }
         assert!(!valid_avd_name(&"x".repeat(65)));
 
-        // ADB serials
         assert!(valid_adb_serial("emulator-5554"));
         assert!(valid_adb_serial("127.0.0.1:6520"));
         assert!(valid_adb_serial("R3CN30ABCDE"));
@@ -2632,7 +2423,6 @@ mod tests {
         }
         assert!(!valid_adb_serial(&"s".repeat(65)));
 
-        // Android package names
         assert!(valid_android_package_name("com.example.demo_app2"));
         assert!(valid_android_package_name("app"));
         for bad in [
@@ -2654,7 +2444,6 @@ mod tests {
         }
         assert!(!valid_android_package_name(&"a".repeat(129)));
 
-        // Linux network namespace names
         assert!(valid_netns_name("lyse_z3-net.1"));
         for bad in [
             "", "-ns", ".hidden", "../ns", "a..b", "ns/sub", "ns;id", "ns name", "ns:1",
@@ -2666,7 +2455,6 @@ mod tests {
         }
         assert!(!valid_netns_name(&"n".repeat(65)));
 
-        // Linux netns route table isolation parser
         assert!(linux_netns_routes_isolated(""));
         assert!(linux_netns_routes_isolated("   \n\n"));
         assert!(linux_netns_routes_isolated(
@@ -2693,7 +2481,6 @@ mod tests {
             );
         }
 
-        // S18: Linux netns link parser (`ip -o link show`)
         assert!(linux_netns_links_loopback_only(
             "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN mode DEFAULT\n"
         ));
@@ -2714,7 +2501,6 @@ mod tests {
             );
         }
 
-        // S16: AVD console port parser
         assert_eq!(parse_avd_console_port("emulator-5554"), Some(5554));
         assert_eq!(parse_avd_console_port("emulator-5556"), Some(5556));
         assert_eq!(parse_avd_console_port("emulator-5682"), Some(5682));
@@ -2735,7 +2521,6 @@ mod tests {
             );
         }
 
-        // S15: `pm list packages` and `resolve-activity` parsers
         let pkgs = parse_pm_list_packages(
             "package:com.android.systemui\npackage:com.example.demo\nignored line\n",
         );
@@ -2770,7 +2555,6 @@ mod tests {
             );
         }
 
-        // S25: iOS guest executable path validator
         assert!(valid_ios_guest_executable_path(
             "/var/containers/Bundle/Application/11111111-2222-3333-4444-555555555555/Demo.app/Demo"
         ));
@@ -2797,7 +2581,6 @@ mod tests {
             );
         }
 
-        // S1 & S26: macOS Seatbelt profile validator (strict top-level allowlist, zero network-outbound)
         for good_sb in [
             "(version 1)\n(deny default)\n(allow process*)\n(allow network-bind (local ip \"127.0.0.1:*\"))\n(allow network-inbound (local ip \"127.0.0.1:*\"))\n",
             "; comment with (allow network-outbound)\n(version 1)\n(deny network-outbound)\n(allow network-bind (local ip \"localhost:5554\"))\n",
@@ -2852,11 +2635,9 @@ mod tests {
         let exec_bin = tmp.0.join("tool");
         write_script(&exec_bin, "#!/bin/sh\nexit 0\n");
 
-        // --- VphoneZone3 ---
         let dap: SocketAddr = "192.168.64.20:4711".parse().unwrap();
         let mut vcfg = VphoneConfig::new(vm_dir.clone(), "clean", dap, tmp.0.join("runs"));
         vcfg.binary = Some(exec_bin.clone());
-        // Missing pf_anchor -> NetworkNotIsolated
         assert_eq!(
             VphoneZone3::new(vcfg.clone())
                 .with_platform_override(true)
@@ -2865,7 +2646,6 @@ mod tests {
                 .unwrap_err(),
             Zone3Refusal::NetworkNotIsolated
         );
-        // Invalid pf_anchor -> NetworkNotIsolated
         assert_eq!(
             VphoneZone3::new(vcfg.clone().with_pf_anchor("-bad"))
                 .with_platform_override(true)
@@ -2874,7 +2654,6 @@ mod tests {
                 .unwrap_err(),
             Zone3Refusal::NetworkNotIsolated
         );
-        // Wrong platform -> UnsupportedPlatform
         let vcfg = vcfg.with_pf_anchor("com.lyse/zone3-vphone");
         assert_eq!(
             VphoneZone3::new(vcfg.clone())
@@ -2884,7 +2663,6 @@ mod tests {
                 .unwrap_err(),
             Zone3Refusal::UnsupportedPlatform
         );
-        // Failed pf pre-check -> NetworkNotIsolated
         assert_eq!(
             VphoneZone3::new(vcfg.clone())
                 .with_platform_override(true)
@@ -2893,7 +2671,6 @@ mod tests {
                 .unwrap_err(),
             Zone3Refusal::NetworkNotIsolated
         );
-        // Invalid APFS snapshot name -> ImageUnavailable
         let mut bad_snap = vcfg.clone();
         bad_snap.apfs_snapshot = "-bad".into();
         assert_eq!(
@@ -2904,7 +2681,6 @@ mod tests {
                 .unwrap_err(),
             Zone3Refusal::ImageUnavailable
         );
-        // Missing vm_dir -> ImageUnavailable
         let mut bad_vm = vcfg.clone();
         bad_vm.vm_dir = tmp.0.join("missing-vm");
         assert_eq!(
@@ -2915,7 +2691,6 @@ mod tests {
                 .unwrap_err(),
             Zone3Refusal::ImageUnavailable
         );
-        // Non-executable / missing binary -> ToolUnavailable
         let mut bad_bin = vcfg.clone();
         bad_bin.binary = Some(non_exec.clone());
         assert_eq!(
@@ -2927,17 +2702,14 @@ mod tests {
             Zone3Refusal::ToolUnavailable
         );
 
-        // --- IosDeviceZone3 ---
         let udid = "00008110-001234567890001E";
         let icfg = IosDeviceConfig::new(udid, 4711, 4711, tmp.0.join("runs"))
             .with_iproxy_binary(exec_bin.clone())
             .with_deploy_binary(exec_bin.clone());
-        // Missing operator_opt_in -> NotProvisioned
         assert_eq!(
             IosDeviceZone3::new(icfg.clone()).probe().unwrap_err(),
             Zone3Refusal::NotProvisioned
         );
-        // Invalid UDID -> NotProvisioned
         assert_eq!(
             IosDeviceZone3::new(
                 IosDeviceConfig::new("bad-udid", 4711, 4711, tmp.0.join("runs"))
@@ -2949,7 +2721,6 @@ mod tests {
             .unwrap_err(),
             Zone3Refusal::NotProvisioned
         );
-        // Zero port -> NotProvisioned
         assert_eq!(
             IosDeviceZone3::new(
                 IosDeviceConfig::new(udid, 0, 4711, tmp.0.join("runs"))
@@ -2961,7 +2732,6 @@ mod tests {
             .unwrap_err(),
             Zone3Refusal::NotProvisioned
         );
-        // Missing deploy_binary -> ToolUnavailable
         assert_eq!(
             IosDeviceZone3::new(
                 IosDeviceConfig::new(udid, 4711, 4711, tmp.0.join("runs"))
@@ -2972,7 +2742,6 @@ mod tests {
             .unwrap_err(),
             Zone3Refusal::ToolUnavailable
         );
-        // Non-executable deploy_binary -> ToolUnavailable
         assert_eq!(
             IosDeviceZone3::new(
                 icfg.clone()
@@ -2983,7 +2752,6 @@ mod tests {
             .unwrap_err(),
             Zone3Refusal::ToolUnavailable
         );
-        // Missing / non-executable iproxy -> ToolUnavailable
         assert_eq!(
             IosDeviceZone3::new(
                 icfg.clone()
@@ -2995,7 +2763,6 @@ mod tests {
             Zone3Refusal::ToolUnavailable
         );
 
-        // --- AndroidEmulatorZone3 (isolation + Avd & Cuttlefish) ---
         let good_sb = tmp.0.join("android-emu.sb");
         fs::write(
             &good_sb,
@@ -3041,7 +2808,6 @@ mod tests {
             },
             tmp.0.join("runs"),
         );
-        // S1: macOS without seatbelt_profile -> NetworkNotIsolated
         assert_eq!(
             AndroidEmulatorZone3::new(base_avd.clone().with_sandbox_exec_binary(exec_bin.clone()))
                 .with_os_override("macos")
@@ -3049,7 +2815,6 @@ mod tests {
                 .unwrap_err(),
             Zone3Refusal::NetworkNotIsolated
         );
-        // S1: macOS with permissive seatbelt_profile -> NetworkNotIsolated
         assert_eq!(
             AndroidEmulatorZone3::new(
                 base_avd
@@ -3062,7 +2827,6 @@ mod tests {
             .unwrap_err(),
             Zone3Refusal::NetworkNotIsolated
         );
-        // S1: macOS with oversized (> 64 KiB) seatbelt_profile -> NetworkNotIsolated
         assert_eq!(
             AndroidEmulatorZone3::new(
                 base_avd
@@ -3075,7 +2839,6 @@ mod tests {
             .unwrap_err(),
             Zone3Refusal::NetworkNotIsolated
         );
-        // S1: macOS with non-executable sandbox-exec -> NetworkNotIsolated
         assert_eq!(
             AndroidEmulatorZone3::new(
                 base_avd
@@ -3088,7 +2851,6 @@ mod tests {
             .unwrap_err(),
             Zone3Refusal::NetworkNotIsolated
         );
-        // S1: Cuttlefish on macOS -> UnsupportedPlatform
         let cf_cfg = AndroidEmulatorConfig::new(
             AndroidEmuEngine::Cuttlefish {
                 cvd_binary: Some(exec_bin.clone()),
@@ -3111,7 +2873,6 @@ mod tests {
                 .unwrap_err(),
             Zone3Refusal::UnsupportedPlatform
         );
-        // Linux without netns -> NetworkNotIsolated
         assert_eq!(
             AndroidEmulatorZone3::new(base_avd.clone().with_ip_binary(good_ip.clone()))
                 .with_os_override("linux")
@@ -3119,7 +2880,6 @@ mod tests {
                 .unwrap_err(),
             Zone3Refusal::NetworkNotIsolated
         );
-        // Linux with invalid netns -> NetworkNotIsolated
         assert_eq!(
             AndroidEmulatorZone3::new(
                 base_avd
@@ -3132,7 +2892,6 @@ mod tests {
             .unwrap_err(),
             Zone3Refusal::NetworkNotIsolated
         );
-        // S18: Linux netns with non-loopback link (`eth0`) -> NetworkNotIsolated
         assert_eq!(
             AndroidEmulatorZone3::new(
                 base_avd
@@ -3145,7 +2904,6 @@ mod tests {
             .unwrap_err(),
             Zone3Refusal::NetworkNotIsolated
         );
-        // Linux netns with default route -> NetworkNotIsolated
         assert_eq!(
             AndroidEmulatorZone3::new(
                 base_avd
@@ -3158,7 +2916,6 @@ mod tests {
             .unwrap_err(),
             Zone3Refusal::NetworkNotIsolated
         );
-        // Unsupported OS -> NetworkNotIsolated
         assert_eq!(
             AndroidEmulatorZone3::new(
                 base_avd
@@ -3193,7 +2950,6 @@ mod tests {
             AndroidEmulatorZone3::new(avd_bad_name).probe().unwrap_err(),
             Zone3Refusal::ImageUnavailable
         );
-        // S16: AVD with invalid/odd console port serial -> NotProvisioned
         let avd_odd_port = AndroidEmulatorConfig::new(
             AndroidEmuEngine::Avd {
                 emulator_binary: Some(exec_bin.clone()),
@@ -3294,16 +3050,13 @@ mod tests {
             Zone3Refusal::NotProvisioned
         );
 
-        // --- AndroidDeviceZone3 ---
         let adcfg = AndroidDeviceConfig::new("R3CN30ABCDE", 4711, tmp.0.join("runs"))
             .with_adb_binary(exec_bin.clone())
             .with_package_name("com.example.target");
-        // Missing operator_opt_in -> NotProvisioned
         assert_eq!(
             AndroidDeviceZone3::new(adcfg.clone()).probe().unwrap_err(),
             Zone3Refusal::NotProvisioned
         );
-        // Missing package_name -> NotProvisioned (S4)
         assert_eq!(
             AndroidDeviceZone3::new(
                 AndroidDeviceConfig::new("R3CN30ABCDE", 4711, tmp.0.join("runs"))
@@ -3314,7 +3067,6 @@ mod tests {
             .unwrap_err(),
             Zone3Refusal::NotProvisioned
         );
-        // Invalid serial -> NotProvisioned
         assert_eq!(
             AndroidDeviceZone3::new(
                 AndroidDeviceConfig::new("-bad", 4711, tmp.0.join("runs"))
@@ -3326,7 +3078,6 @@ mod tests {
             .unwrap_err(),
             Zone3Refusal::NotProvisioned
         );
-        // Invalid package_name -> NotProvisioned
         assert_eq!(
             AndroidDeviceZone3::new(
                 adcfg
@@ -3338,7 +3089,6 @@ mod tests {
             .unwrap_err(),
             Zone3Refusal::NotProvisioned
         );
-        // Non-executable adb -> ToolUnavailable
         assert_eq!(
             AndroidDeviceZone3::new(adcfg.with_operator_opt_in(true).with_adb_binary(non_exec))
                 .probe()
@@ -3416,7 +3166,6 @@ mod tests {
         let run_dir = run_root.join(&spec.run_id);
         assert!(run_dir.is_dir());
 
-        // Wait briefly for the background `vphone-cli start` script to log its invocation.
         for _ in 0..50 {
             if log_file.is_file()
                 && fs::read_to_string(&log_file)
@@ -3460,7 +3209,6 @@ mod tests {
             )
         );
 
-        // S25: `vphone-cli install` failure must kill & revert VM and remove run_dir.
         let _ = fs::remove_file(&sock);
         let _ = fs::remove_file(&log_file);
         let fail_install_bin = tmp.0.join("vphone-cli-fail-install");
@@ -3507,7 +3255,6 @@ mod tests {
             )
         }));
 
-        // S25: Invalid stdout executable path from `vphone-cli install` must fail closed & revert.
         let _ = fs::remove_file(&log_file);
         let bad_out_bin = tmp.0.join("vphone-cli-bad-out");
         write_script(
@@ -3537,8 +3284,6 @@ mod tests {
         );
         assert!(!run_root.join(&spec_bad_out.run_id).exists());
 
-        // Post-launch `pf` failure inside `launch()` must kill VM, revert snapshot,
-        // remove run_dir, and fail closed with NetworkNotIsolated.
         let _ = fs::remove_file(&sock);
         let _ = fs::remove_file(&log_file);
         let mut no_sock_cfg = cfg.clone();
@@ -3579,8 +3324,6 @@ mod tests {
             )
         }));
 
-        // S19: When `vphoned_sock` is configured and never becomes connectable before the
-        // deadline, `launch()` MUST fail closed and revert the VM (never silently skip!).
         let _ = fs::remove_file(&sock);
         let _ = fs::remove_file(&log_file);
         let timeout_cfg = cfg
@@ -3614,7 +3357,6 @@ mod tests {
                 .any(|l| l == &format!("stop --vm {}", vm_dir.display()))
         );
 
-        // S19: When `vphoned_sock` appears shortly after VM start, `launch()` waits and succeeds.
         let _ = fs::remove_file(&sock);
         let delayed_sock = sock.clone();
         let delayed_srv = thread::spawn(move || {
@@ -3640,7 +3382,6 @@ mod tests {
         delayed_srv.join().unwrap();
         drop(delayed_vm);
 
-        // JSON-RPC error or `"ok": false` from `vphoned` must fail closed without leaking response text.
         let _ = fs::remove_file(&sock);
         let err_listener = UnixListener::bind(&sock).unwrap();
         let err_srv = thread::spawn(move || {
@@ -3752,7 +3493,6 @@ mod tests {
         let run_dir = run_root.join(&spec.run_id);
         assert!(run_dir.is_dir());
 
-        // Wait briefly for script to write its invocation line before killing it.
         for _ in 0..50 {
             if log_file.is_file() && fs::metadata(&log_file).unwrap().len() > 0 {
                 break;
@@ -3788,8 +3528,6 @@ mod tests {
             format!("--udid {udid} --uninstall-run aabbccdd11223344")
         );
 
-        // S27: Failed deploy `--install` fails closed AND STILL runs `--uninstall-run`
-        // because revert was registered BEFORE invoking `--install`.
         let fail_deploy_log = tmp.0.join("deploy-fail.log");
         let fail_deploy = tmp.0.join("ios-deploy-fail");
         write_script(
@@ -3829,7 +3567,6 @@ mod tests {
             "S27: expected --uninstall-run on failed --install, got {fail_deploy_lines:?}"
         );
 
-        // S25: Empty / invalid stdout from `--install` fails closed AND runs `--uninstall-run`.
         let bad_out_log = tmp.0.join("deploy-bad-out.log");
         let bad_out_deploy = tmp.0.join("ios-deploy-bad-out");
         write_script(
@@ -3869,8 +3606,6 @@ mod tests {
         );
     }
 
-    /// `false` inside the macOS Nix Seatbelt build sandbox, where `network-bind` on
-    /// loopback TCP sockets returns `PermissionDenied`.
     fn loopback_tcp_bind_permitted() -> bool {
         match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
             Ok(l) => {
@@ -3882,13 +3617,6 @@ mod tests {
         }
     }
 
-    /// Run `launch` on each even AVD console port in `5554..=5682` (except `skip`) until one
-    /// returns something other than `Io(AddrInUse)`, and return that port with its result.
-    ///
-    /// The test never binds a candidate port before `launch()` probes it, so a parallel
-    /// test's `fork()` cannot hold an inherited `FD_CLOEXEC` copy of it at probe time. The S16
-    /// probe fails closed before `run_dir` exists or the emulator spawns, so skipping a busy
-    /// port leaves nothing behind.
     fn launch_on_free_avd_port<T>(
         skip: &[u16],
         mut launch: impl FnMut(u16) -> Result<T, Zone3Error>,
@@ -3934,8 +3662,6 @@ mod tests {
                 emu_log.display()
             ),
         );
-        // S15 + S17: stub adb returns "" on first `getprop sys.boot_completed`, then "1";
-        // tracks installed packages before/after `install -r`, resolves activity, returns PID.
         let adb_bin = tmp.0.join("adb");
         write_script(
             &adb_bin,
@@ -3986,7 +3712,6 @@ mod tests {
             GuestArch::X86_64 => GuestArch::Aarch64,
         };
         let run_root = tmp.0.join("runs");
-        // Each launch gets its own console port, chosen by `launch_on_free_avd_port`.
         let avd_backend = |console_port: u16| {
             let cfg = AndroidEmulatorConfig::new(
                 AndroidEmuEngine::Avd {
@@ -4005,8 +3730,6 @@ mod tests {
             AndroidEmulatorZone3::new(cfg).with_os_override("macos")
         };
 
-        // S6 & S8: accepts AndroidApk(None) and AndroidApk(Some(arch)); rejects other arch and LinuxElf.
-        // `supports()` and `probe()` only parse the console port and never bind it.
         let probe_backend = avd_backend(5554);
         assert!(
             probe_backend.supports(Zone3Target::from_format(TargetFormatIsa::AndroidApk).unwrap())
@@ -4050,13 +3773,11 @@ mod tests {
         drop(vm);
         assert!(!run_root.join(&spec_apk.run_id).exists());
 
-        // S1 & S26: macOS AVD launch wrapped in `<sandbox-exec> -p <profile_text> -- <emulator> ...`
         let sb_line = fs::read_to_string(&sb_log).unwrap();
         assert!(
             sb_line.starts_with(&format!("-p {sb_profile_text} -- {}", emu_bin.display())),
             "unexpected sandbox-exec invocation: {sb_line:?}"
         );
-        // S16: `-port <console_port>` passed to emulator
         let emu_line = fs::read_to_string(&emu_log).unwrap();
         assert_eq!(
             emu_line.trim(),
@@ -4069,8 +3790,6 @@ mod tests {
             .lines()
             .map(String::from)
             .collect();
-        // Expect: wait-for-device, getprop x2 (S17), pm list, install -r, pm list,
-        // resolve-activity, am start -D (no -W, S23), pidof -s, forward tcp, forward --remove, am force-stop, emu kill.
         assert_eq!(
             adb_lines.len(),
             13,
@@ -4114,9 +3833,6 @@ mod tests {
         );
         assert_eq!(adb_lines[12], format!("-s {serial} emu kill"));
 
-        // Post-launch isolation failure inside `launch()` kills/reverts immediately without installing.
-        // It uses a console port other than `console_port`: the first launch bound and dropped
-        // `console_port`, and a parallel test's `fork()` may still hold an inherited copy of it.
         let _ = fs::remove_file(&adb_log);
         let spec_post = DetonationSpec {
             sample: apk.clone(),
@@ -4145,9 +3861,6 @@ mod tests {
             vec![format!("-s emulator-{post_port} emu kill")]
         );
 
-        // S16: If the AVD console port is already in use, launch fails closed WITHOUT spawning emulator.
-        // Occupy a port neither earlier launch probed, so the bind cannot collide with an
-        // inherited copy of one of their probe sockets.
         let _ = fs::remove_file(&emu_log);
         let (busy_port, occupied) = (5554..=5682)
             .step_by(2)
@@ -4188,9 +3901,6 @@ mod tests {
         let cvd_bin = tmp.0.join("cvd");
         let adb_bin = tmp.0.join("adb");
 
-        // S14 + S18: Mock `ip` binary verifies `ip -o link show`, `ip -o route show`,
-        // `ip -6 -o route show`, and executes wrapped `cvd` and `adb` commands while logging
-        // every `ip netns exec` call.
         write_script(
             &ip_bin,
             &format!(
@@ -4294,7 +4004,6 @@ mod tests {
         let expected_dap_sock = expected_run_dir.join("dap.sock");
 
         let vm = backend.launch(&spec).unwrap();
-        // S14 & S22: Linux netns exposes DAP via `DapEndpoint::Unix(run_dir/dap.sock)` and empty guest_program.
         assert_eq!(vm.endpoint(), &DapEndpoint::Unix(expected_dap_sock.clone()));
         assert_eq!(vm.guest_program(), "");
         assert_eq!(vm.attach_pid(), Some(5353));
@@ -4306,7 +4015,6 @@ mod tests {
             .lines()
             .map(String::from)
             .collect();
-        // Every `cvd` and `adb` invocation MUST be immediately preceded by `ip netns exec lyse-z3`.
         assert_eq!(
             lines.len() % 2,
             0,
@@ -4320,9 +4028,6 @@ mod tests {
             );
             wrapped_count += 1;
         }
-        // Expect 13 wrapped commands:
-        // cvd start, wait-for-device, getprop, pm list, install, pm list, resolve-activity,
-        // am start -D, pidof, forward localfilesystem, forward --remove, am force-stop, cvd stop.
         assert_eq!(wrapped_count, 13, "unexpected wrapped sequence: {lines:?}");
 
         let raw_cmds: Vec<&str> = lines
@@ -4427,8 +4132,6 @@ mod tests {
             .with_adb_binary(adb_bin);
         let backend = AndroidDeviceZone3::new(cfg);
 
-        // S6 & S8: aarch64 AndroidDeviceZone3 supports `from_format(AndroidApk)` (arch-agnostic)
-        // regardless of host arch, rejects mismatched explicit arch, and rejects LinuxElf.
         assert!(backend.supports(Zone3Target::from_format(TargetFormatIsa::AndroidApk).unwrap()));
         assert!(backend.supports(Zone3Target::AndroidApk(Some(GuestArch::Aarch64))));
         assert!(!backend.supports(Zone3Target::AndroidApk(Some(GuestArch::X86_64))));
@@ -4484,8 +4187,6 @@ mod tests {
         );
         assert_eq!(lines[9], "-s R3CN30ABCDE uninstall com.example.target");
 
-        // S28: Missing or mismatched `expected_package_sha256` fails closed with
-        // `BackendMismatch` BEFORE invoking `adb` at all.
         let s28_log = tmp.0.join("adb-s28.log");
         let adb_s28 = tmp.0.join("adb-s28");
         write_script(
@@ -4524,8 +4225,6 @@ mod tests {
             );
         }
 
-        // S4 subtest 1: If `package_name` is already installed BEFORE install, fail closed
-        // without touching the device (never install or uninstall operator's existing app!).
         let pre_log = tmp.0.join("adb-pre.log");
         let adb_pre = tmp.0.join("adb-pre");
         write_script(
@@ -4561,8 +4260,6 @@ mod tests {
             .collect();
         assert_eq!(pre_lines, vec!["-s R3CN30ABCDE shell pm list packages"]);
 
-        // S4 subtest 2: If `adb install -r` fails, `am force-stop` and `uninstall` STILL
-        // run because revert steps were registered BEFORE calling `install`.
         let inst_fail_log = tmp.0.join("adb-inst-fail.log");
         let adb_inst_fail = tmp.0.join("adb-inst-fail");
         write_script(
@@ -4606,8 +4303,6 @@ mod tests {
                 .any(|l| l == "-s R3CN30ABCDE uninstall com.example.target")
         );
 
-        // S4 subtest 3: If APK installs a mismatched package (`com.unexpected.pkg`), force-stop
-        // and uninstall BOTH the unexpected package and configured package before failing closed.
         let mismatch_log = tmp.0.join("adb-mismatch.log");
         let mismatch_flag = tmp.0.join("mismatch.flag");
         let adb_mismatch = tmp.0.join("adb-mismatch");
@@ -4715,7 +4410,6 @@ mod tests {
         let ios_target = Zone3Target::IosApp(GuestArch::Aarch64);
         let android_target = Zone3Target::from_format(TargetFormatIsa::AndroidApk).unwrap();
 
-        // Auto selects ONLY Vphone for IosApp and ONLY AndroidEmulator for AndroidApk.
         let all = vec![
             stub(IosDevice, Ok(())),
             stub(Vphone, Ok(())),
@@ -4731,7 +4425,6 @@ mod tests {
             AndroidEmulator
         );
 
-        // S5: Auto NEVER falls back to physical devices when Vphone / AndroidEmulator fail.
         let vm_down = vec![
             stub(Vphone, Err(Zone3Refusal::UnsupportedPlatform)),
             stub(IosDevice, Ok(())),
@@ -4756,7 +4449,6 @@ mod tests {
             Zone3Refusal::NotProvisioned
         );
 
-        // Explicit backend selection honors physical devices and VMs.
         assert_eq!(
             select_backend(&all, ios_target, IosDevice).unwrap().kind(),
             IosDevice
@@ -4778,7 +4470,6 @@ mod tests {
             AndroidEmulator
         );
 
-        // Explicit backend mismatch vs not provisioned.
         assert_eq!(
             select_backend(&all, ios_target, AndroidEmulator).unwrap_err(),
             Zone3Refusal::BackendMismatch
@@ -4807,7 +4498,6 @@ mod tests {
         let mut cmd1 = [0u8; 11];
         stream.read_exact(&mut cmd1).unwrap();
         assert_eq!(cmd1, [0, 0, 0, 11, 0, 0, 0, 1, 0x00, 1, 9]);
-        // Reply with 2 extra body bytes to test draining `len - 11`.
         stream
             .write_all(&[0, 0, 0, 13, 0, 0, 0, 1, 0x80, 0, 0, 0xaa, 0xbb])
             .unwrap();
@@ -4824,7 +4514,6 @@ mod tests {
 
     #[test]
     fn jdwp_resume_stream_validates_handshake_resume_and_dispose() {
-        // 1. Valid handshake + Resume (with reply body) + Dispose
         {
             let (mut client, server) = UnixStream::pair().unwrap();
             let h = thread::spawn(move || serve_mock_jdwp(server));
@@ -4832,7 +4521,6 @@ mod tests {
             h.join().unwrap();
         }
 
-        // 2. Bad handshake -> InvalidData
         {
             let (mut client, mut server) = UnixStream::pair().unwrap();
             let h = thread::spawn(move || {
@@ -4846,7 +4534,6 @@ mod tests {
             h.join().unwrap();
         }
 
-        // 3. Non-zero JDWP error code on Resume -> InvalidData
         {
             let (mut client, mut server) = UnixStream::pair().unwrap();
             let h = thread::spawn(move || {
@@ -4855,7 +4542,6 @@ mod tests {
                 server.write_all(b"JDWP-Handshake").unwrap();
                 let mut cmd1 = [0u8; 11];
                 server.read_exact(&mut cmd1).unwrap();
-                // error_code = 112 (VM_DEAD)
                 server
                     .write_all(&[0, 0, 0, 11, 0, 0, 0, 1, 0x80, 0, 112])
                     .unwrap();
@@ -4866,7 +4552,6 @@ mod tests {
             h.join().unwrap();
         }
 
-        // 4. Non-zero JDWP error code on Dispose -> InvalidData
         {
             let (mut client, mut server) = UnixStream::pair().unwrap();
             let h = thread::spawn(move || {
@@ -4890,12 +4575,11 @@ mod tests {
             h.join().unwrap();
         }
 
-        // 5. Wrong flags / oversized length -> InvalidData
         for bad_hdr in [
-            [0, 0, 0, 11, 0, 0, 0, 1, 0x40, 0, 0], // invalid flags (neither 0x00 nor 0x80)
-            [0, 0, 0, 10, 0, 0, 0, 1, 0x80, 0, 0], // len < 11
-            [0, 0, 16, 1, 0, 0, 0, 1, 0x80, 0, 0], // len = 4097 > 4096
-            [0, 0, 0, 11, 0, 0, 0, 9, 0x80, 0, 0], // wrong id
+            [0, 0, 0, 11, 0, 0, 0, 1, 0x40, 0, 0],
+            [0, 0, 0, 10, 0, 0, 0, 1, 0x80, 0, 0],
+            [0, 0, 16, 1, 0, 0, 0, 1, 0x80, 0, 0],
+            [0, 0, 0, 11, 0, 0, 0, 9, 0x80, 0, 0],
         ] {
             let (mut client, mut server) = UnixStream::pair().unwrap();
             let h = thread::spawn(move || {
@@ -4912,8 +4596,6 @@ mod tests {
             h.join().unwrap();
         }
 
-        // 6. S31: Unsolicited VM-initiated event packets (flags == 0x00, e.g. VMStart
-        // composite event) before the matching Resume reply are skipped cleanly.
         {
             let (mut client, mut server) = UnixStream::pair().unwrap();
             let h = thread::spawn(move || {
@@ -4922,18 +4604,15 @@ mod tests {
                 server.write_all(b"JDWP-Handshake").unwrap();
                 let mut cmd1 = [0u8; 11];
                 server.read_exact(&mut cmd1).unwrap();
-                // Unsolicited VMStart event packet (len=15, id=99, flags=0x00, cmdset=64, cmd=100, 4-byte body)
                 server
                     .write_all(&[0, 0, 0, 15, 0, 0, 0, 99, 0x00, 64, 100, 1, 2, 3, 4])
                     .unwrap();
-                // Matching Resume reply (id=1, flags=0x80, err=0)
                 server
                     .write_all(&[0, 0, 0, 11, 0, 0, 0, 1, 0x80, 0, 0])
                     .unwrap();
                 server.flush().unwrap();
                 let mut cmd2 = [0u8; 11];
                 server.read_exact(&mut cmd2).unwrap();
-                // Matching Dispose reply (id=2, flags=0x80, err=0)
                 server
                     .write_all(&[0, 0, 0, 11, 0, 0, 0, 2, 0x80, 0, 0])
                     .unwrap();
@@ -4946,7 +4625,6 @@ mod tests {
 
     #[test]
     fn android_release_debug_wait_speaks_jdwp_and_cleans_up_forward() {
-        // Subtest A: Non-netns TCP JDWP release via `AndroidDeviceZone3` + `vm.release_debug_wait()`.
         if loopback_tcp_bind_permitted() {
             let tmp = TmpDir::new("jdwp-tcp");
             let adb_log = tmp.0.join("adb.log");
@@ -5038,7 +4716,6 @@ mod tests {
             });
 
             vm.release_debug_wait().unwrap();
-            // Second call is a safe no-op.
             vm.release_debug_wait().unwrap();
             srv.join().unwrap();
             assert!(jdwp_seen.load(Ordering::SeqCst));
@@ -5063,7 +4740,6 @@ mod tests {
             );
         }
 
-        // Subtest B: Linux netns Unix socket JDWP release (`localfilesystem:<run_dir>/jdwp.sock`).
         {
             let tmp = TmpDir::new("jdwp-uds");
             let cvd_home = tmp.0.join("cvd-home");

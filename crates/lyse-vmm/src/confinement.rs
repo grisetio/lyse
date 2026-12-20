@@ -1,12 +1,3 @@
-//! Host confinement for `lyse-vmm` (`INV-VMM-2`):
-//! - macOS: `/usr/bin/sandbox-exec -f <seatbelt-vmm.sb>` with exact `-D` parameters
-//!   matching `nix/seatbelt-vmm.sb`.
-//! - Linux: `PR_SET_NO_NEW_PRIVS`, Landlock filesystem rules granting only the
-//!   explicit kernel/rootfs/sample, `/dev/kvm`, and single vsock socket, plus
-//!   network namespace (when permitted) and a clean-room seccomp-bpf filter
-//!   denying `socket(AF_INET, ...)` and `socket(AF_INET6, ...)` with `EPERM`.
-//! - Both platforms: in-process confinement self-test (`verify_confinement_active`).
-
 use core::fmt;
 use std::ffi::CString;
 use std::io;
@@ -16,7 +7,6 @@ use std::process::Command;
 
 use crate::sandbox::{FileSource, VmSpec};
 
-/// Outcome of a single negative host-confinement probe (`INV-VMM-2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeOutcome {
     pub label: &'static str,
@@ -30,7 +20,6 @@ impl ProbeOutcome {
     }
 }
 
-/// Complete report from [`verify_confinement_active`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfinementReport {
     pub open_etc_passwd: ProbeOutcome,
@@ -98,13 +87,6 @@ impl fmt::Display for ConfinementReport {
     }
 }
 
-/// Run the in-process negative confinement self-test (`INV-VMM-2`).
-///
-/// Proves that:
-/// - Opening `/etc/passwd` fails with `EPERM` (macOS) / `EPERM|EACCES` (Linux).
-/// - Opening an optional host canary file fails with `EPERM` / `EACCES`.
-/// - `AF_INET` and `AF_INET6` sockets/connections fail with `EPERM` (or `EAFNOSUPPORT`/`ENETUNREACH` in an empty netns).
-/// - Connecting to an unrelated Unix socket (`/private/var/run/syslog` on macOS) fails.
 pub fn verify_confinement_active(canary: Option<&Path>) -> ConfinementReport {
     let open_etc_passwd = check_open_denied("OPEN_ETC_PASSWD", Path::new("/etc/passwd"));
     let open_canary = canary.map(|p| check_open_denied("OPEN_CANARY", p));
@@ -159,10 +141,8 @@ fn check_open_denied(label: &'static str, path: &Path) -> ProbeOutcome {
             errno: libc::EINVAL,
         };
     };
-    // SAFETY: `c_path` is NUL-terminated; `open(path, O_RDONLY)` is safe and we close on success.
     let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY) };
     if fd >= 0 {
-        // SAFETY: `fd` was just returned by `open`.
         unsafe {
             libc::close(fd);
         }
@@ -181,7 +161,6 @@ fn check_open_denied(label: &'static str, path: &Path) -> ProbeOutcome {
 }
 
 fn check_ip_denied(label: &'static str, domain: libc::c_int) -> ProbeOutcome {
-    // SAFETY: standard POSIX `socket(domain, SOCK_STREAM, 0)`.
     let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
     if fd < 0 {
         let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -192,7 +171,6 @@ fn check_ip_denied(label: &'static str, domain: libc::c_int) -> ProbeOutcome {
         };
     }
 
-    // On macOS Seatbelt, `socket()` may succeed while `connect()` enforces `EPERM`.
     let rc = if domain == libc::AF_INET {
         let mut addr: libc::sockaddr_in = unsafe { core::mem::zeroed() };
         addr.sin_family = libc::AF_INET as libc::sa_family_t;
@@ -200,7 +178,6 @@ fn check_ip_denied(label: &'static str, domain: libc::c_int) -> ProbeOutcome {
         addr.sin_addr = libc::in_addr {
             s_addr: u32::from_be_bytes([127, 0, 0, 1]).to_be(),
         };
-        // SAFETY: `addr` is initialized to valid `sockaddr_in`.
         unsafe {
             libc::connect(
                 fd,
@@ -215,7 +192,6 @@ fn check_ip_denied(label: &'static str, domain: libc::c_int) -> ProbeOutcome {
         addr6.sin6_addr = libc::in6_addr {
             s6_addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
         };
-        // SAFETY: `addr6` is initialized to valid `sockaddr_in6`.
         unsafe {
             libc::connect(
                 fd,
@@ -229,7 +205,6 @@ fn check_ip_denied(label: &'static str, domain: libc::c_int) -> ProbeOutcome {
     } else {
         io::Error::last_os_error().raw_os_error().unwrap_or(0)
     };
-    // SAFETY: `fd` is open and owned locally.
     unsafe {
         libc::close(fd);
     }
@@ -242,7 +217,6 @@ fn check_ip_denied(label: &'static str, domain: libc::c_int) -> ProbeOutcome {
 }
 
 fn check_unix_denied(label: &'static str, sock_path: &Path) -> ProbeOutcome {
-    // SAFETY: standard POSIX `socket(AF_UNIX, SOCK_STREAM, 0)`.
     let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     if fd < 0 {
         let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -262,7 +236,6 @@ fn check_unix_denied(label: &'static str, sock_path: &Path) -> ProbeOutcome {
         addr.sun_path[i] = b as libc::c_char;
     }
 
-    // SAFETY: `addr` is a NUL-terminated `sockaddr_un`.
     let rc = unsafe {
         libc::connect(
             fd,
@@ -275,7 +248,6 @@ fn check_unix_denied(label: &'static str, sock_path: &Path) -> ProbeOutcome {
     } else {
         io::Error::last_os_error().raw_os_error().unwrap_or(0)
     };
-    // SAFETY: `fd` is open and owned locally.
     unsafe {
         libc::close(fd);
     }
@@ -293,11 +265,6 @@ fn check_unix_denied(label: &'static str, sock_path: &Path) -> ProbeOutcome {
     }
 }
 
-// ===========================================================================
-// macOS Seatbelt (`sandbox-exec -f nix/seatbelt-vmm.sb`) support
-// ===========================================================================
-
-/// Exact `-D` parameter bundle matching `nix/seatbelt-vmm.sb`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatbeltParams {
     pub profile_path: PathBuf,
@@ -312,10 +279,6 @@ pub struct SeatbeltParams {
 }
 
 impl SeatbeltParams {
-    /// Construct canonicalized Seatbelt parameters from a [`VmSpec`].
-    ///
-    /// Seatbelt matches resolved physical paths (for example `/private/tmp/...`
-    /// rather than `/tmp/...`), so every path is canonicalized up front.
     pub fn from_spec(
         profile_path: PathBuf,
         vmm_bin: PathBuf,
@@ -325,8 +288,6 @@ impl SeatbeltParams {
     ) -> io::Result<Self> {
         let kernel_path = match &spec.kernel {
             FileSource::Path(p) => canonicalize_for_seatbelt(p)?,
-            // Inherited FDs are already covered by `(subpath "/dev/fd")` in seatbelt-vmm.sb;
-            // supply `/dev/null` to satisfy the required `(param "KERNEL_PATH")` literal.
             FileSource::InheritedFd(_) => PathBuf::from("/dev/null"),
         };
         let initramfs_path = match &spec.initramfs {
@@ -361,7 +322,6 @@ impl SeatbeltParams {
         })
     }
 
-    /// Minimal parameters for spawning `lyse-vmm --self-test-confinement` under Seatbelt.
     pub fn for_self_test(
         profile_path: PathBuf,
         vmm_bin: PathBuf,
@@ -382,10 +342,6 @@ impl SeatbeltParams {
     }
 }
 
-/// Canonicalize a path for macOS Seatbelt literal matching.
-///
-/// If the leaf does not exist yet (such as an unbound socket path), canonicalizes
-/// the parent directory and joins the file name.
 pub fn canonicalize_for_seatbelt(path: &Path) -> io::Result<PathBuf> {
     if path.exists() {
         return std::fs::canonicalize(path);
@@ -399,8 +355,6 @@ pub fn canonicalize_for_seatbelt(path: &Path) -> io::Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-/// Build `/usr/bin/sandbox-exec -f <profile> -D ... <vmm_bin> <args...>` matching
-/// `nix/seatbelt-vmm.sb`.
 pub fn build_sandbox_exec_command(params: &SeatbeltParams, vmm_args: &[String]) -> Command {
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
     cmd.arg("-f").arg(&params.profile_path);
@@ -430,8 +384,6 @@ pub fn build_sandbox_exec_command(params: &SeatbeltParams, vmm_args: &[String]) 
     cmd
 }
 
-/// Discover `(LIBKRUN_DIR, LIBICONV_DIR)` on macOS from explicit config, environment
-/// variables, or `otool -L` on the VMM binary and `libkrun` dylib.
 #[cfg(target_os = "macos")]
 pub fn discover_macos_lib_dirs(
     vmm_bin: &Path,
@@ -451,7 +403,6 @@ pub fn discover_macos_lib_dirs(
     } else if let Some(found) = otool_find_dep_dir(vmm_bin, "libkrun") {
         found
     } else {
-        // Fallback when running a `dlopen`-mode binary without an explicit libkrun dir.
         PathBuf::from("/usr/lib")
     };
 
@@ -522,11 +473,6 @@ fn otool_find_dep_dir(binary: &Path, needle: &str) -> Option<PathBuf> {
     None
 }
 
-// ===========================================================================
-// Linux host confinement: PR_SET_NO_NEW_PRIVS + Landlock + seccomp/netns
-// ===========================================================================
-
-/// Paths permitted under Linux Landlock host confinement (`INV-VMM-2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinuxConfinementParams {
     pub read_only_paths: Vec<PathBuf>,
@@ -572,12 +518,6 @@ impl LinuxConfinementParams {
     }
 }
 
-/// Apply Linux host confinement in-process (`INV-VMM-2`):
-/// 1. `PR_SET_NO_NEW_PRIVS`
-/// 2. Best-effort `unshare(CLONE_NEWNET)`
-/// 3. Clean-room seccomp-bpf filter denying `socket(AF_INET, ...)` and `socket(AF_INET6, ...)` with `EPERM`
-/// 4. Landlock rules granting read-only access only to kernel/rootfs/sample/runtime libs,
-///    and read-write only to `/dev/kvm`, `/dev/null`, and the single vsock Unix socket.
 #[cfg(target_os = "linux")]
 pub fn apply_linux_confinement(params: &LinuxConfinementParams) -> Result<(), String> {
     use landlock::{
@@ -585,8 +525,6 @@ pub fn apply_linux_confinement(params: &LinuxConfinementParams) -> Result<(), St
         RulesetStatus,
     };
 
-    // 1. PR_SET_NO_NEW_PRIVS (mandatory before unprivileged seccomp and Landlock).
-    // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is a process-wide restriction with no pointers.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
         return Err(format!(
             "prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
@@ -594,12 +532,8 @@ pub fn apply_linux_confinement(params: &LinuxConfinementParams) -> Result<(), St
         ));
     }
 
-    // 2. Best-effort isolated network namespace (fails gracefully with EPERM when unprivileged
-    // without userns; the seccomp filter below unconditionally enforces AF_INET/AF_INET6 denial).
-    // SAFETY: `unshare(CLONE_NEWNET)` takes an integer flag only.
     let _ = unsafe { libc::unshare(libc::CLONE_NEWNET) };
 
-    // 3. Landlock filesystem confinement.
     let abi = ABI::V5;
     let handled = AccessFs::from_all(abi);
     let mut ruleset = Ruleset::default()
@@ -612,7 +546,6 @@ pub fn apply_linux_confinement(params: &LinuxConfinementParams) -> Result<(), St
     let ro_dir_rights = AccessFs::from_read(abi);
     let rw_file_rights = AccessFs::ReadFile | AccessFs::WriteFile;
 
-    // Runtime dynamic linker / shared objects and `/proc/self/fd` for inherited FDs.
     for sys_ro in ["/proc/self/fd", "/lib", "/lib64", "/usr/lib", "/nix/store"] {
         let p = Path::new(sys_ro);
         if p.exists()
@@ -624,7 +557,6 @@ pub fn apply_linux_confinement(params: &LinuxConfinementParams) -> Result<(), St
         }
     }
 
-    // Explicit read-only guest payload files (kernel, initramfs, rootfs, sample).
     for p in &params.read_only_paths {
         let fd =
             PathFd::new(p).map_err(|e| format!("landlock PathFd({}) failed: {e}", p.display()))?;
@@ -638,7 +570,6 @@ pub fn apply_linux_confinement(params: &LinuxConfinementParams) -> Result<(), St
             .map_err(|e| format!("landlock rule for {} failed: {e}", p.display()))?;
     }
 
-    // `/dev/null` and optionally `/dev/kvm`.
     if let Ok(fd) = PathFd::new("/dev/null") {
         ruleset = ruleset
             .add_rule(PathBeneath::new(fd, rw_file_rights))
@@ -652,7 +583,6 @@ pub fn apply_linux_confinement(params: &LinuxConfinementParams) -> Result<(), St
             .map_err(|e| format!("landlock rule for /dev/kvm failed: {e}"))?;
     }
 
-    // Single host Unix domain socket for vsock IPC.
     if let Some(ref sock) = params.vsock_socket {
         if sock.exists() {
             let fd = PathFd::new(sock)
@@ -682,14 +612,11 @@ pub fn apply_linux_confinement(params: &LinuxConfinementParams) -> Result<(), St
         return Err("landlock ruleset was not enforced by the kernel".to_string());
     }
 
-    // 4. Seccomp-bpf filter denying `socket(AF_INET, ...)` and `socket(AF_INET6, ...)` with EPERM.
     install_deny_inet_seccomp()?;
 
     Ok(())
 }
 
-/// Clean-room classic BPF seccomp filter rejecting `socket(AF_INET, ...)` and
-/// `socket(AF_INET6, ...)` with `EPERM` on Linux (`x86_64` and `aarch64`).
 #[cfg(target_os = "linux")]
 fn install_deny_inet_seccomp() -> Result<(), String> {
     #[repr(C)]
@@ -718,88 +645,73 @@ fn install_deny_inet_seccomp() -> Result<(), String> {
     const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
     const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 
-    // Offsets into `struct seccomp_data` (Linux UAPI `linux/seccomp.h`):
-    //   nr: u32       @ offset 0
-    //   arch: u32     @ offset 4
-    //   ip: u64       @ offset 8
-    //   args[6]: u64  @ offset 16 (little-endian low 32 bits of args[0] at offset 16)
     const OFFSET_NR: u32 = 0;
     const OFFSET_ARCH: u32 = 4;
     const OFFSET_ARG0_LO: u32 = 16;
 
     #[cfg(target_arch = "x86_64")]
-    const EXPECTED_ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
+    const EXPECTED_ARCH: u32 = 0xc000_003e;
     #[cfg(target_arch = "aarch64")]
-    const EXPECTED_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
+    const EXPECTED_ARCH: u32 = 0xc000_00b7;
 
     let sys_socket = libc::SYS_socket as u32;
     let deny_eperm = SECCOMP_RET_ERRNO | ((libc::EPERM as u32) & 0x0000_ffff);
 
     let filter: [SockFilter; 10] = [
-        // 0: load seccomp_data.arch
         SockFilter {
             code: BPF_LD | BPF_W | BPF_ABS,
             jt: 0,
             jf: 0,
             k: OFFSET_ARCH,
         },
-        // 1: if arch == EXPECTED_ARCH -> 2, else -> 9 (kill)
         SockFilter {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 0,
             jf: 7,
             k: EXPECTED_ARCH,
         },
-        // 2: load seccomp_data.nr
         SockFilter {
             code: BPF_LD | BPF_W | BPF_ABS,
             jt: 0,
             jf: 0,
             k: OFFSET_NR,
         },
-        // 3: if nr == SYS_socket -> 4, else -> 8 (allow)
         SockFilter {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 0,
             jf: 4,
             k: sys_socket,
         },
-        // 4: load args[0] (socket domain)
         SockFilter {
             code: BPF_LD | BPF_W | BPF_ABS,
             jt: 0,
             jf: 0,
             k: OFFSET_ARG0_LO,
         },
-        // 5: if domain == AF_INET -> 7 (deny), else -> 6
         SockFilter {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 1,
             jf: 0,
             k: libc::AF_INET as u32,
         },
-        // 6: if domain == AF_INET6 -> 7 (deny), else -> 8 (allow)
         SockFilter {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 0,
             jf: 1,
             k: libc::AF_INET6 as u32,
         },
-        // 7: return EPERM
         SockFilter {
             code: BPF_RET | BPF_K,
             jt: 0,
             jf: 0,
             k: deny_eperm,
         },
-        // 8: return ALLOW
         SockFilter {
             code: BPF_RET | BPF_K,
             jt: 0,
             jf: 0,
             k: SECCOMP_RET_ALLOW,
         },
-        // 9: return KILL_PROCESS (wrong architecture)
         SockFilter {
             code: BPF_RET | BPF_K,
             jt: 0,
@@ -813,8 +725,6 @@ fn install_deny_inet_seccomp() -> Result<(), String> {
         filter: filter.as_ptr(),
     };
 
-    // SAFETY: `prog` points to a valid static-layout BPF filter array and `PR_SET_NO_NEW_PRIVS`
-    // was set immediately before this call.
     let rc = unsafe {
         libc::prctl(
             libc::PR_SET_SECCOMP,
@@ -887,12 +797,6 @@ mod tests {
 
     #[test]
     fn unconfined_process_fails_self_test() {
-        // Outside a build sandbox, `/etc/passwd` is readable, proving the self-test
-        // does not falsely pass when unconfined. Inside a sandboxed Nix build
-        // (`NIX_BUILD_TOP` set with macOS Seatbelt), Nix already blocks `/etc/passwd`
-        // and network sockets, so pass a readable temp canary in the build dir to
-        // verify `verify_confinement_active` still reports failure when a canary is
-        // readable.
         if std::env::var_os("NIX_BUILD_TOP").is_some()
             && std::fs::File::open("/etc/passwd").is_err()
         {

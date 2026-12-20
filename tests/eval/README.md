@@ -6,11 +6,17 @@ Inputs of `lyse-bench eval` (ARCHITECTURE.md 9.5). Arms and prompts are in
 | Path | What |
 |---|---|
 | `suites/dev.toml` | dev split: iterate freely; all four axes |
+| `suites/fast-canary.toml` | blind-safe dev canary suite covering all five Tier-3 task kinds |
+| `suites/hard-dev.toml` | public dev mirror at Tier-3 difficulty (four stripped static x86-64 ELF challenges) |
+| `suites/hard-tier3-mirror.toml` | public blind-safe dev mirror of Tier-3 failure axes (five clean-room tasks) |
 | `suites/public-holdout.toml` | frozen public holdout |
 | `holdout.lock` | SHA-256 of the holdout suite and of every prompt template |
 | `holdout-runs.log` | append-only log of holdout runs |
 | `private-commitments.tsv` | commitments for private suites (commit before the run, reveal after) |
 | `src/` | sources of in-repo targets that are not in `tests/corpus` (`build:` targets) |
+| `fast_canary/` | sources, build script, and oracle checks for `suites/fast-canary.toml` |
+| `hard_dev/` | sources and build script for `suites/hard-dev.toml` |
+| `hard_tier3_mirror/` | sources and build script for `suites/hard-tier3-mirror.toml` |
 | `replay/` | recorded `claude` and `codex` streams for `--driver replay` |
 | `gen.py` | generates the suites and the replay fixtures, checks them (`--check`), checks a replay bundle (`replay-check`), lists tasks (`tasks`) |
 
@@ -102,7 +108,7 @@ seeds, and checks the bundle with `gen.py replay-check target/eval/replay`. It
 runs the whole pipeline (arm manifests, usage parsing, outcome charging,
 oracles, statistics, report) on recorded streams, with no model, daemon, Ghidra
 or zword. The arms come from `scripts/eval-arms/replay.sh`, which emits each
-arm's manifest from the real prompt templates but starts no backend. The Step 7
+arm's manifest from the real prompt templates but starts no backend. The evaluation
 gates are printed but do not decide the recipe: replayed usage is synthetic.
 
 - `replay/claude/<scenario>.jsonl`: `claude -p --output-format stream-json --verbose`

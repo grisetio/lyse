@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Minimal WebAssembly binary encoder for test modules (no `wat` dependency).
-
 pub fn uleb(mut v: u64, out: &mut Vec<u8>) {
     loop {
         let b = (v & 0x7f) as u8;
@@ -40,7 +38,6 @@ fn vec_of(items: &[Vec<u8>]) -> Vec<u8> {
     o
 }
 
-/// Strings placed in a module by [`module`].
 pub struct Names<'a> {
     pub import_module: &'a [u8],
     pub import_field: &'a [u8],
@@ -55,7 +52,6 @@ pub struct Names<'a> {
     pub custom_data: &'a [u8],
 }
 
-/// A valid module exercising every core section kind.
 pub fn module(n: &Names<'_>) -> Vec<u8> {
     let mut m = b"\0asm\x01\0\0\0".to_vec();
     let mut section = |id: u8, body: Vec<u8>| {
@@ -63,7 +59,6 @@ pub fn module(n: &Names<'_>) -> Vec<u8> {
         uleb(body.len() as u64, &mut m);
         m.extend_from_slice(&body);
     };
-    // Types: 0 = (i32, i32) -> i32, 1 = () -> (), 2 = (v128) -> f64.
     section(
         1,
         vec_of(&[
@@ -72,7 +67,6 @@ pub fn module(n: &Names<'_>) -> Vec<u8> {
             vec![0x60, 1, 0x7b, 1, 0x7c],
         ]),
     );
-    // Imports: one function of type 1 and one immutable i64 global.
     let mut imp1 = Vec::new();
     name(n.import_module, &mut imp1);
     name(n.import_field, &mut imp1);
@@ -82,11 +76,9 @@ pub fn module(n: &Names<'_>) -> Vec<u8> {
     name(b"g", &mut imp2);
     imp2.extend_from_slice(&[0x03, 0x7e, 0]);
     section(2, vec_of(&[imp1, imp2]));
-    // Functions 1 (add), 2 (start), 3 (simd).
     section(3, vec_of(&[vec![0], vec![1], vec![2]]));
     section(4, vec_of(&[vec![0x70, 0x01, 1, 2]]));
     section(5, vec_of(&[vec![0x01, 1, 2]]));
-    // Global 1: mutable i32 = 42.
     section(6, vec_of(&[vec![0x7f, 1, 0x41, 42, 0x0b]]));
     let mut e1 = Vec::new();
     name(n.export_func, &mut e1);
@@ -118,7 +110,6 @@ pub fn module(n: &Names<'_>) -> Vec<u8> {
     let mut d2 = vec![0x01];
     name(n.data_passive, &mut d2);
     section(11, vec_of(&[d1, d2]));
-    // `name` custom section: module, function, and local names.
     let mut names = Vec::new();
     name(b"name", &mut names);
     let mut sub = Vec::new();

@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-dex`: Wave 2 Android APK / ZIP / AXML / ARSC / DEX format worker.
-//!
-//! All target-derived text (entry names, class/method/field/string descriptors,
-//! XML tags and values, resource strings, and decompiler identifiers/literals)
-//! is converted strictly into canonical [`lyse_proto::handle::Handle`] values or
-//! closed [`lyse_proto::token::Token`] streams (INV-RED-1..7).
-
 pub mod apk;
 pub mod axml;
 pub mod decompile;
@@ -16,11 +9,8 @@ use lyse_proto::hash::sha256;
 use lyse_proto::id::BinarySha256;
 use lyse_proto::wire::{ContainerKind, ErrorCode, TypedError, WorkerRequest, WorkerResponse};
 
-/// Cap on one Zone 2A request frame read by `w-dex --wire`. The requests `w-dex` serves
-/// are a few dozen bytes; anything larger is refused before allocation.
 pub const MAX_WIRE_REQUEST_LEN: usize = 64 * 1024;
 
-/// Closed summary of an analyzed Android APK or standalone DEX sample.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DexWorkerReport {
     Apk(apk::ApkReport),
@@ -29,7 +19,6 @@ pub enum DexWorkerReport {
     Arsc(axml::ArscReport),
 }
 
-/// Resource limits applied to APK/DEX parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DexLimits {
     pub max_entries: usize,
@@ -53,7 +42,6 @@ impl Default for DexLimits {
     }
 }
 
-/// Detect format from magic bytes and parse into a strictly redacted report.
 pub fn analyze_bytes(data: &[u8], limits: &DexLimits) -> Result<DexWorkerReport, TypedError> {
     if data.len() < 4 {
         return Err(TypedError::new(ErrorCode::ValidationFailed, 1));
@@ -74,12 +62,6 @@ pub fn analyze_bytes(data: &[u8], limits: &DexLimits) -> Result<DexWorkerReport,
     Err(TypedError::new(ErrorCode::Unsupported, 100))
 }
 
-/// Answer one Zone 2A [`WorkerRequest`] about `sample` with exactly one closed
-/// [`WorkerResponse`] (counts, bitmasks, handles, or verified native slice bytes only).
-///
-/// `InspectApk` first checks that `sample` is the file `lysed` named: a length or
-/// SHA-256 mismatch yields `SampleHashMismatch`. Requests other than `InspectApk` and
-/// APK `ExtractContainerSlice` yield `Unsupported`.
 pub fn handle_wire_request(
     req: &WorkerRequest,
     sample: &[u8],
@@ -111,8 +93,6 @@ pub fn handle_wire_request(
     result.unwrap_or_else(WorkerResponse::Error)
 }
 
-/// Format a report as closed tab-separated lines containing strictly enums,
-/// numbers, hex hashes, and canonical handles (zero raw target text).
 pub fn format_closed_report(report: &DexWorkerReport, sample_bytes: &[u8]) -> String {
     use core::fmt::Write as _;
     let mut out = String::new();

@@ -1,20 +1,3 @@
-# Reproducible test corpus builder (ARCHITECTURE.md 9.5, tests/corpus/manifest.toml).
-#
-# Signature:
-#   { pkgs, lib, self, system, guestPkgs ? pkgs }: { corpus = ...; }
-#
-# Produces $out/ containing:
-#   bin/<target_id>            every corpus fixture built on `system`
-#   bin/<target_id>.dSYM       DWARF bundles for Mach-O debug fixtures
-#   markers.json               deterministic canary markers for all *-leak targets
-#   manifest.json              build summary (id, sha256, size, format, isa, toolchain)
-#   verify-sources.json        ground-truth C sources and arities for *-verify targets
-#
-# All 12 ELF and PE targets cross-compile identically on aarch64-darwin,
-# aarch64-linux, and x86_64-linux using pinned clang 21.1.8 + lld 21.1.8
-# (plus a minimal musl 1.2.6 link-time sysroot for Lua 5.4.8). The 7 Mach-O
-# targets additionally build on aarch64-darwin using nixpkgs Darwin clang 21.1.8,
-# ld64, dsymutil, cctools strip, and lipo.
 {
   pkgs,
   lib,
@@ -48,7 +31,6 @@ let
     fileset = ../tests/corpus/src;
   };
 
-  # Deterministic leak markers per tests/corpus/manifest.toml (leak_marker_seed).
   leakSeed = "lyse-leak-v1";
   leakTargetIds = [
     "elf-x86_64-leak"
@@ -71,10 +53,6 @@ let
   markersAttr = lib.genAttrs leakTargetIds (id: (markerInfoFor id).marker);
   markersJsonFile = pkgs.writeText "lyse-corpus-markers.json" (builtins.toJSON markersAttr);
 
-  # Minimal musl link-time sysroot (headers, crt*.o, libc.so) built with
-  # unwrapped clang 21.1.8 + lld 21.1.8 so Lua 5.4.8 cross-compiles to ELF
-  # x86_64 and aarch64 identically on all three supported host systems without
-  # needing cross-GCC or a remote x86_64-linux builder.
   mkMuslSysroot =
     { arch, triple }:
     pkgs.stdenvNoCC.mkDerivation {
@@ -182,19 +160,12 @@ let
       chmod -R u+w "$WORK/src"
       tar -xzf "${luaSrc}" -C "$WORK/lua"
 
-      # Put unwrapped clang first on PATH so `clang` invokes it without
-      # embedding /nix/store paths into argv[0] / DW_AT_producer.
       export PATH="${clangUnwrapped}/bin:$PATH"
       LLVM_STRIP="${llvm}/bin/llvm-strip"
       DSYMUTIL="${llvm}/bin/dsymutil"
 
-      # Map all build and toolchain paths to fixed virtual prefixes so no host
-      # or /nix/store paths leak into DWARF or binary strings.
       PREFIX_MAP="-fdebug-compilation-dir=/src -ffile-prefix-map=$WORK=/src -fdebug-prefix-map=$WORK=/src -ffile-prefix-map=$PWD=/build -fdebug-prefix-map=$PWD=/build -ffile-prefix-map=${clangUnwrapped}=/clang -fdebug-prefix-map=${clangUnwrapped}=/clang -ffile-prefix-map=${clangUnwrapped.lib}=/clang-lib -fdebug-prefix-map=${clangUnwrapped.lib}=/clang-lib"
 
-      # -------------------------------------------------------------------
-      # 1. ELF tiny (freestanding x86_64 & aarch64)
-      # -------------------------------------------------------------------
       build_elf_tiny() {
         local id="$1"
         local triple="$2"
@@ -209,9 +180,6 @@ let
       build_elf_tiny "elf-x86_64-tiny-debug" "x86_64-unknown-linux-gnu"
       build_elf_tiny "elf-aarch64-tiny-debug" "aarch64-unknown-linux-gnu"
 
-      # -------------------------------------------------------------------
-      # 2. ELF Lua 5.4.8 (debug + stripped, x86_64 & aarch64 via musl sysroot)
-      # -------------------------------------------------------------------
       build_elf_lua() {
         local debug_id="$1"
         local stripped_id="$2"
@@ -266,11 +234,6 @@ let
         "${muslSysrootAarch64}" \
         "/lib/ld-musl-aarch64.so.1"
 
-      # -------------------------------------------------------------------
-      # 3. PE x86_64 tiny (freestanding, embedded DWARF)
-      # -------------------------------------------------------------------
-      # Compile to a fixed object path first so lld-link /Brepro hashes a
-      # deterministic input rather than a random temporary .o path.
       mkdir -p "$WORK/obj/pe-x86_64-tiny-debug"
       clang --target=x86_64-pc-windows-msvc -O2 -gdwarf -fno-builtin \
         -frandom-seed="lyse-pe-x86_64-tiny-debug" \
@@ -286,12 +249,6 @@ let
         rm -f pe-x86_64-tiny-debug.pdb
       )
 
-      # -------------------------------------------------------------------
-      # 4. Leak-suite fixtures (ELF x86_64, ELF aarch64, PE x86_64)
-      # -------------------------------------------------------------------
-      # Use -Xclang -dwarf-debug-flags to record a deterministic producer
-      # string carrying LYSE_LEAK_MARKER without embedding /nix/store paths
-      # or host-specific driver flags.
       build_elf_leak() {
         local id="$1"
         local triple="$2"
@@ -342,9 +299,6 @@ let
         rm -f pe-x86_64-leak.pdb
       )
 
-      # -------------------------------------------------------------------
-      # 5. Verifier conformance fixtures (freestanding ELF, general regs only)
-      # -------------------------------------------------------------------
       build_elf_verify() {
         local id="$1"
         local triple="$2"
@@ -361,12 +315,6 @@ let
       build_elf_verify "elf-x86_64-verify" "x86_64-unknown-linux-gnu"
 
       ${lib.optionalString isDarwin ''
-        # -------------------------------------------------------------------
-        # 6. Mach-O fixtures (aarch64-darwin host)
-        # -------------------------------------------------------------------
-        # Use unwrapped clang directly with the nixpkgs Apple SDK + ld64 so
-        # cross-arch (-arch x86_64, -arch arm64e) never collides with
-        # cc-wrapper's host-arch flags or embeds /nix/store paths.
         DARWIN_SDK="$(echo "$SDKROOT")"
         if [ -z "$DARWIN_SDK" ]; then
           DARWIN_SDK="${pkgs.apple-sdk}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
@@ -378,8 +326,6 @@ let
         DARWIN_STRIP="$(command -v strip)"
         DARWIN_LIPO="$(command -v lipo)"
 
-        # Helper: compile Mach-O single-source fixture deterministically,
-        # extract its .dSYM bundle, and normalize object mtimes.
         build_macho_single() {
           local id="$1"
           local arch="$2"
@@ -420,13 +366,11 @@ let
         build_macho_single "macho-arm64-tiny-debug" "arm64" "-O2" "$WORK/src/tiny" "tiny.c"
         build_macho_single "macho-arm64e-tiny-debug" "arm64e" "-O2" "$WORK/src/tiny" "tiny.c"
 
-        # Universal Mach-O (x86_64 + arm64)
         "$DARWIN_LIPO" -create \
           "$OUTBIN/macho-x86_64-tiny-debug" \
           "$OUTBIN/macho-arm64-tiny-debug" \
           -output "$OUTBIN/macho-universal-tiny"
 
-        # Mach-O arm64 Lua 5.4.8 (debug + .dSYM + stripped)
         LUA_MACHO_OBJ="$WORK/obj/macho-arm64-lua-debug"
         mkdir -p "$LUA_MACHO_OBJ"
         (
@@ -464,8 +408,6 @@ let
         cp "$OUTBIN/macho-arm64-lua-debug" "$OUTBIN/macho-arm64-lua-stripped"
         "$DARWIN_STRIP" "$OUTBIN/macho-arm64-lua-stripped"
 
-        # Mach-O arm64 leak fixture (deterministic DW_AT_producer without host
-        # or /nix/store paths).
         LEAK_MACHO_OBJ="$WORK/obj/macho-arm64-leak"
         mkdir -p "$LEAK_MACHO_OBJ"
         (

@@ -1,11 +1,8 @@
-//! Strict std-only RFC 8259 JSON parser and serializer (no `serde`, zero `unsafe`).
-
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 const MAX_DEPTH: usize = 128;
 
-/// Dynamic JSON value with exact 64-bit integer preservation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonValue {
     Null,
@@ -124,14 +121,12 @@ impl JsonValue {
         Some(cur)
     }
 
-    /// Compact single-line RFC 8259 JSON representation (suitable for JSONL).
     pub fn to_compact_string(&self) -> String {
         let mut out = String::new();
         self.write_compact(&mut out);
         out
     }
 
-    /// Pretty-printed 2-space indented JSON representation with trailing newline.
     pub fn to_pretty_string(&self) -> String {
         let mut out = String::new();
         self.write_pretty(&mut out, 0);
@@ -290,7 +285,6 @@ fn format_f64(out: &mut String, f: f64) {
     }
 }
 
-/// Format a quoted JSON string with full RFC 8259 escaping.
 pub fn escape_json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     write_escaped_str(&mut out, s);
@@ -317,7 +311,6 @@ pub fn write_escaped_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// Parse one complete RFC 8259 JSON document.
 pub fn parse_json(input: &str) -> std::result::Result<JsonValue, String> {
     let mut p = Parser {
         bytes: input.as_bytes(),
@@ -389,7 +382,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self, depth: usize) -> std::result::Result<JsonValue, String> {
-        self.pos += 1; // '{'
+        self.pos += 1;
         self.skip_ws();
         let mut map = BTreeMap::new();
         if self.peek() == Some(b'}') {
@@ -422,7 +415,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self, depth: usize) -> std::result::Result<JsonValue, String> {
-        self.pos += 1; // '['
+        self.pos += 1;
         self.skip_ws();
         let mut items = Vec::new();
         if self.peek() == Some(b']') {
@@ -444,7 +437,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_string(&mut self) -> std::result::Result<String, String> {
-        self.pos += 1; // opening '"'
+        self.pos += 1;
         let mut out = String::new();
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
@@ -471,7 +464,6 @@ impl<'a> Parser<'a> {
                         b'u' => {
                             let code = self.parse_hex4()?;
                             if (0xD800..=0xDBFF).contains(&code) {
-                                // High surrogate: must be followed by \uXXXX low surrogate.
                                 if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
                                     return Err(format!(
                                         "unpaired UTF-16 high surrogate at offset {}",
@@ -518,7 +510,6 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 _ => {
-                    // Decode UTF-8 chunk directly up to next '"' or '\\' or control byte.
                     let start = self.pos;
                     while self.pos < self.bytes.len() {
                         let c = self.bytes[self.pos];

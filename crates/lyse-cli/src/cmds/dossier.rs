@@ -1,11 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse dossier 0xVA [--depth 0..3] [--lines S:E] | --audit | --diff <ws>`:
-//! single-call Turn-0 semantic triage packets bounded strictly within INV-OUT-1.
-//!
-//! All metadata, tags, and `.rodata` previews use closed enum labels, allowlisted safe
-//! tokens, canonical handles, and hex numbers only (INV-RED-6/7).
-
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 
@@ -46,24 +40,16 @@ const MAX_CLOSURE_FNS: usize = 8;
 const SHORT_C_LINES: usize = 30;
 const MAX_ROOT_C_WITH_CLOSURE: usize = 72;
 const MAX_ASM_SUMMARY_LINES: usize = 24;
-/// Most body lines of one closure callee; within the packet budget, shorter callees pass
-/// their unused lines on to longer ones ([`plan_callee_lines`]).
 const MAX_CALLEE_BODY_LINES: usize = 72;
 const MAX_AUDIT_SECTION: usize = 12;
 const MAX_ENTRY_POINTS: usize = 12;
-/// Most `## algo_outliers` functions in `lyse dossier --audit`.
 const MAX_AUDIT_OUTLIERS: usize = 6;
-/// Shared bound on the on-demand renders one function dossier waits for.
 const DOSSIER_WAIT_SECS: u32 = 15;
 
-/// Reserved budget for `.rodata` tables in a function dossier so code bodies do not starve them.
 const DOSSIER_RODATA_RESERVE: Budget = Budget {
     lines: 44,
     bytes: 6 * 1024,
 };
-/// Whole-output cap of `lyse dossier <0xVA>`, footer included (the `surface-check.py`
-/// context gate): closure callees share what the header, root body, and the reserved
-/// `## rodata` / `// bind:` trailer leave.
 const DOSSIER_FN_CAP: Budget = Budget {
     lines: 150,
     bytes: 10 * 1024,
@@ -155,10 +141,6 @@ pub fn execute(
     run_fn_dossier(&env, va, depth.unwrap_or(DEFAULT_DEPTH), lines)
 }
 
-// ---------------------------------------------------------------------------
-// `lyse dossier 0xVA [--depth 0..3] [--lines S:E]`
-// ---------------------------------------------------------------------------
-
 fn run_fn_dossier(
     env: &LyseEnv,
     va: u64,
@@ -168,8 +150,6 @@ fn run_fn_dossier(
     let mut snap = WorkspaceSnapshot::open(env)?;
     let mut root_ctx = load_root_ctx(&snap, va)?;
     let mut callees = closure_callees(&snap, va, depth)?;
-    // Render missing or stale bodies first, so the semantic tags, `.rodata` tables, and
-    // `// bind:` line below all reflect the materialized C.
     if let Some(fresh) = materialize_missing(env, &snap, va, &callees, DOSSIER_WAIT_SECS) {
         snap = fresh;
         root_ctx = load_root_ctx(&snap, va)?;
@@ -187,9 +167,7 @@ fn run_fn_dossier(
         callee_sems.insert(cva, semantics::scan_function(env, &snap, cva));
     }
 
-    // Collect deduplicated `.rodata` C arrays across root + closure functions.
     let mut rodata_lines: Vec<String> = Vec::new();
-    // Every deduplicated data reference of root + closure, for the `// bind:` line.
     let mut bind_refs: Vec<DataRef> = Vec::new();
     {
         let mut seen_data: HashSet<u64> = HashSet::new();
@@ -231,12 +209,8 @@ fn run_fn_dossier(
         doc.push(line);
     }
 
-    // Root function C + asm summary (if C unavailable or short).
-    // When closure callees follow and no explicit `--lines` window is requested, cap root
-    // body lines so header + root + closure + `.rodata` all appear in one Turn-0 packet.
     let root_c = fresh_body(&snap, va, FnRenderKind::C);
     let root_asm = fresh_body(&snap, va, FnRenderKind::Asm);
-    // `dat_<hex>` VAs named by the rendered root and closure bodies.
     let mut rendered_vas: Vec<u64> = Vec::new();
     for text in [root_c.as_deref(), root_asm.as_deref()]
         .into_iter()
@@ -308,9 +282,6 @@ fn run_fn_dossier(
         }
     }
 
-    // Internal closure (depth > 0): render every callee first, so the `// bind:` line
-    // sees their `dat_<hex>` VAs and the trailer cost is known before callees share the
-    // remaining budget.
     let mut sections: Vec<CalleeSection> = Vec::with_capacity(callees.len());
     for &cva in &callees {
         let c_sem = callee_sems.get(&cva);
@@ -355,8 +326,6 @@ fn run_fn_dossier(
         sections.push(section);
     }
 
-    // Referenced `.rodata` tables (placed at the end of the doc, or promoted inside the
-    // output budget so they are not dropped when code is long).
     let bind_line = closure_bind_line(&resolver, &snap, &bind_refs, &rendered_vas, &rodata_lines);
     let mut rodata_block = if rodata_lines.is_empty() {
         Vec::new()
@@ -401,10 +370,6 @@ fn run_fn_dossier(
     Ok(ExitCode::Success)
 }
 
-/// Append the `## closure` header and every callee section to `doc`. A `--lines` window
-/// (`paged`) pages through the full document, each callee up to
-/// [`MAX_CALLEE_BODY_LINES`]; otherwise callees share the body room [`DOSSIER_FN_CAP`]
-/// leaves after `doc`, `footer`, and the reserved `tail` ([`plan_callee_lines`]).
 fn push_closure(
     doc: &mut Vec<String>,
     closure_header: String,
@@ -429,18 +394,14 @@ fn push_closure(
     }
 }
 
-/// One closure callee of a function dossier: its `// callee` header and annotated body.
 struct CalleeSection {
     header: String,
     body: Vec<String>,
-    /// `lyse view` flag of the full body (`--c` or `--asm`).
     view_flag: &'static str,
     va: u64,
 }
 
 impl CalleeSection {
-    /// Printed lines with the first `k` body lines: header, body, then a note naming the
-    /// rest when `k` is short.
     fn lines(&self, k: usize) -> Vec<String> {
         let k = k.min(self.body.len());
         let mut out = Vec::with_capacity(k + 2);
@@ -458,10 +419,6 @@ impl CalleeSection {
     }
 }
 
-/// Body lines to print of each callee in `sections` within `room`, by max-min fair
-/// sharing: callees are served shortest first, each taking at most an equal share of
-/// what is left (lines and bytes, header and truncation note included) and at most
-/// [`MAX_CALLEE_BODY_LINES`], so the lines a short callee leaves pass on to longer ones.
 fn plan_callee_lines(sections: &[CalleeSection], room: Budget) -> Vec<usize> {
     let mut order: Vec<usize> = (0..sections.len()).collect();
     order.sort_by_key(|&i| (sections[i].body.len(), i));
@@ -490,14 +447,11 @@ fn load_root_ctx(snap: &WorkspaceSnapshot, va: u64) -> Result<FnContext, CliErro
     })
 }
 
-/// Internal callees of `va` up to `depth`, without `va` itself.
 fn closure_callees(snap: &WorkspaceSnapshot, va: u64, depth: u8) -> Result<Vec<u64>, CliError> {
     let closure = snap.expand_app_callees(&[va], depth, MAX_CLOSURE_FNS)?;
     Ok(closure.into_iter().filter(|&v| v != va).collect())
 }
 
-/// Body of the published `fn/<va>.<kind>` file when its generation is at least the
-/// `need_gen` of `va` in `facts.db` (INV-GEN-2); a stale render reads as missing.
 pub(crate) fn fresh_body(snap: &WorkspaceSnapshot, va: u64, kind: FnRenderKind) -> Option<String> {
     let need = snap
         .lookup_fn(va)
@@ -507,8 +461,6 @@ pub(crate) fn fresh_body(snap: &WorkspaceSnapshot, va: u64, kind: FnRenderKind) 
     read_fresh_fn_file(&snap.ws_dir, va, kind, need).map(|(_, body)| body)
 }
 
-/// Renders the dossier of `root` needs but no fresh file holds: root C and asm, each
-/// callee's C, and a callee's asm when its C is missing too.
 fn missing_renders(
     snap: &WorkspaceSnapshot,
     root: u64,
@@ -532,10 +484,6 @@ fn missing_renders(
     out
 }
 
-/// Ask `lysed` for every render in [`missing_renders`] and wait at most `wait_secs` for
-/// all of them; the reopened snapshot when anything was dispatched. `None` when nothing
-/// is missing, no `lysed` socket exists, or `lysed` cannot render (the dossier then uses
-/// whatever fresh files are cached).
 fn materialize_missing(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -550,7 +498,6 @@ fn materialize_missing(
     materialize_fn_renders(env, snap, &targets, wait_secs).ok()
 }
 
-/// Half-open `[va, va + len)` ranges of `--data 0xVA:LEN:` specs already printed in `rodata_lines`.
 pub(crate) fn printed_bind_ranges(rodata_lines: &[String]) -> Vec<(u64, u64)> {
     const NEEDLE: &str = "--data 0x";
     let mut out = Vec::new();
@@ -579,10 +526,6 @@ pub(crate) fn printed_bind_ranges(rodata_lines: &[String]) -> Vec<(u64, u64)> {
     out
 }
 
-/// At most one `// bind: --data ...` line for the tables of the root and its closure
-/// (`xref` data references, then `dat_<hex>` VAs of the rendered bodies) not covered by
-/// a `--data` spec already printed in the `.rodata` previews. Specs, closed tags, and
-/// hex previews of small objects whose bytes no `// rodata 0xVA (` line already shows.
 fn closure_bind_line(
     resolver: &InlineRodataResolver,
     snap: &WorkspaceSnapshot,
@@ -605,11 +548,6 @@ fn closure_bind_line(
     resolver.compact_bind_line_previewing(snap, &refs, &vas, previewed)
 }
 
-/// `.rodata` tags of invertible byte-substitution tables (`// rodata` previews and the
-/// `// bind:` line). Hash, CRC, and stream-cipher constants (`sha256-k`, `crc32-table`,
-/// `chacha-const`, ...) and the non-bijective `des-sbox` are deliberately absent: those
-/// functions are rarely solvable for an input, and the hint distracted `locate`,
-/// `classify`, and `hostile` tasks into running `solve`.
 const SOLVE_TABLE_TAGS: [&str; 4] = [
     "sbox-256,bijective",
     "sbox-256,involution",
@@ -617,12 +555,6 @@ const SOLVE_TABLE_TAGS: [&str; 4] = [
     "aes-inv-sbox",
 ];
 
-/// One `// solve:` line naming `lyse solve` for a function that looks like an invertible
-/// cipher: a bijective substitution table tagged in `tail` (its `## rodata`, `// rodata`,
-/// and `// bind:` lines) or hardware AES instructions (`FN_FLAG_CRYPTO_ISA`). Bit mixing,
-/// crypto constants, hash `algo=` hits, and untagged `.rodata` blobs never count. The
-/// suggested symbolic buffer is a 16- or 32-byte bound object's size (a block or compare
-/// target), else 16.
 fn solve_hint(va: u64, flags: u32, tail: &[String]) -> Option<String> {
     let tagged = tail
         .iter()
@@ -707,10 +639,6 @@ fn push_ctx_relations(ctx: &FnContext, doc: &mut Vec<String>) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// `lyse dossier --audit [--lines S:E]`
-// ---------------------------------------------------------------------------
-
 fn run_audit_dossier(env: &LyseEnv, range: Option<LineRange>) -> Result<ExitCode, CliError> {
     let snap = WorkspaceSnapshot::open(env)?;
     let triage = snap.load_triage_summary()?;
@@ -735,7 +663,6 @@ fn run_audit_dossier(env: &LyseEnv, range: Option<LineRange>) -> Result<ExitCode
         snap.manifest.app_fns, snap.manifest.lib_fns
     ));
 
-    // 1. Top algorithm / hash / crypto functions.
     let algo_hits = sem.top_algo_fns(MAX_AUDIT_SECTION);
     doc.push(format!("## algo ({})", algo_hits.len()));
     if algo_hits.is_empty() {
@@ -757,8 +684,6 @@ fn run_audit_dossier(env: &LyseEnv, range: Option<LineRange>) -> Result<ExitCode
         }
     }
 
-    // 1b. Functions whose `fn_profile` counters look like an unrecognized round function
-    // (indexed snapshots only), besides those already listed above.
     let outliers: Vec<_> = snap
         .load_fn_algo_outliers(MAX_AUDIT_OUTLIERS + algo_hits.len())
         .into_iter()
@@ -777,7 +702,6 @@ fn run_audit_dossier(env: &LyseEnv, range: Option<LineRange>) -> Result<ExitCode
         }
     }
 
-    // 2. Top defensive audit-hint functions with their API calls & guards.
     let audit_hits = sem.top_audit_fns(MAX_AUDIT_SECTION);
     doc.push(format!("## audit ({})", audit_hits.len()));
     if audit_hits.is_empty() {
@@ -799,7 +723,6 @@ fn run_audit_dossier(env: &LyseEnv, range: Option<LineRange>) -> Result<ExitCode
         }
     }
 
-    // 3. Top non-library entry points (roots with in_deg == 0 first, then highest centrality/size).
     let mut entries: Vec<&crate::db::FnViewRow> = app_rows.iter().collect();
     entries.sort_by_key(|r| {
         (
@@ -859,12 +782,6 @@ fn run_audit_dossier(env: &LyseEnv, range: Option<LineRange>) -> Result<ExitCode
     Ok(ExitCode::Success)
 }
 
-// ---------------------------------------------------------------------------
-// Bounded packet writer (strict INV-OUT-1: <= 200 lines & <= 32 KiB + footer)
-// ---------------------------------------------------------------------------
-
-/// Body budget of a packet within `cap`, after `footer` and, when it fits with room to
-/// spare, the reserved tail (`.rodata` tables): `(body_budget, keep_tail)`.
 fn body_capacity(cap: Budget, footer: &str, reserved_tail: &[String]) -> (Budget, bool) {
     let avail = cap.saturating_sub(Budget::of_lines(std::slice::from_ref(&footer)));
     let tail_cost = Budget::of_lines(reserved_tail);
@@ -879,8 +796,6 @@ fn body_capacity(cap: Budget, footer: &str, reserved_tail: &[String]) -> (Budget
     (body_budget, keep_tail)
 }
 
-/// Body lines of `body_budget` once one line and 256 bytes are held back for the
-/// truncation note.
 fn body_lines_room(body_budget: Budget) -> Budget {
     Budget {
         lines: body_budget.lines.saturating_sub(1),
@@ -897,8 +812,6 @@ fn emit_packet_bounded<W: Write>(
     footer: &str,
     out: &mut W,
 ) -> Result<(), CliError> {
-    // Combine body + reserved_tail when a `--lines` window is requested; otherwise reserve
-    // room for `reserved_tail` (e.g. `.rodata` tables) so long code never starves them.
     let footer_cost = Budget::of_lines(std::slice::from_ref(&footer));
     let avail = cap.saturating_sub(footer_cost);
 
@@ -1021,7 +934,6 @@ mod tests {
         );
     }
 
-    /// `n` distinct lines of `width` bytes each, prefixed by `tag`.
     fn filler(tag: &str, n: usize, width: usize) -> Vec<String> {
         (0..n)
             .map(|i| {
@@ -1043,8 +955,6 @@ mod tests {
         }
     }
 
-    /// The function dossier as `run_fn_dossier` assembles and prints it: header and root
-    /// lines, the closure, then the `## rodata` / `// bind:` trailer and the footer.
     fn render_fn_dossier(
         root: &[String],
         sections: &[CalleeSection],
@@ -1097,7 +1007,6 @@ mod tests {
 
     #[test]
     fn solve_hint_fires_on_invertible_cipher_indicators() {
-        // Bijective substitution tables, in a `// bind:` line or a `// rodata` preview.
         for tail in [
             "// bind: --data 0x402020:256:u8 # 0x402020=sbox-256,bijective",
             "// bind: --data 0x402020:256:u8 # 0x402020=sbox-256,involution",
@@ -1108,12 +1017,10 @@ mod tests {
         ] {
             assert_eq!(hint(0, &[tail]).as_deref(), Some(WANT16), "{tail}");
         }
-        // Hardware AES (AES-NI / ARMv8 AES) alone suffices.
         assert_eq!(
             hint(lyse_proto::FN_FLAG_CRYPTO_ISA, &[]).as_deref(),
             Some(WANT16)
         );
-        // A 32-byte compare target sizes the buffer.
         assert_eq!(
             hint(
                 0,
@@ -1129,7 +1036,6 @@ mod tests {
     #[test]
     fn solve_hint_ignores_hash_crc_mixing_and_plain_tables() {
         assert_eq!(hint(0, &[]), None);
-        // Bit mixing and crypto constants are hashes as often as ciphers.
         for flags in [
             lyse_proto::FN_FLAG_BITMIX,
             lyse_proto::FN_FLAG_CRYPTO_CONST,
@@ -1137,7 +1043,6 @@ mod tests {
         ] {
             assert_eq!(hint(flags, &[]), None, "{flags:#x}");
         }
-        // Hash, CRC, stream-cipher, and non-bijective tables, and untagged blobs.
         for tail in [
             "// bind: --data 0x402000:8:u64",
             "// bind: --data 0x402000:16:u8 --data 0x402020:256:u8 # 0x402000=hex:00",
@@ -1181,7 +1086,6 @@ mod tests {
         let tail = rodata_tail(6);
         let (_, text) = render_fn_dossier(&root, &sections, &tail);
         let lines: Vec<&str> = text.lines().collect();
-        // The 60-line callee prints whole: no `// ... more lines` note, no truncation.
         assert!(!text.contains("more lines (lyse view"), "{text}");
         assert!(!text.contains("# truncated"), "{text}");
         assert!(text.contains("    v_401100 line 59;"), "{text}");
@@ -1189,7 +1093,6 @@ mod tests {
         assert!(lines.len() <= DOSSIER_FN_CAP.lines, "{}", lines.len());
         assert!(text.len() <= DOSSIER_FN_CAP.bytes, "{}", text.len());
 
-        // A callee longer than the per-callee maximum stops there with a note.
         let (_, text) = render_fn_dossier(&root, &[callee(0x401100, 90)], &tail);
         assert!(text.contains(&format!("    v_401100 line {};", MAX_CALLEE_BODY_LINES - 1)));
         assert!(text.contains(&format!(
@@ -1209,7 +1112,6 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines.len() <= DOSSIER_FN_CAP.lines, "{}", lines.len());
         assert!(text.len() <= DOSSIER_FN_CAP.bytes, "{}", text.len());
-        // Callees fit the body room, so nothing is cut and the trailer stays whole.
         assert!(!text.contains("# truncated"), "{text}");
         for s in &sections {
             assert!(text.contains(&s.header), "{text}");
@@ -1219,7 +1121,6 @@ mod tests {
         }
         assert!(lines.last().unwrap().starts_with("# lyse gen=2 "));
 
-        // Equal bodies get equal shares (within one line).
         let (body_budget, keep_tail) = body_capacity(DOSSIER_FN_CAP, "# footer", &tail);
         assert!(keep_tail);
         let room = body_lines_room(body_budget).saturating_sub(Budget {
@@ -1255,10 +1156,7 @@ mod tests {
             bytes: 64 * 1024,
         };
         let allot = plan_callee_lines(&sections, room);
-        // The short callee prints whole (header + 5 lines); the long ones split the rest
-        // (each with header and note): (90 - 6) / 2 = 42 lines, 40 of them body.
         assert_eq!(allot, vec![40, 5, 40]);
-        // Byte room binds too: header, 12 body lines, and the note fill it exactly.
         let s = &sections[0];
         let exact = Budget::of_lines(&s.lines(12));
         let tight = Budget {
@@ -1266,15 +1164,12 @@ mod tests {
             bytes: exact.bytes,
         };
         assert_eq!(plan_callee_lines(&sections[..1], tight), vec![12]);
-        // No room at all: headers and notes only.
         assert_eq!(
             plan_callee_lines(&sections, Budget { lines: 0, bytes: 0 }),
             vec![0, 0, 0]
         );
     }
 
-    /// Workspace with app functions 0x401000 (`c_need_gen=2`, `asm_need_gen=0`) and
-    /// 0x402000 (both 0), plus a state dir without a `lysed` socket.
     fn fresh_workspace(tag: &str) -> (std::path::PathBuf, WorkspaceSnapshot, LyseEnv) {
         let dir = std::env::temp_dir().join(format!("lyse-dossier-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1325,7 +1220,6 @@ mod tests {
     #[test]
     fn stale_renders_read_as_missing() {
         let (dir, snap, _env) = fresh_workspace("fresh");
-        // `fn.c_need_gen = 2`: a gen-0 C render is stale, while gen-0 asm is fresh.
         write_fn(&snap, 0x401000, "c", 0);
         write_fn(&snap, 0x401000, "asm", 0);
         assert_eq!(fresh_body(&snap, 0x401000, FnRenderKind::C), None);
@@ -1339,7 +1233,6 @@ mod tests {
             ]
         );
 
-        // A render at the required generation is fresh; a callee with C needs no asm.
         write_fn(&snap, 0x401000, "c", 2);
         write_fn(&snap, 0x402000, "c", 0);
         assert!(
@@ -1354,12 +1247,9 @@ mod tests {
     fn missing_renders_degrade_offline_without_lysed() {
         let (dir, snap, env) = fresh_workspace("offline");
         assert!(!missing_renders(&snap, 0x401000, &[0x402000]).is_empty());
-        // No socket: nothing is dispatched and the cached files stay in use.
         assert!(!env.daemon_sock().exists());
         assert!(materialize_missing(&env, &snap, 0x401000, &[0x402000], 1).is_none());
 
-        // A stale socket path nobody listens on: the request fails and the dossier
-        // degrades instead of failing.
         std::fs::create_dir_all(env.daemon_sock().parent().unwrap()).unwrap();
         std::fs::write(env.daemon_sock(), b"").unwrap();
         let err = materialize_fn_renders(&env, &snap, &[(0x401000, FnRenderKind::C)], 1)
@@ -1368,7 +1258,6 @@ mod tests {
         assert_eq!(err.code, ExitCode::DaemonUnavailable);
         assert!(materialize_missing(&env, &snap, 0x401000, &[0x402000], 1).is_none());
 
-        // Nothing missing: no request even with a socket present.
         write_fn(&snap, 0x401000, "c", 2);
         write_fn(&snap, 0x401000, "asm", 0);
         write_fn(&snap, 0x402000, "c", 0);

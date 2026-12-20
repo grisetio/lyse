@@ -292,7 +292,6 @@ def classify_api_family(api_name: Any) -> str:
     """Classify a Windows API name into a closed API-family enum (never echoes input)."""
     if not isinstance(api_name, str) or not api_name:
         return "other"
-    # Strip module prefix like "kernel32.CreateFileA" or "kernel32!CreateFileW".
     short = api_name.rsplit(".", 1)[-1].rsplit("!", 1)[-1].strip().lower()
     for prefixes, family in _API_PREFIX_MAP:
         for prefix in prefixes:
@@ -437,8 +436,6 @@ def _redact_api_arg(index: int, pc: int, arg: Any) -> dict[str, Any]:
     """Redact one API call argument: pure integers remain ints, everything else is hashed."""
     if _is_strict_int(arg):
         return {"index": index, "kind": "int", "value": int(arg) & MAX_U64}
-    # Even a string like "0x1000" could be a target string; only numeric int stays int,
-    # while strings/bytes/dicts/lists are always hashed to canonical handles.
     raw = _to_raw_bytes(arg)
     return {
         "index": index,
@@ -506,7 +503,6 @@ def redact_speakeasy_report(
                     }
                 )
 
-        # Redact registry operations
         raw_reg = ep.get("registry_access", [])
         if isinstance(raw_reg, list):
             for r in raw_reg:
@@ -533,7 +529,6 @@ def redact_speakeasy_report(
                     }
                 )
 
-        # Redact file operations
         raw_files = ep.get("file_access", [])
         if isinstance(raw_files, list):
             for f_item in raw_files:
@@ -554,7 +549,6 @@ def redact_speakeasy_report(
                     }
                 )
 
-        # Redact network indicators
         raw_net = ep.get("network_events", {})
         if isinstance(raw_net, dict):
             for proto_key, events in raw_net.items():
@@ -582,7 +576,6 @@ def redact_speakeasy_report(
                         }
                     )
 
-        # Redact decoded / dynamically written buffers (hash + VA handle only)
         raw_bufs = ep.get("decoded_buffers", [])
         if isinstance(raw_bufs, list):
             for buf in raw_bufs:

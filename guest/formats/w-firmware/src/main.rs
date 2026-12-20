@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-firmware` CLI binary: parses SquashFS and UEFI firmware volumes/capsules
-//! into closed handle-only summaries on stdout, with typed error codes only on
-//! stderr.
-
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;

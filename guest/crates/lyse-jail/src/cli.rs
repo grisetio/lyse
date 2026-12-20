@@ -1,13 +1,9 @@
-//! Command-line parsing for the `lyse-jail` binary. Platform-independent and
-//! free of external dependencies.
-
 use crate::arch::Arch;
 use crate::config::{FsRules, LandlockMode, Limits, RunConfig};
 use crate::profile::{Mode, Profile, Violation};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-/// Usage text printed by `--help` and on usage errors.
 pub const USAGE: &str = "\
 usage:
   lyse-jail --profile strict-rust|jvm-decompiler [options] -- <cmd> [args...]
@@ -36,34 +32,21 @@ exit status: the program's own status, 128+N if it died from signal N,
 does not exist. --self-test exits 0 iff every probe passes.
 ";
 
-/// A parsed command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    /// Run a program in the jail.
     Run(Box<RunConfig>),
-    /// Exercise the profile's denied syscalls in a jailed child.
     SelfTest(Profile),
-    /// Internal: run probes as an already-jailed target (used by
-    /// `--self-test` to check the launcher path end to end).
     SelfTestProbe(Profile),
-    /// Internal: running under the exec gate only (used by `--self-test`).
     SelfTestGate,
-    /// Print the compiled filter.
     DumpFilter {
-        /// Profile.
         profile: Profile,
-        /// Architecture.
         arch: Arch,
-        /// Install mode.
         mode: Mode,
     },
-    /// Print usage.
     Help,
-    /// Print the version.
     Version,
 }
 
-/// A usage error with a message for stderr.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsageError(pub String);
 
@@ -106,7 +89,6 @@ fn path(flag: &str, v: &OsStr) -> Result<PathBuf, UsageError> {
     Ok(PathBuf::from(v))
 }
 
-/// Parse the arguments after `argv[0]`.
 pub fn parse<I>(args: I) -> Result<Command, UsageError>
 where
     I: IntoIterator<Item = OsString>,
@@ -386,7 +368,6 @@ mod tests {
         assert_eq!(r.violation, Violation::KillProcess);
         assert_eq!(r.landlock, LandlockMode::Required);
         assert_eq!(r.program, OsString::from("/jdk/bin/java"));
-        // Everything after `--` belongs to the program, even flag-like words.
         assert_eq!(
             r.args,
             vec![OsString::from("-jar"), OsString::from("--profile")]
@@ -428,7 +409,6 @@ mod tests {
             Command::SelfTestProbe(Profile::JvmDecompiler)
         );
         assert_eq!(p(&["--self-test-gate"]).unwrap(), Command::SelfTestGate);
-        // The sentinel used by exec-escape probes must be a usage error.
         assert!(p(&["--exec-escape-sentinel"]).is_err());
         assert!(p(&["--self-test", "strict-rust", "--ro", "/"]).is_err());
         assert!(p(&["--self-test", "strict-rust", "--", "x"]).is_err());

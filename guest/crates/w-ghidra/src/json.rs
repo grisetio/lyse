@@ -1,27 +1,17 @@
-//! Minimal strict JSON (RFC 8259) parser and string emitter.
-//!
-//! Written for the narrow line-delimited JSON-RPC 2.0 channel to the Ghidra
-//! post-script, so `w-ghidra` needs no third-party crates. Errors carry only
-//! enum codes and byte offsets, never input text (INV-RED-5).
-
 use core::fmt;
 
-/// Maximum nesting depth of arrays and objects.
 pub const MAX_DEPTH: usize = 64;
 
-/// A parsed JSON value. Object members keep their input order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
     Bool(bool),
-    /// Raw, grammar-checked number literal.
     Number(String),
     String(String),
     Array(Vec<Value>),
     Object(Vec<(String, Value)>),
 }
 
-/// Parse failure. Carries no input bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonError {
     InvalidUtf8,
@@ -54,7 +44,6 @@ impl fmt::Display for JsonError {
 impl std::error::Error for JsonError {}
 
 impl Value {
-    /// Member lookup on an object. Returns `None` for non-objects.
     pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
             Self::Object(members) => members.iter().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -87,7 +76,6 @@ impl Value {
         matches!(self, Self::Object(_))
     }
 
-    /// Non-negative integer literal without fraction or exponent.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Number(raw) => raw.parse::<u64>().ok(),
@@ -95,7 +83,6 @@ impl Value {
         }
     }
 
-    /// Integer literal without fraction or exponent.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Self::Number(raw) => raw.parse::<i64>().ok(),
@@ -103,8 +90,6 @@ impl Value {
         }
     }
 
-    /// An address or wide value: a `"0x..."` hex string (at most 16 digits)
-    /// or a non-negative integer literal.
     pub fn as_addr(&self) -> Option<u64> {
         match self {
             Self::String(s) => parse_hex_u64(s),
@@ -114,7 +99,6 @@ impl Value {
     }
 }
 
-/// Parse `0x` or `0X` followed by 1 to 16 hex digits.
 pub fn parse_hex_u64(s: &str) -> Option<u64> {
     let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
     if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -123,7 +107,6 @@ pub fn parse_hex_u64(s: &str) -> Option<u64> {
     u64::from_str_radix(hex, 16).ok()
 }
 
-/// Parse exactly one JSON value from `input`, allowing surrounding whitespace.
 pub fn parse(input: &[u8]) -> Result<Value, JsonError> {
     let text = core::str::from_utf8(input).map_err(|_| JsonError::InvalidUtf8)?;
     let mut p = Parser {
@@ -317,10 +300,9 @@ impl Parser<'_> {
     }
 
     fn string(&mut self) -> Result<String, JsonError> {
-        self.pos += 1; // opening quote
+        self.pos += 1;
         let mut out = String::new();
         loop {
-            // Copy the longest run of plain characters at once.
             let run_start = self.pos;
             while let Some(b) = self.peek() {
                 if b == b'"' || b == b'\\' || b < 0x20 {
@@ -358,8 +340,6 @@ impl Parser<'_> {
         }
     }
 
-    /// Decode the payload of `\uXXXX`, joining surrogate pairs. A lone
-    /// surrogate becomes U+FFFD.
     fn unicode_escape(&mut self) -> Result<char, JsonError> {
         let hi = self.hex4()?;
         if (0xD800..0xDC00).contains(&hi) {
@@ -379,7 +359,6 @@ impl Parser<'_> {
     }
 }
 
-/// Append `s` to `out` as a quoted JSON string.
 pub fn write_str(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {

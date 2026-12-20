@@ -1,37 +1,3 @@
-//! Closed translation of the Ghidra token stream into [`Token`] (§6.2).
-//!
-//! `LyseDecompileRpc.java` walks Ghidra's `ClangTokenGroup` and emits one JSON
-//! object per token. This module is the only consumer of that stream, and it
-//! treats every byte as hostile:
-//!
-//! - Comments and any unknown token kind are dropped (INV-RED-2).
-//! - A name becomes text only through a `SAFE_TOKENS` index (INV-RED-3).
-//! - Every other name, string, type, or field becomes an address, a handle, a
-//!   hashed type ID, a dense local slot, or a dense label ordinal.
-//! - Syntax text is re-tokenized against the closed keyword, operator, and
-//!   punctuation enums. Unknown identifiers become a [`DiagCode`].
-//!
-//! No input string is ever copied into the output.
-//!
-//! # Token objects (`"k"` selects the kind)
-//!
-//! | `k` | Fields | Output |
-//! |---|---|---|
-//! | `syn` | `t` text, `u` unary hint | Keywords, operators, punctuation, numbers, spaces |
-//! | `sp` | | `Layout::Space` |
-//! | `br` | `i` indent | `Layout::Newline` plus `Indent`/`Dedent` |
-//! | `num` | `v` value, `w` bits, `r` radix, `neg`, `fp` | `Number` |
-//! | `var` | `v` local identity | `Local(slot)` |
-//! | `glob` | `a` address, `n` name | `SafeToken` or `DataRef` |
-//! | `fn` | `a` entry, `n` name | `SafeToken` or `FnRef` |
-//! | `ext` | `a` reference address, `n` imported name | `SafeToken` or `SymRef` |
-//! | `str` | `a` address, `h` 12-hex hash of raw bytes | `StrRef` |
-//! | `type` | `n` name, `tp` path, `bi` builtin, `sz` size | `Keyword`, `SafeToken`, or `TypeRef` |
-//! | `field` | `tp` parent path, `o` offset | `FieldRef` |
-//! | `label` | `a` address | `Label(ord)` |
-//! | `diag` | `c` code | `Diag` |
-//! | `cmt` or anything else | | dropped |
-
 use std::collections::HashMap;
 
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
@@ -43,14 +9,10 @@ use lyse_proto::wire::MAX_TOKENS_PER_STREAM;
 
 use crate::json::Value;
 
-/// Most `Layout::Space` tokens emitted for one whitespace run.
 const MAX_SPACE_RUN: usize = 16;
-/// Deepest indentation the translator tracks.
 const MAX_INDENT_DEPTH: usize = 256;
-/// Domain separator for hashed type IDs.
 const TYPE_ID_DOMAIN: &[u8] = b"lyse/w-ghidra/type-id/v1\0";
 
-/// Why a decompile result could not be translated at all. Carries no input text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranslateError {
     NotObject,
@@ -59,7 +21,6 @@ pub enum TranslateError {
     EntryMismatch,
 }
 
-/// Counters for what the translator discarded. Numbers only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
     pub comments_dropped: u32,
@@ -67,16 +28,13 @@ pub struct Stats {
     pub truncated: bool,
 }
 
-/// A translated function body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Translated {
-    /// Entry address in lyse's address space.
     pub entry_va: u64,
     pub tokens: Vec<Token>,
     pub stats: Stats,
 }
 
-/// Address translation between lyse and Ghidra: `ghidra = lyse + delta`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AddrMap {
     pub delta: u64,
@@ -92,19 +50,14 @@ impl AddrMap {
     }
 }
 
-/// Stable 32-bit type ID derived from a Ghidra data type path. The path is
-/// hashed with a domain separator and never leaves the guest.
 pub fn type_id_for(path: &str) -> u32 {
     let mut buf = Vec::with_capacity(TYPE_ID_DOMAIN.len() + path.len());
     buf.extend_from_slice(TYPE_ID_DOMAIN);
     buf.extend_from_slice(path.as_bytes());
     let d = sha256(&buf);
-    // 0 is reserved for "unknown parent type".
     u32::from_be_bytes([d[0], d[1], d[2], d[3]]).max(1)
 }
 
-/// Translate a `decompile` result object. `expected_ghidra_va` is the entry
-/// the adapter asked for; a result for any other function is rejected.
 pub fn translate_result(
     result: &Value,
     expected_ghidra_va: u64,
@@ -134,7 +87,6 @@ pub fn translate_result(
     })
 }
 
-/// Translate a token array. Never fails: malformed entries are dropped.
 pub fn translate_tokens(
     items: &[Value],
     map: AddrMap,
@@ -160,7 +112,6 @@ struct Translator {
     indents: Vec<u64>,
 }
 
-/// Room kept free for the trailing `TruncatedFunction` diagnostic.
 const TOKEN_BUDGET: usize = MAX_TOKENS_PER_STREAM - 1;
 
 impl Translator {
@@ -184,7 +135,6 @@ impl Translator {
             self.stats.truncated = true;
             return;
         }
-        // Belt and braces: every constructed token is valid by construction.
         if tok.validate().is_ok() {
             self.out.push(tok);
         } else {
@@ -247,8 +197,6 @@ impl Translator {
         let Some(level) = item.get("i").and_then(Value::as_u64) else {
             return;
         };
-        // Unit-agnostic: each strictly deeper level is one Indent; returning
-        // to a shallower level pops one Dedent per stacked level.
         while self.indents.len() > 1 && level < *self.indents.last().unwrap_or(&0) {
             self.indents.pop();
             self.push(Token::Layout(Layout::Dedent));
@@ -412,7 +360,6 @@ impl Translator {
         }
     }
 
-    /// Re-tokenize engine syntax text against the closed enums.
     fn syntax(&mut self, text: &str, unary: bool) {
         let b = text.as_bytes();
         let mut i = 0;
@@ -445,7 +392,6 @@ impl Translator {
             } else if c.is_ascii_digit() {
                 i = self.literal(b, i);
             } else if c == b'"' || c == b'\'' {
-                // A quoted literal never belongs in syntax text. Skip it whole.
                 i += 1;
                 while i < b.len() && b[i] != c {
                     i += if b[i] == b'\\' { 2 } else { 1 };
@@ -456,7 +402,6 @@ impl Translator {
                 self.push(tok);
                 i += len;
             } else {
-                // Unknown byte or a non-ASCII character: drop the whole char.
                 let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
                 self.stats.unknown_dropped += 1;
                 i += ch_len;
@@ -470,13 +415,10 @@ impl Translator {
         } else if let Some(idx) = safe_token_for(word) {
             self.push(Token::SafeToken(idx));
         } else {
-            // Engine intrinsics (CONCAT44, ZEXT48, halt_baddata, ...) or
-            // anything hostile: reveal only that something was there.
             self.push(Token::Diag(DiagCode::UnknownIntrinsic));
         }
     }
 
-    /// Parse a numeric literal starting at `i` and return the index after it.
     fn literal(&mut self, b: &[u8], start: usize) -> usize {
         let mut i = start;
         let hex = b.len() > i + 1 && b[i] == b'0' && (b[i + 1] == b'x' || b[i + 1] == b'X');
@@ -487,8 +429,6 @@ impl Translator {
         }
         let digits = core::str::from_utf8(&b[digits_start..i]).unwrap_or("");
         let parsed = u64::from_str_radix(digits, radix).ok();
-        // Integer suffixes and any trailing identifier characters belong to
-        // the literal (for example `10U`, `0x1fULL`, or a malformed `1.5f`).
         while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
             i += 1;
         }
@@ -507,8 +447,6 @@ impl Translator {
     }
 }
 
-/// Allowlisted name lookup, accepting one leading underscore for Mach-O C
-/// symbols (`_malloc`). The result is only ever an index into `SAFE_TOKENS`.
 pub fn safe_token_for(name: &str) -> Option<u16> {
     lookup_safe_token(name).or_else(|| name.strip_prefix('_').and_then(lookup_safe_token))
 }
@@ -519,7 +457,6 @@ fn keyword_for(word: &str) -> Option<Keyword> {
         .find(|k| k.as_str() == word)
 }
 
-/// Longest match of operator or punctuation text at the start of `b`.
 fn match_symbol(b: &[u8], unary: bool) -> Option<(Token, usize)> {
     let mut best: Option<(Token, usize)> = None;
     let mut consider = |tok: Token, s: &str| {
@@ -528,7 +465,6 @@ fn match_symbol(b: &[u8], unary: bool) -> Option<(Token, usize)> {
         }
     };
     for op in (1..=64u16).filter_map(Operator::from_u16) {
-        // `*` and `&` resolve to Mul/BitAnd unless the engine said unary.
         let skip = match op {
             Operator::Deref | Operator::AddrOf => !unary,
             Operator::Mul | Operator::BitAnd => unary,
@@ -539,7 +475,6 @@ fn match_symbol(b: &[u8], unary: bool) -> Option<(Token, usize)> {
         }
     }
     for p in (1..=32u8).filter_map(Punct::from_u8) {
-        // `!` is always the logical-not operator in pseudocode.
         if p != Punct::Bang {
             consider(Token::Punct(p), p.as_str());
         }
@@ -547,7 +482,6 @@ fn match_symbol(b: &[u8], unary: bool) -> Option<(Token, usize)> {
     best
 }
 
-/// Map a Ghidra built-in data type name to a closed keyword.
 fn builtin_keyword(name: &str, size: u64) -> Option<Keyword> {
     let by_size = |signed: bool| -> Option<Keyword> {
         Some(match (signed, size) {

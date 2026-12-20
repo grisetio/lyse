@@ -1,12 +1,3 @@
-//! INV-RED-7 unique-marker leak test for the T3 adapter.
-//!
-//! A hostile mock Ghidra puts a fresh random marker in comments, variable,
-//! function, import, global, type, field, and label names, string literals,
-//! syntax text, numeric fields, diagnostics, JSON-RPC error messages,
-//! notifications, stdout log noise, and stderr. The full `serve()` pipeline
-//! runs over framed `WorkerRequest`s, and the encoded `WorkerResponse` bytes
-//! must contain the marker in neither UTF-8 nor UTF-16.
-
 use std::io::Cursor;
 
 use lyse_proto::wire::{MAX_FRAME_LEN, WireCodec, WorkerRequest, WorkerResponse};
@@ -35,7 +26,6 @@ fn assert_no_marker(bytes: &[u8], marker: &str) {
     ] {
         assert!(!find(bytes, &needle), "marker leaked as {label}");
     }
-    // A distinctive substring must not leak either.
     let half = &marker[..marker.len() / 2];
     assert!(!find(bytes, half.as_bytes()), "marker prefix leaked");
 }
@@ -87,13 +77,11 @@ fn hostile_engine_output_never_reaches_the_wire() {
             _ => None,
         })
         .collect();
-    // Non-vacuous: hostile functions still produce translated output.
     assert_eq!(results.len(), 3);
     for tokens in results {
         assert!(tokens.len() > 20);
         for t in tokens {
             assert!(t.validate().is_ok());
-            // Debug formatting is what a careless log line would print.
             assert_no_marker(format!("{t:?}").as_bytes(), &marker);
         }
     }
@@ -107,7 +95,6 @@ fn hostile_engine_output_never_reaches_the_wire() {
 
 #[test]
 fn leak_check_detects_a_planted_marker() {
-    // Guard against a vacuous search.
     let marker = format!("LyseLeakMarker{}", new_nonce());
     let mut planted = b"prefix".to_vec();
     planted.extend(utf16(&marker, true));

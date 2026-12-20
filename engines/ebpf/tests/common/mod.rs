@@ -1,6 +1,3 @@
-//! Shared fixtures: a scripted ring-buffer backend that replays hostile
-//! records, and leak scanning helpers (INV-RED-7).
-
 #![allow(dead_code)]
 
 use std::io::Cursor;
@@ -15,14 +12,12 @@ use lyse_engine_ebpf::wire::{Inbound, TraceResponse, read_inbound};
 use lyse_engine_ebpf::{BackendError, PollStatus, TraceBackend};
 use lyse_proto::id::SliceSha256;
 
-/// A unique marker planted in every target-controlled channel.
 pub const CANARY: &str = "LYSECANARY7f3a9c";
 
 pub fn utf16le(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 
-/// Panics if the canary appears in `bytes` as UTF-8 or UTF-16LE.
 pub fn assert_no_canary(channel: &str, bytes: &[u8]) {
     for n in [CANARY.as_bytes().to_vec(), utf16le(CANARY)] {
         assert!(
@@ -66,7 +61,6 @@ pub fn plan() -> TracePlan {
     }
 }
 
-/// Records whose every target-controlled byte carries the canary.
 pub fn hostile_records() -> Vec<Vec<u8>> {
     let c = CANARY;
     let mut out = Vec::new();
@@ -113,7 +107,6 @@ pub fn hostile_records() -> Vec<Vec<u8>> {
     r.ret = 16;
     out.push(r.to_bytes());
 
-    // Malformed records that still embed the canary.
     let mut bad = RawRecord::new(KIND_UPROBE);
     bad.probe_id = 1;
     bad.payload = c.as_bytes().to_vec();
@@ -134,7 +127,6 @@ pub fn hostile_records() -> Vec<Vec<u8>> {
     out
 }
 
-/// Replays `records`, then reports the target as exited.
 pub struct ScriptedBackend {
     pub records: Vec<Vec<u8>>,
     pub start_error: Option<BackendError>,

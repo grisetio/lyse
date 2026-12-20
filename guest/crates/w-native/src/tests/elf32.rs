@@ -1,6 +1,3 @@
-//! 32-bit and index-only ELF slices: `elf-x86` (i386), `elf-arm32` (A32 + Thumb interworking),
-//! and `elf-riscv32` / `elf-riscv64` / `elf-mips` (T0 index without native disassembly).
-
 use lyse_disasm::{Isa, MemRefKind};
 use lyse_proto::caps::TargetFormatIsa;
 use lyse_proto::claim::{ClaimValue, ConstClaimValue};
@@ -21,25 +18,18 @@ const EM_MIPS: u16 = 8;
 const EM_ARM: u16 = 40;
 const EM_RISCV: u16 = 243;
 
-/// One `STT_FUNC` / `STB_GLOBAL` symbol of a synthetic ELF32.
 struct Sym32<'a> {
     name: &'a str,
     value: u32,
     size: u32,
 }
 
-/// ELF32 header fields that vary between fixtures.
 struct Header32 {
     machine: u16,
     e_flags: u32,
     entry: u32,
 }
 
-/// Minimal little-endian ELF32 executable:
-///
-/// - `PT_LOAD` R+X `.text` at file 0x1000 / `text_va`
-/// - `PT_LOAD` R `.rodata` at file 0x2000 / `rodata_va`
-/// - `.symtab` (0x3000), `.strtab` (0x3400), `.shstrtab` (0x3800), section headers at 0x3900.
 fn build_synthetic_elf32(
     Header32 {
         machine,
@@ -56,26 +46,24 @@ fn build_synthetic_elf32(
     let put16 = |b: &mut [u8], at: usize, v: u16| b[at..at + 2].copy_from_slice(&v.to_le_bytes());
     let put32 = |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 
-    // Elf32_Ehdr
     buf[0..4].copy_from_slice(b"\x7fELF");
-    buf[4] = 1; // ELFCLASS32
-    buf[5] = 1; // ELFDATA2LSB
-    buf[6] = 1; // EV_CURRENT
-    put16(&mut buf, 16, 2); // ET_EXEC
+    buf[4] = 1;
+    buf[5] = 1;
+    buf[6] = 1;
+    put16(&mut buf, 16, 2);
     put16(&mut buf, 18, machine);
     put32(&mut buf, 20, 1);
     put32(&mut buf, 24, entry);
-    put32(&mut buf, 28, 52); // e_phoff
-    put32(&mut buf, 32, 0x3900); // e_shoff
+    put32(&mut buf, 28, 52);
+    put32(&mut buf, 32, 0x3900);
     put32(&mut buf, 36, e_flags);
-    put16(&mut buf, 40, 52); // e_ehsize
-    put16(&mut buf, 42, 32); // e_phentsize
-    put16(&mut buf, 44, 2); // e_phnum
-    put16(&mut buf, 46, 40); // e_shentsize
-    put16(&mut buf, 48, 6); // e_shnum
-    put16(&mut buf, 50, 5); // e_shstrndx
+    put16(&mut buf, 40, 52);
+    put16(&mut buf, 42, 32);
+    put16(&mut buf, 44, 2);
+    put16(&mut buf, 46, 40);
+    put16(&mut buf, 48, 6);
+    put16(&mut buf, 50, 5);
 
-    // Elf32_Phdr x2
     for (i, (flags, off, va, len)) in [
         (5u32, 0x1000u32, text_va, code.len() as u32),
         (4, 0x2000, rodata_va, rodata.len() as u32),
@@ -84,7 +72,7 @@ fn build_synthetic_elf32(
     .enumerate()
     {
         let p = 52 + i * 32;
-        put32(&mut buf, p, 1); // PT_LOAD
+        put32(&mut buf, p, 1);
         put32(&mut buf, p + 4, off);
         put32(&mut buf, p + 8, va);
         put32(&mut buf, p + 12, va);
@@ -97,7 +85,6 @@ fn build_synthetic_elf32(
     buf[0x1000..0x1000 + code.len()].copy_from_slice(code);
     buf[0x2000..0x2000 + rodata.len()].copy_from_slice(rodata);
 
-    // .strtab and .symtab (index 0 is the null symbol).
     let mut strtab = vec![0u8];
     for (i, sym) in syms.iter().enumerate() {
         let name_off = strtab.len() as u32;
@@ -107,8 +94,8 @@ fn build_synthetic_elf32(
         put32(&mut buf, s, name_off);
         put32(&mut buf, s + 4, sym.value);
         put32(&mut buf, s + 8, sym.size);
-        buf[s + 12] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
-        put16(&mut buf, s + 14, 1); // .text
+        buf[s + 12] = (1 << 4) | 2;
+        put16(&mut buf, s + 14, 1);
     }
     buf[0x3400..0x3400 + strtab.len()].copy_from_slice(&strtab);
 
@@ -128,7 +115,6 @@ fn build_synthetic_elf32(
     ];
     buf[0x3800..0x3800 + shstrtab.len()].copy_from_slice(&shstrtab);
 
-    // (name, type, flags, addr, offset, size, link, info, entsize)
     let shdrs = [
         (names[0], 1, 6, text_va, 0x1000, code.len() as u32, 0, 0, 0),
         (
@@ -205,28 +191,24 @@ fn mech(
 const X86_TEXT: u32 = 0x0804_9000;
 const X86_RODATA: u32 = 0x0804_a000;
 
-/// `sum_pair(const struct P *p, int bias)` at `X86_TEXT` and a four-case `dispatch(int)` whose
-/// absolute jump table lives in `.rodata`.
 fn i386_fixture() -> Vec<u8> {
     #[rustfmt::skip]
     let code: Vec<u8> = vec![
-        // sum_pair @ +0x00
-        0x8b, 0x44, 0x24, 0x04,             // mov eax, [esp+4]
-        0x8b, 0x48, 0x04,                   // mov ecx, [eax+4]
-        0x03, 0x08,                         // add ecx, [eax]
-        0x03, 0x4c, 0x24, 0x08,             // add ecx, [esp+8]
-        0x89, 0xc8,                         // mov eax, ecx
-        0xc3,                               // ret
-        // dispatch @ +0x10
-        0x8b, 0x44, 0x24, 0x04,             // mov eax, [esp+4]
-        0x83, 0xf8, 0x03,                   // cmp eax, 3
-        0x77, 0x1f,                         // ja +0x38
-        0xff, 0x24, 0x85, 0x00, 0xa0, 0x04, 0x08, // jmp [eax*4 + 0x0804a000]
-        0xb8, 0x0a, 0x00, 0x00, 0x00, 0xc3, // +0x20 case 0: mov eax, 10; ret
-        0xb8, 0x14, 0x00, 0x00, 0x00, 0xc3, // +0x26 case 1
-        0xb8, 0x1e, 0x00, 0x00, 0x00, 0xc3, // +0x2c case 2
-        0xb8, 0x28, 0x00, 0x00, 0x00, 0xc3, // +0x32 case 3
-        0x31, 0xc0, 0xc3,                   // +0x38 default: xor eax, eax; ret
+        0x8b, 0x44, 0x24, 0x04,
+        0x8b, 0x48, 0x04,
+        0x03, 0x08,
+        0x03, 0x4c, 0x24, 0x08,
+        0x89, 0xc8,
+        0xc3,
+        0x8b, 0x44, 0x24, 0x04,
+        0x83, 0xf8, 0x03,
+        0x77, 0x1f,
+        0xff, 0x24, 0x85, 0x00, 0xa0, 0x04, 0x08,
+        0xb8, 0x0a, 0x00, 0x00, 0x00, 0xc3,
+        0xb8, 0x14, 0x00, 0x00, 0x00, 0xc3,
+        0xb8, 0x1e, 0x00, 0x00, 0x00, 0xc3,
+        0xb8, 0x28, 0x00, 0x00, 0x00, 0xc3,
+        0x31, 0xc0, 0xc3,
     ];
     let mut rodata = Vec::new();
     for case in [0x20u32, 0x26, 0x2c, 0x32] {
@@ -266,13 +248,11 @@ fn elf_x86_t0_t1_indexes_functions_jump_tables_and_mech_checks() {
     let t0 = index_t0(&elf, 0).unwrap();
     assert_eq!(t0.format, TargetFormatIsa::ElfX86);
     assert_eq!(t0.isa, Some(Isa::X86));
-    // ELF32 program headers become segments (not the section fallback).
     assert!(
         t0.segs
             .iter()
             .any(|s| s.va == u64::from(X86_TEXT) && s.perms == 0b101)
     );
-    // `.rodata` is passed to jump-table recovery.
     assert!(
         t0.data_regions
             .iter()
@@ -318,7 +298,6 @@ fn elf_x86_t0_t1_indexes_functions_jump_tables_and_mech_checks() {
     assert!(t1.facts.xrefs.iter().any(|x| {
         x.from_va == table.jump_va && x.to_va == u64::from(X86_RODATA) && x.kind == XrefKind::Read
     }));
-    // i386 tokens decode in 32-bit mode: `mov eax, [esp + 4]`, not a 64-bit misdecode.
     let stream = t1
         .facts
         .asm_streams
@@ -338,7 +317,6 @@ fn elf_x86_t0_t1_indexes_functions_jump_tables_and_mech_checks() {
     assert_no_canary_in_bytes(&wire, CANARY, "ELF x86 AnalyzeT0T1");
 
     let entry = u64::from(X86_TEXT);
-    // cdecl: two stack argument slots ([esp+4], [esp+8]).
     let ok = ClaimValue::Sig("int sum_pair(const struct P *p, int bias)".into());
     assert_eq!(mech(&mut worker, sha, entry, ok), (true, 0));
     let low = ClaimValue::Sig("int sum_pair(const struct P *p)".into());
@@ -351,10 +329,8 @@ fn elf_x86_t0_t1_indexes_functions_jump_tables_and_mech_checks() {
         mech(&mut worker, sha, entry, high),
         (false, MechReason::SigArityTooHigh.as_u16())
     );
-    // ILP32: `long` is 4 bytes, so `{ long a; long b; }` puts `b` at offset 4.
     let ty = ClaimValue::Type("struct P { long a; long b; };".into());
     assert_eq!(mech(&mut worker, sha, entry, ty), (true, 0));
-    // i386 SysV aligns `long long` to 4 inside structs: `b` is at offset 4 here too.
     let ty_i64 = ClaimValue::Type("struct P { void *a; long long b; };".into());
     assert_eq!(mech(&mut worker, sha, entry, ty_i64), (true, 0));
     let ty_wide = ClaimValue::Type("struct P { long long a; long long b; };".into());
@@ -368,13 +344,9 @@ const ARM_RODATA: u32 = 0x0002_0000;
 fn elf_arm32_t0_t1_handles_thumb_bit_interworking_and_aapcs32() {
     let words_a32 = |ws: &[u32]| ws.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
     let mut code = Vec::new();
-    // add2 (A32) @ +0x00: add r0, r0, r1; bx lr
     code.extend(words_a32(&[0xE080_0001, 0xE12F_FF1E]));
-    // add2_thumb (T32) @ +0x08: adds r0, r0, r1; bx lr
     code.extend([0x40, 0x18, 0x70, 0x47]);
-    // pad to +0x10
     code.extend([0x00, 0xBF, 0x00, 0xBF]);
-    // load_pair (A32) @ +0x10: ldr r2, [r0, #4]; ldr r3, [r0]; add r0, r2, r3; bx lr
     code.extend(words_a32(&[
         0xE590_2004,
         0xE590_3000,
@@ -387,7 +359,7 @@ fn elf_arm32_t0_t1_handles_thumb_bit_interworking_and_aapcs32() {
     let elf = build_synthetic_elf32(
         Header32 {
             machine: EM_ARM,
-            e_flags: 0x0500_0200, // EABI5, soft-float
+            e_flags: 0x0500_0200,
             entry: thumb_va | 1,
         },
         ARM_TEXT,
@@ -416,7 +388,6 @@ fn elf_arm32_t0_t1_handles_thumb_bit_interworking_and_aapcs32() {
 
     let t0 = index_t0(&elf, 0).unwrap();
     assert_eq!(t0.isa, Some(Isa::Arm32));
-    // The seed keeps the Thumb bit; every name uses the even address.
     assert!(t0.seeds.iter().any(|s| s.va == u64::from(thumb_va | 1)));
     assert!(t0.sym_by_va.contains_key(&u64::from(thumb_va)));
     assert!(!t0.sym_by_va.contains_key(&u64::from(thumb_va | 1)));
@@ -464,7 +435,6 @@ fn elf_arm32_t0_t1_handles_thumb_bit_interworking_and_aapcs32() {
     let (mut worker, sha, resp) = analyze_on_worker(&elf);
     assert_no_canary_in_bytes(&resp.encode_frame().unwrap(), CANARY, "ELF arm32");
 
-    // AAPCS32: `add2` reads r0 and r1.
     for entry in [ARM_TEXT, thumb_va] {
         let entry = u64::from(entry);
         let ok = ClaimValue::Sig("int add2(int a, int b)".into());
@@ -475,7 +445,6 @@ fn elf_arm32_t0_t1_handles_thumb_bit_interworking_and_aapcs32() {
             (false, MechReason::SigArityTooLow.as_u16())
         );
     }
-    // A soft-float `double` takes the even pair r2:r3 after `a`, so it claims 4 core registers.
     let high = ClaimValue::Sig("int add2(int a, double b)".into());
     assert_eq!(
         mech(&mut worker, sha, u64::from(ARM_TEXT), high),
@@ -492,7 +461,7 @@ fn elf_arm32_t0_t1_handles_thumb_bit_interworking_and_aapcs32() {
 
 #[test]
 fn riscv_and_mips_index_without_native_disassembly() {
-    let code = [0x13u8, 0x00, 0x00, 0x00, 0x67, 0x80, 0x00, 0x00]; // nop; ret (RV)
+    let code = [0x13u8, 0x00, 0x00, 0x00, 0x67, 0x80, 0x00, 0x00];
     let rodata = format!("{CANARY}_index_only_rodata\0").into_bytes();
     let fixtures = [
         (
@@ -560,7 +529,6 @@ fn riscv_and_mips_index_without_native_disassembly() {
         assert_eq!(facts.format, format);
         assert_no_canary_in_bytes(&resp.encode_frame().unwrap(), CANARY, "index-only ELF");
 
-        // `const` still checks bytes; `sig` has no ABI model.
         let c = ClaimValue::Const(ConstClaimValue {
             va: rodata_va,
             len: 4,

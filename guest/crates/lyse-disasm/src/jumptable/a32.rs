@@ -1,6 +1,3 @@
-//! A32 and T32 semantics for jump-table recovery, from the `yaxpeax-arm` operands plus the raw
-//! encoding where `yaxpeax-arm` 0.5 falls short (signed `ADR` offsets, A32 `UXTB`/`UXTH`).
-
 use yaxpeax_arch::{Decoder as _, U8Reader};
 use yaxpeax_arm::armv7::{InstDecoder, Instruction, Opcode, Operand, RegShiftStyle, ShiftStyle};
 
@@ -34,8 +31,6 @@ impl super::Lifter for Lifter {
 
     fn jump(&mut self, m: &mut Machine<'_>, insn: &DecodedInsn) -> Option<Plan> {
         let inst = self.decode(insn)?;
-        // An A32 conditional jump (`ldrls pc, [pc, r0, lsl #2]`) is taken only when its
-        // condition holds.
         if !self.thumb
             && insn.conditional
             && let Some(cond) = Cond::from_arm(insn.word() >> 28)
@@ -71,14 +66,12 @@ impl Lifter {
         }
     }
 
-    /// The value of a flexible second operand.
     fn operand(&self, m: &mut Machine<'_>, insn: &DecodedInsn, op: &Operand) -> Val {
         match *op {
             Operand::Reg(r) => self.reg(m, insn, r.number()),
             Operand::Imm12(c) => Val::konst(u64::from(c)),
             Operand::Imm32(c) => Val::konst(u64::from(c)),
             Operand::RegShift(shift) => match shift.into_shift() {
-                // Only `LSL #n` (in A32, `LSR #0` and `ASR #0` mean a shift by 32).
                 RegShiftStyle::RegImm(s) if s.stype() == ShiftStyle::LSL => {
                     let v = self.reg(m, insn, s.shiftee().number());
                     m.shl(v, u32::from(s.imm()))
@@ -90,7 +83,6 @@ impl Lifter {
         }
     }
 
-    /// Address of a load or store operand; `None` for write-back and post-indexed forms.
     fn address(&self, m: &mut Machine<'_>, insn: &DecodedInsn, op: &Operand) -> Option<Val> {
         let mut literal = false;
         let (base, offset, add) = match *op {
@@ -118,8 +110,6 @@ impl Lifter {
             _ => return None,
         };
         let base = if base.number() == PC {
-            // Literal addressing uses the word-aligned PC; register offsets (`tbb [pc, rN]`) use
-            // the PC as is.
             let pc = self.pc(insn);
             Val::konst(if literal { pc & !3 } else { pc })
         } else {
@@ -182,8 +172,6 @@ impl Lifter {
             }
             _ => {}
         }
-        // A PC-relative address computation (`ADR`, `ADR.W`, A32 `ADD/SUB <Rd>, pc, #imm`): the
-        // raw classifier computed the exact target.
         if let Some(r) = insn
             .mem_refs
             .iter()
@@ -194,10 +182,8 @@ impl Lifter {
             return;
         }
         let Some(inst) = inst else {
-            // Encodings yaxpeax-arm 0.5 does not implement.
             if !self.thumb {
                 let w = insn.word();
-                // UXTB / UXTH (no rotation)
                 if w & 0x0FFF_0FF0 == 0x06EF_0070 || w & 0x0FFF_0FF0 == 0x06FF_0070 {
                     let max = if w & 0x0010_0000 != 0 { 0xFFFF } else { 0xFF };
                     let rm = self.reg(m, insn, (w & 0xF) as u8);
@@ -334,7 +320,6 @@ impl Lifter {
         }
     }
 
-    /// The target value of the indirect jump and whether the jump interworks.
     fn jump_target(
         &self,
         m: &mut Machine<'_>,
@@ -368,7 +353,6 @@ impl Lifter {
                         self.operand(m, insn, &ops[2]),
                     )
                 };
-                // A32 `add pc, ..` interworks (ALUWritePC); T32 `add pc, ..` does not.
                 Some((m.add(a, b), !self.thumb))
             }
             _ => None,

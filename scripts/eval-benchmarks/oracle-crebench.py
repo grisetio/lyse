@@ -30,7 +30,7 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import EXTERNAL_DIR, REPO_ROOT  # noqa: E402
+from _common import EXTERNAL_DIR, REPO_ROOT
 
 CREBENCH_ROOT = EXTERNAL_DIR / "CREBench"
 NAMED_HEX_RE = re.compile(r"([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*([0-9a-fA-F]{8,})")
@@ -39,11 +39,10 @@ NIX_STORE = Path("/nix/store")
 CANDIDATE_TIMEOUT_S = 5
 PROBE_TIMEOUT_S = 15
 
-# System runtime the interpreter may read besides its own prefixes. `/dev/null` is also writable.
 DARWIN_SYSTEM_READ = (
     "/usr/lib",
     "/System/Library",
-    "/System/Volumes/Preboot/Cryptexes/OS/System/Library",  # dyld shared cache
+    "/System/Volumes/Preboot/Cryptexes/OS/System/Library",
     "/Library/Frameworks/Python.framework",
     "/private/etc/localtime",
     "/dev/null",
@@ -57,8 +56,6 @@ LINUX_SYSTEM_READ = (
     "/dev/urandom",
     "/dev/random",
 )
-# Stdlib modules (several are C extensions with linked libraries) that must import inside the
-# sandbox; the probe refuses a sandbox that is too tight to run an ordinary cipher implementation.
 PROBE_IMPORTS = "array, base64, binascii, functools, hashlib, itertools, json, math, struct, zlib"
 
 
@@ -66,17 +63,16 @@ class OracleSandboxError(RuntimeError):
     """The candidate-code sandbox could not be applied, so L3 cannot be scored safely."""
 
 
-# --- Python runtime discovery ---------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class PythonRuntime:
     """What the candidate interpreter needs: everything else on the filesystem stays unreadable."""
 
-    executable: Path  # resolved interpreter; the sandbox runs it by this path
-    read: tuple[Path, ...]  # resolved files and directories, read-only
-    exec_files: tuple[Path, ...]  # resolved interpreter (and ELF loader on Linux), read + execute
-    literal: tuple[Path, ...]  # unresolved paths the loader opens (bwrap recreates their symlinks)
+    executable: Path
+    read: tuple[Path, ...]
+    exec_files: tuple[Path, ...]
+    literal: tuple[Path, ...]
 
 
 def _nix_root(path: Path) -> Path | None:
@@ -90,7 +86,7 @@ def _nix_root(path: Path) -> Path | None:
 
 def _macho_dylibs(path: Path, executable_dir: Path) -> list[Path]:
     """Libraries a Mach-O file links (what `otool -L` lists), with @rpath/@loader_path resolved."""
-    dylib_cmds = {0xC, 0x20, 0x80000018, 0x8000001F, 0x80000023}  # LOAD, LAZY, WEAK, REEXPORT, UPWARD
+    dylib_cmds = {0xC, 0x20, 0x80000018, 0x8000001F, 0x80000023}
     lc_rpath = 0x8000001C
     try:
         data = path.read_bytes()
@@ -100,10 +96,10 @@ def _macho_dylibs(path: Path, executable_dir: Path) -> list[Path]:
         return []
     magic = struct.unpack_from(">I", data, 0)[0]
     slices = [0]
-    if magic in (0xCAFEBABE, 0xCAFEBABF):  # universal binary
+    if magic in (0xCAFEBABE, 0xCAFEBABF):
         wide = magic == 0xCAFEBABF
         nfat = struct.unpack_from(">I", data, 4)[0]
-        if nfat > 32:  # 0xCAFEBABE is also a Java class file magic
+        if nfat > 32:
             return []
         entry = 32 if wide else 20
         fmt = ">Q" if wide else ">I"
@@ -198,7 +194,7 @@ def _python_runtime() -> PythonRuntime:
         system = [Path(p) for p in LINUX_SYSTEM_READ]
     system_dirs = [p.resolve() for p in system if p.is_dir()]
 
-    roots: set[Path] = set()  # directories, resolved
+    roots: set[Path] = set()
 
     def add_dir(p: Path) -> None:
         p = p.resolve()
@@ -217,17 +213,16 @@ def _python_runtime() -> PythonRuntime:
     def covered(p: Path) -> bool:
         return any(p == d or d in p.parents for d in (*roots, *system_dirs))
 
-    # Seeds for the link walk: the interpreter and every compiled stdlib module it can import.
     seeds = [executable]
     for entry in info["path"]:
         d = Path(entry).resolve()
         if d.is_dir() and covered(d):
             seeds.extend(sorted(d.glob("*.so")) + sorted(d.glob("*.dylib")))
     framework_app = executable.parent.parent / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
-    if framework_app.is_file():  # macOS framework builds re-exec this stub
+    if framework_app.is_file():
         seeds.append(framework_app.resolve())
 
-    files: set[Path] = set()  # resolved library files outside every root
+    files: set[Path] = set()
     literal: set[Path] = {literal_exe}
     exec_files: set[Path] = {executable}
 
@@ -255,7 +250,7 @@ def _python_runtime() -> PythonRuntime:
             seen.add(f)
             for dep in _macho_dylibs(f, literal_exe.parent):
                 add_lib(dep)
-                queue.append(dep.resolve())  # a dependency inside a root still has its own links
+                queue.append(dep.resolve())
     else:
         libs, loaders = _ldd(seeds)
         for lib in libs + loaders:
@@ -265,13 +260,12 @@ def _python_runtime() -> PythonRuntime:
             if Path(d).exists():
                 literal.add(Path(d))
 
-    outer = [r for r in roots if not any(o in r.parents for o in roots)]  # drop nested roots
+    outer = [r for r in roots if not any(o in r.parents for o in roots)]
     read = sorted(outer) + sorted(files) + [p.resolve() for p in system if p.exists()]
     for p in system:
         if p.exists():
             literal.add(p)
 
-    # Refuse any allowlist entry that would expose the oracle's ground truth, the repo, or $HOME.
     for root in read:
         for prot in _protected_paths():
             if root == prot or root in prot.parents:
@@ -286,7 +280,6 @@ def _python_runtime() -> PythonRuntime:
     )
 
 
-# --- sandbox backends -----------------------------------------------------------------------
 
 
 def _sb_quote(p: Path | str) -> str:
@@ -313,7 +306,6 @@ def _seatbelt_profile(work_dir: Path, rt: PythonRuntime) -> str:
         "(allow process-fork)"
         f"(allow process-exec {filters(exec_paths)})"
         "(allow file-read-metadata)"
-        # dyld lists `/` itself at startup (top-level names only, no subtree).
         '(allow file-read-data (literal "/"))'
         f"(allow file-read* (subpath {_sb_quote(work_dir)}) {filters(runtime)})"
         f"(allow file-map-executable {filters(runtime)})"
@@ -359,7 +351,7 @@ class Sandbox:
             a = [str(self.tool), "--unshare-all", "--die-with-parent", "--new-session"]
             a += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
             links: dict[str, str] = {}
-            for lit in rt.literal:  # recreate symlinked components (`/lib -> usr/lib`, ...)
+            for lit in rt.literal:
                 cur = Path("/")
                 for part in lit.parts[1:]:
                     cur = cur / part
@@ -367,7 +359,7 @@ class Sandbox:
                         links[str(cur)] = os.readlink(cur)
             for p in dict.fromkeys((*rt.read, *rt.exec_files)):
                 if str(p).startswith("/dev/"):
-                    continue  # provided by --dev
+                    continue
                 a += ["--ro-bind", str(p), str(p)]
             for dest, target in links.items():
                 a += ["--symlink", target, dest]
@@ -643,7 +635,6 @@ def score_l3(
     if code:
         passed = 0
         with tempfile.TemporaryDirectory(prefix="crebench-l3-") as td:
-            # Resolve symlinks (macOS /var -> /private/var) so the Seatbelt subpath matches.
             work_dir = Path(td).resolve()
             script = work_dir / "main.py"
             script.write_text(code, encoding="utf-8")
@@ -695,7 +686,6 @@ def main() -> int:
     ap.add_argument("--pass-threshold", type=float, default=0.75, help="Score threshold in [0,1] for solved=true")
     args = ap.parse_args()
 
-    # Load answer text
     ans_path = args.answer_file or (
         Path(os.environ["LYSE_EVAL_ANSWER_FILE"]) if os.environ.get("LYSE_EVAL_ANSWER_FILE") else None
     )
@@ -704,7 +694,6 @@ def main() -> int:
     else:
         raw_answer = sys.stdin.read()
 
-    # Resolve config.yaml, generated/<key_mode>/metadata.json, and test_vectors-*.json
     cfg_path = args.config
     vec_path = args.vectors
     meta_path: Path | None = None
@@ -763,7 +752,6 @@ def main() -> int:
     try:
         l3_pts, l3_msg = score_l3(code_sub, vec_sub, vectors)
     except OracleSandboxError as exc:
-        # Infrastructure failure, not a candidate failure: refuse to score rather than run unsandboxed.
         print(json.dumps({"solved": False, "score": 0.0, "oracle_error": str(exc), "detail": f"oracle error: {exc}"}))
         return 2
     l4_pts, l4_msg = score_l4(flag_sub, cfg.get("flag", ""))

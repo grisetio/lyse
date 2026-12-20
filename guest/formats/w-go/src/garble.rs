@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Heuristics for `garble`-obfuscated Go binaries.
-//!
-//! garble replaces package paths and many identifiers with short random
-//! base64-like names, rewrites file names, and strips module information.
-//! These heuristics read names inside the worker and report counts, ratios
-//! in permille, and a closed verdict. No name leaves this module.
-
 use crate::out::JsonOut;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,20 +28,16 @@ pub struct Metrics {
     pub std_funcs: u64,
     pub main_funcs: u64,
     pub thirdparty_funcs: u64,
-    /// Functions whose package path is one random-looking element.
     pub random_pkg_funcs: u64,
-    /// Functions whose last identifier looks random.
     pub random_ident_funcs: u64,
     pub files: u64,
     pub random_files: u64,
-    /// Mean Shannon entropy of package elements, in milli-bits per byte.
     pub pkg_entropy_milli: u64,
     pub buildinfo_present: bool,
     pub modinfo_present: bool,
     pub score: u32,
 }
 
-/// Shannon entropy in milli-bits per byte.
 pub fn entropy_milli(s: &[u8]) -> u64 {
     if s.is_empty() {
         return 0;
@@ -69,9 +58,6 @@ pub fn entropy_milli(s: &[u8]) -> u64 {
     (h * 1000.0) as u64
 }
 
-/// A base64-like token: 5..=24 alphanumerics (plus `_`), with an uppercase
-/// letter after a lowercase one or a digit between letters. Go package names
-/// are conventionally lowercase, so this rarely fires on real packages.
 pub fn looks_random(s: &[u8]) -> bool {
     if !(5..=24).contains(&s.len()) || !s.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_') {
         return false;
@@ -90,7 +76,6 @@ pub fn looks_random(s: &[u8]) -> bool {
     (lower_then_upper >= 2 || (digit_inside && upper >= 1)) && entropy_milli(s) >= 2300
 }
 
-/// Split a Go symbol into `(package path, identifier)`.
 fn split_symbol(name: &[u8]) -> (&[u8], &[u8]) {
     let slash = name.iter().rposition(|&c| c == b'/').map_or(0, |p| p + 1);
     match name[slash..].iter().position(|&c| c == b'.') {

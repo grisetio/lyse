@@ -1,10 +1,3 @@
-//! Writer for a published `$LYSE_STATE` tree (ARCHITECTURE.md 4.1, 4.2).
-//!
-//! Used by `perf-synth` and by the leak suite's host-side publisher. Snapshots
-//! are built in a temporary file in the destination directory, use the
-//! rollback-journal format, are set to `0444`, and are moved into place with
-//! `rename()` (INV-DB-1).
-
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -18,9 +11,6 @@ use rusqlite::{Connection, params};
 use crate::bail;
 use crate::util::Result;
 
-/// `facts.db` DDL. Columns and indexes follow `tests/perf/queries.sql` and the
-/// reference snapshot of `scripts/perf-gate.py`. The V10 Wave 2 `fn_imm`, `fn_algo`,
-/// `fn_profile`, and `fn_bounds` tables are byte-identical to `lyse-daemon`'s DDL.
 pub const FACTS_DDL: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value) WITHOUT ROWID;
 CREATE TABLE seg(va INTEGER PRIMARY KEY, size INTEGER, file_off INTEGER, file_size INTEGER,
@@ -88,9 +78,6 @@ CREATE TABLE IF NOT EXISTS fn_bounds (
 );
 ";
 
-/// `claims.db` snapshot DDL readable by both `tests/perf/queries.sql`
-/// (`claim.id`, `check.att_id`) and `lyse-cli` (`claim.claim_id`, and the
-/// signed `payload`/`signature` on `check` rows that `lyse view att@<id>` verifies).
 pub const CLAIMS_DDL: &str = "
 CREATE TABLE claim(id INTEGER PRIMARY KEY, claim_id INTEGER NOT NULL, slice_sha256 TEXT,
                    binary_sha256 TEXT, slice_id TEXT, entry_va INTEGER, kind TEXT, value TEXT,
@@ -110,13 +97,11 @@ CREATE INDEX check_claim ON \"check\"(claim_id);
 CREATE INDEX check_att ON \"check\"(att_id);
 ";
 
-/// `jobs.db` snapshot DDL read by `lyse status <job_id>`.
 pub const JOBS_DDL: &str = "
 CREATE TABLE job(job_id TEXT PRIMARY KEY, job_key TEXT, kind TEXT, slice_sha256 TEXT,
                  state TEXT, error_code INTEGER, created_ms INTEGER, updated_ms INTEGER);
 ";
 
-/// One `claims.db` claim row.
 #[derive(Debug, Clone)]
 pub struct ClaimRow {
     pub id: i64,
@@ -138,7 +123,6 @@ pub struct ClaimRow {
     pub impl_source: Option<String>,
 }
 
-/// One `claims.db` check row (an attestation when `payload` is set).
 #[derive(Debug, Clone, Default)]
 pub struct CheckRow {
     pub id: i64,
@@ -158,7 +142,6 @@ pub struct CheckRow {
     pub created_seq: i64,
 }
 
-/// One `jobs.db` row.
 #[derive(Debug, Clone)]
 pub struct JobRow {
     pub job_id: String,
@@ -171,7 +154,6 @@ pub struct JobRow {
     pub updated_ms: i64,
 }
 
-/// Paths of a state tree.
 #[derive(Debug, Clone)]
 pub struct StateLayout {
     pub root: PathBuf,
@@ -206,8 +188,6 @@ impl StateLayout {
         self.root.join("trust.pub")
     }
 
-    /// Create the directory skeleton of 4.1 (`out/` is `1770` in production;
-    /// here it is owner-writable since every role runs as one user).
     pub fn create_skeleton(&self) -> Result<()> {
         for d in [
             self.samples(),
@@ -229,7 +209,6 @@ impl StateLayout {
         Ok(ws)
     }
 
-    /// Store slice bytes at `samples/<slice_sha256>` with mode `0444`.
     pub fn write_sample(&self, slice: &SliceSha256, bytes: &[u8]) -> Result<PathBuf> {
         let p = self.samples().join(slice.to_string());
         write_readonly(&p, bytes)?;
@@ -251,8 +230,6 @@ impl StateLayout {
     }
 }
 
-/// Write a file through a temporary name, set `0444`, then rename. No fsync:
-/// these are test fixtures, and a crash simply means regenerating them.
 pub fn write_readonly(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path
         .parent()
@@ -270,7 +247,6 @@ pub fn write_readonly(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Builder for one published SQLite snapshot.
 pub struct SnapshotBuilder {
     pub conn: Connection,
     tmp: PathBuf,
@@ -278,7 +254,6 @@ pub struct SnapshotBuilder {
 }
 
 impl SnapshotBuilder {
-    /// Start a snapshot at `dest` (built in a temporary file beside it).
     pub fn create(dest: &Path, ddl: &str) -> Result<Self> {
         let dir = dest
             .parent()
@@ -299,8 +274,6 @@ impl SnapshotBuilder {
         })
     }
 
-    /// Run `ANALYZE`, close, check the rollback-journal header, set `0444`,
-    /// and rename into place.
     pub fn publish(self) -> Result<PathBuf> {
         self.conn.execute_batch("ANALYZE;")?;
         drop(self.conn);
@@ -320,7 +293,6 @@ impl SnapshotBuilder {
     }
 }
 
-/// Insert claim and check rows into a `CLAIMS_DDL` connection.
 pub fn insert_claims(conn: &Connection, claims: &[ClaimRow], checks: &[CheckRow]) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     {
@@ -378,7 +350,6 @@ pub fn insert_claims(conn: &Connection, claims: &[ClaimRow], checks: &[CheckRow]
     Ok(())
 }
 
-/// Publish `trust-pub/claims.db`.
 pub fn publish_claims(
     layout: &StateLayout,
     claims: &[ClaimRow],
@@ -390,7 +361,6 @@ pub fn publish_claims(
     b.publish()
 }
 
-/// Publish `pub/jobs.db`.
 pub fn publish_jobs(layout: &StateLayout, jobs: &[JobRow]) -> Result<PathBuf> {
     let b = SnapshotBuilder::create(&layout.jobs_db(), JOBS_DDL)?;
     {
@@ -413,7 +383,6 @@ pub fn publish_jobs(layout: &StateLayout, jobs: &[JobRow]) -> Result<PathBuf> {
     b.publish()
 }
 
-/// Write `fn/` file contents produced by `lyse-render` with mode `0444`.
 pub fn write_fn_file(fn_dir: &Path, name: &str, contents: &str) -> Result<()> {
     write_readonly(&fn_dir.join(name), contents.as_bytes())
 }

@@ -113,9 +113,6 @@ fn libkrun_launch_rejects_rootfs_hash_mismatch_before_spawning() {
     let _ = std::fs::remove_file(&rootfs_path);
 }
 
-/// Optional live end-to-end test via `LibkrunSandbox::launch()` when the caller
-/// provides `LYSE_LIVE_VMM_BIN`, `LYSE_LIVE_KERNEL`, `LYSE_LIVE_INITRAMFS`,
-/// and `LYSE_LIVE_SEATBELT_PROFILE`.
 #[test]
 fn live_libkrun_sandbox_launch_and_prove_when_configured() {
     let (Ok(vmm_bin), Ok(kernel), Ok(initramfs), Ok(profile)) = (
@@ -146,7 +143,6 @@ fn live_libkrun_sandbox_launch_and_prove_when_configured() {
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    // On macOS, accepted sockets inherit O_NONBLOCK from a non-blocking listener.
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
                     let mut buf = [0u8; 64];

@@ -1,27 +1,3 @@
-//! Hermetic live `lysed` + `lyse-trustd` + `w-verify` stack for `lyse` and
-//! `lyse-shim` evaluation arms (zero `unsafe`).
-//!
-//! Matches Track 2A's exact `lyse-trustd` local-verify flags:
-//! - `lyse-trust init --state <S> --trust-pub <S>/trust.pub`
-//! - `lyse-trustd --state <S> --trust-pub <S>/trust.pub --trust-sock <S>/run/trust.sock
-//!     --human-sock <S>/run/human.sock --publish-interval-ms 5 --zone2b local-process
-//!     --w-verify <w-verify> --sleigh-dir <sleigh-dir> --allow-single-uid-for-test
-//!     [--zone2b-jail <lyse-jail>] [--clang <clang> --lld <ld.lld>]`; the
-//!   toolchain also goes in `LYSE_VERIFY_CLANG` / `LYSE_VERIFY_LLD`, and the flags
-//!   are passed only when `lyse-trustd --help` advertises them
-//! - `lysed --state <S> --sock <S>/run/lysed.sock --trust-sock <S>/run/trust.sock
-//!     --backend local-guest --allow-local-guest-for-test --lyse-guest <lyse-guest>
-//!     --w-native <w-native> [--w-kuna <w-kuna> --kuna-bin <kuna>] [--w-dex <w-dex>]
-//!     [--w-apple <w-apple>] [--w-ghidra <w-ghidra> [--w-ghidra-arg <arg>]...]
-//!     --workers 1 --max-live-vms 1 --disable-bg-t3` (T2 stays lazy: no `--bg-t2`;
-//!   T3 runs only on an explicit `--t3` or the automatic T2 -> T3 fallback)
-//!
-//! `lyse` always connects to `<LYSE_STATE>/run/lysed.sock`, so the sockets must
-//! live under the state directory. In hermetic mode the state directory itself
-//! is `/tmp/le-<8hex>`, which keeps `<S>/run/lysed.sock` at 31 bytes, far below
-//! macOS's 104-byte `sun_path` limit. Every child runs in its own process group
-//! (`CommandExt::process_group(0)`) killed with `/bin/sh`'s built-in `kill -KILL -- -<pgid>`.
-
 use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
@@ -40,7 +16,6 @@ use crate::util::{
     Captured, Result, err, hex, is_executable, make_tree_writable, random_bytes, repo_root, which,
 };
 
-/// Stack deployment mode recorded in `receipt.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustMode {
     Hermetic,
@@ -66,7 +41,6 @@ impl TrustMode {
     }
 }
 
-/// Paths and options for launching a live [`LyseStack`].
 #[derive(Debug, Clone)]
 pub struct StackConfig {
     pub mode: TrustMode,
@@ -83,32 +57,18 @@ pub struct StackConfig {
     pub kuna_bin: Option<PathBuf>,
     pub w_dex_bin: Option<PathBuf>,
     pub w_apple_bin: Option<PathBuf>,
-    /// Optional Ghidra T3 worker. `lysed` gets `--w-ghidra`, but background T3 stays
-    /// off (`--disable-bg-t3`): Ghidra runs only on an explicit `--t3` request or the
-    /// automatic T2 -> T3 fallback.
     pub w_ghidra_bin: Option<PathBuf>,
-    /// Extra `w-ghidra` arguments from `LYSE_W_GHIDRA_ARGS`, forwarded one per
-    /// `--w-ghidra-arg`.
     pub w_ghidra_args: Vec<String>,
     pub lyse_jail_bin: Option<PathBuf>,
     pub sleigh_dir: PathBuf,
-    /// Freestanding x86-64 `clang` and `ld.lld` for `w-verify` `impl` claims, handed to
-    /// `lyse-trustd` ([`trustd_toolchain_args`]).
     pub verify_clang: Option<PathBuf>,
     pub verify_lld: Option<PathBuf>,
     pub pinned_cpu: Option<u32>,
     pub keep_state: bool,
-    /// `--eager`: eager whole-binary T2 preanalysis. `lysed` runs with `--bg-t2`, and
-    /// `lyse open` gets `--preanalyze` when the CLI offers it. Default `false`: T2 stays
-    /// lazy (a cold `lyse view` miss decompiles on demand).
     pub eager: bool,
 }
 
 impl StackConfig {
-    /// Discover binaries from explicit overrides, env vars, `target/eval/{release,debug}`,
-    /// `target/{release,debug}`, `guest/target/{release,debug}`, and `PATH`.
-    /// `verify_clang` and `verify_lld` come from [`discover_verify_clang`] and
-    /// [`discover_lld`], resolved once per run by the caller.
     #[allow(clippy::too_many_arguments)]
     pub fn discover(
         state_dir: PathBuf,
@@ -198,7 +158,6 @@ impl StackConfig {
         })
     }
 
-    /// Collect paths of all lyse stack binaries for receipt SHA-256 hashing.
     pub fn binary_inventory(&self) -> Vec<(&'static str, PathBuf)> {
         let mut out = vec![
             ("lyse", self.lyse_bin.clone()),
@@ -240,8 +199,6 @@ impl StackConfig {
     }
 }
 
-/// Locate a binary checking explicit path, env var, `target/eval/{release,debug}`,
-/// `target/{release,debug}`, `guest/target/{release,debug}`, current exe dir, and `PATH`.
 pub fn discover_eval_bin(explicit: Option<&Path>, env_var: &str, name: &str) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return is_executable(p).then(|| p.to_path_buf());
@@ -252,7 +209,6 @@ pub fn discover_eval_bin(explicit: Option<&Path>, env_var: &str, name: &str) -> 
     }
     let mut dirs: Vec<PathBuf> = Vec::new();
     let root = repo_root();
-    // Prioritize dedicated eval build directory (target/eval) over target/release.
     for sub in [
         "target/eval/release",
         "target/eval/debug",
@@ -278,21 +234,12 @@ pub fn discover_eval_bin(explicit: Option<&Path>, env_var: &str, name: &str) -> 
         .find(|p| is_executable(p))
 }
 
-/// Default SLEIGH spec directory used by older local setups.
 pub const LEGACY_SLEIGH_DIR: &str = "/tmp/lyse-sleigh-specs/Ghidra/Processors";
 
-/// True when `dir` is a Ghidra `Processors` directory with the x86 language
-/// definitions `w-verify` loads (`x86/data/languages/x86.ldefs`).
 pub fn is_sleigh_processors_dir(dir: &Path) -> bool {
     dir.join("x86/data/languages/x86.ldefs").is_file()
 }
 
-/// Locate a Ghidra `Processors` directory: explicit path, `$LYSE_SLEIGH_DIR`,
-/// `/tmp/lyse-sleigh-specs`, `$GHIDRA_INSTALL_DIR/Ghidra/Processors`, then the
-/// newest `/nix/store/*-ghidra-sleigh-specs-*` output (what `nix develop` sets).
-/// Discovered candidates must pass [`is_sleigh_processors_dir`]. An explicit path or
-/// `$LYSE_SLEIGH_DIR` is returned as given, even if missing, so a wrong override
-/// fails loudly instead of silently picking another spec set.
 pub fn discover_sleigh_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return Some(p.to_path_buf());
@@ -310,8 +257,6 @@ pub fn discover_sleigh_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     nix_store_sleigh_dir(Path::new("/nix/store"))
 }
 
-/// Newest `<store>/<hash>-ghidra-sleigh-specs-<version>/Ghidra/Processors`
-/// (by version, then hash, for a deterministic choice).
 fn nix_store_sleigh_dir(store: &Path) -> Option<PathBuf> {
     let mut found: Vec<(String, PathBuf)> = fs::read_dir(store)
         .ok()?
@@ -331,14 +276,6 @@ fn nix_store_sleigh_dir(store: &Path) -> Option<PathBuf> {
     found.pop().map(|(_, p)| p)
 }
 
-/// Locate `ld.lld`: explicit path, `$LYSE_VERIFY_LLD`, `$LYSE_LLD`, the newest
-/// `/nix/store/*-verify-toolchain*/bin/ld.lld` (`.#verify-toolchain`), `ld.lld` on
-/// `PATH`, an `ld.lld` beside `clang` (or beside the unwrapped compiler a Nix `clang`
-/// wrapper script execs), then the newest `/nix/store/*-lld-<version>/bin/ld.lld`.
-/// Store outputs must be executables of this host's format ([`is_host_executable`]),
-/// so a Linux ELF `ld.lld` in a shared macOS store is never picked.
-/// An explicit path or an environment override is returned as given, even if missing,
-/// so a wrong override fails loudly instead of silently picking another linker.
 pub fn discover_lld(explicit: Option<&Path>, clang: &Path) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return Some(p.to_path_buf());
@@ -357,28 +294,14 @@ pub fn discover_lld(explicit: Option<&Path>, clang: &Path) -> Option<PathBuf> {
         .or_else(|| nix_store_lld(store))
 }
 
-/// The Nix store scanned for toolchain outputs.
 const NIX_STORE: &str = "/nix/store";
 
-/// What [`discover_verify_clang`] resolved: an x86-64 ELF freestanding compiler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyClang {
     pub path: PathBuf,
-    /// Where it came from (`--verify-clang`, `$LYSE_VERIFY_CLANG`, `verify-toolchain`,
-    /// `nix-store`, `PATH`), for run notes.
     pub source: &'static str,
 }
 
-/// Locate a host-runnable, unwrapped LLVM `clang` that builds freestanding x86-64
-/// ELF objects for `w-verify`: explicit path, `$LYSE_VERIFY_CLANG`, the newest
-/// `/nix/store/*-verify-toolchain*/bin/clang`, the newest unwrapped
-/// `/nix/store/<hash>-clang-<version>/bin/clang` (host Mach-O or ELF, never a `#!`
-/// wrapper script), then `clang` on `PATH`.
-///
-/// Every candidate must pass [`probe_verify_clang`]
-/// (`--target=x86_64-unknown-linux-gnu -ffreestanding -nostdinc -c` on a one-line C
-/// file). An explicit path or `$LYSE_VERIFY_CLANG` that fails the probe is an error,
-/// not a reason to fall back to another compiler.
 pub fn discover_verify_clang(explicit: Option<&Path>) -> std::result::Result<VerifyClang, String> {
     discover_verify_clang_in(explicit, Path::new(NIX_STORE))
 }
@@ -432,10 +355,6 @@ fn discover_verify_clang_in(
     })
 }
 
-/// Compile `int lyse_verify_probe(int x) { return x * 3 + 1; }` with
-/// `--target=x86_64-unknown-linux-gnu -ffreestanding -nostdinc -c` and check that the
-/// output is an x86-64 ELF relocatable object. Ambient Nix compiler flags are removed,
-/// as `w-verify` and the scorer do.
 pub fn probe_verify_clang(clang: &Path) -> std::result::Result<(), String> {
     if clang.components().count() > 1 && !is_executable(clang) {
         return Err("not an executable file".into());
@@ -473,7 +392,6 @@ pub fn probe_verify_clang(clang: &Path) -> std::result::Result<(), String> {
         ));
     }
     let head = read_head(&obj, 20).unwrap_or_default();
-    // ELF64, little-endian, ET_REL (1), EM_X86_64 (62).
     if head.len() == 20
         && head.starts_with(b"\x7fELF")
         && head[4] == 2
@@ -487,8 +405,6 @@ pub fn probe_verify_clang(clang: &Path) -> std::result::Result<(), String> {
     }
 }
 
-/// First `n` bytes of `p` (fewer if the file is shorter). Reads only the head, so
-/// checking a 100 MiB compiler costs one small read.
 fn read_head(p: &Path, n: usize) -> Option<Vec<u8>> {
     let mut buf = Vec::with_capacity(n);
     fs::File::open(p)
@@ -499,16 +415,12 @@ fn read_head(p: &Path, n: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// True when the executable header `head` is a format this host's kernel runs
-/// natively: Mach-O (thin `0xfeedfacf` either byte order, or fat `0xcafebabe`) on
-/// macOS; ELF for this host's machine type on Linux.
 fn is_host_exec_header(head: &[u8]) -> bool {
     if cfg!(target_os = "macos") {
         head.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
             || head.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
             || head.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
     } else if cfg!(target_os = "linux") {
-        // e_machine at offset 18 (little-endian hosts only, which covers both).
         let machine = match std::env::consts::ARCH {
             "x86_64" => Some(62u16),
             "aarch64" => Some(183),
@@ -523,20 +435,15 @@ fn is_host_exec_header(head: &[u8]) -> bool {
     }
 }
 
-/// An executable binary of this host's format (never a script, never a foreign ELF
-/// or Mach-O). See [`is_host_exec_header`].
 pub fn is_host_executable(p: &Path) -> bool {
     is_executable(p) && read_head(p, 20).is_some_and(|h| is_host_exec_header(&h))
 }
 
-/// [`is_host_executable`], or an executable `#!` script (which the host also runs).
 fn runs_on_host(p: &Path) -> bool {
     is_executable(p)
         && read_head(p, 20).is_some_and(|h| h.starts_with(b"#!") || is_host_exec_header(&h))
 }
 
-/// `<store>/<hash>-*verify-toolchain*/bin/<name>` outputs that run on this host,
-/// newest version first (then by hash, for a deterministic order).
 fn nix_store_verify_toolchain_bins(store: &Path, name: &str) -> Vec<PathBuf> {
     let mut found: Vec<(Vec<u64>, String, PathBuf)> = fs::read_dir(store)
         .into_iter()
@@ -563,8 +470,6 @@ fn nix_store_verify_toolchain_bins(store: &Path, name: &str) -> Vec<PathBuf> {
     found.into_iter().rev().map(|(_, _, p)| p).collect()
 }
 
-/// Unwrapped `<store>/<hash>-clang-<version>/bin/clang` outputs (no `-lib`, `-dev`,
-/// `-wrapper` or other suffix) that are host executables, newest version first.
 fn nix_store_clangs(store: &Path) -> Vec<PathBuf> {
     let mut found: Vec<(Vec<u64>, String, PathBuf)> = fs::read_dir(store)
         .into_iter()
@@ -587,8 +492,6 @@ fn nix_store_clangs(store: &Path) -> Vec<PathBuf> {
     found.into_iter().rev().map(|(_, _, p)| p).collect()
 }
 
-/// `ld.lld` in the directory of `clang`, of its resolved symlink target, or of a
-/// compiler named inside it when it is a wrapper script (`#!`).
 fn sibling_lld(clang: &Path) -> Option<PathBuf> {
     let clang = if clang.components().count() == 1 {
         which(&clang.to_string_lossy())?
@@ -620,8 +523,6 @@ fn sibling_lld(clang: &Path) -> Option<PathBuf> {
         .find(|p| runs_on_host(p))
 }
 
-/// Newest `<store>/<hash>-lld-<version>/bin/ld.lld` (by numeric version, then hash)
-/// that is an executable of this host's format ([`is_host_executable`]).
 fn nix_store_lld(store: &Path) -> Option<PathBuf> {
     let mut found: Vec<(Vec<u64>, String, PathBuf)> = fs::read_dir(store)
         .ok()?
@@ -641,7 +542,6 @@ fn nix_store_lld(store: &Path) -> Option<PathBuf> {
     found.pop().map(|(_, _, p)| p)
 }
 
-/// Numeric fields of a version string (`21.1.8` -> `[21, 1, 8]`), for ordering.
 fn version_key(v: &str) -> Vec<u64> {
     v.split(|c: char| !c.is_ascii_digit())
         .filter(|f| !f.is_empty())
@@ -649,9 +549,6 @@ fn version_key(v: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Locate the optional `kuna` decompiler: `$LYSE_KUNA`, the standard target and
-/// `PATH` search, then the Zword evaluation build in
-/// `.work/zword-eval-vision/kuna-target/release/kuna`.
 pub fn discover_kuna() -> Option<PathBuf> {
     discover_eval_bin(None, "LYSE_KUNA", "kuna").or_else(|| {
         let p = repo_root().join(".work/zword-eval-vision/kuna-target/release/kuna");
@@ -659,9 +556,6 @@ pub fn discover_kuna() -> Option<PathBuf> {
     })
 }
 
-/// Safe process-group kill without `unsafe` (`#![forbid(unsafe_code)]`).
-/// Uses `/bin/sh`'s built-in `kill` so it works inside strict Nix sandboxes where
-/// `/bin/kill` is absent.
 pub fn kill_process_group(pgid: u32) {
     if pgid == 0 {
         return;
@@ -680,18 +574,8 @@ pub fn kill_process_group(pgid: u32) {
         .status();
 }
 
-/// How long the output pipes may stay open after the child exited normally before
-/// the process group is killed (a leaked descendant holding them would hang the join).
 const PIPE_GRACE: Duration = Duration::from_millis(200);
 
-/// Run a command in its own process group (`CommandExt::process_group(0)`) with
-/// hard wall-clock timeout and process-group kill so orphaned descendants can
-/// never keep stdout/stderr pipes open.
-///
-/// `on_spawn` receives the child's PID right after spawn (for example to register
-/// it with an [`super::rss::RssSampler`]). After a normal exit the group is killed
-/// only if the pipes stay open past [`PIPE_GRACE`]; after a timeout or a signal it
-/// is always killed.
 pub fn run_capture_pg(
     cmd: &mut Command,
     stdin: Option<&[u8]>,
@@ -743,8 +627,6 @@ pub fn run_capture_pg(
             None => thread::sleep(Duration::from_millis(1)),
         }
     };
-    // A normal exit (an exit code, not a signal) needs no group kill unless a
-    // leftover member keeps a pipe open.
     let mut killed = timed_out || !status.is_some_and(|s| s.code().is_some());
     if killed {
         kill_process_group(pgid);
@@ -765,7 +647,6 @@ pub fn run_capture_pg(
     let stdout = collect(out_rx);
     let stderr = collect(err_rx);
     if let Some(w) = writer {
-        // A leftover member may hold stdin open without reading it.
         if !killed && !w.is_finished() {
             kill_process_group(pgid);
         }
@@ -780,7 +661,6 @@ pub fn run_capture_pg(
     })
 }
 
-/// Read `pipe` to EOF on a thread; the bytes arrive on the returned channel.
 fn read_pipe(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -791,10 +671,7 @@ fn read_pipe(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
     rx
 }
 
-/// Running live `lyse-trustd` + `lysed` stack.
 pub struct LyseStack {
-    /// Effective configuration; in hermetic mode `cfg.state_dir` is the
-    /// allocated `/tmp/le-<8hex>` directory.
     pub cfg: StackConfig,
     pub lysed_sock: PathBuf,
     pub trust_pub: PathBuf,
@@ -803,16 +680,10 @@ pub struct LyseStack {
     lysed: Child,
     seen_workspaces: BTreeSet<String>,
     pub start_ms: u64,
-    /// `lyse open --help` lists `--preanalyze` (probed only when `cfg.eager`).
     open_preanalyze: bool,
 }
 
 impl LyseStack {
-    /// Initialize state and start `lyse-trustd` and `lysed`.
-    ///
-    /// Hermetic mode ignores `cfg.state_dir` as the state location and allocates
-    /// `/tmp/le-<8hex>` instead (see the module docs); with `keep_state`, the
-    /// requested path becomes a symlink to it so kept runs stay discoverable.
     pub fn start(mut cfg: StackConfig) -> Result<Self> {
         let t0 = Instant::now();
         if cfg.mode == TrustMode::Hermetic {
@@ -854,7 +725,6 @@ impl LyseStack {
             }
         }
 
-        // 1. lyse-trust init
         let init_cap = run_capture_pg(
             Command::new(&cfg.lyse_trust_bin)
                 .arg("init")
@@ -875,7 +745,6 @@ impl LyseStack {
             )));
         }
 
-        // 2. Spawn lyse-trustd
         let (mut trustd_cmd, pinned_a) = command_with_cpu_pin(&cfg.lyse_trustd_bin, cfg.pinned_cpu);
         trustd_cmd
             .arg("--state")
@@ -932,7 +801,6 @@ impl LyseStack {
             return Err(e);
         }
 
-        // 3. Spawn lysed
         let (mut lysed_cmd, pinned_b) = command_with_cpu_pin(&cfg.lysed_bin, cfg.pinned_cpu);
         lysed_cmd
             .args(lysed_args(&cfg, &state_dir, &lysed_sock, &trust_sock))
@@ -979,8 +847,6 @@ impl LyseStack {
         })
     }
 
-    /// Run `lyse open <binary> --wait --timeout <secs>` and resolve the workspace
-    /// directory directly from `<state>/ws/`. Returns `(workspace_slice_sha256, open_ms)`.
     pub fn open(&mut self, binary: &Path, timeout: Duration) -> Result<(String, u64)> {
         let secs = timeout.as_secs().max(1);
         let t0 = Instant::now();
@@ -1025,8 +891,6 @@ impl LyseStack {
             }
         }
         entries.sort();
-        // Prefer any newly created workspace entry; if reopening an identical binary,
-        // fall back to the single entry in `<S>/ws/`.
         if let Some(new_ws) = entries
             .iter()
             .find(|w| !self.seen_workspaces.contains(*w))
@@ -1048,7 +912,6 @@ impl LyseStack {
         )))
     }
 
-    /// Run `lyse claim transfer --from <v1_ws> --to <v2_ws>` for Axis 4b warm Session 2.
     pub fn transfer_claims(
         &self,
         from_ws: &str,
@@ -1065,17 +928,14 @@ impl LyseStack {
         run_capture_pg(&mut cmd, None, timeout, None)
     }
 
-    /// True when both `lyse-trustd` and `lysed` are still alive.
     pub fn health(&mut self) -> bool {
         matches!(self.trustd.try_wait(), Ok(None)) && matches!(self.lysed.try_wait(), Ok(None))
     }
 
-    /// Root PIDs of the backend daemons for RSS/CPU tree sampling.
     pub fn backend_pids(&self) -> Vec<u32> {
         vec![self.trustd.id(), self.lysed.id()]
     }
 
-    /// Environment variables passed to `lyse` / `lyse-shim` arm scripts.
     pub fn env_vars(&self, ws: Option<&str>) -> Vec<(String, String)> {
         let mut vars = vec![
             (
@@ -1116,15 +976,8 @@ impl Drop for LyseStack {
     }
 }
 
-/// macOS `sun_path` capacity (Linux allows 108); paths must be shorter.
 const SUN_PATH_MAX: usize = 104;
 
-/// `lysed` arguments for the eval stack.
-///
-/// `kuna` is bound with `--kuna-bin` (forwarded to `w-kuna`), so no shell wrapper
-/// is exec'd per decompile. T2 is lazy: there is no `--bg-t2`, so `kuna serve`
-/// starts on the first decompile the agent asks for instead of warming pseudocode
-/// for dozens of speculative functions (400+ MiB of RSS) right after open.
 fn lysed_args(
     cfg: &StackConfig,
     state_dir: &Path,
@@ -1168,14 +1021,11 @@ fn lysed_args(
     a
 }
 
-/// Split `LYSE_W_GHIDRA_ARGS` on ASCII whitespace, dropping empty tokens. No shell
-/// quoting: an argument that contains whitespace cannot be expressed.
 fn split_w_ghidra_args(raw: Option<&str>) -> Vec<String> {
     raw.map(|s| s.split_ascii_whitespace().map(str::to_owned).collect())
         .unwrap_or_default()
 }
 
-/// True when `lyse open --help` names a `--preanalyze` flag.
 fn lyse_open_offers_preanalyze(lyse: &Path) -> bool {
     run_capture_pg(
         Command::new(lyse).args(["open", "--help"]),
@@ -1189,9 +1039,6 @@ fn lyse_open_offers_preanalyze(lyse: &Path) -> bool {
     })
 }
 
-/// Environment for `lyse-trustd` naming the verify toolchain: `LYSE_VERIFY_CLANG` and
-/// `LYSE_VERIFY_LLD`. Unknown variables are ignored, so this is safe for every
-/// `lyse-trustd` build.
 fn trustd_toolchain_env(cfg: &StackConfig) -> Vec<(&'static str, PathBuf)> {
     let mut v = Vec::new();
     if let Some(c) = &cfg.verify_clang {
@@ -1203,9 +1050,6 @@ fn trustd_toolchain_env(cfg: &StackConfig) -> Vec<(&'static str, PathBuf)> {
     v
 }
 
-/// `--clang <clang> --lld <ld.lld>` for `lyse-trustd`, each only when its `--help`
-/// text advertises the flag: an older `lyse-trustd` rejects unknown flags, so it gets
-/// the toolchain only through [`trustd_toolchain_env`].
 fn trustd_toolchain_args(cfg: &StackConfig, help: &str) -> Vec<OsString> {
     let advertises = |flag: &str| {
         help.split(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '=' | ','))
@@ -1223,7 +1067,6 @@ fn trustd_toolchain_args(cfg: &StackConfig, help: &str) -> Vec<OsString> {
     a
 }
 
-/// `lyse-trustd --help` output (stdout and stderr), or empty when it cannot run.
 fn trustd_help_text(trustd: &Path) -> String {
     run_capture_pg(
         Command::new(trustd).arg("--help"),
@@ -1241,7 +1084,6 @@ fn trustd_help_text(trustd: &Path) -> String {
     .unwrap_or_default()
 }
 
-/// Create a fresh `/tmp/le-<8hex>` state directory with mode `0700`.
 fn allocate_short_state_dir() -> Result<PathBuf> {
     for _ in 0..8 {
         let p = PathBuf::from(format!("/tmp/le-{}", hex(&random_bytes(4)?)));
@@ -1295,7 +1137,6 @@ mod tests {
         let name = state.file_name().unwrap().to_str().unwrap().to_string();
         assert!(name.starts_with("le-") && name.len() == 11, "{name}");
         let mode = fs::metadata(&state).unwrap().permissions().mode() & 0o777;
-        // lyse-cli derives the daemon socket from LYSE_STATE alone.
         let sock = state.join("run").join("lysed.sock");
         let len = sock.as_os_str().len();
         fs::remove_dir_all(&state).unwrap();
@@ -1352,12 +1193,10 @@ mod tests {
         assert_eq!(a[pos("--kuna-bin") + 1], "/opt/it's/kuna");
         assert_eq!(a[pos("--state") + 1], "/tmp/le-x");
         assert_eq!(a[pos("--sock") + 1], "/tmp/le-x/run/lysed.sock");
-        // No eager background T2: `kuna serve` starts on the first decompile.
         assert!(!a.iter().any(|x| x.starts_with("--bg-t2")), "{a:?}");
         assert!(a.iter().any(|x| x == "--disable-bg-t3"));
         assert!(!a.iter().any(|x| x.ends_with(".sh")), "{a:?}");
 
-        // Without a kuna binary, w-kuna is not configured at all.
         let a = args_of(&test_cfg(Some("/b/w-kuna"), None));
         assert!(!a.iter().any(|x| x == "--w-kuna" || x == "--kuna-bin"));
     }
@@ -1379,7 +1218,6 @@ mod tests {
         for flag in ["--w-dex", "--w-apple", "--w-ghidra", "--w-ghidra-arg"] {
             assert!(!a.iter().any(|x| x == flag), "{flag} in {a:?}");
         }
-        // Extra args without a w-ghidra binary are not forwarded either.
         let mut cfg = test_cfg(None, None);
         cfg.w_ghidra_args = vec!["--heap=2g".into()];
         let a = args_of(&cfg);
@@ -1449,7 +1287,6 @@ mod tests {
             fs::create_dir_all(&langs).unwrap();
             fs::write(langs.join("x86.ldefs"), "<language_definitions/>").unwrap();
         }
-        // Newest, but without the x86 language definitions.
         fs::create_dir_all(store.join("eeee-ghidra-sleigh-specs-13.0/Ghidra/Processors")).unwrap();
         assert_eq!(
             nix_store_sleigh_dir(store),
@@ -1458,7 +1295,6 @@ mod tests {
         assert_eq!(nix_store_sleigh_dir(&store.join("missing")), None);
     }
 
-    /// A 20-byte executable header of this host's native format.
     fn host_header() -> Vec<u8> {
         let mut h = vec![0u8; 20];
         if cfg!(target_os = "macos") {
@@ -1475,8 +1311,6 @@ mod tests {
         h
     }
 
-    /// A 20-byte executable header this host cannot run: a Linux x86-64 ELF on
-    /// macOS (the `/nix/store/*-lld-*` trap), a Mach-O on Linux.
     fn foreign_header() -> Vec<u8> {
         let mut h = vec![0u8; 20];
         if cfg!(target_os = "macos") {
@@ -1528,7 +1362,6 @@ mod tests {
         mk("cccc-lld-22.1.8-lib", None);
         mk("dddd-lld-30.0.0.drv", Some(host_header()));
         mk("eeee-lldb-40.0", Some(host_header()));
-        // Newest, but built for another OS: never picked.
         mk("ffff-lld-25.0.0", Some(foreign_header()));
         mk("gggg-lld-26.0.0", Some(b"".to_vec()));
         assert_eq!(
@@ -1579,15 +1412,12 @@ mod tests {
         let tmp = crate::util::TempDir::new("clang-probe-test").unwrap();
         let fake = tmp.path().join("clang");
         write_exe(&fake, b"#!/bin/sh\nexit 0\n");
-        // Exits 0 but writes no object.
         assert!(probe_verify_clang(&fake).is_err());
         let e = discover_verify_clang_in(Some(&fake), tmp.path()).unwrap_err();
         assert!(e.starts_with("--verify-clang"), "{e}");
         assert!(probe_verify_clang(&tmp.path().join("missing")).is_err());
     }
 
-    /// The probe accepts a real compiler when one is available (`nix develop` puts the
-    /// LLVM toolchain on `PATH`; macOS also has `/usr/bin/clang`).
     #[test]
     fn verify_clang_discovery_finds_a_working_compiler_when_one_exists() {
         if env::var_os("LYSE_VERIFY_CLANG").is_some() {
@@ -1624,7 +1454,6 @@ mod tests {
             .map(|x| x.to_string_lossy().into_owned())
             .collect();
         assert_eq!(a, ["--clang", "/t/clang", "--lld", "/t/ld.lld"]);
-        // `--clang-foo` is not `--clang`.
         assert!(trustd_toolchain_args(&cfg, "[--clang-foo PATH]").is_empty());
     }
 
@@ -1645,21 +1474,18 @@ mod tests {
             .as_bytes(),
         );
         assert_eq!(sibling_lld(&wrap.join("clang")), None);
-        // A foreign-format linker beside the compiler is skipped.
         write_exe(&real.join("ld.lld"), &foreign_header());
         assert_eq!(sibling_lld(&wrap.join("clang")), None);
         write_exe(&real.join("ld.lld"), &host_header());
         assert_eq!(sibling_lld(&wrap.join("clang")), Some(real.join("ld.lld")));
         write_exe(&wrap.join("ld.lld"), &host_header());
         assert_eq!(sibling_lld(&wrap.join("clang")), Some(wrap.join("ld.lld")));
-        // An explicit path always wins, as given.
         assert_eq!(
             discover_lld(Some(Path::new("/x/ld.lld")), &wrap.join("clang")),
             Some(PathBuf::from("/x/ld.lld"))
         );
     }
 
-    /// Run the stack's `lyse` CLI the way the `lyse` arm does (env from [`LyseStack::env_vars`]).
     fn lyse(st: &LyseStack, ws: &str, args: &[&str]) -> (bool, String, String) {
         let mut cmd = Command::new(&st.cfg.lyse_bin);
         cmd.args(args);
@@ -1674,11 +1500,6 @@ mod tests {
         )
     }
 
-    /// End to end over a live hermetic stack (`lyse-trustd` with the local-process
-    /// `w-verify` runner, `lysed` with the local-guest backend): `lyse open --wait`,
-    /// `lyse claim impl` with the true source, then `lyse check --mode equiv --wait`
-    /// must return a pass attestation that verifies against the stack's trust.pub
-    /// and carries the degraded isolation tier.
     #[test]
     #[ignore = "live stack: needs `just eval-build`, SLEIGH specs, and LYSE_EVAL_CORPUS_DIR (.#corpus/bin)"]
     fn live_stack_claim_impl_check_equiv_returns_signed_degraded_pass() {
@@ -1730,7 +1551,6 @@ mod tests {
             ],
         );
         assert!(ok, "q claims: {out} {errs}");
-        // Result rows come first; the trailing `# lyse gen=...` line is a status footer.
         let claim_id = out
             .lines()
             .map(str::trim)
@@ -1748,7 +1568,6 @@ mod tests {
             .to_string();
         assert!(out.contains("verdict=pass"), "{out}");
 
-        // `lyse view att@ID` always re-verifies the Ed25519 signature (exit 9 on mismatch).
         let (ok, out, errs) = lyse(&st, &ws, &["view", &format!("att@{att}")]);
         eprintln!("lyse view att@{att}:\n{out}{errs}");
         assert!(ok, "view att: {out} {errs}");
@@ -1766,7 +1585,6 @@ mod tests {
 
     #[test]
     fn run_capture_pg_kills_background_child_group_on_timeout() {
-        // Spawns a grandchild sleeper holding stdout open; process-group kill must not hang!
         let t0 = Instant::now();
         let cap = run_capture_pg(
             Command::new("/bin/sh").args(["-c", "(sleep 30) & wait"]),
@@ -1788,7 +1606,6 @@ mod tests {
         use std::sync::atomic::{AtomicU32, Ordering};
         let seen = AtomicU32::new(0);
         let record = |pid: u32| seen.store(pid, Ordering::SeqCst);
-        // The shell exits 0 at once while a background sleeper keeps stdout open.
         let t0 = Instant::now();
         let cap = run_capture_pg(
             Command::new("/bin/sh").args(["-c", "echo hi; (sleep 30) & exit 0"]),
@@ -1807,7 +1624,6 @@ mod tests {
             t0.elapsed()
         );
 
-        // A clean exit returns without waiting for the grace period.
         let t0 = Instant::now();
         let cap = run_capture_pg(
             Command::new("/bin/sh").args(["-c", "cat; echo done >&2"]),

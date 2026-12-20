@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end real-binary, synthetic ELF/PE, Clean-room #3, FLIRT, mechanical-check,
-//! and unique-marker leak tests (`INV-RED-7`, `INV-OPEN-3`, `INV-OUT-2`).
-
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -183,10 +180,6 @@ int main(int argc, char **argv) {{
     std::fs::read(&out).unwrap()
 }
 
-// ===========================================================================
-// 1. Real compiled macOS Mach-O (arm64, x86_64, universal fat) + INV-RED-7 leak suite
-// ===========================================================================
-
 #[test]
 #[cfg(target_os = "macos")]
 fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
@@ -198,7 +191,6 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
     let arm64_bytes = compile_canary_macho(&tmp.path, "arm64", "canary_arm64");
     let x86_bytes = compile_canary_macho(&tmp.path, "x86_64", "canary_x86_64");
 
-    // Build Universal Mach-O fat binary via `/usr/bin/lipo`.
     let fat_path = tmp.path.join("canary_universal");
     let lipo_status = Command::new("/usr/bin/lipo")
         .args(["-create"])
@@ -211,7 +203,6 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
     assert!(lipo_status.success(), "/usr/bin/lipo failed");
     let fat_bytes = std::fs::read(&fat_path).unwrap();
 
-    // 1. SliceScan on Universal Mach-O fat binary.
     let mut worker = NativeWorker::default();
     let fat_sha = worker.add_sample_bytes(fat_bytes.clone());
     let scan_req = WorkerRequest::SliceScan {
@@ -234,7 +225,6 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
             .all(|s| matches!(s.slice_id, SliceId::MachO { .. }))
     );
 
-    // 2. AnalyzeT0T1 on BOTH slices extracted directly from the universal binary!
     for slice_rec in &slices {
         let start = slice_rec.offset as usize;
         let end = start + slice_rec.length as usize;
@@ -278,7 +268,6 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
         assert!(!facts.strs.is_empty());
         assert!(!facts.imps.is_empty());
 
-        // Verify the ASCII canary string was indexed as a canonical redacted handle!
         let expected_ascii = format!("{CANARY}_ascii_literal");
         let expected_hash6 =
             Handle::from_raw_bytes(HandleKind::Str, HandleLoc::Va(0), expected_ascii.as_bytes())
@@ -289,7 +278,6 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
             facts.format
         );
 
-        // Verify allowlisted imports (`printf`, `malloc`, `free`, `_exit`) were matched to SAFE_TOKENS!
         let imp_safe_names: Vec<&str> = facts
             .imps
             .iter()
@@ -302,7 +290,6 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
             "expected malloc/free/printf in allowlisted imports, got {imp_safe_names:?}"
         );
 
-        // Verify Clean-room #3 parsed LC_FUNCTION_STARTS, LC_DYLD_CHAINED_FIXUPS, and (on arm64) LC_CODE_SIGNATURE.
         let mc = parse_macho_cleanroom(slice_bytes, &CompositeDemangler).unwrap();
         assert!(
             !mc.function_starts.is_empty(),
@@ -317,13 +304,11 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
             assert!(cs.flags.adhoc || cs.flags.linker_signed);
         }
 
-        // Verify mechanical checks (`sig`, `type`, `const`) on this real compiled slice!
         let add_two_va = find_symbol_va(slice_bytes, "_add_two");
         let ret_const_va = find_symbol_va(slice_bytes, "_ret_const");
         let sum_rec_va = find_symbol_va(slice_bytes, "_sum_rec");
         let const_tbl_va = find_symbol_va(slice_bytes, "_const_table");
 
-        // 2a. `sig` pass: 2 int args on `add_two(int, int)`
         let mc_pass = worker.handle(&WorkerRequest::MechCheck {
             slice_sha256: slice_sha,
             entry_va: add_two_va,
@@ -340,7 +325,6 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
             facts.format
         );
 
-        // 2b. `sig` fail (arity too low): 1 arg on `add_two(int, int)`
         let WorkerResponse::MechCheckResult(r_low) = worker.handle(&WorkerRequest::MechCheck {
             slice_sha256: slice_sha,
             entry_va: add_two_va,
@@ -352,7 +336,6 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
         assert!(!r_low.passed);
         assert_eq!(r_low.reason_code, MechReason::SigArityTooLow.as_u16());
 
-        // 2c. `sig` fail (arity too high): 3 args on `add_two(int, int)`
         let WorkerResponse::MechCheckResult(r_high) = worker.handle(&WorkerRequest::MechCheck {
             slice_sha256: slice_sha,
             entry_va: add_two_va,
@@ -364,7 +347,6 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
         assert!(!r_high.passed);
         assert_eq!(r_high.reason_code, MechReason::SigArityTooHigh.as_u16());
 
-        // 2d. `sig` pass/fail on 0-arg `ret_const(void)`
         let WorkerResponse::MechCheckResult(r0) = worker.handle(&WorkerRequest::MechCheck {
             slice_sha256: slice_sha,
             entry_va: ret_const_va,
@@ -386,7 +368,6 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
         assert!(!r0_bad.passed);
         assert_eq!(r0_bad.reason_code, MechReason::SigArityTooHigh.as_u16());
 
-        // 2e. `type` pass/fail on `sum_rec(const struct TestRec *r)`
         let WorkerResponse::MechCheckResult(rt_ok) = worker.handle(&WorkerRequest::MechCheck {
             slice_sha256: slice_sha,
             entry_va: sum_rec_va,
@@ -418,7 +399,6 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
         );
         assert_eq!(rt_bad.reason_code, MechReason::TypeOffsetMismatch.as_u16());
 
-        // 2f. `const` pass/fail on `const_table`
         let WorkerResponse::MechCheckResult(rc_ok) = worker.handle(&WorkerRequest::MechCheck {
             slice_sha256: slice_sha,
             entry_va: const_tbl_va,
@@ -450,7 +430,6 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
         assert_eq!(rc_bad.reason_code, MechReason::ConstBytesMismatch.as_u16());
     }
 
-    // 3. Test FLIRT library tagging (`is_lib = true`, never hidden, SAFE_TOKENS only) on thin arm64.
     let add_two_va = find_symbol_va(&arm64_bytes, "_add_two");
     let ret_const_va = find_symbol_va(&arm64_bytes, "_ret_const");
     let t0_arm = index_t0(&arm64_bytes, 0).unwrap();
@@ -489,25 +468,13 @@ fn real_macho_arm64_x86_64_universal_end_to_end_and_zero_canary_leak() {
         .unwrap();
     assert_no_canary_in_bytes(&flirt_wire, CANARY, "FLIRT T0T1Result");
 
-    // 4. Test thin x86_64 SliceScan.
     let thin_scan = scan_slices(&x86_bytes).unwrap();
     assert_eq!(thin_scan.format, TargetFormatIsa::MachoX86_64);
     assert_eq!(thin_scan.slices.len(), 1);
     assert_eq!(thin_scan.slices[0].slice_id, SliceId::Thin);
 }
 
-// ===========================================================================
-// 2. Synthetic ELF64 (x86_64 & aarch64) and PE64 (x86_64 + .pdata) fixtures
-// ===========================================================================
-
 fn build_synthetic_elf64(machine: u16, code: &[u8], rodata: &[u8], upx_sec: bool) -> Vec<u8> {
-    // Layout:
-    //   0x0000..0x0040: Elf64_Ehdr
-    //   0x0040..0x00E8: 3x Elf64_Phdr (PT_LOAD RX text, PT_LOAD R rodata, PT_LOAD RW bss)
-    //   0x1000..0x1000+code.len(): .text (VA 0x401000)
-    //   0x2000..0x2000+rodata.len(): .rodata (VA 0x402000)
-    //   0x3000..: .shstrtab
-    //   0x3100..: 5x Elf64_Shdr (null, .text/UPX0, .rodata, .bss, .shstrtab)
     let mut buf = vec![0u8; 0x3400];
 
     let text_sec_name = if upx_sec {
@@ -525,28 +492,27 @@ fn build_synthetic_elf64(machine: u16, code: &[u8], rodata: &[u8], upx_sec: bool
     let shstr_name_off = shstrtab.len() as u32;
     shstrtab.extend_from_slice(b".shstrtab\0");
 
-    // Elf64_Ehdr
     buf[0..4].copy_from_slice(b"\x7fELF");
-    buf[4] = 2; // ELFCLASS64
-    buf[5] = 1; // ELFDATA2LSB
-    buf[6] = 1; // EV_CURRENT
-    buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    buf[4] = 2;
+    buf[5] = 1;
+    buf[6] = 1;
+    buf[16..18].copy_from_slice(&2u16.to_le_bytes());
     buf[18..20].copy_from_slice(&machine.to_le_bytes());
-    buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-    buf[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes()); // e_entry
-    buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
-    buf[40..48].copy_from_slice(&0x3100u64.to_le_bytes()); // e_shoff
-    buf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
-    buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
-    buf[56..58].copy_from_slice(&3u16.to_le_bytes()); // e_phnum
-    buf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
-    buf[60..62].copy_from_slice(&5u16.to_le_bytes()); // e_shnum
-    buf[62..64].copy_from_slice(&4u16.to_le_bytes()); // e_shstrndx
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes());
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    buf[40..48].copy_from_slice(&0x3100u64.to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    buf[56..58].copy_from_slice(&3u16.to_le_bytes());
+    buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+    buf[60..62].copy_from_slice(&5u16.to_le_bytes());
+    buf[62..64].copy_from_slice(&4u16.to_le_bytes());
 
     let write_phdr =
         |buf: &mut [u8], idx: usize, flags: u32, off: u64, va: u64, fsz: u64, msz: u64| {
             let p = 64 + idx * 56;
-            buf[p..p + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            buf[p..p + 4].copy_from_slice(&1u32.to_le_bytes());
             buf[p + 4..p + 8].copy_from_slice(&flags.to_le_bytes());
             buf[p + 8..p + 16].copy_from_slice(&off.to_le_bytes());
             buf[p + 16..p + 24].copy_from_slice(&va.to_le_bytes());
@@ -574,7 +540,7 @@ fn build_synthetic_elf64(machine: u16, code: &[u8], rodata: &[u8], upx_sec: bool
         rodata.len() as u64,
         rodata.len() as u64,
     );
-    write_phdr(&mut buf, 2, 6, 0, 0x40_4000, 0, 0x200); // pure .bss segment
+    write_phdr(&mut buf, 2, 6, 0, 0x40_4000, 0, 0x200);
 
     buf[0x1000..0x1000 + code.len()].copy_from_slice(code);
     buf[0x2000..0x2000 + rodata.len()].copy_from_slice(rodata);
@@ -590,7 +556,6 @@ fn build_synthetic_elf64(machine: u16, code: &[u8], rodata: &[u8], upx_sec: bool
             buf[s + 24..s + 32].copy_from_slice(&off.to_le_bytes());
             buf[s + 32..s + 40].copy_from_slice(&sz.to_le_bytes());
         };
-    // 1: .text / UPX0 (SHT_PROGBITS, SHF_ALLOC|SHF_EXECINSTR = 6)
     write_shdr(
         &mut buf,
         1,
@@ -601,7 +566,6 @@ fn build_synthetic_elf64(machine: u16, code: &[u8], rodata: &[u8], upx_sec: bool
         0x1000,
         code.len() as u64,
     );
-    // 2: .rodata (SHT_PROGBITS, SHF_ALLOC = 2)
     write_shdr(
         &mut buf,
         2,
@@ -612,9 +576,7 @@ fn build_synthetic_elf64(machine: u16, code: &[u8], rodata: &[u8], upx_sec: bool
         0x2000,
         rodata.len() as u64,
     );
-    // 3: .bss (SHT_NOBITS = 8, SHF_ALLOC|SHF_WRITE = 3)
     write_shdr(&mut buf, 3, bss_name_off, 8, 3, 0x40_4000, 0, 0x200);
-    // 4: .shstrtab (SHT_STRTAB = 3)
     write_shdr(
         &mut buf,
         4,
@@ -631,17 +593,12 @@ fn build_synthetic_elf64(machine: u16, code: &[u8], rodata: &[u8], upx_sec: bool
 
 #[test]
 fn synthetic_elf_x86_64_and_aarch64_end_to_end_with_bss_upx_and_leak_check() {
-    // x86-64 function at 0x401000:
-    //   mov eax, [rdi]       ; 8b 07
-    //   add eax, [rdi + 4]   ; 03 47 04
-    //   add eax, esi         ; 01 f0
-    //   ret                  ; c3
     let x86_code: [u8; 8] = [0x8b, 0x07, 0x03, 0x47, 0x04, 0x01, 0xf0, 0xc3];
     let mut rodata = Vec::new();
     rodata.extend_from_slice(format!("{CANARY}_elf_rodata\0").as_bytes());
     rodata.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
 
-    let elf_x86 = build_synthetic_elf64(62 /* EM_X86_64 */, &x86_code, &rodata, true);
+    let elf_x86 = build_synthetic_elf64(62, &x86_code, &rodata, true);
     let scan = scan_slices(&elf_x86).unwrap();
     assert_eq!(scan.format, TargetFormatIsa::ElfX86_64);
     assert_eq!(scan.slices.len(), 1);
@@ -663,7 +620,6 @@ fn synthetic_elf_x86_64_and_aarch64_end_to_end_with_bss_upx_and_leak_check() {
     let wire = resp.encode_frame().unwrap();
     assert_no_canary_in_bytes(&wire, CANARY, "ELF x86_64 AnalyzeT0T1");
 
-    // MechCheck `sig`: 2 int args (rdi, esi) -> pass; 1 arg -> fail
     let WorkerResponse::MechCheckResult(r_sig_ok) = worker.handle(&WorkerRequest::MechCheck {
         slice_sha256: slice_sha,
         entry_va: 0x40_1000,
@@ -684,7 +640,6 @@ fn synthetic_elf_x86_64_and_aarch64_end_to_end_with_bss_upx_and_leak_check() {
     };
     assert!(!r_sig_bad.passed);
 
-    // MechCheck `type`: offsets 0 and 4 match `struct Pair { uint32_t a; uint32_t b; };`
     let WorkerResponse::MechCheckResult(r_type_ok) = worker.handle(&WorkerRequest::MechCheck {
         slice_sha256: slice_sha,
         entry_va: 0x40_1000,
@@ -695,7 +650,6 @@ fn synthetic_elf_x86_64_and_aarch64_end_to_end_with_bss_upx_and_leak_check() {
     };
     assert!(r_type_ok.passed);
 
-    // MechCheck `const` in `.bss`: zero bytes at 0x404000 must pass; non-zero must fail!
     let WorkerResponse::MechCheckResult(r_bss_ok) = worker.handle(&WorkerRequest::MechCheck {
         slice_sha256: slice_sha,
         entry_va: 0x40_1000,
@@ -710,11 +664,8 @@ fn synthetic_elf_x86_64_and_aarch64_end_to_end_with_bss_upx_and_leak_check() {
     };
     assert!(r_bss_ok.passed);
 
-    // Now test `elf-aarch64` (EM_AARCH64 = 183):
-    //   add w0, w0, w1   ; 00 00 01 0b
-    //   ret              ; c0 03 5f d6
     let arm_code: [u8; 8] = [0x00, 0x00, 0x01, 0x0b, 0xc0, 0x03, 0x5f, 0xd6];
-    let elf_arm = build_synthetic_elf64(183 /* EM_AARCH64 */, &arm_code, &rodata, false);
+    let elf_arm = build_synthetic_elf64(183, &arm_code, &rodata, false);
     let scan_arm = scan_slices(&elf_arm).unwrap();
     assert_eq!(scan_arm.format, TargetFormatIsa::ElfAarch64);
 
@@ -742,32 +693,27 @@ fn synthetic_elf_x86_64_and_aarch64_end_to_end_with_bss_upx_and_leak_check() {
 }
 
 fn build_synthetic_pe64(code: &[u8], rdata: &[u8], pdata_entries: &[(u32, u32)]) -> Vec<u8> {
-    // Minimal PE32+ (x86-64) image with 3 sections: `.text` (RVA 0x1000), `.rdata` (RVA 0x2000),
-    // `.pdata` (RVA 0x3000). ImageBase = 0x1_4000_0000.
     let mut buf = vec![0u8; 0x1000];
-    // DOS header
     buf[0..2].copy_from_slice(b"MZ");
-    buf[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes()); // e_lfanew = 0x80
+    buf[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
 
-    // PE signature + COFF header at 0x80
     buf[0x80..0x84].copy_from_slice(b"PE\0\0");
     let coff = 0x84;
-    buf[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes()); // IMAGE_FILE_MACHINE_AMD64
-    buf[coff + 2..coff + 4].copy_from_slice(&3u16.to_le_bytes()); // NumberOfSections = 3
-    buf[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader (PE32+ = 240)
-    buf[coff + 18..coff + 20].copy_from_slice(&0x0022u16.to_le_bytes()); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    buf[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+    buf[coff + 2..coff + 4].copy_from_slice(&3u16.to_le_bytes());
+    buf[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+    buf[coff + 18..coff + 20].copy_from_slice(&0x0022u16.to_le_bytes());
 
-    // Optional Header PE32+ at 0x98
     let opt = coff + 20;
-    buf[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes()); // PE32+ magic
-    buf[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // AddressOfEntryPoint
-    buf[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes()); // ImageBase
-    buf[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
-    buf[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
-    buf[opt + 56..opt + 60].copy_from_slice(&0x4000u32.to_le_bytes()); // SizeOfImage
-    buf[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
-    buf[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // Subsystem: CUI
-    buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+    buf[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+    buf[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+    buf[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+    buf[opt + 56..opt + 60].copy_from_slice(&0x4000u32.to_le_bytes());
+    buf[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes());
+    buf[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+    buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
 
     let sec_base = opt + 240;
     let write_sec = |buf: &mut [u8],
@@ -833,19 +779,12 @@ fn build_synthetic_pe64(code: &[u8], rdata: &[u8], pdata_entries: &[(u32, u32)])
 
 #[test]
 fn synthetic_pe_x86_64_with_pdata_win64_mech_check_and_leak_check() {
-    // Function 1 at RVA 0x1000 (Win64 ABI: rcx + rdx):
-    //   lea eax, [rcx + rdx] ; 8d 04 11
-    //   ret                  ; c3
-    // Function 2 (unreferenced except via `.pdata`!) at RVA 0x1010:
-    //   mov eax, [rcx + 8]   ; 8b 41 08
-    //   ret                  ; c3
     let mut code = vec![0x90u8; 0x20];
     code[0..4].copy_from_slice(&[0x8d, 0x04, 0x11, 0xc3]);
     code[0x10..0x14].copy_from_slice(&[0x8b, 0x41, 0x08, 0xc3]);
 
     let mut rdata = Vec::new();
     rdata.extend_from_slice(format!("{CANARY}_pe_rdata\0").as_bytes());
-    // UTF-16LE canary
     for u in format!("{CANARY}_pe_u16").encode_utf16() {
         rdata.extend_from_slice(&u.to_le_bytes());
     }
@@ -876,7 +815,6 @@ fn synthetic_pe_x86_64_with_pdata_win64_mech_check_and_leak_check() {
         panic!("expected T0T1Result");
     };
     assert_eq!(facts.format, TargetFormatIsa::PeX86_64);
-    // `.pdata` seeded function 2 at 0x1_4000_1010!
     assert!(facts.fns.iter().any(|f| f.entry_va == 0x1_4000_1000));
     assert!(facts.fns.iter().any(|f| f.entry_va == 0x1_4000_1010));
     assert!(
@@ -884,7 +822,6 @@ fn synthetic_pe_x86_64_with_pdata_win64_mech_check_and_leak_check() {
         "expected both ASCII and UTF-16LE strings"
     );
 
-    // Win64 `sig` check on fn 1 (reads rcx & rdx -> 2 args)
     let WorkerResponse::MechCheckResult(r_ok) = worker.handle(&WorkerRequest::MechCheck {
         slice_sha256: slice_sha,
         entry_va: 0x1_4000_1000,
@@ -895,7 +832,6 @@ fn synthetic_pe_x86_64_with_pdata_win64_mech_check_and_leak_check() {
     };
     assert!(r_ok.passed);
 
-    // Win64 `type` check on fn 2 (accesses `[rcx + 8]` -> 4-byte int at offset 8; under LLP64 `long` is 4 bytes!)
     let WorkerResponse::MechCheckResult(r_ty_ok) = worker.handle(&WorkerRequest::MechCheck {
         slice_sha256: slice_sha,
         entry_va: 0x1_4000_1010,
@@ -910,31 +846,21 @@ fn synthetic_pe_x86_64_with_pdata_win64_mech_check_and_leak_check() {
     );
 }
 
-// ===========================================================================
-// 3. Clean-room #3 synthetic ARM64e USERLAND24 PAC chained-fixups walk + redaction
-// ===========================================================================
-
 #[test]
 fn cleanroom_macho_arm64e_userland24_pac_chained_fixups_walk_and_redaction() {
-    // Build a synthetic 64-bit Mach-O with:
-    //   - LC_SEGMENT_64 __TEXT (vmaddr 0x1_0000_0000, fileoff 0, filesize 0x1000)
-    //   - LC_SEGMENT_64 __DATA (vmaddr 0x1_0000_1000, fileoff 0x1000, filesize 0x1000)
-    //   - LC_DYLD_CHAINED_FIXUPS at fileoff 0x2000
-    //   - LC_FUNCTION_STARTS at fileoff 0x2200
     let mut img = vec![0u8; 0x2400];
 
-    // mach_header_64
-    img[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes()); // MH_MAGIC_64
-    img[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes()); // CPU_TYPE_ARM64
-    img[8..12].copy_from_slice(&0x8000_0002u32.to_le_bytes()); // CPU_SUBTYPE_ARM64E | PTRAUTH
-    img[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
-    img[16..20].copy_from_slice(&4u32.to_le_bytes()); // ncmds = 4
+    img[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+    img[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+    img[8..12].copy_from_slice(&0x8000_0002u32.to_le_bytes());
+    img[12..16].copy_from_slice(&2u32.to_le_bytes());
+    img[16..20].copy_from_slice(&4u32.to_le_bytes());
     let sizeofcmds: u32 = 72 + 72 + 16 + 16;
     img[20..24].copy_from_slice(&sizeofcmds.to_le_bytes());
 
     let mut pos = 32usize;
     let mut write_seg = |name: &[u8], vmaddr: u64, vmsize: u64, fileoff: u64, filesize: u64| {
-        img[pos..pos + 4].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        img[pos..pos + 4].copy_from_slice(&0x19u32.to_le_bytes());
         img[pos + 4..pos + 8].copy_from_slice(&72u32.to_le_bytes());
         img[pos + 8..pos + 8 + name.len()].copy_from_slice(name);
         img[pos + 24..pos + 32].copy_from_slice(&vmaddr.to_le_bytes());
@@ -946,70 +872,52 @@ fn cleanroom_macho_arm64e_userland24_pac_chained_fixups_walk_and_redaction() {
     write_seg(b"__TEXT", 0x1_0000_0000, 0x1000, 0, 0x1000);
     write_seg(b"__DATA", 0x1_0000_1000, 0x1000, 0x1000, 0x1000);
 
-    // LC_DYLD_CHAINED_FIXUPS
     img[pos..pos + 4].copy_from_slice(&0x8000_0034u32.to_le_bytes());
     img[pos + 4..pos + 8].copy_from_slice(&16u32.to_le_bytes());
     img[pos + 8..pos + 12].copy_from_slice(&0x2000u32.to_le_bytes());
     img[pos + 12..pos + 16].copy_from_slice(&0x200u32.to_le_bytes());
     pos += 16;
 
-    // LC_FUNCTION_STARTS
     img[pos..pos + 4].copy_from_slice(&0x26u32.to_le_bytes());
     img[pos + 4..pos + 8].copy_from_slice(&16u32.to_le_bytes());
     img[pos + 8..pos + 12].copy_from_slice(&0x2200u32.to_le_bytes());
     img[pos + 12..pos + 16].copy_from_slice(&8u32.to_le_bytes());
 
-    // Place a 2-entry ARM64e USERLAND24 chain in __DATA at offset 0x1000 and 0x1008 (next = 2 -> +8 bytes with stride 4):
-    // Entry 0 (0x1000): auth rebase (auth=1, bind=0, next=2, key=IA(0), addrDiv=1, div=0x55aa, target=0x400)
     let ptr0: u64 = (1u64 << 63) | (2u64 << 51) | (1u64 << 48) | (0x55aau64 << 32) | 0x400;
-    // Entry 1 (0x1008): auth bind to ordinal 0 (`_exit`), next=2 -> +8 bytes
     let ptr1: u64 = (1u64 << 63) | (1u64 << 62) | (2u64 << 51) | (1u64 << 49);
-    // Entry 2 (0x1010): auth bind to ordinal 1 (CANARY symbol), next=0 (end of chain)
     let ptr2: u64 = (1u64 << 63) | (1u64 << 62) | (2u64 << 49) | 1u64;
     img[0x1000..0x1008].copy_from_slice(&ptr0.to_le_bytes());
     img[0x1008..0x1010].copy_from_slice(&ptr1.to_le_bytes());
     img[0x1010..0x1018].copy_from_slice(&ptr2.to_le_bytes());
 
-    // Build LC_DYLD_CHAINED_FIXUPS blob at 0x2000:
-    //   header (28B) at 0x00
-    //   starts_in_image at 0x20: seg_count=2, seg_info_offset=[0, 0x10]
-    //   starts_in_segment for __DATA at 0x30: size=24, page_size=4096, format=12 (ARM64E_USERLAND24),
-    //     segment_offset=0x1000, max_valid_pointer=0, page_count=1, page_start=[0]
-    //   imports at 0x60: 2x DYLD_CHAINED_IMPORT (4B each)
-    //   symbols at 0x80: "_exit\0" (off 0), "<CANARY>_secret_sym\0" (off 6)
     let cf = 0x2000usize;
-    img[cf..cf + 4].copy_from_slice(&0u32.to_le_bytes()); // fixups_version
-    img[cf + 4..cf + 8].copy_from_slice(&0x20u32.to_le_bytes()); // starts_offset
-    img[cf + 8..cf + 12].copy_from_slice(&0x60u32.to_le_bytes()); // imports_offset
-    img[cf + 12..cf + 16].copy_from_slice(&0x80u32.to_le_bytes()); // symbols_offset
-    img[cf + 16..cf + 20].copy_from_slice(&2u32.to_le_bytes()); // imports_count
-    img[cf + 20..cf + 24].copy_from_slice(&1u32.to_le_bytes()); // DYLD_CHAINED_IMPORT
-    img[cf + 24..cf + 28].copy_from_slice(&0u32.to_le_bytes()); // symbols_format = 0
+    img[cf..cf + 4].copy_from_slice(&0u32.to_le_bytes());
+    img[cf + 4..cf + 8].copy_from_slice(&0x20u32.to_le_bytes());
+    img[cf + 8..cf + 12].copy_from_slice(&0x60u32.to_le_bytes());
+    img[cf + 12..cf + 16].copy_from_slice(&0x80u32.to_le_bytes());
+    img[cf + 16..cf + 20].copy_from_slice(&2u32.to_le_bytes());
+    img[cf + 20..cf + 24].copy_from_slice(&1u32.to_le_bytes());
+    img[cf + 24..cf + 28].copy_from_slice(&0u32.to_le_bytes());
 
-    // starts_in_image
     img[cf + 0x20..cf + 0x24].copy_from_slice(&2u32.to_le_bytes());
     img[cf + 0x24..cf + 0x28].copy_from_slice(&0u32.to_le_bytes());
     img[cf + 0x28..cf + 0x2c].copy_from_slice(&0x10u32.to_le_bytes());
 
-    // starts_in_segment at cf + 0x30
-    img[cf + 0x30..cf + 0x34].copy_from_slice(&24u32.to_le_bytes()); // size
-    img[cf + 0x34..cf + 0x36].copy_from_slice(&4096u16.to_le_bytes()); // page_size
-    img[cf + 0x36..cf + 0x38].copy_from_slice(&12u16.to_le_bytes()); // ARM64E_USERLAND24
-    img[cf + 0x38..cf + 0x40].copy_from_slice(&0x1000u64.to_le_bytes()); // segment_offset
-    img[cf + 0x44..cf + 0x46].copy_from_slice(&1u16.to_le_bytes()); // page_count
-    img[cf + 0x46..cf + 0x48].copy_from_slice(&0u16.to_le_bytes()); // page_start[0] = 0
+    img[cf + 0x30..cf + 0x34].copy_from_slice(&24u32.to_le_bytes());
+    img[cf + 0x34..cf + 0x36].copy_from_slice(&4096u16.to_le_bytes());
+    img[cf + 0x36..cf + 0x38].copy_from_slice(&12u16.to_le_bytes());
+    img[cf + 0x38..cf + 0x40].copy_from_slice(&0x1000u64.to_le_bytes());
+    img[cf + 0x44..cf + 0x46].copy_from_slice(&1u16.to_le_bytes());
+    img[cf + 0x46..cf + 0x48].copy_from_slice(&0u16.to_le_bytes());
 
-    // imports at cf + 0x60: lib_ordinal=1, weak=0, name_offset=0 and name_offset=6
     let imp0: u32 = 1;
     let imp1: u32 = 1 | (6 << 9);
     img[cf + 0x60..cf + 0x64].copy_from_slice(&imp0.to_le_bytes());
     img[cf + 0x64..cf + 0x68].copy_from_slice(&imp1.to_le_bytes());
 
-    // symbols at cf + 0x80
     let syms = format!("_exit\0{CANARY}_secret_sym\0");
     img[cf + 0x80..cf + 0x80 + syms.len()].copy_from_slice(syms.as_bytes());
 
-    // function starts at 0x2200: delta 0x400, terminator 0
     img[0x2200..0x2203].copy_from_slice(&[0x80, 0x08, 0x00]);
 
     let mc = parse_macho_cleanroom(&img, &CompositeDemangler).unwrap();
@@ -1043,26 +951,17 @@ fn cleanroom_macho_arm64e_userland24_pac_chained_fixups_walk_and_redaction() {
     assert!(!info.binds[1].is_noreturn);
     assert_eq!(info.binds[1].pac.unwrap().key, PacKey::Da);
 
-    // Ensure canary symbol name never leaks in debug output!
     let dbg = format!("{info:?}");
     assert_no_canary_in_bytes(dbg.as_bytes(), CANARY, "ChainedFixupsInfo debug");
 }
 
-// ===========================================================================
-// 3b. FairPlay `LC_ENCRYPTION_INFO{,_64}` fail-closed gate and ZIP container hint
-// ===========================================================================
-
-/// Shape of the synthetic encryption load command.
 #[derive(Clone, Copy)]
 struct EncCmd {
-    /// `LC_ENCRYPTION_INFO_64` (`0x2c`) if true, else `LC_ENCRYPTION_INFO` (`0x21`).
     is_64: bool,
     cmdsize: u32,
     cryptid: u32,
 }
 
-/// Build a minimal thin Mach-O (`MH_EXECUTE`) with one `__TEXT` segment covering the whole
-/// 0x1000-byte file and one encryption load command placed after it.
 fn build_synthetic_macho_with_encryption(
     is_64: bool,
     big_endian: bool,
@@ -1097,38 +996,36 @@ fn build_synthetic_macho_with_encryption(
     put32(&mut img, 0, magic);
     put32(&mut img, 4, cputype);
     put32(&mut img, 8, cpusubtype);
-    put32(&mut img, 12, 2); // MH_EXECUTE
-    put32(&mut img, 16, 2); // ncmds
-    put32(&mut img, 20, seg_size + enc.cmdsize); // sizeofcmds
+    put32(&mut img, 12, 2);
+    put32(&mut img, 16, 2);
+    put32(&mut img, 20, seg_size + enc.cmdsize);
 
-    // __TEXT segment (r-x), no sections.
     let mut pos = header_size;
     put32(&mut img, pos, seg_cmd);
     put32(&mut img, pos + 4, seg_size);
     img[pos + 8..pos + 14].copy_from_slice(b"__TEXT");
     if is_64 {
-        put64(&mut img, pos + 24, 0x1_0000_0000); // vmaddr
-        put64(&mut img, pos + 32, FILE_LEN as u64); // vmsize
-        put64(&mut img, pos + 40, 0); // fileoff
-        put64(&mut img, pos + 48, FILE_LEN as u64); // filesize
-        put32(&mut img, pos + 56, 5); // maxprot
-        put32(&mut img, pos + 60, 5); // initprot
+        put64(&mut img, pos + 24, 0x1_0000_0000);
+        put64(&mut img, pos + 32, FILE_LEN as u64);
+        put64(&mut img, pos + 40, 0);
+        put64(&mut img, pos + 48, FILE_LEN as u64);
+        put32(&mut img, pos + 56, 5);
+        put32(&mut img, pos + 60, 5);
     } else {
-        put32(&mut img, pos + 24, 0x4000); // vmaddr
-        put32(&mut img, pos + 28, FILE_LEN as u32); // vmsize
-        put32(&mut img, pos + 32, 0); // fileoff
-        put32(&mut img, pos + 36, FILE_LEN as u32); // filesize
-        put32(&mut img, pos + 40, 5); // maxprot
-        put32(&mut img, pos + 44, 5); // initprot
+        put32(&mut img, pos + 24, 0x4000);
+        put32(&mut img, pos + 28, FILE_LEN as u32);
+        put32(&mut img, pos + 32, 0);
+        put32(&mut img, pos + 36, FILE_LEN as u32);
+        put32(&mut img, pos + 40, 5);
+        put32(&mut img, pos + 44, 5);
     }
     pos += seg_size as usize;
 
-    // Encryption command: write only the fields that fit in `cmdsize`.
     let fields: [u32; 5] = [
         if enc.is_64 { 0x2c } else { 0x21 },
         enc.cmdsize,
-        0x400, // cryptoff
-        0x800, // cryptsize
+        0x400,
+        0x800,
         enc.cryptid,
     ];
     for (i, v) in fields.iter().enumerate() {
@@ -1210,7 +1107,6 @@ fn fairplay_encrypted_macho64_fails_closed_in_slice_scan_and_analyze() {
         })
     );
 
-    // Big-endian (`MH_CIGAM_64`) variant is detected too.
     let be = build_synthetic_macho_with_encryption(true, true, CPU_TYPE_ARM64, 0, enc);
     let err = check_macho_not_fairplay_encrypted(&be).unwrap_err();
     assert_eq!((err.code, err.detail), (ErrorCode::FairplayEncrypted, 1));
@@ -1227,7 +1123,6 @@ fn fairplay_encrypted_macho32_fails_closed_both_endiannesses() {
         let img = build_synthetic_macho_with_encryption(false, big_endian, CPU_TYPE_ARM, 9, enc);
         let err = check_macho_not_fairplay_encrypted(&img).unwrap_err();
         assert_eq!((err.code, err.detail), (ErrorCode::FairplayEncrypted, 1));
-        // The gate runs before CPU classification, so even an unsupported ISA reports FairPlay.
         assert_eq!(
             scan_slices(&img).unwrap_err().code,
             ErrorCode::FairplayEncrypted
@@ -1279,7 +1174,6 @@ fn fat_macho_with_one_encrypted_slice_fails_closed() {
         },
     );
 
-    // FAT_MAGIC header (big-endian) with two `fat_arch` entries, slices at 0x1000 and 0x2000.
     let mut fat = vec![0u8; 0x3000];
     fat[0..4].copy_from_slice(&0xcafe_babeu32.to_be_bytes());
     fat[4..8].copy_from_slice(&2u32.to_be_bytes());
@@ -1295,12 +1189,11 @@ fn fat_macho_with_one_encrypted_slice_fails_closed() {
         fat[a + 4..a + 8].copy_from_slice(&cpusubtype.to_be_bytes());
         fat[a + 8..a + 12].copy_from_slice(&offset.to_be_bytes());
         fat[a + 12..a + 16].copy_from_slice(&0x1000u32.to_be_bytes());
-        fat[a + 16..a + 20].copy_from_slice(&12u32.to_be_bytes()); // align 2^12
+        fat[a + 16..a + 20].copy_from_slice(&12u32.to_be_bytes());
     }
     fat[0x1000..0x2000].copy_from_slice(&clean);
     fat[0x2000..0x3000].copy_from_slice(&encrypted);
 
-    // Sanity: the same container with both slices clean scans successfully.
     let mut fat_clean = fat.clone();
     fat_clean[0x2000..0x3000].copy_from_slice(&build_synthetic_macho_with_encryption(
         true,
@@ -1318,7 +1211,6 @@ fn fat_macho_with_one_encrypted_slice_fails_closed() {
 
 #[test]
 fn malformed_encryption_and_load_commands_fail_closed_with_validation_failed() {
-    // Truncated `LC_ENCRYPTION_INFO_64` (cmdsize 16 < 24), with `cryptid` unreadable.
     let img = build_synthetic_macho_with_encryption(
         true,
         false,
@@ -1343,8 +1235,6 @@ fn malformed_encryption_and_load_commands_fail_closed_with_validation_failed() {
         other => panic!("expected E_VALIDATION_FAILED, got {other:?}"),
     }
 
-    // `LC_ENCRYPTION_INFO_64` padded to 20 bytes (cryptid present but `pad` missing) is still
-    // truncated per `encryption_info_command_64`.
     let img = build_synthetic_macho_with_encryption(
         true,
         false,
@@ -1363,7 +1253,6 @@ fn malformed_encryption_and_load_commands_fail_closed_with_validation_failed() {
     let base = build_synthetic_macho_with_encryption(true, false, CPU_TYPE_ARM64, 0, ENC64);
     let enc_pos = 32 + 72;
 
-    // `cmdsize < 8` on any load command stops the walk -> fail closed.
     let mut bad = base.clone();
     bad[enc_pos + 4..enc_pos + 8].copy_from_slice(&4u32.to_le_bytes());
     assert_eq!(
@@ -1371,7 +1260,6 @@ fn malformed_encryption_and_load_commands_fail_closed_with_validation_failed() {
         ErrorCode::ValidationFailed
     );
 
-    // `cmdsize` overflowing / running past `sizeofcmds`.
     let mut bad = base.clone();
     bad[enc_pos + 4..enc_pos + 8].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(
@@ -1379,7 +1267,6 @@ fn malformed_encryption_and_load_commands_fail_closed_with_validation_failed() {
         ErrorCode::ValidationFailed
     );
 
-    // `ncmds > 4096`.
     let mut bad = base.clone();
     bad[16..20].copy_from_slice(&4097u32.to_le_bytes());
     assert_eq!(
@@ -1387,7 +1274,6 @@ fn malformed_encryption_and_load_commands_fail_closed_with_validation_failed() {
         ErrorCode::ValidationFailed
     );
 
-    // `ncmds` claims more commands than `sizeofcmds` holds.
     let mut bad = base.clone();
     bad[16..20].copy_from_slice(&3u32.to_le_bytes());
     assert_eq!(
@@ -1395,7 +1281,6 @@ fn malformed_encryption_and_load_commands_fail_closed_with_validation_failed() {
         ErrorCode::ValidationFailed
     );
 
-    // Encrypted range past end of file.
     let mut bad = base;
     bad[enc_pos + 12..enc_pos + 16].copy_from_slice(&0x1_0000u32.to_le_bytes());
     assert_eq!(
@@ -1403,7 +1288,6 @@ fn malformed_encryption_and_load_commands_fail_closed_with_validation_failed() {
         ErrorCode::ValidationFailed
     );
 
-    // Non-Mach-O input has nothing to check.
     check_macho_not_fairplay_encrypted(b"\x7fELF\x02\x01\x01\x00").unwrap();
     check_macho_not_fairplay_encrypted(b"").unwrap();
 }
@@ -1425,17 +1309,12 @@ fn slice_scan_on_zip_returns_zip_container_detected() {
         WorkerResponse::ZipContainerDetected
     ));
 
-    // `scan_slices` itself stays native-slice-only.
     assert_eq!(scan_slices(&zip).unwrap_err().code, ErrorCode::Unsupported);
 }
 
-// ===========================================================================
-// 4. End-to-end `serve()` stdio wire protocol framing test
-// ===========================================================================
-
 #[test]
 fn stdio_serve_loop_handles_multiple_requests_and_errors_cleanly() {
-    let x86_code: [u8; 4] = [0x8d, 0x04, 0x37, 0xc3]; // lea eax, [rdi + rsi]; ret
+    let x86_code: [u8; 4] = [0x8d, 0x04, 0x37, 0xc3];
     let rodata = format!("{CANARY}_serve_loop\0");
     let elf = build_synthetic_elf64(62, &x86_code, rodata.as_bytes(), false);
 
@@ -1484,7 +1363,6 @@ fn stdio_serve_loop_handles_multiple_requests_and_errors_cleanly() {
     let mut stdout_bytes = Vec::new();
     serve(&mut worker, Cursor::new(stdin_bytes), &mut stdout_bytes).unwrap();
 
-    // Verify ZERO canary occurrences in the entire serialized stdout stream!
     assert_no_canary_in_bytes(&stdout_bytes, CANARY, "stdio serve() full output stream");
 
     let mut cursor = Cursor::new(stdout_bytes);
@@ -1513,13 +1391,6 @@ fn stdio_serve_loop_handles_multiple_requests_and_errors_cleanly() {
 
 #[test]
 fn synthetic_elf_x86_64_fn_flags_end_to_end_through_wire() {
-    // 0x401000: lea rsi, [rip + 0xff9]      ; &rodata (AES S-box) at 0x402000
-    // 0x401007: xor eax, eax
-    // 0x401009: crc32 eax, byte ptr [rsi]   ; loop head
-    // 0x40100e: inc rsi
-    // 0x401011: dec edi
-    // 0x401013: jne 0x401009
-    // 0x401015: ret
     let code: [u8; 22] = [
         0x48, 0x8d, 0x35, 0xf9, 0x0f, 0x00, 0x00, 0x31, 0xc0, 0xf2, 0x0f, 0x38, 0xf0, 0x06, 0x48,
         0xff, 0xc6, 0xff, 0xcf, 0x75, 0xf4, 0xc3,
@@ -1528,10 +1399,8 @@ fn synthetic_elf_x86_64_fn_flags_end_to_end_through_wire() {
         0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab,
         0x76,
     ];
-    let elf = build_synthetic_elf64(62 /* EM_X86_64 */, &code, &rodata, false);
+    let elf = build_synthetic_elf64(62, &code, &rodata, false);
     let t0 = index_t0(&elf, 0).unwrap();
-    // T0's string scanner records the S-box head `c|w{` as a 4-byte string; T1 must still
-    // treat the unterminated run as table data.
     assert!(t0.str_by_va.contains_key(&0x40_2000));
     let t1 = analyze_t1(t0, &elf, &FlirtBank::empty());
     let f = t1

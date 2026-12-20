@@ -1,11 +1,3 @@
-//! Zone 1A trust daemon (`lyse-trustd`, §5.3).
-//!
-//! Holds the Ed25519 signing key and host secret, is the sole writer of `claims.db`,
-//! enforces `CHECKPOINT` rollback protection (INV-DB-4), serves `trustd.sock`
-//! (only to `lyse-daemon` UID, INV-AUTH-1) and `human.sock` (INV-AUTH-3),
-//! proves Zone 2B isolation tier via `lyse-trust-spawner` -> `lyse-vmm --prove`
-//! (INV-TIER-2), and launches ephemeral Zone 2B verifiers via `lyse-trust-spawner`.
-
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -34,7 +26,6 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
     SIG_STOP.store(true, Ordering::SeqCst);
 }
 
-/// Fallback runner used when no spawner binary is configured (always refuses checks with `E_TIER_UNAVAILABLE`).
 struct UnconfiguredZone2BRunner;
 
 impl Zone2BRunner for UnconfiguredZone2BRunner {
@@ -204,7 +195,6 @@ fn run() -> Result<(), (u8, String)> {
                 let parsed = s
                     .parse::<IsolationTier>()
                     .map_err(|e| (2, format!("invalid --tier: {e}")))?;
-                // INV-TIER-2 (S8): Never trust `--tier` to declare `microvm-strict`.
                 if parsed == IsolationTier::MicrovmStrict {
                     return Err((
                         2,
@@ -226,8 +216,6 @@ fn run() -> Result<(), (u8, String)> {
             Long("serve-rollback-locked") => {
                 allow_rollback_locked = true;
             }
-            // Test-only Zone 2B options. Every build parses them; builds without
-            // `LOCAL_VERIFY_TEST_ENABLED` refuse them below with a typed error.
             Long("zone2b") => {
                 local_verify.zone2b = Some(
                     parser
@@ -289,13 +277,8 @@ fn run() -> Result<(), (u8, String)> {
         }
     }
 
-    // D6: `--trust-uid` must be the UID this daemon runs as; a different value could only
-    // fake the UID separation that INV-TIER-3 depends on.
     let trust_uid = check_trust_uid(trust_uid_arg, current_uid).map_err(|m| (2u8, m))?;
 
-    // `$LYSE_VERIFY_CLANG` / `$LYSE_VERIFY_LLD` stand in for `--clang` / `--lld`, but only
-    // when a local Zone 2B runner was requested: an ambient variable never selects a
-    // test-only path or makes a release build refuse to start.
     if local_verify.zone2b.is_some() {
         let env_path = |name: &str| {
             std::env::var_os(name)
@@ -316,7 +299,6 @@ fn run() -> Result<(), (u8, String)> {
         spawner_bin.is_some(),
     )
     .map_err(|e| (2u8, e.to_string()))?;
-    // Toolchain paths are checked before any state is touched.
     let local_setup = match local_setup {
         Some(mut setup) => {
             setup.clang = setup
@@ -346,8 +328,6 @@ fn run() -> Result<(), (u8, String)> {
         );
     }
 
-    // S15: Default `--verify-gid` to the primary GID of `--verify-uid` via `getpwuid_r` when
-    // `--verify-uid` is set and `--verify-gid` was not explicitly given.
     let resolved_verify_gid = match (verify_gid, verify_uid) {
         (Some(gid), _) => Some(gid),
         (None, Some(uid)) => Some(lookup_user_primary_gid(uid).map_err(|e| {
@@ -361,8 +341,6 @@ fn run() -> Result<(), (u8, String)> {
 
     let primary_agent_uid = agent_uids.first().copied().unwrap_or(current_uid);
 
-    // S24 / INV-2B-4: Refuse `verify_gid` if it is a primary or supplementary group of any
-    // agent, daemon, or operator UID (or any member of the host `lyse-users` group).
     if let Some(vgid) = resolved_verify_gid {
         let mut forbidden_uids = vec![daemon_uid, operator_uid, primary_agent_uid];
         forbidden_uids.extend(agent_uids.iter().copied());
@@ -419,7 +397,6 @@ fn run() -> Result<(), (u8, String)> {
     }
     if let Some(p) = v2b_sock_dir {
         config.v2b_sock_dir = p;
-        // S15: Also enforce `verify_gid` group ownership + mode `0750` on custom `--v2b-sock-dir`.
         store
             .configure_v2b_sock_dir(config.v2b_sock_dir.clone(), config.verify_gid)
             .map_err(|e| {
@@ -438,8 +415,6 @@ fn run() -> Result<(), (u8, String)> {
     config.publish_min_interval = publish_interval;
     config.max_checks_per_workspace_per_hour = max_checks_per_hour;
 
-    // S16: Default `--probe-kernel` to `config.kernel_path` when `--kernel` is given and
-    // `--probe-kernel` was not explicitly overridden so `lyse-vmm --prove` proves `no_inet_in_guest`.
     let effective_probe_kernel = probe_kernel
         .as_ref()
         .or_else(|| kernel_given.then_some(&config.kernel_path));
@@ -451,7 +426,6 @@ fn run() -> Result<(), (u8, String)> {
         let (parent_sock, child_sock) =
             UnixStream::pair().map_err(|e| (1, format!("socketpair failed: {e}")))?;
         let child_fd = child_sock.as_raw_fd();
-        // Clear FD_CLOEXEC on child_fd so `lyse-trust-spawner` inherits it.
         unsafe {
             let flags = libc::fcntl(child_fd, libc::F_GETFD);
             if flags >= 0 {
@@ -495,9 +469,6 @@ fn run() -> Result<(), (u8, String)> {
             .map_err(|e| (1, format!("failed to start spawner: {e}")))?;
         drop(child_sock);
 
-        // INV-TIER-2 (S8): Derive isolation_tier strictly from `ProveVmm` via spawner
-        // -> `lyse-vmm --prove` (as `lyse-verify`), refusing `MicrovmStrict` whenever
-        // `verify_uid` is unset or equals `trust_uid`.
         let proven_runner =
             match SpawnerZone2BRunner::connect_and_prove(parent_sock, trust_uid, verify_uid) {
                 Ok(r) => r.with_verify_gid(config.verify_gid),
@@ -546,7 +517,6 @@ fn run() -> Result<(), (u8, String)> {
     Ok(())
 }
 
-/// Build the test-only `LocalProcessZone2BRunner` for `--zone2b local-process`.
 #[cfg(any(debug_assertions, feature = "local-verify-test"))]
 fn local_process_runner(
     setup: &LocalVerifySetup,
@@ -579,7 +549,6 @@ fn local_process_runner(
             ),
         ));
     }
-    // The attestation's `verifier_image_hash` is the hash of the verifier that runs.
     if !verifier_image_given {
         config.verifier_image_path = w_verify.clone();
     }
@@ -603,10 +572,6 @@ fn local_process_runner(
     Ok(Arc::new(runner))
 }
 
-/// An absolute path to an executable file for `--clang` / `--lld`.
-///
-/// Symlinks are kept, not resolved: `ld.lld` is usually a link to the multi-call `lld`,
-/// which picks its flavor from `argv[0]`, and `clang++` selects C++ the same way.
 fn executable_tool(flag: &str, path: &std::path::Path) -> Result<PathBuf, (u8, String)> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -624,8 +589,6 @@ fn executable_tool(flag: &str, path: &std::path::Path) -> Result<PathBuf, (u8, S
     Ok(abs)
 }
 
-/// Release builds without `local-verify-test` have no local runner;
-/// `validate_local_verify_flags` already refused the flags that would select it.
 #[cfg(not(any(debug_assertions, feature = "local-verify-test")))]
 fn local_process_runner(
     _setup: &LocalVerifySetup,

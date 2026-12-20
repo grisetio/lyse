@@ -1,10 +1,3 @@
-//! Linux enforcement: `no_new_privs`, seccomp, Landlock, resource limits,
-//! namespaces, the launcher, and the exec-gate supervisor.
-//!
-//! Kernel references: `prctl(2)`, `seccomp(2)`, `seccomp_unotify(2)`,
-//! `landlock(7)`, `namespaces(7)`, `user_namespaces(7)`, `pid_namespaces(7)`,
-//! `setrlimit(2)`, `unix(7)` (`SCM_RIGHTS`). See `PROVENANCE.md`.
-
 use crate::arch::Arch;
 use crate::bpf::{EPERM, SockFilter};
 use crate::config::{FsRules, LandlockMode, Limits, RlimitKind, RunConfig};
@@ -19,22 +12,16 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 
-// --- linux/seccomp.h ---------------------------------------------------------
-
 const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
 const SECCOMP_GET_ACTION_AVAIL: libc::c_ulong = 2;
 const SECCOMP_GET_NOTIF_SIZES: libc::c_ulong = 3;
-/// Apply the filter to every thread of the process.
 pub const SECCOMP_FILTER_FLAG_TSYNC: libc::c_ulong = 1;
-/// Return a notification listener fd for `SECCOMP_RET_USER_NOTIF`.
 pub const SECCOMP_FILTER_FLAG_NEW_LISTENER: libc::c_ulong = 8;
 const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u32 = 1;
 
 const IOC_WRITE: u32 = 1;
 const IOC_READ: u32 = 2;
 
-/// `_IOC(dir, type, nr, size)` with the generic encoding used by both
-/// aarch64 and x86_64 (`asm-generic/ioctl.h`).
 const fn ioc(dir: u32, ty: u8, nr: u32, size: usize) -> u32 {
     (dir << 30) | ((size as u32) << 16) | ((ty as u32) << 8) | nr
 }
@@ -84,11 +71,8 @@ const SECCOMP_IOCTL_NOTIF_RECV: u32 = ioc(IOC_READ | IOC_WRITE, b'!', 0, size_of
 const SECCOMP_IOCTL_NOTIF_SEND: u32 =
     ioc(IOC_READ | IOC_WRITE, b'!', 1, size_of::<SeccompNotifResp>());
 
-/// Launcher exit status for a jail setup failure.
 pub const EXIT_SETUP: i32 = 125;
-/// Launcher exit status when the program cannot be executed.
 pub const EXIT_CANNOT_EXEC: i32 = 126;
-/// Launcher exit status when the program does not exist.
 pub const EXIT_NOT_FOUND: i32 = 127;
 
 fn last_err(what: impl Into<String>) -> JailError {
@@ -105,19 +89,13 @@ fn io_err(what: impl Into<String>, source: io::Error) -> JailError {
     }
 }
 
-/// The architecture of this build. Only aarch64 and x86_64 are supported.
 pub fn native_arch() -> Result<Arch, JailError> {
     Arch::native().ok_or(JailError::Unsupported(
         "lyse-jail supports only aarch64 and x86_64",
     ))
 }
 
-// --- prctl, seccomp ------------------------------------------------------------
-
-/// `prctl(PR_SET_NO_NEW_PRIVS, 1)`. Required before an unprivileged process
-/// may install a seccomp filter, and it makes set-user-ID binaries inert.
 pub fn set_no_new_privs() -> Result<(), JailError> {
-    // SAFETY: plain prctl with integer arguments.
     let r = unsafe {
         libc::prctl(
             libc::PR_SET_NO_NEW_PRIVS,
@@ -133,10 +111,8 @@ pub fn set_no_new_privs() -> Result<(), JailError> {
     Ok(())
 }
 
-/// Whether the running kernel supports a seccomp return action.
 pub fn action_available(ret_value: u32) -> bool {
     let action = ret_value;
-    // SAFETY: SECCOMP_GET_ACTION_AVAIL reads one u32 from the pointer.
     let r = unsafe {
         libc::syscall(
             libc::SYS_seccomp,
@@ -148,9 +124,6 @@ pub fn action_available(ret_value: u32) -> bool {
     r == 0
 }
 
-/// Install a compiled filter on the calling thread (or every thread with
-/// `SECCOMP_FILTER_FLAG_TSYNC`). Returns the listener fd when `flags`
-/// contains `SECCOMP_FILTER_FLAG_NEW_LISTENER`.
 pub fn install_filter(
     prog: &[SockFilter],
     flags: libc::c_ulong,
@@ -160,7 +133,6 @@ pub fn install_filter(
         len: prog.len() as libc::c_ushort,
         filter: prog.as_ptr(),
     };
-    // SAFETY: `fprog` points to `prog`, which outlives the call; the kernel copies the program.
     let r = unsafe {
         libc::syscall(
             libc::SYS_seccomp,
@@ -173,7 +145,6 @@ pub fn install_filter(
         return Err(last_err("seccomp(SECCOMP_SET_MODE_FILTER)"));
     }
     if flags & SECCOMP_FILTER_FLAG_NEW_LISTENER != 0 {
-        // SAFETY: the kernel returned a new, owned file descriptor.
         return Ok(Some(unsafe { OwnedFd::from_raw_fd(r as RawFd) }));
     }
     if flags & SECCOMP_FILTER_FLAG_TSYNC != 0 && r > 0 {
@@ -185,16 +156,8 @@ pub fn install_filter(
     Ok(None)
 }
 
-// --- Landlock --------------------------------------------------------------------
-
-/// Which filesystem accesses a Landlock layer restricts.
 pub enum FsPolicy<'a> {
-    /// Restrict only `execute`, with no rule: nothing may be executed.
-    /// Other filesystem access is left to outer layers.
     NoExec,
-    /// Restrict every filesystem access right; grant only these rules.
-    /// Also denies TCP/UDP bind and connect and scopes abstract UNIX sockets
-    /// and signals to the sandbox, where the kernel supports it.
     Full(&'a FsRules),
 }
 
@@ -202,8 +165,6 @@ fn landlock_err(what: &str, e: impl std::fmt::Display) -> JailError {
     JailError::Landlock(format!("{what}: {e}"))
 }
 
-/// Apply a Landlock layer to the calling thread (or every thread when
-/// `all_threads` is set and the kernel has ABI v8).
 pub fn apply_landlock(
     policy: &FsPolicy<'_>,
     mode: LandlockMode,
@@ -286,12 +247,8 @@ pub fn apply_landlock(
     Ok(report)
 }
 
-// --- resource limits ---------------------------------------------------------------
-
-/// Apply `limits`. A limit is never raised above the inherited hard limit.
 pub fn apply_rlimits(limits: &Limits) -> Result<(), JailError> {
     for (kind, soft, hard) in limits.plan() {
-        // The resource type differs between glibc and musl; let it be inferred.
         let res = match kind {
             RlimitKind::As => libc::RLIMIT_AS,
             RlimitKind::Cpu => libc::RLIMIT_CPU,
@@ -300,7 +257,6 @@ pub fn apply_rlimits(limits: &Limits) -> Result<(), JailError> {
             RlimitKind::Core => libc::RLIMIT_CORE,
         };
         let mut cur: libc::rlimit = unsafe { zeroed() };
-        // SAFETY: `cur` is a valid out-pointer.
         if unsafe { libc::getrlimit(res, &mut cur) } != 0 {
             return Err(last_err(format!("getrlimit({kind:?})")));
         }
@@ -308,7 +264,6 @@ pub fn apply_rlimits(limits: &Limits) -> Result<(), JailError> {
             rlim_cur: (soft as libc::rlim_t).min(cur.rlim_max),
             rlim_max: (hard as libc::rlim_t).min(cur.rlim_max),
         };
-        // SAFETY: `new` is a valid in-pointer.
         if unsafe { libc::setrlimit(res, &new) } != 0 {
             return Err(last_err(format!("setrlimit({kind:?})")));
         }
@@ -316,29 +271,18 @@ pub fn apply_rlimits(limits: &Limits) -> Result<(), JailError> {
     Ok(())
 }
 
-// --- namespaces ----------------------------------------------------------------------
-
-/// Outcome for one namespace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NsState {
-    /// A new namespace was created.
     Created,
-    /// Not created, with the reason.
     Skipped(&'static str),
 }
 
-/// What [`unshare_namespaces`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamespaceReport {
-    /// User namespace.
     pub user: NsState,
-    /// PID namespace (applies to children).
     pub pid: NsState,
-    /// Mount namespace.
     pub mount: NsState,
-    /// IPC namespace.
     pub ipc: NsState,
-    /// Network namespace.
     pub net: NsState,
 }
 
@@ -346,10 +290,7 @@ fn ns_available(name: &str) -> bool {
     Path::new("/proc/self/ns").join(name).exists()
 }
 
-/// True when `socket(AF_INET)` reports that the kernel has no IPv4 stack,
-/// as in the lyse guest kernels built without `CONFIG_INET` (INV-2A-2).
 pub fn inet_absent() -> bool {
-    // SAFETY: plain socket call; the fd is closed right away.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd >= 0 {
         unsafe { libc::close(fd) };
@@ -362,20 +303,7 @@ fn write_proc(path: &str, content: &str) -> Result<(), JailError> {
     std::fs::write(path, content).map_err(|e| io_err(format!("write {path}"), e))
 }
 
-/// Create the namespaces of the `process-jailed-degraded` tier (§5.8) for
-/// the calling process. The PID namespace takes effect for children, so the
-/// caller must fork afterwards.
-///
-/// - User: created unless running as root (root already holds the
-///   capabilities the other namespaces need). Maps the caller's UID and GID
-///   to themselves, so the target is not root inside the namespace and loses
-///   all capabilities at `execve`.
-/// - PID, mount, IPC: required.
-/// - Network: required, except on a kernel without `AF_INET` (the Zone 2A
-///   and 2B guest kernels), where it is created if available and skipped
-///   otherwise.
 pub fn unshare_namespaces() -> Result<NamespaceReport, JailError> {
-    // SAFETY: trivial getters.
     let (uid, gid, euid) = unsafe { (libc::getuid(), libc::getgid(), libc::geteuid()) };
     let mut flags: libc::c_int = 0;
     let mut report = NamespaceReport {
@@ -415,7 +343,6 @@ pub fn unshare_namespaces() -> Result<NamespaceReport, JailError> {
             "network namespaces are not available but AF_INET is".into(),
         ));
     }
-    // SAFETY: unshare takes only flags.
     if unsafe { libc::unshare(flags) } != 0 {
         let e = io::Error::last_os_error();
         let hint = if e.raw_os_error() == Some(libc::EPERM)
@@ -434,9 +361,7 @@ pub fn unshare_namespaces() -> Result<NamespaceReport, JailError> {
         write_proc("/proc/self/uid_map", &format!("{uid} {uid} 1\n"))?;
         write_proc("/proc/self/gid_map", &format!("{gid} {gid} 1\n"))?;
     }
-    // Keep mounts made in the jail (the new /proc) from propagating out.
     let root = CString::new("/").expect("no NUL");
-    // SAFETY: valid C strings or NULL as documented in mount(2).
     let r = unsafe {
         libc::mount(
             std::ptr::null(),
@@ -452,14 +377,9 @@ pub fn unshare_namespaces() -> Result<NamespaceReport, JailError> {
     Ok(report)
 }
 
-/// Mount a fresh procfs for the new PID namespace, so the jail sees only its
-/// own processes. Called in the first child. Fails when the outer `/proc`
-/// has locked overmounts (some container runtimes); the caller treats that
-/// as a warning.
 pub fn mount_private_proc() -> Result<(), JailError> {
     let src = CString::new("proc").expect("no NUL");
     let dst = CString::new("/proc").expect("no NUL");
-    // SAFETY: valid C strings.
     let r = unsafe {
         libc::mount(
             src.as_ptr(),
@@ -475,9 +395,6 @@ pub fn mount_private_proc() -> Result<(), JailError> {
     Ok(())
 }
 
-// --- in-process lockdown -------------------------------------------------------------
-
-/// The in-process API behind [`crate::apply_profile`].
 pub fn apply_in_process(
     profile: Profile,
     opts: &InProcessOptions,
@@ -510,19 +427,14 @@ pub fn apply_in_process(
     })
 }
 
-// --- fd passing --------------------------------------------------------------------------
-
-/// Send one fd over a UNIX socket with `SCM_RIGHTS`.
 pub fn send_fd(sock: RawFd, fd: RawFd) -> io::Result<()> {
     let mut byte = [0u8; 1];
     let mut iov = libc::iovec {
         iov_base: byte.as_mut_ptr().cast(),
         iov_len: 1,
     };
-    // SAFETY: CMSG_* are pure size computations.
     let space = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
     let mut cbuf = vec![0u64; space.div_ceil(8)];
-    // SAFETY: msghdr is plain data; the pointers below stay valid during sendmsg.
     unsafe {
         let mut msg: libc::msghdr = zeroed();
         msg.msg_iov = &mut iov;
@@ -541,8 +453,6 @@ pub fn send_fd(sock: RawFd, fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Receive one fd sent with [`send_fd`]. `Ok(None)` means the peer closed the
-/// socket without sending one.
 pub fn recv_fd(sock: RawFd) -> io::Result<Option<OwnedFd>> {
     let mut byte = [0u8; 1];
     let mut iov = libc::iovec {
@@ -552,7 +462,6 @@ pub fn recv_fd(sock: RawFd) -> io::Result<Option<OwnedFd>> {
     let space = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
     let mut cbuf = vec![0u64; space.div_ceil(8)];
     loop {
-        // SAFETY: as in send_fd; the kernel writes at most `space` control bytes.
         unsafe {
             let mut msg: libc::msghdr = zeroed();
             msg.msg_iov = &mut iov;
@@ -586,14 +495,9 @@ pub fn recv_fd(sock: RawFd) -> io::Result<Option<OwnedFd>> {
     }
 }
 
-// --- exec-gate supervisor ---------------------------------------------------------------
-
-/// Counters from one supervision run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GateStats {
-    /// Exec notifications let through (at most one).
     pub allowed: u32,
-    /// Exec notifications refused with `EPERM`.
     pub denied: u32,
 }
 
@@ -601,15 +505,6 @@ fn notif_buffer_words(kernel_size: u16, ours: usize) -> usize {
     (kernel_size as usize).max(ours).div_ceil(8)
 }
 
-/// Serve the exec gate until `child` exits, then return its wait status.
-///
-/// The first `execve`/`execveat` from `child` itself (the launcher's own exec
-/// of the target) is continued; every other exec notification, from any
-/// thread or at any later time, is refused with `EPERM`. The decision does
-/// not read syscall arguments, so the `SECCOMP_USER_NOTIF_FLAG_CONTINUE`
-/// caveat about argument races does not apply; the target path of that one
-/// exec is confined by Landlock. If this supervisor dies, the kernel fails
-/// gated syscalls with `ENOSYS`, so the gate fails closed.
 pub fn supervise_exec_gate(
     listener: Option<OwnedFd>,
     child: libc::pid_t,
@@ -618,7 +513,6 @@ pub fn supervise_exec_gate(
     let execve = Sys::execve.nr(arch).expect("execve exists") as i32;
     let execveat = Sys::execveat.nr(arch).expect("execveat exists") as i32;
     let mut sizes = SeccompNotifSizes::default();
-    // SAFETY: the kernel fills the three u16 fields.
     unsafe {
         libc::syscall(
             libc::SYS_seccomp,
@@ -634,7 +528,6 @@ pub fn supervise_exec_gate(
     let mut listener = listener;
     loop {
         let mut status: libc::c_int = 0;
-        // SAFETY: waitpid on our own child.
         let r = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
         if r == child {
             return Ok((status, stats));
@@ -643,7 +536,6 @@ pub fn supervise_exec_gate(
             return Err(last_err("waitpid"));
         }
         let Some(fd) = listener.as_ref().map(|l| l.as_raw_fd()) else {
-            // No gate: just wait.
             let r = unsafe { libc::waitpid(child, &mut status, 0) };
             if r == child {
                 return Ok((status, stats));
@@ -658,14 +550,12 @@ pub fn supervise_exec_gate(
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: one valid pollfd.
         let n = unsafe { libc::poll(&mut pfd, 1, 250) };
         if n <= 0 {
             continue;
         }
         if pfd.revents & libc::POLLIN != 0 {
             let mut req = vec![0u64; req_words];
-            // SAFETY: the buffer is zeroed and at least as large as the kernel's struct.
             let r = unsafe { libc::ioctl(fd, SECCOMP_IOCTL_NOTIF_RECV as _, req.as_mut_ptr()) };
             if r < 0 {
                 let e = io::Error::last_os_error().raw_os_error();
@@ -674,7 +564,6 @@ pub fn supervise_exec_gate(
                 }
                 return Err(last_err("ioctl(SECCOMP_IOCTL_NOTIF_RECV)"));
             }
-            // SAFETY: the buffer holds at least one SeccompNotif, 8-byte aligned.
             let notif: SeccompNotif = unsafe { std::ptr::read(req.as_ptr().cast()) };
             let is_exec = notif.data.nr == execve || notif.data.nr == execveat;
             let allow = !exec_used
@@ -692,7 +581,6 @@ pub fn supervise_exec_gate(
                     0
                 },
             };
-            // SAFETY: the buffer is large enough and aligned for the struct.
             unsafe { std::ptr::write(resp.as_mut_ptr().cast(), r#struct) };
             let r = unsafe { libc::ioctl(fd, SECCOMP_IOCTL_NOTIF_SEND as _, resp.as_ptr()) };
             if r < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
@@ -705,20 +593,16 @@ pub fn supervise_exec_gate(
                 stats.denied += 1;
             }
         } else if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-            // No task uses the filter any more (Linux 5.8+): stop polling.
             listener = None;
         }
     }
 }
-
-// --- launcher ------------------------------------------------------------------------------
 
 static CHILD_PID: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn forward_signal(sig: libc::c_int) {
     let pid = CHILD_PID.load(Ordering::Relaxed);
     if pid > 0 {
-        // SAFETY: kill is async-signal-safe.
         unsafe { libc::kill(pid, sig) };
     }
 }
@@ -732,7 +616,6 @@ fn install_forwarders() {
         libc::SIGUSR1,
         libc::SIGUSR2,
     ] {
-        // SAFETY: installing a handler that only calls kill().
         unsafe {
             let mut sa: libc::sigaction = zeroed();
             sa.sa_sigaction = forward_signal as *const () as usize;
@@ -743,7 +626,6 @@ fn install_forwarders() {
     }
 }
 
-/// Map a wait status to a shell-style exit code.
 pub fn exit_code(status: libc::c_int) -> i32 {
     if libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)
@@ -754,7 +636,6 @@ pub fn exit_code(status: libc::c_int) -> i32 {
     }
 }
 
-/// Find `program` the way `execvp(3)` would and return its canonical path.
 pub fn resolve_program(program: &OsStr) -> Result<PathBuf, (i32, String)> {
     let shown = Path::new(program).display().to_string();
     let candidate = if program.as_bytes().contains(&b'/') {
@@ -783,7 +664,6 @@ pub fn resolve_program(program: &OsStr) -> Result<PathBuf, (i32, String)> {
     })
 }
 
-/// Refuse `strict-rust` targets that cannot start under the profile.
 pub fn check_strict_target(path: &Path, arch: Arch) -> Result<(), String> {
     let mut head = Vec::with_capacity(crate::elf::READ_LIMIT);
     std::fs::File::open(path)
@@ -815,8 +695,6 @@ fn cstring(s: &OsStr) -> Result<CString, String> {
     CString::new(s.as_bytes()).map_err(|_| format!("{s:?} contains a NUL byte"))
 }
 
-/// Everything the forked child needs, prepared before `fork()` so the child
-/// allocates as little as possible.
 struct Prepared {
     path: CString,
     argv: Vec<CString>,
@@ -828,17 +706,14 @@ struct Prepared {
 
 fn pipe_cloexec() -> Result<(OwnedFd, OwnedFd), JailError> {
     let mut fds = [0; 2];
-    // SAFETY: valid out-array of two ints.
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return Err(last_err("pipe2"));
     }
-    // SAFETY: fresh fds from the kernel.
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
 fn socketpair_cloexec() -> Result<(OwnedFd, OwnedFd), JailError> {
     let mut fds = [0; 2];
-    // SAFETY: valid out-array of two ints.
     if unsafe {
         libc::socketpair(
             libc::AF_UNIX,
@@ -850,11 +725,9 @@ fn socketpair_cloexec() -> Result<(OwnedFd, OwnedFd), JailError> {
     {
         return Err(last_err("socketpair"));
     }
-    // SAFETY: fresh fds from the kernel.
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
-/// Run `cfg` and return the exit status for `lyse-jail`.
 pub fn launch(cfg: &RunConfig) -> i32 {
     match launch_inner(cfg) {
         Ok(code) => code,
@@ -932,10 +805,7 @@ fn launch_inner(cfg: &RunConfig) -> Result<i32, (i32, String)> {
     }
     let (err_r, err_w) = pipe_cloexec().map_err(setup)?;
     let (sock_parent, sock_child) = socketpair_cloexec().map_err(setup)?;
-    // SAFETY: trivial getter.
     let launcher = unsafe { libc::getpid() };
-    // SAFETY: the launcher is single-threaded at this point; the child only
-    // runs `child_main`, which ends in execve or _exit.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(setup(last_err("fork")));
@@ -980,10 +850,8 @@ fn die(err_w: &OwnedFd, e: JailError) -> ! {
     child_fail(err_w, EXIT_SETUP, &e.to_string())
 }
 
-/// Report a failure to the parent and exit. Never returns.
 fn child_fail(err_w: &OwnedFd, code: i32, msg: &str) -> ! {
     let text = format!("{code}:{msg}");
-    // SAFETY: write to our own pipe, then _exit without running destructors.
     unsafe {
         libc::write(err_w.as_raw_fd(), text.as_ptr().cast(), text.len());
         libc::_exit(code)
@@ -1022,7 +890,6 @@ fn child_main(
     }
     if let Some(uid) = cfg.uid {
         let gid = cfg.gid.unwrap_or(uid);
-        // SAFETY: credential syscalls with integer arguments.
         unsafe {
             if libc::setgroups(0, std::ptr::null()) != 0 {
                 die(&err_w, last_err("setgroups"));
@@ -1041,8 +908,6 @@ fn child_main(
             }
         }
     }
-    // After the credential change, which clears it.
-    // SAFETY: prctl with integer arguments.
     if unsafe {
         libc::prctl(
             libc::PR_SET_PDEATHSIG,
@@ -1055,9 +920,7 @@ fn child_main(
     {
         die(&err_w, last_err("prctl(PR_SET_PDEATHSIG)"));
     }
-    // In a new PID namespace the parent is outside it and getppid() is 0.
     if !namespaces && unsafe { libc::getppid() } != launcher {
-        // The launcher died before PDEATHSIG was armed.
         unsafe { libc::_exit(EXIT_SETUP) };
     }
     if let Err(e) = set_no_new_privs() {
@@ -1101,7 +964,6 @@ fn child_main(
             }
         );
     }
-    // SAFETY: NULL-terminated arrays of valid C strings.
     unsafe { libc::execve(prep.path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
     let e = io::Error::last_os_error();
     let code = if e.raw_os_error() == Some(libc::ENOENT) {
@@ -1116,7 +978,6 @@ fn child_main(
     )
 }
 
-/// Write a line to a raw fd without std's stdout lock.
 pub(crate) fn write_line(fd: RawFd, line: &str) {
     let mut f = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
     let _ = f.write_all(line.as_bytes());
@@ -1174,8 +1035,6 @@ mod tests {
         let _ = std::fs::remove_file(&script);
     }
 
-    /// Run the in-process lockdown in a forked child and check from the
-    /// parent that the denied syscalls fail with EPERM.
     #[test]
     fn in_process_lockdown_in_child() {
         let (r, w) = pipe_cloexec().unwrap();
@@ -1187,8 +1046,6 @@ mod tests {
                 Ok(_) => {
                     let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
                     let sock_errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                    // Raw syscall: musl's mmap() wrapper turns EPERM into ENOMEM
-                    // for anonymous mappings.
                     let p = unsafe {
                         libc::syscall(
                             libc::SYS_mmap,

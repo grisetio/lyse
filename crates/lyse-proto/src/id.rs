@@ -1,13 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Canonical identifiers, function content hashes, and job identities (§3.4, §4.3).
-
 use core::fmt;
 use core::str::FromStr;
 
 use crate::hash::{Sha256Hasher, hex_decode_lower_fixed, hex_encode, sha256};
 
-/// Errors when parsing or constructing canonical identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdError {
     InvalidHexHash,
@@ -37,7 +34,6 @@ impl fmt::Display for IdError {
 
 impl std::error::Error for IdError {}
 
-/// A 32-byte SHA-256 digest with canonical 64-character lowercase hex representation.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Sha256(pub [u8; 32]);
 
@@ -56,14 +52,12 @@ impl Sha256 {
         Self(sha256(data))
     }
 
-    /// First 6 bytes (12 lowercase hex digits), used by canonical handles and framing.
     pub const fn prefix6(&self) -> [u8; 6] {
         [
             self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5],
         ]
     }
 
-    /// First 16 bytes, used as `key_id` in attestations (§7.1).
     pub const fn key_id(&self) -> [u8; 16] {
         [
             self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], self.0[6], self.0[7],
@@ -99,7 +93,6 @@ impl FromStr for Sha256 {
     }
 }
 
-/// SHA-256 of the file as submitted to `lyse open` (§4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BinarySha256(pub Sha256);
 
@@ -135,7 +128,6 @@ impl FromStr for BinarySha256 {
     }
 }
 
-/// SHA-256 of the slice bytes; names the workspace directory `ws/<slice_sha256>/` (§4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SliceSha256(pub Sha256);
 
@@ -171,12 +163,9 @@ impl FromStr for SliceSha256 {
     }
 }
 
-/// Deterministic selector of a slice inside a binary (§4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SliceId {
-    /// Whole file for a thin binary: `"-"`.
     Thin,
-    /// Architecture slice of a universal Mach-O: `"macho:<cputype>:<cpusubtype>"` in lowercase hex.
     MachO { cputype: u32, cpusubtype: u32 },
 }
 
@@ -232,7 +221,6 @@ impl FromStr for SliceId {
     }
 }
 
-/// Canonical function identity `(binary_sha256, slice_id, entry_va)` (§4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FnId {
     pub binary_sha256: BinarySha256,
@@ -240,13 +228,10 @@ pub struct FnId {
     pub entry_va: u64,
 }
 
-/// Algorithm identifier for [`FnContentHash`] (§4.3, §7.4).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FnHashAlg {
-    /// Basic-block normalized function hash (`"lyse-fnhash-v1"`).
     LyseFnHashV1 = 1,
-    /// Direct byte-range hash used by `check --mode bytes` on `const` claims (`"range-v1"`).
     RangeV1 = 2,
 }
 
@@ -285,27 +270,19 @@ impl FromStr for FnHashAlg {
     }
 }
 
-/// Function content hash paired with its algorithm version (INV-ID-2, INV-ID-3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FnContentHash {
     pub alg: FnHashAlg,
     pub hash: Sha256,
 }
 
-/// Normalized basic block input for `lyse-fnhash-v1` (§4.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedBlock {
-    /// Offset of the block start from `entry_va`.
     pub offset_from_entry: u64,
-    /// Normalized bytes of each instruction in the block, in execution order.
     pub instructions: Vec<Vec<u8>>,
 }
 
 impl FnContentHash {
-    /// Compute `lyse-fnhash-v1` over normalized basic blocks (§4.3).
-    ///
-    /// Blocks are sorted by `offset_from_entry` so the result is invariant to
-    /// discovery order and base address (INV-ID-2).
     pub fn compute_fn_hash_v1(isa_id: &str, blocks: &[NormalizedBlock]) -> Self {
         let mut order: Vec<usize> = (0..blocks.len()).collect();
         order.sort_by_key(|&i| blocks[i].offset_from_entry);
@@ -334,7 +311,6 @@ impl FnContentHash {
         }
     }
 
-    /// Compute `range-v1` hash for `const` byte-range checks (§7.4).
     pub fn compute_range_v1(range_bytes: &[u8]) -> Self {
         Self {
             alg: FnHashAlg::RangeV1,
@@ -357,12 +333,10 @@ fn decode_crockford(b: u8) -> Option<u8> {
     }
 }
 
-/// Canonical job identifier of the form `j-<26-char Crockford Base32 ULID>` (§3.4).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct JobId([u8; 16]);
 
 impl JobId {
-    /// Construct a `JobId` from a 48-bit Unix millisecond timestamp and 80 bits of randomness.
     pub fn from_parts(timestamp_ms: u64, random_80: [u8; 10]) -> Result<Self, IdError> {
         if timestamp_ms >= (1u64 << 48) {
             return Err(IdError::UlidTimestampOverflow);
@@ -388,7 +362,6 @@ impl JobId {
         u64::from_be_bytes(buf)
     }
 
-    /// Format as canonical `j-<ULID>`.
     pub fn to_canonical_string(&self) -> String {
         let v = u128::from_be_bytes(self.0);
         let mut out = String::with_capacity(28);
@@ -422,7 +395,6 @@ impl FromStr for JobId {
         if bytes.len() != 26 {
             return Err(IdError::InvalidJobId);
         }
-        // First character must be 0..=7 so 128-bit value does not overflow.
         let first = decode_crockford(bytes[0]).ok_or(IdError::InvalidJobId)?;
         if first > 7 {
             return Err(IdError::InvalidJobId);
@@ -436,7 +408,6 @@ impl FromStr for JobId {
     }
 }
 
-/// Kind of daemon job (§3.4, §8.2).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum JobKind {
@@ -511,7 +482,6 @@ impl FromStr for JobKind {
     }
 }
 
-/// Lifecycle state of a daemon job (§3.4).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum JobState {
@@ -574,8 +544,6 @@ impl FromStr for JobState {
     }
 }
 
-/// Canonical job coalescing key (INV-JOB-2):
-/// `SHA-256("lyse-jobkey-v1" || kind || workspace_tag || workspace || len(args) || canonical_args)`.
 pub fn job_key(kind: JobKind, workspace: Option<&SliceSha256>, canonical_args: &[u8]) -> Sha256 {
     let mut h = Sha256Hasher::new();
     h.update(b"lyse-jobkey-v1");
@@ -603,7 +571,6 @@ mod tests {
         let text = digest.to_string();
         assert_eq!(text.len(), 64);
         assert_eq!(text.parse::<Sha256>().unwrap(), digest);
-        // Uppercase rejected for canonical strictness
         assert!(text.to_uppercase().parse::<Sha256>().is_err());
         assert!("abcd".parse::<Sha256>().is_err());
     }
@@ -620,7 +587,6 @@ mod tests {
         assert_eq!(arm64.to_string(), "macho:100000c:0");
         assert_eq!("macho:100000c:0".parse::<SliceId>().unwrap(), arm64);
 
-        // Reject non-canonical forms
         assert!("macho:0100000c:0".parse::<SliceId>().is_err());
         assert!("macho:0x100000c:0".parse::<SliceId>().is_err());
         assert!("macho:100000C:0".parse::<SliceId>().is_err());
@@ -639,7 +605,6 @@ mod tests {
         assert_eq!(text.len(), 28);
         assert_eq!(text.parse::<JobId>().unwrap(), jid);
 
-        // Reject invalid ULIDs (overflow first char, lowercase, I/L/O/U, wrong len)
         assert!("j-80000000000000000000000000".parse::<JobId>().is_err());
         assert!("j-0123456789ABCDEFGHJKMNPQRS".len() == 28);
         assert!("j-0123456789abcdefghjkmnpqrs".parse::<JobId>().is_err());

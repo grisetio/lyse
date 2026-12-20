@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse q '<sql>' [--verify]` (§3.3, INV-OUT-1, INV-OUT-2), plus the built-in audit
-//! queries `lyse query paths|consts|suspicious` (see [`crate::cmds::audit`]).
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Write};
@@ -29,7 +26,6 @@ use crate::error::CliError;
 use crate::graph::{SegInfo, is_printable_name};
 use crate::output::{BoundedSpillWriter, Budget};
 
-/// Flag summary printed after a parse error (one line).
 const FLAGS_HINT: &str = "'<sql>' [--header] [--hex] [--verify] | paths --to <import|0xVA> [--max-depth N] | consts <hex|0xIMM|text>... | suspicious [--limit N]";
 
 const USAGE: &str = "\
@@ -40,7 +36,6 @@ usage: lyse q '<sql>' [--header] [--hex] [--verify]
        lyse query suspicious [--limit N]                                ranked audit starting points
   `q` and `query` are the same verb; a first argument other than paths|consts|suspicious is SQL.";
 
-/// `lyse q` / `lyse query`: read-only SQL, or one of the built-in audit queries.
 pub fn execute(
     parser: &mut lexopt::Parser,
     ws_flag: &mut Option<String>,
@@ -153,7 +148,6 @@ fn run_sql(
     let env = LyseEnv::from_process(ws_flag.clone());
     let mut snap = WorkspaceSnapshot::open(&env)?;
 
-    // Attach claims.db BEFORE installing the authorizer (which forbids ATTACH).
     let claims_attached = attach_claims_ro(&snap.facts, &env.claims_db())?;
 
     let timeout = query_timeout_from_env();
@@ -185,7 +179,6 @@ fn run_sql(
     };
     let mut att_ids_to_verify: BTreeSet<String> = BTreeSet::new();
 
-    // `--hex`: integer columns named `va` or `*_va` print as `0x...`.
     let hex_cols: Vec<bool> = col_names
         .iter()
         .map(|c| hex && (c == "va" || c.ends_with("_va")))
@@ -253,7 +246,6 @@ fn run_sql(
     drop(rows);
     drop(stmt);
 
-    // If `--verify` saw `att_id` rows without inline payload/signature, verify each via claims.db.
     if let Some(ref v) = verifier
         && !att_ids_to_verify.is_empty()
         && claims_attached
@@ -300,9 +292,6 @@ fn run_sql(
     Ok(ExitCode::Success)
 }
 
-/// For a query on `fn` that filters by `name`, the first SQL string literal with `%`
-/// wildcards removed, when it is a plain identifier-like needle safe to echo in a
-/// command hint. The literal is the agent's own query text, never target data.
 fn fn_name_needle(sql: &str) -> Option<String> {
     let lower = sql.to_ascii_lowercase();
     let words: Vec<&str> = lower
@@ -355,7 +344,6 @@ fn append_tsv_cell(dst: &mut String, val: ValueRef<'_>) {
     }
 }
 
-/// Detect whether `sql` contains any non-whitespace/non-comment tokens after a top-level `;`.
 fn has_multiple_statements(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     let mut i = 0;
@@ -387,7 +375,6 @@ fn has_multiple_statements(sql: &str) -> bool {
             i += 1;
             continue;
         }
-        // Line comment `-- ... \n`
         if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -395,7 +382,6 @@ fn has_multiple_statements(sql: &str) -> bool {
             }
             continue;
         }
-        // Block comment `/* ... */`
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             i += 2;
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
@@ -427,9 +413,6 @@ fn is_schema_error(err: &SqlError) -> bool {
     msg.contains("no such table") || msg.contains("no such column")
 }
 
-/// One-line live schema of `facts.db` and attached `claims` tables for SQL error hints.
-///
-/// Table and column names come from the host-written DDL, never from target data.
 fn schema_hint(env: &LyseEnv, ws_dir: &std::path::Path) -> String {
     let mut parts: Vec<String> = Vec::new();
     let describe = |path: &std::path::Path, prefix: &str, parts: &mut Vec<String>| {
@@ -480,10 +463,6 @@ fn map_sql_err(err: SqlError) -> CliError {
 fn io_err(e: io::Error) -> CliError {
     CliError::internal(format!("E_INTERNAL: stdout write failed: {}", e.kind()))
 }
-
-// ---------------------------------------------------------------------------
-// Semantically enriched `lyse query consts` & `lyse query suspicious`
-// ---------------------------------------------------------------------------
 
 const DEFAULT_CONST_HITS: usize = 40;
 const DEFAULT_SUSPICIOUS: usize = 20;
@@ -665,15 +644,11 @@ fn find_all_bytes(hay: &[u8], needle: &[u8], cap: usize) -> Vec<usize> {
     out
 }
 
-/// Most needles one `lyse query consts` accepts.
 const MAX_CONST_NEEDLES: usize = 8;
-/// Constant sites listed per needle on one all-of row.
 const ALL_OF_SITES_PER_NEEDLE: usize = 4;
 
 const CONSTS_USAGE: &str = "E_INVALID_REQUEST: usage: lyse query consts [hex bytes|0xIMM|str:text|<algo_tag>] [--limit N] | lyse query consts <0xIMM|decimal> <0xIMM|decimal>... (functions holding all, up to 8)";
 
-/// An integer immediate needle: `0x<hex>` always; with `decimal`, also `[-]<digits>`
-/// (two's complement for negatives).
 fn parse_imm_needle(arg: &str, decimal: bool) -> Option<u64> {
     if arg.starts_with("0x") || arg.starts_with("0X") {
         return parse_hex_va(arg).ok();
@@ -691,7 +666,6 @@ fn parse_imm_needle(arg: &str, decimal: bool) -> Option<u64> {
     }
 }
 
-/// ` algo=xxhash64 5/5,simd-vector` from the indexed `fn_algo` table, or empty.
 fn indexed_algo_suffix(snap: &WorkspaceSnapshot, fn_va: u64) -> String {
     let tags = snap.load_fn_algo_tags(fn_va);
     if tags.is_empty() {
@@ -710,7 +684,6 @@ fn indexed_algo_suffix(snap: &WorkspaceSnapshot, fn_va: u64) -> String {
     format!(" algo={}", parts.join(","))
 }
 
-/// `-neg` when the stored immediate is a negation of the searched constant.
 fn neg_label(stored: u64, searched: u64) -> &'static str {
     if stored == searched { "" } else { "-neg" }
 }
@@ -722,9 +695,6 @@ fn print_report(snap: &WorkspaceSnapshot, report: &EnrichedReport) -> Result<Exi
     Ok(report.exit)
 }
 
-/// `lyse query consts 0xIMM` answered from the `fn_imm` index (`idx_fn_imm_val`): one
-/// row per instruction immediate. `None` when the index holds no match, so the caller
-/// runs the byte search (the constant may live only in `.rodata`).
 fn indexed_single_const(
     snap: &WorkspaceSnapshot,
     v: u64,
@@ -810,9 +780,6 @@ fn indexed_single_const(
     }))
 }
 
-/// `lyse query consts 0xA 0xB ...` answered from the `fn_imm` index: the functions whose
-/// instruction immediates hold every constant (SQL `INTERSECT` on `idx_fn_imm_val`),
-/// each with the instruction sites of every constant.
 fn indexed_all_of_consts(snap: &WorkspaceSnapshot, vals: &[u64], limit: usize) -> EnrichedReport {
     let needles = vals
         .iter()
@@ -873,13 +840,11 @@ fn indexed_all_of_consts(snap: &WorkspaceSnapshot, vals: &[u64], limit: usize) -
     }
 }
 
-/// Byte-search result of one `query consts` needle.
 struct ConstScan {
     needles: Vec<ConstNeedle>,
     imm: Option<u64>,
     imm_tag: Option<AlgoTag>,
     rows: Vec<String>,
-    /// Function VA -> (code hits, data hits).
     per_fn: BTreeMap<u64, (usize, usize)>,
     n_code: usize,
     n_data: usize,
@@ -887,9 +852,6 @@ struct ConstScan {
     addr_fns: Vec<u64>,
 }
 
-/// Search the sample's segments for one needle (bytes, text, or an immediate in either
-/// byte order, plus AArch64 `movz`/`movk` sequences) and attribute every hit to the
-/// function that contains or references it.
 fn scan_const(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -912,7 +874,6 @@ fn scan_const(
         ))
     })?;
 
-    // AArch64 code builds immediates with `movz`/`movn` + `movk`; decode those too.
     const MOV_IMM_NEEDLE: usize = usize::MAX;
     let mov_target = imm.filter(|_| is_aarch64_format(workspace_format(snap).as_deref()));
     let mut hits: Vec<(u64, usize, usize)> = Vec::new();
@@ -1022,8 +983,6 @@ fn scan_const(
         }
     }
 
-    // For recognized algorithm immediates, also surface functions tagged with that algo in
-    // cached renders (e.g. ARM64 movz/movk-synthesized constants absent as contiguous bytes).
     let imm_tag = imm.and_then(algo_for_imm);
     if let Some(tag) = imm_tag {
         for s in sem.by_fn.values() {
@@ -1054,9 +1013,6 @@ fn scan_const(
     })
 }
 
-/// `lyse query consts A B ...` on a snapshot without the `fn_imm` index (or with a
-/// non-integer needle): one byte search per needle, then the functions attributed to
-/// every needle.
 fn byte_all_of_consts(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -1067,7 +1023,6 @@ fn byte_all_of_consts(
     let mut descs: Vec<String> = Vec::new();
     let mut per_needle: Vec<BTreeMap<u64, (usize, usize)>> = Vec::new();
     for arg in args {
-        // Decimal integers are immediates here, not hex byte strings.
         let arg = match parse_imm_needle(arg, true) {
             Some(v) => format!("0x{v:x}"),
             None => arg.clone(),
@@ -1156,8 +1111,6 @@ fn run_enriched_consts(
     let limit = opts.limit.unwrap_or(DEFAULT_CONST_HITS);
     let snap = WorkspaceSnapshot::open(env)?;
 
-    // Indexed instruction immediates (`fn_imm`) answer integer needles without reading
-    // the sample. One needle with no indexed match still runs the byte search below.
     let multi = args.len() > 1;
     let imm_vals: Option<Vec<u64>> = (!args.is_empty())
         .then(|| {
@@ -1185,7 +1138,6 @@ fn run_enriched_consts(
         return print_report(&snap, &report);
     }
 
-    // No argument: list detected algorithm / constant signatures across the workspace.
     if args.is_empty() {
         let top = sem.top_algo_fns(limit);
         let head = vec![format!(
@@ -1215,7 +1167,6 @@ fn run_enriched_consts(
 
     let arg = &args[0];
 
-    // Closed algorithm tag filter (e.g. `lyse query consts xxhash64`).
     if !arg.starts_with("str:")
         && !arg.starts_with("hex:")
         && !arg.starts_with("0x")
@@ -1582,7 +1533,6 @@ mod tests {
                 .as_deref(),
             Some("aes_")
         );
-        // Not on `fn`, no `name`, no literal, only wildcards, or unsafe to echo.
         assert_eq!(fn_name_needle("SELECT * FROM str WHERE name = 'x'"), None);
         assert_eq!(fn_name_needle("SELECT * FROM fn WHERE size > 10"), None);
         assert_eq!(fn_name_needle("SELECT name FROM fn"), None);

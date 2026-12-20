@@ -1,10 +1,3 @@
-//! Real-toolchain symbol-table facts: every `SymRecord` / `ImpRecord` name location
-//! re-verifies against its handle (what `lyse view sym@...` checks), imports carry the
-//! PLT / `__stubs` VA that calls target, and `FnRecord.sym` names functions.
-//!
-//! ELF and PE samples are cross-built with `clang` + `ld.lld` / `lld-link` from the dev
-//! shell; each test skips when those tools are missing (for example in a build sandbox).
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,8 +23,6 @@ fn find_tool(name: &str) -> Option<PathBuf> {
     })
 }
 
-/// `clang` for a cross target, without the Nix wrapper's host flags (`-fPIC`, macOS
-/// version, hardening) that do not apply to ELF / COFF objects.
 fn cross_clang(target: &str) -> Option<Command> {
     let clang = find_tool("clang").or_else(|| {
         let p = PathBuf::from("/usr/bin/clang");
@@ -61,12 +52,10 @@ fn run(mut cmd: Command, what: &str) {
     );
 }
 
-/// The name bytes a record points at inside `slice`.
 fn name_at(slice: &[u8], file_off: u64, byte_len: u32) -> &[u8] {
     &slice[file_off as usize..file_off as usize + byte_len as usize]
 }
 
-/// `lyse view` re-verification: the bytes at the record's location hash to its handle.
 fn assert_backed(slice: &[u8], handle: Handle, file_off: u64, byte_len: u32, ctx: &str) {
     assert!(byte_len > 0, "{ctx}: {handle} has no name location");
     let raw = name_at(slice, file_off, byte_len);
@@ -78,11 +67,8 @@ fn assert_backed(slice: &[u8], handle: Handle, file_off: u64, byte_len: u32, ctx
     assert!(!raw.contains(&0), "{ctx}: name bytes include a NUL");
 }
 
-/// Check the invariants every analyzed slice must hold, and return named lookups.
 struct Checked<'a> {
-    /// Defined symbol name -> (handle, va).
     syms: HashMap<&'a [u8], (Handle, u64)>,
-    /// Import name -> record.
     imps: HashMap<&'a [u8], lyse_proto::wire::ImpRecord>,
 }
 
@@ -109,7 +95,6 @@ fn check_facts<'a>(slice: &'a [u8], facts: &T0T1Facts, ctx: &str) -> Checked<'a>
         assert_backed(slice, i.handle, i.file_off, i.byte_len, ctx);
         imps.insert(name_at(slice, i.file_off, i.byte_len), *i);
     }
-    // `FnRecord.sym` always resolves to a `sym` or `imp` row.
     let resolvable: HashSet<Handle> = facts
         .syms
         .iter()
@@ -131,7 +116,6 @@ fn check_facts<'a>(slice: &'a [u8], facts: &T0T1Facts, ctx: &str) -> Checked<'a>
             );
         }
     }
-    // The closed wire form round-trips and carries no raw names.
     let wire = WorkerResponse::T0T1Result(Box::new(facts.clone()))
         .encode_frame()
         .unwrap();
@@ -143,8 +127,6 @@ fn check_facts<'a>(slice: &'a [u8], facts: &T0T1Facts, ctx: &str) -> Checked<'a>
     Checked { syms, imps }
 }
 
-/// Each import that has a stub: a function starts there, is named by the import, and
-/// the calls that reach it target exactly `stub_va`.
 fn check_stub(facts: &T0T1Facts, imp: &lyse_proto::wire::ImpRecord, ctx: &str) {
     let stub = imp
         .stub_va
@@ -198,28 +180,19 @@ void _start(void) {
 }
 "#;
 
-/// Takes `printf`'s address, which makes its PLT entry canonical in a non-PIE link.
 const ELF_TAKE: &str = r#"
 int printf(const char *f, ...);
 void *volatile taken;
 void take(void) { taken = (void *)&printf; }
 "#;
 
-/// One ELF link layout under test.
 struct ElfVariant {
     arch: &'static str,
-    /// Extra compiler flag (branch protection).
     cflag: Option<&'static str>,
-    /// `-z` linker option (`force-ibt` gives `.plt.sec`, `force-bti` gives `bti c`).
     zflag: Option<&'static str>,
-    /// `false`: a non-PIE that takes `printf`'s address, so `printf` gets a canonical
-    /// PLT entry (`bti c` first under BTI) and an undefined `.dynsym` entry whose value
-    /// is that stub.
     pie: bool,
 }
 
-/// Link an executable against a stub shared object so it has `.dynsym`, `.rela.plt`,
-/// and `.plt`.
 fn build_elf(dir: &Path, v: &ElfVariant) -> Option<Vec<u8>> {
     let lld = find_tool("ld.lld")?;
     let target = format!("{}-unknown-linux-gnu", v.arch);
@@ -318,7 +291,6 @@ fn elf_symbols_and_imports_are_backed_and_stubs_resolve() {
         let facts = analyze_t1(index_t0(&bytes, 0).unwrap(), &bytes, &FlirtBank::empty()).facts;
         let c = check_facts(&bytes, &facts, &ctx);
 
-        // Defined functions and data, from `.symtab` and `.dynsym` (deduplicated).
         let helper = format!("{CANARY}_helper");
         let exported = format!("{CANARY}_exported");
         for name in [
@@ -345,8 +317,6 @@ fn elf_symbols_and_imports_are_backed_and_stubs_resolve() {
             "{ctx}: private name is not allowlisted"
         );
 
-        // Imports: GOT slot VA, exact `.dynstr` bytes, PLT stub, and allowlist matching
-        // through glibc wrappers.
         let private = format!("{CANARY}_private_import");
         let expect: [(&[u8], Option<&str>); 6] = [
             (b"printf", Some("printf")),
@@ -371,8 +341,6 @@ fn elf_symbols_and_imports_are_backed_and_stubs_resolve() {
             );
             check_stub(&facts, &imp, &ctx);
         }
-        // The canonical `printf` stub starts with `bti c` under BTI, and its undefined
-        // `.dynsym` entry (value = stub) does not displace the import's name.
         let printf_stub = c.imps[b"printf".as_slice()].stub_va.unwrap();
         if v.zflag == Some("force-bti") {
             let head = crate::t0::read_virtual_bytes(&facts.segs, &bytes, printf_stub, 4);
@@ -392,7 +360,6 @@ fn elf_symbols_and_imports_are_backed_and_stubs_resolve() {
             );
         }
 
-        // `exit` is a known no-return import.
         let exit_stub = c.imps[b"exit".as_slice()].stub_va.unwrap();
         assert!(facts.calls.iter().any(|call| call.to_va == exit_stub));
         assert_eq!(
@@ -464,13 +431,11 @@ fn pe_exports_and_iat_imports_are_backed() {
     let facts = analyze_t1(index_t0(&bytes, 0).unwrap(), &bytes, &FlirtBank::empty()).facts;
     let c = check_facts(&bytes, &facts, ctx);
 
-    // The export name in `.edata` / `.rdata` names its function.
     let export = format!("{CANARY}_pe_export");
     let (export_h, export_va) = c.syms[export.as_bytes()];
     let export_fn = facts.fns.iter().find(|f| f.entry_va == export_va).unwrap();
     assert_eq!(export_fn.sym, Some(export_h));
 
-    // Imports are keyed by their IAT slot, with hint/name bytes as their location.
     let private = format!("{CANARY}_private_import");
     let expect: [(&[u8], Option<&str>); 3] = [
         (b"ExitProcess", Some("ExitProcess")),
@@ -517,7 +482,6 @@ fn macho_fat_slices_have_slice_relative_backed_names_and_resident_worker_is_stab
     run(lipo, "lipo");
     let fat = std::fs::read(fat).unwrap();
 
-    // One worker serves every request, as the resident `w-native` does.
     let mut worker = NativeWorker::default();
     let bin = worker.add_sample_bytes(fat.clone());
     let WorkerResponse::SliceTable { slices, .. } = worker.handle(&WorkerRequest::SliceScan {
@@ -549,7 +513,6 @@ fn macho_fat_slices_have_slice_relative_backed_names_and_resident_worker_is_stab
         let bytes = &fat[s.offset as usize..(s.offset + s.length) as usize];
         let facts = analyze(&mut worker, s);
         let ctx = format!("Mach-O {:?}", facts.format);
-        // Locations index the slice file (`samples/<slice_sha256>`), not the fat file.
         let c = check_facts(bytes, &facts, &ctx);
 
         let add_two = format!("_{CANARY}_add_two");
@@ -557,7 +520,6 @@ fn macho_fat_slices_have_slice_relative_backed_names_and_resident_worker_is_stab
         let f = facts.fns.iter().find(|f| f.entry_va == va).unwrap();
         assert_eq!(f.sym, Some(h), "{ctx}: fn named by LC_SYMTAB symbol");
 
-        // Chained-fixup binds: `__got` slot VA, symbol-pool name bytes, `__stubs` entry.
         for (name, token) in [
             (b"_malloc".as_slice(), "malloc"),
             (b"_free", "free"),
@@ -572,8 +534,6 @@ fn macho_fat_slices_have_slice_relative_backed_names_and_resident_worker_is_stab
         first.push(facts);
     }
 
-    // Repeated requests on the same process give identical answers, whatever ran in
-    // between (no state leaks across requests).
     let mech = |worker: &mut NativeWorker, s: &lyse_proto::wire::SliceRecord, va: u64| {
         let bytes = &fat[s.offset as usize..(s.offset + s.length) as usize];
         worker.handle(&WorkerRequest::MechCheck {

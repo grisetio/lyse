@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-ghidra` binary: closed wire frames on stdin/stdout, nothing on stderr
-//! except fixed usage text (INV-RED-5).
-
 use std::fs;
 use std::io::{self, Write};
 use std::process::ExitCode;

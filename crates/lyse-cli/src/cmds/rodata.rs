@@ -1,11 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `--rodata` table previews and deterministic standard crypto-constant tags.
-//!
-//! Bytes are printed as hex or as C array initializers of hex numbers, never decoded to
-//! text, so no target text reaches the output (INV-RED-7). Tags are closed labels picked
-//! from a fixed list of well-known constants.
-
 use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 
@@ -17,15 +11,10 @@ use crate::env::LyseEnv;
 use crate::graph::SegInfo;
 use crate::output::Budget;
 
-/// Read-only data references previewed by `--rodata`.
 pub const MAX_RODATA_REFS: usize = 6;
-/// Largest table previewed inline (a 1 KiB CRC table, four AES T-table rows, ...).
 pub const RODATA_TABLE_MAX: u64 = 1024;
-/// Largest data object described for `--data` bindings (16 KiB).
 pub const DATA_BIND_MAX_BYTES: u64 = 16 * 1024;
-/// Previews up to this size print as one hex line.
 const INLINE_HEX_MAX: usize = 32;
-/// Fallback preview when a whole table does not fit the remaining budget.
 const FALLBACK_BYTES: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,11 +23,9 @@ pub enum Endian {
     Be,
 }
 
-/// One well-known constant found in a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tag {
     pub label: &'static str,
-    /// Natural element width in bytes (1, 4, or 8).
     pub width: u8,
     pub endian: Endian,
 }
@@ -59,8 +46,6 @@ const fn pat(label: &'static str, bytes: &'static [u8], width: u8, endian: Endia
     }
 }
 
-/// Fixed signatures of standard crypto and checksum constants. Word tables carry the
-/// first two words (or the 8-byte constant) so a random 4-byte match cannot tag a table.
 const PATTERNS: &[Pattern] = &[
     pat(
         "aes-sbox",
@@ -184,7 +169,6 @@ const PATTERNS: &[Pattern] = &[
     ),
 ];
 
-/// Every distinct well-known constant in `bytes`, in [`PATTERNS`] order.
 pub fn crypto_tags(bytes: &[u8]) -> Vec<Tag> {
     let mut out: Vec<Tag> = Vec::new();
     for p in PATTERNS {
@@ -202,31 +186,23 @@ pub fn crypto_tags(bytes: &[u8]) -> Vec<Tag> {
     out
 }
 
-/// Closed tag of a 256-byte table holding every byte value exactly once (a bijective
-/// substitution box) that no standard constant above names. [`bind_shape`] follows it
-/// with [`INVOLUTION`] when the box is its own inverse, else with [`BIJECTIVE`].
 const SBOX_256: Tag = Tag {
     label: "sbox-256",
     width: 1,
     endian: Endian::Le,
 };
-/// Second label of a [`SBOX_256`] permutation `S` that is not its own inverse.
 const BIJECTIVE: Tag = Tag {
     label: "bijective",
     width: 1,
     endian: Endian::Le,
 };
-/// Second label of a [`SBOX_256`] permutation with `S[S[i]] == i` for every `i`.
 const INVOLUTION: Tag = Tag {
     label: "involution",
     width: 1,
     endian: Endian::Le,
 };
-/// Label of a 256-entry `u32`/`u64` table that is the byte-at-a-time table of some CRC
-/// polynomial (see [`crc_table_tag`]); no polynomial constant is involved.
 const GF2_CRC_TABLE: &str = "gf2-crc-table";
 
-/// `true` when `b` is 256 bytes holding every value `0..=255` once.
 fn is_byte_permutation(b: &[u8]) -> bool {
     if b.len() != 256 {
         return false;
@@ -242,7 +218,6 @@ fn is_byte_permutation(b: &[u8]) -> bool {
     true
 }
 
-/// `true` when the 256-byte permutation `s` is its own inverse (`S[S[i]] == i`).
 fn is_involution(s: &[u8]) -> bool {
     s.len() == 256
         && s.iter()
@@ -250,13 +225,6 @@ fn is_involution(s: &[u8]) -> bool {
             .all(|(i, &x)| usize::from(s[usize::from(x)]) == i)
 }
 
-/// `true` when the 256 entries `t` (each `bits` wide) form the byte-at-a-time table of a
-/// CRC over GF(2): `T[0] == 0`, every entry is the XOR of the basis entries
-/// `T[1], T[2], ..., T[128]` named by its set bits (equivalent to `T[i ^ j] == T[i] ^ T[j]`
-/// for all `i, j`, checked in O(256)), and the basis follows the shift-register recurrence
-/// of one polynomial `P`, either reflected (`P = T[128]`, `T[k] = T[2k] >> 1 ^ (T[2k] & 1) * P`)
-/// or normal (`P = T[1]`, `T[2k] = T[k] << 1 ^ msb(T[k]) * P`). `P` must carry at least
-/// three set bits, which rules out index-like tables such as `T[i] = i << s`.
 fn is_crc_table(t: &[u64], bits: u32) -> bool {
     if t.len() != 256 || t[0] != 0 || !(8..=64).contains(&bits) {
         return false;
@@ -294,8 +262,6 @@ fn is_crc_table(t: &[u64], bits: u32) -> bool {
     reflected || normal
 }
 
-/// [`GF2_CRC_TABLE`] tag when `bytes` starts with a 256-entry CRC table of `u32` or `u64`
-/// words in either byte order ([`is_crc_table`]), else `None`.
 fn crc_table_tag(bytes: &[u8]) -> Option<Tag> {
     for (width, endian) in [
         (4usize, Endian::Le),
@@ -327,12 +293,6 @@ fn crc_table_tag(bytes: &[u8]) -> Option<Tag> {
     None
 }
 
-/// Suggested `--data` length and closed tags for the `bytes` a binding at a table start
-/// may cover (at most [`DATA_BIND_MAX_BYTES`]). A leading 256-byte permutation is tagged
-/// `sbox-256` plus `involution` or `bijective` (unless a standard S-box tag already names
-/// it), and the length snaps to 256 when only zero padding follows it. A leading CRC
-/// table that no standard `crc*-table` tag names is tagged `gf2-crc-table`. Only the
-/// length and closed labels leave here.
 pub fn bind_shape(bytes: &[u8]) -> (u64, Vec<Tag>) {
     let mut len = bytes.len();
     let sbox = bytes.len() >= 256 && is_byte_permutation(&bytes[..256]);
@@ -362,7 +322,6 @@ pub fn bind_shape(bytes: &[u8]) -> (u64, Vec<Tag>) {
     (len as u64, tags)
 }
 
-/// `a`, then every tag of `b` whose label `a` lacks.
 fn merge_tags(mut a: Vec<Tag>, b: &[Tag]) -> Vec<Tag> {
     for t in b {
         if !a.iter().any(|x| x.label == t.label) {
@@ -372,12 +331,6 @@ fn merge_tags(mut a: Vec<Tag>, b: &[Tag]) -> Vec<Tag> {
     a
 }
 
-/// `--data` length and closed tags for data reference `d` at `file_off`: up to
-/// [`WorkspaceSnapshot::bind_extent`] (which spans unreferenced `str` rows but stops at
-/// referenced objects and `sym`/`imp` name bytes), the next start in `starts` inside the
-/// same segment, and [`DATA_BIND_MAX_BYTES`], then shaped by [`bind_shape`]. The bytes
-/// read past [`WorkspaceSnapshot::data_extent`] only feed the length and closed labels,
-/// never output (INV-RED-7). `None` when empty or unreadable.
 fn bind_for_ref(
     snap: &WorkspaceSnapshot,
     schema: &FactsSchema,
@@ -405,7 +358,6 @@ fn tag_list(tags: &[Tag]) -> String {
     tags.iter().map(|t| t.label).collect::<Vec<_>>().join(",")
 }
 
-/// Element layout of a table preview: `(width, endian)`.
 fn layout(len: usize, tags: &[Tag]) -> (usize, Endian) {
     if let Some(t) = tags.iter().find(|t| t.width > 1)
         && len.is_multiple_of(usize::from(t.width))
@@ -419,7 +371,6 @@ fn layout(len: usize, tags: &[Tag]) -> (usize, Endian) {
     }
 }
 
-/// Recommended `--data` element layout for a data object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BindLayout {
     pub bind_ty: &'static str,
@@ -428,9 +379,6 @@ pub struct BindLayout {
     pub mem_flag: &'static str,
 }
 
-/// Pick the recommended `--data` element type from crypto tags (`width=1 -> u8`,
-/// `width=4, Le -> u32`, `width=4, Be -> u32be`, `width=8, Le -> u64`,
-/// `width=8, Be -> u64be`; otherwise default `u8` so byte-offset expressions stay safe).
 pub fn bind_layout(bind_len: u64, tags: &[Tag]) -> BindLayout {
     if let Some(t) = tags.iter().find(|t| t.width > 1)
         && bind_len.is_multiple_of(u64::from(t.width))
@@ -476,8 +424,6 @@ pub fn bind_layout(bind_len: u64, tags: &[Tag]) -> BindLayout {
     }
 }
 
-/// Render `bytes` at `va` as one atomic group: a single hex line for small previews,
-/// else a C array initializer (`u8[]`, `u32le[]`, ...) of hex numbers.
 pub fn render_table(va: u64, bytes: &[u8], extent: u64) -> Vec<String> {
     let tags = crypto_tags(bytes);
     let n = bytes.len();
@@ -530,8 +476,6 @@ pub fn render_table(va: u64, bytes: &[u8], extent: u64) -> Vec<String> {
     g
 }
 
-/// Read up to [`RODATA_TABLE_MAX`] bytes of each data reference, bounded by the next
-/// referenced object. Returns `(ref, extent, bytes)`; `bytes` is `None` when unreadable.
 fn read_tables<'a>(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -551,12 +495,10 @@ fn read_tables<'a>(
     .collect()
 }
 
-/// Digest of one referenced table for cross-workspace comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableDigest {
     pub va: u64,
     pub extent: u64,
-    /// First 12 hex digits of the SHA-256 of the previewed bytes.
     pub sha12: Option<String>,
     pub tags: Vec<&'static str>,
 }
@@ -577,7 +519,6 @@ impl TableDigest {
     }
 }
 
-/// SHA-256 prefix, extent, and tags of every data reference in `refs`.
 pub fn table_digests(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -599,13 +540,6 @@ pub fn table_digests(
         .collect()
 }
 
-/// `--rodata`: one atomic group per read-only data reference, within `budget`.
-///
-/// A table that does not fit whole falls back to a 32-byte hex line plus the
-/// `lyse mem` command that shows the rest. Printed bytes stop at
-/// [`WorkspaceSnapshot::data_extent`]; `--data` hints use the longer binding extent of
-/// [`bind_for_ref`], and a whole table whose binding length or tags differ from its
-/// preview gets one `// bind:` line (spec and closed tags only).
 pub fn previews(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -623,7 +557,6 @@ pub fn previews(
     let tables = read_tables(env, snap, ctx.data_refs.iter().take(MAX_RODATA_REFS));
     let left = tables.len();
     for (i, (d, extent, raw)) in tables.into_iter().enumerate() {
-        // Keep room for one line per remaining reference.
         let reserve = Budget {
             lines: left - i - 1,
             bytes: (left - i - 1) * 96,
@@ -691,7 +624,6 @@ pub fn previews(
     out
 }
 
-/// One-line table summary for `--outline`: each data reference with its extent and tags.
 pub fn table_summary(env: &LyseEnv, snap: &WorkspaceSnapshot, ctx: &FnContext) -> Option<String> {
     if ctx.data_refs.is_empty() {
         return None;
@@ -714,19 +646,11 @@ pub fn table_summary(env: &LyseEnv, snap: &WorkspaceSnapshot, ctx: &FnContext) -
     ))
 }
 
-/// Most tables named by [`InlineRodataResolver::compact_bind_line_for_vas`].
 const COMPACT_BIND_MAX_REFS: usize = 4;
-/// Byte cap of the specs and tags of the [`InlineRodataResolver::compact_bind_line_for_vas`] line.
 const COMPACT_BIND_MAX_LEN: usize = 160;
-/// Largest bound object whose bytes the `// bind:` line previews as `0xVA=hex:...`.
 const BIND_PREVIEW_MAX_BYTES: u64 = 32;
-/// Byte cap of the `// bind:` line once small-object hex previews are appended.
 const COMPACT_BIND_PREVIEW_MAX_LEN: usize = 224;
 
-/// `// bind: SPEC...` within [`COMPACT_BIND_MAX_LEN`] bytes, then ` # 0xVA=tags` for
-/// each shown table while they fit, then each `0xVA=hex:...` preview of a shown object
-/// while the line stays within [`COMPACT_BIND_PREVIEW_MAX_LEN`] bytes. Items are dropped
-/// whole, never cut. `None` when no spec fits.
 fn format_bind_line(specs: &[String], tags: &[String], previews: &[String]) -> Option<String> {
     let mut line = String::from("// bind:");
     for spec in specs {
@@ -764,30 +688,18 @@ fn format_bind_line(specs: &[String], tags: &[String], previews: &[String]) -> O
     Some(line)
 }
 
-// ---------------------------------------------------------------------------
-// Inline immutable `.rodata` numeric constant annotations for `view` & `dossier`.
-// ---------------------------------------------------------------------------
-
-/// Maximum line length for repeated vector-load inline annotations.
 const INLINE_VEC_REPEAT_MAX_LEN: usize = 160;
-/// Hard line length cap for any inline annotation so output stays compact (INV-OUT-1).
 const INLINE_ANNOT_MAX_LEN: usize = 220;
 
-/// Read-only `.rodata` resolver that annotates `dat_<hex>` / `DAT_<hex>` references in
-/// rendered `asm` and `c` lines with hex-only numeric values, strictly excluding any
-/// range overlapping `str`, `sym`, or `imp` backing bytes (INV-RED-7).
 pub struct InlineRodataResolver {
     ro_segs: Vec<SegInfo>,
     fn_ranges: Vec<(u64, u64)>,
     str_va_ranges: Vec<(u64, u64)>,
     protected_off_ranges: Vec<(u64, u64)>,
-    /// Sample-backed `sym` and `imp` name bytes, which `--data` refuses to bind.
     sym_imp_off_ranges: Vec<(u64, u64)>,
     sample: Option<File>,
 }
 
-/// Load all sample-backed `sym` and `imp` file-offset exclusion ranges, failing closed
-/// (`None`) on any schema, SQLite, negative-offset, or arithmetic overflow error.
 fn load_sym_imp_off_ranges(
     facts: &rusqlite::Connection,
     schema: &FactsSchema,
@@ -831,9 +743,6 @@ struct StrRanges {
     offs: Vec<(u64, u64)>,
 }
 
-/// Load all `str` VA and sample-backed file-offset exclusion ranges, failing closed
-/// (`None`) if the `str` table is missing, lacks location/length columns, errors during
-/// query/row decoding, or overflows.
 fn load_str_ranges(facts: &rusqlite::Connection, schema: &FactsSchema) -> Option<StrRanges> {
     if schema.str_cols.is_empty() {
         return None;
@@ -902,11 +811,6 @@ impl InlineRodataResolver {
         }
     }
 
-    /// Load read-only segment metadata, function ranges (to exclude code inside `r-x`),
-    /// and protected `str`/`sym`/`imp` ranges from `facts.db`.
-    ///
-    /// Fails closed (`sample = None`, emitting zero annotations) if any required
-    /// exclusion query fails or any range arithmetic overflows.
     pub fn load(env: &LyseEnv, snap: &WorkspaceSnapshot) -> Self {
         let schema = FactsSchema::load(&snap.facts);
         let Ok(all_segs) = snap.segments(&schema) else {
@@ -935,7 +839,6 @@ impl InlineRodataResolver {
             return Self::disabled();
         }
 
-        // Only needed to prevent annotating code bytes inside `r-x` segments (e.g. Mach-O __TEXT,__const).
         let mut fn_ranges: Vec<(u64, u64)> = Vec::new();
         if ro_segs.iter().any(|s| s.perm == "r-x") {
             if !has(&schema.fn_cols, "entry_va") || !has(&schema.fn_cols, "size") {
@@ -973,7 +876,6 @@ impl InlineRodataResolver {
             return Self::disabled();
         };
 
-        // Also protect sample-backed `sym` and `imp` string bytes (INV-RED-7).
         let Some(sym_imp_offs) = load_sym_imp_off_ranges(facts, schema) else {
             return Self::disabled();
         };
@@ -989,21 +891,6 @@ impl InlineRodataResolver {
         }
     }
 
-    /// One-line `// bind:` summary for `data_refs` (in order), then for `dat_<hex>` VAs
-    /// taken from rendered `c`/`asm` (`extra_vas`) that fall outside every covered range.
-    ///
-    /// An extra VA is resolved like a data reference: it must lie in an immutable
-    /// read-only segment, pass the fail-closed [`Self::bindable_off`] checks, and not
-    /// start a C string. `data_refs` extents stop at `snap.bind_extent` (which spans
-    /// unreferenced `str` rows inside binary tables), at [`DATA_BIND_MAX_BYTES`], and at the
-    /// next `data_refs` VA in the same segment (so scalar byte accesses like `dat_402011`
-    /// inside an already-referenced 16-byte object never clamp it down to 1 byte); a
-    /// leading 256-byte permutation followed by zero padding snaps to 256 bytes.
-    /// Emits `--data 0xVA:LEN:TY` specs and closed `# 0xVA=tag` labels within
-    /// [`COMPACT_BIND_MAX_LEN`] bytes, then a lowercase `0xVA=hex:...` byte preview of
-    /// each bound object of at most [`BIND_PREVIEW_MAX_BYTES`] (a round key, IV, or
-    /// compare target) whose bytes overlap no `str`/`sym`/`imp` range, within
-    /// [`COMPACT_BIND_PREVIEW_MAX_LEN`] bytes. Bytes are hex only, never text (INV-RED-7).
     pub fn compact_bind_line_for_vas(
         &self,
         snap: &WorkspaceSnapshot,
@@ -1013,9 +900,6 @@ impl InlineRodataResolver {
         self.compact_bind_line_previewing(snap, data_refs, extra_vas, |_| true)
     }
 
-    /// [`Self::compact_bind_line_for_vas`], previewing the bytes of a small object at
-    /// `va` only when `preview(va)` holds (for example, when no other line of the same
-    /// output already prints them).
     pub fn compact_bind_line_previewing(
         &self,
         snap: &WorkspaceSnapshot,
@@ -1034,8 +918,6 @@ impl InlineRodataResolver {
         let mut previews: Vec<String> = Vec::new();
         let mut covered: Vec<(u64, u64)> = Vec::new();
 
-        // The binding at `d` stops at its `bind_extent` and the next of `starts`; it must
-        // then pass the fail-closed `--data` checks. Returns `(spec, tag, preview, len)`.
         type Entry = (String, Option<String>, Option<String>, u64);
         let resolve_entry = |d: &DataRef, starts: &BTreeSet<u64>| -> Option<Entry> {
             let file_off = self.bindable_off(d, 1)?;
@@ -1053,11 +935,6 @@ impl InlineRodataResolver {
             Some((spec, tag, hex, len))
         };
 
-        // Coalesce element-by-element accesses (`dat_402010`, `dat_402011`, ...) into one
-        // start VA: only a gap of >= 8 bytes begins a separate candidate table, and an
-        // `extra_va` within 8 bytes after an existing `data_refs` VA is an interior field.
-        // Filter out unbindable/string VAs first so a short string right before a table
-        // never suppresses the table's start VA.
         let mut extra_starts: BTreeSet<u64> = BTreeSet::new();
         let mut prev_va: Option<u64> = None;
         for va in extra_vas.iter().copied().collect::<BTreeSet<u64>>() {
@@ -1083,9 +960,6 @@ impl InlineRodataResolver {
         let mut all_starts = ref_vas.clone();
         all_starts.extend(extra_starts.iter().copied());
 
-        // 1. Real `xref` data references first (authoritative table starts). Clamp only
-        // against other `ref_vas`, never against `extra_starts`, so interior lane loads
-        // (`dat_402008`, `dat_402010` inside a larger table) never truncate the binding.
         for d in data_refs {
             if specs.len() == COMPACT_BIND_MAX_REFS {
                 break;
@@ -1100,7 +974,6 @@ impl InlineRodataResolver {
             }
         }
 
-        // 2. Fallback `dat_<hex>` table starts not covered by any emitted range above.
         for &va in &extra_starts {
             if specs.len() == COMPACT_BIND_MAX_REFS {
                 break;
@@ -1124,9 +997,6 @@ impl InlineRodataResolver {
         format_bind_line(&specs, &tags, &previews)
     }
 
-    /// Lowercase hex of the `len` (`1..=`[`BIND_PREVIEW_MAX_BYTES`]) bytes at `va` /
-    /// `file_off`, or `None` when they overlap any `str`/`sym`/`imp` range or are
-    /// unreadable (INV-RED-7: bytes leave only as hex, never as text).
     fn small_object_hex(&self, va: u64, file_off: u64, len: u64) -> Option<String> {
         if !(1..=BIND_PREVIEW_MAX_BYTES).contains(&len)
             || self.overlaps_protected(va, file_off, len)
@@ -1139,7 +1009,6 @@ impl InlineRodataResolver {
         Some(hex_encode(raw))
     }
 
-    /// A [`DataRef`] for `va` inside one of the read-only segments, or `None`.
     fn data_ref_at(&self, va: u64) -> Option<DataRef> {
         let seg = self.ro_segs.iter().find(|s| {
             s.va.checked_add(s.file_size)
@@ -1178,10 +1047,6 @@ impl InlineRodataResolver {
         self.fn_ranges.iter().any(|&(lo, hi)| va >= lo && va < hi)
     }
 
-    /// File offset of `len` bytes at data reference `d` when `lyse calc --data` would
-    /// accept them: fully file-backed inside one immutable non-`.bss` segment, in a
-    /// `rodata`/`data` segment or outside every function body of a code segment, and
-    /// clear of `sym`/`imp` name bytes. Returns `None` on any doubt or overflow.
     fn bindable_off(&self, d: &DataRef, len: u64) -> Option<u64> {
         self.sample.as_ref()?;
         let va = d.va;
@@ -1209,10 +1074,6 @@ impl InlineRodataResolver {
         Some(file_off)
     }
 
-    /// `true` when data reference `d` (at `file_off`) starts inside a recorded `str` run
-    /// followed by NUL, that is, a C string rather than a binary table. Printable runs
-    /// that T0 finds inside binary tables (`"c|w{"` in the AES S-box) are not followed by
-    /// NUL and stay bindable. Fails closed (`true`) when the terminator is unreadable.
     fn starts_in_c_string(&self, d: &DataRef, file_off: u64) -> bool {
         let Some(sample) = self.sample.as_ref() else {
             return true;
@@ -1232,13 +1093,6 @@ impl InlineRodataResolver {
             })
     }
 
-    /// Resolve one `dat_<hex>` VA, read as `access`, into a closed hex-only comment
-    /// annotation: four `u32` lanes for a vector load, `u8:`/`u16:`/`u32:` alone for a
-    /// known 1/2/4-byte access, else `u32:` and `u64:` (8-byte or unknown width).
-    ///
-    /// Returns `None` if `va` is not in an immutable non-`.bss` segment, the bytes read
-    /// overlap any `str`/`sym`/`imp` bytes, range arithmetic overflows, or the sample file
-    /// cannot be read.
     pub fn lookup_annotation(&self, va: u64, access: Access) -> Option<String> {
         let sample = self.sample.as_ref()?;
         let seg = self.ro_segs.iter().find(|s| {
@@ -1305,14 +1159,6 @@ impl InlineRodataResolver {
         }
     }
 
-    /// Annotate `dat_<hex>` / `DAT_<hex>` references in rendered `asm` or `c` content.
-    ///
-    /// Line count and line numbers are preserved verbatim; each unique `dat_<hex>` is
-    /// annotated on its first occurrence (and on repeated vector loads while the line
-    /// stays `<= 160` chars). The scalar width comes from a C cast right before the
-    /// reference, else from the one width all hints of the line agree on
-    /// ([`line_access_width`]), so a byte compare `((char *)&v)[1] == dat_402011` prints
-    /// `u8:` alone instead of overlapping `u32:`/`u64:` dumps.
     pub fn annotate_content(&self, content: &str) -> String {
         if !has_dat_ref(content) {
             return content.to_string();
@@ -1367,12 +1213,10 @@ impl InlineRodataResolver {
     }
 }
 
-/// Fast check before invoking full `dat_<hex>` extraction.
 pub fn has_dat_ref(s: &str) -> bool {
     s.contains("dat_") || s.contains("DAT_")
 }
 
-/// Extract all `dat_<hex>` / `DAT_<hex>` virtual addresses from one line, in order.
 pub fn extract_dat_vas(line: &str) -> Vec<u64> {
     dat_refs_in_line(line)
         .into_iter()
@@ -1380,7 +1224,6 @@ pub fn extract_dat_vas(line: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Every `dat_<hex>` / `DAT_<hex>` reference of one line as `(byte offset, va)`, in order.
 fn dat_refs_in_line(line: &str) -> Vec<(usize, u64)> {
     let b = line.as_bytes();
     let mut out = Vec::new();
@@ -1413,21 +1256,13 @@ fn dat_refs_in_line(line: &str) -> Vec<(usize, u64)> {
     out
 }
 
-/// How one `dat_<hex>` reference reads memory, for [`InlineRodataResolver::lookup_annotation`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
-    /// A 128-bit vector load ([`is_vector_load_line`]).
     Vector,
-    /// A scalar access of this many bytes (1, 2, 4, or 8).
     Scalar(u8),
-    /// A scalar access of unknown width.
     Unknown,
 }
 
-/// Width in bytes of the C type spelled `inner` inside a cast `(inner)`, for example
-/// `char`, `unsigned short`, `const uint32_t *` (a pointer cast names its element type).
-/// `sized_only` drops `int`, `long`, `unsigned` and pointer-sized names, which index
-/// casts like `[(int)i]` use without saying anything about the data width.
 fn c_cast_width(inner: &str, sized_only: bool) -> Option<u8> {
     if inner.is_empty()
         || !inner
@@ -1468,8 +1303,6 @@ fn c_cast_width(inner: &str, sized_only: bool) -> Option<u8> {
     (sized || !sized_only).then_some(width)
 }
 
-/// Width named by a C cast written right before a `dat_<hex>` reference whose line
-/// prefix is `before`, as in `(uint8_t)dat_402010` or `*(uint16_t *)&dat_402010`.
 fn direct_cast_width(before: &str) -> Option<u8> {
     let s = before.trim_end_matches(|c: char| c == '&' || c.is_ascii_whitespace());
     let body = s.strip_suffix(')')?;
@@ -1477,11 +1310,6 @@ fn direct_cast_width(before: &str) -> Option<u8> {
     c_cast_width(&body[open + 1..], false)
 }
 
-/// Access width every width hint of `line` agrees on, or `None` when the line has no
-/// hint or conflicting ones. Hints are sized C casts (`(char)`, `(char *)`, `(uint16_t)`,
-/// `(unsigned short)`, `(uint32_t)`, ...), Intel `byte`/`word`/`dword`/`qword ptr`
-/// operands, x86 `movzx`/`movsx` AT&T forms (`movzbl`, `movswl`, ...), and AArch64/ARM
-/// `ldrb`/`ldrsb`/`ldrh`/`ldrsh`/`ldrsw` or `ldr`/`str` with a `w`/`x` register.
 fn line_access_width(line: &str) -> Option<u8> {
     let mut widths: Vec<u8> = Vec::new();
     let mut rest = line;
@@ -1531,11 +1359,8 @@ fn line_access_width(line: &str) -> Option<u8> {
     widths.iter().all(|&w| w == first).then_some(first)
 }
 
-/// Most `dat_<hex>` VAs [`dat_vas_in`] collects from one rendered body.
 const MAX_RENDERED_DAT_VAS: usize = 32;
 
-/// Distinct `dat_<hex>` / `DAT_<hex>` VAs referenced by code lines of rendered `c`/`asm`
-/// (the `// lyse gen=` header and `//` comment lines are skipped), in first-use order.
 pub fn dat_vas_in(text: &str) -> Vec<u64> {
     let mut out: Vec<u64> = Vec::new();
     if !has_dat_ref(text) {
@@ -1557,7 +1382,6 @@ pub fn dat_vas_in(text: &str) -> Vec<u64> {
     out
 }
 
-/// `true` when `line` is a 128-bit vector load or vector operation referencing memory.
 pub fn is_vector_load_line(line: &str) -> bool {
     if line.contains("SUB164") || line.contains("__int128") {
         return true;
@@ -1704,20 +1528,16 @@ mod tests {
         let sample_path = dir.join("sample.bin");
 
         let mut raw = vec![0u8; 0x100];
-        // 0x404000 (off 0x00): string region (must be skipped!)
         raw[0x00..0x10].copy_from_slice(b"SECRET_CANARY!!\0");
-        // 0x404020 (off 0x20): 4x identical u32le 0x2545f491
         for lane in 0..4 {
             raw[0x20 + lane * 4..0x24 + lane * 4].copy_from_slice(&0x2545_f491u32.to_le_bytes());
         }
-        // 0x404030 (off 0x30): 4 distinct u32le lanes
         for (lane, val) in [0x1111_1111u32, 0x2222_2222, 0x3333_3333, 0x4444_4444]
             .into_iter()
             .enumerate()
         {
             raw[0x30 + lane * 4..0x34 + lane * 4].copy_from_slice(&val.to_le_bytes());
         }
-        // 0x404040 (off 0x40): scalar u32 + u64
         raw[0x40..0x48].copy_from_slice(&0x0102_0304_dead_beefu64.to_le_bytes());
         std::fs::write(&sample_path, &raw).unwrap();
 
@@ -1761,9 +1581,7 @@ mod tests {
             lines[3],
             "0x401010: mov eax, [dat_404040] /* [0x404040] = u32:0xdeadbeef u64:0x01020304deadbeef */"
         );
-        // Second scalar use is not repeated.
         assert_eq!(lines[4], "0x401016: mov ecx, [dat_404040]");
-        // String start, string interior, and unmapped/bss addresses are NEVER annotated.
         assert_eq!(lines[5], "0x40101c: movdqa xmm2, [dat_404000]");
         assert_eq!(lines[6], "0x401024: mov eax, [dat_404004]");
         assert_eq!(lines[7], "0x40102a: mov eax, [dat_602000]");
@@ -1800,7 +1618,6 @@ mod tests {
             }]
         };
 
-        // 1. Missing `str` table -> fails closed (sample = None, zero annotations).
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         let schema = FactsSchema::load(&conn);
         let r = InlineRodataResolver::from_facts(
@@ -1812,7 +1629,6 @@ mod tests {
         assert!(r.sample.is_none());
         assert_eq!(r.lookup_annotation(0x404020, Access::Unknown), None);
 
-        // 2. Corrupt `str` row (non-integer `file_off`) -> row mapping fails -> fails closed.
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE str(va INTEGER, file_off INTEGER, byte_len INTEGER, blob_rel TEXT);
@@ -1829,7 +1645,6 @@ mod tests {
         assert!(r.sample.is_none());
         assert_eq!(r.lookup_annotation(0x404020, Access::Unknown), None);
 
-        // 3. Corrupt `imp` row when `byte_len > 0` -> fails closed.
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE str(va INTEGER, file_off INTEGER, byte_len INTEGER, blob_rel TEXT);
@@ -1846,7 +1661,6 @@ mod tests {
         );
         assert!(r.sample.is_none());
 
-        // 4. `r-x` segment present without `fn(entry_va, size)` -> fails closed.
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE str(va INTEGER, file_off INTEGER, byte_len INTEGER, blob_rel TEXT);",
@@ -1861,7 +1675,6 @@ mod tests {
         );
         assert!(r.sample.is_none());
 
-        // 5. Overflow in `str` VA range (`u64::MAX - 2 + 16`) -> fails closed.
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE str(va INTEGER, file_off INTEGER, byte_len INTEGER, blob_rel TEXT);
@@ -1877,7 +1690,6 @@ mod tests {
         );
         assert!(r.sample.is_none());
 
-        // 6. Runtime overflow in `overlaps_protected` and `lookup_annotation` -> fails closed.
         let overflow_resolver = InlineRodataResolver {
             ro_segs: vec![SegInfo {
                 va: u64::MAX - 8,
@@ -1912,7 +1724,6 @@ mod tests {
         std::fs::create_dir_all(&samples_dir).unwrap();
         std::fs::create_dir_all(&ws_dir).unwrap();
 
-        // Build sample: [0x000..0x200) rodata (0x404000) holding a string, then an S-box at 0x404040.
         let mut raw = vec![0u8; 0x200];
         raw[0x00..0x10].copy_from_slice(b"SECRET_STRING!!\0");
         raw[0x40..0x50].copy_from_slice(&AES_SBOX_HEAD);
@@ -1932,7 +1743,6 @@ mod tests {
             [0x404000i64],
         )
         .unwrap();
-        // String at 0x404000 (16B).
         conn.execute("INSERT INTO str VALUES (?1, 0, 16, NULL)", [0x404000i64])
             .unwrap();
 
@@ -1990,7 +1800,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Rendered C naming `.rodata` VAs; the comment line's VA must be ignored.
     fn rodata_render_with_dats() -> String {
         "// lyse gen=1 fn=0x401000 kind=c engine=kuna\n\
          // see dat_404444\n\
@@ -2010,13 +1819,10 @@ mod tests {
         std::fs::create_dir_all(&samples_dir).unwrap();
         std::fs::create_dir_all(&ws_dir).unwrap();
 
-        // 0x404000: C string; 0x404040: S-box (printable 4-byte `str` prefix); 0x404140:
-        // plain table up to the `sym` name at 0x404300; 0x404400..: `const` segment.
         let mut raw = vec![0u8; 0x500];
         raw[0x00..0x10].copy_from_slice(b"SECRET_STRING!!\0");
         raw[0x40..0x50].copy_from_slice(&AES_SBOX_HEAD);
         raw[0x140..0x150].copy_from_slice(&[0x11; 16]);
-        // A printable run from 0x40403f into the S-box, not NUL-terminated: still bindable.
         raw[0x3f] = b'?';
         raw[0x300..0x308].copy_from_slice(b"SYMNAME\0");
         let slice = lyse_proto::id::SliceSha256::digest(&raw);
@@ -2070,18 +1876,18 @@ mod tests {
         };
         let ctx = FnContext {
             data_refs: vec![
-                dref(0x404000, Some(16)), // NUL-terminated string: skipped
-                dref(0x404004, None),     // inside a string: skipped
-                dref(0x404040, Some(4)),  // S-box with printable prefix: kept
-                dref(0x404140, None),     // plain table up to the sym name: kept
-                dref(0x404300, None),     // sym name bytes: skipped
+                dref(0x404000, Some(16)),
+                dref(0x404004, None),
+                dref(0x404040, Some(4)),
+                dref(0x404140, None),
+                dref(0x404300, None),
                 DataRef {
                     va: 0x404400,
                     perm: "r--".to_string(),
                     file_off: 0x400,
                     max_avail: 0x100,
                     str_byte_len: None,
-                }, // `const` segment, which `--data` rejects: skipped
+                },
             ],
             ..FnContext::default()
         };
@@ -2095,9 +1901,6 @@ mod tests {
         );
         assert!(!line.contains("SECRET") && !line.contains("SYMNAME"));
 
-        // `dat_<hex>` VAs from rendered code that `xref` missed: bound after the data
-        // refs, each clamped at the next referenced VA; strings, `sym` bytes, VAs outside
-        // every read-only segment, and duplicates of data refs are dropped.
         let rendered = rodata_render_with_dats();
         let extra = dat_vas_in(&rendered);
         assert_eq!(
@@ -2112,26 +1915,19 @@ mod tests {
             "// bind: --data 0x404040:256:u8 --data 0x404140:64:u8 --data 0x404180:384:u8 # 0x404040=aes-sbox"
         );
         assert!(line.len() <= COMPACT_BIND_MAX_LEN);
-        // Rendered VAs alone (no `xref` data refs at all) still bind.
         assert_eq!(
             resolver.compact_bind_line_for_vas(&snap, &[], &[0x404140]),
             Some("// bind: --data 0x404140:448:u8".to_string())
         );
-        // Interior lane loads (`+8`, `+16`) inside an authoritative `data_refs` table must
-        // neither truncate the table nor emit duplicate bindings.
         assert_eq!(
             resolver.compact_bind_line_for_vas(&snap, &ctx.data_refs[2..3], &[0x404048, 0x404050]),
             Some("// bind: --data 0x404040:256:u8 # 0x404040=aes-sbox".to_string())
         );
-        // An unbindable C-string VA fewer than 8 bytes before a table must not suppress it.
-        // The binding runs past the unreferenced printable run at 0x40403f up to the
-        // referenced S-box at 0x404040.
         assert_eq!(
             resolver.compact_bind_line_for_vas(&snap, &[], &[0x40400c, 0x404010]),
             Some("// bind: --data 0x404010:48:u8".to_string())
         );
 
-        // Fails closed without the sample file.
         std::fs::remove_file(samples_dir.join(slice.to_string())).unwrap();
         assert_eq!(
             InlineRodataResolver::load(&env, &snap).compact_bind_line_for_vas(
@@ -2157,7 +1953,6 @@ mod tests {
         let line = format_bind_line(&specs, &tags, &[]).unwrap();
         assert!(line.len() <= COMPACT_BIND_MAX_LEN, "{line}");
         assert_eq!(line.matches("--data ").count(), 4, "{line}");
-        // No room left for tags after four long specs: they are dropped, never cut.
         assert!(!line.contains('#'), "{line}");
         let line = format_bind_line(&specs[..2], &tags, &[]).unwrap();
         assert_eq!(
@@ -2166,13 +1961,11 @@ mod tests {
              # 0x1000000000000=crc32-table,crc32-poly 0x1000000000001=crc32-table,crc32-poly"
         );
         assert!(line.len() <= COMPACT_BIND_MAX_LEN, "{line}");
-        // Tags only name tables shown on the line.
         let line = format_bind_line(&specs[..1], &tags[1..2], &[]).unwrap();
         assert!(!line.contains('#'), "{line}");
         assert_eq!(format_bind_line(&[], &[], &[]), None);
     }
 
-    /// A bijective 256-byte S-box whose only `L`,`E`,`A`,`K` bytes sit at `+87..+91`.
     fn sbox_with_printable_run() -> Vec<u8> {
         let mut sbox: Vec<u8> = (0..=255u8)
             .map(|i| i.wrapping_mul(167).wrapping_add(13))
@@ -2185,8 +1978,6 @@ mod tests {
         sbox
     }
 
-    /// Workspace with a 1 KiB `rodata` segment at 0x402000 (file offset 0): `sbox` at
-    /// 0x402020, zero padding after it, plus the extra `facts` rows of `sql`.
     fn sbox_workspace(
         tag: &str,
         sample: &[u8],
@@ -2251,7 +2042,6 @@ mod tests {
         let sbox = sbox_with_printable_run();
         let mut raw = vec![0u8; 0x400];
         raw[0x20..0x120].copy_from_slice(&sbox);
-        // T0's blind scan indexed `LEAK` (+87) as a `str` row; only the S-box is referenced.
         let (dir, snap, env) = sbox_workspace(
             "sbox",
             &raw,
@@ -2273,7 +2063,6 @@ mod tests {
             text.contains("0x4c,0x45") || text.contains("4c45414b") || text.contains("LEAK")
         };
 
-        // Whole preview: 87 bytes, then the 256-byte binding with its closed tag.
         let groups = previews(&env, &snap, &ctx, Budget::FULL);
         assert_eq!(groups.len(), 1);
         let text = groups[0].join("\n");
@@ -2287,7 +2076,6 @@ mod tests {
         );
         assert!(!leaked(&text), "{text}");
 
-        // Fallback line: 32 preview bytes, binding past the string handle.
         let groups = previews(
             &env,
             &snap,
@@ -2310,7 +2098,6 @@ mod tests {
         );
         assert!(!leaked(line), "{line}");
 
-        // Compact `// bind:` line of `view`/`dossier`.
         let resolver = InlineRodataResolver::load(&env, &snap);
         let line = resolver
             .compact_bind_line_for_vas(&snap, &ctx.data_refs, &[])
@@ -2363,19 +2150,15 @@ mod tests {
     fn bind_shape_snaps_zero_padded_sboxes_only() {
         let sbox = sbox_with_printable_run();
         let label = |tags: &[Tag]| tags.iter().map(|t| t.label).collect::<Vec<_>>();
-        // Exactly 256 bytes.
         let (len, tags) = bind_shape(&sbox);
         assert_eq!((len, label(&tags)), (256, vec!["sbox-256", "bijective"]));
-        // Zero padding after the table snaps to 256.
         let mut padded = sbox.clone();
         padded.resize(992, 0);
         let (len, tags) = bind_shape(&padded);
         assert_eq!((len, label(&tags)), (256, vec!["sbox-256", "bijective"]));
-        // Non-zero data after byte 256 keeps the full binding.
         padded[300] = 0x11;
         let (len, tags) = bind_shape(&padded);
         assert_eq!((len, label(&tags)), (992, vec!["sbox-256", "bijective"]));
-        // A standard AES S-box keeps its own tag.
         let mut aes = sbox.clone();
         for (k, &b) in AES_SBOX_HEAD[..8].iter().enumerate() {
             let at = aes.iter().position(|&x| x == b).unwrap();
@@ -2384,15 +2167,12 @@ mod tests {
         aes.resize(300, 0);
         let (len, tags) = bind_shape(&aes);
         assert_eq!((len, label(&tags)), (256, vec!["aes-sbox"]));
-        // A repeated byte is no permutation; neither is a short table.
         let mut dup = sbox.clone();
         dup[1] = dup[0];
         assert_eq!(bind_shape(&dup), (256, Vec::new()));
         assert_eq!(bind_shape(&sbox[..255]), (255, Vec::new()));
     }
 
-    /// Resolver over one 0x100-byte `rodata` segment at 0x402000 backed by `raw`, with a
-    /// `str` row at 0x4020c0..0x4020d0.
     fn width_resolver(tag: &str, raw: &[u8]) -> (std::path::PathBuf, InlineRodataResolver) {
         let dir = std::env::temp_dir().join(format!("lyse-rodata-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2420,7 +2200,6 @@ mod tests {
     fn inline_rodata_byte_compares_print_one_byte_each() {
         let raw: Vec<u8> = (0..0x100u32).map(|i| (i * 37 + 11) as u8).collect();
         let (dir, resolver) = width_resolver("u8-loop", &raw);
-        // The SSE byte compare of a 16-byte target, as kuna renders it.
         let mut c = String::from("// lyse gen=1 fn=0x401000 kind=c engine=kuna\n");
         for i in 0..16u64 {
             let lhs = match i {
@@ -2481,7 +2260,6 @@ mod tests {
             format!(" /* [0x{va:x}] = u32:0x556677{k:02x} u64:0x11223344556677{k:02x} */")
         };
 
-        // C: a cast right before the reference wins over the rest of the line.
         assert_eq!(ann("x = *(uint16_t *)&dat_402040;"), u16a(0x402040));
         assert_eq!(
             ann("y = (unsigned short)dat_402048 + (char)c;"),
@@ -2490,19 +2268,15 @@ mod tests {
         assert_eq!(ann("if ((uint32_t)dat_402050 == k) {"), u32a(0x402050));
         assert_eq!(ann("k = (unsigned int)dat_402058;"), u32a(0x402058));
         assert_eq!(ann("b = (uint8_t)dat_402060;"), u8a(0x402060));
-        // Explicit or unknown 64-bit reads keep both views.
         assert_eq!(ann("z = (uint64_t)dat_402068;"), wide(0x402068));
         assert_eq!(ann("uint64_t k = dat_402070;"), wide(0x402070));
-        // Index casts say nothing about the data width; conflicting hints neither.
         assert_eq!(ann("w = dat_402078 + (int)i;"), wide(0x402078));
         assert_eq!(
             ann("t = (uint8_t)a + (uint16_t)b + dat_402080;"),
             wide(0x402080)
         );
-        // Line-wide sized casts: the byte compare's partner names the width.
         assert_eq!(ann("ok = (short)s == dat_402088;"), u16a(0x402088));
 
-        // Intel operand sizes and x86/ARM mnemonics.
         assert_eq!(
             ann("0x401000: movzx eax, byte ptr [dat_402090]"),
             u8a(0x402090)
@@ -2526,8 +2300,6 @@ mod tests {
         assert_eq!(ann("0x401020: movzbl dat_4020f0, %eax"), u8a(0x4020f0));
         assert_eq!(ann("0x401024: mov eax, [dat_4020f8]"), wide(0x4020f8));
 
-        // A one-byte read needs one readable, unprotected byte: the byte right before a
-        // string and the last byte of the segment annotate; the string itself never does.
         assert_eq!(ann("c = (char)x == dat_4020bf;"), u8a(0x4020bf));
         assert_eq!(ann("c = (char)x == dat_4020ff;"), u8a(0x4020ff));
         assert_eq!(ann("c = (char)x == dat_4020c0;"), "");
@@ -2594,7 +2366,6 @@ mod tests {
     #[test]
     fn bind_shape_tags_sbox_algebra_and_custom_crc_tables() {
         let label = |tags: &[Tag]| tags.iter().map(|t| t.label).collect::<Vec<_>>();
-        // Permutations: an involution (`S[S[i]] == i`) versus a plain bijection.
         let invol: Vec<u8> = (0..=255u8).map(|i| i ^ 0x5a).collect();
         assert_eq!(label(&bind_shape(&invol).1), vec!["sbox-256", "involution"]);
         let bij: Vec<u8> = (0..=255u8)
@@ -2614,18 +2385,15 @@ mod tests {
             vec!["sbox-256", "bijective"]
         );
 
-        // Custom CRC32 (Koopman, reflected, little-endian words).
         let koopman = table_bytes(&reflected_crc_table(0xeb31_d82e, 32), 4, Endian::Le);
         let (len, tags) = bind_shape(&koopman);
         assert_eq!((len, label(&tags)), (1024, vec!["gf2-crc-table"]));
         assert_eq!((tags[0].width, tags[0].endian), (4, Endian::Le));
         assert_eq!(bind_layout(len, &tags).bind_ty, "u32");
-        // MSB-first CRC32 (BZIP2 polynomial) stored as big-endian words.
         let bzip2 = table_bytes(&normal_crc_table(0x04c1_1db7, 32), 4, Endian::Be);
         let tags = bind_shape(&bzip2).1;
         assert_eq!(label(&tags), vec!["gf2-crc-table"]);
         assert_eq!((tags[0].width, tags[0].endian), (4, Endian::Be));
-        // CRC64 (ECMA-182, reflected) followed by unrelated data.
         let mut ecma = table_bytes(
             &reflected_crc_table(0xc96c_5795_d787_0f42, 64),
             8,
@@ -2635,7 +2403,6 @@ mod tests {
         let (len, tags) = bind_shape(&ecma);
         assert_eq!((len, label(&tags)), (2088, vec!["gf2-crc-table"]));
         assert_eq!((tags[0].width, tags[0].endian), (8, Endian::Le));
-        // CRC64 stored big-endian, MSB-first (ECMA normal form).
         let ecma_be = table_bytes(&normal_crc_table(0x42f0_e1eb_a9ea_3693, 64), 8, Endian::Be);
         let tags = bind_shape(&ecma_be).1;
         assert_eq!(
@@ -2643,7 +2410,6 @@ mod tests {
             (vec!["gf2-crc-table"], 8, Endian::Be)
         );
 
-        // Standard tables keep their own tag only.
         assert_eq!(
             label(&bind_shape(&crc32_table()).1),
             vec!["crc32-table", "crc32-poly"]
@@ -2651,7 +2417,6 @@ mod tests {
         let crc32c = table_bytes(&reflected_crc_table(0x82f6_3b78, 32), 4, Endian::Le);
         assert_eq!(label(&bind_shape(&crc32c).1), vec!["crc32c-table"]);
 
-        // Linear index tables, a broken entry, and short tables are no CRC tables.
         let identity = table_bytes(&(0..256u64).collect::<Vec<_>>(), 4, Endian::Le);
         assert!(bind_shape(&identity).1.is_empty());
         let shifted = table_bytes(
@@ -2706,12 +2471,10 @@ mod tests {
             )
         );
         assert!(line.len() <= COMPACT_BIND_PREVIEW_MAX_LEN, "{}", line.len());
-        // The same objects reached only through rendered `dat_<hex>` VAs.
         assert_eq!(
             resolver.compact_bind_line_for_vas(&snap, &[], &[0x402000, 0x402010, 0x402020]),
             Some(line.clone())
         );
-        // A caller that already prints the bytes suppresses their preview.
         let quiet = resolver
             .compact_bind_line_previewing(&snap, &refs, &[], |va| va != 0x402010)
             .unwrap();
@@ -2722,7 +2485,6 @@ mod tests {
         assert!(!quiet.contains("0x402010=hex:"), "{quiet}");
         let _ = std::fs::remove_dir_all(&dir);
 
-        // An unreferenced `str` row inside a small object: still bound, never previewed.
         let mut raw2 = raw.clone();
         raw2[0x04..0x08].copy_from_slice(b"KEY!");
         let (dir, snap, env) = sbox_workspace(

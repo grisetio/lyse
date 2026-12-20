@@ -1,27 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room ASAR archive reader (§8.3 component 4; see `PROVENANCE.md`).
-//!
-//! Layout: a Chromium `Pickle` holding the header size, then a `Pickle` holding
-//! one JSON string, then the file data. Every entry name and link target
-//! becomes a canonical handle at its file offset in the JSON header. Member
-//! data is returned as a bounded slice of the archive with its SHA-256; the
-//! reader never joins target-controlled names into host paths.
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::hash::sha256;
 
 use crate::json::{self, JsonError, Span, Value};
 use crate::out::JsonOut;
 
-/// Maximum JSON header size.
 pub const MAX_HEADER: usize = 64 << 20;
-/// Maximum number of entries (files, directories, links).
 pub const MAX_ENTRIES: usize = 200_000;
-/// Maximum directory depth.
 pub const MAX_DEPTH: usize = 48;
 
-/// Closed ASAR error codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AsarError {
     NotAsar,
@@ -62,7 +50,6 @@ impl EntryKind {
     }
 }
 
-/// Result of checking the optional per-file `integrity` record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Integrity {
     Absent,
@@ -84,39 +71,33 @@ impl Integrity {
     }
 }
 
-/// Where a file's bytes are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Data {
-    /// Inside the archive at this absolute range, with its SHA-256.
     Packed {
         offset: u64,
         size: u64,
         sha256: [u8; 32],
     },
-    /// Stored next to the archive in `app.asar.unpacked`.
-    Unpacked { size: u64 },
-    /// The declared range falls outside the archive.
-    OutOfBounds { size: u64 },
-    /// Size or offset missing or malformed.
+    Unpacked {
+        size: u64,
+    },
+    OutOfBounds {
+        size: u64,
+    },
     Malformed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub kind: EntryKind,
-    /// Index of the parent directory entry; `None` at the root.
     pub parent: Option<u32>,
     pub depth: u32,
-    /// Handle of the raw entry name (JSON key bytes) at its file offset.
     pub name: Handle,
-    /// Raw name span relative to the JSON header (for in-worker use only).
     pub name_span: Span,
     pub executable: bool,
     pub data: Option<Data>,
     pub integrity: Integrity,
-    /// Handle of a link target, for `Link` entries.
     pub link: Option<Handle>,
-    /// A link target that is absolute or climbs out of the archive.
     pub link_escapes: bool,
 }
 
@@ -126,7 +107,6 @@ pub struct Archive {
     pub header_len: u64,
     pub data_base: u64,
     pub entries: Vec<Entry>,
-    /// Names rejected by the traversal check (`""`, `.`, `..`, `/`, `\`, NUL).
     pub unsafe_names: u32,
     pub duplicate_names: u32,
     pub malformed_entries: u32,
@@ -138,7 +118,6 @@ impl Archive {
         self.entries.iter().filter(|e| e.kind == kind).count()
     }
 
-    /// Bytes of a packed member, already bounds-checked at parse time.
     pub fn member<'a>(&self, file: &'a [u8], idx: usize) -> Option<&'a [u8]> {
         match self.entries.get(idx)?.data? {
             Data::Packed { offset, size, .. } => {
@@ -215,7 +194,6 @@ fn u32le(b: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-/// Cheap check for the ASAR pickle prefix.
 pub fn looks_like_asar(file: &[u8]) -> bool {
     u32le(file, 0) == Some(4)
         && u32le(file, 4).is_some_and(|n| n >= 8)
@@ -223,7 +201,6 @@ pub fn looks_like_asar(file: &[u8]) -> bool {
         && file.get(16) == Some(&b'{')
 }
 
-/// Parse an ASAR archive that starts at offset 0 of `file`.
 pub fn parse(file: &[u8]) -> Result<Archive, AsarError> {
     if u32le(file, 0) != Some(4) {
         return Err(AsarError::NotAsar);
@@ -270,7 +247,6 @@ struct Walker<'a> {
     ar: Archive,
 }
 
-/// Rejects names that could escape a directory when joined into a path.
 fn name_is_safe(decoded: &[u8]) -> bool {
     !(decoded.is_empty()
         || decoded == b"."
@@ -278,7 +254,6 @@ fn name_is_safe(decoded: &[u8]) -> bool {
         || decoded.iter().any(|&c| c == b'/' || c == b'\\' || c == 0))
 }
 
-/// A link target is absolute or contains a `..` component.
 fn link_escapes(decoded: &[u8]) -> bool {
     decoded.first() == Some(&b'/')
         || decoded.first() == Some(&b'\\')
@@ -436,8 +411,6 @@ impl Walker<'_> {
     }
 }
 
-/// Build an ASAR archive from a JSON header and a data blob (test helper and
-/// fixture builder; it does not validate the header).
 pub fn build(header_json: &[u8], data: &[u8]) -> Vec<u8> {
     let json_len = header_json.len();
     let padded = json_len.div_ceil(4) * 4;

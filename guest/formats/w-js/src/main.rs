@@ -1,11 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-js` binary.
-//!
-//! Stdout carries one closed JSON report. Stderr carries only fixed usage text
-//! and typed error codes such as `E_UNSUPPORTED(1)`; it never echoes an
-//! argument, a path, or target bytes (INV-RED-5).
-
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;

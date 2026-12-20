@@ -1,13 +1,3 @@
-//! `lyse-bench perf-synth --out <DIR>`: synthetic published `$LYSE_STATE` for
-//! the G-READ gate (ARCHITECTURE.md 3.9, `tests/perf/queries.sql`,
-//! `scripts/perf-gate.py`).
-//!
-//! The fixture follows the contract in the header of `queries.sql`, and it is
-//! coherent for `lyse-cli`: handles hash the sample bytes they point at, `seg`
-//! maps every probed address into `samples/<slice_sha256>`, rendered `fn/`
-//! files carry the current generation, and attestations verify against
-//! `trust.pub`.
-
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,7 +33,6 @@ use crate::state::{
 use crate::util::{Result, err, make_tree_writable};
 use crate::{bail, util};
 
-// Fixture contract, mirrored from the header of tests/perf/queries.sql.
 pub const SLICE_SEED: &[u8] = b"lyse-perf-synth-v1";
 pub const SLICE_SHA256_HEX: &str =
     "48e9ed03e050e36cf2838c94b2febacffa95c016c2a285d7c53d1ba5fe4e79ca";
@@ -64,11 +53,8 @@ const CSTR_SIZE: u64 = 0x10_0000;
 const GOT_SIZE: u64 = 0x1_0000;
 const BSS_SIZE: u64 = 0x4_0000;
 const STR_LEN: usize = 24;
-/// File offset of the area after the mapped segments that backs strings past
-/// the `cstring` segment, and the names of imports, segments, and types.
 const EXTRA_BASE: u64 = 0x91_0000;
 
-/// Scale of the fixture. [`Scale::FULL`] is the `queries.sql` contract.
 #[derive(Debug, Clone, Copy)]
 pub struct Scale {
     pub fns: u64,
@@ -90,7 +76,6 @@ impl Scale {
     };
 }
 
-/// Deterministic xorshift64* generator, so every run builds the same fixture.
 struct Rng(u64);
 
 impl Rng {
@@ -114,7 +99,6 @@ pub fn slice_sha256() -> SliceSha256 {
     SliceSha256::digest(SLICE_SEED)
 }
 
-/// Summary of a generated fixture.
 #[derive(Debug, Clone)]
 pub struct SynthReport {
     pub out: PathBuf,
@@ -133,7 +117,6 @@ pub struct SynthReport {
     pub seconds: f64,
 }
 
-/// Parse options and run `perf-synth`.
 pub fn cmd_perf_synth(args: &mut lexopt::Parser) -> Result<i32> {
     use lexopt::prelude::*;
     let mut out: Option<PathBuf> = None;
@@ -221,8 +204,6 @@ pub fn cmd_perf_synth(args: &mut lexopt::Parser) -> Result<i32> {
     })
 }
 
-/// Read `queries.sql` from `path`, or from the repository, or fall back to the
-/// copy compiled into this binary.
 pub fn load_queries_text(path: Option<&Path>) -> Result<String> {
     if let Some(p) = path {
         return fs::read_to_string(p).map_err(|e| err(format!("cannot read {}: {e}", p.display())));
@@ -232,7 +213,6 @@ pub fn load_queries_text(path: Option<&Path>) -> Result<String> {
         .unwrap_or_else(|_| include_str!("../../../tests/perf/queries.sql").to_string()))
 }
 
-/// Build the fixture in a temporary sibling directory and swap it into `out`.
 pub fn synthesize(out: &Path, scale: Scale, queries_text: &str) -> Result<SynthReport> {
     let start = Instant::now();
     if slice_sha256().to_string() != SLICE_SHA256_HEX {
@@ -269,7 +249,6 @@ struct Names {
 }
 
 impl Names {
-    /// Append `raw` to the extra area and return a `fo:` symbol handle and its offset.
     fn add(&mut self, raw: &[u8]) -> (Handle, u64) {
         let off = EXTRA_BASE + self.bytes.len() as u64;
         self.bytes.extend_from_slice(raw);
@@ -286,8 +265,6 @@ fn fn_va(i: u64) -> u64 {
 }
 
 fn fn_bytes(i: u64) -> Vec<u8> {
-    // AArch64: stp x29, x30, [sp, #-16]!; mov x29, sp; nops with a varying
-    // immediate move; ldp x29, x30, [sp], #16; ret.
     let mut words: Vec<u32> = vec![0xa9bf_7bfd, 0x9100_03fd];
     while words.len() < (FN_STRIDE / 4) as usize - 2 {
         let k = words.len() as u32;
@@ -311,13 +288,11 @@ fn str_file_off(i: u64) -> u64 {
     if va + STR_STRIDE <= STR_BASE + CSTR_SIZE {
         va - IMAGE_BASE
     } else {
-        // Beyond the mapped cstring segment: backed by the extra area.
         let first_extra = CSTR_SIZE / STR_STRIDE;
         EXTRA_BASE + 0x40_0000 + STR_STRIDE * (i - first_extra)
     }
 }
 
-/// Build every file of the state tree under `root`.
 pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
     let layout = StateLayout::new(root);
     layout.create_skeleton()?;
@@ -326,7 +301,6 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
     let ws = layout.create_workspace(&slice)?;
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
 
-    // ---- sample bytes ----------------------------------------------------
     let first_extra_str = CSTR_SIZE / STR_STRIDE;
     let extra_strs = scale.strs.saturating_sub(first_extra_str);
     let sample_len = EXTRA_BASE + 0x40_0000 + STR_STRIDE * extra_strs;
@@ -340,7 +314,6 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
     }
     for i in 0..scale.imps {
         let off = (STUB_BASE + 12 * i - IMAGE_BASE) as usize;
-        // adrp x16, 0; ldr x16, [x16]; br x16
         for (k, w) in [0x9000_0010u32, 0xf940_0210, 0xd61f_0200]
             .iter()
             .enumerate()
@@ -359,7 +332,6 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
     }
 
     let mut names = Names { bytes: Vec::new() };
-    // Function symbols: `fn.sym` names a `sym` row whose bytes are in the sample.
     let mut fn_names = Vec::with_capacity(scale.fns as usize);
     let mut sym_rows: Vec<(Handle, u64, u64, u64)> = Vec::with_capacity(scale.fns as usize);
     for i in 0..scale.fns {
@@ -406,7 +378,6 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
         .copy_from_slice(&names.bytes);
     layout.write_sample(&slice, &sample)?;
 
-    // ---- facts.db --------------------------------------------------------
     let segs = [
         (IMAGE_BASE, TEXT_SIZE, 0u64, TEXT_SIZE, "r-x", SegKind::Text),
         (
@@ -500,7 +471,6 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
                     seg_names[i].to_string()
                 ])?;
             }
-            // `fn.sym` carries the symbol handle, resolvable through the `sym` table.
             let mut st = tx.prepare(
                 "INSERT INTO fn VALUES (?1, ?2, ?3, ?4, 4, 1, ?5, ?6, ?7, 'lyse-disasm', ?8)",
             )?;
@@ -557,7 +527,6 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
         tx.commit()?;
     }
 
-    // ---- claims and attestations -----------------------------------------
     let signing = SigningKey::from_bytes(&lyse_trust::crypto::random_bytes::<32>()?);
     let vk = signing.verifying_key();
     lyse_trust::crypto::write_trust_pub(&layout.trust_pub(), &vk)?;
@@ -624,7 +593,6 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
                 }
             }
         } else if i % 100 == 2 {
-            // An `impl` claim raised to Verified by a signed `equiv` pass.
             seq += 1;
             let value = ClaimValue::Impl(lyse_proto::claim::ImplClaimValue {
                 source: format!("int f(int a) {{ return a + {i}; }}"),
@@ -723,7 +691,6 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
     }
     let attestations = attestations_made;
 
-    // ---- fn/ files (rendered before facts.db and MANIFEST, INV-GEN-1) -----
     let fn_dir = ws.join("fn");
     let mut fn_files = 0u64;
     let probe_imp = imp_rows.first().map(|r| r.2);
@@ -765,9 +732,6 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
         fn_files += 2;
     }
 
-    // ---- idx/ files -----------------------------------------------------------
-    // Derived columns follow `lysed`: a call into an import stub is an import call,
-    // `in_deg` counts non-indirect calls by callee, `strs` distinct referenced strings.
     let stub_imp: HashMap<u64, usize> =
         imp_rows.iter().enumerate().map(|(k, r)| (r.1, k)).collect();
     let mut in_deg: HashMap<u64, u32> = HashMap::new();
@@ -891,7 +855,6 @@ pub fn build_state(root: &Path, scale: Scale) -> Result<SynthReport> {
         write_readonly(&ws.join("idx").join(f.name), f.contents.as_bytes())?;
     }
 
-    // ---- publish facts.db, claims.db, jobs.db, caps, MANIFEST ---------------
     b.publish()?;
     publish_claims(&layout, &claims, &checks)?;
     let now = util::now_ms() as i64;
@@ -964,7 +927,6 @@ fn num(v: u64, radix: Radix) -> Token {
     }
 }
 
-/// Synthetic AArch64 listing: prologue, calls, string loads, epilogue.
 pub fn asm_tokens(va: u64, callees: &[u64], strs: &[Handle]) -> Vec<Token> {
     use Layout::{Indent, Newline, Space};
     let sp = Token::Punct(Punct::Comma);
@@ -1003,7 +965,6 @@ pub fn asm_tokens(va: u64, callees: &[u64], strs: &[Handle]) -> Vec<Token> {
     t
 }
 
-/// Synthetic pseudocode: `int sub_x(int v0) { int v1; v1 = callee(v0) + n; ... return v1; }`.
 pub fn c_tokens(va: u64, callees: &[u64], strs: &[Handle], imp: Option<Handle>) -> Vec<Token> {
     use Layout::{Dedent, Indent, Newline, Space};
     let mut t = vec![
@@ -1070,11 +1031,6 @@ pub fn c_tokens(va: u64, callees: &[u64], strs: &[Handle], imp: Option<Handle>) 
     t
 }
 
-// ---------------------------------------------------------------------------
-// queries.sql
-// ---------------------------------------------------------------------------
-
-/// One statement of `tests/perf/queries.sql`.
 #[derive(Debug, Clone)]
 pub struct Query {
     pub name: String,
@@ -1082,7 +1038,6 @@ pub struct Query {
     pub scan_ok: bool,
 }
 
-/// Parse `queries.sql` with the same rules as `scripts/perf-gate.py`.
 pub fn parse_queries(text: &str) -> Result<Vec<Query>> {
     let mut out = Vec::new();
     let mut cur: Option<Query> = None;
@@ -1131,7 +1086,6 @@ pub fn parse_queries(text: &str) -> Result<Vec<Query>> {
     Ok(out)
 }
 
-/// Result of checking one statement against the fixture.
 #[derive(Debug, Clone)]
 pub struct QueryCheck {
     pub name: String,
@@ -1140,8 +1094,6 @@ pub struct QueryCheck {
     pub problems: Vec<String>,
 }
 
-/// Open the fixture like `lyse q` does and check each statement: it prepares,
-/// uses no full table scan (unless marked `scan-ok`), and returns rows.
 pub fn check_queries(state: &Path, queries_text: &str) -> Result<Vec<QueryCheck>> {
     let queries = parse_queries(queries_text)?;
     let layout = StateLayout::new(state);
@@ -1204,8 +1156,6 @@ pub fn check_queries(state: &Path, queries_text: &str) -> Result<Vec<QueryCheck>
     Ok(out)
 }
 
-/// `SCAN t` or `SCAN t AS a` is a full table scan; `SCAN t USING INDEX`, a CTE
-/// named `up`, and `SCAN CONSTANT ROW` are not (same rule as perf-gate.py).
 pub fn is_full_scan(detail: &str) -> bool {
     let Some(rest) = detail.strip_prefix("SCAN ") else {
         return false;
@@ -1267,7 +1217,6 @@ mod tests {
         assert!(rep.calls >= 160_000);
         assert_eq!(rep.strs, 50_000);
         assert_eq!(rep.imps, 2_000);
-        // Published snapshots are read-only rollback-journal files without side files.
         let ws = StateLayout::new(&out).ws(&slice_sha256());
         for db in [
             ws.join("facts.db"),
@@ -1281,18 +1230,14 @@ mod tests {
             assert_eq!((hdr[18], hdr[19]), (1, 1));
             assert!(!Path::new(&format!("{}-wal", db.display())).exists());
         }
-        // The probe function is rendered at the current generation.
         let asm = fs::read_to_string(ws.join("fn/0x10002a800.asm")).unwrap();
         assert!(asm.starts_with("// lyse gen=42 fn=0x10002a800 kind=asm engine=lyse-disasm\n"));
-        // INV-CLM-3: no tier words in rendered files.
         for f in ["fn/0x10002a800.c", "idx/functions.tsv"] {
             let text = fs::read_to_string(ws.join(f)).unwrap();
             assert!(!lyse_render::contains_tier_word(&text), "{f}");
         }
-        // INV-DB-5 holds for the synthetic facts.db too.
         let (_, bad) = crate::scan::db5_violations(&ws.join("facts.db")).unwrap();
         assert!(bad.is_empty(), "{:?}", &bad[..bad.len().min(5)]);
-        // INV-CLM-1: `claim.value` holds only safe handles for `impl`, raw source lives in `claim_impl`.
         let cdb = crate::trustenv::open_ro(&out.join("trust-pub/claims.db")).unwrap();
         let impl_vals: Vec<(i64, String)> = {
             let mut st = cdb

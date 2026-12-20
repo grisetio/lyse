@@ -1,9 +1,3 @@
-//! `lyse-guest` entry point. See `lyse-guest --help`.
-//!
-//! Exit status outside init mode: 0 when the host closed the channel or the
-//! Zone 2B frame was answered, 1 on a protocol or write failure, 2 on a usage
-//! error, 3 when the host channel cannot be opened.
-
 use lyse_guest::config::{self, Cli, USAGE};
 use lyse_guest::{ServeEnd, Supervisor};
 
@@ -21,7 +15,6 @@ fn run() -> i32 {
         Ok(c) => c,
         Err(e) => {
             if pid1 {
-                // PID 1 must never exit; there is no host channel to report on.
                 lyse_guest_power_off();
             }
             eprintln!("lyse-guest: {e}\n\n{USAGE}");
@@ -52,7 +45,6 @@ fn run() -> i32 {
     let mut chan = match lyse_guest::transport::open(&transport) {
         Ok(c) => c,
         Err(e) => {
-            // Host-supplied configuration only; no guest or target data.
             eprintln!(
                 "lyse-guest: cannot open host channel: os error {}",
                 e.raw_os_error().unwrap_or(0)
@@ -62,7 +54,6 @@ fn run() -> i32 {
     };
     let sup = Supervisor::new(config);
     let end = sup.serve(&mut chan);
-    // Shut down the resident worker before the exit status is returned.
     drop(sup);
     match end {
         ServeEnd::HostClosed | ServeEnd::SingleShotDone => 0,
@@ -99,7 +90,6 @@ fn lyse_guest_power_off() -> ! {
     std::process::exit(2)
 }
 
-/// Degraded tier on Linux: adopt orphaned worker descendants and reap them.
 #[cfg(target_os = "linux")]
 fn become_subreaper() {
     if lyse_guest::init::set_child_subreaper().is_ok() {

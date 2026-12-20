@@ -1,56 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Strict translation of `kuna --json` output into the closed Token IR
-//! (§6.2, §6.3, INV-RED-2, INV-RED-3, INV-RED-7).
-//!
-//! Every byte of a `kuna` document is target-derived and untrusted. This module
-//! reads it and emits only [`Token`] values, which carry enums, table indexes,
-//! numbers, and canonical handles. No path copies text from the input to the
-//! output:
-//!
-//! - Engine comments and diagnostic messages are dropped. Known warning kinds
-//!   become [`Token::Diag`] codes.
-//! - A name becomes text on the host only through [`Token::SafeToken`], chosen by
-//!   exact lookup in [`SAFE_TOKENS`].
-//! - Every other symbol, string, type, or field name becomes a handle, a local
-//!   slot, a label ordinal, or an address.
-//!
-//! # Inputs
-//!
-//! `kuna decompile --json` (v1.1013) emits
-//! `{binary, language, count, error, functions: [{name, address, address_hex,
-//! code, error, unstructured_gotos, warnings: [{kind, message, line, address}],
-//! variables: [{name, type, kind, arg_index, ...}], ...}]}`.
-//! The C text in `code` (or `pseudocode`) goes through
-//! [`translate_c_pseudocode_redacted`]. Either form's tokens then go through
-//! [`crate::simplify::simplify_tokens`], which removes noise and rewrites proven integer idioms
-//! (rotates, wrap-around range checks, negated hex constants) into closed tokens.
-//!
-//! A record can instead carry a structured `ast` object. Its schema is below; it
-//! is translated node by node, and any free-form text inside it (type spellings,
-//! `code` expressions) goes through the same redacting lexer.
-//!
-//! ```text
-//! ast   := {signature?: {return_type?: T, name?: S, params?: [{name, type?}], variadic?: bool},
-//!           locals?: [{name, type?}], body: [Stmt]}
-//! Stmt  := {stmt: "expr", expr: E} | {stmt: "decl", name, type?, init?: E}
-//!        | {stmt: "return", value?: E} | {stmt: "if", cond: E, then: [Stmt], else?: [Stmt]}
-//!        | {stmt: "while" | "do_while", cond: E, body: [Stmt]}
-//!        | {stmt: "for", init?: E, cond?: E, step?: E, body: [Stmt]}
-//!        | {stmt: "switch", value: E, cases: [{values?: [int], default?: bool, body: [Stmt]}]}
-//!        | {stmt: "label", name} | {stmt: "goto", label} | {stmt: "block", body: [Stmt]}
-//!        | {stmt: "break" | "continue"} | {stmt: "diag", kind} | {stmt: "comment", ...}
-//! E     := {expr: "local", name} | {expr: "num", value: int, width?, radix?}
-//!        | {expr: "char", value: int} | {expr: "bool", value} | {expr: "null"}
-//!        | {expr: "str", value, addr?} | {expr: "sym", name, addr?} | {expr: "fn", addr, name?}
-//!        | {expr: "data", addr} | {expr: "call", callee: E, args: [E]}
-//!        | {expr: "binop", op, lhs: E, rhs: E} | {expr: "unop", op, operand: E, postfix?}
-//!        | {expr: "assign", op?, lhs: E, rhs: E} | {expr: "index", base: E, index: E}
-//!        | {expr: "field", base: E, name?, offset?, type_id?, arrow?}
-//!        | {expr: "cast", type: T, operand: E} | {expr: "ternary", cond, then, else}
-//!        | {expr: "sizeof", type: T} | {expr: "code", text}
-//! ```
-
 use std::collections::{HashMap, HashSet};
 
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
@@ -66,28 +15,18 @@ use crate::json::{self, Json};
 use crate::pool::StderrClass;
 use crate::simplify;
 
-// ===========================================================================
-// Handle index from T0/T1 facts
-// ===========================================================================
-
 #[derive(Debug, Clone, Copy)]
 struct ImpEntry {
     handle: Handle,
     safe: Option<u16>,
 }
 
-/// Canonical handles and safe tokens known from T0/T1 facts (§4.2, INV-DB-5).
-///
-/// Lookups by address use the recorded location. Lookups by content compare the
-/// 12-hex-digit hash, so a literal or a name the engine prints maps to the same
-/// handle `facts.db` holds.
 #[derive(Debug, Clone, Default)]
 pub struct HandleIndex {
     strs_by_va: HashMap<u64, Handle>,
     strs_by_hash: HashMap<[u8; 6], Handle>,
     imps_by_va: HashMap<u64, ImpEntry>,
     imps_by_hash: HashMap<[u8; 6], ImpEntry>,
-    /// Defined symbols by name hash: the `sym` row handle `facts.db` holds.
     syms_by_hash: HashMap<[u8; 6], Handle>,
     fns: HashSet<u64>,
 }
@@ -104,9 +43,6 @@ impl HandleIndex {
         Self::default()
     }
 
-    /// Build the index from a slice's compact [`HandleFacts`] (what the
-    /// supervisor saves for `w-kuna`). Safe-token indexes outside the host
-    /// table are ignored.
     pub fn from_handle_facts(facts: &HandleFacts) -> Self {
         Self::from_parts(
             facts.fn_vas.iter().copied(),
@@ -116,8 +52,6 @@ impl HandleIndex {
         )
     }
 
-    /// Build the index from a full `T0T1Result`. Same result as
-    /// [`HandleIndex::from_handle_facts`] on its projection.
     pub fn from_facts(facts: &T0T1Facts) -> Self {
         Self::from_parts(
             facts.fns.iter().map(|f| f.entry_va),
@@ -147,7 +81,6 @@ impl HandleIndex {
                 safe,
             };
             idx.imps_by_va.entry(i.va).or_insert(e);
-            // A call to the PLT / `__stubs` entry is a call to the import.
             if let Some(stub) = i.stub_va {
                 idx.imps_by_va.entry(stub).or_insert(e);
             }
@@ -167,8 +100,6 @@ impl HandleIndex {
         }
     }
 
-    /// A string literal: the facts handle at `va` or with the same content,
-    /// otherwise `str@0x<va>#<sha12>` computed from the bytes.
     pub fn str_token(&self, bytes: &[u8], va: Option<u64>) -> Token {
         if let Some(h) = va.and_then(|v| self.strs_by_va.get(&v)) {
             return Token::StrRef(*h);
@@ -183,10 +114,6 @@ impl HandleIndex {
         ))
     }
 
-    /// A symbol name: the allowlist index for an exact allowlisted name, the
-    /// facts import or defined symbol with the same name hash, otherwise
-    /// `sym@<loc>#<sha12>`. With no address the location is `fo:0x0` (an entity
-    /// with no known address).
     pub fn sym_token(&self, name: &str, va: Option<u64>) -> Token {
         if let Some(t) = lookup_safe_token(name) {
             return Token::SafeToken(t);
@@ -212,8 +139,6 @@ impl HandleIndex {
         ))
     }
 
-    /// A code address: an import becomes its safe token or handle, anything
-    /// else a function reference.
     pub fn fn_token(&self, va: u64) -> Token {
         match self.imps_by_va.get(&va) {
             Some(e) => Self::imp_token(*e),
@@ -221,8 +146,6 @@ impl HandleIndex {
         }
     }
 
-    /// A data address: a known string becomes its handle, an import its safe
-    /// token or handle, a known function a function reference.
     pub fn data_token(&self, va: u64) -> Token {
         if let Some(h) = self.strs_by_va.get(&va) {
             return Token::StrRef(*h);
@@ -237,12 +160,6 @@ impl HandleIndex {
     }
 }
 
-// ===========================================================================
-// Translation scope: canonical local slots and label ordinals
-// ===========================================================================
-
-/// Per-function translation state. Local names map to slots and labels to
-/// ordinals in first-seen order, so output is deterministic.
 pub struct Scope<'a> {
     pub index: &'a HandleIndex,
     pub entry_va: u64,
@@ -262,18 +179,15 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// The engine's name for the function itself; it renders as `FnRef(entry_va)`.
     pub fn set_own_name(&mut self, name: &str) {
         self.own_name = Some(name.to_owned());
     }
 
-    /// Slot for a local, allocating the next one on first use.
     pub fn local(&mut self, name: &str) -> u32 {
         let next = u32::try_from(self.locals.len()).unwrap_or(u32::MAX);
         *self.locals.entry(name.to_owned()).or_insert(next)
     }
 
-    /// Ordinal for a label, allocating the next one on first use.
     pub fn label(&mut self, name: &str) -> u32 {
         let next = u32::try_from(self.labels.len()).unwrap_or(u32::MAX);
         *self.labels.entry(name.to_owned()).or_insert(next)
@@ -287,7 +201,6 @@ impl<'a> Scope<'a> {
         self.own_name.as_deref() == Some(name)
     }
 
-    /// A struct or union member name.
     fn field_token(&self, name: &str) -> Token {
         if let Some(off) = name.strip_prefix("field_0x").and_then(parse_hex)
             && let Ok(offset) = u32::try_from(off)
@@ -302,15 +215,10 @@ impl<'a> Scope<'a> {
     }
 }
 
-// ===========================================================================
-// Document and record translation
-// ===========================================================================
-
 fn err(code: ErrorCode) -> TypedError {
     TypedError::new(code, 0)
 }
 
-/// Map an engine error text to a closed code. The text itself is dropped.
 fn engine_error(text: Option<&Json>) -> TypedError {
     let class = text
         .and_then(Json::as_str)
@@ -319,7 +227,6 @@ fn engine_error(text: Option<&Json>) -> TypedError {
     err(class.error_code())
 }
 
-/// Translate a complete `kuna --json` document for the function at `entry_va`.
 pub fn translate_kuna_json(
     doc: &[u8],
     entry_va: u64,
@@ -329,7 +236,6 @@ pub fn translate_kuna_json(
     translate_kuna_doc(&root, entry_va, index)
 }
 
-/// [`translate_kuna_json`] on an already parsed document (a `kuna serve` line).
 pub fn translate_kuna_doc(
     root: &Json,
     entry_va: u64,
@@ -338,8 +244,6 @@ pub fn translate_kuna_doc(
     translate_record(select_record(root, entry_va)?, entry_va, index)
 }
 
-/// [`translate_kuna_doc`] with the record's diagnostics returned apart from its
-/// tokens, as one [`lyse_proto::wire::DecompileBatchEntry`] carries them.
 pub fn translate_kuna_doc_parts(
     root: &Json,
     entry_va: u64,
@@ -348,7 +252,6 @@ pub fn translate_kuna_doc_parts(
     translate_record_parts(select_record(root, entry_va)?, entry_va, index)
 }
 
-/// [`translate_kuna_json`] with the diagnostics returned apart from the tokens.
 pub fn translate_kuna_json_parts(
     doc: &[u8],
     entry_va: u64,
@@ -358,11 +261,6 @@ pub fn translate_kuna_json_parts(
     translate_kuna_doc_parts(&root, entry_va, index)
 }
 
-/// The record of a multi-function document whose address is exactly `entry_va`.
-///
-/// Unlike [`translate_kuna_doc`], a document without that record (for example the
-/// run-level error a `kuna serve` batch gets when one address is not a function)
-/// yields `None`, so the caller can ask for that function alone.
 pub fn find_record(root: &Json, entry_va: u64) -> Option<&Json> {
     root.get("functions")?
         .as_array()?
@@ -405,8 +303,6 @@ fn select_record(root: &Json, entry_va: u64) -> Result<&Json, TypedError> {
     }
 }
 
-/// Translate one function record (`functions[i]`): its tokens followed by one
-/// `Diag` line per diagnostic.
 pub fn translate_record(
     rec: &Json,
     entry_va: u64,
@@ -417,8 +313,6 @@ pub fn translate_record(
     Ok(tokens)
 }
 
-/// Append diagnostics to a token stream, one `Diag` per line, as
-/// [`translate_record`] renders them.
 pub fn append_diags(tokens: &mut Vec<Token>, diags: &[DiagCode]) {
     if diags.is_empty() {
         return;
@@ -432,9 +326,6 @@ pub fn append_diags(tokens: &mut Vec<Token>, diags: &[DiagCode]) {
     }
 }
 
-/// Translate one function record into its tokens and its diagnostics.
-///
-/// Both go through the same closed redacting lexer; no engine text survives.
 pub fn translate_record_parts(
     rec: &Json,
     entry_va: u64,
@@ -458,15 +349,11 @@ pub fn translate_record_parts(
             None => return Err(engine_error(rec.get("error"))),
         }
     };
-    // Both forms are C: drop unused declarations, identities, and stacked casts, and rewrite
-    // proven integer idioms.
     simplify::simplify_tokens(&mut tokens);
 
     Ok((tokens, record_diags(rec)))
 }
 
-/// Declare `variables` rows as locals: parameters first in ABI order, then
-/// the rest in document order.
 fn declare_variables(scope: &mut Scope<'_>, vars: Option<&Json>) {
     let Some(vars) = vars.and_then(Json::as_array) else {
         return;
@@ -491,7 +378,6 @@ fn declare_variables(scope: &mut Scope<'_>, vars: Option<&Json>) {
     }
 }
 
-/// Map a `kuna` warning kind to a closed diagnostic code. Unknown kinds are dropped.
 pub fn diag_for_kind(kind: &str) -> Option<DiagCode> {
     Some(match kind {
         "bad-instruction" | "instruction-limit" | "out-of-bounds" | "unmapped-flow"
@@ -531,22 +417,10 @@ fn record_diags(rec: &Json) -> Vec<DiagCode> {
     out
 }
 
-// ===========================================================================
-// Redacting C-pseudocode lexer
-// ===========================================================================
-
-/// Tokenize C-like pseudocode into closed tokens only.
-///
-/// Comments are dropped. Keywords, operators, punctuation, layout, and numbers
-/// map to their enums. String literals become `StrRef` handles. Identifiers
-/// become locals, labels, function or data references, allowlisted safe tokens,
-/// or `SymRef` handles. Any other byte is dropped.
 pub fn translate_c_pseudocode_redacted(code: &str, scope: &mut Scope<'_>) -> Vec<Token> {
     Lexer::new(code, scope, Mode::Code).run()
 }
 
-/// Lex a one-line fragment (a type spelling or expression) without layout
-/// other than spaces.
 fn lex_inline(text: &str, scope: &mut Scope<'_>, mode: Mode) -> Vec<Token> {
     let mut toks = Lexer::new(text.trim(), scope, mode).run();
     toks.retain(|t| !matches!(t, Token::Layout(l) if *l != Layout::Space));
@@ -555,9 +429,7 @@ fn lex_inline(text: &str, scope: &mut Scope<'_>, mode: Mode) -> Vec<Token> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// Function bodies: unknown engine-style names may become locals and labels.
     Code,
-    /// Type spellings: every unknown name becomes a handle.
     Type,
 }
 
@@ -669,16 +541,12 @@ fn keyword_of(name: &str) -> Option<Keyword> {
         .find(|k| k.as_str() == name)
 }
 
-/// One word of an engine type name's C spelling: a closed keyword, or a host-table safe token
-/// for a type the keyword set cannot spell (`__int128`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TyPart {
     Kw(Keyword),
     Safe(&'static str),
 }
 
-/// Engine type names that are not C keywords, spelled with closed keywords and, for the 128-bit
-/// integers, the GNU C `__int128` safe token (`unsigned __int128` for the unsigned forms).
 fn type_alias(name: &str) -> Option<&'static [TyPart]> {
     use Keyword::*;
     use TyPart::{Kw, Safe};
@@ -725,9 +593,6 @@ enum AddrKind {
     Str,
 }
 
-/// Recognize engine-generated names that embed an address, such as
-/// `sub_401000`, `FUN_00401000`, `DAT_00404010`, `s_text_00402000`, or
-/// `code_r0x00401000`. Only the address is kept.
 fn engine_addr_name(name: &str) -> Option<(AddrKind, u64)> {
     if let Some(rest) = name.strip_prefix("code_r0x") {
         return parse_hex(rest).map(|v| (AddrKind::Fn, v));
@@ -755,7 +620,6 @@ fn all_hex(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Names the decompiler invents for locals and parameters.
 fn is_engine_local(name: &str) -> bool {
     let b = name.as_bytes();
     if b.len() >= 2 && (b[0] == b'v' || b[0] == b'a') && all_digits(&name[1..]) {
@@ -782,7 +646,6 @@ fn is_engine_local(name: &str) -> bool {
             return !r.is_empty() && r.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
         }
     }
-    // uVar1, pcVar12, auStack_28, uStack_10
     let lower = b.iter().take_while(|c| c.is_ascii_lowercase()).count();
     if (1..=4).contains(&lower) {
         let rest = &name[lower..];
@@ -822,8 +685,6 @@ impl<'s, 'c, 'a> Lexer<'s, 'c, 'a> {
         self.b[self.i..].starts_with(s.as_bytes())
     }
 
-    /// Start a content token: apply the line's indentation once, then any
-    /// pending inter-token space.
     fn begin_content(&mut self) {
         if !self.line_has_content {
             self.line_has_content = true;
@@ -935,7 +796,6 @@ impl<'s, 'c, 'a> Lexer<'s, 'c, 'a> {
                 self.i += 2;
                 let prev = match t {
                     Token::Operator(Operator::Arrow) => Prev::Member,
-                    // Postfix ++/-- keeps an operand an operand.
                     Token::Operator(Operator::Inc | Operator::Dec)
                         if self.prev == Prev::Operand =>
                     {
@@ -956,7 +816,6 @@ impl<'s, 'c, 'a> Lexer<'s, 'c, 'a> {
             b'&' => Token::Operator(Operator::BitAnd),
             _ => match op1(c) {
                 Some(t) => t,
-                // Bytes outside the closed alphabet are dropped.
                 None => return,
             },
         };
@@ -1038,8 +897,6 @@ impl<'s, 'c, 'a> Lexer<'s, 'c, 'a> {
         }
 
         if let Some(parts) = type_alias(name) {
-            // A source sign keyword already qualifies the alias (`unsigned uint128_t`): keep it
-            // and drop the alias's own, so the output never reads `unsigned unsigned`.
             let signed_already = matches!(
                 self.out
                     .iter()
@@ -1121,8 +978,6 @@ impl<'s, 'c, 'a> Lexer<'s, 'c, 'a> {
         self.put(t, Prev::Operand);
     }
 
-    /// Read one escape sequence after the backslash. Returns a code point, or a
-    /// raw byte for `\x` and octal escapes in narrow literals.
     fn escape(&mut self) -> Esc {
         let Some(c) = self.peek(0) else {
             return Esc::Byte(b'\\');
@@ -1173,7 +1028,6 @@ impl<'s, 'c, 'a> Lexer<'s, 'c, 'a> {
                 Esc::Char(char::from_u32(v).unwrap_or('\u{fffd}'))
             }
             _ => {
-                // Unknown escape: the escaped character itself (may be multibyte).
                 self.i -= 1;
                 let ch = self.src[self.i..].chars().next().unwrap_or('\u{fffd}');
                 self.i += ch.len_utf8();
@@ -1182,8 +1036,6 @@ impl<'s, 'c, 'a> Lexer<'s, 'c, 'a> {
         }
     }
 
-    /// Decode a quoted literal into code units. Stops at the closing quote,
-    /// at end of line, or at end of input.
     fn literal_units(&mut self, quote: u8) -> Vec<Unit> {
         self.i += 1;
         let mut units = Vec::new();
@@ -1253,7 +1105,6 @@ enum Esc {
 
 #[derive(Clone, Copy)]
 enum Unit {
-    /// A numeric escape: a byte in narrow literals, a code unit in wide ones.
     Raw(u32),
     Char(char),
 }
@@ -1267,7 +1118,6 @@ impl Unit {
     }
 }
 
-/// Raw bytes of a literal as the target would store them (without the NUL).
 fn encode_units(units: &[Unit], wide: Wide) -> Vec<u8> {
     let mut out = Vec::new();
     for u in units {
@@ -1290,8 +1140,6 @@ fn encode_units(units: &[Unit], wide: Wide) -> Vec<u8> {
     out
 }
 
-/// Parse a C integer literal with optional `u`/`l` suffixes. Floating-point
-/// and malformed literals return `None`.
 fn parse_c_number(text: &str) -> Option<Token> {
     let lower = text.to_ascii_lowercase();
     let (radix, digits_start, base) = if lower.starts_with("0x") {
@@ -1327,10 +1175,6 @@ fn parse_c_number(text: &str) -> Option<Token> {
         radix,
     })
 }
-
-// ===========================================================================
-// Structured AST form
-// ===========================================================================
 
 struct AstEmitter<'c, 'a> {
     scope: &'c mut Scope<'a>,
@@ -1674,7 +1518,6 @@ impl<'c, 'a> AstEmitter<'c, 'a> {
         }
     }
 
-    /// Emit `e`, wrapped in parentheses when it is a compound expression.
     fn operand(&mut self, e: Option<&Json>) {
         let Some(e) = e else {
             return self.unknown();
@@ -2115,7 +1958,6 @@ mod tests {
         assert_eq!(toks[1], p(Punct::Colon));
         let goto_pos = toks.iter().position(|t| *t == k(Keyword::Goto)).unwrap();
         assert_eq!(toks[goto_pos + 2], Token::Label(0));
-        // `x ? y : z` stays an expression: no labels for y or z.
         assert_eq!(
             toks.iter().filter(|t| matches!(t, Token::Label(_))).count(),
             2
@@ -2130,7 +1972,6 @@ mod tests {
         assert!(toks.contains(&Token::DataRef(0x404010)));
         assert!(toks.contains(&Token::DataRef(0x402000)));
         assert!(toks.contains(&Token::DataRef(0x405000)));
-        // FUN_00401000 is the function itself.
         assert!(toks.contains(&Token::FnRef(0x401000)));
     }
 
@@ -2208,7 +2049,6 @@ mod tests {
         for t in &toks {
             assert!(t.validate().is_ok());
         }
-        // The non-ASCII identifier is one handle.
         let h = Handle::from_raw_bytes(
             HandleKind::Sym,
             HandleLoc::FileOff(0),
@@ -2273,14 +2113,11 @@ mod tests {
     fn facts_index_resolves_stubs_and_defined_symbols() {
         let facts = sample_facts();
         let idx = HandleIndex::from_facts(&facts);
-        // A call to the import's PLT / `__stubs` entry is the import.
         assert_eq!(idx.fn_token(0x401f00), Token::SymRef(facts.imps[0].handle));
-        // A defined symbol the engine prints by name is the `sym` row handle.
         assert_eq!(
             idx.sym_token("local_helper", None),
             Token::SymRef(facts.syms[0].handle)
         );
-        // An allowlisted name still wins, and an unknown name stays `fo:0x0`.
         assert_eq!(idx.sym_token("puts", None), safe("puts"));
         assert_eq!(
             idx.sym_token("other", None),
@@ -2309,7 +2146,6 @@ mod tests {
             vec![DiagCode::UnresolvedJumpTable, DiagCode::TailCallDetected]
         );
         assert!(!toks.iter().any(|t| matches!(t, Token::Diag(_))));
-        // The single-function form appends the same diagnostics as lines.
         let mut joined = toks.clone();
         append_diags(&mut joined, &diags);
         assert_eq!(translate_kuna_doc(&doc, 0x10, &idx).unwrap(), joined);
@@ -2343,7 +2179,6 @@ mod tests {
         let toks = translate_kuna_json(doc, 0x401000, &idx).unwrap();
         assert_eq!(toks[0], k(Keyword::Int));
         assert_eq!(toks[2], Token::FnRef(0x401000));
-        // pw is the first parameter: slot 0. v1 is slot 1.
         assert_eq!(
             &toks[4..8],
             &[k(Keyword::Char), SP, o(Operator::Deref), Token::Local(0)]
@@ -2433,7 +2268,6 @@ mod tests {
             assert!(t.validate().is_ok());
         }
         assert_eq!(&toks[..3], &[k(Keyword::Int), SP, Token::FnRef(0x401000)]);
-        // buf=0, n=1, i=2
         assert!(toks.contains(&Token::Local(2)));
         assert_eq!(toks.iter().filter(|t| **t == Token::Label(0)).count(), 2);
         assert!(toks.contains(&safe("puts")));
@@ -2466,7 +2300,6 @@ mod tests {
         }
     }
 
-    /// The type and intrinsic words of a token stream, spelled: keywords and safe tokens.
     fn words(toks: &[Token]) -> Vec<&'static str> {
         toks.iter()
             .filter_map(|t| match *t {
@@ -2510,7 +2343,6 @@ mod tests {
             let code = lex(&format!("{ty} *v1;"));
             assert_eq!(words(&code), *expect, "code: {ty}");
             assert_no_double_sign(&code);
-            // A pointer declarator after a type word is a `*`, never a multiplication.
             assert!(code.contains(&o(Operator::Deref)), "code: {ty}: {code:?}");
 
             let idx = HandleIndex::new();
@@ -2524,7 +2356,6 @@ mod tests {
 
     #[test]
     fn int128_casts_and_ghidra_intrinsics_lex_as_safe_tokens() {
-        // The shapes `mirror-simd-mix` decompiles to: 128-bit loads split with SUB16x.
         let toks = lex(concat!(
             "v2 = *(unsigned __int128 *)v1;\n",
             "v3 = SUB164(*(unsigned __int128 *)v1, 4);\n",
@@ -2547,7 +2378,6 @@ mod tests {
             assert!(toks.contains(&safe(name)), "{name} is not a safe token");
         }
         assert_eq!(w.iter().filter(|&&x| x == "__int128").count(), 3, "{w:?}");
-        // `v2 = *(unsigned __int128 *)v1`: a dereference of a pointer cast, both `*` unary.
         let first_local = toks
             .iter()
             .position(|t| matches!(t, Token::Local(_)))

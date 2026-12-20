@@ -133,7 +133,6 @@ def run_kuna_decbench(bin_path, va, fmt):
                 err = d.get("error")
         except Exception as e:
             err = f"json_error: {e}"
-    # If ELF32-ARM and failed on even address, retry with --isa thumb
     if not code and fmt == "ELF32-ARM":
         r2 = run_timed([
             KUNA_BIN, "decompile", bin_path, "--isa", "thumb", va,
@@ -256,7 +255,6 @@ def main():
                 flush=True,
             )
 
-    # Aggregate summary
     summary = {}
     for subset_name, pred in [
         ("all_25", lambda r: True),

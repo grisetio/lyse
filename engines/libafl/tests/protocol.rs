@@ -1,6 +1,3 @@
-//! Closed protocol tests for `w-libafl`: in-process service over framed byte
-//! streams, and the built binary without the `libafl-fuzz` feature.
-
 mod common;
 
 use std::io::Cursor;
@@ -43,7 +40,6 @@ fn campaign_streams_findings_progress_then_done() {
     assert_eq!(f.input, InputId::of(b"hello!"));
     assert_eq!(f.minimized, InputId::of(b"!"));
     assert_eq!(f.tier, SubmittableClaimTier::Evidenced);
-    // Both inputs are in the store under their content addresses.
     assert_eq!(store.get(&f.input, 64).as_deref(), Some(&b"hello!"[..]));
     assert_eq!(store.get(&f.minimized, 64).as_deref(), Some(&b"!"[..]));
 

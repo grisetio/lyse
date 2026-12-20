@@ -1,9 +1,3 @@
-//! End-to-end tests of the `lyse-jail` binary.
-//!
-//! The portable tests run everywhere. The Linux tests run the real
-//! self-tests and the launcher; they print the self-test output so a CI log
-//! shows every probe.
-
 use std::process::Command;
 
 fn jail() -> Command {
@@ -111,7 +105,6 @@ mod linux {
             .output()
             .unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
-        // A static /bin/sh (busybox) is accepted; a dynamic one is refused.
         if err.contains("dynamically linked") {
             assert_eq!(out.status.code(), Some(126));
         }

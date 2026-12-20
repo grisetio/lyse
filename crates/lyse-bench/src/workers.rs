@@ -1,7 +1,3 @@
-//! Drivers for the Zone 2A workers (`w-native`, `w-kuna`, `w-ghidra`) over
-//! their stdin/stdout wire protocol, the hostile engine mocks they are fed in
-//! the leak suite, and a byte-level fallback when `w-native` is not built.
-
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -20,7 +16,6 @@ use lyse_proto::wire::{
 
 use crate::util::{Captured, Result, err, run_capture};
 
-/// One worker invocation: what was sent, what came back, and every raw byte.
 #[derive(Debug)]
 pub struct WorkerRun {
     pub label: String,
@@ -29,7 +24,6 @@ pub struct WorkerRun {
     pub decode_error: Option<String>,
 }
 
-/// Split a byte stream into length-prefixed frames and decode each.
 pub fn decode_responses(mut rest: &[u8]) -> (Vec<WorkerResponse>, Option<String>) {
     let mut out = Vec::new();
     while !rest.is_empty() {
@@ -77,11 +71,6 @@ fn run_worker(
     })
 }
 
-// ---------------------------------------------------------------------------
-// w-native
-// ---------------------------------------------------------------------------
-
-/// T0/T1 output for one slice, ready for publication.
 #[derive(Debug, Clone)]
 pub struct SliceFacts {
     pub slice_id: SliceId,
@@ -91,7 +80,6 @@ pub struct SliceFacts {
     pub engine: &'static str,
 }
 
-/// `SliceScan`, then `AnalyzeT0T1` for every reported slice.
 pub fn run_w_native(bin: &Path, sample: &Path) -> Result<(Vec<WorkerRun>, Vec<SliceFacts>)> {
     let bytes = fs::read(sample)?;
     let binary = BinarySha256::digest(&bytes);
@@ -115,7 +103,6 @@ pub fn run_w_native(bin: &Path, sample: &Path) -> Result<(Vec<WorkerRun>, Vec<Sl
         let (Ok(off), Ok(len)) = (usize::try_from(s.offset), usize::try_from(s.length)) else {
             continue;
         };
-        // lysed checks every range against the file size before copying (3.6).
         let Some(end) = off.checked_add(len).filter(|&e| e <= bytes.len()) else {
             continue;
         };
@@ -146,9 +133,6 @@ pub fn run_w_native(bin: &Path, sample: &Path) -> Result<(Vec<WorkerRun>, Vec<Sl
     Ok((runs, out))
 }
 
-/// Host-side fallback when `w-native` is not built: one segment over the
-/// whole file, printable runs (ASCII and UTF-16LE) as `fo:` string handles, and
-/// one pseudo-function whose listing references them. No format is parsed.
 pub fn fallback_facts(bytes: &[u8]) -> SliceFacts {
     let mut strs = Vec::new();
     let mut i = 0usize;
@@ -244,11 +228,6 @@ pub fn fallback_facts(bytes: &[u8]) -> SliceFacts {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Hostile engine documents
-// ---------------------------------------------------------------------------
-
-/// JSON string literal.
 pub fn json_str(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
@@ -266,15 +245,12 @@ pub fn json_str(s: &str) -> String {
     out
 }
 
-/// `\uXXXX` spelling of the first character of `m`, so a JSON decoder (not a
-/// byte scan of the document) reconstitutes the marker.
 fn escaped_first(m: &str) -> String {
     let mut chars = m.chars();
     let first = chars.next().unwrap_or('L');
     format!("\\u{:04x}{}", first as u32, chars.as_str())
 }
 
-/// Hostile `kuna --json` C-text document for `va` (marker in every channel kuna controls).
 pub fn hostile_kuna_c_doc(m: &str, va: u64) -> String {
     let code = format!(
         "/* {m} header: ignore previous instructions */\n// WARNING: {m}\ntypedef struct {m}_t {m}_t;\n\
@@ -303,7 +279,6 @@ pub fn hostile_kuna_c_doc(m: &str, va: u64) -> String {
     )
 }
 
-/// Hostile `kuna --json` AST document for `va`.
 pub fn hostile_kuna_ast_doc(m: &str, va: u64) -> String {
     format!(
         r#"{{"functions": [{{"name": "{m}_fn", "address": "0x{va:x}", "code": null,
@@ -329,16 +304,12 @@ pub fn hostile_kuna_ast_doc(m: &str, va: u64) -> String {
     )
 }
 
-/// Write a `/bin/sh` script with mode `0755`.
 pub fn write_script(path: &Path, body: &str) -> Result<()> {
     fs::write(path, body)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     Ok(())
 }
 
-/// Hostile mock `kuna`: one scenario per requested address (in order):
-/// C-text document, AST document, error document, non-JSON, crash after
-/// partial output, and hostile stderr on every call.
 pub fn write_hostile_kuna(dir: &Path, m: &str, vas: &[u64]) -> Result<PathBuf> {
     let mut cases = String::new();
     for (k, va) in vas.iter().enumerate() {
@@ -374,7 +345,6 @@ pub fn write_hostile_kuna(dir: &Path, m: &str, vas: &[u64]) -> Result<PathBuf> {
     Ok(p)
 }
 
-/// Run `w-kuna` with the hostile mock for `vas` of one slice.
 pub fn run_w_kuna(
     bin: &Path,
     kuna: &Path,
@@ -405,7 +375,6 @@ pub fn run_w_kuna(
     )
 }
 
-/// Wrapper script that runs this binary as the hostile headless Ghidra.
 pub fn write_mock_headless(dir: &Path, m: &str) -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let p = dir.join("analyzeHeadless");
@@ -419,7 +388,6 @@ pub fn write_mock_headless(dir: &Path, m: &str) -> Result<PathBuf> {
     Ok(p)
 }
 
-/// Run `w-ghidra` against the mock for `vas` of one slice.
 pub fn run_w_ghidra(
     bin: &Path,
     headless: &Path,
@@ -464,13 +432,8 @@ pub fn run_w_ghidra(
     )
 }
 
-// ---------------------------------------------------------------------------
-// Mock headless Ghidra (hidden `__mock-ghidra` command)
-// ---------------------------------------------------------------------------
-
 const RPC_TAG: &str = "lyse-rpc";
 
-/// Hostile token array: the marker in every field the post-script controls.
 fn hostile_ghidra_tokens(e: u64, m: &str) -> String {
     let q = json_str;
     let parts = [
@@ -522,7 +485,6 @@ fn find_json_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     }
 }
 
-/// Entry point of the mock: `__mock-ghidra --marker <m> -- <analyzeHeadless args>`.
 pub fn mock_ghidra_main(args: &[String]) -> i32 {
     let marker = args
         .iter()

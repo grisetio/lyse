@@ -1,6 +1,3 @@
-//! Shared fixtures: a scripted backend that feeds hostile IDA-shaped output,
-//! and leak scanning helpers (INV-RED-7).
-
 #![allow(dead_code)]
 
 use lyse_engine_ida::backend::{
@@ -10,14 +7,12 @@ use lyse_engine_ida::backend::{
 use lyse_proto::caps::TargetFormatIsa;
 use lyse_proto::wire::{SegKind, XrefKind};
 
-/// A unique marker planted in every target-controlled channel.
 pub const CANARY: &str = "LYSECANARY7f3a9c";
 
 pub fn utf16le(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 
-/// Panics if the canary appears in `bytes` as UTF-8 or UTF-16LE.
 pub fn assert_no_canary(channel: &str, bytes: &[u8]) {
     let needles = [CANARY.as_bytes().to_vec(), utf16le(CANARY)];
     for n in &needles {
@@ -26,7 +21,6 @@ pub fn assert_no_canary(channel: &str, bytes: &[u8]) {
             "canary leaked into {channel}"
         );
     }
-    // Also catch partial leaks of a distinctive fragment.
     assert!(
         !bytes.windows(10).any(|w| w == b"LYSECANARY"),
         "canary fragment leaked into {channel}"
@@ -38,7 +32,6 @@ pub const HELPER: u64 = 0x401200;
 pub const STR_VA: u64 = 0x402000;
 pub const IMPORT_VA: u64 = 0x405000;
 
-/// Database facts where every name and string carries the canary.
 pub fn hostile_facts() -> RawFacts {
     let c = CANARY;
     let mut f = RawFacts::empty(TargetFormatIsa::ElfX86_64);
@@ -115,9 +108,6 @@ pub fn hostile_facts() -> RawFacts {
     f
 }
 
-/// Hex-Rays-shaped pseudocode with the canary in every channel the
-/// decompiler can print: names, literals, comments, types, fields, labels,
-/// unknown helpers, preprocessor lines, and garbage bytes.
 pub fn hostile_pseudocode() -> String {
     let c = CANARY;
     format!(
@@ -140,7 +130,6 @@ pub fn hostile_pseudocode() -> String {
     )
 }
 
-/// Backend that replays [`hostile_facts`] and [`hostile_pseudocode`].
 pub struct HostileBackend {
     pub fail_decompile: Option<BackendError>,
     pub wrong_entry: bool,

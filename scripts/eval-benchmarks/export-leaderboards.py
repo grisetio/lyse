@@ -30,7 +30,7 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import EXTERNAL_DIR, sha256_file, write_json  # noqa: E402
+from _common import EXTERNAL_DIR, sha256_file, write_json
 
 
 def _load_attempts(path: Path) -> list[dict[str, Any]]:
@@ -51,7 +51,6 @@ def _extract_answer_from_transcript(run_dir: Path, rec: dict[str, Any]) -> str:
             p = run_dir / p
         if p.is_file():
             raw = gzip.decompress(p.read_bytes()).decode("utf-8", errors="replace") if p.suffix == ".gz" else p.read_text(encoding="utf-8", errors="replace")
-            # Try to find last result / assistant text in stream-json or codex jsonl
             last_text = ""
             for ln in raw.splitlines():
                 ln = ln.strip()
@@ -117,7 +116,6 @@ def _extract_c_code(text: str) -> str:
 
 def _select_best_by_task(rows: list[dict[str, Any]], arm: str | None) -> list[dict[str, Any]]:
     filtered = [r for r in rows if (arm is None or r.get("arm") == arm)]
-    # Keep deterministic order: (arm, task_id, seed)
     filtered.sort(key=lambda r: (str(r.get("arm", "")), str(r.get("task_id", "")), int(r.get("seed", 0))))
     return filtered
 
@@ -208,7 +206,6 @@ def export_decbench(
     res_dir = pkg_dir / "results"
     res_dir.mkdir(parents=True, exist_ok=True)
 
-    # Load evalkit functions.json mapping if sample-set zip is available
     kit_zip = EXTERNAL_DIR / "decbench-evalkit-sample-set.zip"
     functions_meta: dict[str, Any] = {}
     if kit_zip.is_file():
@@ -227,7 +224,6 @@ def export_decbench(
         code = _extract_c_code(ans_text)
         c_filename = f"{arm}_{tid}_seed{seed}.c"
         (res_dir / c_filename).write_text(code, encoding="utf-8")
-        # Official DecBench evalkit results.json schema (kit_package.py / ingest.py)
         results_map[c_filename] = {
             "binary": tid,
             "functions": [
@@ -298,7 +294,6 @@ def export_binaryaudit(
 
         ans_text = _extract_answer_from_transcript(run_dir, r)
         cand = _extract_json_block(ans_text)
-        # Emit Harbor-compatible backdoor-detected.txt + reward.txt + result.json
         if cand and isinstance(cand.get("vulnerable"), bool):
             line1 = "YES" if cand["vulnerable"] else "NO"
             va = cand.get("va") or cand.get("address") or ""
@@ -380,7 +375,6 @@ def main() -> int:
         return 1
 
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    # Verify attempts.jsonl SHA-256 matches receipt if present
     actual_sha = sha256_file(attempts_path)
     expected_sha = receipt.get("attempts_jsonl_sha256")
     if expected_sha and actual_sha.lower() != expected_sha.lower():

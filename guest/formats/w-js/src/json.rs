@@ -1,17 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Bounded, span-preserving JSON reader (RFC 8259) for ASAR headers and source maps.
-//!
-//! The reader never copies target text into its tree: strings and numbers are
-//! byte spans into the input, so callers can hash the exact source bytes into a
-//! canonical handle (§6.3). Depth and node counts are capped.
-
-/// Maximum nesting depth of arrays and objects.
 pub const MAX_DEPTH: usize = 128;
-/// Maximum number of values in one document.
 pub const MAX_NODES: usize = 2_000_000;
 
-/// Closed parse error codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonError {
     UnexpectedEof,
@@ -37,7 +28,6 @@ impl JsonError {
     }
 }
 
-/// A byte span `[start, end)` into the parsed document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     pub start: usize,
@@ -50,21 +40,17 @@ impl Span {
     }
 }
 
-/// A JSON value whose strings and numbers are spans into the source.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
     Bool(bool),
-    /// Raw number text.
     Num(Span),
-    /// Raw string contents between the quotes, escapes not decoded.
     Str(Span),
     Arr(Vec<Value>),
     Obj(Vec<(Span, Value)>),
 }
 
 impl Value {
-    /// First member of an object whose decoded key equals `key`.
     pub fn get(&self, src: &[u8], key: &[u8]) -> Option<&Value> {
         match self {
             Self::Obj(members) => members
@@ -103,8 +89,6 @@ impl Value {
         }
     }
 
-    /// Non-negative integer value of a number, or of a string holding only digits
-    /// (ASAR stores offsets as decimal strings).
     pub fn as_u64(&self, src: &[u8]) -> Option<u64> {
         let span = match self {
             Self::Num(s) | Self::Str(s) => *s,
@@ -114,7 +98,6 @@ impl Value {
     }
 }
 
-/// Parse a plain decimal integer (no sign, no fraction, no exponent).
 pub fn parse_u64(b: &[u8]) -> Option<u64> {
     if b.is_empty() || b.len() > 20 {
         return None;
@@ -129,8 +112,6 @@ pub fn parse_u64(b: &[u8]) -> Option<u64> {
     Some(v)
 }
 
-/// Compare a raw key span with a literal key. Keys containing escapes are
-/// decoded first, so `"fi\u006ces"` still matches `files`.
 pub fn key_eq(src: &[u8], span: Span, key: &[u8]) -> bool {
     let raw = span.bytes(src);
     if !raw.contains(&b'\\') {
@@ -139,8 +120,6 @@ pub fn key_eq(src: &[u8], span: Span, key: &[u8]) -> bool {
     decode_string(raw).is_some_and(|d| d == key)
 }
 
-/// Decode the escapes of a raw string span into UTF-8 bytes. Lone surrogates
-/// are replaced with U+FFFD.
 pub fn decode_string(raw: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
@@ -203,7 +182,6 @@ fn hex4(b: &[u8]) -> Option<u32> {
     Some(v)
 }
 
-/// Parse one complete JSON document.
 pub fn parse(src: &[u8]) -> Result<Value, JsonError> {
     let mut p = Parser {
         src,

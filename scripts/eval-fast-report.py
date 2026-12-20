@@ -31,7 +31,6 @@ VERBS = ("dossier", "view", "query", "mem", "calc", "claim")
 LYSE_VERBS = {"open", "status", "view", "q", "query", "diff", "mem", "claim", "check", "run", "dossier", "calc"}
 TRAJ_LEN = 6
 ERR_RE = re.compile(r"^(?:Exit code \d+\n)?(E_[A-Z_]+)\b", re.M)
-# Closed driver error labels from known drivers, safe to show for private driver_crash rows.
 DRIVER_CODE_RE = re.compile(r"\[((?:claude-code|codex):[a-z][a-z0-9_]*)\]")
 
 
@@ -59,9 +58,6 @@ def is_private(row: dict) -> bool:
     return row.get("split") == "private"
 
 
-# ---------------------------------------------------------------------------
-# Transcript profile
-# ---------------------------------------------------------------------------
 
 
 def lyse_verbs_in_shell(cmd: str) -> list[str]:
@@ -158,9 +154,6 @@ def profile_transcript(path: Path) -> dict | None:
             "traj": " > ".join(traj) + (f" (+{more})" if more > 0 else "")}
 
 
-# ---------------------------------------------------------------------------
-# Rendering
-# ---------------------------------------------------------------------------
 
 
 class Labeler:

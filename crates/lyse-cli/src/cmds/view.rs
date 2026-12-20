@@ -1,11 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse view <target>... [--c] [--asm] [--wait|--no-wait] [--timeout <s>] [--verify]
-//! [--max-bytes <n>] [--lines S[:E]] [--ctx|--no-ctx] [--deref-strings] [--deref-syms]
-//! [--rodata] [--depth N] [--outline] [--t3]`,
-//! the target-less `lyse view --match <s>|--all` function selections, and the zero-leak
-//! `idx/` search modes (§3.1, §3.2, §3.5, §4.4, §6.5, §7.1, INV-OUT-1, INV-RED-1..7).
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -44,34 +38,24 @@ use crate::output::{
     Budget, LineRange, write_fn_file_bounded, write_groups_bounded, write_idx_file_bounded,
 };
 
-/// Hard safety cap when reading raw handle bytes from a sample or blob before hashing/framing.
 const MAX_HANDLE_READ_BYTES: u64 = 1024 * 1024;
 
-/// Maximum distinct VA targets in one `lyse view` batch.
 const MAX_VIEW_TARGETS: usize = 64;
 
-/// Fewest code lines a function view keeps when trailers compete for the cap.
 const MIN_CODE_LINES: usize = 12;
 
-/// Fewest lines each function of a batch page gets; more functions go to a `next:` call.
 const MIN_BATCH_FN_LINES: usize = 20;
 
-/// VAs listed in the `next:` command of a truncated batch, and the bytes reserved for it.
 const BATCH_NEXT_VAS: usize = 16;
 const BATCH_NOTE_BYTES: usize = 384;
 
-/// Deepest `--depth` call-graph slice.
 const MAX_SLICE_DEPTH: u8 = 3;
 
-/// Output reserved for `--rodata` tables when one view shows several functions, taken
-/// before the function bodies split the rest: a 1 KiB `u32` table (34 lines) plus a
-/// 256-byte S-box preview line still print instead of being crowded out by callees.
 const RODATA_RESERVE: Budget = Budget {
     lines: 50,
     bytes: 8 * 1024,
 };
 
-/// Most functions one `--t3` view may escalate (T3 is expensive).
 const MAX_T3_TARGETS: usize = 8;
 
 const USAGE: &str = "\
@@ -89,7 +73,6 @@ usage: lyse view <target>... [flags]
   idx/functions.tsv: [--match <substr>] [--deref-syms] [--app-only] [--sort centrality|size|va] [--lines S[:E]]
   handles: [--max-bytes <n>]";
 
-/// Parsed `lyse view` flags.
 #[derive(Debug, Clone)]
 struct ViewOpts {
     want_c: bool,
@@ -152,7 +135,6 @@ fn classify_target(s: &str) -> Result<Target, CliError> {
     )))
 }
 
-/// Flag summary printed after a parse error (one line).
 const FLAGS_HINT: &str = "<0xVA>... [--c] [--asm] [--depth 0..3] [--rodata] [--deref-syms] [--deref-strings] [--outline] [--t3] [--lines S:E] [--no-ctx] [--no-wait] [--timeout <s>] | --match <s> | --all | idx/NAME | str@/sym@/claim@/att@";
 
 pub fn execute(
@@ -391,10 +373,6 @@ fn reject_flags(_opts: &ViewOpts, flags: &[(&str, bool)], what: &str) -> Result<
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Function views (single or batched), with miss dispatch and context trailers.
-// ---------------------------------------------------------------------------
-
 fn kind_flag(kind: FnRenderKind) -> &'static str {
     match kind {
         FnRenderKind::C => "--c",
@@ -402,7 +380,6 @@ fn kind_flag(kind: FnRenderKind) -> &'static str {
     }
 }
 
-/// INV-GEN-2 minimum generation a published `fn/` file of `kind` must carry for `row`.
 pub(crate) fn need_gen(row: &FnRow, kind: FnRenderKind) -> u64 {
     match kind {
         FnRenderKind::C => row.c_need_gen,
@@ -410,18 +387,14 @@ pub(crate) fn need_gen(row: &FnRow, kind: FnRenderKind) -> u64 {
     }
 }
 
-/// What happened to one `(va, kind)` unit that missed the published `fn/` files.
 enum MissState {
     Queued(JobId),
     Failed(JobId, Option<TypedError>),
     NotRendered(JobId),
 }
 
-/// `view --match` found nothing for a pattern that looks like an immediate or byte
-/// string. Never echoes the pattern.
 const ZERO_MATCH_HEX_HINT: &str = "# 0 functions matched (note: --match searches function names; to search immediates or bytes use: lyse query consts <0xIMM|hex>)";
 
-/// `true` for `0x`/`0X` and at least 4 hex digits, or at least 6 bare hex digits.
 fn looks_like_hex_needle(pat: &str) -> bool {
     let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
     match pat.strip_prefix("0x").or_else(|| pat.strip_prefix("0X")) {
@@ -430,8 +403,6 @@ fn looks_like_hex_needle(pat: &str) -> bool {
     }
 }
 
-/// `lyse view --match <s>` / `lyse view --all`: pick the functions, then render them
-/// like a VA batch. `--match` always discloses the verified symbol of each match.
 fn view_selected_functions(env: &LyseEnv, opts: &ViewOpts) -> Result<ExitCode, CliError> {
     let snap = WorkspaceSnapshot::open(env)?;
     let mut opts = opts.clone();
@@ -470,12 +441,6 @@ fn view_selected_functions(env: &LyseEnv, opts: &ViewOpts) -> Result<ExitCode, C
     view_function_set(env, &vas, &opts, notes)
 }
 
-/// Functions whose safe name or verified symbol text contains `needle`
-/// (case-insensitive), application functions first, capped at `MAX_VIEW_TARGETS`.
-///
-/// Returns the selected VAs and the total number of matches. Symbol bytes are read with
-/// `pread` and must match their handle's SHA-256 prefix (INV-RED-6); a mismatch is an
-/// integrity failure.
 fn match_functions(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -537,7 +502,6 @@ fn match_functions(
     Ok((vas, total))
 }
 
-/// Expand `seeds` with `--depth` (application callees, BFS) and render the set.
 fn view_function_set(
     env: &LyseEnv,
     seeds: &[u64],
@@ -586,8 +550,6 @@ fn view_functions(
         })?);
     }
 
-    // `--t3` wants a T3 (`w-ghidra`) C render. A fresh render from another engine is kept
-    // as a fallback to show while the T3 job runs or when it yields nothing.
     let deep = |kind: FnRenderKind| opts.t3 && kind == FnRenderKind::C;
     let is_deep_render = |content: &str| file_engine(content) == Some(RenderEngine::Ghidra);
     let mut files: HashMap<(u64, FnRenderKind), (PathBuf, String)> = HashMap::new();
@@ -610,10 +572,8 @@ fn view_functions(
 
     let single_unit = vas.len() * kinds.len() == 1;
     let mut miss_state: HashMap<(u64, FnRenderKind), MissState> = HashMap::new();
-    // First job still running when the implicit wait bound expired, and that bound.
     let mut still_running: Option<(JobId, u32)> = None;
     if !misses.is_empty() {
-        // Dispatch every miss before waiting on any: `lysed` coalesces and runs them concurrently.
         let sock = env.daemon_sock();
         let implicit = if opts.t3 {
             VIEW_T3_DEFAULT_WAIT_SECS
@@ -653,7 +613,6 @@ fn view_functions(
             let mut outcome: HashMap<JobId, (JobState, Option<TypedError>)> = HashMap::new();
             for &job_id in &jobs {
                 if still_running.is_some() {
-                    // The implicit bound passed: pick up jobs that already ended, without waiting.
                     if let Ok(Some(t)) = job_status_once(&sock, job_id) {
                         outcome.insert(job_id, (t.state, t.error));
                     }
@@ -667,7 +626,6 @@ fn view_functions(
                     Ok(terminal) => {
                         outcome.insert(job_id, (terminal.state, terminal.error));
                     }
-                    // Only the implicit bound degrades to a miss; `--wait` keeps E_TIMEOUT.
                     Err(e) if e.code == ExitCode::Timeout && opts.wait == WaitMode::Default => {
                         still_running = Some((job_id, t_secs));
                     }
@@ -686,7 +644,6 @@ fn view_functions(
                 });
             }
 
-            // Reopen the snapshot to read newly published files and fresh need_gen values.
             snap = WorkspaceSnapshot::open(env)?;
             for &(va, kind) in &misses {
                 let Some(MissState::Queued(job_id)) = miss_state.remove(&(va, kind)) else {
@@ -737,7 +694,6 @@ fn view_functions(
         }
     }
 
-    // `--t3` units without a T3 render show the freshest other render, labeled.
     let mut unit_notes: HashMap<(u64, FnRenderKind), String> = HashMap::new();
     for (key, hit) in fallback {
         if files.contains_key(&key) {
@@ -763,7 +719,6 @@ fn view_functions(
         files.insert(key, hit);
     }
 
-    // Render every VA under one shared INV-OUT-1 budget, split fairly between targets.
     let mut buf: Vec<u8> = Vec::with_capacity(8 * 1024);
     let mut remaining = Budget::FULL;
     let mut integrity_failed = false;
@@ -776,9 +731,6 @@ fn view_functions(
             remaining = remaining.saturating_sub(Budget::of_lines(std::slice::from_ref(note)));
         }
     }
-    // Several functions with `--rodata`: render the tables first, within their own
-    // reserve, so `--depth` callee bodies cannot starve them. Each table prints once,
-    // after the first function that references it.
     let mut reserved_rodata: RodataGroups = HashMap::new();
     if opts.rodata && rows.len() > 1 {
         let (groups, cost) = reserve_rodata(env, &snap, &rows, RODATA_RESERVE)?;
@@ -788,15 +740,11 @@ fn view_functions(
     let mut inline_rodata: Option<rodata::InlineRodataResolver> = None;
     for (gi, row) in rows.iter().enumerate() {
         let left = rows.len() - gi;
-        // Reserve 1 line when more functions follow so a batch continuation note fits inside INV-OUT-1.
         let reserve = usize::from(left > 1);
         let usable = Budget {
             lines: remaining.lines.saturating_sub(reserve),
             bytes: remaining.bytes.saturating_sub(reserve * BATCH_NOTE_BYTES),
         };
-        // Split the budget over at most as many functions as can each get
-        // `MIN_BATCH_FN_LINES`; the rest go to a follow-up call instead of a few useless
-        // lines each. Lines a small function leaves unused flow to the next one.
         let fit = (usable.lines / MIN_BATCH_FN_LINES).max(1);
         let share = usable.share(left.min(fit));
         if remaining.lines <= reserve
@@ -831,7 +779,6 @@ fn view_functions(
                 flags.join(" ")
             );
             let short = format!("# batch truncated: {left} more omitted");
-            // Tables of omitted functions were already budgeted: print them anyway.
             for r in &rows[gi..] {
                 for line in reserved_rodata
                     .remove(&r.entry_va)
@@ -857,8 +804,6 @@ fn view_functions(
             }
             break;
         }
-        // Keep every trailer unit atomic so framed untrusted blocks (`--deref-strings`,
-        // `--deref-syms`) are never split mid-frame (INV-RED-6).
         let mut trailer: Vec<Vec<String>> = Vec::new();
         if (opts.ctx || opts.deref_strings || opts.deref_syms || opts.rodata || opts.outline)
             && let Some(mut ctx) = snap.load_fn_context(row.entry_va)?
@@ -867,8 +812,6 @@ fn view_functions(
             if ctx.sym.is_some() {
                 saw_sym_handle = true;
             }
-            // Explicit disclosures share half of this function's budget. The symbol group
-            // comes first: for `--match` it is the reason the function was selected.
             let mut disclose = share.share(2);
             if opts.deref_syms
                 && let Some((group, bad)) = deref_fn_sym(env, &snap, &ctx, opts.max_bytes)
@@ -887,7 +830,6 @@ fn view_functions(
             }
             if opts.ctx || opts.outline {
                 trailer.extend(ctx_lines(&ctx).into_iter().map(|l| vec![l]));
-                // Indexed stack-bounds fact (`fn_bounds`), one closed-label line.
                 if let Some(line) = snap
                     .load_fn_bounds(row.entry_va)
                     .as_ref()
@@ -896,9 +838,6 @@ fn view_functions(
                     trailer.push(vec![line]);
                 }
             }
-            // Without `--rodata`, one `// bind:` line names the `--data` flags for the
-            // referenced tables (no bytes), so `calc`/`claim` need no extra lookup. Tables
-            // the render names as `dat_<hex>` but `xref` missed are bound too.
             if opts.ctx && !opts.rodata && !opts.outline {
                 let rendered_vas: Vec<u64> = kinds
                     .iter()
@@ -939,8 +878,6 @@ fn view_functions(
                 .map(|l| vec![l.to_string()]),
         );
 
-        // Enforce INV-OUT-1 strictly across code + atomic trailer groups together. Keep
-        // room for `MIN_CODE_LINES` of code, or for all of it when the function is shorter.
         let code_need: usize = kinds
             .iter()
             .map(|&k| {
@@ -1077,7 +1014,6 @@ fn view_functions(
         used.lines += t_used.lines;
         used.bytes += t_used.bytes;
         remaining = remaining.saturating_sub(used);
-        // Reserved `--rodata` tables follow their function; their cost was taken up front.
         for line in reserved_rodata
             .remove(&row.entry_va)
             .into_iter()
@@ -1125,11 +1061,8 @@ fn view_functions(
     Ok(ExitCode::Success)
 }
 
-/// `--rodata` groups keyed by the VA of the function they follow.
 type RodataGroups = HashMap<u64, Vec<Vec<String>>>;
 
-/// `--rodata` groups of every function in `rows` (in order) within `budget`, each table
-/// once. Returns the groups keyed by function VA and the output they use.
 fn reserve_rodata(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -1163,7 +1096,6 @@ fn reserve_rodata(
     Ok((out, used))
 }
 
-/// Stderr note for a job still running after the implicit wait bound expired.
 fn still_running_hint(still_running: Option<(JobId, u32)>) {
     if let Some((job, secs)) = still_running {
         let _ = writeln!(
@@ -1173,7 +1105,6 @@ fn still_running_hint(still_running: Option<(JobId, u32)>) {
     }
 }
 
-/// Write generated lines within `budget`; the last kept line says how many were dropped.
 fn write_lines_bounded(lines: &[String], budget: Budget, buf: &mut Vec<u8>) -> Budget {
     let mut used = Budget { lines: 0, bytes: 0 };
     let inner = Budget {
@@ -1199,7 +1130,6 @@ fn write_lines_bounded(lines: &[String], budget: Budget, buf: &mut Vec<u8>) -> B
     used
 }
 
-/// Engine named in a `fn/` file's `// lyse gen=` header.
 fn file_engine(content: &str) -> Option<RenderEngine> {
     content
         .lines()
@@ -1208,9 +1138,6 @@ fn file_engine(content: &str) -> Option<RenderEngine> {
         .map(|h| h.engine)
 }
 
-/// Send one `ViewDeep` (T3, `w-ghidra`) request and return the accepted job.
-/// Always sends `wait: false` so `lysed` returns `JobAccepted` immediately and the
-/// caller waits via `wait_for_job` under its shared deadline.
 fn dispatch_view_deep(sock: &Path, snap: &WorkspaceSnapshot, va: u64) -> Result<JobId, CliError> {
     let req = DaemonRequest::ViewDeep {
         slice_sha256: snap.slice_sha256,
@@ -1221,7 +1148,6 @@ fn dispatch_view_deep(sock: &Path, snap: &WorkspaceSnapshot, va: u64) -> Result<
     accepted_job(send_request(sock, &req)?, "ViewDeep")
 }
 
-/// The job of a `JobAccepted` answer; every other answer is an error.
 fn accepted_job(resp: DaemonResponse, what: &str) -> Result<JobId, CliError> {
     match resp {
         DaemonResponse::JobAccepted { job_id, .. } => Ok(job_id),
@@ -1242,7 +1168,6 @@ fn accepted_job(resp: DaemonResponse, what: &str) -> Result<JobId, CliError> {
     }
 }
 
-/// Send one `ViewMiss` and return the accepted job.
 fn dispatch_view_miss(
     sock: &Path,
     snap: &WorkspaceSnapshot,
@@ -1261,13 +1186,6 @@ fn dispatch_view_miss(
     accepted_job(send_request(sock, &req)?, "ViewMiss")
 }
 
-/// Bounded on-demand renders for callers outside `view` (`dossier`): send one `ViewMiss`
-/// per `(va, kind)` before waiting on any (`lysed` coalesces and runs them concurrently),
-/// wait for every job under one shared `timeout_secs` deadline, then reopen the snapshot
-/// so newly published `fn/` files and `need_gen` values are visible. A job still running
-/// at the deadline stays queued and a failed job is not an error: callers read whatever
-/// fresh files exist. Errors only when no request was accepted (`lysed` unreachable,
-/// unsupported target, ...), when `lysed` stops answering, or when the reopen fails.
 pub(crate) fn materialize_fn_renders(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -1281,7 +1199,6 @@ pub(crate) fn materialize_fn_renders(
         match dispatch_view_miss(&sock, snap, va, kind, true, timeout_secs) {
             Ok(job_id) if !jobs.contains(&job_id) => jobs.push(job_id),
             Ok(_) => {}
-            // `lysed` is gone: the remaining requests would fail the same way.
             Err(e) if e.code == ExitCode::DaemonUnavailable => {
                 first_err.get_or_insert(e);
                 break;
@@ -1318,12 +1235,10 @@ fn is_hex_text(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// `sub_<hex>` names are derived from the entry VA, never from target text.
 fn is_sub_name(s: &str) -> bool {
     s.strip_prefix("sub_").is_some_and(is_hex_text)
 }
 
-/// Compact context trailer: VAs, numbers, safe tokens, and canonical handles only.
 fn ctx_lines(ctx: &FnContext) -> Vec<String> {
     use core::fmt::Write as _;
     let mut head = format!("// ctx: fn=0x{:x} sz={}", ctx.va, ctx.size);
@@ -1400,9 +1315,6 @@ fn ctx_lines(ctx: &FnContext) -> Vec<String> {
     lines
 }
 
-/// `--deref-strings`: atomic framed blocks for the strings `ctx` references (INV-RED-6).
-///
-/// Returns atomic line groups (never split mid-frame) and whether any handle failed its hash check.
 fn deref_fn_strings(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -1444,11 +1356,6 @@ fn deref_fn_strings(
     (groups, bad)
 }
 
-/// `--deref-syms` on a function view: one atomic group with the function's verified
-/// symbol (`fn.sym`, resolved through `sym` then `imp`) framed as `kind=sym` (INV-RED-6).
-///
-/// Returns `None` when the function has no symbol handle; the flag is `true` when the
-/// handle failed its hash check.
 fn deref_fn_sym(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -1470,10 +1377,6 @@ fn deref_fn_sym(
     })
 }
 
-/// Drop `data_refs` entries that T0 also recorded as a short `str` run when the byte
-/// immediately after the run is NUL (a real C string). Binary tables whose prefix
-/// happens to be printable ASCII (such as the AES S-box `63 7c 77 7b f2`, `"c|w{"`)
-/// have a non-NUL byte after the run and stay visible to `data_refs=` and `--rodata`.
 pub(crate) fn filter_nul_terminated_data_refs(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -1498,12 +1401,10 @@ pub(crate) fn filter_nul_terminated_data_refs(
     });
 }
 
-/// First token of a CLI error message (`E_...`), never any target text.
 fn error_tag(e: &CliError) -> &str {
     e.message.split([':', ' ']).next().unwrap_or("E_INTERNAL")
 }
 
-/// Frame raw handle bytes; UTF-16 strings are decoded first so the frame is readable.
 fn frame_handle_bytes(kind: HandleKind, raw: &[u8], enc: Option<&str>, max_bytes: usize) -> String {
     let frame_kind = match kind {
         HandleKind::Str => FrameKind::Str,
@@ -1513,7 +1414,6 @@ fn frame_handle_bytes(kind: HandleKind, raw: &[u8], enc: Option<&str>, max_bytes
         .and_then(|e| decode_utf16(raw, e))
         .map(String::into_bytes);
     let bytes = decoded.as_deref().unwrap_or(raw);
-    // `max_bytes` was validated against HARD_MAX_BYTES, so framing cannot fail.
     frame(frame_kind, bytes, max_bytes)
         .map(|f| f.rendered)
         .unwrap_or_default()
@@ -1540,7 +1440,6 @@ fn decode_utf16(raw: &[u8], enc: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
-/// Lowercased text of raw string bytes for case-insensitive matching.
 fn match_text(raw: &[u8], enc: &str) -> String {
     match decode_utf16(raw, enc) {
         Some(s) => s.to_lowercase(),
@@ -1548,7 +1447,6 @@ fn match_text(raw: &[u8], enc: &str) -> String {
     }
 }
 
-/// Resolve a canonical handle, read its bytes with `pread`, and verify the SHA-256 prefix.
 fn read_verified_handle(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -1593,7 +1491,6 @@ fn read_verified_handle(
     Ok((handle, raw))
 }
 
-/// Read `fn/<addr>.{c,asm}` and verify INV-GEN-2 freshness (`header.gen >= need_gen`).
 pub(crate) fn read_fresh_fn_file(
     ws_dir: &Path,
     va: u64,
@@ -1625,8 +1522,6 @@ pub(crate) fn read_fresh_fn_file(
     None
 }
 
-/// Build and print the CLI-side claims/tier trailer for a viewed function
-/// (INV-CLM-2, INV-CLM-3, INV-ID-3, INV-TIER-2, INV-ATT-5).
 fn print_fn_claims_trailer<W: Write>(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -1651,7 +1546,6 @@ fn print_fn_claims_trailer<W: Write>(
         None
     };
 
-    // Load checks for every claim on this function and optionally verify signatures.
     let mut checks_by_claim: BTreeMap<String, Vec<CheckRow>> = BTreeMap::new();
     for cl in &claims {
         let checks = load_checks_for_claim(&claims_conn, &cl.claim_id)?;
@@ -1666,7 +1560,6 @@ fn print_fn_claims_trailer<W: Write>(
         checks_by_claim.insert(cl.claim_id.clone(), checks);
     }
 
-    // Group claims by kind in deterministic order.
     let mut by_kind: BTreeMap<String, Vec<&ClaimRow>> = BTreeMap::new();
     for cl in &claims {
         by_kind.entry(cl.kind.clone()).or_default().push(cl);
@@ -1738,7 +1631,6 @@ fn print_fn_claims_trailer<W: Write>(
                 .map_err(io_err)?;
             }
 
-            // INV-CLM-2: keep every conflicting and contradicted claim visible.
             for (i, cl) in group.iter().enumerate() {
                 if i == win_idx || cl.retracted {
                     continue;
@@ -1761,7 +1653,6 @@ fn print_fn_claims_trailer<W: Write>(
         }
     }
 
-    // INV-CLM-2 & INV-ATT-5: surface every failed check with stingy failure feedback only.
     for cl in &claims {
         if let Some(checks) = checks_by_claim.get(&cl.claim_id) {
             for ck in checks {
@@ -1809,7 +1700,6 @@ fn is_claim_verified_stale(
     if let (Some(cl_alg), Some(cl_hash)) = (&cl.fn_hash_alg, &cl.fn_content_hash) {
         return cl_alg != cur_alg || cl_hash != cur_hash;
     }
-    // Fall back to latest passing check's attested hash if present.
     for ck in checks.iter().rev() {
         if ck.verdict.eq_ignore_ascii_case("pass")
             && let (Some(ck_alg), Some(ck_hash)) = (&ck.fn_hash_alg, &ck.fn_content_hash)
@@ -1841,7 +1731,6 @@ fn format_claim_tier_label(
     }
 }
 
-/// Never print raw `impl` candidate source in trailers (INV-CLM-1: shown only via `lyse view claim@<id>` framed).
 fn safe_trailer_value(cl: &ClaimRow) -> String {
     if cl.kind.eq_ignore_ascii_case(ClaimKind::Impl.as_str()) {
         format!("claim@{}", cl.claim_id)
@@ -1849,10 +1738,6 @@ fn safe_trailer_value(cl: &ClaimRow) -> String {
         cl.value.clone()
     }
 }
-
-// ---------------------------------------------------------------------------
-// idx/ views: plain files (handle-only) and explicit zero-leak search modes.
-// ---------------------------------------------------------------------------
 
 fn view_idx(env: &LyseEnv, idx_name: &str, opts: &ViewOpts) -> Result<ExitCode, CliError> {
     if idx_name.is_empty()
@@ -1948,15 +1833,9 @@ fn fmt_fns(fns: &[u64]) -> String {
     s
 }
 
-/// Largest gap between two sample-backed strings still read with one `pread`.
 const COALESCE_GAP: u64 = 64 * 1024;
-/// Largest single coalesced `pread`.
 const COALESCE_SPAN: u64 = 1024 * 1024;
 
-/// Read the raw bytes of every row with as few `pread` calls as possible.
-///
-/// Sample-backed rows are sorted by file offset and read in coalesced spans; blob-backed
-/// rows are read one by one. `None` marks a row whose bytes could not be read.
 fn read_string_bytes(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -2017,7 +1896,6 @@ fn read_string_bytes(
                 out[i] = Some(span[a..b].to_vec());
             }
         } else {
-            // Span crosses EOF: fall back to per-row reads so valid rows still resolve.
             for &i in &sample_idx[k..j] {
                 let mut buf = vec![0u8; rows[i].byte_len as usize];
                 if read_exact_at(&file, &mut buf, rows[i].file_off).is_ok() {
@@ -2030,11 +1908,6 @@ fn read_string_bytes(
     Ok(out)
 }
 
-/// `lyse view idx/strings.tsv [--match S] [--referenced] [--deref] [--lines A:B]`.
-///
-/// Without `--match`/`--deref` the output is handle-only. With them, every shown string
-/// is read via `pread`, verified against its handle's SHA-256 prefix, and printed only
-/// inside a `lyse-frame` block (INV-RED-6, INV-OPEN-3).
 fn search_strings(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -2124,7 +1997,6 @@ fn search_strings(
     Ok(ExitCode::Success)
 }
 
-/// Closed set of encoding labels; anything else prints as `-`.
 fn safe_enc(enc: &str) -> &str {
     match enc {
         "ascii" | "utf8" | "utf16le" | "utf16be" => enc,
@@ -2132,11 +2004,6 @@ fn safe_enc(enc: &str) -> &str {
     }
 }
 
-/// `lyse view idx/functions.tsv [--match S] [--deref-syms] [--app-only] [--sort K] [--lines A:B]`.
-///
-/// Rows hold only VAs, numbers, safe-token or `sub_<va>` names, and handles. Symbol
-/// bytes are read only for `--match`/`--deref-syms`, verified against the handle's
-/// SHA-256 prefix, and shown only inside `lyse-frame` `kind=sym` blocks (INV-RED-6).
 fn list_functions(
     env: &LyseEnv,
     snap: &WorkspaceSnapshot,
@@ -2238,10 +2105,6 @@ fn list_functions(
     Ok(ExitCode::Success)
 }
 
-// ---------------------------------------------------------------------------
-// Handle views (`str@...`, `sym@...`), single or batched.
-// ---------------------------------------------------------------------------
-
 fn view_handles(
     env: &LyseEnv,
     raw: &[String],
@@ -2278,7 +2141,6 @@ fn view_handles(
                 if worst == ExitCode::Success || e.code == ExitCode::IntegrityFailure {
                     worst = e.code;
                 }
-                // Only the error code and the agent-supplied handle are echoed.
                 let tag = error_tag(&e).to_string();
                 if is_canonical_handle(h) {
                     groups.push(vec![format!("# {h}: {tag}")]);
@@ -2332,8 +2194,6 @@ fn view_claim(
         writeln!(out, "assumptions_count={}", cl.assumptions_count).map_err(io_err)?;
     }
 
-    // INV-CLM-1 & INV-RED-6: `impl` candidate source MUST be read from `claim_impl`
-    // (falling back to `claim.value` only for legacy synthetic DBs) and framed via lyse_frame.
     if cl.kind.eq_ignore_ascii_case("impl") {
         let impl_source =
             load_claim_impl_source(&conn, &cl.claim_id)?.unwrap_or_else(|| cl.value.clone());
@@ -2368,7 +2228,6 @@ fn view_attestation(env: &LyseEnv, att_id: &str) -> Result<ExitCode, CliError> {
         ))
     })?;
 
-    // §3.2: ALWAYS verify Ed25519 signature against pinned trust.pub; exit 9 on mismatch.
     let verifier = TrustVerifier::load(&env.trust_pub_path)?;
     let payload = verifier.verify_attestation(payload_blob, sig_blob)?;
 

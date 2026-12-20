@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
-# Eval arm "lyse-shim": the same LyseStack as the lyse arm, exposed as the
-# single MCP tool lyse(command) by lyse-shim over stdio. The difference from
-# the lyse arm isolates CLI versus MCP framing and the catalog cost.
-# Usage: lyse-shim.sh setup|teardown. Contract: scripts/eval-arms/README.md.
 set -euo pipefail
 
 ARM='lyse-shim'
-# shellcheck source-path=SCRIPTDIR source=lib/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
 setup() {

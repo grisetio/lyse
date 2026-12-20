@@ -1,21 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room `.ipa` reader for the Zone 2A wire mode.
-//!
-//! An `.ipa` is a ZIP archive holding one `Payload/<App>.app/` bundle. This
-//! module reads the archive strictly (EOCD, ZIP64 EOCD, central directory,
-//! local headers, Store and Deflate), inspects every Mach-O in the bundle, and
-//! returns closed [`MobileContainerFacts`] plus bounded chunks of native
-//! Mach-O entries.
-//!
-//! FairPlay is never circumvented. If any Mach-O image in the bundle carries
-//! `LC_ENCRYPTION_INFO{,_64}` with a nonzero `cryptid`, inspection and
-//! extraction fail with [`ErrorCode::FairplayEncrypted`].
-//!
-//! Entry names, `Info.plist` contents, bundle IDs, ObjC and Swift names, and
-//! entitlements are compared or hashed inside the worker only. Facts carry
-//! counts, bitmasks, SHA-256 digests, and canonical handles (INV-RED-1..7).
-
 use std::collections::HashSet;
 use std::io::Read;
 
@@ -31,13 +15,9 @@ use lyse_proto::wire::{
 use crate::entitlements::{self, EntValue, Key, PlistFacts};
 use crate::{macho, plist_parse};
 
-/// Cap on central directory entries.
 pub const MAX_IPA_ENTRIES: usize = 16_384;
-/// Cap on the uncompressed size of one entry.
 pub const MAX_IPA_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
-/// Cap on bytes inflated while inspecting one archive.
 pub const MAX_IPA_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
-/// Cap on the uncompressed `Info.plist`.
 pub const MAX_INFO_PLIST_BYTES: u64 = 8 * 1024 * 1024;
 
 const SIG_LFH: u32 = 0x0403_4b50;
@@ -47,8 +27,6 @@ const SIG_ZIP64_LOCATOR: u32 = 0x0706_4b50;
 const SIG_ZIP64_EOCD: u32 = 0x0606_4b50;
 const EOCD_LEN: usize = 22;
 const MAX_COMMENT: usize = 0xffff;
-/// General-purpose flag bits for traditional encryption, strong encryption,
-/// and a masked central directory.
 const GP_ENCRYPTED: u16 = 1 | (1 << 6) | (1 << 13);
 const METHOD_STORE: u16 = 0;
 const METHOD_DEFLATE: u16 = 8;
@@ -58,101 +36,53 @@ const CPU_TYPE_ARM64: u32 = 0x0100_000c;
 const CPU_SUBTYPE_MASK: u32 = 0x00ff_ffff;
 const CPU_SUBTYPE_ARM64E: u32 = 2;
 
-/// Numeric `detail` values of the errors returned here.
 pub mod detail {
-    /// `Unsupported`: the sample is not a ZIP archive.
     pub const NOT_ZIP: u64 = 1;
-    /// `Unsupported`: a ZIP archive with no `Payload/<App>.app/` bundle.
     pub const NOT_IPA: u64 = 2;
-    /// `Unsupported`: more than one `Payload/<App>.app/` bundle.
     pub const MULTIPLE_APPS: u64 = 3;
-    /// `Unsupported`: a bundle entry uses ZIP encryption.
     pub const ZIP_ENCRYPTED: u64 = 4;
-    /// `Unsupported`: a bundle entry uses a method other than Store or Deflate.
     pub const METHOD: u64 = 5;
-    /// `Unsupported`: a multi-disk archive.
     pub const MULTI_DISK: u64 = 6;
-    /// `ValidationFailed`: malformed end of central directory record.
     pub const EOCD: u64 = 10;
-    /// `ValidationFailed`: malformed ZIP64 record, locator, or extra field.
     pub const ZIP64: u64 = 11;
-    /// `ValidationFailed`: malformed central directory.
     pub const CENTRAL_DIRECTORY: u64 = 12;
-    /// `ValidationFailed`: a local header that is missing or disagrees with
-    /// the central directory.
     pub const LOCAL_HEADER: u64 = 13;
-    /// `ValidationFailed`: two entries share file bytes.
     pub const OVERLAP: u64 = 14;
-    /// `ValidationFailed`: two entries have the same name.
     pub const DUPLICATE_NAME: u64 = 15;
-    /// `ValidationFailed`: corrupt Deflate stream.
     pub const INFLATE: u64 = 16;
-    /// `ValidationFailed`: the data length differs from the declared size.
     pub const SIZE_MISMATCH: u64 = 17;
-    /// `ValidationFailed`: CRC-32 mismatch.
     pub const CRC: u64 = 18;
-    /// `SizeLimitExceeded`: more than `MAX_IPA_ENTRIES` entries.
     pub const ENTRIES: u64 = 20;
-    /// `SizeLimitExceeded`: an entry over `MAX_IPA_ENTRY_BYTES`.
     pub const ENTRY_BYTES: u64 = 21;
-    /// `SizeLimitExceeded`: inflated bytes over `MAX_IPA_TOTAL_BYTES`.
     pub const TOTAL_BYTES: u64 = 22;
-    /// `NotFound`: no entry at `entry_index`.
     pub const NO_ENTRY: u64 = 30;
-    /// `NotFound`: the entry is not a native Mach-O inside the app bundle.
     pub const NOT_NATIVE_SLICE: u64 = 31;
-    /// `InvalidRequest`: `max_len` outside `1..=MAX_SLICE_CHUNK_BYTES`.
     pub const CHUNK_LEN: u64 = 40;
-    /// `SampleHashMismatch`: the sample size differs from `file_size`.
     pub const SAMPLE_SIZE: u64 = 50;
-    /// `SampleHashMismatch`: the sample SHA-256 differs from `binary_sha256`.
     pub const SAMPLE_DIGEST: u64 = 51;
-    /// `Unsupported`: a request this worker does not serve.
     pub const REQUEST: u64 = 2;
 }
 
-/// Bits of [`MobileContainerFacts::badpack_flags`] for an `.ipa`.
 pub mod anomaly {
-    /// An entry name with `..`, a leading `/`, `\`, or NUL was ignored.
     pub const UNSAFE_NAME: u32 = 1 << 0;
-    /// More native Mach-O entries than `MAX_SLICES_PER_BINARY`; the primary
-    /// executable and the first others in directory order were kept.
     pub const SLICES_TRUNCATED: u32 = 1 << 1;
-    /// More distinct handles than `MAX_MOBILE_FACT_HANDLES`.
     pub const HANDLES_TRUNCATED: u32 = 1 << 2;
-    /// An entry with Mach-O magic did not parse; it is neither reported nor
-    /// extractable.
     pub const MACHO_MALFORMED: u32 = 1 << 3;
-    /// A Mach-O with no arm64, arm64e, or x86_64 image; not reported.
     pub const MACHO_UNSUPPORTED_CPU: u32 = 1 << 4;
-    /// `Info.plist` is present but did not parse or is over the size cap.
     pub const INFO_PLIST_UNREADABLE: u32 = 1 << 5;
-    /// `CFBundleExecutable` is missing, not a string, or not a plain file name.
     pub const NO_BUNDLE_EXECUTABLE: u32 = 1 << 6;
-    /// The main executable named by the bundle is not a native Mach-O entry.
     pub const NO_PRIMARY: u32 = 1 << 7;
 }
 
-/// Bits of [`MobileContainerFacts::code_sig_flags`], ORed over every Mach-O
-/// image in the bundle.
 pub mod code_sig {
-    /// Some image has `LC_CODE_SIGNATURE`.
     pub const SIGNED: u32 = 1 << 0;
-    /// Some image has no `LC_CODE_SIGNATURE`.
     pub const UNSIGNED_IMAGE: u32 = 1 << 1;
-    /// A `CS_SuperBlob` failed to parse.
     pub const SIGNATURE_ERROR: u32 = 1 << 2;
-    /// A CodeDirectory was found.
     pub const CODE_DIRECTORY: u32 = 1 << 3;
-    /// An XML entitlements blob was found.
     pub const XML_ENTITLEMENTS: u32 = 1 << 4;
-    /// A DER entitlements blob was found.
     pub const DER_ENTITLEMENTS: u32 = 1 << 5;
-    /// A CMS signature blob was found.
     pub const CMS: u32 = 1 << 6;
-    /// An entitlements blob failed to parse.
     pub const ENTITLEMENTS_ERROR: u32 = 1 << 7;
-    /// Some image has an encryption command with `cryptid == 0`.
     pub const ENCRYPTION_INFO_CLEAR: u32 = 1 << 8;
 }
 
@@ -163,8 +93,6 @@ const fn err(code: ErrorCode, d: u64) -> TypedError {
 const fn invalid(d: u64) -> TypedError {
     err(ErrorCode::ValidationFailed, d)
 }
-
-// ------------------------------------------------------------------ CRC-32
 
 const CRC_TABLE: [u32; 256] = {
     let mut t = [0u32; 256];
@@ -186,7 +114,6 @@ const CRC_TABLE: [u32; 256] = {
     t
 };
 
-/// CRC-32 (IEEE 802.3), as stored in ZIP headers.
 pub fn crc32(b: &[u8]) -> u32 {
     let mut c = !0u32;
     for &x in b {
@@ -194,8 +121,6 @@ pub fn crc32(b: &[u8]) -> u32 {
     }
     !c
 }
-
-// --------------------------------------------------------------- ZIP reader
 
 fn u16_at(b: &[u8], off: usize) -> Option<u16> {
     let s = b.get(off..off.checked_add(2)?)?;
@@ -218,7 +143,6 @@ fn to_usize(v: u64, d: u64) -> Result<usize, TypedError> {
     usize::try_from(v).map_err(|_| invalid(d))
 }
 
-/// One central directory entry with its validated local data range.
 #[derive(Debug, Clone)]
 struct Entry<'a> {
     cdh_off: u64,
@@ -228,7 +152,6 @@ struct Entry<'a> {
     crc32: u32,
     comp_size: u64,
     uncomp_size: u64,
-    /// Start of the compressed bytes, after the local header.
     data_off: usize,
 }
 
@@ -243,8 +166,6 @@ struct Archive<'a> {
     entries: Vec<Entry<'a>>,
 }
 
-/// Offset of the end of central directory record. The comment must end the
-/// file exactly, so trailing bytes cannot smuggle a second directory.
 fn find_eocd(data: &[u8]) -> Option<usize> {
     let last = data.len().checked_sub(EOCD_LEN)?;
     let first = last.saturating_sub(MAX_COMMENT);
@@ -254,8 +175,6 @@ fn find_eocd(data: &[u8]) -> Option<usize> {
     })
 }
 
-/// Apply the ZIP64 extended-information extra field to the fields that hold
-/// their sentinel value in the central directory header.
 fn zip64_extra(
     extra: &[u8],
     uncomp: &mut u64,
@@ -289,7 +208,6 @@ fn zip64_extra(
 }
 
 impl<'a> Archive<'a> {
-    /// Parse the central directory and validate every local header.
     fn parse(data: &'a [u8]) -> Result<Self, TypedError> {
         let eocd = find_eocd(data).ok_or(err(ErrorCode::Unsupported, detail::NOT_ZIP))?;
         let rd16 = |o| u16_at(data, o).ok_or(invalid(detail::EOCD));
@@ -304,7 +222,6 @@ impl<'a> Archive<'a> {
             || n_disk == 0xffff
             || cd_size == 0xffff_ffff
             || cd_off == 0xffff_ffff;
-        // The central directory must end before the record that describes it.
         let mut cd_limit = eocd;
         if eocd >= 20 && u32_at(data, eocd - 20) == Some(SIG_ZIP64_LOCATOR) {
             let loc = eocd - 20;
@@ -388,8 +305,6 @@ impl<'a> Archive<'a> {
                 return Err(invalid(detail::DUPLICATE_NAME));
             }
 
-            // The local header must agree with the central directory, and its
-            // data must end before the central directory starts.
             let l = to_usize(lfh, detail::LOCAL_HEADER)?;
             let lh = |o: usize| u16_at(data, l + o).ok_or(invalid(detail::LOCAL_HEADER));
             if l.checked_add(30).is_none_or(|e| e > cd_start) || u32_at(data, l) != Some(SIG_LFH) {
@@ -426,8 +341,6 @@ impl<'a> Archive<'a> {
         if p != cd_end {
             return Err(invalid(detail::CENTRAL_DIRECTORY));
         }
-        // Overlapping entries are how ZIP bombs multiply output; no real
-        // archive needs them.
         ranges.sort_unstable();
         if ranges.windows(2).any(|w| w[1].0 < w[0].1) {
             return Err(invalid(detail::OVERLAP));
@@ -436,7 +349,6 @@ impl<'a> Archive<'a> {
     }
 
     fn compressed(&self, e: &Entry<'_>) -> &'a [u8] {
-        // Bounds were checked in `parse`.
         &self.data[e.data_off..e.data_off + e.comp_size as usize]
     }
 
@@ -450,7 +362,6 @@ impl<'a> Archive<'a> {
         Ok(())
     }
 
-    /// Up to `n` leading uncompressed bytes of `e`.
     fn peek(&self, e: &Entry<'_>, n: usize) -> Result<Vec<u8>, TypedError> {
         Self::check_readable(e)?;
         let c = self.compressed(e);
@@ -465,8 +376,6 @@ impl<'a> Archive<'a> {
         Ok(out)
     }
 
-    /// The whole uncompressed entry, with its size and CRC-32 checked.
-    /// `budget` is the number of inflated bytes still allowed.
     fn read(&self, e: &Entry<'_>, budget: u64) -> Result<Vec<u8>, TypedError> {
         Self::check_readable(e)?;
         if e.uncomp_size > MAX_IPA_ENTRY_BYTES {
@@ -482,7 +391,6 @@ impl<'a> Archive<'a> {
             }
             c.to_vec()
         } else {
-            // Never trust the declared size for the allocation.
             let mut out = Vec::with_capacity(e.uncomp_size.min(1 << 20) as usize);
             DeflateDecoder::new(c)
                 .take(e.uncomp_size + 1)
@@ -499,7 +407,6 @@ impl<'a> Archive<'a> {
         Ok(out)
     }
 
-    /// The single `Payload/<App>.app/` prefix among safe file entries.
     fn app_root(&self) -> Result<&'a [u8], TypedError> {
         let mut root: Option<&'a [u8]> = None;
         for e in &self.entries {
@@ -520,7 +427,6 @@ impl<'a> Archive<'a> {
     }
 }
 
-/// `false` for names with a `..` component, a leading `/`, `\`, or NUL.
 fn safe_name(name: &[u8]) -> bool {
     !name.is_empty()
         && !name.starts_with(b"/")
@@ -529,8 +435,6 @@ fn safe_name(name: &[u8]) -> bool {
         && !name.split(|&c| c == b'/').any(|c| c == b"..")
 }
 
-/// `Payload/<X>.app/` when `name` lies inside such a bundle (with a
-/// non-empty `<X>`).
 fn app_root_of(name: &[u8]) -> Option<&[u8]> {
     let rest = name.strip_prefix(b"Payload/")?;
     let slash = rest.iter().position(|&c| c == b'/')?;
@@ -538,10 +442,6 @@ fn app_root_of(name: &[u8]) -> Option<&[u8]> {
     (dir.len() > 4 && dir.ends_with(b".app")).then(|| &name[..8 + slash + 1])
 }
 
-/// A file entry (not a directory) inside the bundle at `root`, with a safe
-/// name.
-/// Bytes of a ZIP entry name after its last `/` (`Kit` for
-/// `Payload/Demo.app/Frameworks/Kit.framework/Kit`).
 fn entry_basename(name: &[u8]) -> &[u8] {
     name.rsplit(|&b| b == b'/').next().unwrap_or(name)
 }
@@ -549,8 +449,6 @@ fn entry_basename(name: &[u8]) -> &[u8] {
 fn in_bundle(e: &Entry<'_>, root: &[u8]) -> bool {
     !e.is_dir() && e.name.len() > root.len() && e.name.starts_with(root) && safe_name(e.name)
 }
-
-// --------------------------------------------------------------- Mach-O side
 
 fn has_macho_magic(head: &[u8]) -> bool {
     let Some(s) = head.get(..4) else { return false };
@@ -561,7 +459,6 @@ fn has_macho_magic(head: &[u8]) -> bool {
         || [macho::MH_MAGIC, macho::MH_MAGIC_64].contains(&be)
 }
 
-/// Native row of one image, if it is one this worker reports.
 fn image_format(img: &macho::Image<'_>) -> Option<TargetFormatIsa> {
     match img.cputype {
         CPU_TYPE_ARM64 if img.cpusubtype & CPU_SUBTYPE_MASK == CPU_SUBTYPE_ARM64E => {
@@ -573,7 +470,6 @@ fn image_format(img: &macho::Image<'_>) -> Option<TargetFormatIsa> {
     }
 }
 
-/// What an entry's bytes are, from the Mach-O point of view.
 enum MachoKind {
     NotMachO,
     Malformed,
@@ -581,15 +477,12 @@ enum MachoKind {
     Native(TargetFormatIsa),
 }
 
-/// Classify `bytes`. Fails with `FairplayEncrypted` when any image carries a
-/// nonzero `cryptid`. A fat file takes the row of its first native image.
 fn classify(bytes: &[u8]) -> Result<MachoKind, TypedError> {
     if !has_macho_magic(bytes) {
         return Ok(MachoKind::NotMachO);
     }
     let imgs = match macho::images(bytes) {
         Ok(i) => i,
-        // A 0xcafebabe Java class file is not a fat binary.
         Err(macho::MachoError::NotMachO) => return Ok(MachoKind::NotMachO),
         Err(_) => return Ok(MachoKind::Malformed),
     };
@@ -606,9 +499,6 @@ fn classify(bytes: &[u8]) -> Result<MachoKind, TypedError> {
         .map_or(MachoKind::UnsupportedCpu, MachoKind::Native))
 }
 
-// ---------------------------------------------------------------- facts
-
-/// Distinct handles in first-seen order, capped at `MAX_MOBILE_FACT_HANDLES`.
 #[derive(Default)]
 struct Handles {
     seen: HashSet<Handle>,
@@ -649,8 +539,6 @@ impl Handles {
     }
 }
 
-/// Counts for one Mach-O entry: the largest value over its images, since
-/// the images of a fat file are builds of the same program.
 #[derive(Default)]
 struct EntryCounts {
     objc_classes: u32,
@@ -678,10 +566,8 @@ fn plist_count(f: &Option<Result<PlistFacts, u64>>, flags: &mut u32, bit: u32) -
     }
 }
 
-/// Collect counts and handles from one Mach-O entry.
 fn entry_facts(bytes: &[u8], handles: &mut Handles) -> EntryCounts {
     let mut c = EntryCounts::default();
-    // `classify` already rejected any nonzero `cryptid`.
     if macho::images(bytes).is_ok_and(|v| v.iter().any(|i| i.encryption_info.is_some())) {
         c.sig_flags |= code_sig::ENCRYPTION_INFO_CLEAR;
     }
@@ -754,8 +640,6 @@ fn entry_facts(bytes: &[u8], handles: &mut Handles) -> EntryCounts {
     c
 }
 
-/// `CFBundleExecutable` from a parsed `Info.plist`, when it is a plain file
-/// name. The value stays inside the worker.
 fn bundle_executable(doc: &[u8], v: &plist_parse::Value) -> Option<Vec<u8>> {
     let plist_parse::Value::Dict(items) = v else {
         return None;
@@ -778,11 +662,6 @@ fn bundle_executable(doc: &[u8], v: &plist_parse::Value) -> Option<Vec<u8>> {
     })
 }
 
-/// Inspect an `.ipa` and return closed container facts.
-///
-/// Fails with `FairplayEncrypted` (detail `cryptid`) if any Mach-O image in
-/// the bundle is FairPlay-encrypted, and with `Unsupported`
-/// ([`detail::NOT_IPA`]) for a ZIP that is not an `.ipa`.
 pub fn inspect_ipa_facts(data: &[u8]) -> Result<MobileContainerFacts, TypedError> {
     let ar = Archive::parse(data)?;
     let root = ar.app_root()?;
@@ -813,7 +692,6 @@ pub fn inspect_ipa_facts(data: &[u8]) -> Result<MobileContainerFacts, TypedError
     }
     let executable = executable.unwrap_or_else(|| {
         flags |= anomaly::NO_BUNDLE_EXECUTABLE;
-        // `Payload/<X>.app/` -> `<X>`, the default executable name.
         root[8..root.len() - 5].to_vec()
     });
     let primary_name = [root, executable.as_slice()].concat();
@@ -893,7 +771,6 @@ pub fn inspect_ipa_facts(data: &[u8]) -> Result<MobileContainerFacts, TypedError
     }
     if slices.len() > MAX_SLICES_PER_BINARY {
         flags |= anomaly::SLICES_TRUNCATED;
-        // Keep the primary executable, then the others in directory order.
         let mut room = MAX_SLICES_PER_BINARY - usize::from(slices.iter().any(|s| s.is_primary));
         slices.retain(|s| {
             let keep = s.is_primary || room > 0;
@@ -912,13 +789,6 @@ pub fn inspect_ipa_facts(data: &[u8]) -> Result<MobileContainerFacts, TypedError
     Ok(facts)
 }
 
-/// Read up to `max_len` bytes of native Mach-O entry `entry_index` from
-/// `offset`. Returns the chunk and whether it reaches the end of the entry;
-/// an empty chunk always reports end of entry.
-///
-/// The entry must be a non-encrypted arm64, arm64e, or x86_64 Mach-O inside
-/// the `Payload/<App>.app/` bundle; an encrypted one fails with
-/// `FairplayEncrypted`.
 pub fn extract_ipa_slice_chunk(
     data: &[u8],
     entry_index: u32,
@@ -947,7 +817,6 @@ pub fn extract_ipa_slice_chunk(
     Ok((bytes[start..end].to_vec(), end == bytes.len()))
 }
 
-/// Answer one Zone 2A worker request about the `.ipa` sample `sample`.
 pub fn handle_request(req: &WorkerRequest, sample: &[u8]) -> WorkerResponse {
     let res = match req {
         WorkerRequest::InspectIpa {
@@ -975,7 +844,6 @@ pub fn handle_request(req: &WorkerRequest, sample: &[u8]) -> WorkerResponse {
     res.unwrap_or_else(WorkerResponse::Error)
 }
 
-/// `true` for requests answered by [`handle_request`], which read the sample.
 pub const fn serves(req: &WorkerRequest) -> bool {
     matches!(
         req,
@@ -987,7 +855,6 @@ pub const fn serves(req: &WorkerRequest) -> bool {
     )
 }
 
-/// Synthetic `.ipa` builders for tests and the wire subprocess test.
 #[doc(hidden)]
 pub mod fixture {
     use std::io::Write;
@@ -1000,7 +867,6 @@ pub mod fixture {
     use crate::fixture::{code_directory, superblob};
     use crate::macho::testutil::{append_code_signature, encryption_command, push_load_command};
 
-    /// One archive member: name, uncompressed bytes, and whether to deflate.
     pub type Member<'a> = (&'a [u8], &'a [u8], bool);
 
     fn put16(o: &mut Vec<u8>, v: u16) {
@@ -1021,8 +887,6 @@ pub mod fixture {
         e.finish().unwrap()
     }
 
-    /// A ZIP archive. With `zip64`, the central directory uses ZIP64 extra
-    /// fields and the archive ends with a ZIP64 record and locator.
     pub fn zip(members: &[Member<'_>], zip64: bool) -> Vec<u8> {
         let mut out = Vec::new();
         let mut cd = Vec::new();
@@ -1057,7 +921,6 @@ pub mod fixture {
             put32(&mut cd, wide | data.len() as u32);
             put16(&mut cd, name.len() as u16);
             put16(&mut cd, if zip64 { 28 } else { 0 });
-            // Comment length, start disk, internal attributes.
             for _ in 0..3 {
                 put16(&mut cd, 0);
             }
@@ -1106,7 +969,6 @@ pub mod fixture {
         out
     }
 
-    /// An XML `Info.plist` naming the executable and bundle ID.
     pub fn info_plist(executable: &[u8], bundle_id: &[u8]) -> Vec<u8> {
         [
             b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
@@ -1120,9 +982,6 @@ pub mod fixture {
         .concat()
     }
 
-    /// An arm64 executable with one ObjC class and selector, an encryption
-    /// command with `cryptid`, and a code signature whose XML entitlements
-    /// hold `entitlement_key`.
     pub fn app_binary(
         class: &[u8],
         selector: &[u8],
@@ -1149,9 +1008,6 @@ pub mod fixture {
         m
     }
 
-    /// `Payload/Demo.app` with a deflated `Info.plist`, a deflated main
-    /// executable (with `cryptid`), a stored Swift framework, a resource, and
-    /// directory entries.
     pub fn demo_ipa(cryptid: u32) -> Vec<u8> {
         let plist = info_plist(b"Demo", b"com.example.demo");
         let exe = app_binary(b"DemoView", b"tap", b"com.example.ent", cryptid);
@@ -1272,12 +1128,10 @@ mod tests {
             assert_eq!(bytes.len() as u64, s.uncompressed_size);
             assert_eq!(Sha256::digest(&bytes), s.sha256);
         }
-        // Past the end: an empty final chunk.
         assert_eq!(
             extract_ipa_slice_chunk(&ipa, EXE_INDEX, u64::MAX, 16).unwrap(),
             (Vec::new(), true)
         );
-        // Non-slices and bad chunk sizes.
         for (index, want) in [
             (2, detail::NOT_NATIVE_SLICE),
             (4, detail::NOT_NATIVE_SLICE),
@@ -1327,7 +1181,6 @@ mod tests {
             want
         );
 
-        // An encrypted framework, a decoy command, and a fat slice all count.
         let plist = info_plist(b"App", b"id");
         let clear = app_binary(b"C", b"s", b"k", 0);
         let mut decoy = clear.clone();
@@ -1359,7 +1212,6 @@ mod tests {
             let want = (ErrorCode::FairplayEncrypted, cryptid);
             assert_eq!(code(inspect_ipa_facts(&ipa)), want);
             assert_eq!(code(extract_ipa_slice_chunk(&ipa, 2, 0, 64)), want);
-            // The clear main executable stays extractable on its own.
             assert_eq!(fetch(&ipa, 1, 4096), clear);
         }
     }
@@ -1445,7 +1297,6 @@ mod tests {
                 (ErrorCode::NotFound, detail::NOT_NATIVE_SLICE)
             );
         }
-        // Traversal names alone do not make an `.ipa`.
         let only = zip(&[(b"Payload/X.app/../../x", &exe, false)], false);
         assert_eq!(
             code(inspect_ipa_facts(&only)),
@@ -1471,7 +1322,6 @@ mod tests {
             (ErrorCode::ValidationFailed, detail::DUPLICATE_NAME)
         );
 
-        // Corrupt the stored CRC in both headers.
         let mut bad_crc = zip(&[(b"Payload/App.app/App", &exe, false)], false);
         let cd = bad_crc.len() - 22 - 46 - 19;
         for o in [14, cd + 16] {
@@ -1482,7 +1332,6 @@ mod tests {
             (ErrorCode::ValidationFailed, detail::CRC)
         );
 
-        // Declared size over the cap.
         let mut big = good.clone();
         let cd = big.len() - 22 - 46 - 19;
         big[cd + 24..cd + 28].copy_from_slice(&(MAX_IPA_ENTRY_BYTES as u32 + 1).to_le_bytes());
@@ -1491,7 +1340,6 @@ mod tests {
             (ErrorCode::SizeLimitExceeded, detail::ENTRY_BYTES)
         );
 
-        // Declared size smaller than the stream: inflation stops at the cap.
         let mut short = good.clone();
         short[cd + 24..cd + 28].copy_from_slice(&100u32.to_le_bytes());
         assert_eq!(
@@ -1499,7 +1347,6 @@ mod tests {
             (ErrorCode::ValidationFailed, detail::SIZE_MISMATCH)
         );
 
-        // Local header renamed under the central directory.
         let mut renamed = good.clone();
         renamed[30] = b'X';
         assert_eq!(
@@ -1507,8 +1354,6 @@ mod tests {
             (ErrorCode::ValidationFailed, detail::LOCAL_HEADER)
         );
 
-        // Overlapping entries: `A` stores a complete local entry for `B`,
-        // and B's central entry points inside A's data.
         let inner = zip(&[(b"Payload/App.app/B", &exe, false)], false);
         let inner_cd =
             u32::from_le_bytes(inner[inner.len() - 6..inner.len() - 2].try_into().unwrap());
@@ -1530,7 +1375,6 @@ mod tests {
             (ErrorCode::ValidationFailed, detail::OVERLAP)
         );
 
-        // Trailing junk after the comment, and truncation.
         let mut junk = good.clone();
         junk.extend_from_slice(b"junk");
         assert_eq!(
@@ -1541,7 +1385,6 @@ mod tests {
             assert!(inspect_ipa_facts(&good[..n]).is_err());
         }
 
-        // ZIP-encrypted bundle entries cannot be inspected.
         let mut zc = good.clone();
         zc[6] |= 1;
         zc[cd + 8] |= 1;
@@ -1550,7 +1393,6 @@ mod tests {
             (ErrorCode::Unsupported, detail::ZIP_ENCRYPTED)
         );
 
-        // Entry count over the cap.
         let mut many = good.clone();
         let eocd = many.len() - 22;
         let n = (MAX_IPA_ENTRIES as u16).wrapping_add(1);
@@ -1605,7 +1447,6 @@ mod tests {
                 "canary bytes in facts frame"
             );
         }
-        // Errors carry numbers only.
         let enc = zip(&[(&names[1], &app_binary(C, C, C, 0x7744), true)], false);
         let frame = handle_request(
             &WorkerRequest::InspectIpa {

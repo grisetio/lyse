@@ -1,12 +1,3 @@
-//! Unique-marker leak suite for the Binary Ninja engine (INV-RED-7).
-//!
-//! The canary sits in every target-controlled channel Binary Ninja can
-//! surface: code, data, import, and external symbols, string literals (narrow
-//! and wide), type and field names, arguments, labels, comments, annotations,
-//! enum members, register and instruction text, free syntax text, raw
-//! function bytes, WARP signature names, and garbage bytes. No output channel
-//! may contain it.
-
 mod common;
 
 use std::io::Cursor;
@@ -29,7 +20,6 @@ fn slice() -> SliceSha256 {
     SliceSha256::digest(b"sample")
 }
 
-/// Text a renderer could produce from a token without host overlays.
 fn shown(tokens: &[Token]) -> String {
     let mut s = String::new();
     for t in tokens {
@@ -68,7 +58,6 @@ fn pseudocode_tokens_carry_no_canary() {
     assert_no_canary("token text", shown(&out.tokens).as_bytes());
     assert_no_canary("stats", format!("{:?}", out.stats).as_bytes());
 
-    // Hostile names still resolve to closed references.
     let narrow = Handle::from_raw_bytes(
         HandleKind::Str,
         HandleLoc::Va(common::STR_VA),
@@ -87,7 +76,6 @@ fn pseudocode_tokens_carry_no_canary() {
     assert!(out.tokens.contains(&Token::StrRef(narrow)));
     assert!(out.tokens.contains(&Token::StrRef(wide)));
     assert!(out.tokens.contains(&Token::SymRef(import)));
-    // ENTRY matched the allowlisted WARP name, HELPER a hidden one.
     let memcpy = lyse_proto::token::lookup_safe_token("memcpy").unwrap();
     assert!(out.tokens.contains(&Token::SafeToken(memcpy)));
     assert!(out.tokens.contains(&Token::FnRef(common::HELPER)));
@@ -149,7 +137,6 @@ fn wire_frames_carry_no_canary_on_every_path() {
     for r in &reqs {
         input.extend(r.encode_frame().unwrap());
     }
-    // Malformed payload that embeds the canary.
     let junk = CANARY.as_bytes();
     input.extend(&(junk.len() as u32).to_le_bytes());
     input.extend(junk);
@@ -202,7 +189,6 @@ fn binary_streams_carry_no_canary() {
     assert!(out.stderr.is_empty());
 }
 
-/// A WARP path that does not parse must fail with fixed text only.
 #[test]
 fn binary_warp_errors_are_fixed_text() {
     let dir = std::env::temp_dir().join(format!("lyse-binja-warp-{}", std::process::id()));

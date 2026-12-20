@@ -1,20 +1,8 @@
-//! A classic BPF interpreter for seccomp programs.
-//!
-//! It runs a verified `sock_filter` program against a synthetic
-//! `seccomp_data`, with the semantics described in the kernel's public BPF
-//! documentation (`Documentation/networking/filter.rst`) for the opcode
-//! subset that `seccomp(2)` accepts. The tests use it to check every
-//! compiled filter on any build host, including macOS.
-
 use crate::bpf::*;
 
-/// Errors raised while running a program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EmuError {
-    /// The program failed [`verify`].
     Invalid(FilterError),
-    /// Execution ran past the end without a return. A verified program
-    /// cannot do this; the check guards against bugs in the interpreter.
     FellOffEnd,
 }
 
@@ -29,7 +17,6 @@ impl std::fmt::Display for EmuError {
 
 impl std::error::Error for EmuError {}
 
-/// Verify `prog`, run it on `data`, and return the 32-bit `SECCOMP_RET_*` value.
 pub fn run(prog: &[SockFilter], data: &SeccompData) -> Result<u32, EmuError> {
     verify(prog).map_err(EmuError::Invalid)?;
     let bytes = data.to_bytes();
@@ -67,7 +54,6 @@ pub fn run(prog: &[SockFilter], data: &SeccompData) -> Result<u32, EmuError> {
                     BPF_ADD => a.wrapping_add(src),
                     BPF_SUB => a.wrapping_sub(src),
                     BPF_MUL => a.wrapping_mul(src),
-                    // Division by a zero register makes the kernel return 0.
                     BPF_DIV => match a.checked_div(src) {
                         Some(v) => v,
                         None => return Ok(0),
@@ -112,7 +98,6 @@ pub fn run(prog: &[SockFilter], data: &SeccompData) -> Result<u32, EmuError> {
     Err(EmuError::FellOffEnd)
 }
 
-/// Run `prog` and decode the result as an [`Action`].
 pub fn run_action(prog: &[SockFilter], data: &SeccompData) -> Result<Option<Action>, EmuError> {
     run(prog, data).map(Action::from_ret_value)
 }
@@ -124,8 +109,6 @@ mod tests {
 
     #[test]
     fn hand_assembled_program() {
-        // A = nr; X = A; A = 7; A += X; mem[3] = A; A = 0; A = mem[3];
-        // if A >= 10 return A else return 1
         let prog = [
             SockFilter::load(OFF_NR),
             SockFilter::stmt(BPF_MISC | BPF_TAX, 0),
@@ -146,7 +129,7 @@ mod tests {
     #[test]
     fn alu_and_jumps() {
         let prog = [
-            SockFilter::load(OFF_ARGS), // A = args[0].lo
+            SockFilter::load(OFF_ARGS),
             SockFilter::stmt(BPF_ALU | BPF_LSH | BPF_K, 4),
             SockFilter::stmt(BPF_ALU | BPF_OR | BPF_K, 1),
             SockFilter::stmt(BPF_ALU | BPF_XOR | BPF_K, 0xff),
@@ -156,10 +139,8 @@ mod tests {
             SockFilter::stmt(BPF_RET | BPF_A, 0),
             SockFilter::ret(0xbeef),
         ];
-        // (3 << 4 | 1) ^ 0xff = 0xce; bit 0x100 clear, so JA skips to `ret A`.
         let d = SeccompData::raw(0, 0, [3, 0, 0, 0, 0, 0]);
         assert_eq!(run(&prog, &d).unwrap(), 0xce);
-        // (0x10 << 4 | 1) ^ 0xff = 0x1fe; bit 0x100 set, jt=3 lands on `ret 0xbeef`.
         let d = SeccompData::raw(0, 0, [0x10, 0, 0, 0, 0, 0]);
         assert_eq!(run(&prog, &d).unwrap(), 0xbeef);
     }

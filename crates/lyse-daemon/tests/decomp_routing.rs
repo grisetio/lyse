@@ -1,14 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! V3-2B decompiler routing over `lysed.sock`:
-//! - `ViewDeep`: explicit T3 (`w-ghidra`) of one function, library functions included,
-//!   gated on `decomp-deep` and on a provisioned T3 worker, with server-side `wait`
-//! - automatic `T2 -> T3` fallback for `ViewMiss --c` when T2 fails, times out, or returns
-//!   no tokens, and T3-only routing for rows without `decomp-fast` (RISC-V, MIPS)
-//! - the clean T2 error when T3 is unavailable or fails too
-//! - opt-in `Preanalyze` (whole-binary T2) while `Open` stays lazy
-//! - `ILP32` data model for 32-bit target rows
-
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsFd;
@@ -84,10 +75,6 @@ fn make_tree_writable(p: &Path) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Synthetic facts and tokens
-// ---------------------------------------------------------------------------
-
 fn asm_tokens(entry_va: u64) -> Vec<Token> {
     vec![
         Token::Number {
@@ -133,7 +120,6 @@ fn app_va(i: usize) -> u64 {
     BASE + (i as u64) * 0x100
 }
 
-/// `n_app` application functions at `BASE + i * 0x100`, then one library function.
 fn lib_va(n_app: usize) -> u64 {
     app_va(n_app)
 }
@@ -195,10 +181,6 @@ fn facts(format: TargetFormatIsa, n_app: usize) -> T0T1Facts {
         fn_bounds: Vec::new(),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Configurable Zone 2A mock
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
 enum T2Mode {
@@ -364,10 +346,6 @@ fn host_os_isa() -> HostOsIsa {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Harness
-// ---------------------------------------------------------------------------
-
 struct Harness {
     _dir: TempDir,
     state: PathBuf,
@@ -377,8 +355,6 @@ struct Harness {
 }
 
 impl Harness {
-    /// Start `lysed` with background T3 and background T2 off (unless `bg_t3`), then
-    /// open one sample and wait for the open job.
     fn open(label: &str, transport: RoutingZone2A, bg_t3: bool) -> Self {
         let dir = TempDir::new(label);
         let state = dir.path().to_path_buf();
@@ -474,7 +450,6 @@ impl Harness {
             .join(format!("0x{entry_va:x}.c"))
     }
 
-    /// `engine=` of the published `fn/0x<va>.c` header line.
     fn c_engine(&self, entry_va: u64) -> Option<String> {
         let f = File::open(self.fn_c_path(entry_va)).ok()?;
         let mut line = String::new();
@@ -512,10 +487,6 @@ impl Drop for Harness {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ViewDeep
-// ---------------------------------------------------------------------------
-
 #[test]
 fn view_deep_runs_t3_on_any_function_and_honors_wait() {
     let h = Harness::open(
@@ -525,7 +496,6 @@ fn view_deep_runs_t3_on_any_function_and_honors_wait() {
     );
     let lib = lib_va(2);
 
-    // `wait = true`: the answer is the terminal `JobStatus` of a `decomp_t3` job.
     let resp = h.req(&DaemonRequest::ViewDeep {
         slice_sha256: h.slice,
         entry_va: lib,
@@ -544,13 +514,11 @@ fn view_deep_runs_t3_on_any_function_and_honors_wait() {
         }
         other => panic!("expected JobStatus, got {other:?}"),
     }
-    // Explicit T3 decompiles library functions (background T3 never does).
     assert_eq!(h.t3_calls_now(), vec![lib]);
     assert_eq!(h.c_engine(lib).as_deref(), Some("ghidra"));
     assert!(h.transport.t2_calls().is_empty());
     assert_eq!(h.job_rows(JobKind::DecompT3), vec![(0, "done".to_string())]);
 
-    // `wait = false`: `JobAccepted`; a function that already has T3 output is not redone.
     let job = Harness::accepted(h.req(&DaemonRequest::ViewDeep {
         slice_sha256: h.slice,
         entry_va: lib,
@@ -560,7 +528,6 @@ fn view_deep_runs_t3_on_any_function_and_honors_wait() {
     assert_eq!(h.wait(job).0, JobState::Done);
     assert_eq!(h.t3_calls_now(), vec![lib]);
 
-    // Unknown function: the job fails `NotFound(entry_va)`.
     let resp = h.req(&DaemonRequest::ViewDeep {
         slice_sha256: h.slice,
         entry_va: 0xdead_0000,
@@ -579,7 +546,6 @@ fn view_deep_runs_t3_on_any_function_and_honors_wait() {
 
 #[test]
 fn view_deep_is_unsupported_without_decomp_deep_or_w_ghidra() {
-    // No `decomp-deep` cell for the row.
     let h = Harness::open(
         "view-deep-nocap",
         RoutingZone2A::new(TargetFormatIsa::MachoArm64, 2).without_cell(Operation::DecompDeep),
@@ -598,7 +564,6 @@ fn view_deep_is_unsupported_without_decomp_deep_or_w_ghidra() {
     assert!(h.job_rows(JobKind::DecompT3).is_empty());
     drop(h);
 
-    // The transport knows `w-ghidra` is absent.
     let h = Harness::open(
         "view-deep-noworker",
         RoutingZone2A::new(TargetFormatIsa::MachoArm64, 2).t3_provisioned(Some(false)),
@@ -614,14 +579,9 @@ fn view_deep_is_unsupported_without_decomp_deep_or_w_ghidra() {
         matches!(resp, DaemonResponse::Unsupported { .. }),
         "{resp:?}"
     );
-    // Background T3 is not queued for an absent worker either.
     assert!(h.job_rows(JobKind::DecompT3).is_empty());
     assert!(h.t3_calls_now().is_empty());
 }
-
-// ---------------------------------------------------------------------------
-// Automatic T2 -> T3 fallback
-// ---------------------------------------------------------------------------
 
 #[test]
 fn view_miss_c_falls_back_to_t3_when_t2_fails_times_out_or_is_empty() {
@@ -644,14 +604,12 @@ fn view_miss_c_falls_back_to_t3_when_t2_fails_times_out_or_is_empty() {
         assert_eq!(h.transport.t2_calls(), vec![va], "{label}");
         assert_eq!(h.t3_calls_now(), vec![va], "{label}");
         assert_eq!(h.c_engine(va).as_deref(), Some("ghidra"), "{label}");
-        // The fast path stays a `decomp_t2` job.
         assert_eq!(h.job_rows(JobKind::DecompT2).len(), 1, "{label}");
     }
 }
 
 #[test]
 fn view_miss_c_keeps_t2_result_when_t3_is_unavailable_or_fails() {
-    // T3 not provisioned (`--disable-bg-t3`, transport cannot tell): clean T2 error.
     let h = Harness::open(
         "no-t3",
         RoutingZone2A::new(TargetFormatIsa::MachoArm64, 2)
@@ -666,7 +624,6 @@ fn view_miss_c_keeps_t2_result_when_t3_is_unavailable_or_fails() {
     assert!(h.t3_calls_now().is_empty());
     drop(h);
 
-    // The transport knows `w-ghidra` is absent, even with background T3 enabled.
     let h = Harness::open(
         "no-worker",
         RoutingZone2A::new(TargetFormatIsa::MachoArm64, 2)
@@ -682,7 +639,6 @@ fn view_miss_c_keeps_t2_result_when_t3_is_unavailable_or_fails() {
     assert!(h.t3_calls_now().is_empty());
     drop(h);
 
-    // T3 is tried but fails too: the T2 error is reported, not the T3 one.
     let h = Harness::open(
         "t3-fails",
         RoutingZone2A::new(TargetFormatIsa::MachoArm64, 2)
@@ -699,7 +655,6 @@ fn view_miss_c_keeps_t2_result_when_t3_is_unavailable_or_fails() {
     assert_eq!(h.t3_calls_now(), vec![app_va(0)]);
     drop(h);
 
-    // T2 returns no tokens and T3 fails: nothing to publish, a typed worker failure.
     let h = Harness::open(
         "empty-t3-fails",
         RoutingZone2A::new(TargetFormatIsa::MachoArm64, 2)
@@ -764,7 +719,6 @@ fn view_miss_c_on_rows_without_decomp_fast_routes_to_t3() {
         assert_eq!(h.t3_calls_now(), vec![va], "{format:?}");
         assert_eq!(h.c_engine(va).as_deref(), Some("ghidra"), "{format:?}");
 
-        // No T2 engine covers the row, so whole-binary T2 is unsupported.
         let resp = h.req(&DaemonRequest::Preanalyze {
             slice_sha256: h.slice,
             wait: false,
@@ -776,7 +730,6 @@ fn view_miss_c_on_rows_without_decomp_fast_routes_to_t3() {
         );
     }
 
-    // Without a T3 worker the row stays unsupported and creates no job.
     let h = Harness::open(
         "t3-only-absent",
         RoutingZone2A::new(TargetFormatIsa::ElfRiscv64, 2).t3_provisioned(Some(false)),
@@ -791,10 +744,6 @@ fn view_miss_c_on_rows_without_decomp_fast_routes_to_t3() {
     assert!(h.job_rows(JobKind::DecompT3).is_empty());
 }
 
-// ---------------------------------------------------------------------------
-// Preanalyze
-// ---------------------------------------------------------------------------
-
 #[test]
 fn preanalyze_is_opt_in_and_decompiles_every_app_function_in_batches() {
     const N_APP: usize = 40;
@@ -804,7 +753,6 @@ fn preanalyze_is_opt_in_and_decompiles_every_app_function_in_batches() {
         false,
     );
 
-    // `Open` alone stays lazy: no decompilation and no C files.
     assert!(h.transport.batch_calls().is_empty());
     assert!(h.transport.t2_calls().is_empty());
     assert!(h.job_rows(JobKind::DecompT2).is_empty());
@@ -841,11 +789,9 @@ fn preanalyze_is_opt_in_and_decompiles_every_app_function_in_batches() {
     for i in 0..N_APP {
         assert_eq!(h.c_engine(app_va(i)).as_deref(), Some("kuna"), "fn {i}");
     }
-    // Library functions are not decompiled.
     assert!(!h.fn_c_path(lib_va(N_APP)).exists());
     assert_eq!(h.job_rows(JobKind::DecompT2), vec![(0, "done".to_string())]);
 
-    // A second run finds nothing left; `wait = false` answers `JobAccepted`.
     let job = Harness::accepted(h.req(&DaemonRequest::Preanalyze {
         slice_sha256: h.slice,
         wait: false,
@@ -895,10 +841,6 @@ fn preanalyze_without_workspace_fails_not_found_and_respects_caps() {
     assert!(h.job_rows(JobKind::DecompT2).is_empty());
 }
 
-// ---------------------------------------------------------------------------
-// ILP32 data model
-// ---------------------------------------------------------------------------
-
 #[test]
 fn thirty_two_bit_rows_use_ilp32_data_model() {
     use lyse_render::DataModel;
@@ -929,7 +871,6 @@ fn thirty_two_bit_rows_use_ilp32_data_model() {
         assert_eq!(ws.data_model().unwrap(), want, "{format:?}");
     }
 
-    // Through `lysed`: a 32-bit Arm ELF opens and its workspace reads back as ILP32.
     for format in [TargetFormatIsa::ElfX86, TargetFormatIsa::ElfArm32] {
         let mut h = Harness::open(
             &format!("dm-open-{}", format.as_str()),

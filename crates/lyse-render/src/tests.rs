@@ -17,10 +17,6 @@ use lyse_proto::wire::{
 
 use crate::*;
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 const SP: Token = Token::Layout(Layout::Space);
 const NL: Token = Token::Layout(Layout::Newline);
 const IN: Token = Token::Layout(Layout::Indent);
@@ -85,7 +81,6 @@ fn str_handle(raw: &[u8]) -> Handle {
     Handle::from_raw_bytes(HandleKind::Str, HandleLoc::Va(0x403000), raw)
 }
 
-/// `int sub_401230(int64_t v0) { ... }` exercising every C-side token kind.
 fn c_tokens(h: Handle) -> Vec<Token> {
     vec![
         kw(Keyword::Int),
@@ -279,7 +274,6 @@ const ALL_TIERS: [ClaimTier; 4] = [
 
 const TYPE_DECL: &str = "struct hdr { uint32_t magic; uint64_t len; char *name; }";
 
-/// Overlay with a winning `name`, `sig`, `note`, data `name`, and `type`.
 fn claimed_overlay() -> ClaimsOverlay {
     let mut o = ClaimsOverlay::new(DataModel::Lp64);
     let s = ClaimSubject::Function(FN_VA);
@@ -471,10 +465,6 @@ fn assert_header_roundtrip(text: &str, header: &FnFileHeader) {
     assert_eq!(FnFileHeader::parse_line(first).unwrap(), *header);
 }
 
-// ---------------------------------------------------------------------------
-// Token IR rendering
-// ---------------------------------------------------------------------------
-
 #[test]
 fn renders_c_pseudocode_with_host_defaults() {
     let h = str_handle(b"hello world\n");
@@ -651,10 +641,6 @@ fn header_kind_mismatch_is_rejected() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// INV-RED-3: table bounds
-// ---------------------------------------------------------------------------
-
 #[test]
 fn inv_red_3_out_of_bounds_indices_are_rejected() {
     let o = ClaimsOverlay::default();
@@ -675,7 +661,6 @@ fn inv_red_3_out_of_bounds_indices_are_rejected() {
             _ => unreachable!(),
         };
         let want = Err(RenderError::InvalidTableIndex { table, index });
-        // The bad token sits after valid ones: no partial output may escape.
         let stream = [mn("ret"), SP, bad];
         assert_eq!(render_tokens(&stream, &o), want);
         assert_eq!(render_function_c(&c_header(), &stream, &o), want);
@@ -745,10 +730,6 @@ fn inv_red_3_idx_safe_token_bounds() {
     assert_eq!(render_idx_files(&f, &o), want);
 }
 
-// ---------------------------------------------------------------------------
-// Claims overlay
-// ---------------------------------------------------------------------------
-
 #[test]
 fn overlay_precedence_selects_displayed_name() {
     let mut o = ClaimsOverlay::default();
@@ -778,12 +759,10 @@ fn overlay_precedence_selects_displayed_name() {
     o.apply_candidates(s, &cands).unwrap();
     assert_eq!(o.fn_name(FN_VA), Some("gamma_fn"));
 
-    // A stale verified claim ranks as Evidenced; the later Evidenced revision wins.
     cands[2].0.stale_verified = true;
     o.apply_candidates(s, &cands).unwrap();
     assert_eq!(o.fn_name(FN_VA), Some("beta_fn"));
 
-    // Within a tier, an uncontradicted claim beats a later contradicted one.
     cands[1].0.contradicted = true;
     cands[2].0.rev = 2;
     o.apply_candidates(s, &cands).unwrap();
@@ -834,7 +813,6 @@ fn overlay_rejects_values_that_fail_inv_clm_1() {
     }
     assert_eq!(o, ClaimsOverlay::default());
 
-    // Valid but not shown in rendered files.
     assert_eq!(
         o.set_winner(ClaimSubject::Data(1), &ClaimValue::Type(TYPE_DECL.into())),
         Ok(ApplyOutcome::NotRendered)
@@ -853,7 +831,6 @@ fn type_layout_maps_field_offsets() {
     assert_eq!(o.field_name(1, 8), Some("count"));
     assert_eq!(o.field_name(1, 16), Some("data"));
     assert_eq!(o.field_name(1, 24), Some("next"));
-    // Unknown nested size: layout stops, later fields keep host defaults.
     assert_eq!(o.field_name(1, 32), None);
     assert_eq!(o.field_name(1, 36), None);
 
@@ -913,10 +890,6 @@ fn type_layout_maps_field_offsets() {
         "pkt next field_0x20 type_99"
     );
 }
-
-// ---------------------------------------------------------------------------
-// INV-CLM-3: no tier labels in fn/ or idx/
-// ---------------------------------------------------------------------------
 
 const TIER_LABELS: [&str; 6] = [
     "Guess",
@@ -1100,10 +1073,6 @@ fn inv_clm_3_host_vocabulary_has_no_tier_words() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Unique-marker leak check (§6.6)
-// ---------------------------------------------------------------------------
-
 fn utf16(s: &str, le: bool) -> Vec<u8> {
     s.encode_utf16()
         .flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() })
@@ -1135,7 +1104,6 @@ fn unique_marker_never_reaches_rendered_output() {
         let mut toks = c_tokens(s);
         toks.extend([NL, Token::SymRef(y), NL, Token::StrRef(s)]);
 
-        // Claims that try to carry the marker with injection syntax are rejected.
         let mut o = claimed_overlay();
         let f = ClaimSubject::Function(FN_VA);
         let inj = format!("{marker} */");
@@ -1189,10 +1157,6 @@ fn unique_marker_never_reaches_rendered_output() {
         assert!(!out.lines().skip(1).any(|l| l.starts_with("// lyse")));
     }
 }
-
-// ---------------------------------------------------------------------------
-// idx/ files
-// ---------------------------------------------------------------------------
 
 #[test]
 fn idx_files_are_deterministic_and_exact() {
@@ -1281,10 +1245,6 @@ fn idx_manifest_entries_feed_manifest() {
     assert!(text.contains("idx.functions.tsv=42:3:"));
 }
 
-// ---------------------------------------------------------------------------
-// Atomic publication
-// ---------------------------------------------------------------------------
-
 #[test]
 fn write_atomic_publishes_with_mode_and_no_leftovers() {
     use std::os::unix::fs::PermissionsExt;
@@ -1294,7 +1254,6 @@ fn write_atomic_publishes_with_mode_and_no_leftovers() {
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o444);
 
-    // Replacing a read-only file works because rename needs only directory write access.
     write_atomic(&dir.0, "a.tsv", b"two\n", PublishMode::OwnerWritable).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"two\n");
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -1303,7 +1262,6 @@ fn write_atomic_publishes_with_mode_and_no_leftovers() {
     for bad in ["", ".", "..", "../x", "a/b", ".hidden"] {
         assert!(write_atomic(&dir.0, bad, b"x", PublishMode::ReadOnly).is_err());
     }
-    // Missing directory: error and nothing created.
     assert!(write_atomic(&dir.0.join("missing"), "a", b"x", PublishMode::ReadOnly).is_err());
 
     let names: Vec<String> = std::fs::read_dir(&dir.0)
@@ -1333,13 +1291,11 @@ fn publish_fn_and_idx_files() {
     assert_eq!(p2, fn_dir.join("0x401230.asm"));
     assert_eq!(fn_file_name(0xdead, FnRenderKind::Asm), "0xdead.asm");
 
-    // Header round-trip on every published fn/ file.
     for (path, header) in [(&p, c_header()), (&p2, asm_h)] {
         let text = std::fs::read_to_string(path).unwrap();
         assert_header_roundtrip(&text, &header);
     }
 
-    // A file whose header disagrees with the target name is refused.
     let mut other = c_header();
     other.generation += 1;
     assert!(publish_fn_file(&fn_dir, &other, &c).is_err());
@@ -1368,16 +1324,13 @@ fn idx_function_name_precedence_is_claim_lib_sym_default() {
         line.split('\t').nth(3).unwrap().to_string()
     };
 
-    // Symbol safe token names an app function with no claim and no library match.
     let base = sample_facts(h);
     assert_eq!(name_of(&base, &ClaimsOverlay::default(), 0x401600), "main");
 
-    // A library match wins over the symbol safe token.
     let mut f = base.clone();
     f.functions[2].lib_match = lookup_safe_token("memcpy");
     assert_eq!(name_of(&f, &ClaimsOverlay::default(), 0x401600), "memcpy");
 
-    // A winning claim wins over both.
     let mut o = ClaimsOverlay::default();
     assert_eq!(
         o.set_winner(
@@ -1388,7 +1341,6 @@ fn idx_function_name_precedence_is_claim_lib_sym_default() {
     );
     assert_eq!(name_of(&f, &o, 0x401600), "entry_point");
 
-    // Neither: host default.
     let mut f = base;
     f.functions[2].sym_safe_token = None;
     assert_eq!(
@@ -1397,7 +1349,6 @@ fn idx_function_name_precedence_is_claim_lib_sym_default() {
     );
 }
 
-/// `tags` cell of the `idx/functions.tsv` row for `va`.
 fn tags_of(f: &WorkspaceFacts, va: u64) -> String {
     let files = render_idx_files(f, &ClaimsOverlay::default()).unwrap();
     let mut lines = files[0].contents.lines();
@@ -1416,17 +1367,14 @@ fn tags_of(f: &WorkspaceFacts, va: u64) -> String {
 fn idx_functions_tags_decode_fn_flags_to_closed_labels() {
     let mut f = sample_facts(str_handle(b"x"));
 
-    // Legacy rows (no `fn.flags` column, read as 0) render `-`.
     f.functions[2].flags = 0;
     assert_eq!(tags_of(&f, 0x401600), "-");
 
-    // Each bit maps to exactly its label.
     for (bit, label) in FN_FLAG_LABELS {
         f.functions[2].flags = bit;
         assert_eq!(tags_of(&f, 0x401600), label);
     }
 
-    // Labels are comma-joined in ascending bit order, independent of how the bits were set.
     f.functions[2].flags = FN_FLAG_RODATA_REF | FN_FLAG_LOOP | FN_FLAG_CRYPTO_CONST;
     assert_eq!(tags_of(&f, 0x401600), "loop,crypto-const,rodata");
     f.functions[2].flags = FN_FLAGS_KNOWN;
@@ -1437,7 +1385,6 @@ fn idx_functions_tags_decode_fn_flags_to_closed_labels() {
     f.functions[2].flags = FN_FLAG_CRYPTO_ISA | FN_FLAG_BITMIX;
     assert_eq!(tags_of(&f, 0x401600), "crypto-isa,bitmix");
 
-    // Undefined bits never reach the cell: alone they render `-`, mixed they are dropped.
     f.functions[2].flags = !FN_FLAGS_KNOWN;
     assert_eq!(tags_of(&f, 0x401600), "-");
     f.functions[2].flags = !FN_FLAGS_KNOWN | FN_FLAG_SWITCH;
@@ -1448,7 +1395,6 @@ fn idx_functions_tags_decode_fn_flags_to_closed_labels() {
 fn idx_functions_tags_are_closed_vocabulary_for_every_flag_mask() {
     let allowed: Vec<&str> = FN_FLAG_LABELS.iter().map(|(_, l)| *l).collect();
     let mut f = sample_facts(str_handle(b"x"));
-    // Every subset of the known bits, plus each subset with all unknown bits set.
     for mask in 0..=FN_FLAGS_KNOWN {
         if mask & !FN_FLAGS_KNOWN != 0 {
             continue;
@@ -1480,7 +1426,6 @@ fn idx_cells_carry_no_raw_text_or_tier_words() {
     for f in &files {
         assert!(!contains_tier_word(&f.contents), "{}", f.name);
         assert!(!f.contents.contains("secret-string-bytes"), "{}", f.name);
-        // The compact hash never spells the full 64-hex digest or its algorithm name.
         assert!(!f.contents.contains("lyse-fnhash-v1"), "{}", f.name);
     }
 }
@@ -1517,12 +1462,10 @@ fn publish_idx_files_cached_skips_unchanged_files() {
     let inode = |name: &str| std::fs::metadata(dir.0.join(name)).unwrap().ino();
     let before: Vec<u64> = IDX_FILE_NAMES.iter().map(|n| inode(n)).collect();
 
-    // Unchanged input: nothing is rewritten (every inode survives).
     publish_idx_files_cached(&dir.0, &files, &mut cache).unwrap();
     let same: Vec<u64> = IDX_FILE_NAMES.iter().map(|n| inode(n)).collect();
     assert_eq!(before, same);
 
-    // A claim changes only the files that display function names.
     let changed = render_idx_files(&sample_facts(h), &claimed_overlay()).unwrap();
     publish_idx_files_cached(&dir.0, &changed, &mut cache).unwrap();
     for (i, f) in changed.iter().enumerate() {
@@ -1534,12 +1477,10 @@ fn publish_idx_files_cached_skips_unchanged_files() {
         assert_eq!(rewritten, f.contents != files[i].contents, "{}", f.name);
     }
 
-    // A cached file deleted behind the cache's back is written again.
     std::fs::remove_file(dir.0.join("segments.tsv")).unwrap();
     publish_idx_files_cached(&dir.0, &changed, &mut cache).unwrap();
     assert!(dir.0.join("segments.tsv").is_file());
 
-    // The uncached wrapper always writes, and no temporary files are left.
     publish_idx_files(&dir.0, &files).unwrap();
     assert_eq!(dir_names(&dir.0), {
         let mut v: Vec<String> = IDX_FILE_NAMES.iter().map(|s| s.to_string()).collect();
@@ -1565,7 +1506,6 @@ fn fast_atomic_helpers_publish_with_mode_and_no_leftovers() {
         let name = format!("0x{i:x}.asm");
         let p =
             write_atomic_batch_file(&dir.0, &name, name.as_bytes(), PublishMode::ReadOnly).unwrap();
-        // Visible immediately, before the batch's directory sync.
         assert_eq!(std::fs::read(&p).unwrap(), name.as_bytes());
         assert_eq!(mode_of(&p), 0o444);
     }
@@ -1673,8 +1613,6 @@ fn ilp32_type_layout_uses_4_byte_long_and_pointers() {
     assert_eq!(o.field_name(1, 16), Some("tag"));
     assert_eq!(o.field_name(1, 20), Some("b"));
 
-    // An 8-byte scalar at an offset that is 4 mod 8 lands where the ABI decides
-    // (i386 System V: 4, Arm EABI: 8), so the layout stops there.
     o.set_winner(
         ClaimSubject::Type(2),
         &ClaimValue::Type("struct t { int a; uint64_t b; int c; }".into()),
@@ -1684,7 +1622,6 @@ fn ilp32_type_layout_uses_4_byte_long_and_pointers() {
     assert_eq!(o.field_name(2, 4), None);
     assert_eq!(o.field_name(2, 8), None);
 
-    // Already 8-aligned: every ILP32 ABI agrees.
     o.set_winner(
         ClaimSubject::Type(3),
         &ClaimValue::Type("struct u { int a; int b; uint64_t c; int d; }".into()),

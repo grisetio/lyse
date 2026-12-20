@@ -46,7 +46,6 @@ def parse_zword_sweep_tsv(tsv_path):
 
 
 def bench_zword_tiny(target_id, bin_path, switch_va):
-    # Cold sweep + 1 warmup + 5 timed fresh-store sweeps
     sweep_runs = []
     parsed_rows = None
     for i in range(6):
@@ -73,8 +72,6 @@ def bench_zword_tiny(target_id, bin_path, switch_va):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    # Single-function on-demand latency on tiny_switch:
-    # (a) cold store default, (b) cold store --assume-entry, (c) warm store
     fn_cold_default = []
     fn_cold_assume = []
     for i in range(6):
@@ -91,9 +88,7 @@ def bench_zword_tiny(target_id, bin_path, switch_va):
     warm_rss = []
     tmp_warm = Path(tempfile.mkdtemp(prefix="zw_warm_"))
     try:
-        # Prepare store once
         prep = run_timed([ZWORD_BIN, "prepare", "--store", tmp_warm / "s", "--wait", bin_path])
-        # Warmup + 5 measured
         for i in range(6):
             r = run_timed([ZWORD_BIN, "decompile", "--store", tmp_warm / "s", bin_path, switch_va])
             if i > 0:
@@ -155,7 +150,6 @@ def bench_kuna_tiny(target_id, bin_path, switch_va):
             "returncode": r["returncode"],
         })
 
-    # Single-function on-demand latency on tiny_switch (matching w-kuna exact args)
     fn_runs = []
     fn_rss = []
     fn_ok_cnt = 0
@@ -207,7 +201,6 @@ def bench_ghidra_tiny(target_id, bin_path, switch_va):
     sweep_runs = []
     parsed_doc = None
     out_json = OUT_DIR / f"tmp_ghidra_{target_id}.json"
-    # Cold run + 2 repeated runs (Ghidra takes ~15-20s each)
     for i in range(3):
         r = run_ghidra(bin_path, "sweep", [out_json, "30"], out_json, timeout=180)
         if i == 0:

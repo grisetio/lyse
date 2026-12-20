@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Pinned Ed25519 attestation signature verification (§3.2, §7.1, INV-ATT-4).
-
 use std::fs;
 use std::path::Path;
 
@@ -12,7 +10,6 @@ use lyse_proto::id::Sha256;
 
 use crate::error::CliError;
 
-/// Verifier loaded from the root-pinned `trust.pub` public key.
 #[derive(Debug, Clone)]
 pub struct TrustVerifier {
     key: VerifyingKey,
@@ -20,8 +17,6 @@ pub struct TrustVerifier {
 }
 
 impl TrustVerifier {
-    /// Load and parse `trust.pub` (supports raw 32-byte key or 64-char hex, optionally
-    /// prefixed with `lyse-pub-v1:`). Any read or format failure exits with code 9.
     pub fn load(path: &Path) -> Result<Self, CliError> {
         let bytes = fs::read(path).map_err(|_| {
             CliError::integrity(format!(
@@ -59,8 +54,6 @@ impl TrustVerifier {
         })
     }
 
-    /// Strictly verify the Ed25519 signature over `payload_blob`, decode the 20-field
-    /// `AttestationPayload`, and verify `key_id` matches the pinned public key (INV-ATT-4).
     pub fn verify_attestation(
         &self,
         payload_blob: &[u8],

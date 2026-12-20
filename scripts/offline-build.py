@@ -45,9 +45,6 @@ def fail(title: str, cp: subprocess.CompletedProcess) -> int:
 
 
 def fixed_output_drvs(show: dict) -> list[str]:
-    # `nix derivation show` returns {drv: {...}} or, in newer formats,
-    # {"derivations": {drv: {...}}}. A fixed-output derivation has an
-    # output with a content hash.
     drvs = show.get("derivations", show)
     out = []
     for path, drv in drvs.items():
@@ -81,7 +78,6 @@ def main(argv: list[str]) -> int:
         return 0
     installables = [f"{args.flake}#packages.{system}.{a}" for a in attrs]
 
-    # Phase 1: fetch.
     cp = run(["nix", "flake", "archive", args.flake])
     if cp.returncode != 0:
         return fail("nix flake archive", cp)
@@ -94,7 +90,6 @@ def main(argv: list[str]) -> int:
         if cp.returncode != 0:
             return fail("realising fixed-output derivations", cp)
 
-    # Phase 2: build offline, no substitution.
     offline = ["--offline", "--option", "substitute", "false", "--option", "builders-use-substitutes", "false"]
     dry = run(["nix", "build", "--dry-run", "--no-link", *offline, *installables])
     m = re.search(r"these (\d+) derivations? will be built", dry.stderr)

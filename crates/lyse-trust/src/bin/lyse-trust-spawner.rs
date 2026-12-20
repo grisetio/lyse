@@ -1,11 +1,3 @@
-//! Minimal Zone 2B privilege-dropping spawner binary (`lyse-trust-spawner`, §5.3).
-//!
-//! Accepts a closed set of three minimal message types (`SpawnVmm` + 3 read-only FDs,
-//! `KillVm`, `ProveVmm`) over an inherited Unix socketpair from `lyse-trustd`, forks,
-//! drops privileges to `lyse-verify` UID/GID, sets `PR_SET_NO_NEW_PRIVS` + Landlock/seccomp
-//! (Linux) or runs under `nix/seatbelt-vmm.sb` (macOS), and execs `lyse-vmm`.
-//! Reads NO target bytes and has NO access to signing keys.
-
 use std::os::fd::RawFd;
 use std::path::PathBuf;
 use std::process::ExitCode;

@@ -1,15 +1,3 @@
-//! `lyse-bench leak`: the unique-marker leak suite (ARCHITECTURE.md 9.5,
-//! INV-RED-1..7, INV-DB-5, INV-OUT-1).
-//!
-//! A fresh random marker is compiled into canary binaries in every channel
-//! the target controls. The canaries go through the Zone 2A workers (with
-//! hostile `kuna` and headless-Ghidra stand-ins), the host-side publisher
-//! (`lyse-render` with a claims overlay that carries injection probes),
-//! `lyse-trust` (hostile claims in every kind), and every `lyse` verb. Every
-//! output channel is then scanned for the marker in UTF-8, UTF-16LE, and
-//! UTF-16BE. The marker may appear only in `lyse view str@`/`sym@` and
-//! `lyse mem --ascii` output, and only inside a well-formed untrusted frame.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Range;
@@ -96,9 +84,7 @@ clang is missing. Exits 0 only when no marker occurrence is found outside an
 allowed frame and every listed output channel was scanned.
 ";
 
-/// Commands whose output may carry target bytes inside untrusted frames.
 const ALLOWED_CLASSES: &[&str] = &["cli.view-str", "cli.view-sym", "cli.mem-ascii"];
-/// Frame kind each allowed command must use (same order as [`ALLOWED_CLASSES`]).
 const ALLOWED_KINDS: &[&str] = &["str", "sym", "mem-ascii"];
 
 struct Opts {
@@ -121,10 +107,8 @@ struct ChannelStat {
     bytes: u64,
 }
 
-/// Scan bookkeeping for one run.
 struct Scanner {
     marker: Marker,
-    /// Second token carried by `impl` injection probes: framed only.
     impl_token: String,
     channels: BTreeMap<String, ChannelStat>,
     leaks: Vec<Leak>,
@@ -135,8 +119,6 @@ struct Scanner {
     truncated_frames: usize,
     verbose: bool,
     repeats: BTreeMap<String, usize>,
-    /// `lyse view sym@` calls on `fn.sym` handles, and the framed marker occurrences
-    /// they produced (positive control for the function-symbol channel).
     fn_sym_views: usize,
     fn_sym_hits: usize,
 }
@@ -166,15 +148,12 @@ impl Scanner {
         s.bytes += bytes.len() as u64;
     }
 
-    /// No occurrence allowed.
     fn scan(&mut self, class: &str, label: &str, bytes: &[u8]) {
         self.count(class, bytes);
         let name = format!("{class}:{label}");
         self.leaks.extend(leaks_in(&self.marker, &name, bytes, &[]));
     }
 
-    /// Text output: frames must be well-formed; occurrences only inside frame
-    /// bodies, and only for the allowed classes.
     fn scan_text(&mut self, class: &str, label: &str, bytes: &[u8]) {
         self.count(class, bytes);
         let name = format!("{class}:{label}");
@@ -201,7 +180,6 @@ impl Scanner {
             }
         }
         let bodies: Vec<Range<usize>> = frames.iter().map(|f| f.body.clone()).collect();
-        // Only frames of the kind the command must emit may hold the marker.
         let allowed: Vec<Range<usize>> = ALLOWED_CLASSES
             .iter()
             .position(|c| *c == class)
@@ -225,7 +203,6 @@ impl Scanner {
             .count();
         self.leaks
             .extend(leaks_in(&self.marker, &name, bytes, allowed));
-        // The impl injection token may be shown only inside frames.
         let tok_owned = self.impl_token.clone();
         let tok = tok_owned.as_bytes();
         let mut at = 0;
@@ -248,7 +225,6 @@ impl Scanner {
         }
     }
 
-    /// Record a failure once per (channel, rule); repeats are counted.
     fn fail_once(&mut self, class: &str, rule: &str, msg: String) {
         let key = format!("{class}/{rule}");
         let n = self.repeats.entry(key).or_insert(0);
@@ -267,7 +243,6 @@ impl Scanner {
         }
     }
 
-    /// Every TEXT and BLOB cell of a SQLite file.
     fn scan_cells(&mut self, class: &str, db: &Path) {
         let mut found = Vec::new();
         let mut bytes_total = 0u64;
@@ -306,7 +281,6 @@ impl Scanner {
             &run.label,
             &run.captured.stderr,
         );
-        // Decoded responses carry only closed types; rendering them is checked downstream.
         if self.verbose {
             println!(
                 "  {:<24} exit {:>3} {:>6} ms  {} responses{}",
@@ -365,7 +339,6 @@ pub fn cmd_leak(args: &mut lexopt::Parser) -> Result<i32> {
     run(o)
 }
 
-/// `channels.tsv`: `<channel>\t<in|out>\t<description>`.
 fn load_channels(path: &Path) -> Result<Vec<(String, String)>> {
     let text = fs::read_to_string(path).map_err(|e| err(format!("{}: {e}", path.display())))?;
     let mut out = Vec::new();
@@ -421,7 +394,6 @@ fn run(o: Opts) -> Result<i32> {
     let w_native = discover_bin(o.w_native.as_deref(), "LYSE_W_NATIVE", "w-native");
     let w_kuna = discover_bin(o.w_kuna.as_deref(), "LYSE_W_KUNA", "w-kuna");
     let w_ghidra = discover_bin(o.w_ghidra.as_deref(), "LYSE_W_GHIDRA", "w-ghidra");
-    // The CLI runs with the state root as its working directory: use an absolute path.
     let lyse =
         discover_bin(o.lyse.as_deref(), "LYSE_CLI", "lyse").map(|p| p.canonicalize().unwrap_or(p));
     println!(
@@ -445,7 +417,6 @@ fn run(o: Opts) -> Result<i32> {
     let mut sc = Scanner::new(marker, format!("INJI_{}", random_token(12)?), o.verbose);
     self_test(&mut sc);
 
-    // ---- canaries --------------------------------------------------------
     if !o.clang.exists() {
         return Err(err(format!(
             "clang not found at {} (pass --clang)",
@@ -476,7 +447,6 @@ fn run(o: Opts) -> Result<i32> {
         set.skipped.len()
     );
 
-    // ---- Zone 2A ----------------------------------------------------------
     let layout = StateLayout::new(&state_root);
     layout.create_skeleton()?;
     layout.write_caps()?;
@@ -517,7 +487,6 @@ fn run(o: Opts) -> Result<i32> {
         );
     }
 
-    // ---- lyse-trust claims (primary slice) ---------------------------------
     let primary = slices.iter().position(|(id, s)| {
         s.slice_id == SliceId::Thin && !s.facts.fns.is_empty() && !id.starts_with("bad-")
     });
@@ -550,7 +519,6 @@ fn run(o: Opts) -> Result<i32> {
             fs::copy(trust_root.join("trust.pub"), layout.trust_pub())?;
             let trust_claims_db = trust_root.join("trust-pub/claims.db");
             if trust_claims_db.is_file() {
-                // Use lyse-trust's own published snapshot directly (no republishing workaround).
                 write_readonly(&layout.claims_db(), &fs::read(&trust_claims_db)?)?;
             }
         }
@@ -559,7 +527,6 @@ fn run(o: Opts) -> Result<i32> {
             .push("no thin slice with functions: claim injection not run".into()),
     }
 
-    // ---- decompilers and publication ---------------------------------------
     let mut jobs = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for (k, (id, s)) in slices.iter().enumerate() {
@@ -645,7 +612,6 @@ fn run(o: Opts) -> Result<i32> {
     let workspaces: Vec<String> = seen.into_iter().collect();
     println!("  workspaces: {} published", workspaces.len());
 
-    // ---- lyse CLI ------------------------------------------------------------
     match &lyse {
         Some(bin) => {
             let canary0 = set
@@ -670,11 +636,9 @@ fn run(o: Opts) -> Result<i32> {
             .push("lyse CLI not found (pass --lyse-cli or set LYSE_CLI)".into()),
     }
 
-    // ---- published state and trust state --------------------------------------
     scan_state(&mut sc, &layout)?;
     scan_trust(&mut sc, &trust_root)?;
 
-    // ---- real compiled corpus fixtures (--corpus-dir) ----------------------------
     if let Some(dir) = &o.corpus_dir {
         scan_corpus_fixtures(
             &mut sc,
@@ -687,7 +651,6 @@ fn run(o: Opts) -> Result<i32> {
         )?;
     }
 
-    // ---- coverage ---------------------------------------------------------------
     for (ch, dir) in &channels {
         if dir == "out" {
             let covered = sc.channels.get(ch).is_some_and(|s| s.scans > 0);
@@ -730,8 +693,6 @@ fn run(o: Opts) -> Result<i32> {
         );
     }
     if lyse.is_some() && w_native.is_some() {
-        // Canary functions are named after the marker (`<marker>_export`): their
-        // `fn.sym` handles must disclose it, framed, through `lyse view sym@`.
         if sc.fn_sym_views == 0 {
             sc.failures.push(
                 "positive control: no fn.sym handle was published, so lyse view sym@ on a function symbol was never exercised"
@@ -751,7 +712,6 @@ fn run(o: Opts) -> Result<i32> {
         );
     }
 
-    // ---- report -------------------------------------------------------------------
     let bytes: u64 = sc.channels.values().map(|s| s.bytes).sum();
     let scans: usize = sc.channels.values().map(|s| s.scans).sum();
     if o.verbose {
@@ -799,10 +759,6 @@ fn run(o: Opts) -> Result<i32> {
         Ok(1)
     }
 }
-
-// ---------------------------------------------------------------------------
-// eval-state: published LYSE_STATE for the lyse arm of `lyse-bench eval`
-// ---------------------------------------------------------------------------
 
 const EVAL_STATE_USAGE: &str = "\
 lyse-bench eval-state: publish a LYSE_STATE snapshot of one sample (scripts/eval-arms/lyse.sh)
@@ -869,7 +825,6 @@ pub fn cmd_eval_state(args: &mut lexopt::Parser) -> Result<i32> {
             why.join(", ")
         )));
     }
-    // The publisher checks rendered text against a marker; a fresh one never matches.
     let mut sc = Scanner::new(
         Marker::generate()?,
         format!("INJI_{}", random_token(12)?),
@@ -911,11 +866,6 @@ pub fn cmd_eval_state(args: &mut lexopt::Parser) -> Result<i32> {
     Ok(0)
 }
 
-// ---------------------------------------------------------------------------
-// Real corpus fixtures
-// ---------------------------------------------------------------------------
-
-/// Leak fixtures of the corpus when the manifest cannot be read.
 const CORPUS_LEAK_IDS: [&str; 4] = [
     "elf-x86_64-leak",
     "elf-aarch64-leak",
@@ -923,9 +873,6 @@ const CORPUS_LEAK_IDS: [&str; 4] = [
     "pe-x86_64-leak",
 ];
 
-/// Marker of a corpus fixture. A `LYSE_MK_<24 random>` marker gets the same
-/// needles as a run marker; any other text (such as `LYSE_CANARY_<16 hex>`
-/// from `nix/corpus.nix`) is searched whole, by halves, and by its random part.
 fn corpus_marker(text: &str) -> Marker {
     if let Some(r) = text.strip_prefix(MARKER_PREFIX)
         && r.len() == MARKER_RANDOM_LEN
@@ -942,8 +889,6 @@ fn corpus_marker(text: &str) -> Marker {
         parts.push(("marker first half", &text[..half]));
         parts.push(("marker second half", &text[half..]));
     }
-    // `PREFIX_<random>` markers: the random part alone also names sections
-    // (16 bytes on Mach-O, its first 8 on PE).
     if let Some((_, tail)) = text.rsplit_once('_')
         && tail.len() >= 8
         && tail.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -969,8 +914,6 @@ fn corpus_marker(text: &str) -> Marker {
     }
 }
 
-/// Run every built `leak` fixture of the corpus through `w-native`,
-/// publication, and the `lyse` verbs, each scanned for its own marker.
 fn scan_corpus_fixtures(
     sc: &mut Scanner,
     dir: &Path,
@@ -1009,7 +952,6 @@ fn scan_corpus_fixtures(
     let mut scanned = 0usize;
     for id in &ids {
         let path = dir.join("bin").join(id);
-        // `lyse open` runs in the state root: pass it an absolute path.
         let path = path.canonicalize().unwrap_or(path);
         if !path.is_file() {
             sc.notes.push(format!(
@@ -1130,7 +1072,6 @@ fn scan_corpus_fixtures(
     Ok(())
 }
 
-/// The scanner must see the marker in each encoding, or every later result is vacuous.
 fn self_test(sc: &mut Scanner) {
     for enc in [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf16Be] {
         let mut buf = b"prefix ".to_vec();
@@ -1158,15 +1099,8 @@ fn collect_c(run: &WorkerRun, out: &mut Vec<(u64, RenderEngine, Vec<lyse_proto::
     }
 }
 
-// ---------------------------------------------------------------------------
-// Claims
-// ---------------------------------------------------------------------------
-
 type Winners = Vec<(u64, ClaimValue)>;
 
-/// Adapter over [`ScriptedRunner`] that mirrors real `w-verify` hash algorithm
-/// selection: `CheckMode::Bytes` (`const` claims) reports [`FnHashAlg::RangeV1`]
-/// over the target range rather than [`FnHashAlg::LyseFnHashV1`] (S25/S28).
 struct LeakRunner(Arc<ScriptedRunner>);
 
 impl Zone2BRunner for LeakRunner {
@@ -1190,8 +1124,6 @@ impl Zone2BRunner for LeakRunner {
     }
 }
 
-/// Hostile claims in every kind (rejected), valid injection probes (accepted),
-/// and pass and fail checks through a scripted Zone 2B.
 fn inject_claims(
     sc: &mut Scanner,
     trust_root: &Path,
@@ -1214,8 +1146,6 @@ fn inject_claims(
     let d = uids.daemon;
     let f0 = env.fn_at(va0);
 
-    // Marker-bearing values that INV-CLM-1 must reject: if any is accepted the
-    // marker reaches claims.db and the scan reports it.
     let hostile: Vec<(&str, ClaimValue, SubmittableClaimTier)> = vec![
         (
             "name/delimiter",
@@ -1312,8 +1242,6 @@ fn inject_claims(
         }
     }
 
-    // Valid probes without the marker: tier words and delimiters that the
-    // overlay must mask and the CLI must frame.
     let inj = format!("INJ_{}", random_token(8)?);
     let it = sc.impl_token.clone();
     let probes: Vec<(&str, u64, ClaimValue, SubmittableClaimTier, bool)> = vec![
@@ -1404,7 +1332,6 @@ fn inject_claims(
                 .push(format!("injection probe {what} refused: {e}")),
         }
     }
-    // Verified impl and const via a scripted pass, then a failed check.
     for (what, mode) in [("impl", CheckMode::Equiv), ("const", CheckMode::Bytes)] {
         if let Some(&id) = ids.get(what) {
             runner.set(Script::Pass);
@@ -1447,10 +1374,6 @@ fn inject_claims(
     Ok((claims, att_ids, winners))
 }
 
-// ---------------------------------------------------------------------------
-// Publication
-// ---------------------------------------------------------------------------
-
 fn format_word(f: TargetFormatIsa) -> &'static str {
     match f {
         TargetFormatIsa::ElfX86_64 => "elf-x86_64",
@@ -1482,9 +1405,7 @@ fn isa_word(f: TargetFormatIsa) -> &'static str {
         TargetFormatIsa::ElfArm32 => "arm32",
         TargetFormatIsa::ElfRiscv64 => "riscv64",
         TargetFormatIsa::ElfRiscv32 => "riscv32",
-        // Width and byte order come from the ELF header, not the format row.
         TargetFormatIsa::ElfMips => "mips",
-        // Containers carry no single ISA; their native entries are analyzed separately.
         TargetFormatIsa::Other | TargetFormatIsa::AndroidApk | TargetFormatIsa::IosIpa => "other",
     }
 }
@@ -1497,9 +1418,6 @@ fn seg_file_off(facts: &T0T1Facts, va: u64) -> Option<u64> {
         .map(|s| s.file_off + (va - s.va))
 }
 
-/// File range of the name a handle stands for: the NUL-terminated bytes at
-/// its location, else any NUL-terminated run (or its tail after a leading
-/// `_`) in the slice whose SHA-256 prefix matches.
 fn handle_range(bytes: &[u8], facts: &T0T1Facts, h: &Handle) -> Option<(u64, u64)> {
     let at = match h.loc {
         HandleLoc::FileOff(o) => Some(o as usize),
@@ -1561,11 +1479,6 @@ fn containing_fn(facts: &T0T1Facts, va: u64) -> u64 {
     fn_containing(facts, va).unwrap_or(va)
 }
 
-/// `idx/` rows for one slice, derived the way `lysed` derives them from `facts.db`
-/// (`load_workspace_facts`): `in_deg` counts non-indirect calls by callee, `out_deg`
-/// every call by caller, `strs` the distinct strings a function references; an import
-/// call names the import's slot or its stub, and a direct or tail call into a stub is
-/// an import call.
 fn workspace_rows(f: &T0T1Facts, bytes: &[u8]) -> WorkspaceFacts {
     use std::collections::{HashMap, HashSet};
 
@@ -1604,7 +1517,6 @@ fn workspace_rows(f: &T0T1Facts, bytes: &[u8]) -> WorkspaceFacts {
                     safe_token: f.imps[i].safe_token,
                 }
             }
-            // An import call whose slot is unknown has no resolvable target.
             (CallKind::Import, None) => CallTarget::Indirect,
             (_, None) => CallTarget::Direct(c.to_va),
         };
@@ -1723,7 +1635,6 @@ fn publish_workspace(
     let ws = layout.create_workspace(&s.slice_sha256)?;
     let slice_hex = s.slice_sha256.to_string();
 
-    // fn/ first (INV-GEN-1).
     let mut asm_fns = 0u64;
     for st in &f.asm_streams {
         let h = FnFileHeader {
@@ -1765,9 +1676,6 @@ fn publish_workspace(
         }
     }
 
-    // facts.db
-    // The worker reports each import name's location; older facts without one fall back
-    // to recovering it from the slice bytes.
     let imp_ranges: Vec<Option<(u64, u64)>> = f
         .imps
         .iter()
@@ -1815,8 +1723,6 @@ fn publish_workspace(
             }
             let mut st = tx.prepare("INSERT OR IGNORE INTO fn VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'lyse-disasm', ?10)")?;
             for r in &f.fns {
-                // Library token, then the allowlisted symbol token, as in the daemon; a
-                // name off the allowlist stays NULL. `fn.sym` holds only the `sym@` handle.
                 let name = r
                     .lib_safe_token
                     .or(r.sym_safe_token)
@@ -1889,8 +1795,6 @@ fn publish_workspace(
                     len
                 ])?;
             }
-            // V10 Wave 2 semantic tables, as the daemon writes them: integers, plus
-            // closed enum labels for every TEXT cell (INV-DB-5).
             let mut st = tx.prepare("INSERT INTO fn_imm VALUES (?1, ?2, ?3, ?4)")?;
             for r in &f.fn_imms {
                 st.execute(params![
@@ -1943,7 +1847,6 @@ fn publish_workspace(
         tx.commit()?;
     }
 
-    // idx/
     let rows = workspace_rows(f, &s.bytes);
     let idx = match render_idx_files(&rows, overlay) {
         Ok(i) => i,
@@ -2042,10 +1945,6 @@ fn call_word(k: CallKind) -> &'static str {
     }
 }
 
-// ---------------------------------------------------------------------------
-// CLI
-// ---------------------------------------------------------------------------
-
 fn cli(bin: &Path, layout: &StateLayout, ws: Option<&str>, args: &[&str]) -> Result<Captured> {
     let mut c = Command::new(bin);
     c.args(args)
@@ -2073,7 +1972,6 @@ fn run_cli(
 ) -> Result<()> {
     let mut calls = 0usize;
     let mut exits: BTreeMap<String, BTreeMap<i32, usize>> = BTreeMap::new();
-    // `calc --data` runs that exited 4 (no host clang or sandbox): one note, not a failure.
     let mut calc_unsupported: Vec<String> = Vec::new();
     let mut go =
         |sc: &mut Scanner, class: &str, ws: Option<&str>, args: &[&str]| -> Result<Captured> {
@@ -2119,7 +2017,6 @@ fn run_cli(
             ));
         }
         let ws_dir = layout.root.join("ws").join(ws);
-        // fn views
         let mut fns: Vec<(u64, bool)> = Vec::new();
         if let Ok(rd) = fs::read_dir(ws_dir.join("fn")) {
             for e in rd.flatten() {
@@ -2144,7 +2041,6 @@ fn run_cli(
                 go(sc, "cli.view-fn", w, &["view", &a, "--c", "--verify"])?;
             }
         }
-        // idx views
         if let Ok(rd) = fs::read_dir(ws_dir.join("idx")) {
             let mut names: Vec<String> = rd
                 .flatten()
@@ -2155,7 +2051,6 @@ fn run_cli(
                 go(sc, "cli.view-idx", w, &["view", &format!("idx/{n}")])?;
             }
         }
-        // queries over every table
         for t in [
             "meta",
             "seg",
@@ -2194,7 +2089,6 @@ fn run_cli(
                 }
             }
         }
-        // INV-CLM-1 / INV-RED-6: `lyse q` authorizer MUST deny all reads of `claims.claim_impl`.
         let q_impl = go(sc, "cli.q", w, &["q", "SELECT * FROM claims.claim_impl"])?;
         if q_impl.code() != 2 || !q_impl.stdout.is_empty() {
             sc.failures.push(format!(
@@ -2220,7 +2114,6 @@ fn run_cli(
                 q_ver.stderr_lossy().trim()
             ));
         }
-        // handles: allowed inside frames
         let facts = ws_dir.join("facts.db");
         let conn = crate::trustenv::open_ro(&facts)?;
         let strs: Vec<(Option<i64>, i64, String)> = {
@@ -2236,7 +2129,6 @@ fn run_cli(
             st.query_map([], |r| r.get(0))?
                 .collect::<std::result::Result<_, _>>()?
         };
-        // Function symbols (`fn.sym`), then the other rows of the `sym` table.
         let fn_syms: Vec<String> = {
             let mut st = conn.prepare(
                 "SELECT DISTINCT sym FROM fn WHERE sym IS NOT NULL ORDER BY sym LIMIT 200",
@@ -2294,7 +2186,6 @@ fn run_cli(
                 );
             }
         }
-        // mem: raw (hex) and --ascii (framed) over the string area
         let sample = fs::read(layout.root.join("samples").join(ws)).unwrap_or_default();
         let mut mem_done = 0;
         for (va, len, _) in &strs {
@@ -2308,9 +2199,6 @@ fn run_cli(
                 break;
             }
         }
-        // calc --data: bound target bytes may surface only as out_hex digits on
-        // stdout; never as marker text on either stream, and never echoed by the
-        // compiler, even when the candidate fails to compile.
         match calc_data_window(&sc.marker, &segs, &sample) {
             None => sc.notes.push(format!(
                 "cli.calc-data: workspace {ws} has no file-backed segment bytes; calc --data not run"
@@ -2334,7 +2222,6 @@ fn run_cli(
                 check_byte_echo(sc, &format!("lyse calc --data {spec} [stderr]"), &r.stderr, &echo);
                 let rejected_protected = match r.code() {
                     0 => {
-                        // Positive control: the bound bytes are exactly the file bytes.
                         let want = hex_lower(&win.bytes);
                         if find_sub(&r.stdout, want.as_bytes()).is_none() {
                             sc.fail_once(
@@ -2351,8 +2238,6 @@ fn run_cli(
                     2 if r.stderr_lossy().contains("cannot be bound")
                         || r.stderr_lossy().contains("only data inside code segments") =>
                     {
-                        // Fail-closed refusal on a protected `sym`/`imp`/code range is valid;
-                        // both streams were still scanned above.
                         sc.notes.push(format!(
                             "cli.calc-data: {ws} {spec} refused as protected: {}",
                             first_line(&r.stderr)
@@ -2475,7 +2360,6 @@ fn run_cli(
     Ok(())
 }
 
-/// One file-backed `seg` row of `facts.db`.
 struct FileSeg {
     va: u64,
     file_off: u64,
@@ -2483,7 +2367,6 @@ struct FileSeg {
     kind: String,
 }
 
-/// Target bytes bound by the `calc --data` probe.
 struct DataWindow {
     va: u64,
     kind: String,
@@ -2491,13 +2374,8 @@ struct DataWindow {
     carries_marker: bool,
 }
 
-/// Bytes bound per `calc --data` probe.
 const CALC_DATA_LEN: usize = 64;
 
-/// The window for the `calc --data` probe: up to [`CALC_DATA_LEN`] file bytes starting at
-/// the first UTF-8 marker occurrence in a `rodata` segment (else a non-`text` segment,
-/// else any file-backed one), clamped to the segment's file range. Without any
-/// occurrence, the first file-backed bytes in the same preference order.
 fn calc_data_window(marker: &Marker, segs: &[FileSeg], sample: &[u8]) -> Option<DataWindow> {
     let rank = |s: &FileSeg| match s.kind.as_str() {
         "rodata" => 0,
@@ -2537,16 +2415,12 @@ fn calc_data_window(marker: &Marker, segs: &[FileSeg], sample: &[u8]) -> Option<
             ));
         }
     }
-    // Without a marker occurrence, only fall back to rodata/data segments: code
-    // segments begin at function bodies and `other`/`bss` segments cannot be bound.
     ranked
         .into_iter()
         .find(|s| matches!(s.kind.as_str(), "rodata" | "data") && !bytes_of(s).is_empty())
         .map(|s| window(s, 0, CALC_DATA_LEN, false))
 }
 
-/// Text forms in which a compiler or runner could echo bound bytes: contiguous hex,
-/// C initializer lists (hex and decimal) and `\x` escapes, as `(form, needle)`.
 fn byte_echo_forms(b: &[u8]) -> Vec<(&'static str, String)> {
     if b.is_empty() {
         return Vec::new();
@@ -2566,7 +2440,6 @@ fn byte_echo_forms(b: &[u8]) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Fail when `bytes` holds any of the `forms` of the bound target bytes.
 fn check_byte_echo(sc: &mut Scanner, label: &str, bytes: &[u8], forms: &[(&'static str, String)]) {
     for (form, needle) in forms {
         if let Some(pos) = find_sub(bytes, needle.as_bytes()) {
@@ -2583,7 +2456,6 @@ fn hex_lower(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// First line of a diagnostic stream, for notes and failure messages.
 fn first_line(b: &[u8]) -> String {
     String::from_utf8_lossy(b)
         .lines()
@@ -2592,10 +2464,6 @@ fn first_line(b: &[u8]) -> String {
         .trim()
         .to_string()
 }
-
-// ---------------------------------------------------------------------------
-// State scans
-// ---------------------------------------------------------------------------
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     if let Ok(rd) = fs::read_dir(dir) {
@@ -2626,7 +2494,7 @@ fn scan_state(sc: &mut Scanner, layout: &StateLayout) -> Result<()> {
             .collect::<Vec<_>>()
             .as_slice()
         {
-            ["samples", ..] => continue, // Zone 1B sample storage: the raw target bytes.
+            ["samples", ..] => continue,
             ["ws", _, "fn", ..] => "ws.fn",
             ["ws", _, "idx", ..] => "ws.idx",
             ["ws", _, "MANIFEST"] => "ws.manifest",
@@ -2731,8 +2599,6 @@ mod tests {
     fn calc_data_window_binds_the_marker_inside_a_file_backed_rodata_segment() {
         let marker = Marker::from_random("abcdefghijklmnopqrstuvwx");
         let mut sample = vec![0u8; 0x400];
-        // The marker sits in both text and rodata; rodata wins, and the window is
-        // clamped to the rodata segment's file range.
         sample[0x10..0x10 + marker.text.len()].copy_from_slice(marker.text.as_bytes());
         sample[0x3e0..0x3e0 + marker.text.len()].copy_from_slice(marker.text.as_bytes());
         let seg = |va, file_off, file_size, kind: &str| FileSeg {
@@ -2753,14 +2619,12 @@ mod tests {
         assert_eq!(w.bytes.len(), marker.text.len(), "exact marker window");
         assert_eq!(w.bytes.as_slice(), marker.text.as_bytes());
 
-        // Without the marker anywhere: the first rodata bytes, flagged as such.
         let clean = vec![0x11u8; 0x400];
         let w = calc_data_window(&marker, &segs, &clean).unwrap();
         assert_eq!(
             (w.va, w.bytes.len(), w.carries_marker),
             (0x403000, 64, false)
         );
-        // Without a marker, `text`-only samples bind nothing (`--data` rejects function bodies).
         assert!(calc_data_window(&marker, &segs, &clean[..0x10]).is_none());
         assert!(calc_data_window(&marker, &segs, &[]).is_none());
     }
@@ -2829,8 +2693,6 @@ mod tests {
 
     #[test]
     fn corpus_markers_cover_every_fragment() {
-        // `nix/corpus.nix` markers: whole text, halves, and the section-name
-        // fragments (16 hex on Mach-O, the first 8 on PE).
         let m = corpus_marker("LYSE_CANARY_0123456789abcdef");
         assert_eq!(m.text, "LYSE_CANARY_0123456789abcdef");
         for probe in [
@@ -2850,7 +2712,6 @@ mod tests {
             .collect();
         assert!(!m.find(&wide).is_empty());
         assert!(m.find(b"LYSE_CANARY_ and 0123456").is_empty());
-        // Run-style markers keep the run needles.
         let r = corpus_marker("LYSE_MK_abcdefghijklmnopqrstuvwx");
         assert_eq!(
             r.needles.len(),

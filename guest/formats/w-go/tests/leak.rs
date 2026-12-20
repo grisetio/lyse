@@ -1,16 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Unique-marker leak suite for `w-go` (INV-RED-7, INV-RED-5).
-//!
-//! A fresh marker `LYSE_MK_<random>` goes into function names, package paths,
-//! source file names, section and segment names, the toolchain version,
-//! module paths, versions, checksums, build setting keys and values, unknown
-//! module-info lines, garble-style names, malformed tables, target file
-//! names, and arguments. Synthetic ELF and Mach-O Go binaries for every
-//! pclntab layout run through the built binary, and its stdout and stderr are
-//! searched for the marker and both halves of it in UTF-8, UTF-16LE, and
-//! UTF-16BE.
-
 use std::ffi::OsStr;
 use std::fs;
 use std::path::PathBuf;
@@ -142,8 +131,6 @@ fn targets(mk: &str) -> Vec<(String, Vec<u8>)> {
         raw.extend_from_slice(&pcln);
         t.push((format!("raw_{layout:?}"), raw));
     }
-    // Corrupt pclntab (bad header) and buildinfo (oversized varint), and a
-    // pointer-format buildinfo whose addresses do not map.
     let mut pcln_bad = build(GoLayout::Go120, 0x40_1000, &funcs, &files);
     pcln_bad[7] = 3;
     let mut bi_bad = bi.clone();

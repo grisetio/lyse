@@ -1,23 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse-engine-binja`: the Wave 2 Binary Ninja engine (docs/ARCHITECTURE.md
-//! §8.2 T3, §9.4).
-//!
-//! Binary Ninja is provided and licensed by the user and is never bundled by
-//! lyse. This crate is a read-only producer of closed `lyse-proto` facts
-//! (NG-3):
-//!
-//! - [`backend`] opens a private copy of the sample or `.bndb` with the
-//!   `binaryninja` crate (feature `binja-sdk`) and never writes to it.
-//! - [`translate`] turns Binary Ninja's typed "Pseudo C" tokens, names, and
-//!   strings into the closed token IR and canonical handles (INV-RED-1 to
-//!   INV-RED-3).
-//! - [`warp`] matches functions against a user-provided WARP signature file
-//!   and exposes matched names only as allowlist indices.
-//! - [`Service`] answers `WorkerRequest::AnalyzeT0T1` and
-//!   `WorkerRequest::DecompileT3` with closed `WorkerResponse` frames, and
-//!   every failure is a [`TypedError`] with a numeric detail (INV-RED-5).
-
 pub mod backend;
 pub mod translate;
 pub mod warp;
@@ -35,15 +17,8 @@ use crate::backend::{Backend, BackendError, RawFacts};
 use crate::translate::{PseudocodeOptions, SymbolTable, translate_facts, translate_pseudocode};
 use crate::warp::{WarpIndex, WarpMatch, match_functions};
 
-/// Engine label written into `DecompileResult`.
-///
-/// `lyse_proto::manifest::RenderEngine` has no Binary Ninja variant yet, so
-/// results carry the T3 slot (`Ghidra`) until `lyse-proto` adds
-/// `RenderEngine::Binja`. The host knows which worker it spawned, so this
-/// label is informational.
 pub const WIRE_ENGINE: RenderEngine = RenderEngine::Ghidra;
 
-/// Numeric details carried in [`TypedError::detail`]. Numbers only.
 pub mod detail {
     pub const NONE: u64 = 0;
     pub const SDK_NOT_BUILT: u64 = 1;
@@ -55,7 +30,6 @@ pub mod detail {
     pub const MALFORMED_FRAME: u64 = 8;
 }
 
-/// Map a backend error to its closed wire form.
 pub fn backend_error(e: BackendError) -> TypedError {
     let (code, d) = match e {
         BackendError::SdkNotBuilt => (ErrorCode::TierUnavailable, detail::SDK_NOT_BUILT),
@@ -71,16 +45,12 @@ const fn err(code: ErrorCode, d: u64) -> WorkerResponse {
     WorkerResponse::Error(TypedError::new(code, d))
 }
 
-/// Opens the backend on first use, so a missing SDK or license costs nothing
-/// until a request arrives.
 pub type OpenFn = Box<dyn FnMut() -> Result<Box<dyn Backend>, BackendError>>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ServiceConfig {
-    /// The slice this worker serves. Requests for any other slice fail.
     pub slice: SliceSha256,
     pub pseudocode: PseudocodeOptions,
-    /// Most decompile results kept in memory.
     pub cache_capacity: usize,
 }
 
@@ -105,14 +75,12 @@ pub struct Service {
     open: OpenFn,
     warp: WarpIndex,
     backend: Option<Box<dyn Backend>>,
-    /// A sticky open failure: the backend is never retried after it.
     open_error: Option<BackendError>,
     facts: Option<Facts>,
     cache: HashMap<u64, WorkerResponse>,
 }
 
 impl Service {
-    /// `warp` may be empty; then no function is marked by WARP.
     pub fn new(cfg: ServiceConfig, open: OpenFn, warp: WarpIndex) -> Self {
         Self {
             cfg,
@@ -153,7 +121,6 @@ impl Service {
         Ok(())
     }
 
-    /// Answer one request. Never panics on hostile engine output.
     pub fn handle(&mut self, req: &WorkerRequest) -> WorkerResponse {
         match req {
             WorkerRequest::AnalyzeT0T1 { slice_sha256, .. } => self.analyze(slice_sha256),
@@ -216,8 +183,6 @@ impl Service {
     }
 }
 
-/// Replace a response that cannot be framed (too large or invalid) with a
-/// typed error, so the stream never carries a partial frame.
 fn bounded(resp: WorkerResponse) -> WorkerResponse {
     match resp.encode_frame() {
         Ok(_) => resp,
@@ -225,19 +190,13 @@ fn bounded(resp: WorkerResponse) -> WorkerResponse {
     }
 }
 
-/// One inbound frame.
 pub enum Inbound {
     Request(Box<WorkerRequest>),
-    /// The payload was read in full but does not decode. Framing is intact.
     Malformed,
-    /// The length prefix exceeds the cap. Framing is lost; the caller stops.
     Oversized,
     Eof,
 }
 
-/// Read one length-prefixed frame. Unlike `lyse_proto::wire::read_frame`, an
-/// oversized prefix is reported separately, because the stream cannot be
-/// resynchronized after it.
 pub fn read_inbound<R: Read>(input: &mut R) -> io::Result<Inbound> {
     let mut len_buf = [0u8; 4];
     match input.read_exact(&mut len_buf) {
@@ -259,8 +218,6 @@ pub fn read_inbound<R: Read>(input: &mut R) -> io::Result<Inbound> {
     })
 }
 
-/// Serve framed `WorkerRequest`s from `input` until EOF, writing one framed
-/// `WorkerResponse` per request to `output`, in order.
 pub fn serve<R: Read, W: Write>(
     input: &mut R,
     output: &mut W,

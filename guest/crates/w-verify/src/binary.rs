@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Slice extraction, binary format/ISA identification, segment mapping,
-//! `lyse-disasm` `fn_content_hash` v1 recomputation (INV-2B-7), and VA byte reads.
-
 use std::collections::HashMap;
 
 use lyse_disasm::{AnalysisInput, CodeRegion, Function, Isa, Seed, SeedKind};
@@ -21,31 +18,19 @@ use object::{
 use crate::abi::AbiKind;
 use crate::ipc::MappedSegment;
 
-/// Parsed target binary slice ready for `bytes` or `equiv` verification.
 #[derive(Debug, Clone)]
 pub struct ParsedTarget {
     pub slice_sha256: SliceSha256,
     pub format_isa: TargetFormatIsa,
     pub isa: Option<Isa>,
     pub arch_abi: Option<TargetArchAbi>,
-    /// All mapped segments for `target-emu` (code + data).
     pub target_segments: Vec<MappedSegment>,
-    /// Non-executable data segments ONLY for `candidate-emu` (INV-2B-6).
     pub candidate_data_segments: Vec<MappedSegment>,
-    /// Executable code regions for `lyse-disasm`.
     pub code_regions: Vec<(u64, Vec<u8>)>,
-    /// Read-only data whose bytes are final at run time (`.rodata`, `.rdata`, `__TEXT,__const`),
-    /// from which `lyse-disasm` reads jump-table entries.
     pub data_regions: Vec<(u64, Vec<u8>)>,
-    /// `[lo, hi)` ranges of in-binary code that `target-emu` executes natively (closure mode):
-    /// every executable section except import thunks (`.plt*`, `__stubs`, `__auth_stubs`,
-    /// `__stub_helper`, ...). Control reaching any other address is an unstubbed call.
     pub closure_code_ranges: Vec<(u64, u64)>,
-    /// Relocations `(va, byte_len)` in executable regions.
     pub code_relocs: Vec<(u64, u8)>,
-    /// Trusted function entry seeds from symbols and entry point.
     pub seeds: Vec<Seed>,
-    /// Symbol name -> VA (normalized without leading Mach-O `_` as well).
     pub symbols: HashMap<String, u64>,
 }
 
@@ -68,7 +53,6 @@ impl std::fmt::Display for BinaryError {
 
 impl std::error::Error for BinaryError {}
 
-/// Extract the requested slice from raw sample bytes (§4.3, §5.6).
 pub fn extract_slice(sample: &[u8], slice_id: SliceId) -> Result<&[u8], BinaryError> {
     match slice_id {
         SliceId::Thin => Ok(sample),
@@ -112,8 +96,6 @@ pub fn extract_slice(sample: &[u8], slice_id: SliceId) -> Result<&[u8], BinaryEr
 }
 
 fn is_macho_arm64e(slice: &[u8]) -> bool {
-    // Mach-O 64-bit little-endian magic = 0xfeedfacf (bytes: cf fa ed fe).
-    // Header layout: magic (u32), cputype (u32), cpusubtype (u32).
     if slice.len() >= 12 && slice[0..4] == [0xcf, 0xfa, 0xed, 0xfe] {
         let cputype = u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
         let cpusubtype = u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]);
@@ -123,10 +105,6 @@ fn is_macho_arm64e(slice: &[u8]) -> bool {
     false
 }
 
-/// Classify the slice. `arch_abi` is `None` for every format without a wire
-/// [`TargetTriple`]: 32-bit x86 and Arm (whose functions `lyse-disasm` still recovers and hashes,
-/// and whose emulation ABI is resolved via [`AbiKind::from_format_isa`] / [`ParsedTarget::abi_kind`])
-/// and RISC-V / MIPS (no native disassembler).
 fn classify_target(
     file: &File<'_>,
     slice: &[u8],
@@ -278,7 +256,6 @@ fn segment_perms(flags: SegmentFlags) -> (bool, bool, bool) {
     }
 }
 
-/// Import thunk sections: calls into them leave the binary (PLT, Mach-O stubs).
 fn is_import_stub_section(name: &str) -> bool {
     matches!(
         name,
@@ -294,9 +271,6 @@ fn is_import_stub_section(name: &str) -> bool {
     )
 }
 
-/// True for an allocated, file-backed, read-only, non-executable section whose bytes are final at
-/// run time (ELF `.rodata*` but not `.data.rel.ro`; PE `.rdata`; Mach-O `__TEXT` data sections
-/// but not `__DATA_CONST`, which chained fixups rewrite).
 fn is_final_rodata_section(sec: &object::Section<'_, '_>) -> bool {
     if sec.file_range().is_none() || section_is_exec(sec) || section_is_writable(sec) {
         return false;
@@ -334,7 +308,6 @@ fn ranges_overlap(a: (u64, u64), b: (u64, u64)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
 
-/// Parse a target slice into segments, code regions, symbols, and seeds.
 pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarget, BinaryError> {
     let slice = extract_slice(sample, slice_id)?;
     let slice_sha256 = SliceSha256::digest(slice);
@@ -350,8 +323,6 @@ pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarg
     let mut seeds = Vec::new();
     let mut symbols = HashMap::new();
 
-    // Collect executable page intervals so candidate-emu NEVER maps any page
-    // overlapping executable code (INV-2B-6).
     let mut exec_page_intervals: Vec<(u64, u64)> = Vec::new();
 
     let is_relocatable = file.kind() == ObjectKind::Relocatable;
@@ -366,7 +337,6 @@ pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarg
             }
             let (read, write, exec) = segment_perms(seg.flags());
             if !read && !write && !exec {
-                // Skip Mach-O __PAGEZERO and unmapped guard segments.
                 continue;
             }
             let data = seg.data().unwrap_or(&[]).to_vec();
@@ -381,7 +351,6 @@ pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarg
                 write,
                 exec,
             });
-            // INV-2B-6: candidate-emu NEVER maps executable segments!
             if !exec {
                 candidate_data_segments.push(MappedSegment {
                     va,
@@ -394,8 +363,6 @@ pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarg
             }
         }
 
-        // Extract executable code sections for lyse-disasm AND non-executable
-        // data sections (such as Mach-O __TEXT,__const if placed on non-code pages).
         let mut section_exec_pages: Vec<(u64, u64)> = Vec::new();
         for sec in file.sections() {
             if sec.size() == 0 {
@@ -423,8 +390,6 @@ pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarg
             }
         }
 
-        // For Mach-O binaries where __const/__cstring reside in __TEXT, map them in
-        // candidate-emu ONLY if their pages do not overlap any executable section page.
         if file.format() == BinaryFormat::MachO {
             for sec in file.sections() {
                 if sec.size() == 0 || section_is_exec(&sec) || !section_is_alloc(&sec) {
@@ -451,7 +416,6 @@ pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarg
             }
         }
 
-        // Fallback if a stripped binary has executable segments without section headers.
         if code_regions.is_empty() {
             for seg in &target_segments {
                 if seg.exec && !seg.data.is_empty() {
@@ -488,7 +452,6 @@ pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarg
             }
         }
     } else {
-        // Relocatable `.o` object: assign deterministic non-overlapping VAs per section.
         let mut next_va: u64 = 0x0010_0000;
         let mut sec_va_map: HashMap<object::SectionIndex, u64> = HashMap::new();
         for sec in file.sections() {
@@ -558,8 +521,6 @@ pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarg
         }
     }
 
-    // Double-check INV-2B-6: candidate_data_segments MUST contain zero executable segments
-    // and zero segments overlapping target code pages.
     let _ = exec_page_intervals;
     candidate_data_segments.retain(|s| !s.exec);
 
@@ -580,14 +541,10 @@ pub fn parse_target_slice(sample: &[u8], slice_id: SliceId) -> Result<ParsedTarg
 }
 
 impl ParsedTarget {
-    /// Resolve the emulation [`AbiKind`] for this target slice, including 32-bit
-    /// `ElfArm32` (`Arm32Aapcs`) and `ElfX86` / `PeX86` (`X86Cdecl`).
     pub const fn abi_kind(&self) -> Option<AbiKind> {
         AbiKind::from_format_isa(self.format_isa)
     }
 
-    /// Run `lyse-disasm` to recover the function at `entry_va` and compute its
-    /// `fn_content_hash` v1 (INV-2B-7).
     pub fn analyze_function(&self, entry_va: u64) -> Option<(Function, FnContentHash)> {
         let isa = self.isa?;
         let regions: Vec<CodeRegion<'_>> = self
@@ -607,8 +564,6 @@ impl ParsedTarget {
             })
             .collect();
         let mut seeds = self.seeds.clone();
-        // An AArch32 Thumb function is seeded at its odd address by its symbol; seeding the even
-        // address too would decode it a second time in ARM state.
         if !(isa.is_aarch32() && seeds.iter().any(|s| s.va == entry_va | 1)) {
             seeds.push(Seed {
                 va: entry_va,
@@ -618,7 +573,6 @@ impl ParsedTarget {
         let mut input = AnalysisInput {
             isa,
             regions,
-            // Root switch jump tables in `.rodata` add their case blocks to `fn_blocks`.
             data_regions,
             seeds,
             relocs: self.code_relocs.clone(),
@@ -635,8 +589,6 @@ impl ParsedTarget {
         Some((func, fn_hash))
     }
 
-    /// Read exact bytes at `[va, va + len)` from the target's mapped segments
-    /// (zero-filling `.bss` tail bytes where `file_size < mem_size`).
     pub fn read_va_bytes(&self, va: u64, len: u32) -> Result<Vec<u8>, BinaryError> {
         let end = va
             .checked_add(u64::from(len))
@@ -665,7 +617,6 @@ impl ParsedTarget {
         Ok(out)
     }
 
-    /// Resolve a `StubTarget` to its virtual address inside the target binary.
     pub fn resolve_stub_target(&self, target: StubTarget) -> Option<u64> {
         match target {
             StubTarget::TargetVa(va) => Some(va),

@@ -1,8 +1,8 @@
 # `engines/ida`: read-only IDA Pro engine for lyse
 
-`w-ida` is the Wave 2 T3 engine backed by IDA Pro 9.5 and Hex-Rays, through
+`w-ida` is an optional T3 engine backed by IDA Pro 9.5 and Hex-Rays, through
 [`idalib`](https://idalib.rs) `0.11.1+9.5.261026` (MIT OR Apache-2.0). See
-`docs/ARCHITECTURE.md` §8.2 (tier ladder), §9.4 (Wave 2 scope), and §6
+`docs/ARCHITECTURE.md` §8.2 (tier ladder), §9.4 (optional engines), and §6
 (closed typed-token redaction).
 
 IDA is **provided and licensed by the user**. lyse never bundles, downloads, or

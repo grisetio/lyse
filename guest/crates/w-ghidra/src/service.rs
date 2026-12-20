@@ -1,9 +1,3 @@
-//! `WorkerRequest` to `WorkerResponse` for T3, with lazy (re)spawn of the
-//! headless Ghidra session.
-//!
-//! Every response is built from closed values: translated tokens, or a
-//! [`TypedError`] with a numeric detail from [`detail`] (INV-RED-5).
-
 use std::io::{self, Read, Write};
 use std::sync::mpsc;
 use std::thread;
@@ -19,7 +13,6 @@ use crate::queue::{ResultCache, WorkQueue};
 use crate::rpc::{ChildSpec, Limits, RemoteError, RpcError, RpcSession};
 use crate::translate::{AddrMap, translate_result};
 
-/// Numeric details carried in [`TypedError::detail`].
 pub mod detail {
     pub const NONE: u64 = 0;
     pub const SPAWN_FAILED: u64 = 1;
@@ -37,16 +30,13 @@ pub mod detail {
     pub const RESULT_MALFORMED: u64 = 13;
 }
 
-/// What a spawn hook returns: the child to run and its scratch directory.
 pub struct Spawn {
     pub spec: ChildSpec,
     pub scratch: Option<ScratchDir>,
 }
 
-/// Builds the child for a given session nonce.
 pub type SpawnFn = Box<dyn FnMut(&str) -> io::Result<Spawn> + Send>;
 
-/// Production spawn hook: headless Ghidra in a fresh scratch project.
 pub fn ghidra_spawner(cfg: LaunchConfig) -> SpawnFn {
     Box::new(move |nonce: &str| {
         let scratch = ScratchDir::create(&cfg.scratch_root, nonce)?;
@@ -69,14 +59,10 @@ pub fn ghidra_spawner(cfg: LaunchConfig) -> SpawnFn {
 
 #[derive(Debug, Clone, Copy)]
 pub struct ServiceConfig {
-    /// The slice this worker serves. Requests for any other slice fail.
     pub slice: SliceSha256,
-    /// The image base lyse uses for this slice. `None` trusts Ghidra's.
     pub link_base: Option<u64>,
-    /// Per-function engine timeout sent to `DecompInterface`.
     pub timeout_s: u32,
     pub limits: Limits,
-    /// Consecutive failed spawns before T3 reports itself unavailable.
     pub max_spawn_failures: u32,
     pub cache_capacity: usize,
 }
@@ -119,7 +105,6 @@ impl Service {
         }
     }
 
-    /// Number of child processes started so far.
     pub fn spawn_count(&self) -> u32 {
         self.spawns
     }
@@ -128,7 +113,6 @@ impl Service {
         self.session.is_some()
     }
 
-    /// Answer one request. Never panics on hostile engine output.
     pub fn handle(&mut self, req: &WorkerRequest) -> WorkerResponse {
         match req {
             WorkerRequest::DecompileT3 {
@@ -165,7 +149,6 @@ impl Service {
             },
             Err(e) => {
                 if e.is_fatal() {
-                    // Kill now; the next request respawns.
                     self.session = None;
                 }
                 return rpc_error(e);
@@ -217,7 +200,6 @@ impl Service {
         }
     }
 
-    /// Cleanly stop the child, if any.
     pub fn shutdown(&mut self) {
         if let Some((s, _)) = self.session.take() {
             s.shutdown();
@@ -253,10 +235,6 @@ enum Job {
     Malformed,
 }
 
-/// Serve framed `WorkerRequest`s from `input` until EOF, writing one framed
-/// `WorkerResponse` per request to `output` in request order. A reader thread
-/// keeps accepting pipelined requests while a decompile runs, so `lysed` can
-/// hand over its whole centrality-ordered list at once.
 pub fn serve<R, W>(input: R, output: &mut W, service: &mut Service) -> io::Result<()>
 where
     R: Read + Send + 'static,
@@ -270,7 +248,6 @@ where
             loop {
                 let job = match read_frame::<_, WorkerRequest>(&mut input, MAX_FRAME_LEN) {
                     Ok(req) => Job::Request(Box::new(req)),
-                    // The length prefix was honored, so framing is intact.
                     Err(e) if e.kind() == io::ErrorKind::InvalidData => Job::Malformed,
                     Err(_) => return,
                 };
@@ -292,7 +269,6 @@ where
                 Err(_) => break Ok(()),
             }
         }
-        // Take everything already pipelined, keeping its order.
         loop {
             match rx.try_recv() {
                 Ok(job) => queue.push(job),

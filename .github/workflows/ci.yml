@@ -1,11 +1,3 @@
-# lyse CI (ARCHITECTURE.md 9.5): every gate suite on every supported host.
-#
-# Each job runs the Justfile recipes inside the flake dev shell. Guest images
-# are Linux derivations; the aarch64-darwin job builds them on an
-# aarch64-linux remote builder (ARCHITECTURE.md 9.2), configured from the
-# LINUX_BUILDER_* secrets below. A Cachix cache is used when the CACHIX_NAME
-# repository variable is set.
-
 name: ci
 
 on:
@@ -22,8 +14,45 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  gates:
-    name: gates (${{ matrix.system }})
+  checks:
+    name: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
+        with:
+          extra-conf: |
+            sandbox = true
+            keep-outputs = true
+
+      - name: Cachix
+        if: ${{ vars.CACHIX_NAME != '' }}
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+        with:
+          name: ${{ vars.CACHIX_NAME }}
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: nix flake check
+        run: nix flake check --no-build --all-systems .
+
+      - name: Policy check
+        run: nix build --no-link --print-build-logs .#checks.x86_64-linux.policy
+
+      - name: just lint-fast
+        run: nix develop . --command just lint-fast
+
+      - name: just check-deps
+        run: nix develop . --command just check-deps
+
+      - name: just license-audit --strict
+        run: nix develop . --command just license-audit --strict
+
+  gates-cargo:
+    name: gates-cargo (${{ matrix.system }})
+    needs: checks
     strategy:
       fail-fast: false
       matrix:
@@ -35,18 +64,16 @@ jobs:
           - system: x86_64-linux
             runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 360
+    timeout-minutes: 180
     env:
-      # Inside `nix develop` the dev shell sets LYSE_DEVSHELL=1 itself; the
-      # flake reference stays the checkout (git+file:, never path:).
       LYSE_FLAKE: ${{ github.workspace }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
         with:
           extra-conf: |
             sandbox = true
@@ -54,7 +81,89 @@ jobs:
 
       - name: Cachix
         if: ${{ vars.CACHIX_NAME != '' }}
-        uses: cachix/cachix-action@v16
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
+        with:
+          name: ${{ vars.CACHIX_NAME }}
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Allow unprivileged user namespaces on Ubuntu 24.04 for lyse-jail tests
+        if: ${{ matrix.system != 'aarch64-darwin' }}
+        run: |
+          if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: just build
+        run: nix develop . --command just build
+
+      - name: just test
+        run: nix develop . --command just test
+
+      - name: just lint
+        run: nix develop . --command just lint
+
+      - name: just check-deps
+        run: nix develop . --command just check-deps
+
+      - name: just perf
+        run: nix develop . --command just perf
+
+      - name: just leak
+        run: |
+          corpus_dir=$(nix build --no-link --print-out-paths .#corpus)
+          nix develop . --command just leak --corpus-dir "$corpus_dir"
+
+      - name: just forgery
+        run: nix develop . --command just forgery
+
+      - name: just corpus
+        run: nix develop . --command just corpus
+
+      - name: just eval-replay
+        run: nix develop . --command just eval-replay
+
+      - name: Upload gate logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: just-logs-${{ matrix.system }}
+          path: |
+            target/just/
+            target/eval/replay/
+          if-no-files-found: ignore
+
+  gates-nix:
+    name: gates-nix (${{ matrix.system }})
+    needs: checks
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: aarch64-darwin
+            runner: macos-15
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+          - system: x86_64-linux
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      LYSE_FLAKE: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
+        with:
+          extra-conf: |
+            sandbox = true
+            keep-outputs = true
+
+      - name: Cachix
+        if: ${{ vars.CACHIX_NAME != '' }}
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d
         with:
           name: ${{ vars.CACHIX_NAME }}
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
@@ -90,60 +199,17 @@ jobs:
           sudo launchctl kickstart -k system/systems.determinate.nix-daemon || sudo launchctl kickstart -k system/org.nixos.nix-daemon
           echo "enabled=true" >> "$GITHUB_OUTPUT"
 
-      - name: nix flake check
-        run: nix flake check --no-build --all-systems .
+      - name: INV-LIC-4 closure check
+        run: nix build --no-link --print-build-logs .#checks.${{ matrix.system }}.inv-lic-4-no-libkrunfw
 
-      - name: Policy checks
-        run: |
-          nix build --no-link --print-build-logs \
-            .#checks.${{ matrix.system }}.policy \
-            .#checks.${{ matrix.system }}.inv-lic-4-no-libkrunfw
-
-      - name: Entitlements check (INV-VMM-1)
+      - name: INV-VMM-1 entitlements check
         if: ${{ matrix.system == 'aarch64-darwin' }}
         run: nix build --no-link --print-build-logs .#checks.aarch64-darwin.inv-vmm-1-entitlements
 
-      - name: just check
-        run: nix develop . --command just check
-
-      - name: just license-audit --strict --check-closure
+      - name: just license-audit --strict --only lic5 --check-closure
         if: ${{ matrix.system != 'aarch64-darwin' || steps.linux_builder.outputs.enabled == 'true' }}
-        run: nix develop . --command just license-audit --strict --check-closure
+        run: nix develop . --command just license-audit --strict --only lic5 --check-closure
 
-      - name: just license-audit --strict (host-only, no Linux builder)
-        if: ${{ matrix.system == 'aarch64-darwin' && steps.linux_builder.outputs.enabled != 'true' }}
-        run: nix develop . --command just license-audit --strict
-
-      - name: just perf
-        run: nix develop . --command just perf
-
-      - name: just leak
-        run: |
-          corpus_dir=$(nix build --no-link --print-out-paths .#corpus)
-          nix develop . --command just leak --corpus-dir "$corpus_dir"
-
-      - name: just forgery
-        run: nix develop . --command just forgery
-
-      - name: just corpus
-        run: nix develop . --command just corpus
-
-      # Step 7 pipeline (arm manifests, usage parsing, oracles, statistics, report) on the
-      # recorded streams in tests/eval/replay: zero model calls and no backend. Without
-      # LYSE_EVAL_EXT_DIR it replays the in-repo dev tasks only.
-      - name: just eval-replay
-        run: nix develop . --command just eval-replay
-
-      - name: just offline-build (INV-NIX-1)
+      - name: just offline-build
         if: ${{ matrix.system != 'aarch64-darwin' || steps.linux_builder.outputs.enabled == 'true' }}
         run: nix develop . --command just offline-build
-
-      - name: Upload gate logs
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: just-logs-${{ matrix.system }}
-          path: |
-            target/just/
-            target/eval/replay/
-          if-no-files-found: ignore

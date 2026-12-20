@@ -1,13 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Closed binary wire protocol for the `w-smt` sidecar, built directly on
-//! `lyse-proto` primitives (`ErrorCode`, `TypedError`, `SubmittableClaimTier`,
-//! `WireError`, `MAX_FRAME_LEN`).
-//!
-//! Zero free-text strings exist anywhere in requests or responses (INV-RED-1,
-//! INV-RED-2, INV-RED-5). Every solved verdict carries `SubmittableClaimTier::Evidenced`
-//! and cannot represent `Verified` or `Human` (INV-3-1, INV-AUTH-1).
-
 use std::io::{self, Read, Write};
 
 use lyse_proto::claim::{ClaimTier, SubmittableClaimTier};
@@ -19,20 +11,13 @@ use crate::expr::{
 };
 use crate::smtlib::{BvAssignment, SmtStatus, UnknownReason};
 
-/// Wire schema version for `w-smt` sidecar frames.
 pub const WSMT_SCHEMA_VERSION: u8 = 1;
-/// Hard cap for a single `w-smt` request or response frame (1 MiB, within `MAX_FRAME_LEN`).
 pub const MAX_WSMT_FRAME_LEN: usize = 1024 * 1024;
-/// Default wall-clock timeout per SMT query (ms).
 pub const DEFAULT_TIMEOUT_MS: u32 = 5_000;
-/// Maximum allowed wall-clock timeout per SMT query (ms).
 pub const MAX_TIMEOUT_MS: u32 = 30_000;
-/// Default memory cap passed to `z3 -memory:<mb>`.
 pub const DEFAULT_MEMORY_MB: u32 = 256;
-/// Maximum allowed memory cap passed to `z3 -memory:<mb>`.
 pub const MAX_MEMORY_MB: u32 = 2048;
 
-/// Closed request sent to `w-smt`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmtRequest {
     pub query: SmtQuery,
@@ -68,10 +53,6 @@ impl SmtRequest {
     }
 }
 
-/// Closed verdict produced by `w-smt`.
-///
-/// Evidence from `w-smt` is strictly bounded to [`SubmittableClaimTier::Evidenced`]
-/// and can never mint a `Verified` attestation (INV-3-1, INV-AUTH-2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmtVerdict {
     pub status: SmtStatus,
@@ -82,13 +63,11 @@ pub struct SmtVerdict {
 }
 
 impl SmtVerdict {
-    /// Returns the epistemic [`ClaimTier`] ceiling for this verdict (always `Evidenced`).
     pub const fn claim_tier_ceiling(&self) -> ClaimTier {
         self.max_claim_tier.into_claim_tier()
     }
 }
 
-/// Closed response returned by `w-smt`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SmtResponse {
     Solved(SmtVerdict),
@@ -96,7 +75,6 @@ pub enum SmtResponse {
 }
 
 impl SmtResponse {
-    /// Convert a sidecar error directly into a `lyse_proto::wire::WorkerResponse::Error`.
     pub const fn into_proto_worker_error(&self) -> Option<WorkerResponse> {
         match self {
             Self::Error(e) => Some(WorkerResponse::Error(*e)),
@@ -104,10 +82,6 @@ impl SmtResponse {
         }
     }
 }
-
-// ===========================================================================
-// Hand-written closed binary codec (`#![forbid(unsafe_code)]`)
-// ===========================================================================
 
 struct Enc {
     buf: Vec<u8>,
@@ -448,10 +422,9 @@ impl<'a> Dec<'a> {
 }
 
 impl SmtRequest {
-    /// Encode as a length-prefixed frame `<u32_le len><payload>`.
     pub fn encode_frame(&self) -> Result<Vec<u8>, WireError> {
         let mut enc = Enc::new();
-        enc.put_u32(0); // length placeholder
+        enc.put_u32(0);
         enc.put_u8(WSMT_SCHEMA_VERSION);
         enc.put_u32(self.timeout_ms);
         enc.put_u32(self.memory_mb);
@@ -497,7 +470,6 @@ impl SmtRequest {
         Ok(enc.buf)
     }
 
-    /// Decode from `<u32_le len><payload>`, enforcing `max_len` and no trailing bytes.
     pub fn decode_frame(frame: &[u8], max_len: usize) -> Result<Self, WireError> {
         let payload = unwrap_frame(frame, max_len)?;
         Self::decode_payload(payload)
@@ -559,10 +531,9 @@ impl SmtRequest {
 }
 
 impl SmtResponse {
-    /// Encode as a length-prefixed frame `<u32_le len><payload>`.
     pub fn encode_frame(&self) -> Result<Vec<u8>, WireError> {
         let mut enc = Enc::new();
-        enc.put_u32(0); // length placeholder
+        enc.put_u32(0);
         enc.put_u8(WSMT_SCHEMA_VERSION);
 
         match self {
@@ -603,7 +574,6 @@ impl SmtResponse {
         Ok(enc.buf)
     }
 
-    /// Decode from `<u32_le len><payload>`, enforcing `max_len`, tier cap, and no trailing bytes.
     pub fn decode_frame(frame: &[u8], max_len: usize) -> Result<Self, WireError> {
         let payload = unwrap_frame(frame, max_len)?;
         Self::decode_payload(payload)
@@ -621,9 +591,7 @@ impl SmtResponse {
                 let status = SmtStatus::from_u8(dec.get_u8()?).ok_or(WireError::InvalidEnum)?;
                 let unknown_reason = match dec.get_u8()? {
                     0 => None,
-                    1 => Some(
-                        UnknownReason::from_u8(dec.get_u8()?).ok_or(WireError::InvalidEnum)?,
-                    ),
+                    1 => Some(UnknownReason::from_u8(dec.get_u8()?).ok_or(WireError::InvalidEnum)?),
                     _ => return Err(WireError::InvalidEnum),
                 };
                 let mcount = usize::from(dec.get_u16()?);
@@ -646,7 +614,6 @@ impl SmtResponse {
                 }
                 let elapsed_ms = dec.get_u64()?;
                 let raw_tier = dec.get_u8()?;
-                // Reject any attempt to smuggle Verified (3) or Human (4) on wire (INV-3-1).
                 let max_claim_tier =
                     SubmittableClaimTier::from_u8(raw_tier).ok_or(WireError::InvalidEnum)?;
                 Self::Solved(SmtVerdict {
@@ -688,7 +655,6 @@ fn unwrap_frame(frame: &[u8], max_len: usize) -> Result<&[u8], WireError> {
     Ok(payload)
 }
 
-/// Read one length-prefixed request from `r`. Returns `Ok(None)` on clean EOF.
 pub fn read_request<R: Read>(r: &mut R, max_len: usize) -> io::Result<Option<SmtRequest>> {
     let mut len_buf = [0u8; 4];
     match r.read_exact(&mut len_buf) {
@@ -710,7 +676,6 @@ pub fn read_request<R: Read>(r: &mut R, max_len: usize) -> io::Result<Option<Smt
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-/// Write one length-prefixed response to `w`.
 pub fn write_response<W: Write>(w: &mut W, resp: &SmtResponse) -> io::Result<()> {
     let frame = resp
         .encode_frame()

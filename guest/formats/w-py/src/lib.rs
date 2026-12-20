@@ -1,16 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-py`: the lyse Wave 2 Python format worker (§9.4).
-//!
-//! - [`pyc`]: `.pyc` headers (CPython 3.8 to 3.13) and a bounded `marshal`
-//!   code-object walker.
-//! - [`pyinstaller`]: clean-room CArchive and PYZ extractor (§8.3 component
-//!   4) with inflation caps and SHA-256 member hashes.
-//! - [`pycdc`]: pinned `pycdc` subprocess adapter.
-//!
-//! Reports go through [`out::JsonOut`], which accepts only closed names,
-//! numbers, digests, and canonical handles (INV-RED-2..5).
-
 pub mod out;
 pub mod pyc;
 pub mod pycdc;
@@ -51,7 +40,6 @@ pub struct Report {
     pub pyz: Option<Result<pyinstaller::Pyz, u64>>,
 }
 
-/// Analyze one target file. Malformed content becomes numeric error codes.
 pub fn analyze(file: &[u8], quota: u64) -> Report {
     let mut r = Report {
         kind: Kind::Unknown,
@@ -112,7 +100,6 @@ impl Report {
     }
 }
 
-/// Read a target file with the [`MAX_INPUT`] cap.
 pub fn read_target(path: &std::path::Path) -> Result<Vec<u8>, TypedError> {
     use std::io::Read;
     let f = std::fs::File::open(path).map_err(|_| TypedError::new(ErrorCode::NotFound, 1))?;

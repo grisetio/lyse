@@ -1,14 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room code-signature reader: `CS_SuperBlob`, CodeDirectory facts,
-//! XML entitlements (slot 5) and DER entitlements (slot 7).
-//!
-//! All structures are big-endian and bounds-checked against the enclosing
-//! blob. Known entitlement and `Info.plist` keys map to closed snake_case
-//! names; every other key, and every string value, becomes a `str@fo:`
-//! handle. Identifier and team ID strings in the CodeDirectory are handles
-//! too.
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::hash::sha256;
 
@@ -61,10 +52,6 @@ fn str_handle(file_off: u64, raw: &[u8]) -> Handle {
     Handle::from_raw_bytes(HandleKind::Str, HandleLoc::FileOff(file_off), raw)
 }
 
-// ------------------------------------------------------------ closed tables
-
-/// Exact key → closed name. Covers common sandbox, hardened-runtime,
-/// developer, private, and `Info.plist` keys.
 const KNOWN_KEYS: &[(&str, &str)] = &[
     ("com.apple.security.app-sandbox", "app_sandbox"),
     (
@@ -258,7 +245,6 @@ const KNOWN_KEYS: &[(&str, &str)] = &[
     ("DTSDKName", "dt_sdk_name"),
 ];
 
-/// Closed name for an exactly matching key.
 pub fn known_key(k: &[u8]) -> Option<&'static str> {
     KNOWN_KEYS
         .iter()
@@ -323,8 +309,6 @@ const fn magic_name(m: u32) -> &'static str {
     }
 }
 
-// ------------------------------------------------------------ CodeDirectory
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodeDirectory {
     pub slot: u32,
@@ -340,7 +324,6 @@ pub struct CodeDirectory {
     pub ident: Option<Handle>,
     pub team: Option<Handle>,
     pub exec_seg_flags: Option<u64>,
-    /// SHA-256 of the whole CodeDirectory blob.
     pub sha256: [u8; 32],
 }
 
@@ -422,8 +405,6 @@ impl CodeDirectory {
     }
 }
 
-// ------------------------------------------------------------ DER entitlements
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DerError {
     Truncated,
@@ -443,7 +424,6 @@ impl DerError {
     }
 }
 
-/// One TLV: (tag, content start, content end).
 fn tlv(b: &[u8], pos: usize, end: usize) -> Result<(u8, usize, usize), DerError> {
     if pos >= end {
         return Err(DerError::Truncated);
@@ -521,7 +501,6 @@ fn der_value(
             }
             Value::Array(items)
         }
-        // Dictionaries: [CONTEXT 16] (or a SET) of SEQUENCE { key, value }.
         0xb0 | 0x31 => {
             let mut items = Vec::new();
             let mut p = start;
@@ -549,8 +528,6 @@ fn der_value(
     })
 }
 
-/// Parse a DER entitlements payload:
-/// `[APPLICATION 16] { INTEGER version, [CONTEXT 16] dict }`.
 pub fn parse_der(b: &[u8]) -> Result<Value, DerError> {
     let (t, s, e) = tlv(b, 0, b.len())?;
     if t != 0x70 {
@@ -566,8 +543,6 @@ pub fn parse_der(b: &[u8]) -> Result<Value, DerError> {
     }
     der_value(b, dt, ds, de, 0)
 }
-
-// ------------------------------------------------------------ entries
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Key {
@@ -592,7 +567,6 @@ pub struct Entry {
     pub value: EntValue,
 }
 
-/// Facts from a property list (XML, binary, or DER).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlistFacts {
     pub format: &'static str,
@@ -608,7 +582,6 @@ fn span_handle(doc: &[u8], base: u64, s: Span) -> Handle {
     str_handle(base + s.off as u64, &plist_parse::decode(doc, s))
 }
 
-/// Describe a parsed plist. `base` is the file offset of `doc`.
 pub fn facts(doc: &[u8], base: u64, format: &'static str, v: &Value) -> PlistFacts {
     let mut f = PlistFacts {
         format,
@@ -662,7 +635,6 @@ pub fn facts(doc: &[u8], base: u64, format: &'static str, v: &Value) -> PlistFac
     f
 }
 
-/// Parse an XML or binary plist document into facts.
 pub fn plist_facts(doc: &[u8], base: u64) -> Result<PlistFacts, PlistError> {
     let (fmt, v) = plist_parse::parse(doc)?;
     Ok(facts(doc, base, fmt.as_str(), &v))
@@ -731,8 +703,6 @@ impl PlistFacts {
     }
 }
 
-// ------------------------------------------------------------ SuperBlob
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobRef {
     pub slot: u32,
@@ -750,7 +720,6 @@ pub struct Signature {
     pub cms_bytes: Option<u64>,
 }
 
-/// One standalone blob (magic + length), bounded by `b`.
 fn blob_at(b: &[u8], off: usize) -> Result<(u32, &[u8]), SigError> {
     let magic = be32(b, off).ok_or(SigError::Truncated)?;
     let len = be32(b, off + 4).ok_or(SigError::Truncated)? as usize;
@@ -763,19 +732,16 @@ fn blob_at(b: &[u8], off: usize) -> Result<(u32, &[u8]), SigError> {
     Ok((magic, blob))
 }
 
-/// XML entitlements blob (magic `0xfade7171`). `base` is its file offset.
 pub fn xml_entitlements(blob: &[u8], base: u64) -> Result<PlistFacts, u64> {
     plist_facts(&blob[8..], base + 8).map_err(PlistError::code)
 }
 
-/// DER entitlements blob (magic `0xfade7172`). `base` is its file offset.
 pub fn der_entitlements(blob: &[u8], base: u64) -> Result<PlistFacts, u64> {
     let doc = &blob[8..];
     let v = parse_der(doc).map_err(DerError::code)?;
     Ok(facts(doc, base + 8, "der", &v))
 }
 
-/// Parse a `CS_SuperBlob`. `base` is the file offset of `b`.
 pub fn parse_superblob(b: &[u8], base: u64) -> Result<Signature, SigError> {
     if be32(b, 0) != Some(SUPERBLOB_MAGIC) {
         return Err(SigError::BadMagic);
@@ -880,7 +846,6 @@ impl Signature {
     }
 }
 
-/// Fixture: a DER entitlements payload (after magic and length).
 pub fn der_fixture(entries: &[(&[u8], &[u8])], bools: &[(&[u8], bool)]) -> Vec<u8> {
     fn tlv_enc(tag: u8, body: &[u8]) -> Vec<u8> {
         let mut o = vec![tag];
@@ -982,7 +947,6 @@ mod tests {
 
     #[test]
     fn xml_and_der_handles_agree() {
-        // The same string hashes to the same handle digest in both encodings.
         let xml = br#"<plist><dict><key>k</key><string>a&amp;b</string></dict></plist>"#;
         let f = plist_facts(xml, 0).unwrap();
         let der = der_fixture(&[(b"k", b"a&b")], &[]);

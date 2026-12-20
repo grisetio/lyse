@@ -1,36 +1,21 @@
 #![forbid(unsafe_code)]
 
-//! CLI exit codes defined in ARCHITECTURE.md §3.8.
-
 use core::fmt;
 
-/// Canonical exit codes for the `lyse` CLI (§3.8).
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExitCode {
-    /// Success. For `check --wait`, the verdict is `pass`.
     Success = 0,
-    /// Internal error. A typed error code is printed on stderr.
     InternalError = 1,
-    /// Usage error.
     UsageError = 2,
-    /// Miss. Data is absent or stale, a job was dispatched, and the job ID is on stdout.
     Miss = 3,
-    /// Unsupported by the capability matrix or current wave. For `check --wait`, verdict is `unsupported`.
     Unsupported = 4,
-    /// Not found: unknown workspace, address, handle, claim, or job.
     NotFound = 5,
-    /// Daemon unavailable. Reads of published data still work.
     DaemonUnavailable = 6,
-    /// The awaited job failed.
     JobFailed = 7,
-    /// Wait timeout. The job continues.
     Timeout = 8,
-    /// Integrity failure: manifest, generation, ownership, or signature mismatch.
     IntegrityFailure = 9,
-    /// `check --wait` verdict is `fail`.
     CheckFail = 10,
-    /// `check --wait` verdict is `inconclusive`.
     CheckInconclusive = 11,
 }
 

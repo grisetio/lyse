@@ -1,5 +1,3 @@
-//! (e) Boundary, block, and call recovery on stripped code buffers.
-
 use super::asm::*;
 use crate::{
     Analysis, AnalysisInput, AnalysisOptions, CallKind, EntrySource, Function, Isa, Seed, SeedKind,
@@ -31,21 +29,19 @@ fn x86_stripped_recovery() {
     let mut a = Asm::new(0x40_1000);
     a.label("start")
         .raw(ENDBR64)
-        .raw(&[0x31, 0xED]) // xor ebp, ebp
+        .raw(&[0x31, 0xED])
         .lea_rip(7, T::L("main_cb"))
         .call(T::L("f1"))
         .call(T::L("die"))
         .label("after_call")
-        // nop padding falls through: `after_die` is cut off only once `die` is known not to
-        // return
         .align(16, 0x90)
         .label("after_die")
-        .raw(&[0xB8, 7, 0, 0, 0]) // mov eax, 7
+        .raw(&[0xB8, 7, 0, 0, 0])
         .raw(RET_X86)
         .align(16, 0xCC)
         .label("f1")
         .raw(PUSH_RBP_MOV_RBP_RSP)
-        .raw(&[0x85, 0xFF]) // test edi, edi
+        .raw(&[0x85, 0xFF])
         .jcc8(CC_E, T::L("f1_a"))
         .call(T::L("f2"))
         .jmp8(T::L("f1_b"))
@@ -53,7 +49,6 @@ fn x86_stripped_recovery() {
         .raw(MOV_EAX_1)
         .label("f1_b")
         .raw(POP_RBP_RET);
-    // multi-byte nop padding
     while !a.here().is_multiple_of(16) {
         if 16 - a.here() % 16 >= 5 {
             a.pad_raw(NOP5);
@@ -118,7 +113,6 @@ fn x86_stripped_recovery() {
         assert_eq!(func(&an, l(name)).source, source, "{name}");
     }
 
-    // start: one block, stops after the no-return call
     let start = func(&an, l("start"));
     assert_eq!(block_starts(start), vec![l("start")]);
     assert_eq!(start.blocks[0].end_va, l("after_call"));
@@ -133,7 +127,6 @@ fn x86_stripped_recovery() {
     assert!(func(&an, l("die")).noreturn);
     assert!(!func(&an, l("f1")).noreturn);
 
-    // f1: diamond
     let f1 = func(&an, l("f1"));
     let call_blk = l("f1") + 4 + 2 + 2;
     assert_eq!(
@@ -146,19 +139,15 @@ fn x86_stripped_recovery() {
     assert!(f1.blocks[3].succs.is_empty());
     assert_eq!(calls(f1), vec![(Some(l("f2")), CallKind::Call)]);
 
-    // f2: tail call to a landing pad
     let f2 = func(&an, l("f2"));
     assert_eq!(calls(f2), vec![(Some(l("tail_t")), CallKind::TailCall)]);
     assert_eq!(f2.blocks.len(), 1);
 
-    // every byte except padding is covered
     assert_eq!(an.stats.covered_bytes + a.padding as u64, code.len() as u64);
 }
 
 #[test]
 fn x86_call_followed_by_padding_and_prologue_ends_the_function() {
-    // `abort@plt` lies outside the region, so nothing says it does not return; the padding plus
-    // frame setup after the call does.
     let mut a = Asm::new(0x1000);
     a.label("fa")
         .raw(PUSH_RBP_MOV_RBP_RSP)
@@ -176,7 +165,6 @@ fn x86_call_followed_by_padding_and_prologue_ends_the_function() {
     assert_eq!(fa.insn_count(), 3);
     assert_eq!(func(&an, a.addr("fc")).source, EntrySource::Prologue);
 
-    // An endbr64 right after a call is a setjmp-style return point, not a new function.
     let mut b = Asm::new(0x1000);
     b.raw(PUSH_RBP_MOV_RBP_RSP)
         .call(T::A(0x9000))
@@ -192,13 +180,13 @@ fn x86_call_followed_by_padding_and_prologue_ends_the_function() {
 fn x86_unresolved_switch_cases_are_not_functions() {
     let mut a = Asm::new(0x2000);
     a.label("sw")
-        .raw(&[0x83, 0xFF, 0x01]) // cmp edi, 1
-        .jcc8(0x7, T::L("default")) // ja
-        .raw(&[0x89, 0xF8]) // mov eax, edi
-        .lea_rip(1, T::A(0x8000)) // lea rcx, [rip+table] (in .rodata)
-        .raw(&[0x48, 0x63, 0x04, 0x81]) // movsxd rax, dword [rcx+rax*4]
-        .raw(&[0x48, 0x01, 0xC8]) // add rax, rcx
-        .raw(&[0x3E, 0xFF, 0xE0]) // notrack jmp rax
+        .raw(&[0x83, 0xFF, 0x01])
+        .jcc8(0x7, T::L("default"))
+        .raw(&[0x89, 0xF8])
+        .lea_rip(1, T::A(0x8000))
+        .raw(&[0x48, 0x63, 0x04, 0x81])
+        .raw(&[0x48, 0x01, 0xC8])
+        .raw(&[0x3E, 0xFF, 0xE0])
         .label("case0")
         .raw(MOV_EAX_1)
         .raw(RET_X86)
@@ -218,7 +206,6 @@ fn x86_unresolved_switch_cases_are_not_functions() {
 
 #[test]
 fn x86_tail_call_through_memory_and_plt_stub() {
-    // A PLT-style stub `jmp [rip+slot]` is an indirect tail call and may return.
     let mut a = Asm::new(0x3000);
     a.label("caller")
         .call(T::L("stub"))
@@ -238,9 +225,7 @@ fn x86_tail_call_through_memory_and_plt_stub() {
 #[test]
 fn noreturn_hints_end_blocks() {
     let mut a = Asm::new(0x1000);
-    a.call(T::A(0x9000)) // exit@plt, outside the region
-        .raw(MOV_EAX_1)
-        .raw(RET_X86);
+    a.call(T::A(0x9000)).raw(MOV_EAX_1).raw(RET_X86);
     let code = a.finish();
     let mut input = AnalysisInput::new(Isa::X86_64, 0x1000, &code);
     input.seeds = vec![entry_seed(0x1000)];
@@ -259,7 +244,6 @@ fn noreturn_hints_end_blocks() {
 
 #[test]
 fn seeds_split_functions_and_fallthrough_is_a_tail_edge() {
-    // Two seeds where the first function falls through into the second.
     let mut a = Asm::new(0x1000);
     a.label("first")
         .raw(XOR_EAX)
@@ -297,7 +281,6 @@ fn arm64_stripped_recovery() {
         .adr(0, T::L("cb"))
         .bl(T::L("f1"))
         .bl(T::L("die"))
-        // contiguous, strong prologue right after a call
         .label("after_die")
         .w(PACIASP)
         .w(STP_FP_LR)
@@ -335,8 +318,8 @@ fn arm64_stripped_recovery() {
         .w(AUTIBSP)
         .w(RETAB)
         .label("orphan2")
-        .w(0xD101_03FF) // sub sp, sp, #0x40
-        .w(0x9101_03FF) // add sp, sp, #0x40
+        .w(0xD101_03FF)
+        .w(0x9101_03FF)
         .w(RET)
         .w(0)
         .label("orphan3")
@@ -383,8 +366,6 @@ fn arm64_stripped_recovery() {
 
 #[test]
 fn arm64_shrink_wrapped_prologue_stays_inside_the_function() {
-    // An early-exit check before the frame setup: the PACIASP block is reached by a
-    // conditional branch and by fallthrough, never split off as a function.
     let mut a = Asm::new(0x4000);
     a.cbz_x(0, T::L("out"))
         .label("body")
@@ -401,13 +382,11 @@ fn arm64_shrink_wrapped_prologue_stays_inside_the_function() {
     assert_eq!(func(&an, 0x4000).insn_count(), 7);
 }
 
-/// Regressions found on real binaries (macOS system binaries and nixpkgs Linux ELF).
 mod real_world {
     use super::*;
 
     #[test]
     fn jump_table_words_in_code_are_not_functions() {
-        // Apple arm64 code keeps some jump tables in __text; their words decode as `udf`.
         let mut a = Asm::new(0x8000);
         a.label("first").w(MOV_X0_1).w(RET);
         for _ in 0..8 {
@@ -421,14 +400,12 @@ mod real_world {
 
     #[test]
     fn shared_cold_block_does_not_hide_the_second_function() {
-        // gcc moves error paths to a `.cold` block shared by jumps from several functions; the
-        // first function to reach it absorbs it, and the second must still be accepted.
         let mut a = Asm::new(0x1000);
         for name in ["f1", "f2"] {
             a.align(16, 0xCC)
                 .label(name)
                 .raw(PUSH_RBP_MOV_RBP_RSP)
-                .raw(&[0x85, 0xFF]) // test edi, edi
+                .raw(&[0x85, 0xFF])
                 .jcc(CC_NE, T::L("cold"))
                 .raw(POP_RBP_RET);
         }
@@ -437,7 +414,6 @@ mod real_world {
         let an = analyze_code_section(Isa::X86_64, a.base, &code, &[entry_seed(a.addr("f1"))], &[]);
         assert_eq!(an.entries(), vec![a.addr("f1"), a.addr("f2")]);
         assert_eq!(func(&an, a.addr("f2")).source, EntrySource::Prologue);
-        // both functions contain the cold block
         for f in ["f1", "f2"] {
             assert!(
                 func(&an, a.addr(f))
@@ -449,14 +425,13 @@ mod real_world {
 
     #[test]
     fn arm64_stack_adjust_after_a_call_starts_a_function() {
-        // `bl` to an unknown no-return import, then the next function's `sub sp, sp, #imm`.
         let mut a = Asm::new(0x2000);
         a.label("start")
             .w(STP_FP_LR)
             .bl(T::A(0x9_0000))
             .label("next")
-            .w(0xD100_83FF) // sub sp, sp, #0x20
-            .w(0x9100_83FF) // add sp, sp, #0x20
+            .w(0xD100_83FF)
+            .w(0x9100_83FF)
             .w(RET);
         let code = a.finish();
         let an = analyze_code_section(Isa::Aarch64, a.base, &code, &[entry_seed(0x2000)], &[]);
@@ -467,14 +442,13 @@ mod real_world {
 
     #[test]
     fn arm64_large_frame_probe_is_not_a_boundary() {
-        // Apple large-frame prologue: stack probe call, then `sub sp, sp, #N, lsl #12`.
         let mut a = Asm::new(0x3000);
         a.w(PACIBSP)
             .w(STP_FP_LR)
-            .w(0xD281_000F) // mov x15, #0x800
-            .bl(T::A(0x9_0000)) // ___chkstk_darwin
-            .w(0xD140_07FF) // sub sp, sp, #1, lsl #12
-            .w(0x9140_07FF) // add sp, sp, #1, lsl #12
+            .w(0xD281_000F)
+            .bl(T::A(0x9_0000))
+            .w(0xD140_07FF)
+            .w(0x9140_07FF)
             .w(LDP_FP_LR)
             .w(AUTIBSP)
             .w(RET);
@@ -486,8 +460,6 @@ mod real_world {
 
     #[test]
     fn queued_entries_inside_a_gap_are_built_not_skipped() {
-        // An orphan found by its prologue calls a helper that sits later in the same gap; the
-        // helper (no prologue) must be built as a call target, and the gap after it scanned.
         let mut a = Asm::new(0x4000);
         a.label("seed")
             .raw(XOR_EAX)
@@ -523,14 +495,12 @@ mod real_world {
 
 #[test]
 fn unreached_switch_case_rejoining_its_parent_is_not_a_function() {
-    // The case block after an unresolved `jmp rax` jumps back into the parent and returns through
-    // the parent's epilogue; even 16-byte aligned, it is not a new function.
     let mut a = Asm::new(0x6000);
     a.label("parent")
         .raw(PUSH_RBP_MOV_RBP_RSP)
-        .raw(&[0x83, 0xFF, 0x01]) // cmp edi, 1
-        .jcc8(0x7, T::L("out")) // ja
-        .raw(&[0xFF, 0xE0]) // jmp rax
+        .raw(&[0x83, 0xFF, 0x01])
+        .jcc8(0x7, T::L("out"))
+        .raw(&[0xFF, 0xE0])
         .align(16, 0xCC)
         .label("case")
         .raw(MOV_EAX_1)

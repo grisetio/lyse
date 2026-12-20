@@ -55,15 +55,12 @@ fn matches_text_hex_regex_wide_xor_and_complex_conditions() {
     "#;
 
     let mut target = Vec::new();
-    // Matches $mz at offset 0: 4D 5A 11 22 33 50 45 00
     target.extend_from_slice(&[0x4d, 0x5a, 0x11, 0x22, 0x33, 0x50, 0x45, 0x00]);
     target.extend_from_slice(b" secrettoken ");
-    // WideHit in UTF-16LE
     for u in "WideHit".encode_utf16() {
         target.extend_from_slice(&u.to_le_bytes());
     }
     target.extend_from_slice(b" CMD_1234 ");
-    // "XORME" XOR 0x21
     for &b in b"XORME" {
         target.push(b ^ 0x21);
     }
@@ -78,7 +75,6 @@ fn matches_text_hex_regex_wide_xor_and_complex_conditions() {
     assert_eq!(report.matched_rules.len(), 2);
     assert!(!report.truncated);
 
-    // Every match handle is canonical str@fo:0x...#...
     for rm in &report.matched_rules {
         assert!(is_valid_handle_str(&rm.rule_name_handle.to_string()));
         for m in &rm.matches {
@@ -88,12 +84,7 @@ fn matches_text_hex_regex_wide_xor_and_complex_conditions() {
         }
     }
 
-    // Verify exact hash of first match ($mz at offset 0, len 8)
-    let expected = Handle::from_raw_bytes(
-        HandleKind::Str,
-        HandleLoc::FileOff(0),
-        &target[0..8],
-    );
+    let expected = Handle::from_raw_bytes(HandleKind::Str, HandleLoc::FileOff(0), &target[0..8]);
     assert_eq!(report.matched_rules[0].matches[0].match_handle, expected);
 }
 
@@ -135,8 +126,6 @@ fn enforces_match_caps_input_caps_and_rejects_malformed_rules() {
 fn inv_red_7_unique_marker_leak_test_matched_rule_hits() {
     let m = MARKER;
 
-    // Rule explicitly matches the unique marker in ASCII, UTF-16LE wide, and regex
-    // AND embeds the marker in the rule name and meta block!
     let rules = format!(
         r#"
         rule {m}_rule_name {{
@@ -162,7 +151,6 @@ fn inv_red_7_unique_marker_leak_test_matched_rule_hits() {
     let limits = YaraLimits::default();
     let compiled = CompiledRuleSet::compile(&rules, &limits).unwrap();
     let report = compiled.scan(&target, &limits).unwrap();
-    // Non-vacuous: the rule actually matched and produced handle-redacted hits!
     assert_eq!(report.matched_rules.len(), 1);
     assert!(report.total_matches >= 2);
 

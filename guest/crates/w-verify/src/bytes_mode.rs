@@ -1,19 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Wave 2 `check --mode bytes` verification (§7.4, §9.4).
-//!
-//! - `const` claims: resolves VA range in the target's mapped segments, compares
-//!   exact bytes, computes `range-v1` SHA-256, sets `coverage = 0/0`.
-//! - `impl` claims: compiles candidate C source via `clang`, and uses
-//!   `objdiff-core` natively for ELF (`x86_64`, `aarch64`) and COFF/PE
-//!   (`x86_64`) relocation-aware fuzzy scoring and structured instruction
-//!   diffing, falling back cleanly to `object` + `lyse-disasm` relocation
-//!   masking for containers that `objdiff-core` does not parse (such as Mach-O).
-//! - Exact relocation-aware match -> `Verdict::Pass`; mismatch -> `Verdict::Fail`
-//!   with stingy `FailFeedback` (`INV-ATT-5`) carrying only bounded numeric and
-//!   structural metrics, never raw target symbol names, string literals, or
-//!   target bytes.
-
 use std::path::Path;
 
 use lyse_disasm::{Isa, decoder_for};
@@ -39,12 +25,8 @@ use crate::binary::ParsedTarget;
 use crate::compile::{compile_candidate_object, extract_candidate_function_bytes};
 use crate::coordinator::{VerifyError, candidate_failure_reason};
 
-/// Synthetic symbol name used when wrapping raw target function bytes into an
-/// `objdiff-core` left-hand `Object`. Never exposed in `FailFeedback`.
 const SYNTHETIC_TARGET_SYM: &str = "__lyse_target_fn";
 
-/// Closed structural diff kind for the first mismatching instruction or byte
-/// (`INV-ATT-5`: enum discriminant only, never target bytes or names).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BytesDiffKind {
@@ -89,11 +71,6 @@ impl BytesDiffKind {
     }
 }
 
-/// Structured diff summary for ELF/COFF `objdiff-core` (or Mach-O fallback)
-/// comparisons (§7.4, §9.4).
-///
-/// Contains only bounded numeric metrics (`INV-ATT-5`): never raw target symbol
-/// names, string literals, or target bytes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BytesDiffSummary {
     pub match_percent: f32,
@@ -104,7 +81,6 @@ pub struct BytesDiffSummary {
 }
 
 impl BytesDiffSummary {
-    /// True iff every instruction matched with zero mismatches.
     pub fn is_exact_match(&self) -> bool {
         self.first_mismatch_offset.is_none()
             && self.total_insns > 0
@@ -112,8 +88,6 @@ impl BytesDiffSummary {
     }
 }
 
-/// Bounded error variants for `objdiff-core` object diffing (`INV-ATT-5`:
-/// carries no raw target text or diagnostics).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BytesDiffError {
     UnsupportedContainer,
@@ -135,7 +109,6 @@ impl std::fmt::Display for BytesDiffError {
 
 impl std::error::Error for BytesDiffError {}
 
-/// Execute `check --mode bytes` for a `const` claim (§7.4).
 pub fn check_const_bytes(
     nonce: [u8; 32],
     target: &ParsedTarget,
@@ -197,8 +170,6 @@ pub fn check_const_bytes(
             fail_feedback: None,
         }
     } else {
-        // Stingy failure feedback (INV-ATT-5): report ONLY the offset of the first
-        // mismatching byte, NEVER the actual target bytes!
         let first_diff = actual
             .iter()
             .zip(claim.bytes.iter())
@@ -229,10 +200,6 @@ pub fn check_const_bytes(
     }
 }
 
-/// Build the `DiffObjConfig` used by Zone 2B relocation-aware `bytes` mode:
-/// - `FunctionRelocDiffs::None` ignores relocation target name/address diffs
-///   while preserving opcode, register, immediate, and internal branch checks.
-/// - `Demangler::None` avoids demangling hostile target symbol strings.
 fn default_objdiff_config() -> DiffObjConfig {
     DiffObjConfig {
         function_reloc_diffs: FunctionRelocDiffs::None,
@@ -243,8 +210,6 @@ fn default_objdiff_config() -> DiffObjConfig {
     }
 }
 
-/// Check whether `obj_bytes` is an ELF or COFF object supported natively by
-/// `objdiff-core` (`x86_64` or `aarch64`), returning `(BinaryFormat, Architecture)`.
 fn inspect_objdiff_container(
     obj_bytes: &[u8],
 ) -> Result<(BinaryFormat, Architecture), BytesDiffError> {
@@ -258,14 +223,6 @@ fn inspect_objdiff_container(
     }
 }
 
-/// Normalize architecture-specific ELF relocation types that `objdiff-core 3.8.3`
-/// omits from its instruction relocation size/operand tables so relocated calls
-/// and data loads compare cleanly as `InstructionArg::Reloc`:
-/// - `x86_64` ELF: `R_X86_64_PLT32`, `R_X86_64_32`, `R_X86_64_32S`,
-///   `R_X86_64_GOTPCREL`, `R_X86_64_GOTPCRELX`, `R_X86_64_REX_GOTPCRELX` all
-///   patch a 4-byte displacement/immediate like `R_X86_64_PC32`.
-/// - `aarch64` ELF: 8/16/64/128-bit `R_AARCH64_LDST*_ABS_LO12_NC` patch the
-///   same scaled load/store offset operand as `R_AARCH64_LDST32_ABS_LO12_NC`.
 fn normalize_objdiff_relocations(obj: &mut ObjdiffObject, fmt: BinaryFormat, arch: Architecture) {
     if fmt != BinaryFormat::Elf {
         return;
@@ -312,9 +269,6 @@ fn normalize_objdiff_relocations(obj: &mut ObjdiffObject, fmt: BinaryFormat, arc
     }
 }
 
-/// Select the symbol index of a code function in an `objdiff-core` `Object`.
-/// When `explicit_name` is `Some`, finds that exact code symbol; otherwise picks
-/// the first non-empty code function symbol (preferring global symbols).
 fn select_code_symbol(obj: &ObjdiffObject, explicit_name: Option<&str>) -> Option<usize> {
     if let Some(name) = explicit_name {
         return obj.symbols.iter().position(|sym| {
@@ -356,8 +310,6 @@ fn select_code_symbol(obj: &ObjdiffObject, explicit_name: Option<&str>) -> Optio
     best.map(|(idx, _)| idx)
 }
 
-/// Extract bounded numeric/structural `BytesDiffSummary` and `BytesDiffKind` from
-/// an `objdiff-core` `SymbolDiff` (INV-ATT-5: discards all strings and raw bytes).
 fn summarize_symbol_diff(
     left_sym_addr: u64,
     sym_diff: &SymbolDiff,
@@ -380,7 +332,6 @@ fn summarize_symbol_diff(
             }
             last_left_end_offset = rel_off.saturating_add(u64::from(ins.size));
         } else if row.kind != InstructionDiffKind::None && first_mismatch_offset.is_none() {
-            // Candidate inserted an extra instruction at `last_left_end_offset`.
             first_mismatch_offset = Some(last_left_end_offset);
             first_mismatch_kind = BytesDiffKind::from_objdiff(row.kind);
         }
@@ -392,10 +343,8 @@ fn summarize_symbol_diff(
     } else if first_mismatch_offset.is_none() && matched_insns == total_insns {
         100.0
     } else if matched_insns == 0 && raw_pct >= 100.0 {
-        // Guard against objdiff-core's 100.0 fallback when left_ops is empty.
         0.0
     } else {
-        // Never report 100.0 if any mismatching instruction row exists.
         raw_pct.clamp(0.0, 99.99)
     };
 
@@ -411,8 +360,6 @@ fn summarize_symbol_diff(
     )
 }
 
-/// Run `objdiff-core` relocation-aware diffing on two parsed `Object`s for a
-/// specific `(left_sym_idx, right_sym_idx)` pair.
 fn run_objdiff_pair(
     left_obj: &ObjdiffObject,
     right_obj: &ObjdiffObject,
@@ -456,12 +403,6 @@ fn run_objdiff_pair(
     Ok(summarize_symbol_diff(left_sym.address, sym_diff))
 }
 
-/// Compare two relocatable ELF (`x86_64`, `aarch64`) or COFF (`x86_64`) object
-/// files directly using `objdiff-core` relocation-aware diffing (§7.4, §9.4).
-///
-/// When `target_symbol` / `candidate_symbol` are `None`, compares the primary
-/// global code symbol in each object. Returns only bounded numeric metrics in
-/// [`BytesDiffSummary`] (never raw target symbols or bytes).
 pub fn diff_elf_coff_objects(
     target_obj_bytes: &[u8],
     candidate_obj_bytes: &[u8],
@@ -498,8 +439,6 @@ pub fn diff_elf_coff_objects(
     Ok(summary)
 }
 
-/// Compare extracted target function bytes at `entry_va` against a compiled
-/// candidate `.o` using `objdiff-core` natively for ELF/COFF candidates.
 fn diff_target_bytes_via_objdiff(
     entry_va: u64,
     target_bytes: &[u8],
@@ -517,9 +456,6 @@ fn diff_target_bytes_via_objdiff(
     let right_sym_idx =
         select_code_symbol(&right_obj, None).ok_or(BytesDiffError::SymbolNotFound)?;
 
-    // Build a synthetic left-hand `objdiff_core::obj::Object` sharing the exact
-    // same `Arch` decoder and endianness as the candidate `.o`, containing the
-    // target function's raw bytes at `entry_va`.
     let mut left_obj = objdiff_read::parse(candidate_obj_bytes, &diff_config, DiffSide::Target)
         .map_err(|_| BytesDiffError::ParseFailed)?;
     left_obj.sections = vec![ObjdiffSection {
@@ -546,13 +482,6 @@ fn diff_target_bytes_via_objdiff(
     run_objdiff_pair(&left_obj, &right_obj, 0, right_sym_idx, &diff_config)
 }
 
-/// Mask operand bytes covered by `reloc_ranges` in both `cand` and `target` (§7.4).
-///
-/// x86 relocations patch whole operand bytes, which are zeroed. On AArch64 and AArch32,
-/// relocations patch operand bitfields inside an instruction, so only those bits are cleared
-/// (`lyse-disasm`'s relocation mask) and the opcode bits are kept. AArch64 and A32 instructions
-/// are the aligned 4-byte word holding the patched byte; a T32 instruction (2 or 4 bytes) is
-/// found by decoding from `entry_va` on each side.
 fn mask_relocations_in_place(
     isa: Isa,
     entry_va: u64,
@@ -561,7 +490,6 @@ fn mask_relocations_in_place(
     reloc_ranges: &[(usize, usize)],
 ) {
     let dec = decoder_for(isa);
-    // Instruction `(offset, len)` containing byte `off` of `bytes`.
     let containing = |bytes: &[u8], off: usize| -> Option<(usize, usize)> {
         match isa {
             Isa::Aarch64 | Isa::Arm32 => {
@@ -604,7 +532,6 @@ fn mask_relocations_in_place(
     }
 }
 
-/// Decode instruction boundaries `(offset, len)` for fallback instruction counting.
 fn decode_insn_spans(isa: Isa, entry_va: u64, bytes: &[u8]) -> Vec<(usize, usize)> {
     let dec = decoder_for(isa);
     let mut spans = Vec::new();
@@ -618,8 +545,6 @@ fn decode_insn_spans(isa: Isa, entry_va: u64, bytes: &[u8]) -> Vec<(usize, usize
     spans
 }
 
-/// Fallback relocation-masked comparison using `object` + `lyse-disasm` for
-/// container formats not supported by `objdiff-core` (e.g. Mach-O).
 fn diff_target_bytes_fallback(
     isa: Isa,
     entry_va: u64,
@@ -693,9 +618,6 @@ fn diff_target_bytes_fallback(
     ))
 }
 
-/// Compare extracted target function bytes against a compiled candidate `.o`,
-/// using `objdiff-core` natively for ELF/COFF and falling back cleanly to
-/// `object` relocation masking for Mach-O.
 pub fn diff_target_bytes_with_candidate_obj(
     isa: Isa,
     entry_va: u64,
@@ -708,17 +630,6 @@ pub fn diff_target_bytes_with_candidate_obj(
     }
 }
 
-/// Encode stingy `FailFeedback` for a `bytes`-mode mismatch (`INV-ATT-5`).
-///
-/// Layout of `diverging_input` (16 bytes, strictly numeric/structural):
-/// - `0..8`:   `first_mismatch_offset: u64` (LE)
-/// - `8..10`:  `match_percent_bps: u16` (`0..=10_000`, LE)
-/// - `10..12`: `total_insns: u16` (clamped, LE)
-/// - `12..14`: `matched_insns: u16` (clamped, LE)
-/// - `14`:     `diff_kind: u8` (`BytesDiffKind::as_u8`)
-/// - `15`:     `flags: u8` (bit 0 = `used_objdiff`)
-///
-/// Never includes raw target bytes, symbol names, or string literals.
 pub fn encode_stingy_fail_feedback(
     summary: &BytesDiffSummary,
     diff_kind: BytesDiffKind,
@@ -745,11 +656,6 @@ pub fn encode_stingy_fail_feedback(
     }
 }
 
-/// Wave 1 exact relocation-masked byte equality check (§7.4).
-///
-/// Returns `Ok(None)` iff candidate and target have identical length and identical
-/// bytes after zeroing relocated operand fields. Otherwise returns
-/// `Ok(Some((first_diff_offset, is_length_mismatch)))`.
 fn exact_masked_bytes_check(
     isa: Isa,
     entry_va: u64,
@@ -786,9 +692,6 @@ fn exact_masked_bytes_check(
     }
 }
 
-/// Execute `check --mode bytes` for an `impl` claim (§7.4, §9.4), returning both
-/// the signed-ready `TypedVerdict` and the structured [`BytesDiffSummary`] when
-/// diffing ran.
 #[allow(clippy::too_many_arguments)]
 pub fn check_impl_bytes_with_summary(
     nonce: [u8; 32],
@@ -802,8 +705,6 @@ pub fn check_impl_bytes_with_summary(
     clang_path: Option<&Path>,
     scratch_dir: Option<&Path>,
 ) -> Result<(TypedVerdict, Option<BytesDiffSummary>), VerifyError> {
-    // §8.1 / caps.rs: `pe-x86_64` `check-bytes` is `degraded(const_only)`.
-    // Refuse `impl` byte checks on PE so they never mint `Verified` against the matrix.
     if target.format_isa == TargetFormatIsa::PeX86_64 {
         return Ok((
             TypedVerdict {
@@ -923,11 +824,6 @@ pub fn check_impl_bytes_with_summary(
             }
         };
 
-    // §7.4: `objdiff-core` provides the fuzzy score and structured diff, but
-    // `Verdict::Pass` requires exact byte equality after relocation masking
-    // (same length, identical masked bytes). Instruction-level equivalence in
-    // objdiff (for example short vs near jumps or immediate sign formatting)
-    // must never mint `Verified` when bytes differ.
     let exact_bytes = match exact_masked_bytes_check(isa, entry_va, &target_bytes, &obj_bytes) {
         Ok(None) => true,
         Ok(Some((off, is_len))) => {
@@ -993,7 +889,6 @@ pub fn check_impl_bytes_with_summary(
     }
 }
 
-/// Execute `check --mode bytes` for an `impl` claim (§7.4, §9.4).
 #[allow(clippy::too_many_arguments)]
 pub fn check_impl_bytes(
     nonce: [u8; 32],
@@ -1091,19 +986,16 @@ mod s1_s2_tests {
         )
         .expect("compile x86_64 candidate");
         let compiled = extract_candidate_function_bytes(&obj, Isa::X86_64).unwrap();
-        // Exact same bytes pass.
         assert_eq!(
             exact_masked_bytes_check(Isa::X86_64, 0x1000, &compiled.bytes, &obj).unwrap(),
             None
         );
-        // Trailing NOP changes length -> rejected as length mismatch.
         let mut padded = compiled.bytes.clone();
         padded.push(0x90);
         assert_eq!(
             exact_masked_bytes_check(Isa::X86_64, 0x1000, &padded, &obj).unwrap(),
             Some((compiled.bytes.len() as u64, true))
         );
-        // Flipping an instruction byte -> rejected at offset 0.
         let mut flipped = compiled.bytes.clone();
         flipped[0] ^= 0xff;
         assert_eq!(

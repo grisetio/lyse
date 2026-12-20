@@ -1,8 +1,3 @@
-//! `lyse-vmm` unprivileged single-VM microVM host binary (`docs/ARCHITECTURE.md` §5.4).
-//!
-//! One process hosts at most one microVM because `krun_start_enter()` takes over
-//! the calling process and never returns on success.
-
 use std::io;
 use std::os::fd::RawFd;
 use std::path::PathBuf;

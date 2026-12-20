@@ -1,35 +1,16 @@
-//! Request framing on the host channel (INV-RED-1).
-//!
-//! Frames are `<u32_le payload_len><payload>` exactly as in
-//! [`lyse_proto::wire`]. Unlike [`lyse_proto::wire::read_frame`], this reader
-//! tells a clean close apart from an oversized or malformed frame, so the
-//! supervisor can answer each with a typed [`ErrorCode`].
-
 use std::io::{self, ErrorKind, Read, Write};
 
 use lyse_proto::wire::{
     Decoder, ErrorCode, TypedError, WireCodec, WireError, WorkerRequest, WorkerResponse,
 };
 
-/// One read from the host channel.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Incoming {
-    /// The host closed the channel, cleanly or in the middle of a frame.
     Closed,
-    /// A decoded request.
     Request(Box<WorkerRequest>),
-    /// A frame the guest refuses. `fatal` means the stream can no longer be
-    /// kept in sync and must be closed after the error is sent.
-    Rejected {
-        /// The typed error to send back.
-        error: TypedError,
-        /// Close the channel after replying.
-        fatal: bool,
-    },
+    Rejected { error: TypedError, fatal: bool },
 }
 
-/// Numeric detail for a [`WireError`], used with `InvalidRequest` and as the
-/// low bits of malformed worker output details.
 pub const fn wire_error_detail(e: WireError) -> u64 {
     match e {
         WireError::UnexpectedEof => 1,
@@ -44,8 +25,6 @@ pub const fn wire_error_detail(e: WireError) -> u64 {
     }
 }
 
-/// Read until `buf` is full. Returns the number of bytes read, which is less
-/// than `buf.len()` only at end of stream.
 fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
@@ -59,13 +38,10 @@ fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
-/// Read one request frame, enforcing `max_len` on the payload before
-/// allocating it.
 pub fn read_request<R: Read>(r: &mut R, max_len: usize) -> Incoming {
     let mut len_buf = [0u8; 4];
     match read_full(r, &mut len_buf) {
         Ok(4) => {}
-        // Clean close, a torn length prefix, or a dead channel.
         _ => return Incoming::Closed,
     }
     let len = u32::from_le_bytes(len_buf) as usize;
@@ -90,7 +66,6 @@ pub fn read_request<R: Read>(r: &mut R, max_len: usize) -> Incoming {
     }
 }
 
-/// Write one response frame.
 pub fn write_response<W: Write>(w: &mut W, resp: &WorkerResponse) -> io::Result<()> {
     lyse_proto::wire::write_frame(w, resp)
 }
@@ -144,15 +119,12 @@ mod tests {
 
     #[test]
     fn malformed_is_typed_and_recoverable() {
-        // Unknown tag.
         let mut bytes = vec![1, 0, 0, 0, 0x7f];
-        // Trailing byte inside the frame.
         let mut t = req().encode_frame().unwrap();
         t.push(0);
         let l = (t.len() - 4) as u32;
         t[..4].copy_from_slice(&l.to_le_bytes());
         bytes.extend(&t);
-        // Empty frame.
         bytes.extend([0, 0, 0, 0]);
         bytes.extend(req().encode_frame().unwrap());
         let mut r = &bytes[..];

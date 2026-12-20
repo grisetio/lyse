@@ -1,6 +1,3 @@
-//! Shared helpers: temporary directories, randomness, child processes with
-//! timeouts, binary discovery, and check reporting.
-
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -11,8 +8,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Error type for the bench binary. Messages are written by lyse-bench itself,
-/// never copied from target-derived text.
 #[derive(Debug)]
 pub struct BenchError(pub String);
 
@@ -38,7 +33,6 @@ impl From<rusqlite::Error> for BenchError {
 
 pub type Result<T> = std::result::Result<T, BenchError>;
 
-/// Build a [`BenchError`] from a format string.
 #[macro_export]
 macro_rules! bail {
     ($($arg:tt)*) => {
@@ -50,17 +44,14 @@ pub fn err(msg: impl Into<String>) -> BenchError {
     BenchError(msg.into())
 }
 
-/// Read `n` bytes from the OS CSPRNG.
 pub fn random_bytes(n: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; n];
     fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
     Ok(buf)
 }
 
-/// Random string over `[a-z0-9]` with `len` characters (about 5.2 bits each).
 pub fn random_token(len: usize) -> Result<String> {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-    // Rejection sampling keeps the distribution uniform: 252 = 7 * 36.
     let mut out = String::with_capacity(len);
     while out.len() < len {
         for b in random_bytes(len * 2)? {
@@ -78,7 +69,6 @@ pub fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// A temporary directory removed on drop unless `keep` is set.
 pub struct TempDir {
     path: PathBuf,
     keep: bool,
@@ -87,8 +77,6 @@ pub struct TempDir {
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl TempDir {
-    /// Create `/tmp/lb-<label>-<pid>-<n>`. Paths stay short so Unix socket
-    /// paths inside stay below the 104-byte `sun_path` limit on macOS.
     pub fn new(label: &str) -> Result<Self> {
         let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = PathBuf::from(format!("/tmp/lb-{label}-{}-{n}", std::process::id()));
@@ -118,8 +106,6 @@ impl Drop for TempDir {
     }
 }
 
-/// Give the owner write permission on every directory in a tree so that
-/// read-only (`0444`/`0555`) fixtures can be removed.
 pub fn make_tree_writable(root: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let Ok(meta) = fs::symlink_metadata(root) else {
@@ -135,8 +121,6 @@ pub fn make_tree_writable(root: &Path) {
     }
 }
 
-/// The effective UID of this process, read from the owner of a file it creates.
-/// (Avoids `unsafe` libc calls; a freshly created file is owned by the EUID.)
 pub fn current_uid() -> Result<u32> {
     let dir = TempDir::new("uid")?;
     let p = dir.path().join("probe");
@@ -144,7 +128,6 @@ pub fn current_uid() -> Result<u32> {
     Ok(fs::metadata(&p)?.uid())
 }
 
-/// Captured result of one child process.
 #[derive(Debug, Clone)]
 pub struct Captured {
     pub status: Option<ExitStatus>,
@@ -155,7 +138,6 @@ pub struct Captured {
 }
 
 impl Captured {
-    /// Exit code, or -1 when killed by a signal or timed out.
     pub fn code(&self) -> i32 {
         self.status.and_then(|s| s.code()).unwrap_or(-1)
     }
@@ -169,7 +151,6 @@ impl Captured {
     }
 }
 
-/// Run a command with optional stdin bytes and a wall-clock timeout.
 pub fn run_capture(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> Result<Captured> {
     cmd.stdin(if stdin.is_some() {
         Stdio::piped()
@@ -232,7 +213,6 @@ pub fn run_capture(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -
     })
 }
 
-/// True when `p` is an executable regular file.
 pub fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(p)
@@ -240,8 +220,6 @@ pub fn is_executable(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Repository root: `LYSE_REPO`, else two levels above this crate's manifest
-/// when that directory still exists, else the current directory.
 pub fn repo_root() -> PathBuf {
     if let Some(p) = env::var_os("LYSE_REPO").filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
@@ -253,9 +231,6 @@ pub fn repo_root() -> PathBuf {
     env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Locate a binary: explicit flag, then the environment variable, then
-/// `target/{release,debug}` next to this executable and in the repository,
-/// then `guest/target/{release,debug}` for guest workers, then `PATH`.
 pub fn discover_bin(explicit: Option<&Path>, env_var: &str, name: &str) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return is_executable(p).then(|| p.to_path_buf());
@@ -283,7 +258,6 @@ pub fn discover_bin(explicit: Option<&Path>, env_var: &str, name: &str) -> Optio
         .find(|p| is_executable(p))
 }
 
-/// Find a program by name on `PATH`.
 pub fn which(name: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     env::split_paths(&path)
@@ -291,7 +265,6 @@ pub fn which(name: &str) -> Option<PathBuf> {
         .find(|p| is_executable(p))
 }
 
-/// Outcome of one named check, printed in the suite summary.
 #[derive(Debug, Clone)]
 pub struct CheckOutcome {
     pub id: String,
@@ -312,7 +285,6 @@ impl CheckOutcome {
         }
     }
 
-    /// Record an expectation. A false `ok` fails the check.
     pub fn expect(&mut self, ok: bool, what: impl Into<String>) {
         let what = what.into();
         if ok {
@@ -342,7 +314,6 @@ impl CheckOutcome {
     }
 }
 
-/// Print one line per check, plus details for failed checks (or all when `verbose`).
 pub fn print_outcomes(outcomes: &[CheckOutcome], verbose: bool) {
     for o in outcomes {
         println!("  {} {:<10} {}", o.status_word(), o.id, o.title);
@@ -354,7 +325,6 @@ pub fn print_outcomes(outcomes: &[CheckOutcome], verbose: bool) {
     }
 }
 
-/// Shell-quote one argument for display.
 pub fn shell_quote(s: &str) -> String {
     if !s.is_empty()
         && s.bytes()
@@ -366,7 +336,6 @@ pub fn shell_quote(s: &str) -> String {
     }
 }
 
-/// Hex encode with lowercase digits.
 pub fn hex(bytes: &[u8]) -> String {
     lyse_proto::hash::hex_encode(bytes)
 }

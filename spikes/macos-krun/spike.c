@@ -42,7 +42,6 @@ static int check_host_net_denied(const char *label, int domain) {
         return (sock_err == EPERM) ? 0 : 1;
     }
 
-    /* On macOS Seatbelt, socket() may succeed while connect()/bind() enforces EPERM. */
     int rc = -1;
     int conn_err = 0;
     if (domain == AF_INET) {
@@ -151,7 +150,6 @@ int main(int argc, char **argv) {
         return 5;
     }
 
-    /* Disable implicit console and attach explicit serial console to stdout. */
     rc = krun_disable_implicit_console((uint32_t)ctx);
     if (rc < 0) {
         fprintf(stderr, "krun_disable_implicit_console failed: %d\n", rc);
@@ -169,8 +167,6 @@ int main(int argc, char **argv) {
         return 6;
     }
 
-    /* INV-2A-2 / INV-2A-3: Disable implicit vsock (which enables TSI), add
-     * explicit vsock with tsi_features=0, and map only port 5000. */
     rc = krun_disable_implicit_vsock((uint32_t)ctx);
     if (rc < 0) {
         fprintf(stderr, "krun_disable_implicit_vsock failed: %d\n", rc);
@@ -189,7 +185,6 @@ int main(int argc, char **argv) {
         return 7;
     }
 
-    /* INV-VMM-3 / INV-OPEN-2: Optional read-only raw block device. */
     if (ro_disk_path != NULL) {
         rc = krun_add_disk((uint32_t)ctx, "vda", ro_disk_path, true);
         if (rc < 0) {
@@ -198,7 +193,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* INV-LIC-4: External kernel via krun_set_kernel (zero libkrunfw). */
     const char *cmdline = "console=ttyAMA0 quiet panic=-1 rdinit=/init";
     rc = krun_set_kernel((uint32_t)ctx, kernel_path, KRUN_KERNEL_FORMAT_RAW, initramfs_path, cmdline);
     if (rc < 0) {

@@ -1,21 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse eval <0xVA> [--in buf:<hex> | --in buf:zero:<len> | --in u64:<val>]... [--probe]
-//! [--tap 0xVA:<arg>:<len>]... [--capture 0xVA:<len>]... [--max-insns <n>] [--ascii]`
-//! (§8.1 `eval-fn`, INV-OUT-1, INV-RED-6, INV-RED-7).
-//!
-//! Concrete micro-emulation of one function on SLEIGH p-code inside Zone 2A. `lysed`
-//! answers it only when started with `--enable-eval`; otherwise the capability matrix says
-//! `unsupported` and this verb exits 4 with a pointer to the pure-static `lyse solve`.
-//!
-//! `--in` entries are the call's arguments in order. `--probe` runs the gray-box
-//! diffusion and keystream probe over the first non-empty buffer argument after the call.
-//! `--capture` reads a range back after the call and reports its mapped bytes, changed or
-//! not.
-//!
-//! Output is closed: enum labels, numbers, and hex. Buffers are hex only; `--ascii` adds
-//! each one again inside an untrusted `mem-ascii` frame.
-
 use std::io::{self, Write};
 
 use lexopt::prelude::*;
@@ -49,12 +33,9 @@ usage: lyse eval <0xVA> [--in buf:<hex> | --in buf:zero:<len> | --in u64:<val>].
 
 const FLAGS_HINT: &str = "<0xVA> [--in buf:HEX|buf:zero:LEN|u64:V]... [--probe] [--tap 0xVA:ARG:LEN]... [--capture 0xVA:LEN]... [--max-insns N] [--ascii]";
 
-/// Default instruction budget.
 pub const DEFAULT_MAX_INSNS: u64 = 1_000_000;
-/// Zero buffer `--probe` uses when no `--in` is given.
 pub const DEFAULT_PROBE_LEN: usize = 16;
 
-/// Parsed `lyse eval` arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalArgs {
     pub entry_va: u64,
@@ -67,7 +48,6 @@ pub struct EvalArgs {
 }
 
 impl EvalArgs {
-    /// The closed request, checked against the protocol caps.
     pub fn request(
         &self,
         slice_sha256: lyse_proto::id::SliceSha256,
@@ -131,7 +111,6 @@ pub fn execute(
     }
 }
 
-/// The one-line answer when `lysed` refuses `eval-fn` (static-only mode, exit 4).
 pub fn unavailable(va: u64, reasons: &[&str]) -> CliError {
     CliError::unsupported(format!(
         "{}: eval unavailable (static-only mode; enable with lysed --enable-eval or use pure-static `lyse solve 0x{va:x}`)",
@@ -139,7 +118,6 @@ pub fn unavailable(va: u64, reasons: &[&str]) -> CliError {
     ))
 }
 
-/// Parse flags; `None` for `--help`.
 pub fn parse_args(
     parser: &mut lexopt::Parser,
     ws_flag: &mut Option<String>,
@@ -216,7 +194,6 @@ pub fn parse_args(
     }))
 }
 
-/// `--in buf:<hex> | buf:zero:<len> | u64:<val>`.
 pub fn parse_eval_arg(s: &str) -> Result<EvalArg, CliError> {
     if let Some(len) = s.strip_prefix("buf:zero:") {
         let n = parse_u64_any(len)?;
@@ -244,7 +221,6 @@ pub fn parse_eval_arg(s: &str) -> Result<EvalArg, CliError> {
     )))
 }
 
-/// `--tap 0xVA:<arg>:<len>`.
 pub fn parse_tap(s: &str) -> Result<EvalTap, CliError> {
     let bad = || {
         CliError::usage(format!(
@@ -275,7 +251,6 @@ pub fn parse_tap(s: &str) -> Result<EvalTap, CliError> {
     })
 }
 
-/// `--capture 0xVA:<len>`.
 pub fn parse_capture(s: &str) -> Result<EvalCaptureRange, CliError> {
     let bad = || {
         CliError::usage(format!(
@@ -297,7 +272,6 @@ pub fn parse_capture(s: &str) -> Result<EvalCaptureRange, CliError> {
     })
 }
 
-/// §3.8 exit code of an emulation outcome.
 pub fn exit_for_status(status: EvalStatus) -> ExitCode {
     match status {
         EvalStatus::Ok => ExitCode::Success,
@@ -307,9 +281,6 @@ pub fn exit_for_status(status: EvalStatus) -> ExitCode {
     }
 }
 
-/// The whole stdout of a result within `INV-OUT-1`: a header, then one group per output
-/// buffer, tap hit, and memory diff (hex, plus a `mem-ascii` frame with `ascii`), then the
-/// probe summary.
 pub fn render_result(va: u64, res: &EvalFnResult, ascii: bool) -> String {
     let mut head = format!(
         "eval 0x{va:x}: status={} ret=0x{:x} insns={}",
@@ -414,7 +385,6 @@ mod tests {
         assert_eq!(a.mode, EvalMode::Probe);
         assert_eq!(a.args, vec![EvalArg::Buf(vec![0u8; 16])]);
         assert!(a.request(slice()).unwrap().validate().is_ok());
-        // Given buffers are kept as is.
         let a = parsed(&[
             "0x401000",
             "--probe",
@@ -424,7 +394,6 @@ mod tests {
             "u64:32",
         ]);
         assert_eq!(a.args, vec![EvalArg::Buf(vec![0; 32]), EvalArg::U64(32)]);
-        // Integer-only arguments and empty buffers cannot be probed.
         for args in [
             &["0x1", "--probe", "--in", "u64:1"][..],
             &["0x1", "--probe", "--in", "buf:zero:0", "--in", "u64:0"],
@@ -501,7 +470,6 @@ mod tests {
             let e = parse(args).unwrap_err();
             assert_eq!(e.code, ExitCode::UsageError, "{args:?}");
         }
-        // Over the argument cap: caught by the closed-schema check before any request.
         let many: Vec<&str> = std::iter::once("0x1")
             .chain(std::iter::repeat_n(["--in", "u64:1"], 9).flatten())
             .collect();
@@ -620,8 +588,6 @@ mod tests {
         );
     }
 
-    /// `INV-OUT-1`: the largest result (8 out buffers of 4 KiB, 32 taps, 16 diffs, all
-    /// framed) is capped at 200 lines and 32 KiB on whole groups, with one note.
     #[test]
     fn largest_framed_result_is_capped_without_splitting_frames() {
         let res = EvalFnResult {

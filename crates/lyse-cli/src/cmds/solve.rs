@@ -1,22 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse solve <0xVA> [--summary] [--in SPEC]... [--ret V | --ret-ne V | --out bufN:HEX]
-//! [--ascii] [--timeout-ms MS] [--max-steps N]` (§8.1 `solve-transform`, INV-OUT-1,
-//! INV-RED-6, INV-RED-7).
-//!
-//! A pure-static solve: `lysed` lifts the function to SLEIGH p-code inside Zone 2A,
-//! decomposes its transform into stages, and with the default `invert` mode inverts them
-//! stage by stage (algebraic first, SAT/SMT for the rest) to find an input that reaches
-//! the goal. No target code runs, so `solve` needs no `--enable-eval`.
-//!
-//! Defaults let the first call succeed: `invert` mode, goal `auto` (the function's own
-//! final comparison), and one symbolic buffer in argument 0 whose length is the `--out`
-//! goal's length, else the first 16-, 32-, or 8-byte non-string `.rodata` object the
-//! function references (a compare target or block), else 16.
-//!
-//! Output is closed: enum labels, numbers, and hex. Solved bytes are hex only; `--ascii`
-//! adds each one again inside an untrusted `mem-ascii` frame.
-
 use std::io::{self, Write};
 
 use lexopt::prelude::*;
@@ -57,26 +40,17 @@ usage: lyse solve <0xVA> [--summary] [--in buf<N>:<len> | --in arg<N>:u64:<val> 
 
 const FLAGS_HINT: &str = "<0xVA> [--summary] [--in buf0:16|arg1:u64:V|arg1:hex:HEX]... [--ret V|--ret-ne V|--out buf1:HEX] [--ascii] [--timeout-ms MS] [--max-steps N]";
 
-/// Default solver wall-clock budget.
 pub const DEFAULT_TIMEOUT_MS: u32 = 15_000;
-/// Default lifting budget in p-code steps.
 pub const DEFAULT_MAX_STEPS: u32 = 50_000;
-/// Symbolic buffer length when nothing better is known.
 pub const DEFAULT_SYM_LEN: u16 = 16;
-/// Most stage lines printed; the rest are counted in one line.
 const MAX_STAGE_LINES: usize = 32;
-/// Most target bytes printed per stage line.
 const MAX_STAGE_TARGET_BYTES: usize = 64;
-/// `.rodata` object sizes that suggest the length of a symbolic block, most likely first
-/// only by reference order: the first referenced object of one of these sizes wins.
 const BLOCK_LENS: [u64; 3] = [16, 32, 8];
 
-/// Parsed `lyse solve` arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolveArgs {
     pub entry_va: u64,
     pub mode: SolveMode,
-    /// As given; [`SolveArgs::request`] adds the default symbolic buffer.
     pub inputs: Vec<SolveInputSpec>,
     pub goal: SolveGoal,
     pub ascii: bool,
@@ -85,9 +59,6 @@ pub struct SolveArgs {
 }
 
 impl SolveArgs {
-    /// `true` when no symbolic buffer was given, so [`SolveArgs::request`] attaches one
-    /// (in both `invert` and `summary` modes, so pointer-taking functions do not hit a
-    /// `NULL` early return on `arg0 == 0`).
     pub fn needs_default_input(&self) -> bool {
         !self
             .inputs
@@ -95,8 +66,6 @@ impl SolveArgs {
             .any(|i| matches!(i, SolveInputSpec::SymBuf { .. }))
     }
 
-    /// Length of the default symbolic buffer: the `--out` goal's length (same-size
-    /// transforms), else `facts_len`, else [`DEFAULT_SYM_LEN`].
     pub fn default_sym_len(&self, facts_len: Option<u16>) -> u16 {
         match &self.goal {
             SolveGoal::OutBufEq { bytes, .. } => {
@@ -106,9 +75,6 @@ impl SolveArgs {
         }
     }
 
-    /// The stderr note naming the default symbolic buffer `req` carries, with its argument
-    /// index, length, and where the length came from (`facts_va`: the `.rodata` object
-    /// that sized it). `None` when the user gave a symbolic buffer.
     pub fn default_input_note(
         &self,
         req: &SolveTransformRequest,
@@ -129,8 +95,6 @@ impl SolveArgs {
         Some(format!("# solve: --in buf{arg_idx}:{len} ({why})"))
     }
 
-    /// The closed request, with the default symbolic buffer in argument 0 (or the lowest
-    /// argument no `--in` names) when `invert` mode has none.
     pub fn request(
         &self,
         slice_sha256: lyse_proto::id::SliceSha256,
@@ -218,7 +182,6 @@ pub fn execute(
     }
 }
 
-/// Parse flags; `None` for `--help`.
 pub fn parse_args(
     parser: &mut lexopt::Parser,
     ws_flag: &mut Option<String>,
@@ -303,7 +266,6 @@ pub fn parse_args(
     }))
 }
 
-/// `0x<hex>` or plain decimal function VA.
 fn parse_target_va(s: &str) -> Result<u64, CliError> {
     if s.starts_with("0x") || s.starts_with("0X") {
         parse_hex_va(s)
@@ -316,7 +278,6 @@ fn parse_target_va(s: &str) -> Result<u64, CliError> {
     }
 }
 
-/// `<prefix><N>` with `N < MAX_CALL_ARGS`.
 fn parse_arg_idx(s: &str, prefix: &str, flag: &str) -> Result<u8, CliError> {
     s.strip_prefix(prefix)
         .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -330,7 +291,6 @@ fn parse_arg_idx(s: &str, prefix: &str, flag: &str) -> Result<u8, CliError> {
         })
 }
 
-/// `--in buf<N>:<len> | arg<N>:u64:<val> | arg<N>:hex:<hex>`.
 pub fn parse_input_spec(s: &str) -> Result<SolveInputSpec, CliError> {
     let bad = || {
         CliError::usage(format!(
@@ -381,7 +341,6 @@ pub fn parse_input_spec(s: &str) -> Result<SolveInputSpec, CliError> {
     Err(bad())
 }
 
-/// `--out buf<N>:<hex>`.
 pub fn parse_out_goal(s: &str) -> Result<SolveGoal, CliError> {
     let (head, hex) = s.split_once(':').ok_or_else(|| {
         CliError::usage(format!(
@@ -398,9 +357,6 @@ pub fn parse_out_goal(s: &str) -> Result<SolveGoal, CliError> {
     Ok(SolveGoal::OutBufEq { arg_idx, bytes })
 }
 
-/// The first non-string `.rodata` object `va` references (data references, then
-/// `dat_<hex>` VAs of its cached C) whose bound length is 16, 32, or 8 bytes:
-/// `(object_va, len)`. `None` when the workspace, function, or such an object is absent.
 pub fn infer_block_len(env: &LyseEnv, va: u64) -> Option<(u64, u16)> {
     let snap = WorkspaceSnapshot::open(env).ok()?;
     let mut ctx = snap.load_fn_context(va).ok()??;
@@ -413,7 +369,6 @@ pub fn infer_block_len(env: &LyseEnv, va: u64) -> Option<(u64, u16)> {
     block_object(std::slice::from_ref(&line), &BLOCK_LENS)
 }
 
-/// The first `--data 0xVA:LEN` spec in `lines` whose `LEN` is one of `lens`.
 pub fn block_object(lines: &[String], lens: &[u64]) -> Option<(u64, u16)> {
     printed_bind_ranges(lines)
         .into_iter()
@@ -422,7 +377,6 @@ pub fn block_object(lines: &[String], lens: &[u64]) -> Option<(u64, u16)> {
         .map(|(va, len)| (va, len as u16))
 }
 
-/// §3.8 exit code of a solve outcome, in `check --wait` verdict terms.
 pub fn exit_for_status(status: SolveStatus) -> ExitCode {
     match status {
         SolveStatus::Sat | SolveStatus::SummaryOnly => ExitCode::Success,
@@ -432,7 +386,6 @@ pub fn exit_for_status(status: SolveStatus) -> ExitCode {
     }
 }
 
-/// The header line.
 pub fn header_line(va: u64, res: &SolveTransformResult) -> String {
     let reason = if res.unknown_reason == SolveUnknownReason::None {
         String::new()
@@ -450,7 +403,6 @@ pub fn header_line(va: u64, res: &SolveTransformResult) -> String {
     )
 }
 
-/// One compact line per stage: closed labels, numbers, and hex only.
 pub fn stage_line(i: usize, s: &TransformStage) -> String {
     let mut l = format!(
         "  stage[{i}] 0x{:x} {} {}b->{}b",
@@ -495,8 +447,6 @@ pub fn stage_line(i: usize, s: &TransformStage) -> String {
     l
 }
 
-/// The whole stdout of a result within `INV-OUT-1`: the header and stage lines, then one
-/// `solution` group per solved argument (hex, plus a `mem-ascii` frame with `ascii`).
 pub fn render_result(va: u64, res: &SolveTransformResult, ascii: bool) -> String {
     let mut groups: Vec<Vec<String>> = Vec::with_capacity(2 + res.solutions.len());
     let mut head = vec![header_line(va, res)];
@@ -529,7 +479,6 @@ pub fn render_result(va: u64, res: &SolveTransformResult, ascii: bool) -> String
     bounded_groups(&groups, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
 }
 
-/// One `# next:` line for outcomes that leave the agent a concrete follow-up.
 fn next_hint(va: u64, req: &SolveTransformRequest, res: &SolveTransformResult) -> Option<String> {
     match (res.status, res.unknown_reason) {
         (SolveStatus::Sat, _) if !res.verified_forward => Some(format!(
@@ -595,12 +544,9 @@ mod tests {
             }]
         );
         assert!(req.validate().is_ok());
-        // A 32-byte referenced object sizes the default buffer.
         let req = a.request(slice(), Some(32)).unwrap();
         assert_eq!(req.sym_buf_len(0), Some(32));
 
-        // `--summary` also attaches the default symbolic buffer so pointer-taking
-        // functions do not exit early on `arg0 == NULL`.
         let s = parsed(&["--summary", "0x401000"]);
         assert_eq!(s.mode, SolveMode::Summary);
         assert!(s.needs_default_input());
@@ -681,7 +627,6 @@ mod tests {
         assert!(a.needs_default_input());
         assert_eq!(a.default_sym_len(Some(32)), 17, "the goal's length wins");
         let req = a.request(slice(), Some(32)).unwrap();
-        // Argument 0 is fixed, so the symbolic buffer takes argument 1.
         assert_eq!(
             req.inputs,
             vec![
@@ -713,7 +658,6 @@ mod tests {
             a.default_input_note(&req, None),
             Some(format!("# solve: --in buf0:{DEFAULT_SYM_LEN} (default)"))
         );
-        // A user-given symbolic buffer needs no note.
         let a = parsed(&["0x1", "--in", "buf2:8"]);
         let req = a.request(slice(), None).unwrap();
         assert_eq!(a.default_input_note(&req, None), None);
@@ -744,7 +688,6 @@ mod tests {
             let e = parse(args).unwrap_err();
             assert_eq!(e.code, ExitCode::UsageError, "{args:?}");
         }
-        // Duplicate argument indexes fail the closed-schema check before any request.
         let a = parsed(&["0x1", "--in", "buf0:16", "--in", "arg0:u64:1"]);
         assert_eq!(
             a.request(slice(), None).unwrap_err().code,
@@ -841,7 +784,6 @@ mod tests {
         );
         assert_eq!(lines[4], "solution arg0 (13B): 666c61677b3c783e7d0a014142");
         assert_eq!(lines.len(), 5);
-        // Hex only by default: no target text.
         assert!(
             !text.contains("flag") && !text.contains("lyse:untrusted"),
             "{text}"
@@ -851,7 +793,6 @@ mod tests {
         let lines: Vec<&str> = framed.lines().collect();
         assert_eq!(lines.len(), 8, "{framed}");
         assert!(lines[5].starts_with("<<lyse:untrusted kind=mem-ascii len=13 sha="));
-        // `<`, `>`, newline, and control bytes are escaped, so the frame cannot be forged.
         assert_eq!(lines[6], "flag{\\x3cx\\x3e}\\x0a\\x01AB");
         assert!(lines[7].starts_with("<<lyse:end "));
     }
@@ -888,8 +829,6 @@ mod tests {
         );
     }
 
-    /// `INV-OUT-1`: the largest possible result (64 stages, 8 framed 512-byte solutions
-    /// that escape to 4 bytes each) stays within 200 lines and 32 KiB whole.
     #[test]
     fn largest_framed_result_fits_inv_out_1() {
         let mut res = sat(&[b'<'; MAX_SOLVE_BUF_BYTES]);
@@ -919,7 +858,6 @@ mod tests {
         assert_eq!(text.matches("<<lyse:end ").count(), 8);
     }
 
-    /// A capped group is dropped whole, never split inside its frame, and one note says so.
     #[test]
     fn bounded_groups_never_split_a_frame() {
         let groups: Vec<Vec<String>> = (0..10u8)
@@ -928,7 +866,6 @@ mod tests {
         assert!(groups.iter().all(|g| g.len() == 4));
         let text = bounded_groups(&groups, 10, 32 * 1024);
         let lines: Vec<&str> = text.lines().collect();
-        // Two whole groups (8 lines), then the note; a third group would need 12 + 1.
         assert_eq!(lines.len(), 9, "{text}");
         assert_eq!(
             lines[8],
@@ -938,12 +875,10 @@ mod tests {
             text.matches("<<lyse:untrusted ").count(),
             text.matches("<<lyse:end ").count()
         );
-        // The byte cap binds the same way.
         let one = Budget::of_lines(&groups[0]).bytes;
         let text = bounded_groups(&groups, 200, one * 3);
         assert_eq!(text.matches("<<lyse:end ").count(), 2, "{text}");
         assert!(text.len() <= one * 3);
-        // Everything fits: no note, and the last group may use the note's reserve.
         assert_eq!(
             bounded_groups(&groups[..2], 8, 32 * 1024).lines().count(),
             8

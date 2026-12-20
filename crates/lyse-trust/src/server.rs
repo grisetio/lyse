@@ -1,10 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Unix domain socket server for `trustd.sock` and `human.sock` (INV-AUTH-1, INV-AUTH-3).
-//!
-//! Every accepted connection has its kernel peer credentials checked via
-//! `lyse_proto::scm::peer_uid()` before any request is processed.
-
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -23,14 +18,10 @@ use lyse_proto::wire::{
 
 use crate::engine::TrustEngine;
 
-/// Maximum wire frame accepted on `trustd.sock` (up to `MAX_FRAME_LEN` so large
-/// `TransferClaimsRequest` function hash tables fit safely; peer UID is checked first).
 pub const MAX_TRUST_FRAME_LEN: usize = MAX_FRAME_LEN;
 
-/// Maximum wire frame accepted on `human.sock` (256 KiB).
 pub const MAX_HUMAN_FRAME_LEN: usize = 256 * 1024;
 
-/// Running Unix socket server bound to `trustd.sock` and `human.sock`.
 pub struct TrustServer {
     trust_sock_path: PathBuf,
     human_sock_path: PathBuf,
@@ -41,7 +32,6 @@ pub struct TrustServer {
 }
 
 impl TrustServer {
-    /// Bind `trust_sock_path` and `human_sock_path` and start serving requests.
     pub fn start(
         engine: Arc<Mutex<TrustEngine>>,
         trust_sock_path: PathBuf,
@@ -94,8 +84,6 @@ impl TrustServer {
         Arc::clone(&self.shutdown)
     }
 
-    /// Signal both listener loops to stop, join them, flush the published snapshot,
-    /// and remove the socket files.
     pub fn stop(mut self) {
         self.stop_inner();
     }
@@ -144,7 +132,6 @@ fn serve_trust_loop(
         match listener.accept() {
             Ok((stream, _)) => handle_trust_connection(stream, &engine),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                // Periodically flush rate-limited snapshots if pending.
                 if let Ok(mut eng) = engine.try_lock()
                     && !eng.store().is_rollback_locked()
                 {
@@ -164,7 +151,6 @@ fn handle_trust_connection(mut stream: UnixStream, engine: &Arc<Mutex<TrustEngin
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
-    // INV-AUTH-1: Check kernel-verified peer UID BEFORE reading any payload!
     let uid = match peer_uid(&stream) {
         Ok(u) => u,
         Err(_) => {
@@ -198,7 +184,6 @@ fn handle_trust_connection(mut stream: UnixStream, engine: &Arc<Mutex<TrustEngin
     let req: TrustRequest = match read_frame(&mut stream, MAX_TRUST_FRAME_LEN) {
         Ok(r) => r,
         Err(_) => {
-            // Wire decode rejection (e.g. forged raw tier byte 3/4 or invalid claim grammar).
             let _ = write_frame(
                 &mut stream,
                 &TrustResponse::Error(TypedError::new(ErrorCode::ValidationFailed, 0)),
@@ -266,7 +251,6 @@ fn handle_human_connection(mut stream: UnixStream, engine: &Arc<Mutex<TrustEngin
     let _ = write_frame(&mut stream, &resp);
 }
 
-/// Client helper: send one [`TrustRequest`] to `trustd.sock` and read [`TrustResponse`].
 pub fn send_trust_request(sock_path: &Path, req: &TrustRequest) -> io::Result<TrustResponse> {
     let mut stream = UnixStream::connect(sock_path)?;
     stream.set_read_timeout(Some(Duration::from_secs(120)))?;
@@ -284,7 +268,6 @@ pub fn send_trust_request(sock_path: &Path, req: &TrustRequest) -> io::Result<Tr
     read_frame(&mut stream, MAX_FRAME_LEN)
 }
 
-/// Client helper: send one [`HumanRequest`] to `human.sock` and read [`HumanResponse`].
 pub fn send_human_request(sock_path: &Path, req: &HumanRequest) -> io::Result<HumanResponse> {
     let mut stream = UnixStream::connect(sock_path)?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;

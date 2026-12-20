@@ -16,8 +16,10 @@ Scripts that prepare the external datasets, grade `lyse-bench` answers with
 
 ## Tier 3 private holdout: commit, then reveal
 
-Tier 3 (`tier3-private-v1`) measures the arms on binaries that no model or
-tool author could have seen. Publishing the generator, the ground truth, or
+Tier 3 (`tier3-private-v1` and `tier3-private-v2`) measures the arms on binaries that no model or
+tool author could have seen. `tier3-private-v2` keeps the same 25 tasks and binaries as
+`tier3-private-v1`, adds explicit JSON output schemas to the five hostile prompts, and points
+its oracle commands into `$LYSE_EVAL_PRIVATE_DIR/scripts`. Publishing the generator, the ground truth, or
 per-attempt rows would let the next model train or tune on them, so none of
 that lives in this repository. The repository holds only commitments:
 
@@ -47,8 +49,9 @@ shasum -a 256 "$LYSE_EVAL_PRIVATE_DIR/suite.toml"   # must equal manifest_sha256
 
 The private scripts import `_common.py` from this directory. Run them with
 `PYTHONPATH="$LYSE_REPO/scripts/eval-benchmarks"` so they stay byte-identical
-to the committed digests. The sealed v1 suite calls `oracle-tier3.py` at its
-original path in this directory. To re-run v1, copy the oracle there for the
-run and delete it afterwards, so it never gets committed. A new private
-version should point its oracle commands into the private directory and get
-new commitments.
+to the committed digests. The sealed `tier3-private-v1` suite calls `oracle-tier3.py`
+at its original path in this directory; to re-run v1, copy the oracle there for the
+run and delete it afterwards so it is never committed. `tier3-private-v2` points its
+oracle commands directly into `$LYSE_EVAL_PRIVATE_DIR/scripts` with its own commitment
+in `tests/eval/private-commitments.tsv`. Any future private version should follow the
+same pattern and record new commitments.

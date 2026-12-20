@@ -1,6 +1,3 @@
-//! Shared fixtures: a scripted backend that feeds hostile Binary Ninja-shaped
-//! output, and leak scanning helpers (INV-RED-7).
-
 #![allow(dead_code)]
 
 use lyse_engine_binja::backend::{
@@ -10,14 +7,12 @@ use lyse_engine_binja::backend::{
 use lyse_proto::caps::TargetFormatIsa;
 use lyse_proto::wire::{SegKind, XrefKind};
 
-/// A unique marker planted in every target-controlled channel.
 pub const CANARY: &str = "LYSECANARY7f3a9c";
 
 pub fn utf16le(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 
-/// Panics if the canary appears in `bytes` as UTF-8 or UTF-16LE.
 pub fn assert_no_canary(channel: &str, bytes: &[u8]) {
     let needles = [CANARY.as_bytes().to_vec(), utf16le(CANARY)];
     for n in &needles {
@@ -39,7 +34,6 @@ pub const WIDE_VA: u64 = 0x402040;
 pub const IMPORT_VA: u64 = 0x405000;
 pub const HELPER_GUID: [u8; 16] = [0x42; 16];
 
-/// View facts where every name and string carries the canary.
 pub fn hostile_facts() -> RawFacts {
     let c = CANARY;
     let mut f = RawFacts::empty(TargetFormatIsa::ElfX86_64);
@@ -108,9 +102,6 @@ fn t(kind: K, text: &str) -> RawToken {
     RawToken::new(kind, text)
 }
 
-/// "Pseudo C"-shaped lines with the canary in every channel Binary Ninja can
-/// print: symbols, literals, comments, annotations, types, fields, labels,
-/// arguments, namespaces, syntax text, and garbage bytes.
 pub fn hostile_pseudocode() -> Vec<Vec<RawToken>> {
     let c = CANARY;
     vec![
@@ -199,7 +190,6 @@ pub fn hostile_pseudocode() -> Vec<Vec<RawToken>> {
     ]
 }
 
-/// Backend that replays [`hostile_facts`] and [`hostile_pseudocode`].
 pub struct HostileBackend {
     pub fail_decompile: Option<BackendError>,
     pub wrong_entry: bool,

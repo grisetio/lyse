@@ -1,46 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Closure transfer key for `ClaimKind::Impl` (§4.3 transfer, V3-1C).
-//!
-//! `fn_content_hash` v1 zeroes call targets, PC-relative displacements, and relocated
-//! operands, so a caller stays byte-identical when a callee or a referenced constant
-//! table changes. An `impl` claim describes the whole computation, so `lyse-trustd`
-//! transfers it only when the *closure key* of the source function equals the closure
-//! key of the destination function.
-//!
-//! The closure key is SHA-256 over a canonical encoding of the rooted graph reachable
-//! from the function:
-//!
-//! - **Function nodes** contribute their `fn_content_hash` and their ordered out-edges.
-//!   Nodes are numbered in breadth-first discovery order, and an edge to a node that is
-//!   already numbered encodes only its index. Cycles therefore terminate, and two rooted
-//!   graphs produce equal keys exactly when they are isomorphic under the edge order.
-//! - **Edges** are ordered by call-site offset from the function entry (stable, because
-//!   equal `fn_content_hash` implies equal block and instruction offsets), then by edge
-//!   class and kind, then by the child's content. No absolute address enters the key.
-//! - **Imports** are leaves identified by the full name bytes (and ordinal).
-//! - **Data references** are leaves identified by the full raw bytes of the *cell* that
-//!   contains the referenced address. Cell boundaries are only addresses that are known
-//!   object starts: function entries, symbol values, import slots, and segment edges.
-//!   `str` rows are deliberately not boundaries: the T0 string scanner reports any run of
-//!   four printable bytes, including runs inside S-boxes and CRC tables, and splitting a
-//!   table there would hide edits behind the split. In a stripped binary a cell is thus
-//!   the whole remainder of the segment, which is coarse but never misses a changed byte
-//!   in the referenced object. Zero-fill (`bss`) bytes are encoded by length.
-//! - **Indirect calls** without a resolved target are an explicit marker leaf. The call
-//!   instruction itself is covered by the caller's `fn_content_hash`, and any static
-//!   pointer it loads is a data reference whose cell bytes are hashed.
-//!
-//! A key is *unknown* (and `impl` transfer is refused) when the closure cannot be proven
-//! complete: missing or inconsistent facts, a fact table at its wire cap, a direct call to
-//! an address that is neither a function entry nor an import, a data reference outside
-//! every segment, an unreadable or mismatching slice copy, or a closure larger than
-//! [`MAX_CLOSURE_FNS`] functions or deeper than [`MAX_CLOSURE_DEPTH`] call levels.
-//!
-//! INV-1A-1: slice bytes are read only as opaque ranges whose bounds come from `facts.db`,
-//! after the whole slice copy is hashed and compared with its `slice_sha256` name.
-//! Nothing here interprets a binary format.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Read;
@@ -53,9 +12,7 @@ use lyse_proto::id::{FnContentHash, FnHashAlg, Sha256, SliceSha256};
 use lyse_proto::wire::{MAX_CALLS, MAX_XREFS, TransferFnEntry};
 use rusqlite::{Connection, OpenFlags};
 
-/// Maximum call depth (edges from the root) explored for one closure key.
 pub const MAX_CLOSURE_DEPTH: u32 = 16;
-/// Maximum number of function nodes in one closure, the root included.
 pub const MAX_CLOSURE_FNS: usize = 256;
 
 const KEY_DOMAIN: &[u8] = b"lyse-impl-closure-v1";
@@ -63,39 +20,24 @@ const CELL_DOMAIN: &[u8] = b"lyse-impl-closure-cell-v1";
 const NAME_DOMAIN: &[u8] = b"lyse-impl-closure-name-v1";
 const READ_CHUNK: usize = 65_536;
 
-/// Why a closure key could not be computed. Every reason refuses `impl` transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ClosureUnknown {
-    /// The published `facts.db` is missing, unreadable, or has an unexpected schema.
     FactsUnavailable,
-    /// The published `facts.db` names a different slice or a different function table
-    /// than the authoritative table in the transfer request (for example a generation skew).
     FactsMismatch,
-    /// The `call` or `xref` table reached its wire cap, so edges may be missing.
     FactsTruncated,
-    /// The slice copy is missing, unreadable, too short, or does not hash to its name.
     SliceBytesUnavailable,
-    /// The closure is deeper than [`MAX_CLOSURE_DEPTH`].
     DepthExceeded,
-    /// The closure has more than [`MAX_CLOSURE_FNS`] functions.
     TooManyFns,
-    /// A call or branch leaves the function for an address that is neither a function
-    /// entry nor an import.
     UnresolvedCallTarget,
-    /// A call is marked `import` but no import or symbol names its target.
     UnresolvedImport,
-    /// A data reference lies outside every segment, in two overlapping segments, or in a
-    /// file-backed segment without a known file offset.
     UnmappedData,
 }
 
-/// Bytes of one slice, read as opaque ranges.
 pub struct SliceBytes {
     source: ByteSource,
 }
 
 enum ByteSource {
-    /// A content-addressed slice copy. It is hashed in full on first use.
     File {
         path: PathBuf,
         expected: SliceSha256,
@@ -112,8 +54,6 @@ enum FileState {
 }
 
 impl SliceBytes {
-    /// Read from the slice copy at `path`, which must hash to `expected` (checked lazily,
-    /// only when a closure needs data or import-name bytes).
     pub fn content_addressed_file(path: PathBuf, expected: SliceSha256) -> Self {
         Self {
             source: ByteSource::File {
@@ -131,7 +71,6 @@ impl SliceBytes {
         }
     }
 
-    /// Feed `len` bytes at slice offset `off` into `hasher`.
     fn hash_range(
         &mut self,
         off: u64,
@@ -183,9 +122,6 @@ impl SliceBytes {
     }
 }
 
-/// Open `path` and accept it only if its full contents hash to `expected`.
-///
-/// Later range reads use the same open file, so a rename over `path` cannot swap bytes.
 fn open_verified(path: &Path, expected: &SliceSha256) -> Option<File> {
     let file = File::open(path).ok()?;
     let mut hasher = Sha256Hasher::new();
@@ -201,7 +137,6 @@ fn open_verified(path: &Path, expected: &SliceSha256) -> Option<File> {
     (hasher.finalize() == expected.as_sha256().0).then_some(file)
 }
 
-/// Kind of a control-flow edge (a `call` row, or a `call` / `branch` `xref` row).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ControlKind {
     Direct = 1,
@@ -212,7 +147,6 @@ pub(crate) enum ControlKind {
     XrefBranch = 6,
 }
 
-/// Kind of a data reference (`read` / `write` / `addr` `xref` row).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum DataKind {
     Read = 1,
@@ -220,7 +154,6 @@ pub(crate) enum DataKind {
     Addr = 3,
 }
 
-/// One `fn` row.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FnRow {
     pub entry_va: u64,
@@ -228,7 +161,6 @@ pub(crate) struct FnRow {
     pub fn_content_hash: FnContentHash,
 }
 
-/// One edge leaving a function: a `call` row, or an `xref` row attributed to `fn_va`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EdgeRow {
     pub fn_va: u64,
@@ -252,29 +184,24 @@ impl EdgeKind {
     }
 }
 
-/// One `seg` row.
 #[derive(Debug, Clone)]
 pub(crate) struct SegRow {
     pub va: u64,
     pub size: u64,
-    /// `None` when the stored offset is negative (an engine's unknown-offset sentinel).
     pub file_off: Option<u64>,
     pub file_size: u64,
     pub perm: String,
     pub kind: String,
 }
 
-/// Where an import or symbol name lives in the slice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NameRow {
     pub file_off: u64,
     pub byte_len: u64,
-    /// Canonical handle text; identifies the name only when `byte_len == 0`.
     pub handle: String,
     pub ordinal: i64,
 }
 
-/// Rows of one slice's `facts.db` that the closure reads.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FactsRows {
     pub meta_slice_sha256: Option<String>,
@@ -283,14 +210,11 @@ pub(crate) struct FactsRows {
     pub n_call_rows: usize,
     pub n_xref_rows: usize,
     pub segs: Vec<SegRow>,
-    /// `(slot_va, stub_va, name)` per `imp` row.
     pub imps: Vec<(u64, u64, NameRow)>,
-    /// `(va, name)` per `sym` row with a VA.
     pub syms: Vec<(u64, NameRow)>,
 }
 
 impl FactsRows {
-    /// Read the closure-relevant tables from a published `facts.db`.
     pub(crate) fn read(conn: &Connection) -> Result<Self, ClosureUnknown> {
         read_rows(conn).map_err(|_| ClosureUnknown::FactsUnavailable)?
     }
@@ -414,8 +338,6 @@ fn read_rows(conn: &Connection) -> rusqlite::Result<Result<FactsRows, ClosureUnk
     Ok(Ok(rows))
 }
 
-/// Parse a stored `(fn_hash_ver, fn_content_hash)` pair exactly as `lysed` does when it
-/// builds the transfer table, so equal rows compare equal.
 fn parse_fn_hash(ver: i64, hex: &str) -> FnContentHash {
     match (
         u8::try_from(ver).ok().and_then(FnHashAlg::from_u8),
@@ -435,11 +357,9 @@ struct FnNode {
     hash: FnContentHash,
 }
 
-/// A resolved edge target.
 #[derive(Debug, Clone, Copy)]
 enum Child {
     Fn(u64),
-    /// Leaf with a tag byte and a content digest.
     Leaf(u8, Sha256),
 }
 
@@ -447,14 +367,10 @@ const LEAF_IMPORT: u8 = b'I';
 const LEAF_DATA: u8 = b'D';
 const LEAF_INDIRECT: u8 = b'?';
 
-/// Closure facts for one slice, with caches for keys, cells, and names.
 pub struct SliceClosureFacts {
     fns: BTreeMap<u64, FnNode>,
-    /// Deduplicated `(site_off, kind, target_va)` edges per function entry.
     edges: BTreeMap<u64, Vec<(u64, EdgeKind, u64)>>,
-    /// Import names by slot VA and by stub VA.
     imports: BTreeMap<u64, Vec<NameRow>>,
-    /// Symbol names by VA, used to name `import` call targets that have no `imp` row.
     sym_names: BTreeMap<u64, Vec<NameRow>>,
     segs: Vec<SegRow>,
     boundaries: BTreeSet<u64>,
@@ -465,8 +381,6 @@ pub struct SliceClosureFacts {
 }
 
 impl SliceClosureFacts {
-    /// Load closure facts from the published `facts.db` at `facts_db` and check them
-    /// against `slice_sha256` and the authoritative function table `fns`.
     pub fn load(
         facts_db: &Path,
         slice_sha256: &SliceSha256,
@@ -505,7 +419,6 @@ impl SliceClosureFacts {
                 },
             );
         }
-        // The published table must be the one `lysed` sent: same entries, same hashes.
         if fns.len() != authoritative.len()
             || authoritative.iter().any(|e| {
                 fns.get(&e.fn_id.entry_va)
@@ -517,8 +430,6 @@ impl SliceClosureFacts {
 
         let mut edges: BTreeMap<u64, Vec<(u64, EdgeKind, u64)>> = BTreeMap::new();
         for e in &rows.edges {
-            // Rows outside every function span carry no attribution and are not part of
-            // any closure.
             if !fns.contains_key(&e.fn_va) {
                 continue;
             }
@@ -571,7 +482,6 @@ impl SliceClosureFacts {
         })
     }
 
-    /// Closure key of the function at `entry_va`.
     pub fn closure_key(&mut self, entry_va: u64) -> Result<Sha256, ClosureUnknown> {
         if let Some(k) = self.keys.get(&entry_va) {
             return *k;
@@ -635,7 +545,6 @@ impl SliceClosureFacts {
         Ok(Sha256(h.finalize()))
     }
 
-    /// Resolve and canonically order the out-edges of the function at `va`.
     fn ordered_children(
         &mut self,
         va: u64,
@@ -659,7 +568,6 @@ impl SliceClosureFacts {
                     } else if self.fns.contains_key(&target) {
                         Child::Fn(target)
                     } else if target > va && target < own_end {
-                        // Intra-function control flow is covered by `fn_content_hash`.
                         continue;
                     } else {
                         return Err(ClosureUnknown::UnresolvedCallTarget);
@@ -669,7 +577,6 @@ impl SliceClosureFacts {
                     if self.imports.contains_key(&target) {
                         Child::Leaf(LEAF_IMPORT, self.import_digest(target, true)?)
                     } else if self.fns.contains_key(&target) {
-                        // Address of a function: its code is part of the computation.
                         Child::Fn(target)
                     } else {
                         Child::Leaf(LEAF_DATA, self.data_digest(target)?)
@@ -679,8 +586,6 @@ impl SliceClosureFacts {
             out.push((site_off, kind, child, target.wrapping_sub(va)));
         }
         let fns = &self.fns;
-        // Order by site, kind, then child content; the target's offset from the entry
-        // only breaks ties between distinct children with identical content.
         let sort_key = |c: &Child| match *c {
             Child::Fn(t) => {
                 let n = fns[&t];
@@ -692,7 +597,6 @@ impl SliceClosureFacts {
         Ok(out.into_iter().map(|(s, k, c, _)| (s, k, c)).collect())
     }
 
-    /// Digest of the name set at `va` (from `imp` rows, or `sym` rows for `import` calls).
     fn import_digest(&mut self, va: u64, from_imp: bool) -> Result<Sha256, ClosureUnknown> {
         if from_imp && let Some(d) = self.names.get(&va) {
             return *d;
@@ -734,8 +638,6 @@ impl SliceClosureFacts {
         Ok(d)
     }
 
-    /// Digest of the referenced address `target`: the containing cell's bytes plus the
-    /// offset of `target` inside the cell.
     fn data_digest(&mut self, target: u64) -> Result<Sha256, ClosureUnknown> {
         let mut containing = self
             .segs
@@ -821,8 +723,6 @@ mod tests {
         }
     }
 
-    /// One slice: a code segment at `code_va` (file offset 0) and a read-only segment at
-    /// `ro_va` (file offset `CODE_SIZE`) holding `ro` bytes.
     struct Slice {
         code_va: u64,
         ro_va: u64,
@@ -864,7 +764,6 @@ mod tests {
             }
         }
 
-        /// Add a function at code offset `off`.
         fn func(mut self, off: u64, h: &str) -> Self {
             self.rows.fns.push(FnRow {
                 entry_va: self.code_va + off,
@@ -874,7 +773,6 @@ mod tests {
             self
         }
 
-        /// Add an edge from the function at code offset `from` (site `from + site`).
         fn edge(mut self, from: u64, site: u64, target_va: u64, kind: EdgeKind) -> Self {
             self.rows.edges.push(EdgeRow {
                 fn_va: self.code_va + from,
@@ -951,7 +849,6 @@ mod tests {
             .collect()
     }
 
-    /// `caller` (0x000) calls `helper` (0x100) and reads the table at rodata offset 0.
     fn caller_helper_sbox(code_va: u64, ro_va: u64, helper: &str, ro: &[u8]) -> Slice {
         Slice::new(code_va, ro_va, ro)
             .func(0x000, "caller")
@@ -966,7 +863,6 @@ mod tests {
         let v2 = caller_helper_sbox(0x5_0000, 0x9_0000, "helper", &sbox());
         let k1 = v1.key(0).unwrap();
         assert_eq!(k1, v2.key(0).unwrap());
-        // The key covers more than the own body: a bare function has a different key.
         let bare = Slice::new(0x1000, 0x3000, &sbox()).func(0, "caller");
         assert_ne!(k1, bare.key(0).unwrap());
     }
@@ -982,8 +878,6 @@ mod tests {
     fn changed_rodata_changes_caller_key_even_past_interior_references() {
         let mut changed = sbox();
         changed[0x1c0] ^= 0xff;
-        // A second function references the table interior (`&sbox[5]`); that reference
-        // must not split the table and hide the change at 0x1c0 from `caller`.
         let build = |ro: &[u8]| {
             caller_helper_sbox(0x1000, 0x3000, "helper", ro)
                 .func(0x200, "other")
@@ -997,7 +891,6 @@ mod tests {
 
     #[test]
     fn symbol_boundaries_isolate_unrelated_objects() {
-        // Symbols at rodata 0x000 (the table) and 0x100 (an unrelated object).
         let build = |ro: &[u8]| {
             caller_helper_sbox(0x1000, 0x3000, "helper", ro)
                 .sym(0x3000)
@@ -1025,7 +918,6 @@ mod tests {
 
     #[test]
     fn cyclic_call_graph_terminates_and_is_canonical() {
-        // caller -> a -> b -> a, b -> caller, a -> a (self recursion).
         let build = |code_va: u64, b_hash: &str| {
             Slice::new(code_va, code_va + 0x10_0000, &sbox())
                 .func(0x000, "caller")
@@ -1040,7 +932,6 @@ mod tests {
         let k1 = build(0x1000, "b").key(0).unwrap();
         assert_eq!(k1, build(0x7_0000, "b").key(0).unwrap());
         assert_ne!(k1, build(0x1000, "b-v2").key(0).unwrap());
-        // Every node of the cycle has a key, and they differ by root.
         let s = build(0x1000, "b");
         let mut facts = s.facts().unwrap();
         let ka = facts.closure_key(0x1100).unwrap();
@@ -1050,7 +941,6 @@ mod tests {
 
     #[test]
     fn graph_shape_matters_not_only_the_node_set() {
-        // Same three functions; v1: caller -> a -> b, v2: caller -> b -> a.
         let v1 = Slice::new(0x1000, 0x3000, &sbox())
             .func(0x000, "caller")
             .func(0x100, "a")
@@ -1076,7 +966,6 @@ mod tests {
                 chain = chain.call((i - 1) * 0x40, 0x10, i * 0x40);
             }
         }
-        // Root at depth 0 reaches depth `MAX + 1`; the node one level down fits exactly.
         assert_eq!(chain.key(0), Err(ClosureUnknown::DepthExceeded));
         assert!(chain.key(0x40).is_ok());
 
@@ -1103,7 +992,6 @@ mod tests {
             .call(0, 0x10, 0x800);
         assert_eq!(stray.key(0), Err(ClosureUnknown::UnresolvedCallTarget));
 
-        // Branches inside the function's own span are covered by `fn_content_hash`.
         let local = Slice::new(0x1000, 0x3000, &sbox()).func(0, "f").edge(
             0,
             0x10,
@@ -1115,7 +1003,6 @@ mod tests {
 
     #[test]
     fn imports_are_identified_by_name_bytes() {
-        // Import names live in rodata at offsets 0x100 ("memcpy") / 0x110.
         let build = |name: &[u8]| {
             let mut ro = sbox();
             ro[0x100..0x100 + name.len()].copy_from_slice(name);
@@ -1144,7 +1031,6 @@ mod tests {
         let mut rows = s.rows.clone();
         rows.meta_slice_sha256 = Some(slice.to_string());
 
-        // Authoritative table disagrees on one hash.
         let mut auth = s.authoritative();
         auth[1].fn_content_hash = hash("other");
         let r = SliceClosureFacts::from_rows(
@@ -1155,7 +1041,6 @@ mod tests {
         );
         assert_eq!(r.err(), Some(ClosureUnknown::FactsMismatch));
 
-        // `facts.db` belongs to another slice.
         let other = SliceSha256::digest(b"other slice");
         let r = SliceClosureFacts::from_rows(
             rows.clone(),
@@ -1165,7 +1050,6 @@ mod tests {
         );
         assert_eq!(r.err(), Some(ClosureUnknown::FactsMismatch));
 
-        // Tables at their wire cap may have dropped edges.
         let mut capped = rows;
         capped.n_xref_rows = MAX_XREFS;
         let r = SliceClosureFacts::from_rows(
@@ -1176,7 +1060,6 @@ mod tests {
         );
         assert_eq!(r.err(), Some(ClosureUnknown::FactsTruncated));
 
-        // A data reference outside every segment.
         let unmapped = Slice::new(0x1000, 0x3000, &sbox()).func(0, "f").edge(
             0,
             0x10,
@@ -1217,8 +1100,6 @@ mod tests {
 
     #[test]
     fn zero_va_imports_are_not_indexed_as_target_zero() {
-        // Undefined dynamic symbols without GOT/PLT relocations have slot_va=0, stub_va=0.
-        // Neither a data xref to 0 nor a non-indirect control edge to 0 may match them.
         let mut data_zero = Slice::new(0x1000, 0x3000, &sbox()).func(0, "f").edge(
             0,
             0x10,

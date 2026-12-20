@@ -1,15 +1,3 @@
-//! Human operator CLI (`lyse-trust`, §3.1, §4.4, INV-AUTH-3).
-//!
-//! Subcommands:
-//! - `init`: generate signing key (`0400`), host secret (`0400`), pinned `trust.pub` (`0444`),
-//!   initial `claims.db`, `CHECKPOINT`, and published snapshot.
-//! - `enroll-human`: enroll a human-held Ed25519 key (generating one if needed).
-//! - `confirm <proposal_id>`: display the proposed claim inside `lyse_frame::frame(HumanProposal)`
-//!   and confirm it as `Human` tier over `human.sock`.
-//! - `retract <claim_id>`: retract any claim over `human.sock` (attestations remain immutable).
-//! - `checkpoint-verify` / `verify-chain`: verify the entire hash chain and `CHECKPOINT` signature.
-//! - `pubkey`: print the host Ed25519 public key and `key_id`.
-
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -252,7 +240,6 @@ fn cmd_enroll_human(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, S
                     .to_string(),
             )
         })?;
-        // S7 (INV-AUTH-3): ALWAYS require a non-empty passphrase for generated human keys.
         #[cfg(any(test, debug_assertions))]
         let mut passphrase = read_human_passphrase(
             passphrase_env.as_deref(),
@@ -408,7 +395,6 @@ fn cmd_confirm(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, String
     })?
     .ok_or_else(|| (LyseExit::NotFound, format!("proposal {pid} not found")))?;
 
-    // INV-AUTH-3: Always display the canonical proposed claim inside untrusted framing!
     let framed = format_human_proposal(&proposal);
     println!("{framed}");
 
@@ -724,7 +710,6 @@ fn cmd_pubkey(mut parser: lexopt::Parser) -> Result<LyseExit, (LyseExit, String)
     Ok(LyseExit::Success)
 }
 
-/// RAII guard restoring terminal `ECHO` flags on `/dev/tty` when dropped.
 struct TermiosEchoGuard {
     fd: RawFd,
     orig: libc::termios,
@@ -732,17 +717,12 @@ struct TermiosEchoGuard {
 
 impl Drop for TermiosEchoGuard {
     fn drop(&mut self) {
-        // SAFETY: `self.fd` is still open while this guard lives and `self.orig` came from `tcgetattr`.
         unsafe {
             libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
         }
     }
 }
 
-/// Read a non-empty human-key passphrase (INV-AUTH-3, S7, S21).
-///
-/// Release builds ONLY read directly from `/dev/tty` with terminal echo disabled via `termios`.
-/// Debug/test builds additionally allow `--passphrase-env-for-test` for automated test harnesses.
 #[cfg(any(test, debug_assertions))]
 fn read_human_passphrase(
     test_env_var: Option<&str>,
@@ -767,7 +747,6 @@ fn read_human_passphrase(
     read_human_passphrase_tty(prompt)
 }
 
-/// Read a non-empty human-key passphrase directly from `/dev/tty` with echo disabled (INV-AUTH-3, S21).
 #[cfg(not(any(test, debug_assertions)))]
 fn read_human_passphrase(prompt: &str) -> Result<Vec<u8>, (LyseExit, String)> {
     read_human_passphrase_tty(prompt)
@@ -789,7 +768,6 @@ fn read_human_passphrase_tty(prompt: &str) -> Result<Vec<u8>, (LyseExit, String)
 
     let fd = tty.as_raw_fd();
     let mut orig: libc::termios = unsafe { core::mem::zeroed() };
-    // SAFETY: `fd` is an open `/dev/tty` descriptor and `orig` is a valid `termios` buffer.
     if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
         return Err((
             LyseExit::InternalError,
@@ -799,7 +777,6 @@ fn read_human_passphrase_tty(prompt: &str) -> Result<Vec<u8>, (LyseExit, String)
 
     let mut no_echo = orig;
     no_echo.c_lflag &= !libc::ECHO;
-    // SAFETY: clears `ECHO` on `fd`; restored unconditionally when `_echo_guard` drops.
     if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
         return Err((
             LyseExit::InternalError,

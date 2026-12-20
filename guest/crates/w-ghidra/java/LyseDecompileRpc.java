@@ -1,34 +1,3 @@
-// lyse T3 decompile server: line-delimited JSON-RPC 2.0 over stdin/stdout.
-//
-// Clean-room (lyse ARCHITECTURE.md section 8.3, component 6). Written only from
-// the public Ghidra 12.2 JavaDoc for GhidraScript, FlatProgramAPI,
-// DecompInterface, DecompileOptions, DecompileResults, the ClangNode family,
-// the HighVariable family, PcodeOp, and Varnode, and from the JSON-RPC 2.0
-// specification. See ../PROVENANCE.md.
-//
-// Run as `analyzeHeadless ... -postScript LyseDecompileRpc.java <nonce>`.
-//
-// Transport
-//   Requests arrive one JSON object per line on stdin:
-//     {"jsonrpc":"2.0","id":1,"method":"decompile","params":{"entry_va":"0x401000","timeout_s":30}}
-//     {"jsonrpc":"2.0","id":2,"method":"shutdown"}
-//   Responses and notifications leave one per line on stdout, prefixed with
-//   "lyse-rpc <nonce> " because Ghidra's own logger also writes to stdout.
-//   The adapter discards every line without that prefix.
-//   There is no other channel: this script opens no socket, imports nothing
-//   from java.net, and runs under the jvm-decompiler jail on a kernel without
-//   CONFIG_INET.
-//
-// Output
-//   A decompile result is {"entry_va":"0x..","tokens":[...],"truncated":bool}.
-//   Each token carries only a kind, numbers, addresses, a hash, and, where the
-//   Rust adapter needs it for its allowlist lookup or handle hash, a name.
-//   Comments are never sent: warning comments become numeric diagnostic codes.
-//   String literal text is never sent: only its address and the SHA-256 prefix
-//   of its raw bytes. Error responses carry fixed messages only.
-//
-// @category Lyse
-
 import java.io.BufferedReader;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
@@ -87,15 +56,12 @@ public class LyseDecompileRpc extends GhidraScript {
     private static final Pattern NONCE = Pattern.compile("[0-9a-f]{16,64}");
 
     private static final int MAX_REQUEST_CHARS = 64 * 1024;
-    /** One below lyse_proto::wire::MAX_TOKENS_PER_STREAM. */
     private static final int MAX_TOKENS = 65535;
-    /** Stay under the adapter's 64 MiB line cap. */
     private static final int MAX_RESULT_CHARS = 48 * 1024 * 1024;
     private static final int MAX_STRING_BYTES = 1024 * 1024;
     private static final int DEFAULT_TIMEOUT_S = 30;
     private static final int MAX_TIMEOUT_S = 3600;
 
-    // JSON-RPC error codes. Mirrors w_ghidra::rpc::code.
     private static final int PARSE_ERROR = -32700;
     private static final int INVALID_REQUEST = -32600;
     private static final int METHOD_NOT_FOUND = -32601;
@@ -105,7 +71,6 @@ public class LyseDecompileRpc extends GhidraScript {
     private static final int FUNCTION_NOT_FOUND = -32002;
     private static final int RESULT_TOO_LARGE = -32003;
 
-    // Diagnostic codes. Mirrors lyse_proto::token::DiagCode.
     private static final int DIAG_UNRESOLVED_INDIRECT_CALL = 1;
     private static final int DIAG_UNRESOLVED_JUMP_TABLE = 2;
     private static final int DIAG_STACK_FRAME_INCOMPLETE = 3;
@@ -130,8 +95,6 @@ public class LyseDecompileRpc extends GhidraScript {
             return;
         }
         nonce = args[0];
-        // Write to the process's real stdout, not System.out, which Ghidra may
-        // have redirected.
         rpcOut = new PrintStream(new FileOutputStream(FileDescriptor.out), false,
             StandardCharsets.UTF_8);
         BufferedReader in = new BufferedReader(
@@ -153,7 +116,6 @@ public class LyseDecompileRpc extends GhidraScript {
                     continue;
                 }
                 boolean keepGoing = handle(line);
-                // checkError() is true once the adapter has gone away.
                 if (!keepGoing || rpcOut.checkError()) {
                     break;
                 }
@@ -179,11 +141,7 @@ public class LyseDecompileRpc extends GhidraScript {
         return ifc;
     }
 
-    // ------------------------------------------------------------------
-    // Request dispatch
-    // ------------------------------------------------------------------
 
-    /** Handle one request line. Returns false after "shutdown". */
     private boolean handle(String line) {
         if (line.length() > MAX_REQUEST_CHARS) {
             replyError(null, INVALID_REQUEST, "request_too_large");
@@ -257,7 +215,6 @@ public class LyseDecompileRpc extends GhidraScript {
         }
         if (res == null || !res.decompileCompleted() || res.getCCodeMarkup() == null) {
             boolean timedOut = res != null && res.isTimedOut();
-            // Start a fresh native decompiler after any failure.
             restartDecompiler();
             if (timedOut) {
                 replyError(id, DECOMPILE_TIMEOUT, "timeout");
@@ -300,7 +257,6 @@ public class LyseDecompileRpc extends GhidraScript {
             decomp.dispose();
         }
         catch (RuntimeException e) {
-            // Already gone.
         }
         DecompInterface fresh = openDecompiler();
         if (fresh != null) {
@@ -308,9 +264,6 @@ public class LyseDecompileRpc extends GhidraScript {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Output
-    // ------------------------------------------------------------------
 
     private void send(String json) {
         byte[] line = (TAG + " " + nonce + " " + json + "\n").getBytes(StandardCharsets.UTF_8);
@@ -318,7 +271,6 @@ public class LyseDecompileRpc extends GhidraScript {
         rpcOut.flush();
     }
 
-    /** Error replies carry fixed messages only, never engine or target text. */
     private void replyError(Long id, int code, String fixedMessage) {
         send("{\"jsonrpc\":\"2.0\",\"id\":" + (id == null ? "null" : id.toString())
             + ",\"error\":{\"code\":" + code + ",\"message\":\"" + fixedMessage + "\"}}");
@@ -344,7 +296,6 @@ public class LyseDecompileRpc extends GhidraScript {
         return null;
     }
 
-    /** JSON string with every non-ASCII UTF-16 unit escaped. */
     private static void quote(StringBuilder sb, String s) {
         sb.append('"');
         for (int i = 0; i < s.length(); i++) {
@@ -368,9 +319,6 @@ public class LyseDecompileRpc extends GhidraScript {
         sb.append('"');
     }
 
-    // ------------------------------------------------------------------
-    // ClangTokenGroup walk
-    // ------------------------------------------------------------------
 
     private final class TokenWriter {
         private final StringBuilder out = new StringBuilder(8192);
@@ -403,7 +351,6 @@ public class LyseDecompileRpc extends GhidraScript {
             sb.append(out);
         }
 
-        /** Pre-order walk with an explicit stack; nesting depth is unbounded. */
         void walk(ClangNode root) {
             Deque<ClangNode> stack = new ArrayDeque<>();
             stack.push(root);
@@ -456,14 +403,10 @@ public class LyseDecompileRpc extends GhidraScript {
                 syntax(ot.getText(), unaryHint(ot));
             }
             else {
-                // ClangSyntaxToken and any other engine token: keywords,
-                // punctuation, spacing. The adapter re-tokenizes the text
-                // against closed enums.
                 syntax(tok.getText(), false);
             }
         }
 
-        // --- token kinds --------------------------------------------------
 
         private void syntax(String text, boolean unary) {
             if (text == null || text.isEmpty()) {
@@ -491,14 +434,12 @@ public class LyseDecompileRpc extends GhidraScript {
                 site = op.getSeqnum() != null ? op.getSeqnum().getTarget() : null;
             }
             else if (op == null && func.getName().equals(tok.getText())) {
-                // The function's own name in its prototype.
                 target = func.getEntryPoint();
             }
             Function callee = target != null ? getFunctionAt(target) : null;
             reference(callee, target, tok.getText(), site);
         }
 
-        /** Emit a reference to code: fn, ext (import), or an unresolved fn. */
         private void reference(Function f, Address at, String text, Address site) {
             if (f != null && f.isThunk()) {
                 Function thunked = f.getThunkedFunction(true);
@@ -541,7 +482,6 @@ public class LyseDecompileRpc extends GhidraScript {
             }
         }
 
-        /** The name as imported, before demangling, for the handle hash. */
         private String importName(Function external) {
             ExternalLocation loc = external.getExternalLocation();
             if (loc != null) {
@@ -683,11 +623,9 @@ public class LyseDecompileRpc extends GhidraScript {
             }
             if (text.startsWith("'") || text.startsWith("L'") || text.startsWith("u'")
                 || text.startsWith("U'")) {
-                // Character constant: show the value, never the character.
                 numberValue(vn != null ? vn.getOffset() : 0, vn, "hex", false);
                 return;
             }
-            // A symbolic constant: a pointer to code or data, or an equate.
             if (vn != null) {
                 Address a = ram(vn.getOffset());
                 if (a != null) {
@@ -750,7 +688,6 @@ public class LyseDecompileRpc extends GhidraScript {
             }
         }
 
-        /** Address and raw-byte hash only; the literal text is never sent. */
         private void stringRef(Varnode vn) {
             Address a = vn != null ? ram(vn.getOffset()) : null;
             if (begin("str")) {
@@ -817,7 +754,6 @@ public class LyseDecompileRpc extends GhidraScript {
             };
         }
 
-        // --- JSON object building ----------------------------------------
 
         private boolean begin(String kind) {
             if (count >= MAX_TOKENS) {
@@ -849,16 +785,12 @@ public class LyseDecompileRpc extends GhidraScript {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Program helpers
-    // ------------------------------------------------------------------
 
     private static boolean isStringLiteral(String t) {
         return t.startsWith("\"") || t.startsWith("L\"") || t.startsWith("u\"")
             || t.startsWith("U\"") || t.startsWith("u8\"");
     }
 
-    /** A default-space address for a constant, if it lies in program memory. */
     private Address ram(long offset) {
         try {
             Address a = currentProgram.getAddressFactory().getDefaultAddressSpace()
@@ -870,7 +802,6 @@ public class LyseDecompileRpc extends GhidraScript {
         }
     }
 
-    /** Raw bytes of the string at {@code a}, without its terminator. */
     private byte[] stringBytes(Address a) {
         try {
             Data d = getDataAt(a);
@@ -938,10 +869,6 @@ public class LyseDecompileRpc extends GhidraScript {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Minimal strict JSON reader for the request side (RFC 8259 subset:
-    // objects, arrays, strings, integers, decimals, booleans, null)
-    // ------------------------------------------------------------------
 
     private static final class MiniJson {
         private static final int MAX_DEPTH = 32;

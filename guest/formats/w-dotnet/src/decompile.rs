@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Subprocess adapter for `ilspycmd` (`11.2.0.10050`, primary C# decompiler)
-//! with wall-clock timeout, stdout cap, stderr suppression (INV-RED-5), and
-//! closed Token IR translation (INV-RED-2).
-
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,7 +12,6 @@ use lyse_proto::wire::{ErrorCode, TypedError};
 
 pub const EXPECTED_ILSPYCMD_VERSION: &str = "11.2.0.10050";
 
-/// Configuration for running `ilspycmd`.
 #[derive(Debug, Clone)]
 pub struct IlspyConfig {
     pub binary: Option<PathBuf>,
@@ -36,8 +31,6 @@ impl IlspyConfig {
     }
 }
 
-/// Run `ilspycmd` against `sample_path` and translate C# stdout strictly into
-/// closed [`Token`] IR. Returns `E_UNSUPPORTED` when `ilspycmd` is absent.
 pub fn decompile_csharp_to_tokens(
     cfg: &IlspyConfig,
     sample_path: &Path,
@@ -53,7 +46,7 @@ pub fn decompile_csharp_to_tokens(
         .arg(sample_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null()); // INV-RED-5
+        .stderr(Stdio::null());
 
     let mut child = cmd
         .spawn()
@@ -120,7 +113,6 @@ pub fn decompile_csharp_to_tokens(
     Ok(translate_csharp_to_tokens(&text, cfg.max_tokens))
 }
 
-/// Strictly translate C# source into closed [`Token`] IR (INV-RED-2).
 pub fn translate_csharp_to_tokens(src: &str, max_tokens: usize) -> Vec<Token> {
     let bytes = src.as_bytes();
     let mut tokens = Vec::new();
@@ -156,7 +148,6 @@ pub fn translate_csharp_to_tokens(src: &str, max_tokens: usize) -> Vec<Token> {
                 }
                 i = (i + 2).min(bytes.len());
             }
-            // Verbatim C# string @"..."
             b'@' if i + 1 < bytes.len() && bytes[i + 1] == b'"' => {
                 let start = i;
                 i += 2;
@@ -202,22 +193,24 @@ pub fn translate_csharp_to_tokens(src: &str, max_tokens: usize) -> Vec<Token> {
             }
             b'0'..=b'9' => {
                 let start = i;
-                let radix = if b == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X')
-                {
-                    i += 2;
-                    while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-                        i += 1;
-                    }
-                    Radix::Hex
-                } else {
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    Radix::Dec
-                };
+                let radix =
+                    if b == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X') {
+                        i += 2;
+                        while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                            i += 1;
+                        }
+                        Radix::Hex
+                    } else {
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                        Radix::Dec
+                    };
                 let slice = &src[start..i];
                 let val = match radix {
-                    Radix::Hex => u64::from_str_radix(slice.get(2..).unwrap_or("0"), 16).unwrap_or(0),
+                    Radix::Hex => {
+                        u64::from_str_radix(slice.get(2..).unwrap_or("0"), 16).unwrap_or(0)
+                    }
                     _ => slice.parse::<u64>().unwrap_or(0),
                 };
                 tokens.push(Token::Number {

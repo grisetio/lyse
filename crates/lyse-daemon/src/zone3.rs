@@ -1,17 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Zone 3 trace orchestration in `lysed` (`lyse run`, `docs/ARCHITECTURE.md` §5.4,
-//! §5.7, §8.2 T4, INV-3-1, INV-RED-1).
-//!
-//! `lysed` picks a provisioned [`Zone3Backend`] from `lyse-vmm`, starts one disposable
-//! VM, drives the guest's `lldb-dap` with `lyse-trace-dap`, writes captured target
-//! output to `ws/<slice>/blob/<sha256>` (`0444`), reverts the VM, and returns a closed
-//! [`TraceSummary`] whose `max_tier` is `Evidenced` and whose `evidence_zone` is 3.
-//!
-//! Zone 3 is off unless the operator writes `<state>/zone3/zone3.conf`. Without it,
-//! every `RunTrace` returns `unsupported` and the `run` cells of `pub/caps.tsv` stay
-//! `unsupported`.
-
 use core::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -47,20 +35,13 @@ use lyse_vmm::zone3_mobile::{
 
 use crate::util::{ensure_dir_mode, fill_random, open_immutable_ro};
 
-/// Operator provisioning file, relative to the state directory.
 pub const ZONE3_CONF_REL: &str = "zone3/zone3.conf";
-/// Per-run VM state directory, relative to the state directory.
 pub const ZONE3_RUN_REL: &str = "zone3/run";
-/// Maximum concurrent traces per daemon.
 pub const MAX_CONCURRENT_TRACES: usize = 2;
-/// Default time allowed for the guest agent to accept the DAP connection.
 pub const DEFAULT_DAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// Per-stream cap of stored target output.
 pub const DEFAULT_TRACE_CAPTURE_CAP: usize = 1 << 20;
-/// Maximum size of the provisioning file.
 const MAX_CONF_BYTES: usize = 16 * 1024;
 
-/// Typed detail codes of `E_INTERNAL` and `E_WORKER_FAILED` from Zone 3.
 mod detail {
     pub const NO_SAMPLE: u64 = 301;
     pub const RANDOM: u64 = 302;
@@ -71,7 +52,6 @@ mod detail {
     pub const SUMMARY: u64 = 307;
 }
 
-/// Provisioning error with the 1-based line number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProvisionError {
     TooLarge,
@@ -89,7 +69,6 @@ impl fmt::Display for ProvisionError {
 
 impl std::error::Error for ProvisionError {}
 
-/// Zone 3 service shared by every `lysed` connection thread.
 pub struct Zone3Service {
     backends: Vec<Arc<dyn Zone3Backend>>,
     backend_running: Vec<AtomicUsize>,
@@ -111,7 +90,6 @@ impl fmt::Debug for Zone3Service {
     }
 }
 
-/// Inputs `lysed` resolves for one trace from its own state (never from the agent).
 #[derive(Debug, Clone)]
 pub struct TraceContext {
     pub sample_path: PathBuf,
@@ -119,18 +97,13 @@ pub struct TraceContext {
     pub target: TargetFormatIsa,
     pub image_base: Option<u64>,
     pub blob_dir: PathBuf,
-    /// Optional SHA-256 of the traced native module basename (e.g., JNI `.so` or `.app` binary).
     pub module_basename_sha256: Option<Sha256>,
-    /// Optional SHA-256 of the expected APK manifest package name (verified by `AndroidDeviceZone3`).
     pub expected_package_sha256: Option<Sha256>,
 }
 
-/// Why a trace did not produce a summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraceRefused {
-    /// Exit code 4: no backend can run this target on this host.
     Unsupported(Zone3Refusal),
-    /// Any other typed error.
     Error(TypedError),
 }
 
@@ -168,7 +141,6 @@ impl DapIo for DaemonDapConn {
 }
 
 impl Zone3Service {
-    /// No backend: every trace is `unsupported`.
     pub fn disabled() -> Self {
         Self::new(Vec::new())
     }
@@ -202,8 +174,6 @@ impl Zone3Service {
         !self.backends.is_empty()
     }
 
-    /// Load `<state>/zone3/zone3.conf`. A missing file disables Zone 3. A malformed file
-    /// also disables it (fail closed) and the error is returned for diagnostics.
     pub fn from_state_dir(state_dir: &Path) -> (Self, Option<ProvisionError>) {
         let path = state_dir.join(ZONE3_CONF_REL);
         let Ok(meta) = fs::metadata(&path) else {
@@ -221,40 +191,6 @@ impl Zone3Service {
         }
     }
 
-    /// Parse the `key=value` provisioning format. A backend is enabled when all of its
-    /// required keys are present.
-    ///
-    /// ```text
-    /// firecracker.binary=/usr/bin/firecracker        # optional, else PATH
-    /// firecracker.snapshot_state=/var/lib/lyse/zone3/fc/vm.state
-    /// firecracker.snapshot_mem=/var/lib/lyse/zone3/fc/vm.mem
-    /// firecracker.rootfs=/var/lib/lyse/zone3/fc/rootfs.ext4
-    /// firecracker.vsock_port=4711                    # optional
-    /// lume.binary=/opt/homebrew/bin/lume             # optional, else PATH
-    /// lume.base_image=lyse-macos-base
-    /// lume.dap_addr=192.168.64.10:4711
-    /// lume.pf_anchor=com.lyse/zone3-lume             # required: direct pf anchor placed FIRST
-    ///                                                # in /etc/pf.conf (before `anchor "com.apple/*"`):
-    ///                                                #   anchor "com.lyse/zone3-lume" all
-    ///                                                # containing canonical block rule(s) for the guest's
-    ///                                                # on-link vmnet bridge <iface> (for example `bridge100`,
-    ///                                                # or multiple `block` lines if bridge numbering varies;
-    ///                                                # never the host default-route uplink like `en0`),
-    ///                                                # verified again post-launch before running the sample:
-    ///                                                #   block drop in quick on <iface> all
-    ///                                                #   pass out quick on <iface> proto tcp to 192.168.64.10 port 4711 keep state
-    /// cold.engine=libkrun                            # or apple-container
-    /// cold.vmm_binary=/run/current-system/sw/bin/lyse-vmm
-    /// cold.kernel=/var/lib/lyse/zone3/linux/Image
-    /// cold.rootfs=/var/lib/lyse/zone3/linux/rootfs.img
-    /// cold.rootfs_sha256=<64 hex>
-    /// cold.image=lyse/zone3-linux:1                  # apple-container
-    /// cold.dap_addr=192.168.64.20:4711               # apple-container
-    /// cold.network=lyse-hostonly                     # apple-container: required hostOnly network
-    /// cold.pf_anchor=com.lyse/zone3-container        # apple-container: required direct pf anchor
-    ///                                                # placed before `anchor "com.apple/*"` for the
-    ///                                                # container's on-link bridge <iface> (verified post-launch)
-    /// ```
     pub fn parse_provisioning(text: &str, state_dir: &Path) -> Result<Self, ProvisionError> {
         if text.len() > MAX_CONF_BYTES {
             return Err(ProvisionError::TooLarge);
@@ -623,9 +559,6 @@ impl Zone3Service {
         Ok(Self::new(backends))
     }
 
-    /// Return `caps` with every `run` cell of `host` marked `supported` for each target a
-    /// provisioned backend proves it can run right now (INV-CAP-1 names the Zone 3
-    /// conformance test). Other cells are unchanged.
     pub fn augment_caps(&self, caps: &CapabilityMatrix, host: HostOsIsa) -> CapabilityMatrix {
         let mut out = caps.clone();
         if !self.is_enabled() {
@@ -669,7 +602,6 @@ impl Zone3Service {
         out
     }
 
-    /// Run one trace end to end. Never returns target text.
     pub fn run(
         &self,
         ctx: &TraceContext,
@@ -728,8 +660,6 @@ impl Zone3Service {
             .map_err(|_| {
                 TraceRefused::Error(TypedError::new(ErrorCode::WorkerFailed, detail::CONNECT))
             })?;
-        // Re-verify network isolation after the guest VM and its on-link bridge exist,
-        // BEFORE `run_trace_with_hook` launches or resumes the untrusted sample over DAP.
         if let Err(r) = backend.verify_post_launch_isolation() {
             drop(conn);
             let _ = vm.revert();
@@ -765,7 +695,6 @@ impl Zone3Service {
         .map_err(|_| {
             TraceRefused::Error(TypedError::new(ErrorCode::InvalidRequest, detail::SCRIPT))
         })?;
-        // Revert before anything is published: the VM and its per-run state are gone.
         let _ = vm.revert();
         let backend_kind = vm.backend();
         drop(vm);
@@ -786,7 +715,6 @@ impl Zone3Service {
     }
 }
 
-/// INV-3-1 and closed-schema check on every summary before it leaves `lysed`.
 pub fn check_inv_3_1(summary: &TraceSummary) -> Result<(), WireError> {
     let ev = Zone3Evidence::new();
     if summary.max_tier != ZONE3_MAX_TIER
@@ -822,7 +750,6 @@ impl Drop for RunSlot<'_> {
     }
 }
 
-/// Write one blob as `<blob_dir>/<sha256 hex>` (`0444`), atomically, once.
 pub fn store_blob(blob_dir: &Path, blob: &CapturedBlob) -> io::Result<PathBuf> {
     ensure_dir_mode(blob_dir, 0o755)?;
     let name = blob.sha256().to_hex();
@@ -849,8 +776,6 @@ pub fn store_blob(blob_dir: &Path, blob: &CapturedBlob) -> io::Result<PathBuf> {
     res.map(|()| dst)
 }
 
-/// Workspace VA of the main image header: the lowest segment that maps file offset 0 of
-/// the slice, read from the published `ws/<slice>/facts.db`.
 pub fn image_base_from_facts(published_facts: &Path) -> Option<u64> {
     let conn = open_immutable_ro(published_facts).ok()?;
     conn.query_row(
@@ -862,7 +787,6 @@ pub fn image_base_from_facts(published_facts: &Path) -> Option<u64> {
     .map(|v| v as u64)
 }
 
-/// Test-only Zone 3 backend shared by the unit tests of this module and of `daemon.rs`.
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
@@ -872,7 +796,6 @@ pub(crate) mod test_support {
     use std::os::unix::net::UnixListener;
     use std::sync::Mutex;
 
-    /// Backend whose "VM" is a mock `lldb-dap` on a Unix socket in a per-run dir.
     #[derive(Debug)]
     pub(crate) struct MockVmBackend {
         pub(crate) root: PathBuf,
@@ -1136,7 +1059,6 @@ mod tests {
         assert_eq!(s.max_tier.into_claim_tier(), ClaimTier::Evidenced);
         assert_eq!(s.evidence_zone, 3);
 
-        // Blobs are content-addressed files holding exactly the target bytes.
         assert_eq!(s.outputs.len(), 3);
         for o in &s.outputs {
             let p = ctx.blob_dir.join(o.sha256.to_hex());
@@ -1150,12 +1072,10 @@ mod tests {
                 assert!(String::from_utf8_lossy(&bytes).contains(MOCK_CANARY));
             }
         }
-        // The VM's per-run state was reverted.
         let dirs = backend.launched.lock().unwrap().clone();
         assert_eq!(dirs.len(), 1);
         assert!(!dirs[0].exists());
 
-        // Zero raw leakage on the wire.
         let frame = lyse_proto::wire::RunTraceResponse::TraceCompleted(resp.clone())
             .encode_frame()
             .unwrap();
@@ -1193,7 +1113,6 @@ mod tests {
         assert!(RunSlot::acquire_cap(&c, MAX_CONCURRENT_TRACES).is_some());
         drop(b);
 
-        // S6: fixed-TCP backends enforce per-backend concurrency of 1.
         let one = AtomicUsize::new(0);
         let g = RunSlot::acquire_cap(&one, 1).unwrap();
         assert!(RunSlot::acquire_cap(&one, 1).is_none());
@@ -1236,7 +1155,6 @@ mod tests {
             svc.run(&ctx, &req).unwrap_err(),
             TraceRefused::Unsupported(Zone3Refusal::NetworkNotIsolated)
         );
-        // The VM was launched and immediately reverted before any sample output was captured.
         let dirs = backend.launched.lock().unwrap().clone();
         assert_eq!(dirs.len(), 1);
         assert!(!dirs[0].exists());
@@ -1288,7 +1206,6 @@ mod tests {
             ]
         );
 
-        // Cuttlefish android_emu variant parses cleanly with default instance_num=1.
         let cf = "\
             android_emu.engine=cuttlefish\n\
             android_emu.home_dir=/var/lib/lyse/zone3/cvd\n\
@@ -1303,9 +1220,7 @@ mod tests {
             TraceBackendKind::AndroidEmulator
         );
 
-        // Fail-closed on incomplete, malformed, bad-value, and opt-in=false configs.
         let bad_cases = [
-            // vphone missing required fields or bad values
             (
                 "vphone.vm_dir=/var/lib/lyse/vp\n",
                 ProvisionError::Incomplete,
@@ -1322,7 +1237,6 @@ mod tests {
                 "vphone.vm_dir=/var/lib/lyse/vp\nvphone.apfs_snapshot=snap\nvphone.dap_addr=127.0.0.1:4711\nvphone.pf_anchor=bad anchor!\n",
                 ProvisionError::BadValue(4),
             ),
-            // ios_device deploy_binary missing or relative, opt-in missing or false, bad UDID, port 0
             (
                 "ios_device.udid=00008110-001234567890ABCD\nios_device.local_dap_port=4712\nios_device.remote_dap_port=4711\nios_device.operator_opt_in=true\n",
                 ProvisionError::Incomplete,
@@ -1347,7 +1261,6 @@ mod tests {
                 "ios_device.udid=00008110-001234567890ABCD\nios_device.local_dap_port=0\nios_device.remote_dap_port=4711\nios_device.deploy_binary=/opt/bin/deploy\nios_device.operator_opt_in=true\n",
                 ProvisionError::BadValue(2),
             ),
-            // android_emu invalid engine, missing avd_name / home_dir, bad arch, instance_num=0, bad pf_anchor / netns
             (
                 "android_emu.engine=genymotion\nandroid_emu.adb_serial=emulator-5554\nandroid_emu.dap_port=4713\n",
                 ProvisionError::BadValue(1),
@@ -1380,7 +1293,6 @@ mod tests {
                 "android_emu.engine=avd\nandroid_emu.avd_name=ok_avd\nandroid_emu.adb_serial=emulator-5554\nandroid_emu.dap_port=4713\nandroid_emu.netns=../bad\n",
                 ProvisionError::BadValue(5),
             ),
-            // android_device package_name required, opt-in missing or false, bad package name
             (
                 "android_device.serial=R5CR1234ABC\nandroid_device.dap_port=4714\nandroid_device.operator_opt_in=true\n",
                 ProvisionError::Incomplete,
@@ -1495,8 +1407,6 @@ mod tests {
                 "{kind:?}"
             );
 
-            // S8: provisioning only a mobile backend MUST NOT mark any native ELF or Mach-O
-            // `Run` cell supported.
             for native_target in [
                 TargetFormatIsa::ElfX86_64,
                 TargetFormatIsa::ElfAarch64,

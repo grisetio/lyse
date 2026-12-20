@@ -1,6 +1,3 @@
-//! Configuration and command-line parsing. Platform-independent and free of
-//! external dependencies.
-
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -9,25 +6,15 @@ use lyse_proto::wire::{ContainerKind, WorkerRequest};
 
 use crate::transport::{TransportSpec, VMADDR_CID_HOST};
 
-/// Default vsock port of the single host channel (INV-2A-3).
 pub const DEFAULT_VSOCK_PORT: u32 = 5000;
-/// Default per-request worker timeout.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
-/// Default cap on one request frame from the host. The largest closed
-/// `WorkerRequest` (a `VerifyCheck` with a maximal `Impl` claim) is far below.
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
-/// Default scratch tmpfs size in MiB (INV-2A-4: 1 GiB).
 pub const DEFAULT_SCRATCH_MB: u64 = 1024;
-/// Default sample block device checked for `BLKROGET == 1` (INV-OPEN-2).
 pub const DEFAULT_SAMPLE_DEV: &str = "/dev/vdb";
-/// Default scratch directory, a tmpfs in the microVM.
 pub const DEFAULT_SCRATCH_DIR: &str = "/scratch";
-/// Default `RLIMIT_AS` for `strict-rust` workers, in MiB.
 pub const DEFAULT_STRICT_MEM_MB: u64 = 4096;
-/// Default `RLIMIT_AS` for `jvm-decompiler` workers, in MiB.
 pub const DEFAULT_JVM_MEM_MB: u64 = 16384;
 
-/// Usage text for `--help` and usage errors.
 pub const USAGE: &str = "\
 usage:
   lyse-guest --zone 2a|2b (--jail-bin <path> | --no-jail-for-test) [options]
@@ -97,18 +84,13 @@ init (Linux PID 1; implied when the PID is 1):
   --help, --version
 ";
 
-/// The zone this guest serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Zone {
-    /// Zone 2A: analysis microVM (§5.5). Never runs `VerifyCheck`.
     Analysis,
-    /// Zone 2B: ephemeral verifier microVM (§5.6). Serves one frame, then
-    /// exits (INV-2B-1). Rejects every analysis request.
     Verifier,
 }
 
 impl Zone {
-    /// The name used on the command line.
     pub const fn as_str(self) -> &'static str {
         match self {
             Zone::Analysis => "2a",
@@ -117,17 +99,13 @@ impl Zone {
     }
 }
 
-/// `lyse-jail` profiles (INV-2A-5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JailProfile {
-    /// Static Rust workers: no `execve` after start, no sockets.
     StrictRust,
-    /// `w-ghidra`: OpenJDK JIT and `execve` of the JDK and `decompile`.
     JvmDecompiler,
 }
 
 impl JailProfile {
-    /// The `--profile` value understood by `lyse-jail`.
     pub const fn as_str(self) -> &'static str {
         match self {
             JailProfile::StrictRust => "strict-rust",
@@ -136,27 +114,18 @@ impl JailProfile {
     }
 }
 
-/// The worker programs a guest can start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WorkerKind {
-    /// `w-native`: T0, T1, slice scan, and mechanical checks.
     Native,
-    /// `w-kuna`: T2.
     Kuna,
-    /// `w-ghidra`: T3.
     Ghidra,
-    /// `w-verify`: Zone 2B verifier.
     Verify,
-    /// `w-dex`: APK containers.
     Dex,
-    /// `w-apple`: IPA containers.
     Apple,
-    /// `w-sleigh`: SLEIGH p-code transform solving and micro-emulation.
     Sleigh,
 }
 
 impl WorkerKind {
-    /// All kinds.
     pub const ALL: [WorkerKind; 7] = [
         WorkerKind::Native,
         WorkerKind::Kuna,
@@ -167,7 +136,6 @@ impl WorkerKind {
         WorkerKind::Sleigh,
     ];
 
-    /// The binary name.
     pub const fn name(self) -> &'static str {
         match self {
             WorkerKind::Native => "w-native",
@@ -180,18 +148,6 @@ impl WorkerKind {
         }
     }
 
-    /// The `lyse-jail` profile this worker runs under.
-    ///
-    /// `None` for the two jail launchers, which are started directly because
-    /// they need the `execve` that `strict-rust` forbids:
-    ///
-    /// - `w-verify` starts the harness and the two emulators each under
-    ///   `lyse-jail` (INV-2B-5).
-    /// - `w-kuna` starts every pooled `kuna` process as
-    ///   `lyse-jail --profile strict-rust ... -- kuna serve ... --json`
-    ///   ([`WorkerKind::child_profile`]). `kuna` parses the target; `w-kuna`
-    ///   reads only the sample's bytes (to hash it) and `kuna`'s JSON, with
-    ///   no unsafe code and no external crates.
     pub const fn profile(self) -> Option<JailProfile> {
         match self {
             WorkerKind::Native | WorkerKind::Dex | WorkerKind::Apple | WorkerKind::Sleigh => {
@@ -202,10 +158,6 @@ impl WorkerKind {
         }
     }
 
-    /// For a jail launcher that takes its jail from the supervisor, the
-    /// profile of the processes it starts. The supervisor passes them the
-    /// same jail it would use for a worker of that profile, as
-    /// `--jail-bin <lyse-jail> --jail-arg <option>...`.
     pub const fn child_profile(self) -> Option<JailProfile> {
         match self {
             WorkerKind::Kuna => Some(JailProfile::StrictRust),
@@ -213,18 +165,6 @@ impl WorkerKind {
         }
     }
 
-    /// `true` for a worker that stays resident for the life of the VM and
-    /// serves many requests over its framed stdin/stdout loop
-    /// ([`crate::resident`]).
-    ///
-    /// `w-native`, `w-kuna`, and `w-sleigh`: each reads and hashes the sample
-    /// once at start (`w-native` also caches its T0/T1 analysis for
-    /// `MechCheck`, and `w-sleigh` its loaded SLEIGH specification and lifted
-    /// functions), and Zone 2A serves one immutable sample per VM (INV-2A-1),
-    /// so that work is the same for every request. `SliceScan` followed by
-    /// `AnalyzeT0T1` then reads the sample once instead of twice. Every other
-    /// worker stays a fresh process per request; `w-verify` must, because each
-    /// Zone 2B VM serves exactly one check (INV-2B-1).
     pub const fn is_resident(self) -> bool {
         matches!(
             self,
@@ -232,16 +172,10 @@ impl WorkerKind {
         )
     }
 
-    /// `true` for a worker a guest image may legitimately omit: `w-ghidra`
-    /// needs a JDK that slim images do not ship, and `w-sleigh` needs compiled
-    /// SLEIGH specifications. A request for an optional worker whose program
-    /// is not installed is answered `Unsupported`, like an unconfigured one,
-    /// instead of as a failed spawn.
     pub const fn is_optional(self) -> bool {
         matches!(self, WorkerKind::Ghidra | WorkerKind::Sleigh)
     }
 
-    /// The zone that may run this worker.
     pub const fn zone(self) -> Zone {
         match self {
             WorkerKind::Verify => Zone::Verifier,
@@ -249,7 +183,6 @@ impl WorkerKind {
         }
     }
 
-    /// The worker that serves a request kind.
     pub const fn for_request(req: &WorkerRequest) -> WorkerKind {
         match req {
             WorkerRequest::SliceScan { .. }
@@ -274,13 +207,11 @@ impl WorkerKind {
         }
     }
 
-    /// Position in [`WorkerKind::ALL`].
     pub(crate) const fn index(self) -> usize {
         self as usize
     }
 }
 
-/// The wire tag of a request kind, used as numeric error detail.
 pub const fn request_tag(req: &WorkerRequest) -> u64 {
     match req {
         WorkerRequest::SliceScan { .. } => 1,
@@ -298,20 +229,14 @@ pub const fn request_tag(req: &WorkerRequest) -> u64 {
     }
 }
 
-/// A program with fixed arguments and environment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkerCmd {
-    /// The program.
     pub program: PathBuf,
-    /// Arguments placed before nothing else; workers take no per-request argv.
     pub args: Vec<OsString>,
-    /// The complete environment. Workers start with an empty environment plus
-    /// these variables.
     pub env: Vec<(OsString, OsString)>,
 }
 
 impl WorkerCmd {
-    /// A program with no arguments and an empty environment.
     pub fn new(program: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
@@ -321,27 +246,18 @@ impl WorkerCmd {
     }
 }
 
-/// How `lyse-jail` is invoked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JailConfig {
-    /// The `lyse-jail` program and any leading arguments.
     pub launcher: WorkerCmd,
-    /// Read-only Landlock paths.
     pub ro: Vec<PathBuf>,
-    /// Extra read-write Landlock paths besides the scratch directory.
     pub rw: Vec<PathBuf>,
-    /// Executable Landlock paths, passed only for `jvm-decompiler`.
     pub exec: Vec<PathBuf>,
-    /// Pass `--namespaces`.
     pub namespaces: bool,
-    /// `--mem-mb` for `strict-rust`.
     pub strict_mem_mb: u64,
-    /// `--mem-mb` for `jvm-decompiler`.
     pub jvm_mem_mb: u64,
 }
 
 impl JailConfig {
-    /// A jail config with default limits.
     pub fn new(launcher: WorkerCmd) -> Self {
         Self {
             launcher,
@@ -355,38 +271,24 @@ impl JailConfig {
     }
 }
 
-/// How workers are started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Launch {
-    /// Through `lyse-jail` (INV-2A-5).
     Jail(JailConfig),
-    /// Directly, for tests only.
     DirectForTest,
 }
 
-/// Supervisor configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// The zone.
     pub zone: Zone,
-    /// Worker programs, indexed by [`WorkerKind`]. `None` means the image does
-    /// not carry that worker; its requests return `Unsupported`.
     pub workers: [Option<WorkerCmd>; WorkerKind::ALL.len()],
-    /// How workers are started.
     pub launch: Launch,
-    /// Writable scratch directory passed to `lyse-jail --rw`.
     pub scratch: PathBuf,
-    /// Per-request timeout: from spawn to worker exit for a one-shot worker,
-    /// and from request to response for a resident one.
     pub timeout: Duration,
-    /// Cap on one request frame from the host.
     pub max_request_bytes: usize,
-    /// Cap on one response frame from a worker (payload bytes).
     pub max_response_bytes: usize,
 }
 
 impl Config {
-    /// A configuration with no workers and the default limits.
     pub fn new(zone: Zone, launch: Launch) -> Self {
         Self {
             zone,
@@ -399,23 +301,18 @@ impl Config {
         }
     }
 
-    /// The configured program for a worker kind.
     pub fn worker(&self, kind: WorkerKind) -> Option<&WorkerCmd> {
         self.workers[kind.index()].as_ref()
     }
 
-    /// Set the program for a worker kind.
     pub fn set_worker(&mut self, kind: WorkerKind, cmd: WorkerCmd) {
         self.workers[kind.index()] = Some(cmd);
     }
 }
 
-/// PID 1 options.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitOpts {
-    /// Size of the `/tmp` and `/scratch` tmpfs mounts in MiB.
     pub scratch_mb: u64,
-    /// Sample device to check for `BLKROGET == 1`, or `None` to skip.
     pub sample_dev: Option<PathBuf>,
 }
 
@@ -428,25 +325,17 @@ impl Default for InitOpts {
     }
 }
 
-/// A parsed command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cli {
-    /// Serve.
     Run {
-        /// Supervisor configuration.
         config: Box<Config>,
-        /// The host channel.
         transport: TransportSpec,
-        /// `Some` when running as PID 1 (`--init` or PID 1).
         init: Option<InitOpts>,
     },
-    /// Print usage.
     Help,
-    /// Print the version.
     Version,
 }
 
-/// A usage error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsageError(pub String);
 
@@ -497,8 +386,6 @@ fn set_once<T>(slot: &mut Option<T>, flag: &str, v: T) -> Result<(), UsageError>
     Ok(())
 }
 
-/// The arguments in an `--args-file`: one per line, verbatim, with blank
-/// lines and `#` comment lines skipped.
 pub fn args_file_lines(text: &str) -> Vec<OsString> {
     text.lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
@@ -506,7 +393,6 @@ pub fn args_file_lines(text: &str) -> Vec<OsString> {
         .collect()
 }
 
-/// Replace every `--args-file <path>` with the arguments the file holds.
 fn expand_args_files<I>(args: I) -> Result<Vec<OsString>, UsageError>
 where
     I: IntoIterator<Item = OsString>,
@@ -532,7 +418,6 @@ where
     Ok(out)
 }
 
-/// Parse the arguments after `argv[0]`. `is_pid1` forces init mode.
 pub fn parse<I>(args: I, is_pid1: bool) -> Result<Cli, UsageError>
 where
     I: IntoIterator<Item = OsString>,
@@ -630,7 +515,6 @@ where
     };
     let init = init_flag || is_pid1;
 
-    // Transport.
     let vsock_given = vsock_port.is_some() || vsock_cid.is_some();
     let chosen = [vsock_given, socket_fd.is_some(), unix_sock.is_some()];
     if chosen.iter().filter(|&&c| c).count() > 1 {
@@ -649,7 +533,6 @@ where
         return err("missing transport: --vsock-port, --socket-fd, or --unix-sock");
     };
 
-    // Init options.
     if sample_dev.is_some() && no_sample_dev {
         return err("use only one of --sample-dev and --no-sample-dev");
     }
@@ -666,7 +549,6 @@ where
         sample_dev: sample.clone(),
     });
 
-    // Launch mode. Fail closed: the jail is never implied off.
     let launch = match (jail_bin, no_jail) {
         (Some(_), true) => return err("use only one of --jail-bin and --no-jail-for-test"),
         (None, false) => return err("missing --jail-bin (or --no-jail-for-test in tests)"),
@@ -686,7 +568,6 @@ where
         }
         (Some(bin), false) => {
             let mut j = JailConfig::new(WorkerCmd::new(bin));
-            // Workers read the sample; it is always a read-only path.
             if let Some(dev) = init_opts.as_ref().and_then(|i| i.sample_dev.clone()) {
                 j.ro.push(dev);
             }
@@ -862,14 +743,12 @@ mod tests {
             v.extend_from_slice(extra);
             p(&v)
         };
-        // No launch mode: the jail is never implicitly off.
         assert!(with(&[]).is_err());
         assert!(with(&["--jail-bin", "/j", "--no-jail-for-test"]).is_err());
         assert!(with(&["--no-jail-for-test", "--init"]).is_err());
         assert!(with(&["--no-jail-for-test", "--jail-ro", "/x"]).is_err());
         assert!(with(&["--no-jail-for-test", "--mem-mb", "10"]).is_err());
         assert!(with(&["--no-jail-for-test"]).is_ok());
-        // Zone mismatch for worker flags.
         assert!(with(&["--no-jail-for-test", "--w-verify", "/v"]).is_err());
         assert!(
             p(&[
@@ -883,12 +762,9 @@ mod tests {
             ])
             .is_err()
         );
-        // Transports are exclusive and required outside init.
         assert!(with(&["--no-jail-for-test", "--socket-fd", "3"]).is_err());
         assert!(p(&["--zone", "2a", "--no-jail-for-test"]).is_err());
-        // Init-only options.
         assert!(with(&["--no-jail-for-test", "--scratch-mb", "5"]).is_err());
-        // Bad values.
         assert!(with(&["--no-jail-for-test", "--timeout-s", "0"]).is_err());
         assert!(with(&["--no-jail-for-test", "--timeout-s", "x"]).is_err());
         assert!(p(&["--zone", "2c"]).is_err());
@@ -931,7 +807,6 @@ mod tests {
         };
         assert_eq!(j.rw, vec![PathBuf::from("/dev/null")]);
 
-        // An argument for a worker the image does not carry is a usage error.
         let base = ["--zone", "2a", "--unix-sock", "/s", "--jail-bin", "/j"];
         let with = |extra: &[&str]| {
             let mut v: Vec<&str> = base.to_vec();
@@ -996,27 +871,22 @@ mod tests {
             v.extend_from_slice(extra);
             p(&v)
         };
-        // Each flag alone is accepted in Zone 2A.
         assert!(with("2a", &["--w-dex", "/d"]).is_ok());
         assert!(with("2a", &["--w-apple", "/a"]).is_ok());
-        // Zone 2B never runs a container worker.
         for flag in ["--w-dex", "--w-apple"] {
             let e = with("2b", &[flag, "/x"]).unwrap_err();
             assert_eq!(e.0, format!("{flag}: not served in zone 2b"));
         }
         let e = with("2b", &["--w-verify", "/v", "--w-dex", "/d"]).unwrap_err();
         assert_eq!(e.0, "--w-dex: not served in zone 2b");
-        // An argument for a worker the image does not carry.
         let e = with("2a", &["--w-dex-arg", "--wire"]).unwrap_err();
         assert_eq!(e.0, "--w-dex-arg needs --w-dex");
         let e = with("2a", &["--w-apple-arg", "--wire"]).unwrap_err();
         assert_eq!(e.0, "--w-apple-arg needs --w-apple");
-        // Each argument goes to its own worker only.
         let e = with("2a", &["--w-dex", "/d", "--w-apple-arg", "--wire"]).unwrap_err();
         assert_eq!(e.0, "--w-apple-arg needs --w-apple");
         let e = with("2a", &["--w-apple", "/a", "--w-dex-arg", "--wire"]).unwrap_err();
         assert_eq!(e.0, "--w-dex-arg needs --w-dex");
-        // Values are required, and each program is given once.
         assert!(with("2a", &["--w-dex"]).is_err());
         assert!(with("2a", &["--w-apple", ""]).is_err());
         assert!(with("2a", &["--w-dex-arg"]).is_err());
@@ -1060,10 +930,8 @@ mod tests {
             v.extend_from_slice(extra);
             p(&v)
         };
-        // Optional: a Zone 2A image may omit it.
         let (c, _, _) = run(with("2a", &[]).unwrap());
         assert!(c.worker(WorkerKind::Sleigh).is_none());
-        // INV-2B-1: Zone 2B never runs w-sleigh.
         let e = with("2b", &["--w-sleigh", "/x"]).unwrap_err();
         assert_eq!(e.0, "--w-sleigh: not served in zone 2b");
         let e = with("2b", &["--w-verify", "/v", "--w-sleigh", "/x"]).unwrap_err();
@@ -1219,7 +1087,6 @@ mod tests {
         assert_eq!(WorkerKind::Sleigh.zone(), Zone::Analysis);
         assert!(WorkerKind::Sleigh.is_resident());
         assert!(WorkerKind::Sleigh.is_optional());
-        // `parse` zips flags with `ALL`, so `ALL` must be in index order.
         for (i, k) in WorkerKind::ALL.into_iter().enumerate() {
             assert_eq!(k.index(), i);
         }

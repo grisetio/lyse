@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! State root, trust public key path, and workspace selection (§3.1, §4.1).
-
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -10,7 +8,6 @@ use lyse_proto::id::SliceSha256;
 
 use crate::error::CliError;
 
-/// Resolved host paths and workspace override for one CLI invocation.
 #[derive(Debug, Clone)]
 pub struct LyseEnv {
     pub state_dir: PathBuf,
@@ -63,7 +60,6 @@ impl LyseEnv {
         self.state_dir.join("ws")
     }
 
-    /// Resolve workspace by `--ws <prefix>`, `LYSE_WS`, or cwd inside `<state>/ws/<slice_sha256>/`.
     pub fn resolve_workspace(&self) -> Result<(SliceSha256, PathBuf), CliError> {
         let ws_root = self.ws_root();
 
@@ -119,7 +115,6 @@ impl LyseEnv {
             });
         }
 
-        // Fall back to current working directory inside `<state>/ws/<slice_sha256>[/...]`.
         let cwd = env::current_dir().map_err(|_| {
             CliError::not_found("E_NOT_FOUND: cannot determine cwd for workspace selection")
         })?;
@@ -128,7 +123,6 @@ impl LyseEnv {
             return Ok(found);
         }
 
-        // Handle symlinks such as `/var` -> `/private/var` on macOS.
         if let (Ok(canon_root), Ok(canon_cwd)) =
             (fs::canonicalize(&ws_root), fs::canonicalize(&cwd))
             && let Some((slice, _)) = extract_ws_from_cwd(&canon_root, &canon_cwd)

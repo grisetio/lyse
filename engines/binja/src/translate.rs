@@ -1,25 +1,3 @@
-//! Closed translation of Binary Ninja output into `lyse-proto` facts and
-//! tokens.
-//!
-//! Binary Ninja's "Pseudo C" arrives as typed tokens ([`RawTokenKind`]), so
-//! most identities come from engine numbers, not from text:
-//!
-//! - Code and data symbols become [`Token::FnRef`] / [`Token::DataRef`] by
-//!   address, [`Token::StrRef`] when a string lives there, or
-//!   [`Token::SafeToken`] when the name is allowlisted (INV-RED-3).
-//! - Imports become `sym@<va>#<hash>` handles (§6.3) or allowlisted names.
-//! - String literals become `str@<va>#<hash>` handles. A literal that matches
-//!   no known string is dropped and marked with [`UNRESOLVED_LITERAL`].
-//! - Variables become dense local slots keyed by the engine's variable ID;
-//!   goto targets become dense label ordinals; fields become
-//!   `FieldRef { type_id: hash(parent type), offset }`.
-//! - Syntax text is re-tokenized against the closed keyword, operator, and
-//!   punctuation enums. Comments, annotations, and every other kind are
-//!   dropped (INV-RED-2).
-//!
-//! The translator never fails on malformed input, and no input text is ever
-//! copied into the output. Every emitted token passes [`Token::validate`].
-
 use std::collections::{HashMap, HashSet};
 
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
@@ -37,16 +15,12 @@ use lyse_proto::wire::{
 use crate::backend::{RawFacts, RawPseudocode, RawToken, RawTokenKind};
 use crate::warp::WarpMatch;
 
-/// Diagnostic emitted where a string literal matched no known string.
-/// `lyse-proto` has no dedicated code for this yet.
 pub const UNRESOLVED_LITERAL: DiagCode = DiagCode::TypeInferenceFallback;
-/// File offset recorded when the engine does not know one.
 pub const UNKNOWN_FILE_OFF: u64 = u64::MAX;
 
 const MAX_INDENT_DEPTH: usize = 256;
 const TYPE_ID_DOMAIN: &[u8] = b"lyse/engine-binja/type-id/v1\0";
 
-/// Counters for what the translator discarded. Numbers only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
     pub comments_dropped: u32,
@@ -55,7 +29,6 @@ pub struct Stats {
     pub truncated: bool,
 }
 
-/// A translated function body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Translated {
     pub entry_va: u64,
@@ -63,8 +36,6 @@ pub struct Translated {
     pub stats: Stats,
 }
 
-/// Stable 32-bit ID for a type name, derived with a domain separator.
-/// 0 is reserved for "unknown parent type".
 pub fn type_id_for(name: &str) -> u32 {
     let mut buf = Vec::with_capacity(TYPE_ID_DOMAIN.len() + name.len());
     buf.extend_from_slice(TYPE_ID_DOMAIN);
@@ -77,16 +48,11 @@ fn import_handle(va: u64, name: &str) -> Handle {
     Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::Va(va), name.as_bytes())
 }
 
-/// Address-keyed lookup tables built once per view. Every value is closed.
 #[derive(Debug, Default, Clone)]
 pub struct SymbolTable {
-    /// Function starts, with a WARP-matched allowlist index if any.
     fns: HashMap<u64, Option<u16>>,
-    /// String handles by address.
     strings: HashMap<u64, Handle>,
-    /// SHA-256 of raw string bytes to the lowest address holding them.
     string_content: HashMap<[u8; 32], u64>,
-    /// Import handles and allowlist indices by address.
     imports: HashMap<u64, (Handle, Option<u16>)>,
 }
 
@@ -130,11 +96,6 @@ impl SymbolTable {
     }
 }
 
-// ---------------------------------------------------------------------------
-// T0 + T1 facts
-// ---------------------------------------------------------------------------
-
-/// Counters for records dropped by the wire caps. Numbers only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FactStats {
     pub segs_dropped: u32,
@@ -154,13 +115,6 @@ fn push_capped<T>(v: &mut Vec<T>, cap: usize, dropped: &mut u32, item: T) {
     }
 }
 
-/// Translate whole-view facts into the closed T0+T1 record set.
-///
-/// - A WARP match marks the function as a library function and selects its
-///   allowlisted name by index.
-/// - `fn_content_hash` is `range-v1` over the function's bytes. The
-///   normalized `lyse-fnhash-v1` belongs to `lyse-disasm` (§8.2).
-/// - `asm_streams` is empty: assembly is T1's job in `w-native`.
 pub fn translate_facts(facts: &RawFacts, warp: &[WarpMatch]) -> (T0T1Facts, FactStats) {
     let mut st = FactStats::default();
     let mut out = T0T1Facts {
@@ -216,7 +170,6 @@ pub fn translate_facts(facts: &RawFacts, warp: &[WarpMatch]) -> (T0T1Facts, Fact
             block_count: u32::try_from(f.blocks.len()).unwrap_or(u32::MAX),
             sym: None,
             sym_safe_token: None,
-            // Landmark flags come from `w-native` T1; the engine facts carry none.
             flags: 0,
         };
         push_capped(&mut out.fns, MAX_FNS, &mut st.fns_dropped, rec);
@@ -280,11 +233,6 @@ pub fn translate_facts(facts: &RawFacts, warp: &[WarpMatch]) -> (T0T1Facts, Fact
     (out, st)
 }
 
-// ---------------------------------------------------------------------------
-// "Pseudo C" token streams
-// ---------------------------------------------------------------------------
-
-/// Built-in C type and keyword spellings Binary Ninja prints.
 fn keyword(word: &str) -> Option<Keyword> {
     Some(match word {
         "if" => Keyword::If,
@@ -338,7 +286,6 @@ fn keyword(word: &str) -> Option<Keyword> {
     })
 }
 
-/// Hashable identity of a local: engine variable IDs, or the argument text.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum LocalKey {
     Var(u64),
@@ -353,7 +300,6 @@ struct Emitter<'a> {
     locals: HashMap<LocalKey, u32>,
     labels: HashMap<u64, u32>,
     depth: usize,
-    /// The previous significant token, used to tell unary from binary.
     prev: Option<Token>,
     full: bool,
     pending_space: bool,
@@ -379,7 +325,6 @@ impl<'a> Emitter<'a> {
             return;
         }
         debug_assert!(t.validate().is_ok());
-        // Keep one slot for the truncation marker.
         if self.out.len() + 1 >= MAX_TOKENS_PER_STREAM {
             self.out.push(Token::Diag(DiagCode::TruncatedFunction));
             self.stats.truncated = true;
@@ -392,7 +337,6 @@ impl<'a> Emitter<'a> {
         self.out.push(t);
     }
 
-    /// Push a significant token, flushing one pending space before it.
     fn push(&mut self, t: Token) {
         if self.pending_space {
             self.pending_space = false;
@@ -415,7 +359,6 @@ impl<'a> Emitter<'a> {
         Token::Label(*self.labels.entry(target).or_insert(next))
     }
 
-    /// True when the next `*` or `&` is a prefix operator.
     fn unary_position(&self) -> bool {
         match self.prev {
             None => true,
@@ -444,10 +387,8 @@ impl<'a> Emitter<'a> {
     }
 }
 
-/// Translation knobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PseudocodeOptions {
-    /// Spaces per indentation level in "Pseudo C" output.
     pub indent_width: usize,
 }
 
@@ -457,8 +398,6 @@ impl Default for PseudocodeOptions {
     }
 }
 
-/// Columns of leading indentation on a line, and the index of its first
-/// non-indentation token.
 fn leading_indent(line: &[RawToken], tab_width: usize) -> (usize, usize) {
     let mut cols = 0usize;
     for (i, t) in line.iter().enumerate() {
@@ -474,7 +413,6 @@ fn leading_indent(line: &[RawToken], tab_width: usize) -> (usize, usize) {
     (cols, line.len())
 }
 
-/// Translate "Pseudo C" lines into closed tokens.
 pub fn translate_pseudocode(
     raw: &RawPseudocode,
     table: &SymbolTable,
@@ -707,8 +645,6 @@ fn mask_number(t: Token) -> Token {
     }
 }
 
-/// Decode a C string body starting at `i`. Returns the raw bytes and the
-/// index after the closing quote.
 fn decode_c_string(bytes: &[u8], mut i: usize, quote: u8) -> (Vec<u8>, usize) {
     let mut raw = Vec::new();
     while i < bytes.len() {
@@ -759,7 +695,6 @@ fn decode_c_string(bytes: &[u8], mut i: usize, quote: u8) -> (Vec<u8>, usize) {
     (raw, i)
 }
 
-/// Parse a C integer literal (`0x10`, `42`, `017`, `0b101`, with suffixes).
 pub fn parse_int_literal(lit: &str) -> Option<(u64, u8, Radix)> {
     let lower = lit.to_ascii_lowercase();
     let (body, radix, base) = if let Some(r) = lower.strip_prefix("0x") {
@@ -798,8 +733,6 @@ fn is_ident_cont(b: u8) -> bool {
     is_ident_start(b) || b.is_ascii_digit()
 }
 
-/// Re-lex syntax text against the closed enums. Identifiers that are not a
-/// keyword or an allowlisted name are dropped and counted.
 fn lex_syntax(em: &mut Emitter<'_>, text: &str) {
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -955,7 +888,6 @@ fn lex_punct(em: &mut Emitter<'_>, bytes: &[u8], i: usize) -> usize {
         b':' => Token::Punct(Punct::Colon),
         _ => {
             em.drop_unknown();
-            // Skip one whole UTF-8 scalar so we never split a character.
             let mut j = i + 1;
             while j < bytes.len() && (bytes[j] & 0xc0) == 0x80 {
                 j += 1;

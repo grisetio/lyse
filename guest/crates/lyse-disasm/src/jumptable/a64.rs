@@ -1,10 +1,7 @@
-//! AArch64 semantics for jump-table recovery, read from the raw instruction word.
-
 use super::{Cond, Machine, Plan, Val};
 use crate::arm64::CALL_CLOBBERS;
 use crate::{DecodedInsn, FlowKind, PageOp};
 
-/// Register slot of `sp` (encoding 31 in base-register and `ADD`/`SUB` immediate positions).
 const SP: usize = 31;
 
 pub(super) struct Lifter;
@@ -20,7 +17,6 @@ impl super::Lifter for Lifter {
 
     fn jump(&mut self, m: &mut Machine<'_>, insn: &DecodedInsn) -> Option<Plan> {
         let w = insn.word();
-        // BR <Xn> (not the authenticated forms, which jump through pointer slots)
         if w & 0xFFFF_FC1F != 0xD61F_0000 {
             return None;
         }
@@ -37,7 +33,6 @@ fn field(w: u32, lo: u32, bits: u32) -> u32 {
     (w >> lo) & ((1 << bits) - 1)
 }
 
-/// Read a register where encoding 31 is the zero register.
 fn xr(m: &mut Machine<'_>, n: u32, sf: bool) -> Val {
     if n == 31 {
         return Val::konst(0);
@@ -46,13 +41,11 @@ fn xr(m: &mut Machine<'_>, n: u32, sf: bool) -> Val {
     if sf { v } else { m.trunc32(v) }
 }
 
-/// Read a register where encoding 31 is `sp`.
 fn xsp(m: &mut Machine<'_>, n: u32, sf: bool) -> Val {
     let v = m.reg(n as usize);
     if sf { v } else { m.trunc32(v) }
 }
 
-/// Write a register where encoding 31 is the zero register (`wsp == false`) or `sp`.
 fn write(m: &mut Machine<'_>, d: u32, v: Val, sf: bool, wsp: bool) {
     if d == 31 && !wsp {
         return;
@@ -61,7 +54,6 @@ fn write(m: &mut Machine<'_>, d: u32, v: Val, sf: bool, wsp: bool) {
     m.set(d as usize, v);
 }
 
-/// `(bits, signed)` of an extend option (`UXTB` .. `SXTX`).
 fn extend_kind(option: u32) -> (u32, bool) {
     (8 << (option & 3), option & 4 != 0)
 }
@@ -77,7 +69,6 @@ fn step(m: &mut Machine<'_>, insn: &DecodedInsn, edge: Option<bool>) {
         m.set(usize::from(reg), Val::konst(page));
         return;
     }
-    // ADR
     if w & 0x9F00_0000 == 0x1000_0000 {
         let v = match insn.mem_refs.first() {
             Some(r) => Val::konst(r.target),
@@ -86,7 +77,6 @@ fn step(m: &mut Machine<'_>, insn: &DecodedInsn, edge: Option<bool>) {
         write(m, rd, v, true, false);
         return;
     }
-    // ADD/SUB (immediate)
     if w & 0x1F00_0000 == 0x1100_0000 {
         let sub = field(w, 30, 1) == 1;
         let s = field(w, 29, 1) == 1;
@@ -107,7 +97,6 @@ fn step(m: &mut Machine<'_>, insn: &DecodedInsn, edge: Option<bool>) {
         write(m, rd, v, sf, !s);
         return;
     }
-    // ADD/SUB (shifted register)
     if w & 0x1F20_0000 == 0x0B00_0000 {
         let sub = field(w, 30, 1) == 1;
         let s = field(w, 29, 1) == 1;
@@ -132,7 +121,6 @@ fn step(m: &mut Machine<'_>, insn: &DecodedInsn, edge: Option<bool>) {
         write(m, rd, v, sf, false);
         return;
     }
-    // ADD/SUB (extended register)
     if w & 0x1FE0_0000 == 0x0B20_0000 {
         let sub = field(w, 30, 1) == 1;
         let s = field(w, 29, 1) == 1;
@@ -156,7 +144,6 @@ fn step(m: &mut Machine<'_>, insn: &DecodedInsn, edge: Option<bool>) {
         write(m, rd, v, sf, !s);
         return;
     }
-    // Logical (immediate)
     if w & 0x1F80_0000 == 0x1200_0000 {
         let opc = field(w, 29, 2);
         let mask = decode_bit_masks(field(w, 22, 1), field(w, 10, 6), field(w, 16, 6), sf);
@@ -174,7 +161,6 @@ fn step(m: &mut Machine<'_>, insn: &DecodedInsn, edge: Option<bool>) {
         write(m, rd, v, sf, opc != 3);
         return;
     }
-    // Logical (shifted register): `MOV <Rd>, <Rm>` is `ORR <Rd>, ZR, <Rm>`.
     if w & 0x1F00_0000 == 0x0A00_0000 {
         let opc = field(w, 29, 2);
         let v = if opc == 1 && field(w, 21, 1) == 0 && rn == 31 && field(w, 10, 6) == 0 {
@@ -188,7 +174,6 @@ fn step(m: &mut Machine<'_>, insn: &DecodedInsn, edge: Option<bool>) {
         write(m, rd, v, sf, false);
         return;
     }
-    // CSEL
     if w & 0x7FE0_0C00 == 0x1A80_0000 {
         let a = xr(m, rn, sf);
         let b = xr(m, rm, sf);
@@ -199,7 +184,6 @@ fn step(m: &mut Machine<'_>, insn: &DecodedInsn, edge: Option<bool>) {
         write(m, rd, v, sf, false);
         return;
     }
-    // Move wide (immediate): MOVN, MOVZ, MOVK
     if w & 0x1F80_0000 == 0x1280_0000 {
         let shift = 16 * field(w, 21, 2);
         let imm = u64::from(field(w, 5, 16)) << shift;
@@ -216,12 +200,10 @@ fn step(m: &mut Machine<'_>, insn: &DecodedInsn, edge: Option<bool>) {
         write(m, rd, v, sf, false);
         return;
     }
-    // Load register (register offset), general registers
     if w & 0x3B20_0C00 == 0x3820_0800 && field(w, 26, 1) == 0 {
         let size = field(w, 30, 2);
         let opc = field(w, 22, 2);
         if opc == 0 || (opc == 2 && size == 3) {
-            // Store or prefetch.
             return;
         }
         let (signed, dst64) = match opc {
@@ -241,7 +223,6 @@ fn step(m: &mut Machine<'_>, insn: &DecodedInsn, edge: Option<bool>) {
         write(m, rd, v, dst64, false);
         return;
     }
-    // Load register (unsigned immediate), general registers
     if w & 0x3B00_0000 == 0x3900_0000 && field(w, 26, 1) == 0 {
         let size = field(w, 30, 2);
         let opc = field(w, 22, 2);
@@ -266,7 +247,6 @@ fn step(m: &mut Machine<'_>, insn: &DecodedInsn, edge: Option<bool>) {
             return;
         }
         FlowKind::CondBranch(Some(_)) => {
-            // B.cond
             if w & 0xFF00_0010 == 0x5400_0000
                 && let (Some(taken), Some(cond)) = (edge, Cond::from_arm(w & 0xF))
             {
@@ -282,9 +262,7 @@ fn step(m: &mut Machine<'_>, insn: &DecodedInsn, edge: Option<bool>) {
     }
 }
 
-/// True for instructions that may write NZCV (conservative outside the integer groups).
 fn sets_flags(w: u32) -> bool {
-    // ADDS/SUBS (immediate, shifted, extended), ADCS/SBCS
     if (w & 0x1F00_0000 == 0x1100_0000
         || w & 0x1F00_0000 == 0x0B00_0000
         || w & 0x1FE0_0000 == 0x1A00_0000)
@@ -292,25 +270,20 @@ fn sets_flags(w: u32) -> bool {
     {
         return true;
     }
-    // ANDS/BICS (immediate and shifted register)
     if (w & 0x1F80_0000 == 0x1200_0000 || w & 0x1F00_0000 == 0x0A00_0000) && field(w, 29, 2) == 3 {
         return true;
     }
-    // CCMP/CCMN, SETF8/SETF16, RMIF
     if w & 0x1FE0_0000 == 0x1A40_0000 || w & 0x3FE0_0000 == 0x3A00_0000 {
         return true;
     }
-    // Floating-point compares (FCMP, FCMPE, FCCMP, FCCMPE)
     if w & 0x5F20_3C00 == 0x1E20_2000 || w & 0x5F20_0C00 == 0x1E20_0400 {
         return true;
     }
-    // System instructions other than hints and barriers (MSR NZCV, CFINV, XAFLAG, AXFLAG)
     w & 0xFFC0_0000 == 0xD500_0000
         && w & 0xFFFF_F01F != 0xD503_201F
         && w & 0xFFFF_F01F != 0xD503_301F
 }
 
-/// `DecodeBitMasks` of the A64 logical-immediate encoding.
 fn decode_bit_masks(n: u32, imms: u32, immr: u32, sf: bool) -> Option<u64> {
     let combined = (n << 6) | (!imms & 0x3F);
     if combined == 0 || (!sf && n == 1) {

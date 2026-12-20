@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Closed, length-prefixed binary IPC messages between the `w-verify` coordinator,
-//! the seeded `harness` process, and the two isolated emulator processes
-//! (`target-emu` and `candidate-emu`).
-//!
-//! All encoders and decoders are hand-written without `serde` and enforce strict
-//! size bounds.
-
 use std::io::{self, Read, Write};
 
 use lyse_proto::attest::{
@@ -15,7 +8,6 @@ use lyse_proto::attest::{
 };
 use lyse_proto::claim::{DomainParamType, InputParamDomain, StubBehavior};
 
-/// Maximum single IPC frame size (64 MiB — sufficient for segment images).
 pub const MAX_IPC_FRAME: usize = 64 * 1024 * 1024;
 const MAX_SEGMENTS: usize = 1024;
 const MAX_STUBS: usize = 256;
@@ -56,14 +48,8 @@ pub struct EmuInit {
     pub entry_va: u64,
     pub segments: Vec<MappedSegment>,
     pub stubs: Vec<LoadedStub>,
-    /// Root function basic-block starts (coverage is counted on these only).
     pub target_blocks: Vec<u64>,
-    /// `target-emu` closure: `[lo, hi)` ranges of in-binary code executed natively. Control that
-    /// reaches any other address (import thunk, unresolved slot, unmapped memory) is an
-    /// unstubbed call. Empty for `candidate-emu`.
     pub closure_code_ranges: Vec<(u64, u64)>,
-    /// Maximum nesting of calls below the root (`target-emu`; 0 = unbounded). Deeper calls end
-    /// the case as `BudgetExhausted`.
     pub max_call_depth: u32,
     pub input_param_types: Vec<DomainParamType>,
     pub insn_budget: u64,
@@ -146,13 +132,9 @@ pub struct HarnessInit {
     pub min_block_coverage_bps: u32,
     pub total_blocks: u32,
     pub base_assumptions: Vec<AssumptionCode>,
-    /// Greybox mutation dictionary: immediates and switch bounds of the root function's
-    /// instructions (target code constants only, never target outputs; at most
-    /// [`MAX_DICTIONARY`]).
     pub dictionary: Vec<u64>,
 }
 
-/// Maximum [`HarnessInit::dictionary`] length.
 pub const MAX_DICTIONARY: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,10 +148,6 @@ pub struct HarnessResult {
     pub budget_exhausted: bool,
     pub fail_feedback: Option<FailFeedback>,
 }
-
-// ---------------------------------------------------------------------------
-// Framing helpers
-// ---------------------------------------------------------------------------
 
 pub fn write_ipc_frame<W: Write>(w: &mut W, payload: &[u8]) -> io::Result<()> {
     if payload.len() > MAX_IPC_FRAME {

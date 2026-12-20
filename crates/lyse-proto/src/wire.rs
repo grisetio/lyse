@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Closed, length-prefixed binary wire protocol for `lysed.sock`, `trustd.sock`,
-//! `human.sock`, and Zone 2A/2B vsock channels (INV-RED-1, INV-RED-5, INV-AUTH-1).
-//!
-//! All encoders and decoders are hand-written without `serde` and forbid `unsafe`.
-//! Decoders enforce strict size caps and reject unknown tags, out-of-range enums,
-//! invalid tokens, invalid claims, and trailing bytes.
-
 use core::fmt;
 use std::io::{self, Read, Write};
 
@@ -43,7 +36,6 @@ pub use sleigh::{
     TransformStage,
 };
 
-/// Default hard outer frame cap (16 MiB).
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 pub const MAX_SLICES_PER_BINARY: usize = 32;
 pub const MAX_SEGS: usize = 4096;
@@ -52,23 +44,15 @@ pub const MAX_CALLS: usize = 1_048_576;
 pub const MAX_XREFS: usize = 1_048_576;
 pub const MAX_STRS: usize = 262_144;
 pub const MAX_IMPS: usize = 65_536;
-/// Maximum symbol-table records in one [`T0T1Facts`].
 pub const MAX_SYMS_PER_SLICE: usize = 262_144;
-/// Maximum entry VAs in one [`WorkerRequest::DecompileT2Batch`] and results in one
-/// [`WorkerResponse::DecompileBatchResult`].
 pub const MAX_T2_BATCH_VAS: usize = 32;
-/// Maximum diagnostics attached to one [`DecompileBatchEntry`].
 pub const MAX_DIAGS_PER_BATCH_ENTRY: usize = 64;
 pub const MAX_FN_TOKEN_STREAMS: usize = 65_536;
 pub const MAX_TOKENS_PER_STREAM: usize = 65_536;
 pub const MAX_DEGRADED_REASONS: usize = 8;
-/// Cap on opaque fact handles in one [`MobileContainerFacts`].
 pub const MAX_MOBILE_FACT_HANDLES: usize = 4096;
-/// Cap on bytes in one [`WorkerResponse::SliceChunk`] and on
-/// [`WorkerRequest::ExtractContainerSlice`] `max_len`.
 pub const MAX_SLICE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
-/// Errors produced by the closed binary wire codec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireError {
     UnexpectedEof,
@@ -100,8 +84,6 @@ impl fmt::Display for WireError {
 
 impl std::error::Error for WireError {}
 
-/// Typed numeric error codes exposed across sockets and stderr (INV-RED-5).
-/// Zero free-text error strings are ever transmitted.
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorCode {
@@ -124,8 +106,6 @@ pub enum ErrorCode {
     WorkerFailed = 17,
     TierUnavailable = 18,
     IntegrityFailure = 19,
-    /// The container's main executable is FairPlay-encrypted (`cryptid != 0`); the bytes
-    /// are ciphertext and cannot be analyzed.
     FairplayEncrypted = 20,
 }
 
@@ -192,7 +172,6 @@ impl fmt::Display for ErrorCode {
     }
 }
 
-/// Closed error payload: enum code + numeric detail only (INV-RED-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TypedError {
     pub code: ErrorCode,
@@ -211,7 +190,6 @@ impl fmt::Display for TypedError {
     }
 }
 
-/// Result of a write-time mechanical check in Zone 2A (§4.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MechCheckResult {
     pub passed: bool,
@@ -219,7 +197,6 @@ pub struct MechCheckResult {
     pub checked_items: u32,
 }
 
-/// Segment kind enum stored in `facts.db` (`seg` table, §4.2).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SegKind {
@@ -247,7 +224,6 @@ impl SegKind {
     }
 }
 
-/// Slice table entry returned by Zone 2A `SliceScan` (§3.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SliceRecord {
     pub slice_id: SliceId,
@@ -255,50 +231,36 @@ pub struct SliceRecord {
     pub length: u64,
 }
 
-/// Segment record produced by T0 (`seg` table, §4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegRecord {
     pub va: u64,
     pub size: u64,
     pub file_off: u64,
     pub file_size: u64,
-    /// Bitmask: bit 0 = R, bit 1 = W, bit 2 = X.
     pub perms: u8,
     pub kind: SegKind,
     pub slice_offset: u64,
 }
 
-/// Function record produced by T1 (`fn` table, §4.2, §4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FnRecord {
     pub entry_va: u64,
     pub size: u64,
     pub is_lib: bool,
-    /// Allowlisted library symbol index if matched by FLIRT (INV-RED-3).
     pub lib_safe_token: Option<u16>,
     pub fn_content_hash: FnContentHash,
     pub block_count: u32,
-    /// Redacted handle of the symbol naming this function, if any (`HandleKind::Sym`).
     pub sym: Option<Handle>,
-    /// Allowlisted index of that symbol's name, if it is in `SAFE_TOKENS` (INV-RED-3).
     pub sym_safe_token: Option<u16>,
-    /// T0/T1 algorithmic landmark bitmask: a subset of [`FN_FLAGS_KNOWN`] (INV-DB-5).
     pub flags: u32,
 }
 
-/// [`FnRecord::flags`]: the CFG has a back-edge (loop).
 pub const FN_FLAG_LOOP: u32 = 1 << 0;
-/// [`FnRecord::flags`]: indirect branch through a jump table (switch).
 pub const FN_FLAG_SWITCH: u32 = 1 << 1;
-/// [`FnRecord::flags`]: AES / SHA / PCLMUL / CRC32 instructions.
 pub const FN_FLAG_CRYPTO_ISA: u32 = 1 << 2;
-/// [`FnRecord::flags`]: xref to a known crypto table or IV in read-only data.
 pub const FN_FLAG_CRYPTO_CONST: u32 = 1 << 3;
-/// [`FnRecord::flags`]: high density of XOR / rotate / shift arithmetic.
 pub const FN_FLAG_BITMIX: u32 = 1 << 4;
-/// [`FnRecord::flags`]: data xref into a read-only data segment.
 pub const FN_FLAG_RODATA_REF: u32 = 1 << 5;
-/// Union of every defined `FN_FLAG_*` bit. The wire rejects any other bit.
 pub const FN_FLAGS_KNOWN: u32 = FN_FLAG_LOOP
     | FN_FLAG_SWITCH
     | FN_FLAG_CRYPTO_ISA
@@ -306,7 +268,6 @@ pub const FN_FLAGS_KNOWN: u32 = FN_FLAG_LOOP
     | FN_FLAG_BITMIX
     | FN_FLAG_RODATA_REF;
 
-/// Canonical closed ASCII label for each `FN_FLAG_*` bit, in ascending bit order.
 pub const FN_FLAG_LABELS: [(u32, &str); 6] = [
     (FN_FLAG_LOOP, "loop"),
     (FN_FLAG_SWITCH, "switch"),
@@ -316,7 +277,6 @@ pub const FN_FLAG_LABELS: [(u32, &str); 6] = [
     (FN_FLAG_RODATA_REF, "rodata"),
 ];
 
-/// Labels of the known bits set in `flags`, in ascending bit order. Unknown bits are ignored.
 pub fn fn_flags_labels(flags: u32) -> Vec<&'static str> {
     FN_FLAG_LABELS
         .iter()
@@ -325,7 +285,6 @@ pub fn fn_flags_labels(flags: u32) -> Vec<&'static str> {
         .collect()
 }
 
-/// Render `flags` as comma-joined labels (`"loop,switch"`), or `"-"` when no known bit is set.
 pub fn format_fn_flags(flags: u32) -> String {
     let labels = fn_flags_labels(flags);
     if labels.is_empty() {
@@ -335,7 +294,6 @@ pub fn format_fn_flags(flags: u32) -> String {
     }
 }
 
-/// Call edge kind (`call` table).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CallKind {
@@ -368,7 +326,6 @@ pub struct CallRecord {
     pub kind: CallKind,
 }
 
-/// Cross-reference kind (`xref` table).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum XrefKind {
@@ -403,7 +360,6 @@ pub struct XrefRecord {
     pub kind: XrefKind,
 }
 
-/// Redacted string record (`str` table, §4.2, INV-DB-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StrRecord {
     pub handle: Handle,
@@ -412,48 +368,29 @@ pub struct StrRecord {
     pub len: u32,
 }
 
-/// Redacted import record (`imp` table, §4.2, INV-DB-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImpRecord {
     pub handle: Handle,
     pub va: u64,
     pub safe_token: Option<u16>,
-    /// VA of the PLT / stub trampoline that calls through this import, if one exists.
     pub stub_va: Option<u64>,
-    /// Slice-relative file offset of the import's name bytes.
     pub file_off: u64,
-    /// Length of the import's name bytes at `file_off`.
     pub byte_len: u32,
 }
 
-/// Redacted symbol-table record (`sym` table, §4.2, INV-DB-5).
-///
-/// The name never crosses the wire: only its canonical handle, its location, and its
-/// `SAFE_TOKENS` index when allowlisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SymRecord {
-    /// Always `HandleKind::Sym`.
     pub handle: Handle,
-    /// Symbol value as a VA; `None` for undefined or absolute-less symbols.
     pub va: Option<u64>,
-    /// Slice-relative file offset of the symbol's name bytes.
     pub file_off: u64,
-    /// Length of the symbol's name bytes at `file_off`.
     pub byte_len: u32,
     pub safe_token: Option<u16>,
 }
 
-/// Maximum [`FnImmRecord`]s in one [`T0T1Facts`].
 pub const MAX_FN_IMMS: usize = 250_000;
-/// Maximum [`FnAlgoRecord`]s in one [`T0T1Facts`].
 pub const MAX_FN_ALGOS: usize = 65_536;
-/// Highest [`FnBoundsRecord::guard_arg`] the wire accepts.
 pub const MAX_BOUNDS_GUARD_ARG: u8 = 6;
 
-/// One immediate operand inside a function (`fn_imm` table, V10 Wave 2, INV-DB-5).
-///
-/// Numbers only: `val` is the zero-extended immediate, `width` its operand size in
-/// bytes (`1 | 2 | 4 | 8`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FnImmRecord {
     pub fn_va: u64,
@@ -463,15 +400,11 @@ pub struct FnImmRecord {
 }
 
 impl FnImmRecord {
-    /// `true` when `width` is a legal immediate size in bytes.
     pub const fn is_valid_width(width: u8) -> bool {
         matches!(width, 1 | 2 | 4 | 8)
     }
 }
 
-/// Closed algorithm-family tag for [`FnAlgoRecord`] (`fn_algo.tag`, INV-DB-5).
-///
-/// Discriminants are persisted on the wire: append only, never renumber.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AlgoTag {
@@ -505,7 +438,6 @@ pub enum AlgoTag {
 }
 
 impl AlgoTag {
-    /// Every tag, in discriminant order.
     pub const ALL: [Self; 27] = [
         Self::XxHash64,
         Self::XxHash32,
@@ -548,7 +480,6 @@ impl AlgoTag {
         }
     }
 
-    /// Canonical closed ASCII label stored in `fn_algo.tag`.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::XxHash64 => "xxhash64",
@@ -581,16 +512,11 @@ impl AlgoTag {
         }
     }
 
-    /// Inverse of [`Self::as_str`].
     pub fn from_label(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|t| t.as_str() == s)
     }
 }
 
-/// Algorithm-family match for one function (`fn_algo` table, V10 Wave 2).
-///
-/// `hits` of the tag's `total` signature features matched; the wire enforces
-/// `0 < hits <= total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FnAlgoRecord {
     pub fn_va: u64,
@@ -600,13 +526,11 @@ pub struct FnAlgoRecord {
 }
 
 impl FnAlgoRecord {
-    /// `true` when `0 < hits <= total`.
     pub const fn is_valid_score(hits: u16, total: u16) -> bool {
         hits > 0 && hits <= total
     }
 }
 
-/// Per-function arithmetic profile counters (`fn_profile` table, V10 Wave 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FnProfileRecord {
     pub fn_va: u64,
@@ -618,7 +542,6 @@ pub struct FnProfileRecord {
     pub n_simd: u16,
 }
 
-/// How a length argument is guarded before it reaches a copy sink (`fn_bounds.guard_kind`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BoundsGuardKind {
@@ -629,7 +552,6 @@ pub enum BoundsGuardKind {
 }
 
 impl BoundsGuardKind {
-    /// Every kind, in discriminant order.
     pub const ALL: [Self; 4] = [
         Self::None,
         Self::UnsignedRange,
@@ -658,13 +580,11 @@ impl BoundsGuardKind {
         }
     }
 
-    /// Inverse of [`Self::as_str`].
     pub fn from_label(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.as_str() == s)
     }
 }
 
-/// The copy sink a guarded length flows into (`fn_bounds.sink_kind`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BoundsSinkKind {
@@ -677,7 +597,6 @@ pub enum BoundsSinkKind {
 }
 
 impl BoundsSinkKind {
-    /// Every kind, in discriminant order.
     pub const ALL: [Self; 6] = [
         Self::None,
         Self::Memcpy,
@@ -710,13 +629,11 @@ impl BoundsSinkKind {
         }
     }
 
-    /// Inverse of [`Self::as_str`].
     pub fn from_label(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.as_str() == s)
     }
 }
 
-/// Static stack-bounds verdict for one function (`fn_bounds.verdict`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BoundsVerdict {
@@ -727,7 +644,6 @@ pub enum BoundsVerdict {
 }
 
 impl BoundsVerdict {
-    /// Every verdict, in discriminant order.
     pub const ALL: [Self; 4] = [
         Self::Unknown,
         Self::WithinStackSlot,
@@ -756,16 +672,11 @@ impl BoundsVerdict {
         }
     }
 
-    /// Inverse of [`Self::as_str`].
     pub fn from_label(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|v| v.as_str() == s)
     }
 }
 
-/// Stack-buffer bounds summary for one function (`fn_bounds` table, V10 Wave 2).
-///
-/// `buf_slot_off` is the buffer's signed offset in the stack frame. `guard_arg` is the
-/// index of the guarded argument; the wire rejects values above [`MAX_BOUNDS_GUARD_ARG`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FnBoundsRecord {
     pub fn_va: u64,
@@ -780,14 +691,12 @@ pub struct FnBoundsRecord {
     pub verdict: BoundsVerdict,
 }
 
-/// Disassembly or decompilation token stream for one function (§6.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnTokenStream {
     pub entry_va: u64,
     pub tokens: Vec<Token>,
 }
 
-/// Complete closed T0+T1 analysis output from Zone 2A `w-native`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct T0T1Facts {
     pub format: TargetFormatIsa,
@@ -797,22 +706,15 @@ pub struct T0T1Facts {
     pub xrefs: Vec<XrefRecord>,
     pub strs: Vec<StrRecord>,
     pub imps: Vec<ImpRecord>,
-    /// At most [`MAX_SYMS_PER_SLICE`] entries.
     pub syms: Vec<SymRecord>,
     pub asm_streams: Vec<FnTokenStream>,
-    /// At most [`MAX_FN_IMMS`] entries.
     pub fn_imms: Vec<FnImmRecord>,
-    /// At most [`MAX_FN_ALGOS`] entries.
     pub fn_algos: Vec<FnAlgoRecord>,
-    /// At most [`MAX_FNS`] entries.
     pub fn_profiles: Vec<FnProfileRecord>,
-    /// At most [`MAX_FNS`] entries.
     pub fn_bounds: Vec<FnBoundsRecord>,
 }
 
 impl T0T1Facts {
-    /// `true` when no V10 Wave 2 semantic record is present, so the wire omits the
-    /// trailing block that carries them.
     fn semantics_empty(&self) -> bool {
         self.fn_imms.is_empty()
             && self.fn_algos.is_empty()
@@ -821,16 +723,9 @@ impl T0T1Facts {
     }
 }
 
-/// Compact handle-index projection of [`T0T1Facts`] for one slice.
-///
-/// Carries only what a handle index needs (function entry VAs and redacted
-/// string / import / symbol records), so consumers never decode `asm_streams`.
-/// Wire caps match [`T0T1Facts`]: [`MAX_FNS`], [`MAX_STRS`], [`MAX_IMPS`],
-/// [`MAX_SYMS_PER_SLICE`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandleFacts {
     pub slice_sha256: SliceSha256,
-    /// `entry_va` of each [`FnRecord`], in `T0T1Facts::fns` order.
     pub fn_vas: Vec<u64>,
     pub strs: Vec<StrRecord>,
     pub imps: Vec<ImpRecord>,
@@ -838,9 +733,6 @@ pub struct HandleFacts {
 }
 
 impl HandleFacts {
-    /// Project `facts` for the slice identified by `slice_sha256`.
-    ///
-    /// `T0T1Facts` does not carry its slice identity, so the caller supplies it.
     pub fn from_t0t1(slice_sha256: SliceSha256, facts: &T0T1Facts) -> Self {
         Self {
             slice_sha256,
@@ -852,24 +744,17 @@ impl HandleFacts {
     }
 }
 
-/// One function's result inside [`WorkerResponse::DecompileBatchResult`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecompileBatchEntry {
     pub entry_va: u64,
-    /// At most [`MAX_TOKENS_PER_STREAM`] tokens.
     pub tokens: Vec<Token>,
-    /// At most [`MAX_DIAGS_PER_BATCH_ENTRY`] codes.
     pub diags: Vec<DiagCode>,
 }
 
-/// Typed verdict returned by Zone 2B `w-verify` over its dedicated vsock channel (§5.6, §7.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedVerdict {
-    /// Echoed 256-bit nonce from `VerifyCheck` (INV-2B-2, INV-ATT-2).
     pub nonce: [u8; 32],
-    /// Recomputed `slice_sha256` from Zone 2B sample extraction (§5.6, INV-ID-1).
     pub slice_sha256: SliceSha256,
-    /// Recomputed `fn_content_hash` from Zone 2B (INV-2B-7).
     pub fn_content_hash: FnContentHash,
     pub target_arch_abi: TargetArchAbi,
     pub coverage: BlockCoverage,
@@ -880,17 +765,13 @@ pub struct TypedVerdict {
     pub budget_exhausted: bool,
     pub assumptions: Vec<AssumptionCode>,
     pub verdict: Verdict,
-    /// Present only when `verdict == Verdict::Fail` (INV-ATT-5).
     pub fail_feedback: Option<FailFeedback>,
 }
 
-/// Mobile application container kind (both are ZIP archives).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ContainerKind {
-    /// Android application package.
     Apk = 1,
-    /// iOS application archive.
     Ipa = 2,
 }
 
@@ -923,32 +804,17 @@ impl fmt::Display for ContainerKind {
     }
 }
 
-/// One native code entry embedded in a mobile container (an APK `lib/<abi>/*.so` or an
-/// IPA Mach-O). The entry is analyzed as its own sample under its native ISA row.
-///
-/// Wire rules: `name_handle` is a `Str` handle (the entry name never travels as text),
-/// `format` is never a container format, and `entry_index < entry_count`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmbeddedSliceMeta {
-    /// Index of the entry in the container's central directory.
     pub entry_index: u32,
     pub name_handle: Handle,
     pub format: TargetFormatIsa,
     pub uncompressed_size: u64,
-    /// SHA-256 of the uncompressed entry bytes.
     pub sha256: Sha256,
     pub is_primary: bool,
-    /// SHA-256 of the entry's basename (the bytes after the last `/`, e.g. `libdemo.so`).
-    /// Lets Zone 3 match a slide-loaded module by hash without the soname leaving Zone 2A.
     pub basename_sha256: Sha256,
 }
 
-/// Closed structural facts about a mobile container from Zone 2A (counts, bitmasks, and
-/// handles only; INV-RED-1).
-///
-/// Wire rules: at most [`MAX_MOBILE_FACT_HANDLES`] handles, at most
-/// [`MAX_SLICES_PER_BINARY`] embedded slices sorted by strictly increasing `entry_index`,
-/// and at most one slice marked `is_primary`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MobileContainerFacts {
     pub kind: ContainerKind,
@@ -969,13 +835,10 @@ pub struct MobileContainerFacts {
     pub code_sig_flags: u32,
     pub fact_handles: Vec<Handle>,
     pub embedded_slices: Vec<EmbeddedSliceMeta>,
-    /// SHA-256 of the APK manifest `package` attribute, so Zone 3 can verify the installed
-    /// package without the name leaving Zone 2A. `None` when absent and for IPAs.
     pub package_name_sha256: Option<Sha256>,
 }
 
 impl MobileContainerFacts {
-    /// Check the wire rules documented on [`MobileContainerFacts`] and [`EmbeddedSliceMeta`].
     fn validate(&self) -> Result<(), WireError> {
         if self.fact_handles.len() > MAX_MOBILE_FACT_HANDLES
             || self.embedded_slices.len() > MAX_SLICES_PER_BINARY
@@ -1005,18 +868,12 @@ impl MobileContainerFacts {
     }
 }
 
-/// `true` when `max_len` is a valid [`WorkerRequest::ExtractContainerSlice`] chunk size.
 const fn valid_slice_chunk_len(max_len: u32) -> bool {
     max_len > 0 && (max_len as usize) <= MAX_SLICE_CHUNK_BYTES
 }
 
-// ===========================================================================
-// Protocol 1: `lysed.sock` (Agent CLI <-> Daemon)
-// ===========================================================================
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonRequest {
-    /// Sample FD is passed alongside via `SCM_RIGHTS` (§3.6).
     Open {
         expected_size: u64,
     },
@@ -1027,7 +884,6 @@ pub enum DaemonRequest {
         wait: bool,
         timeout_secs: u32,
     },
-    /// Note: carries NO tier field — agents cannot request `Verified` or `Human` (INV-AUTH-1).
     Claim {
         fn_id: FnId,
         slice_sha256: SliceSha256,
@@ -1053,45 +909,28 @@ pub enum DaemonRequest {
     JobStatus {
         job_id: JobId,
     },
-    /// Wave 2 Zone 3 scripted trace (`lyse run`, §5.7). Answered with [`RunTraceResponse`].
     RunTrace(Zone3TraceRequest),
-    /// Wave 2 `fn_content_hash` claim transfer (`lyse claim transfer`, §4.3).
-    /// Answered with [`TransferClaimsDaemonResponse`].
     TransferClaims {
         src_slice_sha256: SliceSha256,
         dst_slice_sha256: SliceSha256,
         dry_run: bool,
     },
-    /// Block until `job_id` reaches a terminal state or `timeout_secs` elapses, then
-    /// answer like [`DaemonRequest::JobStatus`]. The daemon waits on a condition
-    /// variable, so clients never poll.
     WaitJob {
         job_id: JobId,
         timeout_secs: u32,
     },
-    /// Explicit T3 (`w-ghidra`) decompilation of one function (`lyse view 0xVA --c --t3`).
-    /// Answered like [`DaemonRequest::ViewMiss`]: `JobAccepted`, `JobStatus`,
-    /// `Unsupported`, or `Error`. Tag 11.
     ViewDeep {
         slice_sha256: SliceSha256,
         entry_va: u64,
         wait: bool,
         timeout_secs: u32,
     },
-    /// Opt-in eager whole-binary T2 decompilation of `slice_sha256`
-    /// (`lyse open --preanalyze`). Answered like [`DaemonRequest::ViewMiss`]. Tag 12.
     Preanalyze {
         slice_sha256: SliceSha256,
         wait: bool,
         timeout_secs: u32,
     },
-    /// Pure-static `w-sleigh` transform solve (§8.1 `solve-transform`). Answered
-    /// synchronously, without a job row, by [`DaemonResponse::SolveTransform`],
-    /// `Unsupported`, or `Error`. Tag 13.
     SolveTransform(SolveTransformRequest),
-    /// Zone 2A `w-sleigh` micro-emulation (§8.1 `eval-fn`, off unless `lysed --enable-eval`).
-    /// Answered synchronously, without a job row, by [`DaemonResponse::EvalFn`],
-    /// `Unsupported`, or `Error`. Tag 14.
     EvalFn(EvalFnRequest),
 }
 
@@ -1112,18 +951,10 @@ pub enum DaemonResponse {
         reasons: Vec<DegradedReason>,
     },
     Error(TypedError),
-    /// Reply to [`DaemonRequest::SolveTransform`]. Tag 7 (5 and 6 belong to
-    /// [`RunTraceResponse`] and [`TransferClaimsDaemonResponse`]).
     SolveTransform(Box<SolveTransformResult>),
-    /// Reply to [`DaemonRequest::EvalFn`]. Tag 8.
     EvalFn(Box<EvalFnResult>),
 }
 
-// ===========================================================================
-// Protocol 2: `trustd.sock` (Zone 1B `lysed` <-> Zone 1A `lyse-trustd`)
-// ===========================================================================
-
-/// Payload of `TrustRequest::SubmitClaim` (boxed to keep `TrustRequest` compact).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmitClaimRequest {
     pub fn_id: FnId,
@@ -1131,9 +962,7 @@ pub struct SubmitClaimRequest {
     pub base_rev: u64,
     pub idempotency_key: Sha256,
     pub value: ClaimValue,
-    /// Optional function content hash observed in `facts.db` at claim submission (INV-2B-7, S17).
     pub claimed_fn_hash: Option<FnContentHash>,
-    /// INV-AUTH-1: `Guess | Evidenced` ONLY.
     pub tier: SubmittableClaimTier,
     pub mech_check: Option<MechCheckResult>,
     pub propose_human: bool,
@@ -1141,19 +970,10 @@ pub struct SubmitClaimRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustRequest {
-    /// INV-AUTH-1: `tier` is [`SubmittableClaimTier`] (`Guess | Evidenced` ONLY).
     SubmitClaim(Box<SubmitClaimRequest>),
-    RetractClaim {
-        claim_id: u64,
-    },
-    /// §5.6: `lysed` forwards ONLY `claim_id` and `mode`.
-    RequestCheck {
-        claim_id: u64,
-        mode: CheckMode,
-    },
+    RetractClaim { claim_id: u64 },
+    RequestCheck { claim_id: u64, mode: CheckMode },
     GetCheckpoint,
-    /// Wave 2 `fn_content_hash` claim transfer (§4.3).
-    /// Enforces uniqueness, zero attestation copy, and `<= Evidenced` cap inside Zone 1A.
     TransferClaims(Box<TransferClaimsRequest>),
 }
 
@@ -1184,10 +1004,6 @@ pub enum TrustResponse {
     Error(TypedError),
     TransferCompleted(TransferClaimsResponse),
 }
-
-// ===========================================================================
-// Protocol 3: `human.sock` (Operator `lyse-trust` <-> Zone 1A `lyse-trustd`)
-// ===========================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HumanRequest {
@@ -1222,10 +1038,6 @@ pub enum HumanResponse {
     Error(TypedError),
 }
 
-// ===========================================================================
-// Protocol 4: vsock Worker Protocol (Zone 1B/1A <-> Zone 2A / Zone 2B)
-// ===========================================================================
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerRequest {
     SliceScan {
@@ -1252,7 +1064,6 @@ pub enum WorkerRequest {
         claim_kind: ClaimKind,
         value: ClaimValue,
     },
-    /// Zone 2B `w-verify` request (§5.6).
     VerifyCheck {
         nonce: [u8; 32],
         seed: [u8; 32],
@@ -1263,35 +1074,25 @@ pub enum WorkerRequest {
         min_block_coverage_bps: u32,
         max_cases: u32,
     },
-    /// Parse a sample already identified as an APK (after `ZipContainerDetected`).
     InspectApk {
         binary_sha256: BinarySha256,
         file_size: u64,
     },
-    /// Parse a sample already identified as an IPA (after `ZipContainerDetected`).
     InspectIpa {
         binary_sha256: BinarySha256,
         file_size: u64,
     },
-    /// Read up to `max_len` uncompressed bytes of container entry `entry_index`, starting
-    /// at `offset`. `max_len` is in `1..=MAX_SLICE_CHUNK_BYTES`.
     ExtractContainerSlice {
         kind: ContainerKind,
         entry_index: u32,
         offset: u64,
         max_len: u32,
     },
-    /// Decompile several functions of one slice in a single worker round trip.
-    /// `entry_vas` holds `1..=MAX_T2_BATCH_VAS` distinct VAs. Answered with
-    /// [`WorkerResponse::DecompileBatchResult`].
     DecompileT2Batch {
         slice_sha256: SliceSha256,
         entry_vas: Vec<u64>,
     },
-    /// Zone 2A `w-sleigh` static transform solve. Answered with
-    /// [`WorkerResponse::SolveTransform`]. Tag 11.
     SolveTransform(SolveTransformRequest),
-    /// Zone 2A `w-sleigh` micro-emulation. Answered with [`WorkerResponse::EvalFn`]. Tag 12.
     EvalFn(EvalFnRequest),
 }
 
@@ -1310,28 +1111,20 @@ pub enum WorkerResponse {
     MechCheckResult(MechCheckResult),
     TypedVerdict(TypedVerdict),
     Error(TypedError),
-    /// `SliceScan` found a ZIP archive. `lysed` routes the sample to `InspectApk` or
-    /// `InspectIpa`; neither `lysed` nor `w-native` parses ZIP.
     ZipContainerDetected,
     MobileContainerResult(Box<MobileContainerFacts>),
-    /// One chunk of an embedded entry. An empty chunk must set `eof`.
     SliceChunk {
         bytes: Vec<u8>,
         eof: bool,
     },
-    /// Results for a [`WorkerRequest::DecompileT2Batch`]: at most [`MAX_T2_BATCH_VAS`]
-    /// entries with distinct `entry_va`s.
     DecompileBatchResult {
         engine: RenderEngine,
         results: Vec<DecompileBatchEntry>,
     },
-    /// Reply to [`WorkerRequest::SolveTransform`]. Tag 11.
     SolveTransform(Box<SolveTransformResult>),
-    /// Reply to [`WorkerRequest::EvalFn`]. Tag 12.
     EvalFn(Box<EvalFnResult>),
 }
 
-/// Check that `vas` is non-empty, within `MAX_T2_BATCH_VAS`, and free of duplicates.
 fn validate_batch_vas(vas: impl ExactSizeIterator<Item = u64> + Clone) -> Result<(), WireError> {
     let n = vas.len();
     if n > MAX_T2_BATCH_VAS {
@@ -1348,19 +1141,13 @@ fn validate_batch_vas(vas: impl ExactSizeIterator<Item = u64> + Clone) -> Result
     Ok(())
 }
 
-// ===========================================================================
-// WireCodec trait and length-prefixed framing helpers
-// ===========================================================================
-
-/// Trait implemented by closed wire message types.
 pub trait WireCodec: Sized {
     fn encode_body(&self, enc: &mut Encoder) -> Result<(), WireError>;
     fn decode_body(dec: &mut Decoder<'_>) -> Result<Self, WireError>;
 
-    /// Encode as `<u32_le payload_len><payload_bytes>`.
     fn encode_frame(&self) -> Result<Vec<u8>, WireError> {
         let mut enc = Encoder::new();
-        enc.put_u32(0); // placeholder for length
+        enc.put_u32(0);
         self.encode_body(&mut enc)?;
         let payload_len = enc.buf.len() - 4;
         if payload_len > MAX_FRAME_LEN {
@@ -1370,7 +1157,6 @@ pub trait WireCodec: Sized {
         Ok(enc.buf)
     }
 
-    /// Decode from `<u32_le payload_len><payload_bytes>`, enforcing `max_len` and no trailing bytes.
     fn decode_frame(frame: &[u8], max_len: usize) -> Result<Self, WireError> {
         if frame.len() < 4 {
             return Err(WireError::UnexpectedEof);
@@ -1393,7 +1179,6 @@ pub trait WireCodec: Sized {
     }
 }
 
-/// Write a length-prefixed wire message to any `Write` stream.
 pub fn write_frame<W: Write, T: WireCodec>(w: &mut W, msg: &T) -> io::Result<()> {
     let bytes = msg
         .encode_frame()
@@ -1402,7 +1187,6 @@ pub fn write_frame<W: Write, T: WireCodec>(w: &mut W, msg: &T) -> io::Result<()>
     w.flush()
 }
 
-/// Read a length-prefixed wire message from any `Read` stream with an explicit byte cap.
 pub fn read_frame<R: Read, T: WireCodec>(r: &mut R, max_len: usize) -> io::Result<T> {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf)?;
@@ -1424,10 +1208,6 @@ pub fn read_frame<R: Read, T: WireCodec>(r: &mut R, max_len: usize) -> io::Resul
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(msg)
 }
-
-// ===========================================================================
-// Hand-written Encoder & Decoder (`#![forbid(unsafe_code)]`)
-// ===========================================================================
 
 pub struct Encoder {
     buf: Vec<u8>,
@@ -1568,7 +1348,6 @@ impl Encoder {
         }
     }
 
-    /// Encode an optional `HandleKind::Sym` handle.
     fn put_opt_sym_handle(&mut self, h: Option<Handle>) -> Result<(), WireError> {
         match h {
             Some(h) => {
@@ -1583,7 +1362,6 @@ impl Encoder {
         Ok(())
     }
 
-    /// Encode an [`FnRecord::flags`] bitmask, rejecting bits outside [`FN_FLAGS_KNOWN`].
     fn put_fn_flags(&mut self, flags: u32) -> Result<(), WireError> {
         if flags & !FN_FLAGS_KNOWN != 0 {
             return Err(WireError::InvalidField);
@@ -1592,7 +1370,6 @@ impl Encoder {
         Ok(())
     }
 
-    /// Encode an optional `SAFE_TOKENS` index, rejecting out-of-table values (INV-RED-3).
     fn put_opt_safe_token(&mut self, idx: Option<u16>) -> Result<(), WireError> {
         match idx {
             Some(idx) => {
@@ -1813,7 +1590,6 @@ impl<'a> Decoder<'a> {
         Self { buf }
     }
 
-    /// `true` when every byte has been consumed.
     fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
@@ -1978,7 +1754,6 @@ impl<'a> Decoder<'a> {
         Ok(Some(idx))
     }
 
-    /// Decode an [`FnRecord::flags`] bitmask, rejecting bits outside [`FN_FLAGS_KNOWN`].
     fn fn_flags(&mut self) -> Result<u32, WireError> {
         let flags = self.u32()?;
         if flags & !FN_FLAGS_KNOWN != 0 {
@@ -2159,10 +1934,6 @@ impl<'a> Decoder<'a> {
         Ok(fb)
     }
 }
-
-// ===========================================================================
-// WireCodec implementations
-// ===========================================================================
 
 impl WireCodec for DaemonRequest {
     fn encode_body(&self, enc: &mut Encoder) -> Result<(), WireError> {
@@ -2511,7 +2282,6 @@ impl WireCodec for TrustRequest {
                 let idempotency_key = Sha256::from_bytes(dec.fixed::<32>()?);
                 let value = dec.claim_value()?;
                 let claimed_fn_hash = dec.read_opt_fn_hash()?;
-                // INV-AUTH-1: rejects raw bytes 3 (Verified) or 4 (Human)!
                 let tier =
                     SubmittableClaimTier::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
                 let mech_check = if dec.bool()? {
@@ -3086,8 +2856,6 @@ impl WireCodec for WorkerResponse {
                     enc.put_tokens(&stream.tokens)?;
                 }
 
-                // V10 Wave 2 trailer: present only when it carries a record, so frames
-                // without semantic facts keep their pre-Wave-2 bytes.
                 if !facts.semantics_empty() {
                     put_fn_semantics(enc, facts)?;
                 }
@@ -3552,65 +3320,31 @@ impl WireCodec for WorkerResponse {
     }
 }
 
-// ===========================================================================
-// Protocol 1 extension: Zone 3 scripted traces (`lyse run`, §5.7, §8.2 T4, INV-3-1)
-// ===========================================================================
-//
-// Every type below is closed: enums, numbers, register indexes into the host
-// register table (`token::REGISTERS`), SHA-256 blob references, and bounded raw
-// memory bytes (rendered as hex only, like `lyse mem`). There is no field that
-// carries target-derived free text. Target stdout/stderr bytes stay in the
-// content-addressed workspace blob store and travel only as [`TraceBlobRef`].
-
-/// Maximum number of address breakpoints in one [`TraceScript`].
 pub const MAX_TRACE_BREAKPOINTS: usize = 64;
-/// Maximum number of recorded stops in one trace.
 pub const MAX_TRACE_STOPS: u32 = 256;
-/// Default number of recorded stops when the agent does not set `--max-stops`.
 pub const DEFAULT_TRACE_MAX_STOPS: u32 = 16;
-/// Maximum wall-clock budget of one trace (10 minutes).
 pub const MAX_TRACE_WALL_MS: u32 = 600_000;
-/// Default wall-clock budget of one trace.
 pub const DEFAULT_TRACE_WALL_MS: u32 = 30_000;
-/// Maximum number of memory probes read at each stop.
 pub const MAX_TRACE_MEM_PROBES: usize = 16;
-/// Maximum length in bytes of one memory probe.
 pub const MAX_TRACE_MEM_PROBE_LEN: u16 = 256;
-/// Maximum number of stops that carry a register snapshot.
 pub const MAX_TRACE_REG_SNAPSHOTS: u32 = 256;
-/// Default number of stops that carry a register snapshot.
 pub const DEFAULT_TRACE_REG_SNAPSHOTS: u32 = 8;
-/// Maximum number of registers recorded per stop.
 pub const MAX_TRACE_REGS_PER_STOP: usize = 64;
-/// Maximum number of stack frame PCs recorded per stop.
 pub const MAX_TRACE_FRAMES_PER_STOP: usize = 32;
-/// Maximum number of output blob references (one per [`TraceOutputStream`]).
 pub const MAX_TRACE_OUTPUT_BLOBS: usize = 3;
-/// The only zone that may produce a [`TraceSummary`] (INV-3-1).
 pub const ZONE3_EVIDENCE_ZONE: u8 = 3;
-/// The highest tier any Zone 3 evidence can support (INV-3-1). The type
-/// [`SubmittableClaimTier`] has no `Verified` or `Human` variant at all.
 pub const ZONE3_MAX_TIER: SubmittableClaimTier = SubmittableClaimTier::Evidenced;
 
-/// Zone 3 detonation backend selected for a trace (§5.4, §5.7).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TraceBackendKind {
-    /// Let `lysed` pick: Firecracker, then a cold Linux VM for ELF; Lume for Mach-O.
     Auto = 1,
-    /// Firecracker `v1.18.0` with snapshot load/revert (Linux hosts, ELF targets).
     Firecracker = 2,
-    /// Lume `0.20.0` with telemetry off and a user-provisioned macOS image (Mach-O targets).
     Lume = 3,
-    /// Cold `libkrun` or Apple `container` VM (ELF targets on macOS or Linux hosts).
     ColdLinux = 4,
-    /// Virtualized iPhone (IPA targets).
     Vphone = 5,
-    /// User-provisioned physical iOS device (IPA targets).
     IosDevice = 6,
-    /// Android emulator (APK targets).
     AndroidEmulator = 7,
-    /// User-provisioned physical Android device (APK targets).
     AndroidDevice = 8,
 }
 
@@ -3657,7 +3391,6 @@ impl TraceBackendKind {
         }
     }
 
-    /// `true` for every backend that can actually run a trace (not `Auto`).
     pub const fn is_concrete(self) -> bool {
         !matches!(self, Self::Auto)
     }
@@ -3687,32 +3420,24 @@ impl core::str::FromStr for TraceBackendKind {
     }
 }
 
-/// One address breakpoint, in workspace (unslid) virtual addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TraceBreakpoint {
     pub va: u64,
 }
 
-/// One memory probe read at every recorded stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TraceMemProbe {
     pub va: u64,
-    /// `1..=MAX_TRACE_MEM_PROBE_LEN`.
     pub len: u16,
 }
 
-/// Closed, bounded trace script (NG-5: runs to completion, no single-stepping by the agent).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceScript {
-    /// Record a stop at the program entry before any breakpoint.
     pub stop_on_entry: bool,
     pub breakpoints: Vec<TraceBreakpoint>,
-    /// `1..=MAX_TRACE_STOPS`. The trace ends with [`TraceEndReason::MaxStops`] when reached.
     pub max_stops: u32,
-    /// `1..=MAX_TRACE_WALL_MS`. The trace ends with [`TraceEndReason::WallTimeout`] when exceeded.
     pub max_wall_ms: u32,
     pub mem_probes: Vec<TraceMemProbe>,
-    /// `0..=MAX_TRACE_REG_SNAPSHOTS`. Stops after this count carry no registers.
     pub max_reg_snapshots: u32,
 }
 
@@ -3730,7 +3455,6 @@ impl Default for TraceScript {
 }
 
 impl TraceScript {
-    /// Enforce every cap of the closed schema. Duplicate breakpoints are rejected.
     pub fn validate(&self) -> Result<(), WireError> {
         if self.breakpoints.len() > MAX_TRACE_BREAKPOINTS
             || self.mem_probes.len() > MAX_TRACE_MEM_PROBES
@@ -3760,14 +3484,12 @@ impl TraceScript {
             }
         }
         if !self.stop_on_entry && self.breakpoints.is_empty() {
-            // A script that can never stop records nothing; reject it as a usage error.
             return Err(WireError::InvalidField);
         }
         Ok(())
     }
 }
 
-/// Closed stop reason mapped from the `lldb-dap` `stopped` event.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TraceStopReason {
@@ -3820,42 +3542,34 @@ impl fmt::Display for TraceStopReason {
     }
 }
 
-/// One register value. `reg` indexes the host register table `token::REGISTERS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TraceRegister {
     pub reg: u16,
     pub value: u64,
 }
 
-/// Bytes read by one [`TraceMemProbe`] at one stop. Rendered as hex only (R-5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceMemRead {
     pub va: u64,
     pub bytes: Vec<u8>,
 }
 
-/// One recorded stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceStopEvent {
     pub reason: TraceStopReason,
     pub thread_id: u64,
-    /// Runtime program counter reported by the adapter.
     pub pc: u64,
-    /// `pc` translated back to the workspace VA space, when the main image slide is known.
     pub va: Option<u64>,
     pub regs: Vec<TraceRegister>,
-    /// Runtime PCs of the innermost stack frames, innermost first.
     pub frames: Vec<u64>,
     pub mem: Vec<TraceMemRead>,
 }
 
-/// Program output channel captured into a blob.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TraceOutputStream {
     Stdout = 1,
     Stderr = 2,
-    /// Debugger console output. It can echo target-derived names, so it is a blob too.
     Console = 3,
 }
 
@@ -3890,21 +3604,15 @@ impl fmt::Display for TraceOutputStream {
     }
 }
 
-/// Reference to target output stored as `ws/<slice>/blob/<sha256>` (§5.7, §6.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TraceBlobRef {
     pub stream: TraceOutputStream,
-    /// SHA-256 of the stored blob bytes.
     pub sha256: Sha256,
-    /// Total bytes the target wrote on this stream.
     pub len: u64,
-    /// `true` when the stored blob holds only the first bytes (capture cap reached).
     pub truncated: bool,
 }
 
 impl TraceBlobRef {
-    /// Canonical handle `str@fo:0x0#<hash12>` naming this blob (§6.3). The handle hash is
-    /// the first 12 hex digits of the SHA-256 of the stored bytes.
     pub fn handle(&self) -> Handle {
         Handle {
             kind: HandleKind::Str,
@@ -3914,7 +3622,6 @@ impl TraceBlobRef {
     }
 }
 
-/// How a trace ended.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TraceEndReason {
@@ -3958,24 +3665,19 @@ impl fmt::Display for TraceEndReason {
     }
 }
 
-/// Bounded result of one Zone 3 trace (INV-3-1, INV-RED-1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceSummary {
-    /// Concrete backend that ran the trace (never `Auto`).
     pub backend: TraceBackendKind,
     pub end: TraceEndReason,
     pub exit_code: Option<i32>,
     pub wall_ms: u32,
     pub stops: Vec<TraceStopEvent>,
     pub outputs: Vec<TraceBlobRef>,
-    /// Always [`ZONE3_MAX_TIER`]. The type cannot hold `Verified` (INV-3-1).
     pub max_tier: SubmittableClaimTier,
-    /// Always [`ZONE3_EVIDENCE_ZONE`].
     pub evidence_zone: u8,
 }
 
 impl TraceSummary {
-    /// Empty summary with the INV-3-1 constants filled in.
     pub fn new(backend: TraceBackendKind, end: TraceEndReason) -> Self {
         Self {
             backend,
@@ -3989,7 +3691,6 @@ impl TraceSummary {
         }
     }
 
-    /// Enforce INV-3-1 and every cap of the closed schema.
     pub fn validate(&self) -> Result<(), WireError> {
         if self.max_tier != ZONE3_MAX_TIER || self.evidence_zone != ZONE3_EVIDENCE_ZONE {
             return Err(WireError::InvalidField);
@@ -4029,29 +3730,20 @@ impl TraceSummary {
     }
 }
 
-/// `DaemonRequest::RunTrace` payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Zone3TraceRequest {
     pub slice_sha256: SliceSha256,
     pub backend: TraceBackendKind,
     pub script: TraceScript,
-    /// The trace always runs to completion within `script.max_wall_ms`. `wait = false`
-    /// is accepted for CLI symmetry; the reply is still the bounded summary.
     pub wait: bool,
 }
 
-/// Successful reply to `DaemonRequest::RunTrace`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Zone3TraceResponse {
     pub slice_sha256: SliceSha256,
     pub summary: TraceSummary,
 }
 
-/// Reply frame to `DaemonRequest::RunTrace`.
-///
-/// Its tags are a compatible extension of [`DaemonResponse`]: `Unsupported` (3) and
-/// `Error` (4) encode byte-identically, and `TraceCompleted` uses the new tag 5. Tags 1
-/// and 2 (`JobAccepted`, `JobStatus`) are rejected because a trace reply never carries them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunTraceResponse {
     Unsupported { reasons: Vec<DegradedReason> },
@@ -4060,7 +3752,6 @@ pub enum RunTraceResponse {
 }
 
 impl From<DaemonResponse> for RunTraceResponse {
-    /// Map a generic daemon reply onto the trace reply. Job replies become `E_INTERNAL`.
     fn from(resp: DaemonResponse) -> Self {
         match resp {
             DaemonResponse::Unsupported { reasons } => Self::Unsupported { reasons },
@@ -4098,14 +3789,6 @@ fn get_count(dec: &mut Decoder<'_>, cap: usize) -> Result<usize, WireError> {
     }
     Ok(n)
 }
-
-// ---------------------------------------------------------------------------
-// V10 Wave 2 semantic trailer of `T0T1Facts`: `fn_imm`, `fn_algo`, `fn_profile`,
-// `fn_bounds`, each a `u32` count followed by fixed-size records.
-//
-// The trailer is present iff at least one list is non-empty. A trailer whose four
-// counts are all zero is rejected, so every `T0T1Facts` has exactly one encoding.
-// ---------------------------------------------------------------------------
 
 fn put_fn_semantics(enc: &mut Encoder, facts: &T0T1Facts) -> Result<(), WireError> {
     if facts.fn_imms.len() > MAX_FN_IMMS
@@ -4249,17 +3932,11 @@ fn get_fn_semantics(dec: &mut Decoder<'_>, facts: &mut T0T1Facts) -> Result<(), 
         });
     }
 
-    // Non-canonical: an all-empty trailer must be omitted, not sent as four zeros.
     if facts.semantics_empty() {
         return Err(WireError::InvalidField);
     }
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Redacted `str` / `imp` / `sym` record lists, shared by `T0T1Facts` and
-// `HandleFacts` so both carry byte-identical record encodings.
-// ---------------------------------------------------------------------------
 
 fn put_str_records(enc: &mut Encoder, strs: &[StrRecord]) -> Result<(), WireError> {
     if strs.len() > MAX_STRS {
@@ -4364,8 +4041,6 @@ fn get_sym_records(dec: &mut Decoder<'_>) -> Result<Vec<SymRecord>, WireError> {
     Ok(syms)
 }
 
-/// Wire layout: `slice_sha256[32]`, `u32` count + `u64` VAs, then the `str`, `imp`, and
-/// `sym` record lists exactly as encoded inside `WorkerResponse::T0T1Result`.
 impl WireCodec for HandleFacts {
     fn encode_body(&self, enc: &mut Encoder) -> Result<(), WireError> {
         if self.fn_vas.len() > MAX_FNS {
@@ -4536,7 +4211,6 @@ fn get_trace_summary(dec: &mut Decoder<'_>) -> Result<TraceSummary, WireError> {
             truncated: dec.bool()?,
         });
     }
-    // INV-3-1: anything other than `Evidenced` (including `Guess`) is rejected on the wire.
     let max_tier = SubmittableClaimTier::from_u8(dec.u8()?).ok_or(WireError::InvalidEnum)?;
     let evidence_zone = dec.u8()?;
     let summary = TraceSummary {
@@ -4629,22 +4303,14 @@ impl WireCodec for RunTraceResponse {
     }
 }
 
-// ===========================================================================
-// Wave 2 `fn_content_hash` claim transfer (§4.3, §9.4, INV-RED-1)
-// ===========================================================================
-
-/// Maximum function entries carried in one side of a [`TransferClaimsRequest`].
 pub const MAX_TRANSFER_FNS: usize = MAX_FNS;
 
-/// Authoritative `(fn_id, fn_content_hash)` entry read by `lysed` from `facts.db` (§4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransferFnEntry {
     pub fn_id: FnId,
     pub fn_content_hash: FnContentHash,
 }
 
-/// Request sent by `lysed` to `lyse-trustd` to transfer claims between slices by unique
-/// `LyseFnHashV1` `fn_content_hash` (§4.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferClaimsRequest {
     pub src_slice_sha256: SliceSha256,
@@ -4655,7 +4321,6 @@ pub struct TransferClaimsRequest {
 }
 
 impl TransferClaimsRequest {
-    /// Enforce closed size caps on both function tables.
     pub fn validate(&self) -> Result<(), WireError> {
         if self.src_fns.len() > MAX_TRANSFER_FNS || self.dst_fns.len() > MAX_TRANSFER_FNS {
             return Err(WireError::SizeLimitExceeded);
@@ -4664,9 +4329,6 @@ impl TransferClaimsRequest {
     }
 }
 
-/// Closed summary returned by `lyse-trustd` and `lysed` for a claim transfer (§4.3).
-///
-/// Zero free text is transmitted; every field is a hash, counter, sequence number, or flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransferClaimsResponse {
     pub src_slice_sha256: SliceSha256,
@@ -4684,11 +4346,6 @@ pub struct TransferClaimsResponse {
     pub skipped_invalid_hash: u32,
 }
 
-/// Reply frame to `DaemonRequest::TransferClaims`.
-///
-/// Shares tags `3` (`Unsupported`) and `4` (`Error`) byte-identically with [`DaemonResponse`],
-/// and uses tag `6` for `TransferCompleted` (non-overlapping with `DaemonResponse` `1..=4` and
-/// `RunTraceResponse` `5`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferClaimsDaemonResponse {
     Unsupported { reasons: Vec<DegradedReason> },
@@ -4863,7 +4520,6 @@ mod tests {
         let decoded = T::decode_frame(&bytes, MAX_FRAME_LEN).unwrap();
         assert_eq!(&decoded, msg);
 
-        // Truncated frame must fail
         for cut in [0, 3, 4, bytes.len() - 1] {
             if cut < bytes.len() {
                 assert!(
@@ -4873,7 +4529,6 @@ mod tests {
             }
         }
 
-        // Trailing byte must fail
         let mut extra = bytes.clone();
         extra.push(0xaa);
         assert_eq!(
@@ -5014,9 +4669,7 @@ mod tests {
         });
         roundtrip(&TrustRequest::GetCheckpoint);
 
-        // INV-AUTH-1 wire forgery test: mutate the encoded tier byte from 2 (Evidenced) to 3 (Verified) or 4 (Human).
         let mut forged = submit.encode_frame().unwrap();
-        // Layout at end of SubmitClaim: [tier: 1][mech_some: 1][passed: 1][reason: 2][items: 4][propose: 1] -> tier is at len - 10
         let tier_offset = forged.len() - 10;
         assert_eq!(forged[tier_offset], SubmittableClaimTier::Evidenced.as_u8());
         forged[tier_offset] = ClaimTier::Verified.as_u8();
@@ -5350,36 +5003,31 @@ mod tests {
             roundtrip(r);
         }
 
-        // Unknown top-level tag rejected
         let bad_tag = [1u8, 0, 0, 0, 0xfe];
         assert_eq!(
             WorkerResponse::decode_frame(&bad_tag, MAX_FRAME_LEN).unwrap_err(),
             WireError::UnknownTag(0xfe)
         );
 
-        // Out-of-bounds SafeToken index rejected on decode (INV-RED-3)
         let mut bad_tok = Vec::new();
-        // frame len = 1 (tag=3) + 8 (entry_va) + 1 (engine=2) + 4 (len=1) + 1 (SafeToken=16) + 2 (idx=0xffff) = 17
         bad_tok.extend_from_slice(&17u32.to_le_bytes());
-        bad_tok.push(3); // DecompileResult
+        bad_tok.push(3);
         bad_tok.extend_from_slice(&0x401000u64.to_le_bytes());
         bad_tok.push(RenderEngine::Kuna.as_u8());
         bad_tok.extend_from_slice(&1u32.to_le_bytes());
-        bad_tok.push(16); // SafeToken
+        bad_tok.push(16);
         bad_tok.extend_from_slice(&u16::MAX.to_le_bytes());
         assert_eq!(
             WorkerResponse::decode_frame(&bad_tok, MAX_FRAME_LEN).unwrap_err(),
             WireError::InvalidToken
         );
 
-        // Oversized frame header rejected before allocation
         let oversized = [0xffu8, 0xff, 0xff, 0x7f, 1];
         assert_eq!(
             DaemonRequest::decode_frame(&oversized, 1024).unwrap_err(),
             WireError::SizeLimitExceeded
         );
 
-        // Stream write_frame / read_frame roundtrip over a real UnixStream::pair
         let (mut tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
         let req = DaemonRequest::Check {
             claim_id: 7,
@@ -5391,7 +5039,6 @@ mod tests {
         let got: DaemonRequest = read_frame(&mut rx, 4096).unwrap();
         assert_eq!(got, req);
 
-        // Invalid claim grammar injected directly on the wire is rejected (INV-CLM-1 + INV-RED-1)
         let mut forged_claim = DaemonRequest::Claim {
             fn_id,
             slice_sha256: ws,
@@ -5402,7 +5049,6 @@ mod tests {
         }
         .encode_frame()
         .unwrap();
-        // Mutate the 'v' of "valid_name" into ';' (illegal in identifier)
         let pos = forged_claim
             .windows(b"valid_name".len())
             .position(|w| w == b"valid_name")
@@ -5500,7 +5146,6 @@ mod zone3_trace_tests {
             wait: true,
         });
         let bytes = roundtrip(&req);
-        // New tag 8 does not collide with any Wave 1 DaemonRequest tag (1..=7).
         assert_eq!(bytes[4], 8);
 
         let resp = RunTraceResponse::TraceCompleted(Zone3TraceResponse {
@@ -5543,7 +5188,6 @@ mod zone3_trace_tests {
             );
             assert_eq!(RunTraceResponse::from(generic), trace);
         }
-        // Job replies never decode as a trace reply.
         let jid = JobId::from_parts(1_765_000_000_000, [1; 10]).unwrap();
         let job = DaemonResponse::JobAccepted {
             job_id: jid,
@@ -5555,7 +5199,6 @@ mod zone3_trace_tests {
             RunTraceResponse::decode_frame(&job, MAX_FRAME_LEN).unwrap_err(),
             WireError::UnknownTag(1)
         );
-        // The trace reply tag is unknown to Wave 1 decoders of DaemonResponse.
         let done = RunTraceResponse::TraceCompleted(Zone3TraceResponse {
             slice_sha256: SliceSha256::digest(b"s"),
             summary: summary(),
@@ -5571,7 +5214,6 @@ mod zone3_trace_tests {
     #[test]
     fn inv_3_1_summary_never_carries_verified_or_other_zone() {
         let good = summary();
-        // max_tier is the second-to-last byte, evidence_zone the last byte.
         for (tier_byte, zone_byte) in [
             (ClaimTier::Verified.as_u8(), 3u8),
             (ClaimTier::Human.as_u8(), 3),
@@ -5636,7 +5278,6 @@ mod zone3_trace_tests {
             "a script that can never stop is rejected"
         );
 
-        // A hostile frame with a breakpoint count above the cap is rejected before allocation.
         let req = Zone3TraceRequest {
             slice_sha256: SliceSha256::digest(b"x"),
             backend: TraceBackendKind::Lume,
@@ -5644,7 +5285,6 @@ mod zone3_trace_tests {
             wait: false,
         };
         let frame = reencode_body(&req, |b| {
-            // slice(32) + backend(1) + stop_on_entry(1) => breakpoint count at offset 34.
             b[34..38].copy_from_slice(&u32::MAX.to_le_bytes());
         });
         assert_eq!(
@@ -5726,7 +5366,6 @@ mod zone3_trace_tests {
             }
         }
 
-        // Unknown backend byte 9 is rejected. Request body: tag(1) + slice(32) + backend.
         let req = DaemonRequest::RunTrace(Zone3TraceRequest {
             slice_sha256: ws,
             backend: TraceBackendKind::AndroidDevice,
@@ -5773,7 +5412,6 @@ mod transfer_wire_tests {
             hash: Sha256::digest(b"fn-body-1"),
         };
 
-        // DaemonRequest::TransferClaims uses non-breaking tag 9.
         let daemon_req = DaemonRequest::TransferClaims {
             src_slice_sha256: src,
             dst_slice_sha256: dst,
@@ -5782,7 +5420,6 @@ mod transfer_wire_tests {
         let dbytes = roundtrip(&daemon_req);
         assert_eq!(dbytes[4], 9);
 
-        // TrustRequest::TransferClaims uses non-breaking tag 5.
         let trust_req = TrustRequest::TransferClaims(Box::new(TransferClaimsRequest {
             src_slice_sha256: src,
             dst_slice_sha256: dst,
@@ -5826,12 +5463,10 @@ mod transfer_wire_tests {
             skipped_invalid_hash: 0,
         };
 
-        // TrustResponse::TransferCompleted uses non-breaking tag 6.
         let trust_resp = TrustResponse::TransferCompleted(summary);
         let trbytes = roundtrip(&trust_resp);
         assert_eq!(trbytes[4], 6);
 
-        // TransferClaimsDaemonResponse uses tag 6 and shares tags 3/4 with DaemonResponse.
         let daemon_resp = TransferClaimsDaemonResponse::TransferCompleted(summary);
         let drbytes = roundtrip(&daemon_resp);
         assert_eq!(drbytes[4], 6);
@@ -5889,15 +5524,12 @@ mod mobile_container_tests {
         bytes
     }
 
-    /// Build a frame from a raw body, bypassing encoder-side validation.
     fn frame(body: &[u8]) -> Vec<u8> {
         let mut f = (body.len() as u32).to_le_bytes().to_vec();
         f.extend_from_slice(body);
         f
     }
 
-    /// Encode with `patch` applied to the in-memory value only after a valid encode,
-    /// so the decoder sees bytes the encoder would refuse to produce.
     fn forged_facts_frame(
         facts: &MobileContainerFacts,
         patch: impl FnOnce(&mut Vec<u8>),
@@ -5985,7 +5617,6 @@ mod mobile_container_tests {
         }
     }
 
-    /// Body offset of the `fact_handles` count: tag(1) + kind(1) + 9*u32 + bool(1) + 5*u32.
     const FACT_HANDLES_COUNT_OFF: usize = 1 + 1 + 9 * 4 + 1 + 5 * 4;
 
     #[test]
@@ -6071,7 +5702,6 @@ mod mobile_container_tests {
             };
             assert_eq!(req.encode_frame().unwrap_err(), WireError::InvalidField);
 
-            // body: tag(1) + kind(1) + entry_index(4) + offset(8) + max_len(4)
             let mut body = vec![9u8, ContainerKind::Apk.as_u8()];
             body.extend_from_slice(&0u32.to_le_bytes());
             body.extend_from_slice(&0u64.to_le_bytes());
@@ -6107,7 +5737,6 @@ mod mobile_container_tests {
                 facts.clone(),
             )));
             assert_eq!(bytes[4], 8);
-            // The package hash is the trailing field: presence tag plus 32 raw bytes.
             match facts.package_name_sha256 {
                 Some(h) => {
                     assert_eq!(bytes[bytes.len() - 33], 1);
@@ -6115,7 +5744,6 @@ mod mobile_container_tests {
                 }
                 None => assert_eq!(bytes[bytes.len() - 1], 0),
             }
-            // Each slice carries its basename hash as 32 raw bytes, never the name.
             for s in &facts.embedded_slices {
                 let h = s.basename_sha256.as_bytes();
                 assert!(bytes.windows(32).any(|w| w == h));
@@ -6221,18 +5849,15 @@ mod mobile_container_tests {
     fn mobile_container_result_rejects_forged_bytes_on_decode() {
         let base = apk_facts();
 
-        // Unknown container kind.
         let f = forged_facts_frame(&base, |b| b[1] = 3);
         assert_eq!(
             WorkerResponse::decode_frame(&f, MAX_FRAME_LEN).unwrap_err(),
             WireError::InvalidEnum
         );
 
-        // Non-canonical bool for info_plist_present.
         let f = forged_facts_frame(&base, |b| b[1 + 1 + 9 * 4] = 2);
         assert!(WorkerResponse::decode_frame(&f, MAX_FRAME_LEN).is_err());
 
-        // fact_handles count above the cap is rejected before reading handles.
         let f = forged_facts_frame(&base, |b| {
             let off = FACT_HANDLES_COUNT_OFF;
             assert_eq!(&b[off..off + 4], &2u32.to_le_bytes());
@@ -6243,7 +5868,6 @@ mod mobile_container_tests {
             WireError::SizeLimitExceeded
         );
 
-        // embedded_slices count above the cap. Locate it right after the encoded handles.
         let mut no_handles = base.clone();
         no_handles.fact_handles.clear();
         let slices_off = FACT_HANDLES_COUNT_OFF + 4;
@@ -6257,13 +5881,10 @@ mod mobile_container_tests {
             WireError::SizeLimitExceeded
         );
 
-        // First embedded slice: entry_index(4) + handle(kind 1 + loc tag 1 + u64 8 + hash 6)
-        // then format(1), size(8), sha256(32), is_primary(1), basename_sha256(32).
         let first = slices_off + 4;
         let format_off = first + 4 + 16;
         let primary_off = format_off + 1 + 8 + 32;
 
-        // Unknown target format byte (first code past `TargetFormatIsa::ElfMips`).
         let f = forged_facts_frame(&no_handles, |b| {
             assert_eq!(b[format_off], TargetFormatIsa::ElfAarch64.as_u8());
             b[format_off] = 16;
@@ -6273,7 +5894,6 @@ mod mobile_container_tests {
             WireError::InvalidEnum
         );
 
-        // Container format inside a container.
         let f = forged_facts_frame(&no_handles, |b| {
             b[format_off] = TargetFormatIsa::IosIpa.as_u8();
         });
@@ -6282,7 +5902,6 @@ mod mobile_container_tests {
             WireError::InvalidField
         );
 
-        // Name handle forged as a symbol handle.
         let f = forged_facts_frame(&no_handles, |b| {
             assert_eq!(b[first + 4], HandleKind::Str.as_u8());
             b[first + 4] = HandleKind::Sym.as_u8();
@@ -6292,7 +5911,6 @@ mod mobile_container_tests {
             WireError::InvalidField
         );
 
-        // Second primary slice (slice 0 is already primary; flip slice 1).
         let stride = 4 + 16 + 1 + 8 + 32 + 1 + 32;
         let f = forged_facts_frame(&no_handles, |b| {
             assert_eq!(b[primary_off], 1);
@@ -6304,7 +5922,6 @@ mod mobile_container_tests {
             WireError::InvalidField
         );
 
-        // entry_index out of range.
         let f = forged_facts_frame(&no_handles, |b| {
             b[first..first + 4].copy_from_slice(&base.entry_count.to_le_bytes());
         });
@@ -6313,7 +5930,6 @@ mod mobile_container_tests {
             WireError::InvalidField
         );
 
-        // package_name_sha256 presence tag outside 0..=1 (present case: tag precedes 32 bytes).
         let f = forged_facts_frame(&base, |b| {
             let off = b.len() - 33;
             assert_eq!(b[off], 1);
@@ -6335,7 +5951,6 @@ mod mobile_container_tests {
             WireError::InvalidEnum
         );
 
-        // Tag claims a hash but the 32 bytes are missing.
         let f = forged_facts_frame(&no_pkg, |b| {
             let last = b.len() - 1;
             b[last] = 1;
@@ -6362,7 +5977,6 @@ mod mobile_container_tests {
         };
         assert_eq!(stall.encode_frame().unwrap_err(), WireError::InvalidField);
 
-        // Decoder rejects an oversized length prefix without reading the payload.
         let mut body = vec![9u8];
         body.extend_from_slice(&(MAX_SLICE_CHUNK_BYTES as u32 + 1).to_le_bytes());
         assert_eq!(
@@ -6370,7 +5984,6 @@ mod mobile_container_tests {
             WireError::SizeLimitExceeded
         );
 
-        // Decoder rejects an empty chunk that does not mark eof.
         let mut body = vec![9u8];
         body.extend_from_slice(&0u32.to_le_bytes());
         body.push(0);
@@ -6379,7 +5992,6 @@ mod mobile_container_tests {
             WireError::InvalidField
         );
 
-        // Unknown response tag.
         assert_eq!(
             WorkerResponse::decode_frame(&frame(&[13]), MAX_FRAME_LEN).unwrap_err(),
             WireError::UnknownTag(13)
@@ -6389,8 +6001,6 @@ mod mobile_container_tests {
 
 #[cfg(test)]
 mod wave1_symbols_and_batch_tests {
-    //! Wave 1 W1-B: symbol records, import stub/name locations, blocking `WaitJob`,
-    //! and batched T2 decompilation.
 
     use super::*;
     use crate::token::{lookup_mnemonic, lookup_safe_token};
@@ -6425,7 +6035,6 @@ mod wave1_symbols_and_batch_tests {
         enc.into_bytes()
     }
 
-    /// Byte index of `h.kind` inside an encoded body that contains `h` exactly once.
     fn handle_kind_pos(body: &[u8], h: Handle) -> usize {
         let loc_len = match h.loc {
             HandleLoc::Va(_) | HandleLoc::FileOff(_) | HandleLoc::RoData(_) => 8,
@@ -6511,8 +6120,6 @@ mod wave1_symbols_and_batch_tests {
         WorkerResponse::T0T1Result(Box::new(f))
     }
 
-    // ---------------------------------------------------------------- FnRecord
-
     #[test]
     fn fn_record_symbol_fields_roundtrip_in_every_combination() {
         let last = safe_tokens_len() - 1;
@@ -6542,7 +6149,6 @@ mod wave1_symbols_and_batch_tests {
             WireError::InvalidToken
         );
 
-        // Decoder: forge the handle kind to `Str`.
         let h = sym(b"forged", 0x20);
         let mut f = empty_facts();
         f.fns = vec![fn_rec(Some(h), None)];
@@ -6554,9 +6160,6 @@ mod wave1_symbols_and_batch_tests {
             WireError::InvalidField
         );
 
-        // Decoder: forge `sym_safe_token` past the table. With no other records after
-        // `fns`, the body ends with: flag(1) idx(2) | fn flags (u32) | calls..syms,asm
-        // counts (6 x u32).
         let mut f = empty_facts();
         f.fns = vec![fn_rec(None, Some(0))];
         let mut body = body_of(&facts_msg(f));
@@ -6568,7 +6171,6 @@ mod wave1_symbols_and_batch_tests {
             WireError::InvalidToken
         );
 
-        // Decoder: an option flag other than 0/1 is rejected.
         let mut f = empty_facts();
         f.fns = vec![fn_rec(None, None)];
         let mut body = body_of(&facts_msg(f));
@@ -6580,8 +6182,6 @@ mod wave1_symbols_and_batch_tests {
             WireError::InvalidEnum
         );
     }
-
-    // --------------------------------------------------------------- ImpRecord
 
     #[test]
     fn imp_record_stub_and_location_fields_roundtrip() {
@@ -6619,8 +6219,6 @@ mod wave1_symbols_and_batch_tests {
         );
     }
 
-    // --------------------------------------------------------------- SymRecord
-
     #[test]
     fn sym_records_roundtrip_in_every_combination() {
         let mut f = empty_facts();
@@ -6641,7 +6239,6 @@ mod wave1_symbols_and_batch_tests {
 
     #[test]
     fn sym_records_reject_bad_kind_bad_token_and_oversize() {
-        // Encoder: non-Sym handle, out-of-table token, too many records.
         let str_h = Handle::from_raw_bytes(HandleKind::Str, HandleLoc::Va(0x10), b"x");
         let mut f = empty_facts();
         f.syms = vec![sym_rec(str_h, None, None)];
@@ -6662,7 +6259,6 @@ mod wave1_symbols_and_batch_tests {
             WireError::SizeLimitExceeded
         );
 
-        // Decoder: forged handle kind.
         let h = sym(b"sym", 0x80);
         let mut f = empty_facts();
         f.syms = vec![sym_rec(h, Some(0x401000), None)];
@@ -6674,7 +6270,6 @@ mod wave1_symbols_and_batch_tests {
             WireError::InvalidField
         );
 
-        // Decoder: forged token index. Body ends with: flag(1) idx(2) | asm count(4).
         let mut f = empty_facts();
         f.syms = vec![sym_rec(sym(b"sym", 0x80), None, Some(0))];
         let mut body = body_of(&facts_msg(f));
@@ -6686,7 +6281,6 @@ mod wave1_symbols_and_batch_tests {
             WireError::InvalidToken
         );
 
-        // Decoder: forged record count is rejected before any allocation.
         let mut body = body_of(&facts_msg(empty_facts()));
         let count_pos = body.len() - 8;
         body[count_pos..count_pos + 4]
@@ -6696,8 +6290,6 @@ mod wave1_symbols_and_batch_tests {
             WireError::SizeLimitExceeded
         );
     }
-
-    // ------------------------------------------------------------ DaemonRequest
 
     #[test]
     fn wait_job_roundtrips_and_has_a_fixed_layout() {
@@ -6737,7 +6329,6 @@ mod wave1_symbols_and_batch_tests {
             assert_eq!(bytes[45], u8::from(wait));
             assert_eq!(&bytes[46..], &timeout_secs.to_le_bytes());
 
-            // A non-canonical bool byte is rejected.
             let mut forged = bytes.clone();
             forged[45] = 2;
             assert_eq!(
@@ -6796,7 +6387,6 @@ mod wave1_symbols_and_batch_tests {
         assert_eq!(deep[4], 11);
         assert_ne!(miss, deep);
 
-        // Body of tag 12 decoded as tag 11 is short, and vice versa leaves trailing bytes.
         let mut pre_as_deep = DaemonRequest::Preanalyze {
             slice_sha256: ws,
             wait: false,
@@ -6820,8 +6410,6 @@ mod wave1_symbols_and_batch_tests {
             );
         }
     }
-
-    // ------------------------------------------------- V3 TargetFormatIsa rows
 
     #[test]
     fn every_target_format_isa_roundtrips_in_worker_responses() {
@@ -6863,8 +6451,6 @@ mod wave1_symbols_and_batch_tests {
             );
         }
     }
-
-    // ------------------------------------------------------- DecompileT2Batch
 
     #[test]
     fn decompile_t2_batch_roundtrips_from_one_to_cap() {
@@ -6916,8 +6502,6 @@ mod wave1_symbols_and_batch_tests {
         );
         assert_eq!(forged(&[], u32::MAX), WireError::SizeLimitExceeded);
     }
-
-    // ---------------------------------------------------- DecompileBatchResult
 
     fn all_diags() -> Vec<DiagCode> {
         (0..=u16::MAX).filter_map(DiagCode::from_u16).collect()
@@ -7029,7 +6613,6 @@ mod wave1_symbols_and_batch_tests {
 
     #[test]
     fn decompile_batch_result_rejects_forged_bytes_on_decode() {
-        // Layout: tag(1) engine(1) count(4) { va(8) ntok(4) tokens.. ndiag(4) diags(2 each) }
         let forged = |engine: u8, count: u32, entries: &[(u64, u32, &[u16])]| {
             let mut body = vec![10u8, engine];
             body.extend_from_slice(&count.to_le_bytes());
@@ -7079,7 +6662,6 @@ mod wave1_symbols_and_batch_tests {
         );
     }
 
-    /// First index past the end of `SAFE_TOKENS` (always invalid).
     fn safe_tokens_len() -> u16 {
         u16::try_from(crate::token::SAFE_TOKENS.len()).unwrap()
     }
@@ -7087,7 +6669,6 @@ mod wave1_symbols_and_batch_tests {
 
 #[cfg(test)]
 mod v2_1a_fn_flags_and_handle_facts_tests {
-    //! Wave 1 V2-1A: `FnRecord.flags` landmark bitmask and the compact `HandleFacts` wire.
 
     use super::*;
     use crate::token::{lookup_mnemonic, lookup_safe_token};
@@ -7240,7 +6821,6 @@ mod v2_1a_fn_flags_and_handle_facts_tests {
         assert_eq!(format_fn_flags(FN_FLAG_CRYPTO_CONST), "crypto-const");
         assert_eq!(format_fn_flags(FN_FLAG_BITMIX), "bitmix");
         assert_eq!(format_fn_flags(FN_FLAG_RODATA_REF), "rodata");
-        // Ascending bit order regardless of how the mask was built.
         assert_eq!(
             format_fn_flags(FN_FLAG_RODATA_REF | FN_FLAG_LOOP),
             "loop,rodata"
@@ -7249,7 +6829,6 @@ mod v2_1a_fn_flags_and_handle_facts_tests {
             fn_flags_labels(FN_FLAG_BITMIX | FN_FLAG_SWITCH),
             vec!["switch", "bitmix"]
         );
-        // Unknown bits never produce output.
         assert_eq!(format_fn_flags(1 << 31), "-");
         assert_eq!(format_fn_flags((1 << 6) | FN_FLAG_LOOP), "loop");
     }
@@ -7280,9 +6859,7 @@ mod v2_1a_fn_flags_and_handle_facts_tests {
         facts.imps.clear();
         facts.syms.clear();
         let body = body_of(&WorkerResponse::T0T1Result(Box::new(facts)));
-        // tag, format, segs=0, fns=1, then the fn record.
         let fn_start = 1 + 1 + 4 + 4;
-        // entry_va, size, is_lib, lib_safe_token=None, alg+hash, block_count, sym=None, sym_safe_token=None.
         let flags_at = fn_start + 8 + 8 + 1 + 1 + 33 + 4 + 1 + 1;
         assert_eq!(
             body[flags_at..flags_at + 4],
@@ -7340,7 +6917,6 @@ mod v2_1a_fn_flags_and_handle_facts_tests {
             syms: vec![],
         };
         let bytes = roundtrip(&empty);
-        // 32-byte slice hash + four zero counts.
         assert_eq!(bytes.len(), 4 + 32 + 4 * 4);
     }
 
@@ -7352,13 +6928,11 @@ mod v2_1a_fn_flags_and_handle_facts_tests {
         let hf_body = body_of(&hf);
         let records = &hf_body[32 + 4 + 8 * hf.fn_vas.len()..];
 
-        // With no asm_streams the T0T1Result body ends with str|imp|sym records + `u32` 0.
         let t_body = body_of(&WorkerResponse::T0T1Result(Box::new(facts.clone())));
         let (head, tail) = t_body.split_at(t_body.len() - 4);
         assert_eq!(tail, [0, 0, 0, 0]);
         assert!(head.ends_with(records));
 
-        // Heavy asm_streams change nothing in the projection.
         let mov = lookup_mnemonic("mov").unwrap();
         facts.asm_streams = (0..64)
             .map(|i| FnTokenStream {
@@ -7394,7 +6968,6 @@ mod v2_1a_fn_flags_and_handle_facts_tests {
             WireError::SizeLimitExceeded
         );
 
-        // Each count field claiming one past its cap is rejected before any allocation.
         let caps = [MAX_FNS, MAX_STRS, MAX_IMPS, MAX_SYMS_PER_SLICE];
         for (field, cap) in caps.into_iter().enumerate() {
             let mut body = body_of(&base);
@@ -7426,8 +6999,6 @@ mod v2_1a_fn_flags_and_handle_facts_tests {
 
 #[cfg(test)]
 mod v10_wave2_semantic_facts_tests {
-    //! V10 Wave 2: closed `fn_imm` / `fn_algo` / `fn_profile` / `fn_bounds` records
-    //! carried in the optional trailer of `T0T1Result`.
 
     use super::*;
 
@@ -7535,13 +7106,10 @@ mod v10_wave2_semantic_facts_tests {
         }
     }
 
-    /// Wire sizes of one record of each list.
     const IMM_LEN: usize = 8 + 8 + 8 + 1;
     const ALGO_LEN: usize = 8 + 1 + 2 + 2;
     const PROFILE_LEN: usize = 8 + 6 * 2;
     const BOUNDS_LEN: usize = 8 + 4 + 4 + 4 + 1 + 1 + 8 + 8 + 1 + 1;
-
-    // ------------------------------------------------------------------ enums
 
     #[test]
     fn closed_enum_labels_are_pinned() {
@@ -7614,8 +7182,6 @@ mod v10_wave2_semantic_facts_tests {
 
     #[test]
     fn closed_enums_are_dense_and_invert() {
-        // `ALL` is in discriminant order, `from_u8` / `from_label` invert `as_u8` /
-        // `as_str`, and the first value past the table is rejected.
         macro_rules! check {
             ($ty:ty) => {{
                 for (i, v) in <$ty>::ALL.into_iter().enumerate() {
@@ -7645,8 +7211,6 @@ mod v10_wave2_semantic_facts_tests {
         assert_eq!(AlgoTag::BitmixLoop.as_u8(), 26);
         assert_eq!(BoundsSinkKind::StackIndexedWrite.as_u8(), 5);
     }
-
-    // -------------------------------------------------------------- roundtrip
 
     #[test]
     fn semantic_records_roundtrip_with_extreme_values() {
@@ -7747,7 +7311,6 @@ mod v10_wave2_semantic_facts_tests {
 
     #[test]
     fn empty_semantics_keep_pre_wave2_bytes_and_one_encoding() {
-        // No trailer: the body still ends with the `asm_streams` count.
         let body = body_of(&msg(empty_facts()));
         assert_eq!(
             body,
@@ -7759,20 +7322,16 @@ mod v10_wave2_semantic_facts_tests {
         );
         roundtrip(&msg(empty_facts()));
 
-        // Four zero counts are a second spelling of "no records": rejected.
         let mut zeros = body.clone();
         zeros.extend_from_slice(&[0u8; 16]);
         assert_eq!(decode_body_err(&zeros), WireError::InvalidField);
 
-        // A partial trailer is a truncated frame.
         for n in 1..16 {
             let mut partial = body.clone();
             partial.extend(std::iter::repeat_n(0u8, n));
             assert_eq!(decode_body_err(&partial), WireError::UnexpectedEof, "{n}");
         }
     }
-
-    // ------------------------------------------------------- encode rejection
 
     #[test]
     fn encoder_rejects_invalid_fields() {
@@ -7833,7 +7392,6 @@ mod v10_wave2_semantic_facts_tests {
                 WireError::SizeLimitExceeded
             );
         }
-        // Exactly at the cap still encodes.
         let at_cap = T0T1Facts {
             fn_algos: vec![algo(AlgoTag::Md5, 1, 1); MAX_FN_ALGOS],
             ..empty_facts()
@@ -7849,15 +7407,12 @@ mod v10_wave2_semantic_facts_tests {
         );
     }
 
-    // ------------------------------------------------------- decode rejection
-
     #[test]
     fn decoder_rejects_forged_imm_width() {
         let body = body_of(&msg(T0T1Facts {
             fn_imms: vec![imm(4)],
             ..empty_facts()
         }));
-        // Trailer: [1][imm][0][0][0]; `width` is the record's last byte.
         let width_pos = body.len() - 3 * 4 - 1;
         assert_eq!(body[width_pos], 4);
         for w in [0u8, 3, 9, u8::MAX] {
@@ -7873,7 +7428,6 @@ mod v10_wave2_semantic_facts_tests {
             fn_algos: vec![algo(AlgoTag::Sha256, 3, 4)],
             ..empty_facts()
         }));
-        // Trailer: [0][1][algo][0][0].
         let rec = body.len() - 2 * 4 - ALGO_LEN;
         assert_eq!(body[rec + 8], AlgoTag::Sha256.as_u8());
 
@@ -7900,7 +7454,6 @@ mod v10_wave2_semantic_facts_tests {
             fn_bounds: vec![bounds(2)],
             ..empty_facts()
         }));
-        // Trailer: [0][0][0][1][bounds]; the record ends the body.
         let rec = body.len() - BOUNDS_LEN;
         let (arg, guard, sink, verdict) = (rec + 20, rec + 21, rec + 38, rec + 39);
         assert_eq!(body[arg], 2);

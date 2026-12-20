@@ -3,7 +3,7 @@ name = "w-firmware"
 version = "0.1.0"
 edition = "2024"
 license-file = "../../../LICENSE"
-description = "lyse Wave 2 format worker: pure-Rust SquashFS (hsqs/sqsh) and UEFI Firmware Volume (_FVH/FFS/capsule) parser with optional out-of-process unblob sidecar hook"
+description = "lyse format worker: pure-Rust SquashFS (hsqs/sqsh) and UEFI Firmware Volume (_FVH/FFS/capsule) parser with optional out-of-process unblob sidecar hook"
 publish = false
 
 [lib]

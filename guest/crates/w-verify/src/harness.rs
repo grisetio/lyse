@@ -1,13 +1,5 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
-//! Seeded differential harness process (`--role harness`, INV-2B-5, §7.3, INV-ATT-5).
-//!
-//! This is the ONLY process in Zone 2B that holds the HMAC-derived 256-bit `proptest`
-//! seed. It sends strictly concrete `CaseInput` bytes to `target-emu` (FDs 3/4) and
-//! `candidate-emu` (FDs 5/6), collects `CaseTrace` observables from each, compares all
-//! five observable classes, aggregates target basic-block coverage, and emits stingy
-//! `FailFeedback` on divergence.
-
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter};
@@ -30,21 +22,13 @@ use crate::ipc::{
 };
 use crate::shrink::{ShrinkBudget, shrink_counterexample, simplicity};
 
-/// Fixed child file descriptors inherited from the coordinator via `dup2`.
 pub const FD_TARGET_TX: i32 = 3;
 pub const FD_TARGET_RX: i32 = 4;
 pub const FD_CAND_TX: i32 = 5;
 pub const FD_CAND_RX: i32 = 6;
 
-/// Maximum Cartesian product size for emitting every combination of per-argument
-/// boundary values directly. When the full product exceeds this limit, `harness`
-/// falls back to a deterministic 2-way pairwise covering array plus sweeps so every
-/// pair of boundary values across every pair of arguments is still tested.
 const FULL_CARTESIAN_BOUNDARY_LIMIT: usize = 512;
 
-/// Classic integer width and sign boundaries filtered to each integer argument's
-/// clamped `[min, max]` domain (`-1` and `-2` are `u64::MAX` and `u64::MAX - 1` for a
-/// full-range `uint64_t`).
 const CLASSIC_INT_BOUNDARIES: &[i64] = &[
     i64::MIN,
     -2,
@@ -71,17 +55,11 @@ const CLASSIC_INT_BOUNDARIES: &[i64] = &[
     i64::MAX,
 ];
 
-/// Lengths of the `[0, 1, 2, ...]` buffers added to each buffer argument's boundary
-/// values, filtered to its declared length domain.
 const SIMPLE_BUF_LENS: &[usize] = &[0, 1, 2, 4, 8];
 
-/// Prevent same-UID processes (e.g. a compromised candidate emulator) from
-/// reading `/proc/<harness>/mem` before the 256-bit seed is loaded into memory.
 fn disable_process_dumpable() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        // Safety: `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` takes only integer
-        // arguments and sets the calling process non-dumpable on Linux.
         let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
         if rc == -1 {
             return Err(io::Error::last_os_error());
@@ -90,13 +68,9 @@ fn disable_process_dumpable() -> io::Result<()> {
     Ok(())
 }
 
-/// Entry point for `--role harness`.
 pub fn run_harness_role(no_jail_for_test: bool) -> io::Result<()> {
-    // Mark the harness non-dumpable BEFORE sealing or reading `HarnessInit`
-    // (which carries the 256-bit verification seed).
     disable_process_dumpable()?;
 
-    // Seal harness with `strict-rust` immediately before processing untrusted data.
     apply_strict_rust_jail(no_jail_for_test).map_err(io::Error::other)?;
 
     let stdin = io::stdin();
@@ -112,7 +86,6 @@ pub fn run_harness_role(no_jail_for_test: bool) -> io::Result<()> {
     };
     let init = HarnessInit::decode(&init_bytes)?;
 
-    // Safety: coordinator atomically `dup2`ed the 4 emulator pipe ends onto FDs 3..=6.
     let target_tx_file = unsafe { File::from_raw_fd(FD_TARGET_TX) };
     let target_rx_file = unsafe { File::from_raw_fd(FD_TARGET_RX) };
     let cand_tx_file = unsafe { File::from_raw_fd(FD_CAND_TX) };
@@ -177,8 +150,6 @@ fn compare_traces(target: &CaseTrace, cand: &CaseTrace) -> CaseOutcome {
         CaseExecStatus::Fault { .. } | CaseExecStatus::Ok => {}
     }
 
-    // An emulator limit on the candidate side proves no divergence either way, so it is
-    // inconclusive, never a `Fail` (and never a `Pass`).
     match cand.status {
         CaseExecStatus::FpSimd { .. } => {
             return CaseOutcome::Inconclusive(InconclusiveReason::FpSimd);
@@ -197,7 +168,6 @@ fn compare_traces(target: &CaseTrace, cand: &CaseTrace) -> CaseOutcome {
     if let CaseExecStatus::Fault { kind: tk, pc } = target.status {
         return match cand.status {
             CaseExecStatus::Fault { kind: ck, .. } if tk == ck => {
-                // Both faulted with the same fault class; still verify stub call sequence.
                 if target.stub_calls != cand.stub_calls {
                     CaseOutcome::Diverged(ObservableKind::StubCallSeq, pc)
                 } else {
@@ -208,12 +178,10 @@ fn compare_traces(target: &CaseTrace, cand: &CaseTrace) -> CaseOutcome {
         };
     }
 
-    // Target succeeded; check candidate status.
     if cand.status != CaseExecStatus::Ok {
         return CaseOutcome::Diverged(ObservableKind::Fault, target.last_pc);
     }
 
-    // Compare all remaining observables (§7.3).
     if target.stub_calls != cand.stub_calls {
         return CaseOutcome::Diverged(ObservableKind::StubCallSeq, target.last_pc);
     }
@@ -230,14 +198,6 @@ fn compare_traces(target: &CaseTrace, cand: &CaseTrace) -> CaseOutcome {
     CaseOutcome::Matched
 }
 
-/// The inclusive `u64` range of a `U64` parameter whose upper bound is beyond
-/// `i64::MAX`, or `None` for every other domain.
-///
-/// The domain fields are `i64`, so no bound above `i64::MAX` can be written. A
-/// `U64` domain whose `max_val` is `i64::MAX` (the default a claim spec writes
-/// for `uint64_t`, `size_t` and `uintptr_t`) or negative therefore means "no
-/// upper bound": it covers `u64::MAX`, `1 << 63` and the whole top half, where
-/// sign and carry bugs live.
 pub(crate) fn u64_wide_bounds(dom: &InputParamDomain) -> Option<(u64, u64)> {
     if dom.param_type != DomainParamType::U64 || (dom.max_val != i64::MAX && dom.max_val >= 0) {
         return None;
@@ -245,7 +205,6 @@ pub(crate) fn u64_wide_bounds(dom: &InputParamDomain) -> Option<(u64, u64)> {
     Some((dom.min_val.max(0) as u64, u64::MAX))
 }
 
-/// Boundary values of a [`u64_wide_bounds`] domain, as bit patterns.
 fn u64_wide_boundary_values(dom: &InputParamDomain, lo: u64, hi: u64) -> Vec<u64> {
     const SIGN: u64 = 1 << 63;
     let mut vals = vec![
@@ -257,9 +216,7 @@ fn u64_wide_boundary_values(dom: &InputParamDomain, lo: u64, hi: u64) -> Vec<u64
         SIGN,
         SIGN + 1,
     ];
-    // Negative classic boundaries are the top of the range (`-1` is `u64::MAX`).
     vals.extend(CLASSIC_INT_BOUNDARIES.iter().map(|&c| c as u64));
-    // A declared `-1` on a `uint64_t` means `u64::MAX`, the same bit pattern.
     vals.extend(dom.boundary_values.iter().map(|&bv| bv as u64));
     vals.retain(|v| (lo..=hi).contains(v));
     vals.sort_unstable();
@@ -267,7 +224,6 @@ fn u64_wide_boundary_values(dom: &InputParamDomain, lo: u64, hi: u64) -> Vec<u64
     vals
 }
 
-/// Bit-width log-uniform, uniform and boundary sampling over `lo..=hi`.
 fn u64_wide_strategy(dom: &InputParamDomain, lo: u64, hi: u64) -> BoxedStrategy<u64> {
     let log_uniform = Union::new(log_uniform_u64_buckets(hi - lo, true))
         .prop_map(move |d| lo + d)
@@ -294,7 +250,6 @@ pub(crate) fn int_domain_bounds(dom: &InputParamDomain) -> (i64, i64) {
     (lo, hi)
 }
 
-/// Inclusive `[min_len, max_len]` of a buffer parameter.
 pub(crate) fn buf_len_bounds(dom: &InputParamDomain) -> (usize, usize) {
     let min_len = dom.min_val.clamp(0, 4096) as usize;
     let max_len = dom.max_val.clamp(min_len as i64, 4096) as usize;
@@ -329,8 +284,6 @@ fn int_boundary_values(dom: &InputParamDomain) -> Vec<i64> {
     vals
 }
 
-/// Partition `0..=max_val` into disjoint bit-width octaves (`0`, `1`, `2..=3`,
-/// `4..=7`, ..., up to `max_val`) so sampling chooses bit widths uniformly.
 fn log_uniform_u64_buckets(max_val: u64, include_zero: bool) -> Vec<BoxedStrategy<u64>> {
     let mut buckets = Vec::new();
     if include_zero {
@@ -351,8 +304,6 @@ fn log_uniform_u64_buckets(max_val: u64, include_zero: bool) -> Vec<BoxedStrateg
     buckets
 }
 
-/// Bit-width log-uniform strategy covering small, medium, 16-bit, 32-bit, and
-/// 64-bit magnitudes within `[lo, hi]`.
 fn log_uniform_i64_strategy(lo: i64, hi: i64) -> BoxedStrategy<i64> {
     if lo == hi {
         return Just(lo).boxed();
@@ -374,7 +325,6 @@ fn log_uniform_i64_strategy(lo: i64, hi: i64) -> BoxedStrategy<i64> {
             .prop_map(move |d| hi.wrapping_sub_unsigned(d))
             .boxed();
     }
-    // Domain straddles zero: sample non-negative and negative bit-width octaves equally.
     let pos = Union::new(log_uniform_u64_buckets(hi as u64, true))
         .prop_map(|v| v as i64)
         .boxed();
@@ -457,7 +407,6 @@ fn boundary_values_for_param(dom: &InputParamDomain) -> Vec<ConcreteParam> {
                     out.push(cand);
                 }
             };
-            // Short `[0, 1, 2, ...]` buffers: every byte distinct and easy to read back.
             for &len in SIMPLE_BUF_LENS {
                 if (min_len..=max_len).contains(&len) {
                     push_new(ConcreteParam::Buf(Some((0..len as u8).collect())));
@@ -488,21 +437,14 @@ fn boundary_values_for_param(dom: &InputParamDomain) -> Vec<ConcreteParam> {
     out
 }
 
-/// Deterministic IPOG 2-way covering array over index spaces `0..lens[i]` (`lens.len() >= 2`).
-///
-/// Guarantees that for every pair of parameters `0 <= i < j < k` and every
-/// `(u, v) in (0..lens[i]) x (0..lens[j])`, at least one returned row has
-/// `row[i] == u && row[j] == v`.
 fn pairwise_index_combinations(lens: &[usize]) -> Vec<Vec<usize>> {
     let k = lens.len();
     debug_assert!(k >= 2);
 
-    // Order parameters by descending cardinality so horizontal growth packs more pairs per row.
     let mut order: Vec<usize> = (0..k).collect();
     order.sort_by(|&a, &b| lens[b].cmp(&lens[a]).then_with(|| a.cmp(&b)));
     let olens: Vec<usize> = order.iter().map(|&i| lens[i]).collect();
 
-    // Base case: full Cartesian product of the first two parameters.
     let mut rows: Vec<Vec<usize>> = Vec::with_capacity(olens[0].saturating_mul(olens[1]));
     for u in 0..olens[0] {
         for v in 0..olens[1] {
@@ -510,12 +452,10 @@ fn pairwise_index_combinations(lens: &[usize]) -> Vec<Vec<usize>> {
         }
     }
 
-    // Extend one parameter at a time (horizontal growth + vertical growth).
     for p in 2..k {
         let np = olens[p];
         let mut uncovered: Vec<Vec<bool>> = (0..p).map(|i| vec![true; olens[i] * np]).collect();
 
-        // Horizontal growth: extend each existing row with the value covering the most new pairs.
         for (row_idx, row) in rows.iter_mut().enumerate() {
             let mut best_v = (row_idx + p) % np;
             let mut best_gain = 0usize;
@@ -537,7 +477,6 @@ fn pairwise_index_combinations(lens: &[usize]) -> Vec<Vec<usize>> {
             }
         }
 
-        // Vertical growth: pack any remaining uncovered pairs into partial rows.
         let mut partial_rows: Vec<Vec<Option<usize>>> = Vec::new();
         for i in 0..p {
             for u in 0..olens[i] {
@@ -572,7 +511,6 @@ fn pairwise_index_combinations(lens: &[usize]) -> Vec<Vec<usize>> {
         }
     }
 
-    // Un-permute columns back to original parameter order.
     rows.into_iter()
         .map(|orow| {
             let mut row = vec![0usize; k];
@@ -584,19 +522,6 @@ fn pairwise_index_combinations(lens: &[usize]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// Build deterministic boundary test cases covering each parameter's declared
-/// boundary values, classic integer width and sign boundaries, small powers of two,
-/// min/max, NULL/empty buffers and short `[0, 1, 2, ...]` buffers (§7.3).
-///
-/// Emits the full Cartesian product when `product_size <= 512`, and otherwise
-/// emits all-defaults/all-min/all-max, per-argument sweeps, and a complete
-/// 2-way pairwise covering array so every pair of boundary values `(b_i, b_j)`
-/// is always tested.
-///
-/// Cases run simplest first, so the first divergence is already easy to read: each
-/// parameter's values are ranked by [`simplicity`] (`0`, `1`, `2`, `4`, ...,
-/// `0x7fffffff`, `0x80000000`, ...), and rows are ordered by their largest rank, then
-/// their rank sum. Two arguments thus start `(0, 0)`, `(0, 1)`, `(1, 0)`, `(1, 1)`.
 fn build_boundary_cases(domain: &[InputParamDomain]) -> Vec<CaseInput> {
     if domain.is_empty() {
         return vec![CaseInput { params: Vec::new() }];
@@ -604,7 +529,6 @@ fn build_boundary_cases(domain: &[InputParamDomain]) -> Vec<CaseInput> {
     let defaults: Vec<ConcreteParam> = domain.iter().map(default_param_value).collect();
     let mut per_param: Vec<Vec<ConcreteParam>> =
         domain.iter().map(boundary_values_for_param).collect();
-    // Extremes in the generated order (ascending for integers) before ranking.
     let extremes: Vec<(ConcreteParam, ConcreteParam)> = per_param
         .iter()
         .map(|vals| (vals[0].clone(), vals[vals.len() - 1].clone()))
@@ -662,7 +586,6 @@ fn build_boundary_cases(domain: &[InputParamDomain]) -> Vec<CaseInput> {
             }
         }
     } else {
-        // Per-argument sweep holding all other parameters at default.
         for (i, &n) in lens.iter().enumerate() {
             for u in 0..n {
                 let mut row = default_indices.clone();
@@ -670,13 +593,11 @@ fn build_boundary_cases(domain: &[InputParamDomain]) -> Vec<CaseInput> {
                 push_row(row);
             }
         }
-        // Complete 2-way pairwise coverage across all parameter pairs.
         for row in pairwise_index_combinations(&lens) {
             push_row(row);
         }
     }
 
-    // Simplest rows first: largest per-parameter rank, then rank sum, then the ranks.
     index_rows.sort_by_cached_key(|row| {
         let max = row.iter().copied().max().unwrap_or(0);
         let sum: usize = row.iter().sum();
@@ -695,7 +616,6 @@ fn build_boundary_cases(domain: &[InputParamDomain]) -> Vec<CaseInput> {
         .collect()
 }
 
-/// Executes one concrete case on both emulators and returns `(target, candidate)` traces.
 trait PairRunner {
     fn run_pair(&mut self, input: &CaseInput) -> io::Result<(CaseTrace, CaseTrace)>;
 }
@@ -706,26 +626,15 @@ impl PairRunner for DualEmuPipes {
     }
 }
 
-/// Maximum number of stacked mutations applied to one corpus entry.
 const MAX_STACKED_MUTATIONS: u64 = 4;
 
-/// Maximum retained coverage-increasing corpus entries.
 const MAX_CORPUS: usize = 256;
 
-/// Maximum queued deterministic dictionary cases.
 const MAX_DICT_QUEUE: usize = 8192;
 
-/// Coverage-guided greybox mutator (INV-2B-5).
-///
-/// Mutates corpus inputs that reached new target blocks, splicing in immediates and
-/// switch bounds of the root function so magic-constant comparisons and jump-table
-/// cases are reached without blind sampling. Every produced value stays inside the
-/// claim's declared parameter domain.
 struct Mutator<'a> {
     domain: &'a [InputParamDomain],
-    /// Per parameter: dictionary values (as ABI bit patterns) inside that parameter's domain.
     int_dict: Vec<Vec<u64>>,
-    /// Raw dictionary for buffer splicing.
     dict: &'a [u64],
 }
 
@@ -751,8 +660,6 @@ impl<'a> Mutator<'a> {
         }
     }
 
-    /// Deterministic dictionary stage (AFL-style): `parent` with each integer
-    /// parameter replaced in turn by every in-domain dictionary value.
     fn dictionary_variants(&self, parent: &CaseInput) -> impl Iterator<Item = CaseInput> + '_ {
         let parent = parent.clone();
         (0..self.int_dict.len().min(parent.params.len())).flat_map(move |i| {
@@ -803,7 +710,6 @@ impl<'a> Mutator<'a> {
         let next = match rng.next_u64() % 5 {
             0 | 1 if !dict.is_empty() => dict[(rng.next_u64() % dict.len() as u64) as usize],
             0..=2 => cur ^ (1u64 << (rng.next_u64() % 64)),
-            // Fresh value of a random bit width.
             3 => rng.next_u64() >> (rng.next_u64() % 64),
             _ => {
                 let delta = 1 + rng.next_u64() % 16;
@@ -832,13 +738,11 @@ impl<'a> Mutator<'a> {
         match rng.next_u64() % 5 {
             0 if dom.allow_null && rng.next_u64().is_multiple_of(8) => *slot = None,
             0 | 1 => {
-                // Resize within the declared length domain.
                 let span = (max_len - min_len) as u64 + 1;
                 let len = min_len + (rng.next_u64() % span) as usize;
                 buf.resize(len, 0);
             }
             2 if !self.dict.is_empty() && !buf.is_empty() => {
-                // Splice a dictionary value little-endian at a random offset.
                 let v = self.dict[(rng.next_u64() % self.dict.len() as u64) as usize];
                 let width = 1usize << (rng.next_u64() % 4);
                 let width = width.min(buf.len());
@@ -858,8 +762,6 @@ impl<'a> Mutator<'a> {
     }
 }
 
-/// A dictionary immediate plus its 8/16/32-bit sign extensions, so a decoded
-/// `cmp w0, #-5` or `cmp eax, 0xfffffffb` also matches signed parameters.
 fn sign_extended_variants(v: u64) -> [u64; 4] {
     [
         v,
@@ -869,7 +771,6 @@ fn sign_extended_variants(v: u64) -> [u64; 4] {
     ]
 }
 
-/// Whether the ABI bit pattern `v` lies inside an integer parameter's domain.
 pub(crate) fn int_in_domain(dom: &InputParamDomain, v: u64) -> bool {
     match dom.param_type {
         DomainParamType::PtrConstBuf | DomainParamType::PtrMutBuf => false,
@@ -883,12 +784,6 @@ pub(crate) fn int_in_domain(dom: &InputParamDomain, v: u64) -> bool {
     }
 }
 
-/// Minimize a diverging corpus case with [`shrink_counterexample`] and build its
-/// stingy [`FailFeedback`] (INV-ATT-5).
-///
-/// Shrink probes compare traces exactly as the corpus loop does, but they neither
-/// count toward `cases_run` nor update block coverage. Only the observable class and
-/// target PC of a probe reach the shrinker, never a target output.
 fn minimized_failure(
     domain: &[InputParamDomain],
     case: &CaseInput,
@@ -917,12 +812,6 @@ fn minimized_failure(
     })
 }
 
-/// Run the boundary corpus, then `max_cases` seeded and greybox cases.
-///
-/// `cases_run` on `pass` (and `inconclusive`) is the number of seeded cases, which
-/// the policy compares with `max_cases`. On `fail` it is every corpus case executed
-/// up to and including the first divergence, boundary cases included, so `1` means
-/// the very first input diverged. Shrink probes never count.
 fn execute_differential_campaign(
     init: &HarnessInit,
     pipes: &mut impl PairRunner,
@@ -933,20 +822,16 @@ fn execute_differential_campaign(
     let mut hit_blocks: BTreeSet<u32> = BTreeSet::new();
     let mut covered_blocks: u32 = 0;
     let mut cases_run: u32 = 0;
-    // Every corpus case executed, boundary cases included (the `fail` count).
     let mut executed: u32 = 0;
     let mut unsupported_insns: u32 = 0;
     let mut fp_simd_insns: u32 = 0;
     let mut unstubbed_calls: u32 = 0;
     let mut budget_exhausted = false;
     let mut fail_feedback: Option<FailFeedback> = None;
-    // Inputs that reached at least one previously unhit target block.
     let mut corpus: Vec<CaseInput> = Vec::new();
-    // Deterministic dictionary variants of new corpus entries, run before random mutation.
     let mut dict_queue: VecDeque<CaseInput> = VecDeque::new();
     let mutator = Mutator::new(&sorted_domain, &init.dictionary);
 
-    // Returns the outcome and whether the case reached a new target block.
     let mut eval_one = |input: &CaseInput,
                         pipes: &mut dyn PairRunner,
                         covered: &mut u32|
@@ -972,7 +857,6 @@ fn execute_differential_campaign(
         }
     };
 
-    // 1. Run boundary cases first (§7.3).
     let boundary_cases = build_boundary_cases(&sorted_domain);
     for case in &boundary_cases {
         executed = executed.saturating_add(1);
@@ -1003,9 +887,6 @@ fn execute_differential_campaign(
         }
     }
 
-    // 2. Run `max_cases` (default 1024) cases strictly seeded by `init.seed`: proptest
-    //    samples interleaved with greybox mutations of the coverage corpus (deterministic
-    //    dictionary variants of each new corpus entry first, then stacked random mutation).
     let has_early_stop = fail_feedback.is_some()
         || unsupported_insns > 0
         || fp_simd_insns > 0
@@ -1023,12 +904,7 @@ fn execute_differential_campaign(
             param_strategies.boxed()
         };
         for iter in 0..init.max_cases {
-            // Mutation slots stay on after full coverage: deep paths behind magic
-            // constants are reachable only from the corpus, so blind samples alone
-            // would test each of them with one or two inputs.
             if !corpus.is_empty() && iter % 2 == 1 {
-                // The dictionary stage serves coverage; once every block is hit, the
-                // remaining slots go to random mutation of the deep corpus paths.
                 if covered_blocks >= init.total_blocks {
                     dict_queue.clear();
                 }
@@ -1210,10 +1086,8 @@ mod tests {
                 "missing expected boundary 0x{expected:x} in {vals:?}"
             );
         }
-        // Sorted and deduplicated.
         assert!(vals.windows(2).all(|w| w[0] < w[1]));
 
-        // Full signed i64 range must not overflow min+1 / max-1 and must include negatives.
         let i64_dom = InputParamDomain {
             param_index: 0,
             param_type: DomainParamType::I64,
@@ -1273,7 +1147,6 @@ mod tests {
             assert!(vals.iter().all(|&v| v >= min as u64));
             assert!(vals.windows(2).all(|w| w[0] < w[1]));
 
-            // Random sampling also reaches the top half, not only the boundaries.
             let mut runner = proptest::test_runner::TestRunner::deterministic();
             let strat = strategy_for_param(&dom);
             let high = (0..512)
@@ -1291,7 +1164,6 @@ mod tests {
             );
         }
 
-        // A bounded `U64` domain and other integer types keep their own ranges.
         assert_eq!(u64_wide_bounds(&u64_dom(0, 0, 1 << 40, vec![])), None);
         let i64_dom = InputParamDomain {
             param_type: DomainParamType::I64,
@@ -1313,7 +1185,6 @@ mod tests {
         let cases = build_boundary_cases(&domain);
         assert_eq!(cases.len(), b0.len() * b1.len());
 
-        // Exact Track E2 counterexample pair (65536, 2) and its transpose (2, 65536) must exist.
         let target_pair = CaseInput {
             params: vec![ConcreteParam::Int(65536), ConcreteParam::Int(2)],
         };
@@ -1326,7 +1197,6 @@ mod tests {
 
     #[test]
     fn build_boundary_cases_pairwise_fallback_covers_every_pair() {
-        // 4 arguments x 16 boundary values = 65,536 > 512 -> triggers 2-way pairwise fallback.
         let domain: Vec<InputParamDomain> = (0..4)
             .map(|i| u64_dom(i, 0, 1 << 40, vec![0, 1, 2, 255, 65535, 65536]))
             .collect();
@@ -1334,14 +1204,12 @@ mod tests {
             domain.iter().map(boundary_values_for_param).collect();
         let cases = build_boundary_cases(&domain);
 
-        // Compact compared to 65,536 full product.
         assert!(
             cases.len() < 1024,
             "expected compact pairwise array, got {} cases",
             cases.len()
         );
 
-        // Every pair of boundary values (b_i, b_j) for all 0 <= i < j < 4 MUST be covered.
         for i in 0..domain.len() {
             for j in (i + 1)..domain.len() {
                 for bi in &per_param[i] {
@@ -1392,7 +1260,6 @@ mod tests {
         assert!(u32_band >= 50, "expected 32-bit values, got {u32_band}");
         assert!(high_band >= 100, "expected >32-bit values, got {high_band}");
 
-        // Full signed i64 domain generates negative and positive values across widths without panic.
         let signed_dom = InputParamDomain {
             param_index: 0,
             param_type: DomainParamType::I64,
@@ -1445,7 +1312,6 @@ mod tests {
         let domain = vec![int_dom(0, DomainParamType::I32, -100, 100)];
         let dict = [0xffff_fffb, 0xdead_beef, 7];
         let m = Mutator::new(&domain, &dict);
-        // `-17` is the 8-bit sign extension of `0xdead_beef`'s low byte `0xef`.
         assert_eq!(m.int_dict[0], vec![7, (-17i64) as u64, (-5i64) as u64]);
         let mut rng = TestRng::from_seed(RngAlgorithm::ChaCha, &[3; 32]);
         let mut cur = CaseInput {
@@ -1490,9 +1356,6 @@ mod tests {
         assert!(spliced, "dictionary value never spliced into the buffer");
     }
 
-    /// Fake emulator pair: block 0 always, block 1 only on the magic constant,
-    /// blocks `2..18` for switch cases `0..16`. The candidate optionally diverges on
-    /// the magic constant.
     struct MagicSwitch {
         candidate_bug: bool,
     }
@@ -1555,7 +1418,6 @@ mod tests {
         assert_eq!(res.cases_run, 1024);
         assert_eq!(res.verdict, Verdict::Pass);
 
-        // Without the dictionary, blind sampling never hits the 32-bit magic value.
         let blind = execute_differential_campaign(
             &magic_init(Vec::new()),
             &mut MagicSwitch {
@@ -1566,7 +1428,6 @@ mod tests {
         assert!(blind.coverage.hit_blocks < 18);
         assert_ne!(blind.verdict, Verdict::Pass);
 
-        // A candidate that differs only behind the magic check is caught.
         let mutant = execute_differential_campaign(
             &magic_init(dict),
             &mut MagicSwitch {
@@ -1607,7 +1468,6 @@ mod tests {
                 CaseOutcome::Inconclusive(r) if r == reason
             ));
         }
-        // A candidate fault the target does not have is still a divergence.
         let fault = trace(CaseExecStatus::Fault {
             kind: crate::ipc::FaultKind::ReadFault,
             pc: 1,
@@ -1654,11 +1514,9 @@ mod tests {
         ] {
             assert!(firsts.contains(&v), "missing boundary {v:#x}");
         }
-        // A sign-bit value appears paired with zero before any pair of large values.
         let pos = |want: [u64; 2]| cases.iter().position(|c| ints(c) == want).unwrap();
         assert!(pos([0x8000_0000, 0]) < pos([0x8000_0000, 0xffff_ffff]));
 
-        // Every value stays inside a narrow domain.
         let narrow = vec![int_dom(0, DomainParamType::I32, -3, 70)];
         let vals: Vec<i64> = build_boundary_cases(&narrow)
             .iter()
@@ -1715,10 +1573,6 @@ mod tests {
         assert!(bufs(dom(3, 6)).contains(&ConcreteParam::Buf(Some(vec![0, 1, 2, 3]))));
     }
 
-    /// Target sign-extends the low 32 bits of `x`; the candidate zero-extends them, so
-    /// they diverge exactly when bit 31 is set. The candidate stays correct for the
-    /// first `arm_after` calls, so the divergence is first found by a random case.
-    /// Every input, corpus case or shrink probe, is logged and checked against `domain`.
     struct SignExtension {
         domain: Vec<InputParamDomain>,
         arm_after: usize,
@@ -1788,20 +1642,16 @@ mod tests {
             "started from a noisy input: {noisy:#x}"
         );
 
-        // `cases_run` counts boundary and seeded cases through the first divergence;
-        // the shrink probes after it do not count.
         assert_eq!(res.cases_run as usize, first);
         let probes = runner.log.len() - first;
         assert!((1..=crate::shrink::MAX_SHRINK_PROBES).contains(&probes));
 
         let fb = res.fail_feedback.expect("fail feedback");
         assert_eq!(fb.observable, ObservableKind::ReturnValue);
-        // INV-ATT-5: only the 8-byte shrunk input, never the target's return value.
         assert_eq!(fb.diverging_input, 0x8000_0000u64.to_le_bytes());
         assert_eq!(fb.target_pc, 0x4000);
     }
 
-    /// Candidate returns the right answer except for an off-by-one at `x >= 100`.
     struct Threshold {
         domain: Vec<InputParamDomain>,
         calls: usize,
@@ -1843,7 +1693,6 @@ mod tests {
             assert_eq!(res.verdict, Verdict::Fail);
             let fb = res.fail_feedback.expect("fail feedback");
             assert_eq!(fb.diverging_input, 100u64.to_le_bytes(), "{min}..={max}");
-            // Boundary values run by magnitude: the first `>= 100` one is `0x7f`.
             let ranked: Vec<u64> = build_boundary_cases(&[dom])
                 .iter()
                 .map(|c| ints(c)[0])

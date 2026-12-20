@@ -1,15 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Unique-marker leak suite for `w-kuna` (INV-RED-7, INV-RED-5).
-//!
-//! A hostile mock `kuna` puts a unique marker in every channel it controls:
-//! function, alias, variable, label, struct, and field names, type spellings and
-//! definitions, string and character literals (plain, escaped, wide), comments,
-//! warning kinds and messages, error texts, section names, non-JSON stdout, and
-//! stderr. The test drives the full request path (wire frame in, pool, translate,
-//! wire frame out) and searches every response byte for the marker in UTF-8,
-//! UTF-16LE, and UTF-16BE.
-
 use std::io::Cursor;
 use std::time::Duration;
 
@@ -133,7 +123,6 @@ fn hostile_ast_doc(va: u64) -> String {
     )
 }
 
-/// Encodings the marker could take in output bytes.
 fn marker_encodings() -> Vec<(&'static str, Vec<u8>)> {
     let utf16le: Vec<u8> = MARKER.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let utf16be: Vec<u8> = MARKER.encode_utf16().flat_map(u16::to_be_bytes).collect();
@@ -245,7 +234,6 @@ fn inv_red_7_no_marker_in_any_response_byte() {
     }
     assert_eq!(r.position() as usize, r.get_ref().len());
 
-    // The hostile documents still translate: the suite is not passing vacuously.
     for (i, va) in [(0usize, 0x1000u64), (1, 0x2000)] {
         let WorkerResponse::DecompileResult {
             entry_va, tokens, ..
@@ -286,7 +274,6 @@ fn inv_red_7_no_marker_in_any_response_byte() {
         }
         other => panic!("case 0x{:x}: expected {code:?}, got {other:?}", CASES[i]),
     };
-    // Non-JSON stdout with exit 1: classified from stderr, which is dropped.
     expect(2, ErrorCode::WorkerFailed);
     expect(3, ErrorCode::WorkerFailed);
     expect(4, ErrorCode::SizeLimitExceeded);
@@ -324,18 +311,12 @@ fn inv_red_7_translator_alone_drops_marker() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The same hostile channels through `kuna serve` and `DecompileT2Batch`.
-// ---------------------------------------------------------------------------
-
-/// The one function record inside a hostile document.
 fn record_of(doc: &str, end_marker: &str) -> String {
     let start = doc.find(r#""functions": ["#).expect("functions array") + r#""functions": ["#.len();
     let end = doc.rfind(end_marker).expect("end of functions array");
     doc[start..end].to_string()
 }
 
-/// A document as `kuna serve` writes it: one line.
 fn one_line(doc: &str) -> String {
     doc.replace('\n', "")
 }
@@ -467,7 +448,6 @@ fn inv_red_7_no_marker_through_kuna_serve_and_batches() {
     assert_eq!(r.position() as usize, r.get_ref().len());
     assert!(fx.worker.pool().servers_started() > 0, "the serve path ran");
 
-    // Singles: the same outcomes as the one-shot path.
     for (i, va) in [(0usize, 0x1000u64), (1, 0x2000)] {
         let WorkerResponse::DecompileResult {
             entry_va, tokens, ..
@@ -492,13 +472,10 @@ fn inv_red_7_no_marker_through_kuna_serve_and_batches() {
     assert_eq!(code(7), ErrorCode::WorkerFailed);
     assert_eq!(code(8), ErrorCode::WorkerFailed);
 
-    // Batches: every requested function answered in order; failures stay local.
     let batch = |i: usize| match &responses[CASES.len() + i] {
         WorkerResponse::DecompileBatchResult { results, .. } => results.clone(),
         other => panic!("batch {i}: unexpected {other:?}"),
     };
-    // A batch entry is exactly the single-request translation, with its trailing
-    // diagnostics moved from the tokens to `diags`.
     let single = |va: u64| match &responses[CASES.iter().position(|&c| c == va).unwrap()] {
         WorkerResponse::DecompileResult { tokens, .. } => tokens.clone(),
         other => panic!("0x{va:x}: unexpected {other:?}"),

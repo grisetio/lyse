@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Optional single-tool `lyse(command)` MCP / JSON-RPC 2.0 stdio binary (`ARCHITECTURE.md` §3.1, §9.4).
-
 use std::env;
 use std::io::{self, Write};
 use std::path::PathBuf;

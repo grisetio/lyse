@@ -81,7 +81,6 @@ def render(templates, variables):
 
 def cmd_manifest(a):
     task = task_json()
-    # Task variables come from the suite entry; the per-arm block adds its own.
     prompt_text = task.get("prompt") or ""
     if not prompt_text.strip():
         fail("the task has no prompt (LYSE_EVAL_TASK_JSON.prompt is empty)")

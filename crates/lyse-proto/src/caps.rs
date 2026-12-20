@@ -1,12 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Capability matrix types, `caps.tsv` serialization, and Wave 1 matrix (§8.1, INV-CAP-1).
-
 use core::fmt;
 use core::str::FromStr;
 use std::collections::BTreeMap;
 
-/// Errors when parsing or validating a capability matrix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapsError {
     InvalidHeader,
@@ -58,7 +55,6 @@ impl fmt::Display for CapsError {
 
 impl std::error::Error for CapsError {}
 
-/// Supported Wave 1 host OS/ISA pairs (§1.1, §8.1).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HostOsIsa {
@@ -105,7 +101,6 @@ impl FromStr for HostOsIsa {
     }
 }
 
-/// Supported Wave 1 guest OS/ISA pairs (§8.1).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GuestOsIsa {
@@ -140,7 +135,6 @@ impl FromStr for GuestOsIsa {
     }
 }
 
-/// Target binary format and ISA (§8.1).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TargetFormatIsa {
@@ -151,23 +145,13 @@ pub enum TargetFormatIsa {
     MachoArm64e = 5,
     PeX86_64 = 6,
     Other = 7,
-    /// Android application package container (ZIP). Embedded native slices are analyzed
-    /// under their own native ISA rows.
     AndroidApk = 8,
-    /// iOS application archive container (ZIP). Embedded Mach-O slices are analyzed under
-    /// their own native ISA rows.
     IosIpa = 9,
-    /// 32-bit x86 (i386) ELF.
     ElfX86 = 10,
-    /// 32-bit Arm (A32/T32) ELF.
     ElfArm32 = 11,
-    /// 32-bit x86 (i386) PE/COFF.
     PeX86 = 12,
-    /// RV64 ELF.
     ElfRiscv64 = 13,
-    /// RV32 ELF.
     ElfRiscv32 = 14,
-    /// MIPS ELF (either endianness; the worker reads width and byte order from the header).
     ElfMips = 15,
 }
 
@@ -267,7 +251,6 @@ impl FromStr for TargetFormatIsa {
     }
 }
 
-/// Operation column in the capability matrix (§8.1).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Operation {
@@ -279,11 +262,7 @@ pub enum Operation {
     CheckBytes = 6,
     CheckEquiv = 7,
     Run = 8,
-    /// Pure-static SLEIGH symbolic lifting and stage-wise inversion of a transform
-    /// (`w-sleigh` in Zone 2A). Never executes target code.
     SolveTransform = 9,
-    /// Concrete SLEIGH p-code micro-emulation of one function (`w-sleigh` in Zone 2A).
-    /// Off unless `lysed` is started with `--enable-eval` (or `LYSE_ENABLE_EVAL=1`).
     EvalFn = 10,
 }
 
@@ -301,8 +280,6 @@ impl Operation {
         Self::EvalFn,
     ];
 
-    /// The Wave 1 operations: every one has an explicit cell in
-    /// [`CapabilityMatrix::wave1_default`].
     pub const WAVE1: [Self; 8] = [
         Self::Index,
         Self::Disasm,
@@ -314,7 +291,6 @@ impl Operation {
         Self::Run,
     ];
 
-    /// The Zone 2A `w-sleigh` operations, added by [`CapabilityMatrix::with_sleigh`].
     pub const SLEIGH: [Self; 2] = [Self::SolveTransform, Self::EvalFn];
 
     pub const fn as_u8(self) -> u8 {
@@ -379,7 +355,6 @@ impl FromStr for Operation {
     }
 }
 
-/// Cell support level (§8.1).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SupportLevel {
@@ -430,7 +405,6 @@ impl FromStr for SupportLevel {
     }
 }
 
-/// Typed degradation reason attached to a `Degraded` capability cell (§8.1, INV-OUT-3).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DegradedReason {
@@ -485,7 +459,6 @@ impl FromStr for DegradedReason {
     }
 }
 
-/// Lookup key `(host_os_isa, guest_os_isa, target_format_isa, operation)` (§8.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CapabilityKey {
     pub host: HostOsIsa,
@@ -494,7 +467,6 @@ pub struct CapabilityKey {
     pub op: Operation,
 }
 
-/// Capability matrix cell enforcing INV-CAP-1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityCell {
     pub level: SupportLevel,
@@ -574,7 +546,6 @@ fn validate_test_name(name: &str) -> Result<(), CapsError> {
 
 const CAPS_TSV_HEADER: &str = "host\tguest\ttarget\toperation\tlevel\treasons\tconformance_test";
 
-/// Effective capability matrix published in `pub/caps.tsv` (§8.1, INV-CAP-1).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CapabilityMatrix {
     cells: BTreeMap<CapabilityKey, CapabilityCell>,
@@ -591,7 +562,6 @@ impl CapabilityMatrix {
         Ok(())
     }
 
-    /// Look up a cell; any missing key defaults to `Unsupported` (INV-CAP-1).
     pub fn lookup(&self, key: CapabilityKey) -> CapabilityCell {
         self.cells
             .get(&key)
@@ -611,15 +581,6 @@ impl CapabilityMatrix {
         self.cells.is_empty()
     }
 
-    /// Return the planned capability matrix from §8.1 for all three supported
-    /// host/guest pairs (`macos-arm64`/`linux-arm64`, `linux-arm64`/`linux-arm64`,
-    /// `linux-x86_64`/`linux-x86_64`).
-    ///
-    /// Native rows: `elf-x86`, `elf-arm32`, and `pe-x86` match their 64-bit peers for
-    /// `index`, `disasm`, `decomp-fast`, `decomp-deep`, and `mech-check`, while `check-bytes`
-    /// and `check-equiv` are `unsupported` until 32-bit verifier triples exist. The embedded
-    /// rows `elf-riscv64`, `elf-riscv32`, and `elf-mips` declare T0 (`index`), T1 (`disasm`),
-    /// and T3 (`decomp-deep`) only: no T2 engine and no verification path covers them.
     pub fn wave1_default() -> Self {
         let mut matrix = Self::new();
         for host in HostOsIsa::ALL {
@@ -638,9 +599,6 @@ impl CapabilityMatrix {
                         op.as_str().replace('-', "_")
                     );
                     let cell = match (target, op) {
-                        // Mobile containers: only container indexing is supported. Embedded
-                        // native slices are analyzed under their native ISA rows, and `run`
-                        // stays unsupported until a mobile Zone 3 backend is provisioned.
                         (TargetFormatIsa::AndroidApk, Operation::Index) => {
                             CapabilityCell::supported("conformance::mobile_apk::index")
                         }
@@ -650,8 +608,6 @@ impl CapabilityMatrix {
                         (TargetFormatIsa::AndroidApk | TargetFormatIsa::IosIpa, _) => {
                             CapabilityCell::unsupported()
                         }
-                        // `w-sleigh` cells come only from `with_sleigh`; `WAVE1` never
-                        // reaches them.
                         (TargetFormatIsa::Other, _)
                         | (_, Operation::Run | Operation::SolveTransform | Operation::EvalFn) => {
                             CapabilityCell::unsupported()
@@ -694,8 +650,6 @@ impl CapabilityMatrix {
         matrix
     }
 
-    /// Produce a copy of this matrix with `DegradedReason::ProcessJailed` applied to every
-    /// non-unsupported cell for the Linux degraded tier (§5.8).
     pub fn with_process_jailed_degraded(&self) -> Self {
         let mut out = Self::new();
         for (&key, cell) in &self.cells {
@@ -720,19 +674,6 @@ impl CapabilityMatrix {
         out
     }
 
-    /// Produce a copy of this matrix with the Zone 2A `w-sleigh` cells (§8.1, INV-CAP-1).
-    ///
-    /// Every `(host, guest, target)` row whose `mech-check` cell is not `unsupported` gets a
-    /// `solve-transform` cell with the same level and degraded reasons, so a
-    /// `process_jailed` tier stays degraded. `mech-check` is the source because both
-    /// `w-sleigh` operations emulate target code under a calling convention, and
-    /// `mech-check` is declared exactly on the targets that have an emulation ABI
-    /// (`AbiKind::from_format_isa`). The disassembly-only rows `elf-riscv64`,
-    /// `elf-riscv32`, and `elf-mips` have no ABI and so stay `unsupported`. With
-    /// `enable_eval` the row also gets an `eval-fn` cell; without it `eval-fn` stays
-    /// `unsupported`, so a strict static-only daemon never emulates target code.
-    /// Containers and `other` have no `mech-check` cell and so never gain either
-    /// operation. Other cells are unchanged.
     pub fn with_sleigh(&self, enable_eval: bool) -> Self {
         let mut out = self.clone();
         for (key, cell) in &self.cells {
@@ -760,7 +701,6 @@ impl CapabilityMatrix {
         out
     }
 
-    /// Serialize to canonical `pub/caps.tsv`.
     pub fn to_tsv(&self) -> String {
         use core::fmt::Write as _;
         let mut out = String::new();
@@ -786,7 +726,6 @@ impl CapabilityMatrix {
         out
     }
 
-    /// Parse `pub/caps.tsv`, strictly enforcing INV-CAP-1.
     pub fn from_tsv(input: &str) -> Result<Self, CapsError> {
         let mut lines = input.lines();
         let header = lines.next().ok_or(CapsError::InvalidHeader)?;
@@ -850,7 +789,6 @@ mod tests {
 
         for host in HostOsIsa::ALL {
             let guest = host.default_guest();
-            // elf-x86_64 check-equiv is supported
             let c1 = m.lookup(CapabilityKey {
                 host,
                 guest,
@@ -860,7 +798,6 @@ mod tests {
             assert_eq!(c1.level, SupportLevel::Supported);
             assert!(c1.conformance_test.is_some());
 
-            // macho-arm64e check-equiv is degraded(pac_ignored)
             let c2 = m.lookup(CapabilityKey {
                 host,
                 guest,
@@ -870,7 +807,6 @@ mod tests {
             assert_eq!(c2.level, SupportLevel::Degraded);
             assert_eq!(c2.reasons, vec![DegradedReason::PacIgnored]);
 
-            // pe-x86_64 check-bytes is degraded(const_only)
             let c3 = m.lookup(CapabilityKey {
                 host,
                 guest,
@@ -880,7 +816,6 @@ mod tests {
             assert_eq!(c3.level, SupportLevel::Degraded);
             assert_eq!(c3.reasons, vec![DegradedReason::ConstOnly]);
 
-            // pe-x86_64 check-equiv is degraded(abi_subset)
             let c4 = m.lookup(CapabilityKey {
                 host,
                 guest,
@@ -890,7 +825,6 @@ mod tests {
             assert_eq!(c4.level, SupportLevel::Degraded);
             assert_eq!(c4.reasons, vec![DegradedReason::AbiSubset]);
 
-            // run is unsupported everywhere in Wave 1
             let c5 = m.lookup(CapabilityKey {
                 host,
                 guest,
@@ -899,7 +833,6 @@ mod tests {
             });
             assert_eq!(c5.level, SupportLevel::Unsupported);
 
-            // other is unsupported everywhere
             let c6 = m.lookup(CapabilityKey {
                 host,
                 guest,
@@ -908,7 +841,6 @@ mod tests {
             });
             assert_eq!(c6.level, SupportLevel::Unsupported);
 
-            // mobile containers: index only, everything else unsupported
             for (target, test) in [
                 (
                     TargetFormatIsa::AndroidApk,
@@ -932,10 +864,6 @@ mod tests {
             }
         }
 
-        // per host: 6 64-bit native targets * 7 non-run ops, 3 32-bit native targets * 5 ops
-        // (index, disasm, decomp-fast, decomp-deep, mech-check; check-bytes/equiv unsupported
-        // until 32-bit target triples exist), 3 embedded targets * 3 ops (index, disasm,
-        // decomp-deep), and 2 mobile index cells.
         let non_unsupported = m
             .iter()
             .filter(|(_, c)| c.level != SupportLevel::Unsupported)
@@ -1090,7 +1018,6 @@ mod tests {
         }
         assert_eq!(TargetFormatIsa::AndroidApk.as_str(), "android-apk");
         assert_eq!(TargetFormatIsa::IosIpa.as_str(), "ios-ipa");
-        // Frozen codes and names: existing 1..=9 never move, V3 rows are additive.
         for (t, code, name) in [
             (TargetFormatIsa::ElfX86_64, 1, "elf-x86_64"),
             (TargetFormatIsa::ElfAarch64, 2, "elf-aarch64"),
@@ -1191,7 +1118,6 @@ mod tests {
                         )
                     };
                     let solve = static_only.lookup(key(Operation::SolveTransform));
-                    // Strict static-only: `eval-fn` stays unsupported everywhere.
                     assert_eq!(
                         static_only.lookup(key(Operation::EvalFn)),
                         CapabilityCell::unsupported()
@@ -1219,8 +1145,6 @@ mod tests {
                     assert_eq!(eval.conformance_test, Some(test(Operation::EvalFn)));
                     assert_eq!(with_eval.lookup(key(Operation::SolveTransform)), solve);
                 }
-                // Containers, `other`, and the disassembly-only rows with no emulation
-                // ABI never gain a `w-sleigh` operation (INV-CAP-1).
                 for target in [
                     TargetFormatIsa::AndroidApk,
                     TargetFormatIsa::IosIpa,
@@ -1240,7 +1164,6 @@ mod tests {
                     }
                 }
             }
-            // 9 rows with an emulation ABI per host; every Wave 1 cell is untouched.
             let added = |m: &CapabilityMatrix| m.len() - base.len();
             assert_eq!(added(&static_only), 3 * 9);
             assert_eq!(added(&with_eval), 3 * 9 * 2);
@@ -1251,13 +1174,11 @@ mod tests {
                 assert_eq!(&CapabilityMatrix::from_tsv(&m.to_tsv()).unwrap(), m);
             }
         }
-        // An unproven tier (empty matrix) stays empty.
         assert!(CapabilityMatrix::new().with_sleigh(true).is_empty());
     }
 
     #[test]
     fn inv_cap_1_rejects_invalid_cells_and_tsv() {
-        // Supported without conformance test must fail
         let bad = format!(
             "{CAPS_TSV_HEADER}\nmacos-arm64\tlinux-arm64\telf-x86_64\tindex\tsupported\t-\t-\n"
         );
@@ -1266,7 +1187,6 @@ mod tests {
             Err(CapsError::MissingConformanceTest)
         );
 
-        // Degraded without reason must fail
         let bad2 = format!(
             "{CAPS_TSV_HEADER}\nmacos-arm64\tlinux-arm64\telf-x86_64\tindex\tdegraded\t-\ttest_1\n"
         );
@@ -1275,7 +1195,6 @@ mod tests {
             Err(CapsError::MissingDegradedReasons)
         );
 
-        // Unsupported with conformance test must fail
         let bad3 = format!(
             "{CAPS_TSV_HEADER}\nmacos-arm64\tlinux-arm64\telf-x86_64\trun\tunsupported\t-\ttest_1\n"
         );

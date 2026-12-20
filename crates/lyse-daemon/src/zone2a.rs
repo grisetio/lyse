@@ -1,16 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Zone 2A worker pool, per-binary microVM isolation (`INV-2A-1..4`), and `pub/caps.tsv`
-//! capability publication (`INV-CAP-1`, `INV-TIER-1`).
-//!
-//! Provides the [`Zone2ATransport`] trait with two production/dev implementations:
-//! 1. [`VmmZone2A`]: launches one isolated `lyse-vmm` microVM (or Linux `ProcessJailedSandbox`)
-//!    per `binary_sha256`, enforces `max_live_vms` LRU eviction and idle timeout eviction,
-//!    and communicates strictly over one unique per-VM Unix socket mapped to vsock (`INV-2A-3`).
-//! 2. [`LocalGuestZone2A`]: launches one `lyse-guest --zone 2a --unix-sock <unique-sock>`
-//!    process per `binary_sha256` speaking the exact `lyse_proto::wire` protocol, for
-//!    unprivileged development and integration testing without a VM rootfs image.
-
 use std::collections::HashMap;
 use std::fs::{self, Permissions};
 use std::io;
@@ -41,30 +30,21 @@ use lyse_vmm::{
 
 use crate::util::ensure_dir_mode;
 
-/// Default maximum concurrent live Zone 2A VMs/sessions (§5.5).
 pub const DEFAULT_MAX_LIVE_VMS: usize = 4;
 
-/// Default idle timeout before a Zone 2A VM is evicted (§5.5: 300 s).
 pub const DEFAULT_VM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Default timeout waiting for a newly launched VM/guest to connect to its unique socket.
 pub const DEFAULT_VM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Default per-RPC read timeout over the Zone 2A vsock/Unix channel.
 pub const DEFAULT_WORKER_RPC_TIMEOUT: Duration = Duration::from_secs(120);
 
 static SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Abstract Zone 2A worker pool transport (`INV-2A-1..4`, `INV-RED-1`).
 pub trait Zone2ATransport: Send + Sync {
-    /// Effective isolation tier proven by this transport.
     fn isolation_tier(&self) -> IsolationTier;
 
-    /// Prove isolation tier and build the effective [`CapabilityMatrix`] for `pub/caps.tsv`.
     fn prove_capabilities(&self) -> CapabilityMatrix;
 
-    /// Send one closed [`WorkerRequest`] to the Zone 2A VM/session bound exclusively to
-    /// `binary_sha256` (`INV-2A-1`) and decode the closed [`WorkerResponse`] (`INV-RED-1`).
     fn send_request(
         &self,
         binary_sha256: BinarySha256,
@@ -72,36 +52,25 @@ pub trait Zone2ATransport: Send + Sync {
         req: &WorkerRequest,
     ) -> Result<WorkerResponse, TypedError>;
 
-    /// Whether a T3 worker (`w-ghidra`) answers `DecompileT3` in this transport's
-    /// sessions: `Some(true)` or `Some(false)` when the transport knows, `None` when it
-    /// cannot tell (the daemon then follows `DaemonConfig::enable_background_t3`).
     fn t3_provisioned(&self) -> Option<bool> {
         None
     }
 
-    /// Whether a `w-sleigh` worker answers `SolveTransform` and `EvalFn` in this
-    /// transport's sessions. `false` unless the transport knows it does, so the
-    /// `solve-transform` and `eval-fn` cells of `pub/caps.tsv` stay `unsupported`.
     fn sleigh_provisioned(&self) -> bool {
         false
     }
 
-    /// Evict any Zone 2A sessions idle longer than the configured idle timeout (§5.5).
-    /// Returns the `BinarySha256` keys of evicted sessions.
     fn evict_idle(&self) -> Vec<BinarySha256> {
         Vec::new()
     }
 
-    /// Return the set of currently live `BinarySha256` sessions (for diagnostics & `INV-2A-1` tests).
     fn active_sessions(&self) -> Vec<BinarySha256> {
         Vec::new()
     }
 
-    /// Cleanly terminate all live Zone 2A sessions on daemon shutdown.
     fn shutdown_all(&self) {}
 }
 
-/// Atomically publish `<state>/pub/caps.tsv` (`0444`, `INV-CAP-1`).
 pub fn publish_caps_tsv(state_dir: &Path, matrix: &CapabilityMatrix) -> io::Result<PathBuf> {
     let pub_dir = state_dir.join("pub");
     ensure_dir_mode(&pub_dir, 0o755)?;
@@ -140,7 +109,6 @@ fn exchange_worker_frame(
     let _ = stream.set_read_timeout(Some(rpc_timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     write_frame(stream, req).map_err(|_| TypedError::new(ErrorCode::WorkerFailed, 10))?;
-    // INV-RED-1: strict closed decoding via `lyse_proto::wire::read_frame`.
     read_frame::<_, WorkerResponse>(stream, MAX_FRAME_LEN)
         .map_err(|_| TypedError::new(ErrorCode::WorkerFailed, 11))
 }
@@ -148,7 +116,6 @@ fn exchange_worker_frame(
 fn unique_vm_socket_path(sock_dir: &Path, _binary_sha256: &BinarySha256) -> PathBuf {
     let seq = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
     let candidate = sock_dir.join(format!("v{}-{seq}.sock", std::process::id()));
-    // macOS `sockaddr_un.sun_path` is limited to 104 bytes (108 on Linux).
     if candidate.as_os_str().len() <= 96 {
         return candidate;
     }
@@ -157,11 +124,6 @@ fn unique_vm_socket_path(sock_dir: &Path, _binary_sha256: &BinarySha256) -> Path
     short_dir.join(format!("v{seq}.sock"))
 }
 
-// ===========================================================================
-// 1. VmmZone2A (Production microVM / Linux ProcessJailedSandbox backend)
-// ===========================================================================
-
-/// Configuration for [`VmmZone2A`].
 #[derive(Debug, Clone)]
 pub struct VmmZone2AConfig {
     pub sock_dir: PathBuf,
@@ -179,8 +141,6 @@ pub struct VmmZone2AConfig {
     pub idle_timeout: Duration,
     pub connect_timeout: Duration,
     pub rpc_timeout: Duration,
-    /// The guest image ships `w-sleigh` and its init arguments configure `--w-sleigh`
-    /// (`lysed --guest-has-w-sleigh`). Default `false`.
     pub sleigh_provisioned: bool,
 }
 
@@ -221,7 +181,6 @@ impl Drop for LiveVmmSession {
     }
 }
 
-/// Zone 2A microVM pool backed by `lyse_vmm::Sandbox` (`INV-2A-1..4`).
 pub struct VmmZone2A {
     sandbox: Box<dyn Sandbox + Send + Sync>,
     config: VmmZone2AConfig,
@@ -261,7 +220,6 @@ impl VmmZone2A {
             _ => None,
         };
 
-        // INV-2A-1 & INV-OPEN-2: attach ONLY this single binary's immutable sample disk, read-only.
         let sample = Some(DiskAttachment {
             block_id: "vdb".to_string(),
             source: FileSource::Path(sample_path.to_path_buf()),
@@ -338,7 +296,6 @@ impl VmmZone2A {
             map.remove(&binary_sha256);
         }
 
-        // Enforce `max_live_vms` cap by evicting LRU idle VM (§5.5).
         while map.len() >= self.config.max_live_vms.max(1) {
             let lru_key = map
                 .iter()
@@ -353,7 +310,6 @@ impl VmmZone2A {
             }
         }
 
-        // Launch outside lock if needed? Launching under lock prevents duplicate VMs for same binary (`INV-2A-1`).
         let session = Arc::new(Mutex::new(self.launch_session(binary_sha256, sample_path)?));
         map.insert(binary_sha256, Arc::clone(&session));
         Ok(session)
@@ -377,7 +333,6 @@ impl Zone2ATransport for VmmZone2A {
                     CapabilityMatrix::wave1_default().with_process_jailed_degraded()
                 }
             },
-            // INV-TIER-1: when no tier can be proven, every worker operation is unsupported.
             Err(_) => CapabilityMatrix::new(),
         }
     }
@@ -448,12 +403,6 @@ impl Drop for VmmZone2A {
     }
 }
 
-// ===========================================================================
-// 2. LocalGuestZone2A (Debug/test-only unprivileged transport running `lyse-guest`)
-// ===========================================================================
-
-/// Configuration for [`LocalGuestZone2A`] (compiled out of release builds unless
-/// `local-guest-test` is explicitly enabled).
 #[cfg(any(test, debug_assertions, feature = "local-guest-test"))]
 #[derive(Debug, Clone)]
 pub struct LocalGuestConfig {
@@ -464,19 +413,11 @@ pub struct LocalGuestConfig {
     pub w_ghidra_bin: Option<PathBuf>,
     pub w_dex_bin: Option<PathBuf>,
     pub w_apple_bin: Option<PathBuf>,
-    /// `w-sleigh` (`SolveTransform`, `EvalFn`). [`LocalGuestConfig::new`] finds an
-    /// executable `w-sleigh` next to `w_native_bin`; set `None` to run without it.
     pub w_sleigh_bin: Option<PathBuf>,
-    /// Compiled SLEIGH specifications for `w-sleigh` (`--sleigh-dir`). Defaults to
-    /// `$LYSE_SLEIGH_DIR`; `None` leaves the choice to `w-sleigh`.
     pub sleigh_dir: Option<PathBuf>,
-    /// Extra `w-native` arguments, passed before `--sample <sample>` (`--w-native-arg`).
     pub w_native_args: Vec<OsString>,
-    /// Extra `w-kuna` arguments, e.g. `--kuna-bin <path>` (`--w-kuna-arg`).
     pub w_kuna_args: Vec<OsString>,
-    /// Extra `w-ghidra` arguments (`--w-ghidra-arg`).
     pub w_ghidra_args: Vec<OsString>,
-    /// Extra `w-sleigh` arguments (`--w-sleigh-arg`).
     pub w_sleigh_args: Vec<OsString>,
     isolation_tier: IsolationTier,
     pub max_live_vms: usize,
@@ -487,10 +428,6 @@ pub struct LocalGuestConfig {
 
 #[cfg(any(test, debug_assertions, feature = "local-guest-test"))]
 impl LocalGuestConfig {
-    /// Create a dev/test configuration for [`LocalGuestZone2A`].
-    ///
-    /// Defaults strictly to [`IsolationTier::ProcessJailedDegraded`] so local-guest
-    /// never claims `microvm-strict` in `caps.tsv` or footers.
     pub fn new(sock_dir: PathBuf, lyse_guest_bin: PathBuf, w_native_bin: PathBuf) -> Self {
         let w_sleigh_bin = sibling_executable(&w_native_bin, "w-sleigh");
         Self {
@@ -521,8 +458,6 @@ impl LocalGuestConfig {
         self.isolation_tier
     }
 
-    /// The extra `w-sleigh` arguments: `--w-sleigh-arg`s, then `--sleigh-dir <dir>` unless
-    /// those already name one (`w-sleigh` rejects `--sleigh-dir` given twice).
     fn w_sleigh_extra_args(&self) -> Vec<OsString> {
         let mut args = self.w_sleigh_args.clone();
         if let Some(dir) = &self.sleigh_dir
@@ -534,15 +469,12 @@ impl LocalGuestConfig {
         args
     }
 
-    /// Override the declared isolation tier for unit-test harnesses ONLY.
-    /// Never call outside test harnesses: `LocalGuestZone2A` provides no microVM boundary.
     pub fn with_isolation_tier_for_test_only(mut self, tier: IsolationTier) -> Self {
         self.isolation_tier = tier;
         self
     }
 }
 
-/// `name` in the directory of `bin`, when it is an executable regular file.
 #[cfg(any(test, debug_assertions, feature = "local-guest-test"))]
 fn sibling_executable(bin: &Path, name: &str) -> Option<PathBuf> {
     let candidate = bin.parent()?.join(name);
@@ -569,12 +501,6 @@ impl Drop for LiveLocalGuestSession {
     }
 }
 
-/// Dev & integration Zone 2A transport that spawns one isolated `lyse-guest --zone 2a`
-/// supervisor per `binary_sha256` over a unique per-session Unix socket (`INV-2A-1`, `INV-2A-3`),
-/// binding each supervisor's workers (via `--w-<name>-arg --sample <path>`, no wrapper scripts)
-/// strictly to that binary's immutable `0444` sample.
-///
-/// Compiled out of release builds unless the `local-guest-test` feature is explicitly enabled.
 #[cfg(any(test, debug_assertions, feature = "local-guest-test"))]
 pub struct LocalGuestZone2A {
     config: LocalGuestConfig,
@@ -591,9 +517,6 @@ impl LocalGuestZone2A {
         })
     }
 
-    /// Append `--<worker> <bin>` and, for each of `extra` then `--sample <sample>`, a
-    /// `--<worker>-arg <arg>` pair, so `lyse-guest` execs the worker directly with its
-    /// arguments (no wrapper script).
     fn push_worker(
         cmd: &mut Command,
         flag: &str,
@@ -699,7 +622,6 @@ impl LocalGuestZone2A {
                 .arg(sample_path);
         }
 
-        // INV-RED-5: never forward guest console/stderr to host output.
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -920,7 +842,6 @@ mod local_guest_tests {
         let new =
             || LocalGuestConfig::new(dir.join("sock"), dir.join("lyse-guest"), native.clone());
 
-        // Absent, or present but not executable: not provisioned.
         let cfg = new();
         assert_eq!(cfg.w_sleigh_bin, None);
         let sleigh = dir.join("w-sleigh");
@@ -929,7 +850,6 @@ mod local_guest_tests {
         fs::create_dir_all(dir.join("w-sleigh.d")).unwrap();
         assert_eq!(sibling_executable(&native, "w-sleigh.d"), None);
 
-        // Executable next to w-native: discovered and reported to the daemon.
         make_file(&sleigh, 0o755);
         let mut cfg = new();
         assert_eq!(cfg.w_sleigh_bin.as_deref(), Some(sleigh.as_path()));
@@ -963,7 +883,6 @@ mod local_guest_tests {
         ];
         assert_eq!(args, want.map(OsStr::new));
 
-        // An explicit `--w-sleigh-arg --sleigh-dir` wins over the configured directory.
         let mut explicit = cfg.clone();
         explicit.w_sleigh_args = vec!["--sleigh-dir".into(), "/explicit".into()];
         assert_eq!(
@@ -971,7 +890,6 @@ mod local_guest_tests {
             vec![OsString::from("--sleigh-dir"), OsString::from("/explicit")]
         );
 
-        // An explicit `None` turns it off.
         cfg.w_sleigh_bin = None;
         assert!(!LocalGuestZone2A::new(cfg).unwrap().sleigh_provisioned());
         fs::remove_dir_all(&dir).unwrap();

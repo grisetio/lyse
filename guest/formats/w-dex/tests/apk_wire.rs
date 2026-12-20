@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Zone 2A APK wire mode: `MobileContainerFacts`, native `.so` slice discovery and
-//! chunked extraction, non-APK fallthrough, hostile entries, and INV-RED canary checks.
-
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -28,18 +25,13 @@ const CANARY: &str = "CANARY_APK_SECRET_991122";
 const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
 
-// ---------------------------------------------------------------------------
-// Synthetic sample builders
-// ---------------------------------------------------------------------------
-
-/// Minimal 64-bit little-endian ELF shared object header followed by `body_len` bytes.
 fn build_elf(machine: u16, body_len: usize, seed: u8) -> Vec<u8> {
     let mut h = vec![0u8; 64];
     h[..4].copy_from_slice(b"\x7fELF");
-    h[4] = 2; // ELFCLASS64
-    h[5] = 1; // ELFDATA2LSB
-    h[6] = 1; // EV_CURRENT
-    h[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    h[4] = 2;
+    h[5] = 1;
+    h[6] = 1;
+    h[16..18].copy_from_slice(&3u16.to_le_bytes());
     h[18..20].copy_from_slice(&machine.to_le_bytes());
     h[20..24].copy_from_slice(&1u32.to_le_bytes());
     h[52..54].copy_from_slice(&64u16.to_le_bytes());
@@ -61,7 +53,6 @@ fn write_uleb128(buf: &mut Vec<u8>, mut val: u32) {
     }
 }
 
-/// DEX 041 with one class (`class_desc`), one method (`method_name`), and extra strings.
 fn build_dex(class_desc: &str, method_name: &str, extra: &[&str]) -> Vec<u8> {
     let mut strings = vec![class_desc, "Ljava/lang/Object;", method_name];
     strings.extend_from_slice(extra);
@@ -149,8 +140,6 @@ fn build_string_pool(strings: &[&str], utf8: bool) -> Vec<u8> {
     chunk
 }
 
-/// AXML document with string pool `strings` and one start element per entry of
-/// `element_names` (indices into `strings`).
 fn build_axml(strings: &[&str], element_names: &[u32], utf8: bool) -> Vec<u8> {
     let mut body = build_string_pool(strings, utf8);
     for (line, &name_idx) in element_names.iter().enumerate() {
@@ -158,13 +147,13 @@ fn build_axml(strings: &[&str], element_names: &[u32], utf8: bool) -> Vec<u8> {
         body.extend_from_slice(&16u16.to_le_bytes());
         body.extend_from_slice(&36u32.to_le_bytes());
         body.extend_from_slice(&(line as u32 + 1).to_le_bytes());
-        body.extend_from_slice(&u32::MAX.to_le_bytes()); // comment
-        body.extend_from_slice(&u32::MAX.to_le_bytes()); // ns
+        body.extend_from_slice(&u32::MAX.to_le_bytes());
+        body.extend_from_slice(&u32::MAX.to_le_bytes());
         body.extend_from_slice(&name_idx.to_le_bytes());
-        body.extend_from_slice(&20u16.to_le_bytes()); // attr_start
-        body.extend_from_slice(&20u16.to_le_bytes()); // attr_size
-        body.extend_from_slice(&0u16.to_le_bytes()); // attr_count
-        body.extend_from_slice(&[0u8; 6]); // id/class/style idx
+        body.extend_from_slice(&20u16.to_le_bytes());
+        body.extend_from_slice(&20u16.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&[0u8; 6]);
     }
     let mut out = Vec::new();
     out.extend_from_slice(&RES_XML_TYPE.to_le_bytes());
@@ -174,7 +163,6 @@ fn build_axml(strings: &[&str], element_names: &[u32], utf8: bool) -> Vec<u8> {
     out
 }
 
-/// Manifest with 2 permissions and 2 components; extra strings go into the pool.
 fn build_manifest(extra: &[&str], utf8: bool) -> Vec<u8> {
     let mut strings = vec![
         "manifest",
@@ -237,7 +225,7 @@ fn build_zip(entries: &[Entry<'_>], sig_ids: &[u32]) -> Vec<u8> {
         cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
         cd.extend_from_slice(&(e.payload.len() as u32).to_le_bytes());
         cd.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
-        cd.extend_from_slice(&[0u8; 12]); // extra, comment, disk, int attr, ext attr
+        cd.extend_from_slice(&[0u8; 12]);
         cd.extend_from_slice(&lfh_off.to_le_bytes());
         cd.extend_from_slice(e.name);
     }
@@ -266,7 +254,6 @@ fn build_zip(entries: &[Entry<'_>], sig_ids: &[u32]) -> Vec<u8> {
     out
 }
 
-/// Synthetic APK plus the expected native slices `(entry_index, format, bytes)`.
 struct DemoApk {
     bytes: Vec<u8>,
     slices: Vec<(u32, TargetFormatIsa, Vec<u8>)>,
@@ -287,17 +274,17 @@ fn demo_apk() -> DemoApk {
     let fake = b"MZ not an elf, padded to look like a header ............................".to_vec();
     let bytes = build_zip(
         &[
-            entry("AndroidManifest.xml", &manifest, true), // 0
-            entry("classes.dex", &dex, true),              // 1
-            entry("lib/x86_64/libdemo.so", &x86, true),    // 2
-            entry("assets/readme.txt", b"hello", false),   // 3
-            entry("lib/arm64-v8a/libdemo.so", &arm_stored, false), // 4
-            entry("lib/arm64-v8a/../../evil.so", &traversal, false), // 5
-            entry("lib/arm64-v8a/libfake.so", &fake, false), // 6
-            entry("lib/arm64-v8a/libz.so", &arm_deflated, true), // 7
-            entry("lib/arm64-v8a/libwrong.so", &x86_in_arm_dir, false), // 8
-            entry("lib/armeabi-v7a/libdemo.so", &arm_stored, false), // 9
-            entry("lib\\arm64-v8a\\libbs.so", &arm_stored, false), // 10
+            entry("AndroidManifest.xml", &manifest, true),
+            entry("classes.dex", &dex, true),
+            entry("lib/x86_64/libdemo.so", &x86, true),
+            entry("assets/readme.txt", b"hello", false),
+            entry("lib/arm64-v8a/libdemo.so", &arm_stored, false),
+            entry("lib/arm64-v8a/../../evil.so", &traversal, false),
+            entry("lib/arm64-v8a/libfake.so", &fake, false),
+            entry("lib/arm64-v8a/libz.so", &arm_deflated, true),
+            entry("lib/arm64-v8a/libwrong.so", &x86_in_arm_dir, false),
+            entry("lib/armeabi-v7a/libdemo.so", &arm_stored, false),
+            entry("lib\\arm64-v8a\\libbs.so", &arm_stored, false),
         ],
         &[0x7109_871a, 0xf053_68c0],
     );
@@ -359,10 +346,6 @@ fn err_code(r: WorkerResponse) -> ErrorCode {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Library tests
-// ---------------------------------------------------------------------------
-
 #[test]
 fn facts_list_verified_native_slices_in_cd_order_with_arm64_primary() {
     let demo = demo_apk();
@@ -407,7 +390,6 @@ fn facts_list_verified_native_slices_in_cd_order_with_arm64_primary() {
             .windows(2)
             .all(|w| w[0].entry_index < w[1].entry_index)
     );
-    // The first arm64-v8a slice is primary even though an x86_64 slice comes first.
     let primaries: Vec<u32> = facts
         .embedded_slices
         .iter()
@@ -416,7 +398,6 @@ fn facts_list_verified_native_slices_in_cd_order_with_arm64_primary() {
         .collect();
     assert_eq!(primaries, vec![4]);
 
-    // Wire roundtrip through the validating codec.
     let frame = facts_frame(&facts);
     let decoded = WorkerResponse::decode_frame(&frame, MAX_FRAME_LEN).unwrap();
     assert_eq!(
@@ -468,19 +449,16 @@ fn chunked_extraction_reconstructs_byte_exact_slices() {
         }
 
         let len = expected.len() as u64;
-        // A chunk ending exactly at the end reports eof with data.
         let (tail, eof) =
             extract_apk_slice_chunk(&demo.bytes, meta.entry_index, len - 5, 5, &limits).unwrap();
         assert_eq!(
             (tail.as_slice(), eof),
             (&expected[expected.len() - 5..], true)
         );
-        // A chunk stopping before the end does not.
         let (mid, eof) =
             extract_apk_slice_chunk(&demo.bytes, meta.entry_index, len - 6, 5, &limits).unwrap();
         assert_eq!(mid.len(), 5);
         assert!(!eof);
-        // offset >= len yields an empty eof chunk.
         for offset in [len, len + 1, u64::MAX] {
             let (empty, eof) =
                 extract_apk_slice_chunk(&demo.bytes, meta.entry_index, offset, 16, &limits)
@@ -500,18 +478,17 @@ fn extraction_refuses_non_slice_hostile_and_invalid_requests() {
             .code
     };
     assert_eq!(code(demo.dex_index, 16), ErrorCode::InvalidRequest);
-    assert_eq!(code(0, 16), ErrorCode::InvalidRequest); // AndroidManifest.xml
+    assert_eq!(code(0, 16), ErrorCode::InvalidRequest);
     assert_eq!(code(demo.traversal_index, 16), ErrorCode::InvalidRequest);
     assert_eq!(code(demo.fake_so_index, 16), ErrorCode::InvalidRequest);
     assert_eq!(code(demo.mislabeled_index, 16), ErrorCode::InvalidRequest);
-    assert_eq!(code(9, 16), ErrorCode::InvalidRequest); // unsupported ABI
-    assert_eq!(code(10, 16), ErrorCode::InvalidRequest); // backslash path
+    assert_eq!(code(9, 16), ErrorCode::InvalidRequest);
+    assert_eq!(code(10, 16), ErrorCode::InvalidRequest);
     assert_eq!(code(11, 16), ErrorCode::NotFound);
     assert_eq!(code(u32::MAX, 16), ErrorCode::NotFound);
     assert_eq!(code(4, 0), ErrorCode::InvalidRequest);
     assert_eq!(code(4, 4 * 1024 * 1024 + 1), ErrorCode::InvalidRequest);
 
-    // None of the refused entries appear as slices.
     let facts = inspect_apk_facts(&demo.bytes, &limits).unwrap();
     let listed: Vec<u32> = facts
         .embedded_slices
@@ -570,7 +547,6 @@ fn non_apk_zips_are_unsupported_so_lysed_falls_through_to_ipa() {
         &[],
     );
     let plain = build_zip(&[entry("readme.txt", b"hi", false)], &[]);
-    // A root classes.dex without DEX magic is not an APK marker.
     let fake_dex = build_zip(&[entry("classes.dex", b"not a dex file", false)], &[]);
     let unsupported = TypedError::new(ErrorCode::Unsupported, 1);
     for zip in [&ipa, &plain, &fake_dex] {
@@ -677,7 +653,6 @@ fn canary_in_names_axml_and_dex_never_reaches_wire_frames() {
         &[0x7109_871a],
     );
 
-    // The sample itself carries the canary, so the checks below are not vacuous.
     assert!(apk.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()));
 
     let facts = inspect_apk_facts(&apk, &DexLimits::default()).unwrap();
@@ -688,7 +663,6 @@ fn canary_in_names_axml_and_dex_never_reaches_wire_frames() {
     assert_no_canary("facts frame", &facts_frame(&facts));
     assert_no_canary("facts debug", format!("{facts:?}").as_bytes());
 
-    // Every error path is closed too.
     for index in [0u32, 1, 3, 4, 99] {
         let resp = handle_wire_request(
             &WorkerRequest::ExtractContainerSlice {
@@ -790,10 +764,6 @@ fn wire_handler_checks_sample_identity_and_request_kind() {
     assert_eq!(err_code(scan), ErrorCode::Unsupported);
 }
 
-// ---------------------------------------------------------------------------
-// Subprocess wire test
-// ---------------------------------------------------------------------------
-
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -815,8 +785,6 @@ impl Drop for TempDir {
     }
 }
 
-/// Run `w-dex --wire --sample <path>` with `stdin` bytes; returns the decoded response
-/// and raw stdout, after asserting exit 0 and an empty stderr.
 fn run_wire(sample: &std::path::Path, stdin: &[u8]) -> (WorkerResponse, Vec<u8>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_w-dex"))
         .arg("--wire")
@@ -856,7 +824,6 @@ fn wire_subprocess_inspects_and_extracts_over_pipes() {
         inspect_apk_facts(&demo.bytes, &DexLimits::default()).unwrap()
     );
 
-    // Pull the deflated arm64 slice in 4000-byte chunks, one process per chunk.
     let meta = facts
         .embedded_slices
         .iter()
@@ -882,7 +849,6 @@ fn wire_subprocess_inspects_and_extracts_over_pipes() {
     }
     assert_eq!(sha256(&got), *meta.sha256.as_bytes());
 
-    // Wrong hash, malformed frame, and missing sample all answer with an error frame.
     let mismatch = WorkerRequest::InspectApk {
         binary_sha256: BinarySha256::digest(b"x"),
         file_size: demo.bytes.len() as u64,

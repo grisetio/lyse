@@ -1,19 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-sleigh` binary: the resident Zone 2A SLEIGH worker. It serves `SolveTransform` (pure-static
-//! p-code lifting and inversion) and `EvalFn` (snapshot-reset concrete micro-emulation) over
-//! stdin/stdout via `lyse_proto::wire`, with the same framing as `w-native`.
-//!
-//! The sample is read and hashed once at start (Zone 2A serves one immutable sample per VM,
-//! INV-2A-1). Parsed slices and their emulator sessions are cached by `SliceSha256` for the life
-//! of the process; a universal Mach-O is indexed by the hash of every architecture slice. A
-//! request the worker cannot answer gets a closed `WorkerResponse::Error` and the loop goes on;
-//! clean EOF on stdin ends the process with status 0.
-//!
-//! On Linux, `--lockdown` installs `lyse_jail::lock_down_no_exec()` (INV-2A-5 `strict-rust`)
-//! after the sample is read and before any wire frame is parsed. `icicle-vm` runs in
-//! interpreter mode, so it never needs executable memory.
-
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -30,7 +16,6 @@ use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64};
 use w_verify::binary::{ParsedTarget, extract_slice, parse_target_slice};
 use w_verify::z2a_emu::{ImportSlot, Z2aEmuSession, elf_import_slots, unsupported_eval_result};
 
-/// Maximum incoming `WorkerRequest` payload accepted by `w-sleigh` (1 MiB).
 const MAX_REQUEST_LEN: usize = 1024 * 1024;
 
 const USAGE: &str = "\
@@ -95,11 +80,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cmd, &'static 
     }))
 }
 
-/// The emulator session of a slice, built on its first `EvalFn`.
 enum SessionSlot {
     Unbuilt,
     Ready(Box<Z2aEmuSession>),
-    /// The slice cannot be emulated; every `EvalFn` answers `Unsupported`.
     Failed,
 }
 
@@ -109,16 +92,13 @@ struct CachedSlice {
     session: SessionSlot,
 }
 
-/// The resident worker state: one immutable sample and its parsed-slice cache.
 struct SleighWorker {
     sample: Vec<u8>,
     sleigh_dir: PathBuf,
-    /// Every slice of the sample, by `SliceSha256`.
     slice_ids: HashMap<[u8; 32], SliceId>,
     cache: HashMap<[u8; 32], CachedSlice>,
 }
 
-/// The slices of a sample: the whole file, and each architecture of a universal Mach-O.
 fn index_slices(sample: &[u8]) -> HashMap<[u8; 32], SliceId> {
     let mut ids = HashMap::new();
     ids.insert(*SliceSha256::digest(sample).as_bytes(), SliceId::Thin);
@@ -167,8 +147,6 @@ impl SleighWorker {
         }
     }
 
-    /// Answer one request; a panic inside the engines drops every cached session and is
-    /// answered `E_INTERNAL`, so the resident loop keeps serving.
     fn handle(&mut self, req: &WorkerRequest) -> WorkerResponse {
         match catch_unwind(AssertUnwindSafe(|| self.dispatch(req))) {
             Ok(resp) => resp,
@@ -187,7 +165,6 @@ impl SleighWorker {
         }
     }
 
-    /// The cached slice with hash `sha`, parsed on first use.
     fn slice(&mut self, sha: SliceSha256) -> Result<&mut CachedSlice, ErrorCode> {
         let key = *sha.as_bytes();
         if !self.cache.contains_key(&key) {
@@ -257,7 +234,6 @@ impl SleighWorker {
     }
 }
 
-/// Encode a response frame safely; fall back to a closed `E_INTERNAL` frame if caps fail.
 fn encode_response_safe(resp: &WorkerResponse) -> Vec<u8> {
     resp.encode_frame().unwrap_or_else(|_| {
         error(ErrorCode::Internal)
@@ -304,8 +280,6 @@ fn read_request_frame<R: Read>(r: &mut R) -> io::Result<Option<IncomingFrame>> {
     ))
 }
 
-/// Serve `WorkerRequest` frames from `input` until clean EOF, writing closed `WorkerResponse`
-/// frames to `output`.
 fn serve<R: Read, W: Write>(
     worker: &mut SleighWorker,
     mut input: R,
@@ -344,7 +318,6 @@ fn apply_lockdown() -> Result<(), &'static str> {
     Err("E_UNSUPPORTED: lockdown requires Linux")
 }
 
-/// Run the worker over `input` / `output` and return the process exit status.
 fn run<R: Read, W: Write>(args: impl IntoIterator<Item = OsString>, input: R, output: W) -> u8 {
     let opts = match parse_args(args) {
         Ok(Cmd::Run(o)) => o,
@@ -460,7 +433,6 @@ void xor_ks(u8 *buf, size_t n) { for (size_t i = 0; i < n; i++) buf[i] ^= KS[i &
         0x0d,
     ];
 
-    /// A static x86-64 ELF holding `xor_ks`, and the function's VA.
     fn xor_fixture(dir: &Path) -> (Vec<u8>, u64) {
         let c = dir.join("xor.c");
         let o = dir.join("xor.o");
@@ -506,7 +478,6 @@ void xor_ks(u8 *buf, size_t n) { for (size_t i = 0; i < n; i++) buf[i] ^= KS[i &
         dir
     }
 
-    /// A universal Mach-O header wrapping `slice` as its only (x86-64) architecture.
     fn fat_wrap(slice: &[u8]) -> Vec<u8> {
         let mut fat = Vec::new();
         for word in [
@@ -568,7 +539,6 @@ void xor_ks(u8 *buf, size_t n) { for (size_t i = 0; i < n; i++) buf[i] ^= KS[i &
         let fat = fat_wrap(&elf);
         let sample_path = dir.join("sample.bin");
         std::fs::write(&sample_path, &fat).expect("write sample");
-        // The x86-64 slice of the universal file, addressed by its own hash.
         let sha = SliceSha256::digest(&elf);
 
         let input: Vec<u8> = (0..16u8).map(|i| i.wrapping_mul(29)).collect();
@@ -622,7 +592,6 @@ void xor_ks(u8 *buf, size_t n) { for (size_t i = 0; i < n; i++) buf[i] ^= KS[i &
             call.clone(),
         ];
         let mut wire = frames(&reqs);
-        // A frame that does not decode is rejected without ending the loop.
         wire.extend_from_slice(&3u32.to_le_bytes());
         wire.extend_from_slice(&[0xff, 0xff, 0xff]);
         wire.extend_from_slice(&frames(std::slice::from_ref(&call)));

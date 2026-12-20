@@ -1,14 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Minimal ELF64 and Mach-O 64 writers for synthetic Go test binaries.
-//!
-//! They emit only what `object` needs to find sections: an ELF header with a
-//! section table, or a Mach-O header with `LC_SEGMENT_64` commands.
-
-/// `(name, virtual address, contents)`.
 pub type Section<'a> = (&'a [u8], u64, &'a [u8]);
 
-/// Little-endian ELF64 executable with the given `PROGBITS` sections.
 pub fn elf64(machine: u16, sections: &[Section<'_>]) -> Vec<u8> {
     let mut f = vec![0u8; 64];
     let mut placed = Vec::new();
@@ -72,10 +65,8 @@ fn name16(n: &[u8]) -> [u8; 16] {
     a
 }
 
-/// `(segment name, vmaddr, sections)`; section addresses are assigned in order.
 pub type Segment<'a> = (&'a [u8], u64, Vec<(&'a [u8], &'a [u8])>);
 
-/// Little-endian arm64 Mach-O 64 executable.
 pub fn macho64(segments: &[Segment<'_>]) -> Vec<u8> {
     let nsects: usize = segments.iter().map(|s| s.2.len()).sum();
     let sizeofcmds = segments.len() * 72 + nsects * 80;

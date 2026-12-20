@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Unix socket client for `lysed.sock` (§3.4, §3.6, `SCM_RIGHTS` FD passing).
-
 use std::io::Write;
 use std::os::fd::BorrowedFd;
 use std::os::unix::net::UnixStream;
@@ -19,10 +17,8 @@ use lyse_proto::wire::{
 
 use crate::error::CliError;
 
-/// Default wait timeout when `--wait` is passed without `--timeout`.
 pub const DEFAULT_WAIT_TIMEOUT_SECS: u32 = 300;
 
-/// Terminal status returned by [`wait_for_job`].
 #[derive(Debug, Clone)]
 pub struct TerminalJob {
     pub state: JobState,
@@ -42,7 +38,6 @@ fn connect_daemon(sock_path: &Path) -> Result<UnixStream, CliError> {
     Ok(stream)
 }
 
-/// Send one typed request to `lysed.sock` and read one typed response.
 pub fn send_request(sock_path: &Path, req: &DaemonRequest) -> Result<DaemonResponse, CliError> {
     let mut stream = connect_daemon(sock_path)?;
     write_frame(&mut stream, req).map_err(|_| {
@@ -53,13 +48,8 @@ pub fn send_request(sock_path: &Path, req: &DaemonRequest) -> Result<DaemonRespo
     })
 }
 
-/// Extra time allowed beyond a trace's wall-clock budget for VM launch and revert.
 pub const RUN_TRACE_OVERHEAD_SECS: u64 = 120;
 
-/// Send `DaemonRequest::RunTrace` and read the closed `RunTraceResponse` (§5.7).
-///
-/// The trace runs to completion in `lysed`, so the read timeout is the script's
-/// wall-clock budget plus [`RUN_TRACE_OVERHEAD_SECS`].
 pub fn send_run_trace(
     sock_path: &Path,
     req: Zone3TraceRequest,
@@ -83,7 +73,6 @@ pub fn send_run_trace(
     })
 }
 
-/// Send `DaemonRequest::TransferClaims` and read the closed [`TransferClaimsDaemonResponse`] (§4.3).
 pub fn send_transfer_claims(
     sock_path: &Path,
     src_slice_sha256: SliceSha256,
@@ -114,7 +103,6 @@ pub fn send_transfer_claims(
     })
 }
 
-/// Send `DaemonRequest::Open` together with a read-only sample file descriptor via `SCM_RIGHTS` (§3.6).
 pub fn send_open_with_fd(
     sock_path: &Path,
     expected_size: u64,
@@ -143,15 +131,8 @@ pub fn send_open_with_fd(
     })
 }
 
-/// Extra read-timeout slack beyond the requested wait for one `WaitJob` round trip.
 const WAIT_JOB_SLACK_SECS: u64 = 10;
 
-/// Block until `job_id` reaches a terminal state or `timeout_secs` elapses (§3.4).
-///
-/// Sends one `DaemonRequest::WaitJob`: `lysed` parks the request on a condition
-/// variable and answers the moment the job ends, so the CLI never polls. Only an
-/// older daemon that rejects `WaitJob` with `E_INVALID_REQUEST` falls back to
-/// polling `JobStatus` with bounded backoff.
 pub fn wait_for_job(
     sock_path: &Path,
     job_id: JobId,
@@ -194,7 +175,6 @@ pub fn wait_for_job(
     }
 }
 
-/// Map a `JobStatus`-style answer to `Some(terminal)`, `None` (still running), or an error.
 fn terminal_from_status(
     resp: DaemonResponse,
     job_id: JobId,
@@ -231,7 +211,6 @@ fn terminal_from_status(
     }
 }
 
-/// Legacy fallback: poll `JobStatus` until terminal or `timeout_secs` elapses.
 fn poll_for_job(
     sock_path: &Path,
     job_id: JobId,
@@ -258,7 +237,6 @@ fn poll_for_job(
     }
 }
 
-/// One non-blocking `JobStatus` query: `Some(terminal)` or `None` while the job runs.
 pub fn job_status_once(sock_path: &Path, job_id: JobId) -> Result<Option<TerminalJob>, CliError> {
     let resp = send_request(sock_path, &DaemonRequest::JobStatus { job_id })?;
     terminal_from_status(resp, job_id, 0)

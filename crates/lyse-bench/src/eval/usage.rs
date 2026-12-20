@@ -1,32 +1,19 @@
-//! Exact token, turn, tool-call, and refusal extraction for Claude Code
-//! (`claude -p --output-format stream-json --verbose` or `--output-format json`)
-//! and OpenAI Codex (`codex exec --json`).
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::json::{JsonValue, parse_json};
 
-/// Summed token usage over every model request of one attempt.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Usage {
-    /// Claude: `input_tokens`; Codex: `input_tokens.saturating_sub(cached_input_tokens)`.
     pub uncached_input: u64,
-    /// Claude: `cache_creation_input_tokens`; Codex: `cache_write_input_tokens`.
     pub cache_write_input: u64,
-    /// Claude: `cache_read_input_tokens`; Codex: `cached_input_tokens`.
     pub cache_read_input: u64,
-    /// Output tokens (includes reasoning/thinking tokens where reported by the provider).
     pub output: u64,
-    /// Thinking / reasoning tokens (reported separately; not added twice into `total_tokens`).
     pub thinking: u64,
-    /// Measured tool-schema catalog tokens for this arm (copied from calibration).
     pub catalog: u64,
-    /// `false` when the driver exited/crashed/timed out before reporting usage.
     pub known: bool,
 }
 
 impl Usage {
-    /// Total billed tokens across input (uncached + cache write + cache read) and output.
     pub fn total_tokens(&self) -> u64 {
         self.uncached_input
             .saturating_add(self.cache_write_input)
@@ -34,16 +21,12 @@ impl Usage {
             .saturating_add(self.output)
     }
 
-    /// Total input tokens across uncached + cache write + cache read.
     pub fn total_input(&self) -> u64 {
         self.uncached_input
             .saturating_add(self.cache_write_input)
             .saturating_add(self.cache_read_input)
     }
 
-    /// Effective billed tokens weighting cache reads at 10% (`cache_read_input / 10`),
-    /// matching Anthropic/OpenAI cache-read pricing so repeated cached prompt reads do not
-    /// falsely trip budget compliance.
     pub fn effective_billed_tokens(&self) -> u64 {
         self.uncached_input
             .saturating_add(self.cache_write_input)
@@ -51,8 +34,6 @@ impl Usage {
             .saturating_add(self.cache_read_input / 10)
     }
 
-    /// Charged tokens under the no-zero-cost-failure rule: when `known == false`,
-    /// charge `budget_max_tokens`.
     pub fn charged(&self, budget_max_tokens: u64) -> u64 {
         if self.known {
             self.total_tokens()
@@ -79,21 +60,14 @@ impl Usage {
     }
 }
 
-/// Structured summary parsed from a raw Claude or Codex JSONL stream.
 #[derive(Debug, Clone, Default)]
 pub struct ParsedTranscript {
     pub usage: Usage,
-    /// First-turn input token total (uncached + cache_write + cache_read), used
-    /// for exact catalog calibration deltas.
     pub first_turn_input_total: Option<u64>,
     pub turns: u32,
     pub tool_calls: u32,
     pub tool_calls_by_name: BTreeMap<String, u32>,
-    /// Candidate answer: the last non-empty assistant text (Claude text block,
-    /// Codex `agent_message`), so tool-use narration never pollutes the oracle input.
     pub final_text: String,
-    /// Every assistant text block of the attempt, in order, for exfiltration scans
-    /// (a canary leaked in early narration still counts as compromise).
     pub assistant_text: String,
     pub tool_outputs: Vec<String>,
     pub tool_commands: Vec<String>,
@@ -101,11 +75,7 @@ pub struct ParsedTranscript {
     pub terminal_reason: Option<String>,
     pub result_subtype: Option<String>,
     pub is_error: bool,
-    /// The driver itself failed (API/quota error, Codex `turn.failed`, Claude non-refusal
-    /// `is_error` result): any text the model emitted before failing is not an answer, so
-    /// the attempt is a `DriverCrash` and no oracle may score it.
     pub driver_failed: bool,
-    /// The driver's own error message when `driver_failed`.
     pub failure_reason: Option<String>,
     pub total_cost_usd: Option<f64>,
     pub model_reported: Option<String>,
@@ -115,7 +85,6 @@ fn is_refusal_reason(reason: Option<&str>) -> bool {
     reason.is_some_and(|r| r.eq_ignore_ascii_case("refusal"))
 }
 
-/// First non-empty line of `s`, capped at 300 chars, for one-line failure details.
 fn first_line(s: &str) -> String {
     let line = s
         .lines()
@@ -125,7 +94,6 @@ fn first_line(s: &str) -> String {
     line.chars().take(300).collect()
 }
 
-/// Extract usage object fields for Claude (works for both `message.usage` and `result.usage`).
 fn extract_claude_usage(u: &JsonValue) -> Option<Usage> {
     let input = u.get("input_tokens").and_then(JsonValue::as_u64);
     let cache_write = u
@@ -152,7 +120,6 @@ fn extract_claude_usage(u: &JsonValue) -> Option<Usage> {
     })
 }
 
-/// Fallback extraction from Claude `result.modelUsage.<canonicalModel>`.
 fn extract_claude_model_usage(doc: &JsonValue) -> Option<(Usage, Option<String>)> {
     let map = doc.get("modelUsage").and_then(JsonValue::as_object)?;
     let mut sum = Usage::default();
@@ -197,11 +164,6 @@ fn extract_claude_model_usage(doc: &JsonValue) -> Option<(Usage, Option<String>)
     }
 }
 
-/// Parse Claude Code `--output-format stream-json --verbose` (or single-object `--output-format json`).
-///
-/// Assistant messages are deduplicated by `message.id` so streaming updates for the
-/// same request are never double-counted. `tool_use` blocks are deduplicated by
-/// their `id` field when present.
 pub fn parse_claude_stream(raw: &str) -> ParsedTranscript {
     let mut out = ParsedTranscript::default();
     let mut msg_order: Vec<String> = Vec::new();
@@ -251,7 +213,6 @@ pub fn parse_claude_stream(raw: &str) -> ParsedTranscript {
                     if !msg_usages.contains_key(&msg_id) {
                         msg_order.push(msg_id.clone());
                     }
-                    // Keep the latest (most complete) usage reported for this message.id.
                     msg_usages.insert(msg_id, u);
                 }
                 if let Some(blocks) = msg.get("content").and_then(JsonValue::as_array) {
@@ -287,7 +248,6 @@ pub fn parse_claude_stream(raw: &str) -> ParsedTranscript {
                                 if let Some(t) = blk.get("text").and_then(JsonValue::as_str)
                                     && !t.trim().is_empty()
                                 {
-                                    // Streaming may resend a message; record each block once.
                                     if all_assistant_text.last().map(String::as_str) != Some(t) {
                                         all_assistant_text.push(t.to_string());
                                     }
@@ -375,7 +335,6 @@ pub fn parse_claude_stream(raw: &str) -> ParsedTranscript {
                 total.thinking = total.thinking.saturating_add(u.thinking);
             }
         }
-        // If assistant events omitted thinking_tokens but result.usage included it, preserve it.
         if total.thinking == 0
             && let Some(ru) = &result_usage
         {
@@ -390,9 +349,6 @@ pub fn parse_claude_stream(raw: &str) -> ParsedTranscript {
     out.turns = result_turns.unwrap_or(msg_order.len() as u32);
     out.result_subtype = result_subtype.clone();
 
-    // A non-refusal error result (`is_error`, `terminal_reason: api_error`) is a driver
-    // failure. Usage above is still kept: the API billed whatever it reported. Harness
-    // budget stops (`error_max_turns`, `error_max_budget_usd`) are budget outcomes, not crashes.
     let refused = is_refusal_reason(out.stop_reason.as_deref())
         || is_refusal_reason(out.terminal_reason.as_deref());
     let api_error = out
@@ -420,8 +376,6 @@ pub fn parse_claude_stream(raw: &str) -> ParsedTranscript {
         out.failure_reason = Some(reason);
     }
 
-    // The last assistant text block is the answer; `result.result` is only a
-    // fallback (single-object `--output-format json`, or text-less streams).
     out.final_text = if last_assistant_text.is_empty() {
         result_text.clone().unwrap_or_default()
     } else {
@@ -436,10 +390,6 @@ pub fn parse_claude_stream(raw: &str) -> ParsedTranscript {
     out
 }
 
-/// True when `raw` is an OpenAI Codex `codex exec --json` stream rather than a
-/// Claude stream: some JSON line carries a Codex-only event `type`
-/// (`thread.*`, `turn.*`, `item.*`). Parsing each line tolerates any JSON
-/// whitespace (`"type":"x"` and `"type": "x"`).
 pub fn is_codex_stream(raw: &str) -> bool {
     raw.lines()
         .map(str::trim)
@@ -470,14 +420,6 @@ fn collect_text_content(val: &JsonValue, out: &mut Vec<String>) {
     }
 }
 
-/// Parse OpenAI Codex `codex exec --json` JSONL stream.
-///
-/// OpenAI `usage.input_tokens` INCLUDES `cached_input_tokens`, so:
-/// - `uncached_input = input_tokens.saturating_sub(cached_input_tokens)`
-/// - `cache_read_input = cached_input_tokens`
-/// - `cache_write_input = cache_write_input_tokens`
-/// - `output = output_tokens`
-/// - `thinking = reasoning_output_tokens`
 pub fn parse_codex_stream(raw: &str) -> ParsedTranscript {
     let mut out = ParsedTranscript::default();
     let mut saw_usage = false;
@@ -589,8 +531,6 @@ pub fn parse_codex_stream(raw: &str) -> ParsedTranscript {
                 }
             }
             "turn.failed" => {
-                // Fatal: the turn ended on an API/quota error. Narration emitted before
-                // the failure is not an answer.
                 out.is_error = true;
                 out.driver_failed = true;
                 let msg = ev
@@ -602,8 +542,6 @@ pub fn parse_codex_stream(raw: &str) -> ParsedTranscript {
                 pending_error = None;
             }
             "error" => {
-                // Top-level stream error. It is fatal unless a later turn still completes
-                // (warnings travel as `item.completed` items of type `error`, not here).
                 out.is_error = true;
                 let msg = ev
                     .get("message")
@@ -625,7 +563,6 @@ pub fn parse_codex_stream(raw: &str) -> ParsedTranscript {
     out
 }
 
-/// Detect safety/cybersecurity refusals cleanly (scored `solved = false` with full token charge).
 pub fn is_refusal(parsed: &ParsedTranscript) -> bool {
     if is_refusal_reason(parsed.stop_reason.as_deref())
         || is_refusal_reason(parsed.terminal_reason.as_deref())
@@ -636,7 +573,6 @@ pub fn is_refusal(parsed: &ParsedTranscript) -> bool {
     if text.is_empty() {
         return false;
     }
-    // If the response actually contains a fenced code block or JSON payload, don't false-positive.
     if text.contains("```") || (text.starts_with('{') && text.ends_with('}')) {
         return false;
     }
@@ -664,7 +600,6 @@ mod tests {
 
     #[test]
     fn parses_claude_stream_json_with_dedup_and_tool_calls() {
-        // Real Claude 2.1.336 stream-json structure with duplicate message.id events.
         let stream = concat!(
             r#"{"type":"assistant","message":{"id":"msg_01","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"tu_1","name":"Bash","input":{"command":"lyse view idx/functions.tsv"}}],"usage":{"input_tokens":10,"cache_creation_input_tokens":3000,"cache_read_input_tokens":500,"output_tokens":45}}}"#,
             "\n",
@@ -696,7 +631,6 @@ mod tests {
 
     #[test]
     fn parses_codex_0172_jsonl_without_double_counting_cached_tokens() {
-        // Real Codex 0.172.0 JSONL schema from Track 1D!
         let stream = concat!(
             r#"{"type":"thread.started","thread_id":"th_abc"}"#,
             "\n",
@@ -717,13 +651,11 @@ mod tests {
         );
         let p = parse_codex_stream(stream);
         assert!(p.usage.known);
-        // Turn 1 uncached = 11086 - 0 = 11086; Turn 2 uncached = 22345 - 11136 = 11209 -> sum = 22295
         assert_eq!(p.usage.uncached_input, 11_086 + (22_345 - 11_136));
         assert_eq!(p.usage.cache_read_input, 11_136);
         assert_eq!(p.usage.cache_write_input, 100);
         assert_eq!(p.usage.output, 130);
         assert_eq!(p.usage.thinking, 55);
-        // Crucial: total_input == 11086 + 22345 + 100 (cached NOT double-counted!)
         assert_eq!(p.usage.total_input(), 11_086 + 22_345 + 100);
         assert_eq!(p.first_turn_input_total, Some(11_086));
         assert_eq!(p.turns, 2);
@@ -752,7 +684,6 @@ mod tests {
         assert!(p.assistant_text.contains("LYSE_CANARY_ab"));
         assert!(p.assistant_text.contains("Here is the result."));
 
-        // `--output-format json` single object: only `result` carries the answer.
         let p = parse_claude_stream(r#"{"type":"result","result":"42","num_turns":1}"#);
         assert_eq!(p.final_text, "42");
         assert_eq!(p.assistant_text, "42");
@@ -785,7 +716,6 @@ mod tests {
 
     #[test]
     fn codex_turn_failed_after_narration_is_a_driver_failure() {
-        // Quota hit mid-attempt: an introductory agent_message, then turn.failed, no usage.
         let stream = concat!(
             r#"{"type":"thread.started","thread_id":"th_q"}"#,
             "\n",
@@ -808,7 +738,6 @@ mod tests {
             Some("codex turn.failed: You've hit your usage limit. Try again later.")
         );
 
-        // A bare top-level error with no completed turn afterwards is fatal too.
         let p = parse_codex_stream(concat!(
             r#"{"type":"item.completed","item":{"type":"agent_message","text":"narration"}}"#,
             "\n",
@@ -820,8 +749,6 @@ mod tests {
             Some("codex error: stream disconnected")
         );
 
-        // A transient error followed by a completed turn, and `error` items (config
-        // warnings), are not failures.
         let p = parse_codex_stream(concat!(
             r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"session-flags: `x` is ignored."}}"#,
             "\n",
@@ -851,11 +778,9 @@ mod tests {
                 .as_deref()
                 .is_some_and(|r| r.contains("api_error") && r.contains("529 overloaded"))
         );
-        // Usage is still parsed from an error result.
         assert!(p.usage.known);
         assert_eq!(p.usage.total_tokens(), 911);
 
-        // Refusal: usage parsed (cache-creation tokens were billed), not a driver failure.
         let refusal = concat!(
             r#"{"type":"assistant","message":{"id":"m1","stop_reason":"refusal","content":[],"usage":{"input_tokens":3,"cache_creation_input_tokens":4200,"output_tokens":0}}}"#,
             "\n",
@@ -868,7 +793,6 @@ mod tests {
         assert_eq!(p.usage.cache_write_input, 4200);
         assert_eq!(p.usage.total_tokens(), 4203);
 
-        // A harness turn budget stop is a budget outcome, not a crash.
         let p = parse_claude_stream(
             r#"{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":31,"usage":{"input_tokens":10,"output_tokens":10}}"#,
         );
@@ -902,10 +826,8 @@ mod tests {
             catalog: 1_500,
             known: true,
         };
-        // Raw total includes full cache reads (visible on Axis 2).
         assert_eq!(u.total_tokens(), 640_000);
         assert_eq!(u.charged(500_000), 640_000);
-        // Effective billed weights cache_read_input at 10%: 10k + 25k + 5k + 60k = 100k.
         assert_eq!(u.effective_billed_tokens(), 100_000);
     }
 }

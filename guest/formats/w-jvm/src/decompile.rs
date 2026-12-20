@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Subprocess adapter for `Vineflower` (`1.12.0`, headless Java decompiler)
-//! with timeout, stdout cap, stderr suppression (INV-RED-5), and closed Token
-//! IR translation (INV-RED-2).
-
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,12 +12,9 @@ use lyse_proto::wire::{ErrorCode, TypedError};
 
 pub const EXPECTED_VINEFLOWER_VERSION: &str = "1.12.0";
 
-/// Configuration for invoking headless Vineflower.
 #[derive(Debug, Clone)]
 pub struct VineflowerConfig {
-    /// Wrapper executable or `java` binary path.
     pub binary: Option<PathBuf>,
-    /// Optional path to `vineflower-1.12.0.jar` (if invoking via `java -jar`).
     pub jar_path: Option<PathBuf>,
     pub timeout: Duration,
     pub max_output_bytes: usize,
@@ -40,8 +33,6 @@ impl VineflowerConfig {
     }
 }
 
-/// Run Vineflower against `sample_path` and translate Java output strictly into
-/// closed [`Token`] IR. Returns `E_UNSUPPORTED` when absent.
 pub fn decompile_java_to_tokens(
     cfg: &VineflowerConfig,
     sample_path: &Path,
@@ -63,7 +54,7 @@ pub fn decompile_java_to_tokens(
         .arg(sample_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null()); // INV-RED-5
+        .stderr(Stdio::null());
 
     let mut child = cmd
         .spawn()
@@ -130,7 +121,6 @@ pub fn decompile_java_to_tokens(
     Ok(translate_java_to_tokens(&text, cfg.max_tokens))
 }
 
-/// Strictly translate Java decompiler output into closed [`Token`] IR.
 pub fn translate_java_to_tokens(src: &str, max_tokens: usize) -> Vec<Token> {
     let bytes = src.as_bytes();
     let mut tokens = Vec::new();
@@ -190,22 +180,24 @@ pub fn translate_java_to_tokens(src: &str, max_tokens: usize) -> Vec<Token> {
             }
             b'0'..=b'9' => {
                 let start = i;
-                let radix = if b == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X')
-                {
-                    i += 2;
-                    while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-                        i += 1;
-                    }
-                    Radix::Hex
-                } else {
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    Radix::Dec
-                };
+                let radix =
+                    if b == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X') {
+                        i += 2;
+                        while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                            i += 1;
+                        }
+                        Radix::Hex
+                    } else {
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                        Radix::Dec
+                    };
                 let slice = &src[start..i];
                 let val = match radix {
-                    Radix::Hex => u64::from_str_radix(slice.get(2..).unwrap_or("0"), 16).unwrap_or(0),
+                    Radix::Hex => {
+                        u64::from_str_radix(slice.get(2..).unwrap_or("0"), 16).unwrap_or(0)
+                    }
                     _ => slice.parse::<u64>().unwrap_or(0),
                 };
                 tokens.push(Token::Number {

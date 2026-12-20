@@ -1,35 +1,15 @@
-//! Closed fuzzing message set and its strict codec.
-//!
-//! `lyse-proto` has no fuzzing messages yet, and its `Encoder`/`Decoder`
-//! primitives are private, so this module defines a small closed protocol
-//! built only from `lyse-proto` value types (INV-RED-1):
-//!
-//! - Every message is `<u32_le payload_len><payload>`. The payload starts with
-//!   a one-byte tag. Unknown tags, out-of-range enum values, over-cap lengths,
-//!   and trailing bytes are rejected.
-//! - No message carries free bytes. Inputs travel as content-addressed
-//!   [`InputId`]s (SHA-256 plus length); the bytes stay in the corpus store.
-//! - A finding's tier is a [`SubmittableClaimTier`], which cannot represent
-//!   `Verified` or `Human`. Dynamic findings are capped at `Evidenced`.
-
 use std::fmt;
 
 use lyse_proto::claim::SubmittableClaimTier;
 use lyse_proto::id::{Sha256, SliceSha256};
 use lyse_proto::wire::{ErrorCode, TypedError};
 
-/// Largest payload either side accepts.
 pub const MAX_MSG_LEN: usize = 64 * 1024;
-/// Most seed inputs a campaign may name.
 pub const MAX_SEEDS: usize = 64;
-/// Most executions a campaign may request.
 pub const MAX_EXECS: u64 = 1 << 32;
-/// Largest input the fuzzer may generate.
 pub const MAX_INPUT_LEN: u32 = 1 << 20;
-/// Most distinct findings one campaign reports.
 pub const MAX_FINDINGS: u32 = 256;
 
-/// Codec failure. Carries no input bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecError {
     UnexpectedEof,
@@ -56,8 +36,6 @@ impl fmt::Display for CodecError {
 
 impl std::error::Error for CodecError {}
 
-/// Content-addressed input: SHA-256 of the raw bytes, plus their length.
-/// The corpus store names the file by the hex digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InputId {
     pub sha256: Sha256,
@@ -73,7 +51,6 @@ impl InputId {
     }
 }
 
-/// Closed crash taxonomy.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CrashKind {
@@ -143,13 +120,10 @@ impl CrashKind {
     }
 }
 
-/// Which loop produced a campaign's results.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LoopKind {
-    /// The pure-Rust deterministic driver in [`crate::executor`].
     Driver = 1,
-    /// LibAFL 0.16.1 (feature `libafl-fuzz`).
     LibAfl = 2,
 }
 
@@ -163,24 +137,18 @@ impl LoopKind {
     }
 }
 
-/// One fuzzing campaign against the function at `entry_va`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CampaignSpec {
     pub slice_sha256: SliceSha256,
     pub entry_va: u64,
-    /// Host-chosen PRNG seed. The same seed and target give the same findings.
     pub seed: [u8; 32],
     pub loop_kind: LoopKind,
     pub max_execs: u64,
-    /// Wall-clock cap in seconds. 0 means no cap (fully deterministic).
     pub max_secs: u32,
     pub max_input_len: u32,
-    /// Emulated instructions per execution before it counts as a timeout.
     pub max_insns_per_exec: u64,
     pub max_findings: u32,
-    /// Emit `Progress` every this many executions. 0 disables it.
     pub progress_every: u64,
-    /// Seed inputs, resolved from the corpus store by content address.
     pub seeds: Vec<InputId>,
 }
 
@@ -189,40 +157,27 @@ pub enum FuzzRequest {
     Campaign(CampaignSpec),
 }
 
-/// A unique crash, reproduced and minimized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Finding {
     pub entry_va: u64,
     pub kind: CrashKind,
-    /// Program counter at the fault.
     pub pc: u64,
-    /// Faulting data address, when the fault has one.
     pub fault_addr: Option<u64>,
-    /// The input that first hit this crash.
     pub input: InputId,
-    /// The smallest input found that keeps the same `(kind, pc)` signature.
     pub minimized: InputId,
-    /// Coverage-map entries set by the crashing execution.
     pub edges_hit: u32,
-    /// Executions run before this crash was found.
     pub execs_to_find: u64,
-    /// `Evidenced` when the minimized input replays to the same signature,
-    /// `Guess` otherwise. Never `Verified` or `Human` (INV-AUTH-1).
     pub tier: SubmittableClaimTier,
 }
 
-/// Campaign counters. Numbers only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CampaignStats {
     pub execs: u64,
-    /// Coverage-map entries ever set.
     pub edges: u32,
     pub corpus_size: u32,
     pub crashes_total: u64,
     pub unique_findings: u32,
-    /// Seeds that were named but missing or corrupt in the store.
     pub seeds_rejected: u32,
-    /// The campaign stopped on a budget (execs or time), not on a finding cap.
     pub budget_exhausted: bool,
 }
 
@@ -233,10 +188,6 @@ pub enum FuzzResponse {
     Done(CampaignStats),
     Error(TypedError),
 }
-
-// ---------------------------------------------------------------------------
-// Codec
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct Writer {
@@ -380,7 +331,6 @@ fn frame(w: Writer) -> Result<Vec<u8>, CodecError> {
     Ok(out)
 }
 
-/// Check a whole frame's prefix and return its payload.
 fn unframe(frame: &[u8]) -> Result<&[u8], CodecError> {
     if frame.len() < 4 {
         return Err(CodecError::UnexpectedEof);
@@ -425,7 +375,6 @@ impl FuzzRequest {
         frame(w)
     }
 
-    /// Decode a payload (without the length prefix).
     pub fn decode_payload(payload: &[u8]) -> Result<Self, CodecError> {
         let mut r = Reader { buf: payload };
         let req = match r.u8()? {
@@ -528,8 +477,6 @@ impl FuzzResponse {
                 minimized: r.input_id()?,
                 edges_hit: r.u32()?,
                 execs_to_find: r.u64()?,
-                // Structurally `Guess | Evidenced`: bytes 3 (Verified) and 4
-                // (Human) are rejected here.
                 tier: SubmittableClaimTier::from_u8(r.u8()?).ok_or(CodecError::InvalidEnum)?,
             }),
             RESP_PROGRESS => Self::Progress(r.stats()?),
@@ -662,7 +609,6 @@ mod tests {
             FuzzRequest::Campaign(s).encode_frame(),
             Err(CodecError::TooLarge)
         );
-        // Truncated payloads never panic.
         let full = FuzzRequest::Campaign(spec()).encode_frame().unwrap();
         for cut in 4..full.len() {
             assert!(FuzzRequest::decode_payload(&full[4..cut]).is_err());

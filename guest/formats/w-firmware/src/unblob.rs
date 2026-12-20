@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Optional out-of-process hook to `sidecars/unblob` (`INV-LIC-6`).
-//!
-//! `unblob` is NEVER linked into any lyse crate and is disabled by default.
-//! It is invoked only when explicitly enabled by path, runs out-of-process
-//! with strict timeout, stderr suppression (INV-RED-5), path-traversal guards,
-//! and emits ONLY canonical handles and SHA-256 hashes of extracted slices.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,10 +13,8 @@ use lyse_proto::wire::{ErrorCode, TypedError};
 use crate::FirmwareLimits;
 use crate::path_guard::validate_relative_path;
 
-/// Configuration for the optional out-of-process `unblob` sidecar (`INV-LIC-6`).
 #[derive(Debug, Clone)]
 pub struct UnblobHookConfig {
-    /// Explicit path to `unblob` sidecar binary (`None` = disabled).
     pub binary: Option<PathBuf>,
     pub timeout: Duration,
     pub limits: FirmwareLimits,
@@ -39,7 +30,6 @@ impl Default for UnblobHookConfig {
     }
 }
 
-/// Redacted fact for one extracted artifact produced by the `unblob` sidecar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnblobArtifactFact {
     pub relative_path_handle: Handle,
@@ -47,7 +37,6 @@ pub struct UnblobArtifactFact {
     pub sha256: [u8; 32],
 }
 
-/// Closed report from an explicit `unblob` sidecar run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnblobReport {
     pub artifacts: Vec<UnblobArtifactFact>,
@@ -61,10 +50,7 @@ impl ScratchDir {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "lyse_unblob_{}_{nanos}",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("lyse_unblob_{}_{nanos}", std::process::id()));
         fs::create_dir_all(&path).map_err(|_| TypedError::new(ErrorCode::Internal, 960))?;
         Ok(Self(path))
     }
@@ -76,8 +62,6 @@ impl Drop for ScratchDir {
     }
 }
 
-/// Invoke the optional `unblob` sidecar out-of-process if explicitly enabled.
-/// Returns `E_UNSUPPORTED` when disabled or absent.
 pub fn run_unblob_sidecar(
     cfg: &UnblobHookConfig,
     sample_path: &Path,
@@ -94,7 +78,7 @@ pub fn run_unblob_sidecar(
         .arg(&scratch.0)
         .arg(sample_path)
         .stdin(Stdio::null())
-        .stdout(Stdio::null()) // INV-RED-5: never expose unblob stdout/stderr
+        .stdout(Stdio::null())
         .stderr(Stdio::null());
 
     let mut child = cmd
@@ -162,9 +146,8 @@ fn collect_artifacts(
     paths.sort();
 
     for path in paths {
-        let meta =
-            fs::symlink_metadata(&path).map_err(|_| TypedError::new(ErrorCode::WorkerFailed, 954))?;
-        // Never follow symlinks created by an untrusted extractor!
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|_| TypedError::new(ErrorCode::WorkerFailed, 954))?;
         if meta.file_type().is_symlink() {
             return Err(TypedError::new(ErrorCode::ValidationFailed, 955));
         }
@@ -188,7 +171,8 @@ fn collect_artifacts(
             if *total_bytes > limits.max_total_bytes {
                 return Err(TypedError::new(ErrorCode::SizeLimitExceeded, 958));
             }
-            let bytes = fs::read(&path).map_err(|_| TypedError::new(ErrorCode::WorkerFailed, 954))?;
+            let bytes =
+                fs::read(&path).map_err(|_| TypedError::new(ErrorCode::WorkerFailed, 954))?;
             let handle = Handle::from_raw_bytes(
                 HandleKind::Str,
                 HandleLoc::FileOff(out.len() as u64),

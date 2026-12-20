@@ -1,18 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Go `.go.buildinfo` reader.
-//!
-//! The 32-byte header is the magic `"\xff Go buildinf:"`, a pointer size, and
-//! a flags byte (bit 0: big-endian, bit 1: strings inline). Go 1.18+ stores
-//! two varint-prefixed strings after the header: the toolchain version and
-//! the module info. Older binaries store two pointers to Go string headers,
-//! resolved here through a caller-supplied address map.
-//!
-//! Module info is line-oriented (`path`, `mod`, `dep`, `=>`, `build`). Every
-//! path, version, checksum, and build setting value becomes a handle at its
-//! file offset. Only the toolchain version is also parsed into numbers, and
-//! only when it matches `go<major>.<minor>[.<patch>]` exactly.
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 
 use crate::out::JsonOut;
@@ -22,7 +9,6 @@ pub const HEADER_LEN: usize = 32;
 pub const MAX_STRING: usize = 1 << 20;
 pub const MAX_LINES: usize = 100_000;
 const SENTINEL_LEN: usize = 16;
-/// Sentinels the Go linker wraps around module info.
 pub const MODINFO_START: &[u8; 16] = b"0w\xaf\x0c\x92t\x08\x02A\xe1\xc1\x07\xe6\xd6\x18\xe6";
 pub const MODINFO_END: &[u8; 16] = b"\xf92C1\x86\x18 r\x00\x82B\x10A\x16\xd8\xf2";
 
@@ -43,14 +29,12 @@ impl InfoError {
     }
 }
 
-/// A string located in the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Located {
     pub off: usize,
     pub len: usize,
 }
 
-/// Closed set of `build` setting keys that `go version -m` documents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingKey {
     Buildmode,
@@ -125,7 +109,6 @@ impl SettingKey {
     }
 }
 
-/// Closed GOOS / GOARCH values, so common targets need no dereference.
 const PLATFORM_VALUES: &[&str] = &[
     "linux", "darwin", "windows", "freebsd", "netbsd", "openbsd", "android", "ios", "js", "wasip1",
     "amd64", "arm64", "386", "arm", "riscv64", "ppc64le", "s390x", "mips64le", "loong64", "wasm",
@@ -134,12 +117,9 @@ const PLATFORM_VALUES: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Setting {
     pub key: SettingKey,
-    /// Handle of the key when it is not in the closed table.
     pub key_handle: Option<Handle>,
     pub value: Option<Handle>,
-    /// Boolean settings (`CGO_ENABLED`, `-trimpath`, `-race`, `vcs.modified`, ...).
     pub flag: Option<bool>,
-    /// Closed GOOS / GOARCH value.
     pub platform: Option<&'static str>,
 }
 
@@ -148,7 +128,6 @@ pub struct Module {
     pub path: Option<Handle>,
     pub version: Option<Handle>,
     pub sum: Option<Handle>,
-    /// `=>` replacement directly after this module.
     pub replaced: bool,
 }
 
@@ -161,7 +140,6 @@ pub struct ModInfo {
     pub unknown_lines: u32,
     pub sentinels: bool,
     pub len: u64,
-    /// Raw span of the `path` value, for in-worker heuristics.
     pub path_span: Option<Located>,
 }
 
@@ -174,7 +152,6 @@ pub struct BuildInfo {
     pub version: Option<Handle>,
     pub go_version: Option<(u32, u32, u32)>,
     pub modinfo: Option<ModInfo>,
-    /// Raw span of the module path, for in-worker heuristics.
     pub path_span: Option<Located>,
 }
 
@@ -191,8 +168,6 @@ fn uvarint(b: &[u8], pos: &mut usize) -> Option<u64> {
     None
 }
 
-/// Strict `go1.21` / `go1.21.5` (optionally followed by a space or a
-/// pre-release suffix such as `rc1` or `-X:...`) into numbers.
 pub fn parse_go_version(b: &[u8]) -> Option<(u32, u32, u32)> {
     let rest = b.strip_prefix(b"go")?;
     let end = rest
@@ -313,8 +288,6 @@ fn parse_modinfo(file: &[u8], loc: Located) -> ModInfo {
     mi
 }
 
-/// Parse a buildinfo blob at file offset `at`. `va_to_off` maps a virtual
-/// address to a file offset (needed only for the pre-1.18 pointer format).
 pub fn parse(
     file: &[u8],
     at: usize,
@@ -398,7 +371,6 @@ pub fn parse(
     })
 }
 
-/// Find the buildinfo header by scanning 16-byte aligned offsets.
 pub fn scan(file: &[u8]) -> Option<usize> {
     (0..file.len().saturating_sub(HEADER_LEN))
         .step_by(16)
@@ -478,7 +450,6 @@ impl BuildInfo {
     }
 }
 
-/// Encode an inline (Go 1.18+) buildinfo blob (fixture builder).
 pub fn build_inline(version: &[u8], modinfo: &[u8]) -> Vec<u8> {
     let mut b = MAGIC.to_vec();
     b.push(8);
@@ -542,7 +513,6 @@ mod tests {
 
     #[test]
     fn parses_pointer_buildinfo() {
-        // Layout: header at 0, string headers at 0x40, bytes at 0x80.
         let mut file = MAGIC.to_vec();
         file.push(8);
         file.push(0);

@@ -1,25 +1,3 @@
-//! Crash-resilient per-attempt checkpoints of `lyse-bench eval --out <DIR>` (`--resume`).
-//!
-//! A run that writes a bundle keeps two files in `<out>` until its bundle is complete:
-//!
-//! - `checkpoint.meta.json`: schema `lyse-bench-checkpoint-v1`. It holds the run
-//!   fingerprint (git commit and dirty flag, suite, split, slice, task list, RNG seed,
-//!   protocol, driver and its version, model, effort, budget, arms, seeds, jobs), the
-//!   `run_id`, and the calibration results (`calibrations`, `catalog_by_arm`,
-//!   `initial_meta`, `calibration_notes`, `holdout`). It is written once, after
-//!   calibration, by write-temp-then-rename.
-//! - `attempts.checkpoint.jsonl`: one line per finished attempt, appended and
-//!   `sync_data`'d as each attempt ends:
-//!   `{"schedule_idx":N,"run_id":...,"task_id":...,"arm":...,"seed":S,"record":{...},"meta":{...}}`.
-//!   `record` is a lossless copy of the [`AttemptRecord`] (floats as exact decimal
-//!   strings, `export_answer` kept), so a resumed bundle is byte-identical to an
-//!   uninterrupted one.
-//!
-//! `--resume` verifies every fingerprint field against the current invocation, then
-//! reuses the run id and calibrations and runs only the attempts that have no line.
-//! `driver_crash` attempts are never written, and any found on load are ignored, so they
-//! run again.
-
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -50,21 +28,14 @@ pub(super) fn attempts_path(out: &Path) -> PathBuf {
     out.join(ATTEMPTS_FILE)
 }
 
-/// True when `out` holds a finished bundle: `scorecard.md` and `receipt.json` exist and
-/// no checkpoint is left. A bundle whose checkpoint is still present was interrupted
-/// while being finalized and is completed again from its checkpoint.
 pub(super) fn bundle_completed(out: &Path) -> bool {
     out.join("scorecard.md").is_file()
         && out.join("receipt.json").is_file()
         && !meta_path(out).exists()
 }
 
-/// Every field a resumed run must share with the run that wrote the checkpoint, in
-/// `checkpoint.meta.json` order.
 pub(super) struct Fingerprint(Vec<(&'static str, JsonValue)>);
 
-/// The [`Fingerprint`] of this invocation. `suite.tasks` is the final task list (after
-/// `--task`, `--slice-count` and `--skip-missing-external`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_fingerprint(
     o: &Opts,
@@ -161,25 +132,18 @@ pub(super) fn run_fingerprint(
     ])
 }
 
-/// What a resumed run takes from `checkpoint.meta.json` instead of recomputing it.
 #[derive(Debug, Clone, Default)]
 pub(super) struct CheckpointMeta {
     pub(super) run_id: String,
     pub(super) calibrations: Vec<CalibrationRecord>,
     pub(super) catalog_by_arm: BTreeMap<String, u64>,
-    /// Run metadata after calibration, before the first attempt.
     pub(super) binary_sha256s: BTreeMap<String, String>,
     pub(super) prompt_template_sha256s: BTreeMap<String, String>,
-    /// Notes calibration added to the run notes.
     pub(super) calibration_notes: Vec<String>,
-    /// [`SplitAudit::holdout_runs_to_date`] of the first invocation; a later one would
-    /// count this run's own `pending` row of `holdout-runs.log` again.
     pub(super) holdout_runs_to_date: usize,
     pub(super) last_holdout_prompt_hash: Option<String>,
 }
 
-/// Write `checkpoint.meta.json` into `out` (created if missing) by write-temp, sync,
-/// rename.
 pub(super) fn write_meta(out: &Path, fp: &Fingerprint, m: &CheckpointMeta) -> Result<()> {
     fs::create_dir_all(out)?;
     let mut entries: Vec<(String, JsonValue)> = vec![
@@ -248,8 +212,6 @@ pub(super) fn write_meta(out: &Path, fp: &Fingerprint, m: &CheckpointMeta) -> Re
     Ok(())
 }
 
-/// Read `checkpoint.meta.json` of `out` and check it against `fp`. Every differing field
-/// is named; a checkpoint of another run is never mixed into this one.
 pub(super) fn load_meta(out: &Path, fp: &Fingerprint) -> Result<CheckpointMeta> {
     let path = meta_path(out);
     let text = fs::read_to_string(&path)
@@ -311,8 +273,6 @@ pub(super) fn load_meta(out: &Path, fp: &Fingerprint) -> Result<CheckpointMeta> 
     })
 }
 
-/// Fingerprint fields that `receipt.json` records under the same key and encoding.
-/// `pin_cpu` is left out: the receipt keeps the pin a live stack reported, not the flag.
 const RECEIPT_FINGERPRINT_FIELDS: [&str; 22] = [
     "git_commit",
     "git_dirty",
@@ -338,13 +298,6 @@ const RECEIPT_FINGERPRINT_FIELDS: [&str; 22] = [
     "trust_mode",
 ];
 
-/// Check that the finished bundle in `out` was written by this invocation, so `--resume`
-/// of a completed bundle never reports success for a different run. `receipt.json` must
-/// have schema `lyse-bench-receipt-v1` and match `fp` on every field it records (see
-/// [`RECEIPT_FINGERPRINT_FIELDS`]); `attempts.jsonl` must hash to the receipt's
-/// `attempts_jsonl_sha256` and hold exactly the `(task_id, arm, seed)` schedule
-/// `expected`, in order, which covers the arms, the task list and the schedule length.
-/// Task ids in errors are printed as `split` prints them.
 pub(super) fn verify_completed_bundle(
     out: &Path,
     fp: &Fingerprint,
@@ -424,20 +377,12 @@ pub(super) fn verify_completed_bundle(
     Ok(())
 }
 
-/// Attempts restored from `attempts.checkpoint.jsonl`, by schedule index.
 pub(super) struct LoadedAttempts {
     pub(super) done: BTreeMap<usize, (AttemptRecord, AttemptMeta)>,
-    /// `driver_crash` lines skipped so their attempts run again.
     pub(super) driver_crashes: usize,
-    /// A torn last line was dropped (and cut from the file).
     pub(super) dropped_torn_tail: bool,
 }
 
-/// Load the finished attempts of `out`. `expected[i]` is the `(task_id, arm, seed)` of
-/// schedule index `i`. A last line that does not parse (a write cut short by a kill) is
-/// reported on stderr and cut from the file; an unparsable earlier line, a line of
-/// another run, or one that does not match its schedule slot is an error (naming task
-/// ids as `split` prints them). The latest line per index wins.
 pub(super) fn load_attempts(
     out: &Path,
     split: Split,
@@ -457,7 +402,6 @@ pub(super) fn load_attempts(
     };
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    // Byte ranges of the non-empty lines.
     let mut lines: Vec<(usize, usize)> = Vec::new();
     let mut start = 0;
     for (i, &b) in bytes.iter().enumerate() {
@@ -528,13 +472,11 @@ pub(super) fn load_attempts(
     Ok(loaded)
 }
 
-/// Appends finished attempts to `attempts.checkpoint.jsonl`, one synced line each.
 pub(super) struct CheckpointWriter {
     file: File,
 }
 
 impl CheckpointWriter {
-    /// Start an empty checkpoint (a fresh run).
     pub(super) fn create(out: &Path) -> Result<Self> {
         fs::create_dir_all(out)?;
         let file = File::create(attempts_path(out))?;
@@ -543,7 +485,6 @@ impl CheckpointWriter {
         Ok(Self { file })
     }
 
-    /// Continue the checkpoint of a resumed run, ending an unterminated last line first.
     pub(super) fn append(out: &Path) -> Result<Self> {
         fs::create_dir_all(out)?;
         let mut file = OpenOptions::new()
@@ -564,8 +505,6 @@ impl CheckpointWriter {
         Ok(Self { file })
     }
 
-    /// Persist one finished attempt. `driver_crash` attempts are not written, so a
-    /// resumed run retries them.
     pub(super) fn record(
         &mut self,
         idx: usize,
@@ -584,10 +523,6 @@ impl CheckpointWriter {
     }
 }
 
-/// Remove both checkpoint files of a finished bundle. `checkpoint.meta.json` goes first
-/// and its removal is synced before the attempt log goes: a crash before that keeps the
-/// whole checkpoint (the bundle is finalized again on `--resume`), and a crash after it
-/// leaves a complete bundle that [`bundle_completed`] accepts.
 pub(super) fn remove(out: &Path) -> Result<()> {
     for p in [meta_path(out), attempts_path(out)] {
         match fs::remove_file(&p) {
@@ -600,17 +535,12 @@ pub(super) fn remove(out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Best-effort `fsync` of a directory, so a rename or create survives a crash.
 fn sync_dir(dir: &Path) {
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// Lossless codec of one checkpoint line.
-
-/// An exact `f64`: the shortest decimal string that parses back to the same bits.
 fn f64_json(v: f64) -> JsonValue {
     JsonValue::Str(format!("{v:?}"))
 }
@@ -897,7 +827,6 @@ fn decode_transfer(v: &JsonValue) -> Result<TransferObs> {
 }
 
 fn encode_record(r: &AttemptRecord) -> JsonValue {
-    // Destructured without `..`, so a new field cannot be left out of the checkpoint.
     let AttemptRecord {
         run_id,
         suite_id,
@@ -1074,8 +1003,6 @@ fn decode_calibration(v: &JsonValue) -> Result<CalibrationRecord> {
     })
 }
 
-/// Typed field access on one JSON object; every missing or mistyped field is an error
-/// naming the object and key.
 struct Obj<'a> {
     map: &'a BTreeMap<String, JsonValue>,
     what: &'static str,
@@ -1332,7 +1259,6 @@ mod tests {
         let line = encode_attempt_line(4, &rec, &meta()).to_compact_string();
         let (idx, back, m) = decode_attempt_line(&parse_json(&line).unwrap()).unwrap();
         assert_eq!(idx, 4);
-        // `to_json` rounds floats to 6 places, so compare the exact values too.
         assert_eq!(back.score.to_bits(), rec.score.to_bits());
         let (a, b) = (
             back.transfer.as_ref().unwrap(),
@@ -1398,7 +1324,6 @@ mod tests {
             Outcome::Solved,
             "latest line wins"
         );
-        // The torn bytes are cut, so the next append starts on a fresh line.
         assert_eq!(
             fs::read_to_string(attempts_path(out)).unwrap(),
             format!("{good0}{crash1}{solved0}")
@@ -1421,14 +1346,12 @@ mod tests {
             "driver_crash attempts are never written"
         );
 
-        // A corrupt line before the last one is an error.
         fs::write(attempts_path(out), format!("{torn}\n{good0}")).unwrap();
         let e = load_attempts(out, Split::Dev, "eval-1-abc", &expected)
             .err()
             .unwrap()
             .to_string();
         assert!(e.contains("line 1 is corrupt"), "{e}");
-        // A line of another run, outside the schedule, or in the wrong slot is an error.
         fs::write(attempts_path(out), &good0).unwrap();
         let e = load_attempts(out, Split::Dev, "eval-2-def", &expected)
             .err()
@@ -1447,7 +1370,6 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(e.contains("schedule_idx 1 holds (t, a, seed 0)"), "{e}");
-        // On the private split the error names task ids only by their short hash.
         let e = load_attempts(out, Split::Private, "eval-1-abc", &expected)
             .err()
             .unwrap()
@@ -1458,7 +1380,6 @@ mod tests {
                 && !e.contains("(t, "),
             "{e}"
         );
-        // No checkpoint file: nothing loaded.
         fs::remove_file(attempts_path(out)).unwrap();
         assert!(
             load_attempts(out, Split::Dev, "eval-1-abc", &expected)

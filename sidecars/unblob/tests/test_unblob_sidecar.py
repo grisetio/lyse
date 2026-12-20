@@ -19,7 +19,7 @@ _SIDECARS_DIR = Path(__file__).resolve().parents[2]
 if str(_SIDECARS_DIR) not in sys.path:
     sys.path.insert(0, str(_SIDECARS_DIR))
 
-from unblob.schema import (  # noqa: E402
+from unblob.schema import (
     MAX_TIER,
     SchemaError,
     UnblobRequest,
@@ -28,7 +28,7 @@ from unblob.schema import (  # noqa: E402
     validate_relative_member_path,
     validate_response,
 )
-from unblob.worker import UnblobWorker  # noqa: E402
+from unblob.worker import UnblobWorker
 
 
 def _assert_no_canary(blob: bytes, canary: str) -> None:
@@ -168,7 +168,6 @@ class UnblobSidecarTest(unittest.TestCase):
         with open(outside_secret, "wb") as f:
             f.write(b"TOP_SECRET_OUTSIDE_SCRATCH")
 
-        # 1. Symlink inside scratch pointing outside scratch
         def symlink_extractor(_req: UnblobRequest, extract_dir: str, _report_path: str) -> None:
             os.symlink(outside_secret, os.path.join(extract_dir, "escape_link"))
 
@@ -178,7 +177,6 @@ class UnblobSidecarTest(unittest.TestCase):
         self.assertFalse(resp_sym["ok"])
         self.assertEqual(resp_sym["error"]["code"], "E_INTEGRITY_FAILURE")
 
-        # 2. Traversal path inside report.json
         def traversal_report_extractor(_req: UnblobRequest, _extract_dir: str, report_path: str) -> None:
             with open(report_path, "w", encoding="utf-8") as fr:
                 json.dump({"reports": [{"rel_path": "../../etc/passwd", "offset": 0}]}, fr)
@@ -190,7 +188,6 @@ class UnblobSidecarTest(unittest.TestCase):
         self.assertEqual(resp_trav["error"]["code"], "E_INTEGRITY_FAILURE")
 
     def test_quotas_enforce_member_count_size_total_and_depth(self) -> None:
-        # 1. Member count quota
         def many_members(_req: UnblobRequest, extract_dir: str, _rp: str) -> None:
             for i in range(4):
                 with open(os.path.join(extract_dir, f"m{i}.bin"), "wb") as f:
@@ -201,7 +198,6 @@ class UnblobSidecarTest(unittest.TestCase):
         )
         self.assertEqual(r_count["error"]["code"], "E_SIZE_LIMIT_EXCEEDED")
 
-        # 2. Single member byte quota
         def big_member(_req: UnblobRequest, extract_dir: str, _rp: str) -> None:
             with open(os.path.join(extract_dir, "big.bin"), "wb") as f:
                 f.write(b"x" * 200)
@@ -211,7 +207,6 @@ class UnblobSidecarTest(unittest.TestCase):
         )
         self.assertEqual(r_single["error"]["code"], "E_SIZE_LIMIT_EXCEEDED")
 
-        # 3. Total extracted bytes quota
         r_total = UnblobWorker(extractor=many_members).handle_request_dict(
             {
                 "schema_version": 1,
@@ -223,7 +218,6 @@ class UnblobSidecarTest(unittest.TestCase):
         )
         self.assertEqual(r_total["error"]["code"], "E_SIZE_LIMIT_EXCEEDED")
 
-        # 4. Nesting depth quota
         def deep_tree(_req: UnblobRequest, extract_dir: str, _rp: str) -> None:
             deep = os.path.join(extract_dir, "d1", "d2", "d3")
             os.makedirs(deep, exist_ok=True)

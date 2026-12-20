@@ -1,14 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room `.pyc` header reader and bounded `marshal` walker (CPython 3.8
-//! to 3.13; see `PROVENANCE.md`).
-//!
-//! The walker never builds Python values. It records byte spans of strings
-//! and bytecode, so every code object name, file name, `co_names` entry, and
-//! constant string becomes a canonical handle at its file offset. Depth,
-//! object count, and sequence lengths are capped, and back-references are
-//! resolved without copying containers.
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 
 use crate::out::JsonOut;
@@ -16,7 +7,6 @@ use crate::out::JsonOut;
 pub const MAX_DEPTH: usize = 200;
 pub const MAX_OBJECTS: usize = 4_000_000;
 pub const MAX_CODE_OBJECTS: usize = 200_000;
-/// Constant-string and name handles kept per code object.
 pub const MAX_HANDLES_PER_CODE: usize = 4096;
 const FLAG_REF: u8 = 0x80;
 
@@ -47,7 +37,6 @@ impl PycError {
     }
 }
 
-/// Python version of a `.pyc` magic number (the first two bytes, little-endian).
 pub fn version_for_magic(magic: u16) -> Option<(u8, u8)> {
     Some(match magic {
         3390..=3399 => (3, 7),
@@ -62,7 +51,6 @@ pub fn version_for_magic(magic: u16) -> Option<(u8, u8)> {
     })
 }
 
-/// Versions whose code object layout this walker implements.
 pub fn layout_supported(v: (u8, u8)) -> bool {
     v.0 == 3 && (8..=13).contains(&v.1)
 }
@@ -109,14 +97,12 @@ pub fn parse_header(b: &[u8]) -> Result<Header, PycError> {
     })
 }
 
-/// A byte span relative to the walker input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     pub off: usize,
     pub len: usize,
 }
 
-/// A marshal value, reduced to what the worker reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Obj {
     Scalar,
@@ -125,9 +111,7 @@ pub enum Obj {
     Bytes(Span),
     Seq(Vec<Obj>),
     Dict(Vec<(Obj, Obj)>),
-    /// Index into [`Walk::codes`].
     Code(usize),
-    /// A back-reference to a container that is not copied.
     Shared,
 }
 
@@ -166,7 +150,6 @@ struct Reader<'a> {
     version: (u8, u8),
     refs: Vec<Option<Obj>>,
     walk: Walk,
-    /// Stack of enclosing code object indexes.
     code_stack: Vec<usize>,
 }
 
@@ -193,7 +176,6 @@ impl<'a> Reader<'a> {
 
     fn len(&mut self) -> Result<usize, PycError> {
         let n = self.u32()? as usize;
-        // Every element needs at least one byte, so a longer sequence is bogus.
         if n > self.b.len() - self.pos {
             return Err(PycError::Truncated);
         }
@@ -368,10 +350,10 @@ impl<'a> Reader<'a> {
         let names = self.obj(depth + 1)?;
         let locals = self.obj(depth + 1)?;
         if minor <= 10 {
-            self.obj(depth + 1)?; // freevars
-            self.obj(depth + 1)?; // cellvars
+            self.obj(depth + 1)?;
+            self.obj(depth + 1)?;
         } else {
-            self.obj(depth + 1)?; // localspluskinds
+            self.obj(depth + 1)?;
         }
         c.filename = Self::str_of(&self.obj(depth + 1)?);
         c.name = Self::str_of(&self.obj(depth + 1)?);
@@ -379,9 +361,9 @@ impl<'a> Reader<'a> {
             c.qualname = Self::str_of(&self.obj(depth + 1)?);
         }
         c.firstlineno = self.u32()?;
-        self.obj(depth + 1)?; // lnotab or linetable
+        self.obj(depth + 1)?;
         if minor >= 11 {
-            self.obj(depth + 1)?; // exceptiontable
+            self.obj(depth + 1)?;
         }
         if let Obj::Seq(items) = &locals
             && minor >= 11
@@ -413,7 +395,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Walk one marshalled object (usually a module code object).
 pub fn walk(b: &[u8], version: (u8, u8)) -> Result<Walk, PycError> {
     if !layout_supported(version) {
         return Err(PycError::UnsupportedVersion);
@@ -433,8 +414,6 @@ pub fn walk(b: &[u8], version: (u8, u8)) -> Result<Walk, PycError> {
     Ok(r.walk)
 }
 
-/// Walk an arbitrary marshalled value and return it (used for PYZ tables of
-/// contents).
 pub fn read_value(b: &[u8]) -> Result<Obj, PycError> {
     let mut r = Reader {
         b,
@@ -447,11 +426,9 @@ pub fn read_value(b: &[u8]) -> Result<Obj, PycError> {
     r.obj(0)
 }
 
-/// Bytecode statistics. CPython 3.6+ uses 2-byte wordcode: `(opcode, arg)`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpStats {
     pub instructions: u64,
-    /// `(opcode, count)` sorted by opcode.
     pub histogram: Vec<(u8, u32)>,
 }
 
@@ -471,8 +448,6 @@ pub fn op_stats(bytecode: &[u8]) -> OpStats {
     }
 }
 
-/// Analysis of one marshalled module. Handles are emitted only when the
-/// marshal bytes sit at a known file offset (`base`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Module {
     pub header: Option<Header>,
@@ -510,8 +485,6 @@ pub struct ModuleFacts {
     pub codes: Vec<CodeFacts>,
 }
 
-/// Turn a walk into reportable facts. With `base = None`, handle lists stay
-/// empty and only counts are kept.
 pub fn facts(b: &[u8], w: &Walk, base: Option<u64>) -> ModuleFacts {
     let h = |kind, s: Option<Span>| {
         let (base, s) = (base?, s?);
@@ -564,7 +537,6 @@ pub fn facts(b: &[u8], w: &Walk, base: Option<u64>) -> ModuleFacts {
     }
 }
 
-/// Analyze a complete `.pyc` file at file offset `base`.
 pub fn analyze_pyc(b: &[u8], base: Option<u64>) -> Result<Module, PycError> {
     let header = parse_header(b)?;
     let body = &b[HEADER_LEN..];
@@ -577,7 +549,6 @@ pub fn analyze_pyc(b: &[u8], base: Option<u64>) -> Result<Module, PycError> {
     })
 }
 
-/// Analyze headerless marshalled code (PyInstaller and PYZ members).
 pub fn analyze_code(b: &[u8], version: (u8, u8), base: Option<u64>) -> Module {
     Module {
         header: None,
@@ -690,7 +661,6 @@ fn write_code(j: &mut JsonOut, c: &CodeFacts) {
     j.end_obj();
 }
 
-/// Minimal marshal writer for fixtures (tests in this crate and the leak suite).
 pub mod build {
     pub fn short_str(out: &mut Vec<u8>, s: &[u8]) {
         out.push(b'z');
@@ -729,10 +699,6 @@ pub mod build {
         v
     }
 
-    /// Encode a code object for CPython 3.`minor`. The code object and its
-    /// name are stored with `FLAG_REF`; on 3.11+ `qualname` is the
-    /// back-reference `qual_ref` when given (the caller knows the global ref
-    /// index of the name), else a copy of the name.
     #[allow(clippy::too_many_arguments)]
     pub fn code(
         minor: u8,
@@ -764,7 +730,6 @@ pub mod build {
             bytes(&mut o, b"\x00");
         }
         unicode(&mut o, filename);
-        // Refer back to `name` for qualname with a FLAG_REF string.
         o.push(b'z' | 0x80);
         o.push(name.len() as u8);
         o.extend_from_slice(name);
@@ -822,7 +787,6 @@ mod tests {
             (3531, 12),
             (3571, 13),
         ] {
-            // Refs: outer code 0, inner code 1, inner name 2, outer name 3.
             let inner = code(
                 minor,
                 b"inner_fn",

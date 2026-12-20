@@ -1,5 +1,3 @@
-//! (f) FP/SIMD classification for the `equiv` rule (ARCHITECTURE.md §7.3 rule 4).
-
 use super::asm::*;
 use crate::{Aarch64Decoder, Decoder, Isa, Seed, SeedKind, X86_64Decoder, analyze_code_section};
 
@@ -105,15 +103,12 @@ fn function_level_fp_simd_flag() {
         va,
         kind: SeedKind::Symbol,
     };
-    // int-only function
     let int = [0x31, 0xC0, 0xC3];
     let an = analyze_code_section(Isa::X86_64, 0x1000, &int, &[seed(0x1000)], &[]);
     assert!(!an.functions[0].uses_fp_simd);
-    // addsd xmm0, xmm1; ret
     let fp = [0xF2, 0x0F, 0x58, 0xC1, 0xC3];
     let an = analyze_code_section(Isa::X86_64, 0x1000, &fp, &[seed(0x1000)], &[]);
     assert!(an.functions[0].uses_fp_simd);
-    // fadd d0, d0, d1; ret
     let mut a = Asm::new(0x1000);
     a.w(0x1E61_2800).w(RET);
     let code = a.finish();

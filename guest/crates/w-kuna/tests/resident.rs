@@ -1,6 +1,3 @@
-//! The `w-kuna` binary as `lyse-guest` runs it in Zone 2A: one resident
-//! process per VM, many `DecompileT2` frames over the same stdin and stdout.
-
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -44,7 +41,6 @@ fn write_exe(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// Read one response frame from the worker's stdout within 10 s.
 fn recv(rx: &mpsc::Receiver<Vec<u8>>, pending: &mut Vec<u8>) -> WorkerResponse {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -66,7 +62,6 @@ fn recv(rx: &mpsc::Receiver<Vec<u8>>, pending: &mut Vec<u8>) -> WorkerResponse {
 fn one_process_serves_many_requests_and_exits_when_stdin_closes() {
     let dir = TempDir::new("serve");
     let log = dir.0.join("calls");
-    // A mock kuna: logs each call, fails for 0x2, is killed for 0x3.
     let kuna = dir.0.join("kuna");
     write_exe(
         &kuna,
@@ -141,11 +136,8 @@ printf '{{"functions":[{{"name":"f","address":"%s","code":"int f(void) {{ return
             }
             (_, other) => panic!("0x{va:x}: unexpected {other:?}"),
         }
-        // Still the same process after every request, including failed ones.
         assert!(child.try_wait().unwrap().is_none(), "w-kuna exited");
     }
-    // This mock has no `serve` mode: one probe (`kuna serve <sample> --json ...`
-    // exits without answering), then one one-shot run per request.
     let calls = std::fs::read_to_string(&log).unwrap();
     let runs = calls.lines().filter(|l| l.starts_with("0x")).count();
     assert_eq!(runs, vas.len(), "one kuna run per request");
@@ -155,7 +147,6 @@ printf '{{"functions":[{{"name":"f","address":"%s","code":"int f(void) {{ return
         "one serve probe"
     );
 
-    // Closing stdin ends the serve loop: exit status 0, no stray output.
     drop(stdin);
     let deadline = Instant::now() + Duration::from_secs(10);
     let status = loop {
@@ -173,8 +164,6 @@ printf '{{"functions":[{{"name":"f","address":"%s","code":"int f(void) {{ return
     assert!(pending.is_empty(), "no bytes after the last response");
 }
 
-/// A mock `kuna` that speaks `kuna serve`: one stdin line of `0x<va>` tokens in,
-/// one JSON document line out. `0x3` crashes the server; `0x9` is not a function.
 const SERVE_MOCK: &str = r#"#!/bin/sh
 [ "$1" = serve ] || exit 2
 echo "serve $$" >> '__LOG__'
@@ -201,7 +190,6 @@ fn serve_mode_answers_single_and_batch_requests_from_one_kuna_process() {
     let dir = TempDir::new("serve-mode");
     let log = dir.0.join("serves");
     let kuna = dir.0.join("kuna");
-    // `kuna` gets a cleared environment, so the log path is part of the script.
     write_exe(&kuna, &SERVE_MOCK.replace("__LOG__", log.to_str().unwrap()));
     let sample = dir.0.join("sample.bin");
     let bytes = b"\x7fELF serve-mode sample".to_vec();
@@ -282,8 +270,6 @@ fn serve_mode_answers_single_and_batch_requests_from_one_kuna_process() {
         "one kuna serve process for all requests so far"
     );
 
-    // 0x9 is not a function: its batch line fails as a whole, every function is
-    // then asked alone, and only 0x9 falls back.
     let WorkerResponse::DecompileBatchResult { results, .. } = ask(batch(&[8, 9, 10])) else {
         panic!("expected a batch result");
     };
@@ -299,9 +285,6 @@ fn serve_mode_answers_single_and_batch_requests_from_one_kuna_process() {
     );
     assert_eq!(serves(), 1);
 
-    // 0x3 crashes the server. A reused server that dies before answering is
-    // replaced and the request retried once; the fresh one crashes too, so the
-    // request gets a typed error, and the next request starts a third server.
     let WorkerResponse::Error(e) = ask(single(3)) else {
         panic!("expected an error");
     };

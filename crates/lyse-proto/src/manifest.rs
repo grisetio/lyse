@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Workspace `MANIFEST` parser/serializer and `fn/<addr>.{c,asm}` header helper (§3.5, §3.7).
-
 use core::fmt;
 use core::str::FromStr;
 use std::collections::BTreeMap;
@@ -9,13 +7,10 @@ use std::collections::BTreeMap;
 use crate::attest::IsolationTier;
 use crate::id::{Sha256, SliceSha256};
 
-/// Current `MANIFEST` schema version.
 pub const MANIFEST_VERSION: u32 = 1;
 
-/// Maximum number of `idx/` entries permitted in a `MANIFEST`.
 pub const MAX_IDX_ENTRIES: usize = 64;
 
-/// Errors when parsing or validating a `MANIFEST` or rendered function header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestError {
     MalformedLine(usize),
@@ -47,7 +42,6 @@ impl fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
-/// Metadata for one `idx/<name>` file recorded in `MANIFEST` (§3.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdxEntry {
     pub name: String,
@@ -56,7 +50,6 @@ pub struct IdxEntry {
     pub sha256: Sha256,
 }
 
-/// Workspace `MANIFEST` (§3.5, INV-GEN-1, INV-OUT-2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub manifest_version: u32,
@@ -86,7 +79,6 @@ fn validate_idx_name(name: &str) -> Result<(), ManifestError> {
 }
 
 impl Manifest {
-    /// Validate internal invariants.
     pub fn validate(&self) -> Result<(), ManifestError> {
         if self.manifest_version != MANIFEST_VERSION {
             return Err(ManifestError::UnsupportedVersion(self.manifest_version));
@@ -103,7 +95,6 @@ impl Manifest {
         Ok(())
     }
 
-    /// Serialize to canonical `key=value` text (§3.5).
     pub fn to_kv_string(&self) -> Result<String, ManifestError> {
         self.validate()?;
         use core::fmt::Write as _;
@@ -127,8 +118,6 @@ impl Manifest {
         Ok(out)
     }
 
-    /// Parse `MANIFEST` strictly, rejecting unknown keys, duplicate keys, missing fields,
-    /// or malformed values.
     pub fn parse(input: &str) -> Result<Self, ManifestError> {
         let mut manifest_version: Option<u32> = None;
         let mut slice_sha256: Option<SliceSha256> = None;
@@ -332,7 +321,6 @@ impl Manifest {
         Ok(m)
     }
 
-    /// Format the exact INV-OUT-2 coverage footer line (§3.7).
     pub fn format_footer(&self) -> String {
         format!(
             "# lyse gen={} tier={} coverage: pseudocode {}/{} app functions; {} library filtered; asm {}/{}",
@@ -347,7 +335,6 @@ impl Manifest {
     }
 }
 
-/// Rendered function file kind (`fn/<addr>.c` or `fn/<addr>.asm`, §3.5).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FnRenderKind {
@@ -388,7 +375,6 @@ impl FromStr for FnRenderKind {
     }
 }
 
-/// Engine enum recorded in rendered function file headers (§3.5, §8.2).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RenderEngine {
@@ -433,8 +419,6 @@ impl FromStr for RenderEngine {
     }
 }
 
-/// First header line of every `fn/<addr>.c` and `fn/<addr>.asm` (§3.5):
-/// `// lyse gen=<g> fn=0x<entry_va> kind=<c|asm> engine=<enum>`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FnFileHeader {
     pub generation: u64,

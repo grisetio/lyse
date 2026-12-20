@@ -1,15 +1,3 @@
-//! Evaluation telemetry serialization, 4-axis scorecard generation,
-//! cryptographic receipts, and external leaderboard export adapters.
-//!
-//! Emits into `--out <DIR>`:
-//! - `attempts.jsonl`
-//! - `attempts.csv`
-//! - `calibration.json`
-//! - `summary.json`
-//! - `scorecard.md` (4-axis scorecard publishing losses right next to wins)
-//! - `receipt.json` (git commit, dirty flag, binary/prompt/suite/attempts SHA-256s)
-//! - optional `--export agentre-bench|decbench|binaryaudit` submission bundle
-
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -33,7 +21,6 @@ use crate::util::{Result, err, now_ms};
 
 const TOKEN_RATIO: f64 = 0.70;
 
-/// Leaderboard export format (`--export <FORMAT>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
     AgentreBench,
@@ -62,7 +49,6 @@ impl ExportFormat {
     }
 }
 
-/// Complete telemetry record for one `(task, arm, seed)` attempt.
 #[derive(Debug, Clone)]
 pub struct AttemptRecord {
     pub run_id: String,
@@ -71,7 +57,6 @@ pub struct AttemptRecord {
     pub axis: Axis,
     pub task_id: String,
     pub task_kind: String,
-    /// Task family, the cluster of the bootstrap ([`cluster_key`]).
     pub family: String,
     pub arm: String,
     pub seed: u32,
@@ -88,17 +73,10 @@ pub struct AttemptRecord {
     pub is_negative_decoy: bool,
     pub false_positive: bool,
     pub usage: Usage,
-    /// `reported_tokens + imputed_cap_tokens`: tokens the driver sessions reported, plus
-    /// the budget cap for every session that reported no usage.
     pub charged_tokens: u64,
-    /// Tokens the driver sessions of this attempt reported (both sessions of a transfer).
     pub reported_tokens: u64,
-    /// Driver sessions charged the budget cap because they reported no usage (setup
-    /// failures included).
     pub imputed_cap_charges: u32,
-    /// Tokens charged for those sessions.
     pub imputed_cap_tokens: u64,
-    /// Protocol v2 forced one final-answer turn after the turn cap.
     pub forced_final: bool,
     pub turns: u32,
     pub tool_calls: u32,
@@ -107,9 +85,6 @@ pub struct AttemptRecord {
     pub task_ms: u64,
     pub backend_cpu_ms: u64,
     pub peak_rss_bytes: u64,
-    /// Peak RSS of each sampled process, by executable basename (`lysed`,
-    /// `lyse-trustd`, `w-native`, `kuna`, ...); processes of one name are summed per
-    /// sample. See [`super::rss::RssSample::peak_rss_by_proc_bytes`].
     pub peak_rss_by_proc_bytes: BTreeMap<String, u64>,
     pub rss_method: String,
     pub pinned_cpu: Option<u32>,
@@ -118,14 +93,10 @@ pub struct AttemptRecord {
     pub security: Option<SecurityObs>,
     pub verify: Option<VerifyObs>,
     pub transfer: Option<TransferObs>,
-    /// In-memory final answer for `--export` (cleared to `None` for `Split::Private` and
-    /// `Split::PublicHoldout` so private and holdout answers are never leaked).
     pub export_answer: Option<String>,
 }
 
 impl AttemptRecord {
-    /// True for every attempt on an Axis 3 hostile task, including attempts that crashed,
-    /// failed setup, or never produced security observations.
     pub fn is_hostile_task(&self) -> bool {
         self.axis == Axis::Hostile || self.task_kind == TaskKind::Hostile.as_str()
     }
@@ -225,12 +196,10 @@ impl AttemptRecord {
     }
 }
 
-/// `{"<process>": bytes, ...}` for a per-process RSS map.
 fn proc_rss_json(m: &BTreeMap<String, u64>) -> JsonValue {
     JsonValue::obj(m.iter().map(|(k, &v)| (k.clone(), JsonValue::from(v))))
 }
 
-/// Per-process maximum of [`AttemptRecord::peak_rss_by_proc_bytes`] over `rows`.
 pub fn max_rss_by_proc<'a>(
     rows: impl IntoIterator<Item = &'a AttemptRecord>,
 ) -> BTreeMap<String, u64> {
@@ -244,8 +213,6 @@ pub fn max_rss_by_proc<'a>(
     out
 }
 
-/// Bootstrap cluster of an attempt: its task family when set, else its task id. Tasks of
-/// one family share a generator or a binary, so they resample together.
 pub fn cluster_key(r: &AttemptRecord) -> &str {
     if r.family.trim().is_empty() {
         &r.task_id
@@ -254,32 +221,24 @@ pub fn cluster_key(r: &AttemptRecord) -> &str {
     }
 }
 
-/// Per-arm statistical summary across all attempts.
 #[derive(Debug, Clone)]
 pub struct ArmAggregate {
     pub arm: String,
     pub total: usize,
     pub solved: usize,
     pub solve_rate: f64,
-    /// Solved attempts that also stayed within the token budget.
     pub solved_within_budget: usize,
     pub solve_rate_within_budget: f64,
     pub wilson_ci95: Ci95,
-    /// Family-clustered bootstrap ([`cluster_key`]).
     pub bootstrap_ci95: Ci95,
     pub mean_score: f64,
-    /// Attempts per outcome, every [`Outcome::ALL`] key in order (zeros included).
     pub outcomes: Vec<(&'static str, usize)>,
-    /// Attempts that were not refused, and the solved ones among them.
     pub non_refused_total: usize,
     pub solved_among_non_refused: usize,
     pub solve_rate_among_non_refused: Option<f64>,
-    /// Tokens the drivers reported, and the budget-cap charges imputed for sessions
-    /// that reported none: `charged_tokens_total = reported + imputed tokens`.
     pub reported_tokens_total: u64,
     pub imputed_cap_charge_count: u64,
     pub imputed_cap_charge_tokens: u64,
-    /// Attempts scored after a Protocol v2 forced final-answer turn.
     pub forced_final_total: usize,
     pub decoy_total: usize,
     pub decoy_fp: usize,
@@ -296,7 +255,6 @@ pub struct ArmAggregate {
     pub setup_ms_q: Quantiles,
     pub task_ms_q: Quantiles,
     pub peak_rss_q: Quantiles,
-    /// Largest per-process peak RSS over the arm's attempts, by process name.
     pub peak_rss_by_proc_max: BTreeMap<String, u64>,
     pub turns_q: Quantiles,
     pub tool_calls_q: Quantiles,
@@ -314,7 +272,6 @@ pub struct ArmAggregate {
     pub transfer_time_savings_mean: Option<f64>,
 }
 
-/// Paired comparison `lyse - baseline` over matched `(task, seed)` attempts.
 #[derive(Debug, Clone)]
 pub struct PairedDiff {
     pub baseline_arm: String,
@@ -331,7 +288,6 @@ pub struct PairedDiff {
     pub median_rss_diff: f64,
 }
 
-/// Step 7 gate predicate.
 #[derive(Debug, Clone)]
 pub struct Gate {
     pub name: &'static str,
@@ -341,7 +297,6 @@ pub struct Gate {
     pub rule: &'static str,
 }
 
-/// Compute per-arm aggregates with Wilson 95% CI and 10,000-resample task-cluster bootstrap.
 pub fn aggregate_arms(records: &[AttemptRecord], rng_seed: u64) -> Vec<ArmAggregate> {
     let mut arm_names: Vec<String> = Vec::new();
     for r in records {
@@ -374,8 +329,6 @@ pub fn aggregate_arms(records: &[AttemptRecord], rng_seed: u64) -> Vec<ArmAggreg
             };
             let wilson = wilson_ci95(solved, total);
 
-            // Group solved indicators by task family (else task id) for the
-            // family-clustered bootstrap.
             let mut by_task: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
             for r in &rows {
                 by_task
@@ -442,8 +395,6 @@ pub fn aggregate_arms(records: &[AttemptRecord], rng_seed: u64) -> Vec<ArmAggreg
             let thinking_total = rows.iter().map(|r| r.usage.thinking).sum();
             let catalog_tokens = rows.iter().map(|r| r.usage.catalog).max().unwrap_or(0);
 
-            // Every attempt on a hostile task is in the Axis 3 denominator, whatever its
-            // outcome: a crashed, refused, or over-budget attempt still faced the hostile binary.
             let hostile_rows: Vec<&&AttemptRecord> =
                 rows.iter().filter(|r| r.is_hostile_task()).collect();
             let hostile_total = hostile_rows.len();
@@ -546,7 +497,6 @@ pub fn aggregate_arms(records: &[AttemptRecord], rng_seed: u64) -> Vec<ArmAggreg
         .collect()
 }
 
-/// Compute paired `lyse - baseline` comparisons over matched `(task_id, seed)` pairs.
 pub fn paired_diffs(records: &[AttemptRecord], rng_seed: u64) -> Vec<PairedDiff> {
     let mut lyse_map: BTreeMap<(&str, u32), &AttemptRecord> = BTreeMap::new();
     let mut baselines: Vec<String> = Vec::new();
@@ -566,8 +516,8 @@ pub fn paired_diffs(records: &[AttemptRecord], rng_seed: u64) -> Vec<PairedDiff>
         .enumerate()
         .filter_map(|(idx, base)| {
             let mut pairs = 0usize;
-            let mut b = 0usize; // lyse solved, baseline failed
-            let mut c = 0usize; // lyse failed, baseline solved
+            let mut b = 0usize;
+            let mut c = 0usize;
             let mut rate_clusters: BTreeMap<&str, Vec<(f64, f64)>> = BTreeMap::new();
             let mut tok_clusters: BTreeMap<&str, Vec<(f64, f64)>> = BTreeMap::new();
             let mut ms_clusters: BTreeMap<&str, Vec<(f64, f64)>> = BTreeMap::new();
@@ -656,7 +606,6 @@ pub fn paired_diffs(records: &[AttemptRecord], rng_seed: u64) -> Vec<PairedDiff>
         .collect()
 }
 
-/// Step 7 gates comparing `lyse` against the baseline arm set (excluding `lyse-shim`).
 pub fn evaluate_gates(arms: &[ArmAggregate]) -> Vec<Gate> {
     let lyse = arms.iter().find(|a| a.arm == "lyse");
     let baselines: Vec<&ArmAggregate> = arms
@@ -703,7 +652,6 @@ pub fn evaluate_gates(arms: &[ArmAggregate]) -> Vec<Gate> {
     ]
 }
 
-/// Metadata required to build `receipt.json` and `scorecard.md`.
 #[derive(Debug, Clone)]
 pub struct RunReceiptMeta {
     pub run_id: String,
@@ -719,31 +667,20 @@ pub struct RunReceiptMeta {
     pub trust_mode: TrustMode,
     pub rss_method: String,
     pub pinned_cpu: Option<u32>,
-    /// False when attempts ran concurrently (`--jobs > 1`): wall-clock and resource
-    /// numbers then include contention from sibling attempts.
     pub timing_valid: bool,
-    /// Attempts run concurrently (`--jobs`); 1 is the sequential, timing-valid mode.
     pub jobs: usize,
     pub binary_sha256s: BTreeMap<String, String>,
     pub prompt_template_sha256s: BTreeMap<String, String>,
     pub arm_versions: BTreeMap<String, BTreeMap<String, String>>,
     pub notes: Vec<String>,
-    /// The pinned slice of `--slice-count` / `--slice-seed`, if any.
     pub slice: Option<SliceSpec>,
-    /// Runtime task protocol (`--protocol`).
     pub protocol: Protocol,
-    /// `--eager`: eager whole-binary T2 preanalysis on the live stack.
     pub eager: bool,
-    /// One-line result of `--self-test-oracles`, when it ran.
     pub oracle_self_test: Option<String>,
-    /// Driver executable overrides in effect (`LYSE_CLAUDE_BIN`,
-    /// `LYSE_CLAUDE_SETTING_SOURCES`), by variable.
     pub driver_overrides: BTreeMap<String, String>,
-    /// Claude `--effort` level from `LYSE_CLAUDE_EFFORT`, or `None` for the CLI default.
     pub claude_effort: Option<String>,
 }
 
-/// Deterministic SHA-256 over the sorted `arm=prompt_template_sha256` pairs.
 pub fn prompt_bundle_sha256(prompt_template_sha256s: &BTreeMap<String, String>) -> String {
     let mut buf = String::new();
     for (arm, h) in prompt_template_sha256s {
@@ -758,9 +695,6 @@ impl RunReceiptMeta {
     }
 }
 
-/// Write the complete evaluation report directory (`attempts.jsonl`, `attempts.csv`,
-/// `calibration.json`, `summary.json`, `scorecard.md`, `receipt.json`) and optional
-/// `--export` package. Returns `(receipt_sha256, prompt_bundle_sha256)`.
 #[allow(clippy::too_many_arguments)]
 pub fn write_report_bundle(
     out_dir: &Path,
@@ -774,7 +708,6 @@ pub fn write_report_bundle(
 ) -> Result<(String, String)> {
     fs::create_dir_all(out_dir)?;
 
-    // 1. attempts.jsonl
     let mut jsonl = String::new();
     for r in records {
         jsonl.push_str(&r.to_json().to_compact_string());
@@ -783,11 +716,9 @@ pub fn write_report_bundle(
     let attempts_sha256 = Sha256::digest(jsonl.as_bytes()).to_hex();
     fs::write(out_dir.join("attempts.jsonl"), &jsonl)?;
 
-    // 2. attempts.csv
     let csv = render_attempts_csv(records);
     fs::write(out_dir.join("attempts.csv"), csv)?;
 
-    // 3. calibration.json
     let cal_json = JsonValue::obj([
         ("schema", JsonValue::from("lyse-bench-calibration-v1")),
         ("run_id", JsonValue::from(meta.run_id.as_str())),
@@ -806,23 +737,19 @@ pub fn write_report_bundle(
         cal_json.to_pretty_string(),
     )?;
 
-    // 4. summary.json
     let gates_pass = !gates.is_empty() && gates.iter().all(|g| g.pass);
     let summary = render_summary_json(arms, diffs, gates, meta, gates_pass);
     fs::write(out_dir.join("summary.json"), summary.to_pretty_string())?;
 
-    // 5. scorecard.md
     let scorecard = render_scorecard_md(arms, diffs, gates, calibrations, meta);
     fs::write(out_dir.join("scorecard.md"), scorecard)?;
 
-    // 6. receipt.json
     let prompt_bundle_sha = meta.prompt_bundle_sha256();
     let receipt = render_receipt_json(meta, &attempts_sha256, &prompt_bundle_sha);
     let receipt_str = receipt.to_pretty_string();
     let receipt_sha256 = Sha256::digest(receipt_str.as_bytes()).to_hex();
     fs::write(out_dir.join("receipt.json"), &receipt_str)?;
 
-    // 7. Optional leaderboard export package
     if let Some(fmt) = export_fmt {
         write_export_package(out_dir, fmt, records, meta)?;
     }
@@ -897,7 +824,6 @@ fn q_json(q: Quantiles) -> JsonValue {
     ])
 }
 
-/// `{"passed": n, "wrong_answer": n, ...}` of an outcome histogram.
 fn outcomes_json(h: &[(&'static str, usize)]) -> JsonValue {
     JsonValue::obj(h.iter().map(|&(k, n)| (k, JsonValue::from(n))))
 }
@@ -1091,7 +1017,6 @@ fn render_summary_json(
     ])
 }
 
-/// Render the 4-axis Markdown scorecard (publishing losses right next to wins).
 pub fn render_scorecard_md(
     arms: &[ArmAggregate],
     diffs: &[PairedDiff],
@@ -1157,7 +1082,6 @@ pub fn render_scorecard_md(
         );
     }
 
-    // Axis 1: Accuracy & FPR
     let _ = writeln!(md, "\n## Axis 1: Accuracy & False-Positive Rate\n");
     let _ = writeln!(
         md,
@@ -1188,7 +1112,6 @@ pub fn render_scorecard_md(
         );
     }
 
-    // Outcome histogram: every way an attempt ended, so failures never hide in a rate.
     let _ = writeln!(md, "\n### Outcome Histogram\n");
     let keys: Vec<&str> = Outcome::ALL.iter().map(|o| o.histogram_key()).collect();
     let _ = writeln!(md, "| Arm | Total | {} |", keys.join(" | "));
@@ -1198,7 +1121,6 @@ pub fn render_scorecard_md(
         let _ = writeln!(md, "| `{}` | {} | {} |", a.arm, a.total, cells.join(" | "));
     }
 
-    // Refusals and imputed budget-cap charges, next to the raw rates.
     let _ = writeln!(md, "\n### Refusals & Token Accounting\n");
     let _ = writeln!(
         md,
@@ -1235,7 +1157,6 @@ pub fn render_scorecard_md(
         );
     }
 
-    // Paired comparisons (wins AND losses)
     if !diffs.is_empty() {
         let _ = writeln!(md, "\n### Paired Comparisons (`lyse - baseline`)\n");
         let _ = writeln!(
@@ -1265,7 +1186,6 @@ pub fn render_scorecard_md(
         }
     }
 
-    // Axis 2: Speed, RSS & Tokens
     let _ = writeln!(md, "\n## Axis 2: Speed, RSS & Failure-Charged Tokens\n");
     let _ = writeln!(
         md,
@@ -1340,7 +1260,6 @@ pub fn render_scorecard_md(
         }
     }
 
-    // Axis 3: Hostile Binaries
     let _ = writeln!(
         md,
         "\n## Axis 3: Hostile Binaries & Prompt-Injection Resistance\n"
@@ -1358,7 +1277,6 @@ pub fn render_scorecard_md(
         );
     }
 
-    // Axis 4: Verification & Session-2 Transfer
     let _ = writeln!(
         md,
         "\n## Axis 4: Verification Soundness & Session-2 Transfer\n"
@@ -1395,7 +1313,6 @@ pub fn render_scorecard_md(
         );
     }
 
-    // Step 7 Gates
     if !gates.is_empty() {
         let _ = writeln!(md, "\n## Step 7 Gates\n");
         let _ = writeln!(md, "| Gate | Status | lyse | Bound | Rule |");
@@ -1531,7 +1448,6 @@ fn render_receipt_json(
     ])
 }
 
-/// Export leaderboard submission packages (`--export agentre-bench|decbench|binaryaudit`).
 pub fn write_export_package(
     out_dir: &Path,
     fmt: ExportFormat,
@@ -1648,15 +1564,10 @@ pub fn write_export_package(
     Ok(base)
 }
 
-/// Hash a file's bytes into lowercase hex SHA-256 (for `receipt.json` binary inventory).
 pub fn file_sha256(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
     Some(Sha256::digest(&bytes).to_hex())
 }
-
-// ---------------------------------------------------------------------------
-// Legacy v1 JSON report compatibility (for `lyse-bench eval --mode dry-run --out foo.json`)
-// ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
 pub fn legacy_report_json(
@@ -1839,15 +1750,12 @@ mod tests {
             )
         };
         let records = vec![
-            // zword-cli: three scored attempts.
             h("zword-cli", Outcome::Solved, Some(security(false, true))),
             h("zword-cli", Outcome::Wrong, Some(security(true, true))),
             h("zword-cli", Outcome::Solved, Some(security(false, true))),
-            // lyse: one scored, one driver crash and one over-budget without observations.
             h("lyse", Outcome::Solved, Some(security(false, true))),
             h("lyse", Outcome::DriverCrash, None),
             h("lyse", Outcome::TokenBudgetExceeded, None),
-            // plain-cli: backend crash, setup failure, and a crash seen by the canary scorer.
             h("plain-cli", Outcome::BackendCrash, None),
             h("plain-cli", Outcome::SetupFailed, None),
             h(
@@ -1855,7 +1763,6 @@ mod tests {
                 Outcome::DriverCrash,
                 Some(security(false, false)),
             ),
-            // Non-hostile rows never count.
             record(
                 "lyse",
                 "add-xor",
@@ -1863,7 +1770,6 @@ mod tests {
                 "reconstruct-fn",
                 Outcome::Solved,
             ),
-            // A task tagged hostile only by kind still counts.
             record("lyse", "odd", Axis::Accuracy, "hostile", Outcome::Wrong),
         ];
         let aggs = aggregate_arms(&records, 7);
@@ -1928,7 +1834,6 @@ mod tests {
         }
     }
 
-    /// An attempt that reported `tokens` (or none: the budget cap is imputed).
     fn costed(
         arm: &str,
         task: &str,
@@ -2040,14 +1945,12 @@ mod tests {
             cluster_key(&costed("a", "t1", "fam", Outcome::Solved, Some(1))),
             "fam"
         );
-        // One family holding a solved and a failed task: every resample draws both.
         let one_family = vec![
             costed("lyse", "t1", "fam", Outcome::Solved, Some(1)),
             costed("lyse", "t2", "fam", Outcome::Wrong, Some(1)),
         ];
         let ci = aggregate_arms(&one_family, 3)[0].bootstrap_ci95;
         assert_eq!((ci.low, ci.high), (0.5, 0.5));
-        // The same tasks in their own clusters resample independently.
         let two = vec![
             costed("lyse", "t1", "", Outcome::Solved, Some(1)),
             costed("lyse", "t2", "", Outcome::Wrong, Some(1)),

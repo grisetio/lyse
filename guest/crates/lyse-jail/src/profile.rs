@@ -1,65 +1,21 @@
-//! The two normative seccomp profiles of ARCHITECTURE.md §5.5 (INV-2A-5).
-//!
-//! | Profile          | Workers                                   |
-//! |------------------|-------------------------------------------|
-//! | `strict-rust`    | `w-native`, `w-kuna`, pooled `kuna`, `w-verify` processes |
-//! | `jvm-decompiler` | `w-ghidra`                                |
-//!
-//! Both are allowlists with a default of `ERRNO(EPERM)`. Syscalls that matter
-//! for containment (sockets, exec, ptrace, namespaces, mounts, BPF, io_uring,
-//! keyrings, modules) also get explicit rules, so they can be escalated to
-//! `KILL_PROCESS` with [`Violation::KillProcess`] and so the policy tests can
-//! name them.
-//!
-//! ## `execve` and seccomp
-//!
-//! A seccomp filter cannot change after it is installed, it has no state,
-//! and it survives `execve`. A filter that denies `execve` therefore also
-//! denies the `execve` that would start the worker. `lyse-jail` handles this
-//! in two ways (see `PROVENANCE.md` for the full argument):
-//!
-//! - [`Mode::InProcess`]: a worker linked against this crate calls
-//!   [`crate::lock_down_no_exec`] at the top of `main`. The filter denies
-//!   `execve` and `execveat` outright.
-//! - [`Mode::Launcher`]: the `lyse-jail` binary starts a worker it cannot
-//!   modify (for example a pooled `kuna`). The profile filter allows
-//!   `execve`, and a second filter, [`exec_gate_spec`], returns
-//!   `SECCOMP_RET_USER_NOTIF` for `execve` and `execveat`. The kernel applies
-//!   the most restrictive result of all stacked filters, so every exec goes
-//!   to the supervisor (the launcher parent). The supervisor lets exactly one
-//!   exec through, the launcher's own, and fails every later one with
-//!   `EPERM`.
-
 use crate::arch::Arch;
 use crate::bpf::{Action, ArgCheck, ENOSYS, EPERM, FilterSpec, SyscallRule};
 use crate::syscalls::Sys;
 use std::fmt;
 use std::str::FromStr;
 
-/// `PROT_EXEC` from `asm-generic/mman-common.h`.
 pub const PROT_EXEC: u64 = 0x4;
 
-/// `CLONE_VM` from `linux/sched.h`.
 pub const CLONE_VM: u64 = 0x0000_0100;
-/// `CLONE_SIGHAND`.
 pub const CLONE_SIGHAND: u64 = 0x0000_0800;
-/// `CLONE_THREAD`.
 pub const CLONE_THREAD: u64 = 0x0001_0000;
-/// `CLONE_NEWNS`.
 pub const CLONE_NEWNS: u64 = 0x0002_0000;
-/// `CLONE_NEWCGROUP`.
 pub const CLONE_NEWCGROUP: u64 = 0x0200_0000;
-/// `CLONE_NEWUTS`.
 pub const CLONE_NEWUTS: u64 = 0x0400_0000;
-/// `CLONE_NEWIPC`.
 pub const CLONE_NEWIPC: u64 = 0x0800_0000;
-/// `CLONE_NEWUSER`.
 pub const CLONE_NEWUSER: u64 = 0x1000_0000;
-/// `CLONE_NEWPID`.
 pub const CLONE_NEWPID: u64 = 0x2000_0000;
-/// `CLONE_NEWNET`.
 pub const CLONE_NEWNET: u64 = 0x4000_0000;
-/// Every namespace flag that `clone(2)` accepts.
 pub const CLONE_NS_MASK: u64 = CLONE_NEWNS
     | CLONE_NEWCGROUP
     | CLONE_NEWUTS
@@ -67,66 +23,39 @@ pub const CLONE_NS_MASK: u64 = CLONE_NEWNS
     | CLONE_NEWUSER
     | CLONE_NEWPID
     | CLONE_NEWNET;
-/// Flags that make `clone(2)` create a thread rather than a process.
 pub const CLONE_THREAD_FLAGS: u64 = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
 
-/// `PR_SET_PDEATHSIG` from `linux/prctl.h`.
 pub const PR_SET_PDEATHSIG: u64 = 1;
-/// `PR_GET_DUMPABLE`.
 pub const PR_GET_DUMPABLE: u64 = 3;
-/// `PR_SET_DUMPABLE`.
 pub const PR_SET_DUMPABLE: u64 = 4;
-/// `PR_SET_NAME`.
 pub const PR_SET_NAME: u64 = 15;
-/// `PR_GET_NAME`.
 pub const PR_GET_NAME: u64 = 16;
-/// `PR_GET_SECCOMP`.
 pub const PR_GET_SECCOMP: u64 = 21;
-/// `PR_SET_NO_NEW_PRIVS`.
 pub const PR_SET_NO_NEW_PRIVS: u64 = 38;
-/// `PR_GET_NO_NEW_PRIVS`.
 pub const PR_GET_NO_NEW_PRIVS: u64 = 39;
-/// `PR_SET_THP_DISABLE`.
 pub const PR_SET_THP_DISABLE: u64 = 41;
-/// `PR_GET_THP_DISABLE`.
 pub const PR_GET_THP_DISABLE: u64 = 42;
-/// `PR_SVE_SET_VL` (arm64).
 pub const PR_SVE_SET_VL: u64 = 50;
-/// `PR_SVE_GET_VL` (arm64).
 pub const PR_SVE_GET_VL: u64 = 51;
-/// `PR_SET_VMA`.
 pub const PR_SET_VMA: u64 = 0x5356_4d41;
 
-/// `ARCH_SET_GS` from `asm/prctl.h` (x86_64).
 pub const ARCH_SET_GS: u64 = 0x1001;
-/// `ARCH_SET_FS`.
 pub const ARCH_SET_FS: u64 = 0x1002;
-/// `ARCH_GET_FS`.
 pub const ARCH_GET_FS: u64 = 0x1003;
-/// `ARCH_GET_GS`.
 pub const ARCH_GET_GS: u64 = 0x1004;
 
-/// `TIOCSTI` from `asm-generic/ioctls.h`: push bytes into a terminal's input.
 pub const TIOCSTI: u32 = 0x5412;
-/// `TIOCLINUX` from `asm-generic/ioctls.h`.
 pub const TIOCLINUX: u32 = 0x541C;
 
-/// A named jail profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Profile {
-    /// Static Rust workers: no sockets, no exec after start, no executable
-    /// mappings after start.
     StrictRust,
-    /// `w-ghidra`: adds JIT mappings, `clone3`, and `execve` (confined by
-    /// Landlock to the JDK and the Ghidra `decompile` binary). No sockets.
     JvmDecompiler,
 }
 
 impl Profile {
-    /// Both profiles.
     pub const ALL: [Profile; 2] = [Profile::StrictRust, Profile::JvmDecompiler];
 
-    /// Command-line name.
     pub const fn name(self) -> &'static str {
         match self {
             Profile::StrictRust => "strict-rust",
@@ -134,13 +63,10 @@ impl Profile {
         }
     }
 
-    /// Whether the profile allows `execve` at all once the worker runs.
     pub const fn allows_exec(self) -> bool {
         matches!(self, Profile::JvmDecompiler)
     }
 
-    /// Default address-space limit in MiB. The JVM reserves large virtual
-    /// ranges (heap, compressed class space, code cache) up front.
     pub const fn default_mem_mb(self) -> u64 {
         match self {
             Profile::StrictRust => 4096,
@@ -148,7 +74,6 @@ impl Profile {
         }
     }
 
-    /// Default open-file limit.
     pub const fn default_nofile(self) -> u64 {
         match self {
             Profile::StrictRust => 1024,
@@ -177,30 +102,20 @@ impl FromStr for Profile {
     }
 }
 
-/// How the filter will be installed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mode {
-    /// Installed by the worker itself after start. `strict-rust` denies
-    /// `execve` and `execveat` in the filter.
     InProcess,
-    /// Installed by the launcher just before it executes the worker.
-    /// `strict-rust` allows `execve` here because [`exec_gate_spec`] is
-    /// stacked on top and hands every exec to the supervisor.
     Launcher,
 }
 
-/// What happens on a syscall that a profile names as critical.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Violation {
-    /// Fail with `EPERM`, like every other unlisted syscall.
     #[default]
     Errno,
-    /// Kill the whole process.
     KillProcess,
 }
 
 impl Violation {
-    /// The seccomp action for critical rules.
     pub const fn action(self) -> Action {
         match self {
             Violation::Errno => Action::Errno(EPERM),
@@ -209,11 +124,8 @@ impl Violation {
     }
 }
 
-/// The default action for syscalls without a rule.
 pub const DEFAULT_ACTION: Action = Action::Errno(EPERM);
 
-/// Network syscalls denied by both profiles. Sockets that a worker needs are
-/// opened by its parent and inherited; they are used with `read`/`write`.
 pub const NETWORK: &[Sys] = &[
     Sys::socket,
     Sys::socketpair,
@@ -235,7 +147,6 @@ pub const NETWORK: &[Sys] = &[
     Sys::getsockopt,
 ];
 
-/// Escape and kernel-attack-surface syscalls denied by both profiles.
 pub const CONTAINMENT: &[Sys] = &[
     Sys::ptrace,
     Sys::process_vm_readv,
@@ -278,15 +189,11 @@ pub const CONTAINMENT: &[Sys] = &[
     Sys::modify_ldt,
 ];
 
-/// Exec syscalls. Critical in `strict-rust` in-process mode.
 pub const EXEC: &[Sys] = &[Sys::execve, Sys::execveat];
 
-/// Process creation other than threads. Critical in `strict-rust`.
 pub const FORK: &[Sys] = &[Sys::fork, Sys::vfork];
 
-/// Unconditional allowlist of `strict-rust`.
 pub const STRICT_RUST_ALLOW: &[Sys] = &[
-    // I/O on inherited or Landlock-permitted files.
     Sys::read,
     Sys::write,
     Sys::readv,
@@ -321,7 +228,6 @@ pub const STRICT_RUST_ALLOW: &[Sys] = &[
     Sys::fdatasync,
     Sys::mkdirat,
     Sys::unlinkat,
-    // Polling.
     Sys::poll,
     Sys::ppoll,
     Sys::epoll_create,
@@ -330,14 +236,11 @@ pub const STRICT_RUST_ALLOW: &[Sys] = &[
     Sys::epoll_wait,
     Sys::epoll_pwait,
     Sys::epoll_pwait2,
-    // Memory without new executable mappings (mmap and mprotect are
-    // conditional, see `strict_rust_rules`).
     Sys::munmap,
     Sys::mremap,
     Sys::madvise,
     Sys::brk,
     Sys::mseal,
-    // Signals and threads.
     Sys::rt_sigaction,
     Sys::rt_sigprocmask,
     Sys::rt_sigreturn,
@@ -351,7 +254,6 @@ pub const STRICT_RUST_ALLOW: &[Sys] = &[
     Sys::sched_yield,
     Sys::sched_getaffinity,
     Sys::restart_syscall,
-    // Time, identity, randomness.
     Sys::clock_gettime,
     Sys::clock_getres,
     Sys::clock_nanosleep,
@@ -370,10 +272,7 @@ pub const STRICT_RUST_ALLOW: &[Sys] = &[
     Sys::exit_group,
 ];
 
-/// Unconditional allowlist of `jvm-decompiler`, on top of which come the
-/// conditional rules in `jvm_rules`.
 pub const JVM_ALLOW: &[Sys] = &[
-    // Files.
     Sys::read,
     Sys::write,
     Sys::readv,
@@ -435,7 +334,6 @@ pub const JVM_ALLOW: &[Sys] = &[
     Sys::utimensat,
     Sys::sendfile,
     Sys::copy_file_range,
-    // Polling and events.
     Sys::select,
     Sys::pselect6,
     Sys::poll,
@@ -447,7 +345,6 @@ pub const JVM_ALLOW: &[Sys] = &[
     Sys::epoll_pwait,
     Sys::epoll_pwait2,
     Sys::eventfd2,
-    // Memory, including JIT mappings.
     Sys::mmap,
     Sys::mprotect,
     Sys::munmap,
@@ -460,7 +357,6 @@ pub const JVM_ALLOW: &[Sys] = &[
     Sys::memfd_create,
     Sys::mseal,
     Sys::get_mempolicy,
-    // Signals.
     Sys::rt_sigaction,
     Sys::rt_sigprocmask,
     Sys::rt_sigreturn,
@@ -474,7 +370,6 @@ pub const JVM_ALLOW: &[Sys] = &[
     Sys::kill,
     Sys::tkill,
     Sys::tgkill,
-    // Threads, scheduling, time.
     Sys::clone3,
     Sys::fork,
     Sys::vfork,
@@ -510,7 +405,6 @@ pub const JVM_ALLOW: &[Sys] = &[
     Sys::getitimer,
     Sys::setitimer,
     Sys::getcpu,
-    // Identity, limits, system information.
     Sys::getpid,
     Sys::getppid,
     Sys::gettid,
@@ -564,8 +458,6 @@ fn strict_rust_rules(mode: Mode, violation: Violation) -> Vec<SyscallRule> {
         .iter()
         .map(|&s| SyscallRule::allow(s))
         .collect();
-    // No executable mappings after start. The kernel's ELF loader maps the
-    // program's own segments without going through these syscalls.
     rules.push(SyscallRule::allow_if(
         Sys::mmap,
         vec![ArgCheck::bits_clear(2, PROT_EXEC)],
@@ -576,8 +468,6 @@ fn strict_rust_rules(mode: Mode, violation: Violation) -> Vec<SyscallRule> {
         vec![ArgCheck::bits_clear(2, PROT_EXEC)],
         violation.action(),
     ));
-    // Threads only: CLONE_VM | CLONE_SIGHAND | CLONE_THREAD all set and no
-    // namespace flag. Legacy clone(2) reads only the low 32 flag bits.
     rules.push(SyscallRule::allow_if(
         Sys::clone,
         vec![ArgCheck::masked(
@@ -587,11 +477,7 @@ fn strict_rust_rules(mode: Mode, violation: Violation) -> Vec<SyscallRule> {
         )],
         violation.action(),
     ));
-    // clone3 passes its flags behind a pointer that seccomp cannot read.
-    // ENOSYS makes glibc and musl fall back to clone(2), which is checked.
     rules.push(SyscallRule::always(Sys::clone3, Action::Errno(ENOSYS)));
-    // Limits of the calling process only. New limits can never exceed the
-    // hard limits that the launcher set.
     rules.push(SyscallRule::allow_if(
         Sys::prlimit64,
         vec![ArgCheck::eq(0, 0)],
@@ -604,7 +490,6 @@ fn strict_rust_rules(mode: Mode, violation: Violation) -> Vec<SyscallRule> {
     critical(&mut rules, FORK, violation);
     match mode {
         Mode::InProcess => critical(&mut rules, EXEC, violation),
-        // Gated by the supervisor through `exec_gate_spec`.
         Mode::Launcher => rules.extend(EXEC.iter().map(|&s| SyscallRule::allow(s))),
     }
     rules
@@ -612,7 +497,6 @@ fn strict_rust_rules(mode: Mode, violation: Violation) -> Vec<SyscallRule> {
 
 fn jvm_rules(violation: Violation) -> Vec<SyscallRule> {
     let mut rules: Vec<SyscallRule> = JVM_ALLOW.iter().map(|&s| SyscallRule::allow(s)).collect();
-    // Threads and child processes, but never new namespaces.
     rules.push(SyscallRule::allow_if(
         Sys::clone,
         vec![ArgCheck::bits_clear(0, CLONE_NS_MASK)],
@@ -639,7 +523,6 @@ fn jvm_rules(violation: Violation) -> Vec<SyscallRule> {
         PR_SET_VMA,
     ]));
     rules.push(arch_prctl_rule());
-    // `cmd` is an `unsigned int`, so only the low 32 bits are compared.
     rules.push(SyscallRule {
         sys: Sys::ioctl,
         clauses: vec![
@@ -659,7 +542,6 @@ fn jvm_rules(violation: Violation) -> Vec<SyscallRule> {
     rules
 }
 
-/// The seccomp policy of `profile` for `arch`.
 pub fn filter_spec(profile: Profile, arch: Arch, mode: Mode, violation: Violation) -> FilterSpec {
     let rules = match profile {
         Profile::StrictRust => strict_rust_rules(mode, violation),
@@ -672,9 +554,6 @@ pub fn filter_spec(profile: Profile, arch: Arch, mode: Mode, violation: Violatio
     }
 }
 
-/// The exec gate stacked under `strict-rust` in [`Mode::Launcher`]: every
-/// `execve` and `execveat` goes to the user-space supervisor; everything
-/// else is left to the profile filter.
 pub fn exec_gate_spec(arch: Arch) -> FilterSpec {
     FilterSpec {
         arch,
@@ -686,11 +565,6 @@ pub fn exec_gate_spec(arch: Arch) -> FilterSpec {
     }
 }
 
-/// Combine the results of stacked filters the way the kernel does: the
-/// action with the highest precedence wins (`seccomp(2)`, "Filter return
-/// values"). Data in `ERRNO` comes from the first filter that returned the
-/// winning action, which matches the kernel's evaluation order of newest
-/// filter first.
 pub fn stack_actions(newest_first: &[Action]) -> Action {
     fn rank(a: Action) -> u8 {
         match a {
@@ -724,7 +598,6 @@ mod tests {
         !a.permits() && a != Action::UserNotif
     }
 
-    /// Argument vectors that exercise the conditional rules.
     fn arg_samples() -> Vec<[u64; 6]> {
         let mut v = vec![[0; 6], [u64::MAX; 6]];
         for prot in [
@@ -745,7 +618,7 @@ mod tests {
             CLONE_THREAD_FLAGS | CLONE_NEWUSER,
             CLONE_THREAD_FLAGS | CLONE_NEWNET,
             CLONE_VM | CLONE_SIGHAND,
-            17, // SIGCHLD: a fork
+            17,
             0x4111,
         ] {
             v.push([flags, 0, 0, 0, 0, 0]);
@@ -774,9 +647,6 @@ mod tests {
         v
     }
 
-    /// Differential check: the compiled bytecode agrees with the reference
-    /// semantics of the spec for every syscall number up to past the end of
-    /// the table, with every sample argument vector.
     #[test]
     fn bytecode_matches_reference_model() {
         for profile in Profile::ALL {
@@ -901,8 +771,6 @@ mod tests {
 
     #[test]
     fn strict_rust_has_the_spec_allowlist() {
-        // INV-2A-5 names these; each must be allowed on every arch where it
-        // exists (directly or through a conditional rule).
         let required = [
             Sys::read,
             Sys::write,
@@ -1012,7 +880,6 @@ mod tests {
                     );
                     assert_eq!(a, Action::Allow);
                 }
-                // personality(READ_IMPLIES_EXEC) would turn PROT_READ into PROT_EXEC.
                 let a = eval(
                     Profile::StrictRust,
                     arch,
@@ -1080,7 +947,6 @@ mod tests {
                     "{arch} {sys}"
                 );
             }
-            // The gate never weakens the profile: a denied syscall stays denied.
             let d = SeccompData::new(arch, Sys::socket, [2, 1, 0, 0, 0, 0]);
             let gate_action = run_action(&gate, &d).unwrap().unwrap();
             assert_eq!(gate_action, Action::Allow);
@@ -1093,7 +959,6 @@ mod tests {
                 [2, 1, 0, 0, 0, 0],
             );
             assert_eq!(stack_actions(&[profile, gate_action]), Action::Errno(EPERM));
-            // The gate itself checks the architecture.
             let foreign = SeccompData::raw(0x4000_0003, 11, [0; 6]);
             assert_eq!(
                 run_action(&gate, &foreign).unwrap(),
@@ -1191,7 +1056,7 @@ mod tests {
                 e(Sys::prctl, [PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0]),
                 Action::Errno(EPERM)
             );
-            assert_eq!(e(Sys::prctl, [22, 2, 0, 0, 0, 0]), Action::Errno(EPERM)); // PR_SET_SECCOMP
+            assert_eq!(e(Sys::prctl, [22, 2, 0, 0, 0, 0]), Action::Errno(EPERM));
             assert_eq!(
                 e(Sys::prctl, [PR_SET_NAME | (1 << 32), 0, 0, 0, 0, 0]),
                 Action::Errno(EPERM)
@@ -1256,7 +1121,7 @@ mod tests {
             assert_eq!(
                 e(Sys::clone, [CLONE_VM | 0x4000 | 17, 0, 0, 0, 0, 0]),
                 Action::Allow
-            ); // vfork-style spawn
+            );
             assert_eq!(
                 e(Sys::clone, [17 | CLONE_NEWUSER, 0, 0, 0, 0, 0]),
                 Action::KillProcess
@@ -1266,12 +1131,11 @@ mod tests {
             assert_eq!(e(Sys::wait4, [0; 6]), Action::Allow);
             assert_eq!(e(Sys::prctl, [PR_SET_NAME, 0, 0, 0, 0, 0]), Action::Allow);
             assert_eq!(e(Sys::prctl, [PR_SVE_GET_VL, 0, 0, 0, 0, 0]), Action::Allow);
-            assert_eq!(e(Sys::ioctl, [0, 0x541B, 0, 0, 0, 0]), Action::Allow); // FIONREAD
+            assert_eq!(e(Sys::ioctl, [0, 0x541B, 0, 0, 0, 0]), Action::Allow);
             assert_eq!(
                 e(Sys::ioctl, [0, TIOCSTI as u64, 0, 0, 0, 0]),
                 Action::KillProcess
             );
-            // High bits do not hide TIOCSTI: the kernel reads cmd as 32 bits.
             assert_eq!(
                 e(Sys::ioctl, [0, TIOCSTI as u64 | (7 << 32), 0, 0, 0, 0]),
                 Action::KillProcess

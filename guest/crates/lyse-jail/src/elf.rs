@@ -1,35 +1,16 @@
-//! Minimal ELF64 header reader.
-//!
-//! `strict-rust` forbids `PROT_EXEC` mappings from the moment the filter is
-//! installed, which is before the target runs. The kernel maps the target's
-//! own segments, but a dynamic loader (`PT_INTERP`) would have to map shared
-//! libraries with `mmap(PROT_EXEC)` and fail. The launcher therefore refuses
-//! dynamically linked `strict-rust` targets up front with a clear error.
-//!
-//! Reference: the System V ABI ELF header and program header layouts, as
-//! also published in the Linux UAPI header `linux/elf.h`.
-
 use crate::arch::Arch;
 
-/// `PT_INTERP`.
 const PT_INTERP: u32 = 3;
-/// `PT_DYNAMIC`.
 const PT_DYNAMIC: u32 = 2;
 
-/// What the launcher needs to know about a target binary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ElfInfo {
-    /// `e_machine`.
     pub machine: u16,
-    /// The binary names a program interpreter (`PT_INTERP`).
     pub has_interp: bool,
-    /// The binary has a `PT_DYNAMIC` segment. Static-PIE binaries have one
-    /// but no interpreter, and relocate themselves without `PROT_EXEC`.
     pub has_dynamic: bool,
 }
 
 impl ElfInfo {
-    /// The architecture of the binary, if supported.
     pub fn arch(&self) -> Option<Arch> {
         Arch::ALL
             .into_iter()
@@ -37,14 +18,10 @@ impl ElfInfo {
     }
 }
 
-/// Why a file was not accepted as an ELF64 little-endian binary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ElfError {
-    /// Not an ELF file.
     NotElf,
-    /// ELF, but not 64-bit little-endian.
     Unsupported(&'static str),
-    /// The header points outside the bytes that were read.
     Truncated,
 }
 
@@ -81,11 +58,8 @@ fn u64_at(b: &[u8], o: usize) -> Result<u64, ElfError> {
         .ok_or(ElfError::Truncated)
 }
 
-/// Number of leading bytes [`inspect`] may need: enough for the header and
-/// a generous program header table.
 pub const READ_LIMIT: usize = 64 * 1024;
 
-/// Read the ELF header and program headers from the start of a file.
 pub fn inspect(b: &[u8]) -> Result<ElfInfo, ElfError> {
     if b.len() < 4 || &b[0..4] != b"\x7fELF" {
         return Err(ElfError::NotElf);
@@ -132,7 +106,6 @@ pub fn inspect(b: &[u8]) -> Result<ElfInfo, ElfError> {
 pub(crate) mod tests {
     use super::*;
 
-    /// Build a minimal ELF64 LE image with the given program header types.
     pub(crate) fn image(machine: u16, phdr_types: &[u32]) -> Vec<u8> {
         let mut b = vec![0u8; 64 + 56 * phdr_types.len()];
         b[0..4].copy_from_slice(b"\x7fELF");

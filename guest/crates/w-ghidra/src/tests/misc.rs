@@ -1,5 +1,3 @@
-//! CLI, launch command, and queue tests.
-
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -110,7 +108,6 @@ fn java_argfile_prefix_comes_before_the_headless_arguments() {
     let a = strs(&spec.args);
     assert_eq!(a[0], "@/opt/ghidra/support/headless.args");
     assert_eq!(a[1], "/scratch/s/project");
-    // The JVM itself: no process group, which `jvm-decompiler` would deny.
     assert!(!spec.own_group);
     assert!(launch::child_spec(&cfg(), Path::new("/scratch/s"), "n").own_group);
 
@@ -171,7 +168,6 @@ fn only_non_regular_samples_are_staged() {
     std::fs::write(&file, b"\x7fELF").unwrap();
     assert_eq!(launch::stage_sample(&file, s.path()).unwrap(), None);
 
-    // A device stands in for the guest's /dev/vdb.
     let staged = launch::stage_sample(Path::new("/dev/null"), s.path())
         .unwrap()
         .expect("a device is staged");

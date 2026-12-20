@@ -1,10 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust JVM ClassFile parser (JVMS §4, `0xCAFEBABE`, major versions 45–69).
-//!
-//! Emits constant pool strings and symbols strictly with
-//! [`HandleLoc::ConstPool`] (`str@cp:<idx>#...`, `sym@cp:<idx>#...`).
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::hash::sha256;
 use lyse_proto::wire::{ErrorCode, TypedError};
@@ -15,7 +10,6 @@ const CLASS_MAGIC: u32 = 0xCAFE_BABE;
 pub const MIN_MAJOR_VERSION: u16 = 45;
 pub const MAX_MAJOR_VERSION: u16 = 69;
 
-/// Parsed JVM `Code` attribute metrics (no raw bytecode text exposed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodeAttributeFact {
     pub max_stack: u16,
@@ -26,7 +20,6 @@ pub struct CodeAttributeFact {
     pub bytecode_sha256: [u8; 32],
 }
 
-/// Redacted JVM field fact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldFact {
     pub access_flags: u16,
@@ -37,7 +30,6 @@ pub struct FieldFact {
     pub attribute_count: u16,
 }
 
-/// Redacted JVM method fact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MethodFact {
     pub access_flags: u16,
@@ -49,7 +41,6 @@ pub struct MethodFact {
     pub code: Option<CodeAttributeFact>,
 }
 
-/// Closed JVM classfile report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassReport {
     pub minor_version: u16,
@@ -128,8 +119,6 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Returns true if `data` starts with `0xCAFEBABE` and has a JVM major version in `45..=69`.
-/// (Disambiguates from Mach-O fat binaries whose second u32 is small slice count < 45.)
 pub fn is_classfile_magic(data: &[u8]) -> bool {
     if data.len() < 8 {
         return false;
@@ -148,12 +137,20 @@ fn cp_utf8<'a>(pool: &[CpEntry<'a>], idx: u16) -> Option<&'a [u8]> {
 
 fn cp_sym_handle(pool: &[CpEntry<'_>], utf8_idx: u16) -> Handle {
     let raw = cp_utf8(pool, utf8_idx).unwrap_or(&[]);
-    Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::ConstPool(u32::from(utf8_idx)), raw)
+    Handle::from_raw_bytes(
+        HandleKind::Sym,
+        HandleLoc::ConstPool(u32::from(utf8_idx)),
+        raw,
+    )
 }
 
 fn cp_str_handle(pool: &[CpEntry<'_>], utf8_idx: u16) -> Handle {
     let raw = cp_utf8(pool, utf8_idx).unwrap_or(&[]);
-    Handle::from_raw_bytes(HandleKind::Str, HandleLoc::ConstPool(u32::from(utf8_idx)), raw)
+    Handle::from_raw_bytes(
+        HandleKind::Str,
+        HandleLoc::ConstPool(u32::from(utf8_idx)),
+        raw,
+    )
 }
 
 fn cp_class_handle(pool: &[CpEntry<'_>], class_idx: u16) -> Result<Handle, TypedError> {
@@ -163,7 +160,6 @@ fn cp_class_handle(pool: &[CpEntry<'_>], class_idx: u16) -> Result<Handle, Typed
     }
 }
 
-/// Parse a JVM classfile (major versions 45..=69) into strictly handle-redacted facts.
 pub fn parse_classfile(data: &[u8], limits: &JvmLimits) -> Result<ClassReport, TypedError> {
     let mut c = Cursor::new(data);
     let magic = c.u32()?;
@@ -191,7 +187,6 @@ pub fn parse_classfile(data: &[u8], limits: &JvmLimits) -> Result<ClassReport, T
         let tag = c.u8()?;
         match tag {
             1 => {
-                // CONSTANT_Utf8
                 let len = usize::from(c.u16()?);
                 let bytes = c.bytes(len)?;
                 pool[idx] = CpEntry::Utf8(bytes);
@@ -203,13 +198,11 @@ pub fn parse_classfile(data: &[u8], limits: &JvmLimits) -> Result<ClassReport, T
                 idx += 1;
             }
             3 | 4 => {
-                // CONSTANT_Integer / CONSTANT_Float
                 let _ = c.bytes(4)?;
                 pool[idx] = CpEntry::Other;
                 idx += 1;
             }
             5 | 6 => {
-                // CONSTANT_Long / CONSTANT_Double (consumes TWO constant-pool slots!)
                 let _ = c.bytes(8)?;
                 pool[idx] = CpEntry::Other;
                 if idx + 1 >= usize::from(const_pool_count) {
@@ -218,31 +211,26 @@ pub fn parse_classfile(data: &[u8], limits: &JvmLimits) -> Result<ClassReport, T
                 idx += 2;
             }
             7 => {
-                // CONSTANT_Class
                 let name_idx = c.u16()?;
                 pool[idx] = CpEntry::Class(name_idx);
                 idx += 1;
             }
             8 => {
-                // CONSTANT_String
                 let str_idx = c.u16()?;
                 pool[idx] = CpEntry::String(str_idx);
                 idx += 1;
             }
             9 | 10 | 11 | 12 | 17 | 18 => {
-                // Fieldref / Methodref / InterfaceMethodref / NameAndType / Dynamic / InvokeDynamic
                 let _ = c.bytes(4)?;
                 pool[idx] = CpEntry::Other;
                 idx += 1;
             }
             15 => {
-                // CONSTANT_MethodHandle
                 let _ = c.bytes(3)?;
                 pool[idx] = CpEntry::Other;
                 idx += 1;
             }
             16 | 19 | 20 => {
-                // CONSTANT_MethodType / CONSTANT_Module / CONSTANT_Package
                 let _ = c.bytes(2)?;
                 pool[idx] = CpEntry::Other;
                 idx += 1;
@@ -280,7 +268,6 @@ pub fn parse_classfile(data: &[u8], limits: &JvmLimits) -> Result<ClassReport, T
         interface_handles.push(cp_class_handle(&pool, iface_idx)?);
     }
 
-    // Fields
     let fields_count = c.u16()?;
     if usize::from(fields_count) > limits.max_members {
         return Err(TypedError::new(ErrorCode::SizeLimitExceeded, 206));
@@ -309,7 +296,6 @@ pub fn parse_classfile(data: &[u8], limits: &JvmLimits) -> Result<ClassReport, T
         });
     }
 
-    // Methods
     let methods_count = c.u16()?;
     if usize::from(methods_count) > limits.max_members {
         return Err(TypedError::new(ErrorCode::SizeLimitExceeded, 206));
@@ -343,7 +329,6 @@ pub fn parse_classfile(data: &[u8], limits: &JvmLimits) -> Result<ClassReport, T
         });
     }
 
-    // Class attributes
     let attribute_count = c.u16()?;
     if usize::from(attribute_count) > limits.max_attributes {
         return Err(TypedError::new(ErrorCode::SizeLimitExceeded, 207));

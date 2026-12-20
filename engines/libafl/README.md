@@ -2,7 +2,7 @@
 
 `w-libafl` fuzzes one function of a sample under
 [`icicle-vm`](https://github.com/icicle-emu/icicle-emu) and reports unique
-crashes as closed, `Evidenced`-capped findings. It is the Wave 2 fuzzing
+crashes as closed, `Evidenced`-capped findings. It is the fuzzing
 engine of `docs/ARCHITECTURE.md` §9.4, built on
 [LibAFL](https://github.com/AFLplusplus/LibAFL) `0.16.1` (MIT OR Apache-2.0)
 with a custom Icicle executor (`docs/SOTA-STACK.md`).

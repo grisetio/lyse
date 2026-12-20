@@ -1,14 +1,3 @@
-//! Persistent line-delimited JSON-RPC 2.0 session with one headless Ghidra
-//! child process.
-//!
-//! Framing: the adapter writes one request object per line to the child's
-//! stdin. The post-script writes each response or notification on its own
-//! stdout line as `lyse-rpc <nonce> <json>`. Ghidra itself logs to the same
-//! stdout, so every line without the per-session nonce prefix is discarded
-//! unread. The child's stderr is discarded (INV-RED-5).
-//!
-//! Errors are closed enums. No child bytes ever reach an error value.
-
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -20,10 +9,8 @@ use std::time::{Duration, Instant};
 use crate::json::{self, Value};
 use crate::launch::ScratchDir;
 
-/// Literal tag that starts every RPC line from the post-script.
 pub const LINE_TAG: &str = "lyse-rpc";
 
-/// JSON-RPC error codes produced by `LyseDecompileRpc.java`.
 pub mod code {
     pub const PARSE_ERROR: i64 = -32700;
     pub const INVALID_REQUEST: i64 = -32600;
@@ -35,8 +22,6 @@ pub mod code {
     pub const RESULT_TOO_LARGE: i64 = -32003;
 }
 
-/// Error the engine reported for one call. The JSON-RPC `message` member is
-/// never read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteError {
     Timeout,
@@ -61,27 +46,18 @@ impl RemoteError {
     }
 }
 
-/// Session failure. Numbers and enums only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RpcError {
-    /// The child could not be started.
     Spawn,
-    /// No `ready` notification arrived in time; the child was killed.
     StartupTimeout,
-    /// The child closed stdout or exited.
     ChildExited,
-    /// No response arrived in time; the caller must kill the session.
     CallTimeout,
-    /// Writing to the child's stdin failed.
     Io,
-    /// A tagged line was oversized, not JSON, or not a valid response.
     Protocol,
-    /// The engine answered with a JSON-RPC error.
     Remote(RemoteError),
 }
 
 impl RpcError {
-    /// Whether the session is unusable after this error.
     pub fn is_fatal(self) -> bool {
         matches!(
             self,
@@ -90,33 +66,20 @@ impl RpcError {
     }
 }
 
-/// Everything needed to start the child. Built by [`crate::launch`] in
-/// production and by the mock harness in tests.
 #[derive(Debug, Clone, Default)]
 pub struct ChildSpec {
     pub program: PathBuf,
     pub args: Vec<OsString>,
-    /// The environment is cleared and replaced by exactly these variables.
     pub env: Vec<(OsString, OsString)>,
     pub cwd: Option<PathBuf>,
-    /// Start the child in its own process group (`setpgid`) and kill that
-    /// group. Needed when the child is a launcher script with the JVM behind
-    /// it. `jvm-decompiler` denies `setpgid`, so a child that is the JVM
-    /// itself (`java @headless.args`) runs without it.
     pub own_group: bool,
 }
 
-/// Timeouts and caps for one session.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Time allowed for import, analysis, and the `ready` notification.
     pub startup_timeout: Duration,
-    /// Extra wall time beyond the engine's own per-function timeout before
-    /// the adapter kills the child.
     pub call_grace: Duration,
-    /// Time allowed for a clean `shutdown`.
     pub shutdown_grace: Duration,
-    /// Largest accepted tagged line in bytes.
     pub max_line_bytes: usize,
 }
 
@@ -131,10 +94,8 @@ impl Default for Limits {
     }
 }
 
-/// Facts from the `ready` notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ready {
-    /// Ghidra's image base for the imported program.
     pub image_base: u64,
 }
 
@@ -144,7 +105,6 @@ enum Line {
     Eof,
 }
 
-/// A live session. Dropping it kills the child and removes its scratch dir.
 pub struct RpcSession {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -157,7 +117,6 @@ pub struct RpcSession {
 }
 
 impl RpcSession {
-    /// Start the child and wait for its `ready` notification.
     pub fn spawn(
         spec: &ChildSpec,
         nonce: &str,
@@ -170,7 +129,6 @@ impl RpcSession {
             .envs(spec.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            // INV-RED-5: engine diagnostics never leave the guest.
             .stderr(Stdio::null());
         if let Some(dir) = &spec.cwd {
             cmd.current_dir(dir);
@@ -178,8 +136,6 @@ impl RpcSession {
         #[cfg(unix)]
         if spec.own_group {
             use std::os::unix::process::CommandExt;
-            // Own process group so a kill can reach the JVM behind the
-            // launcher shell script.
             cmd.process_group(0);
         }
         let mut child = cmd.spawn().map_err(|_| RpcError::Spawn)?;
@@ -252,8 +208,6 @@ impl RpcSession {
         }
     }
 
-    /// Send one request and wait for the response with the same `id`.
-    /// `params_json` must be a JSON object built by the caller.
     pub fn call(
         &mut self,
         method: &str,
@@ -288,10 +242,8 @@ impl RpcSession {
                 return Err(RpcError::Protocol);
             }
             match v.get("id") {
-                // Notifications are informational only.
                 None => continue,
                 Some(got) if got.as_u64() == Some(id) => {}
-                // A stale reply to an earlier call: skip it.
                 Some(got) if got.as_u64().is_some_and(|g| g < id) => continue,
                 Some(_) => return Err(RpcError::Protocol),
             }
@@ -309,19 +261,15 @@ impl RpcSession {
         }
     }
 
-    /// Decompile the function at `ghidra_va` (Ghidra's address space).
     pub fn decompile(&mut self, ghidra_va: u64, timeout_s: u32) -> Result<Value, RpcError> {
         let params = format!("{{\"entry_va\":\"0x{ghidra_va:x}\",\"timeout_s\":{timeout_s}}}");
         let wall = Duration::from_secs(u64::from(timeout_s)) + self.limits.call_grace;
         self.call("decompile", &params, wall)
     }
 
-    /// Ask the child to exit, then wait for it, killing it after the grace
-    /// period.
     pub fn shutdown(mut self) {
         let grace = self.limits.shutdown_grace;
         let _ = self.call("shutdown", "{}", grace);
-        // Closing stdin also ends the script's read loop.
         self.stdin = None;
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
@@ -330,10 +278,8 @@ impl RpcSession {
                 Ok(None) => thread::sleep(Duration::from_millis(20)),
             }
         }
-        // Drop kills what is left.
     }
 
-    /// Whether the child is still running.
     pub fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
@@ -348,14 +294,9 @@ impl Drop for RpcSession {
     }
 }
 
-/// Kill the child's process group (if it has one), then the child, and reap
-/// it.
 fn kill_child(child: &mut Child, own_group: bool) {
     #[cfg(unix)]
     if own_group {
-        // The child leads its own process group. `kill` reaches a JVM that a
-        // launcher script started in the foreground. Best effort: the jail
-        // may forbid exec, in which case the direct kill below still runs.
         let _ = Command::new("kill")
             .args(["-KILL", "--", &format!("-{}", child.id())])
             .stdin(Stdio::null())
@@ -367,11 +308,9 @@ fn kill_child(child: &mut Child, own_group: bool) {
     let _ = child.wait();
 }
 
-/// Reader thread: forward only tagged lines, capped in size.
 fn read_lines(stdout: ChildStdout, prefix: &[u8], max: usize, tx: &Sender<Line>) {
     let mut r = BufReader::with_capacity(64 * 1024, stdout);
     let mut line: Vec<u8> = Vec::new();
-    // `None` while the prefix is undecided, then whether this line is ours.
     let mut ours: Option<bool> = None;
     let mut overflow = false;
     loop {

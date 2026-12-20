@@ -1,19 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Conservative static stack-frame and write-bounds analyzer (`fn_bounds`, V10 Wave 2).
-//!
-//! Analyzes non-library x86-64 and AArch64 functions in T1 to summarize:
-//! - Prologue stack frame allocation (`frame_bytes`).
-//! - Local stack buffer slots (`buf_slot_off`, `buf_slot_bytes`) targeted by a known libc copy
-//!   sink or an inline copy / stack-indexed write loop.
-//! - Dominating entry parameter guards (`guard_arg`, `guard_kind`, `guard_lo`, `guard_hi`).
-//! - Conservative 3-valued verdict (`WithinStackSlot`, `ExceedsStackSlot`, `SignedGuardBypass`,
-//!   or fail-closed `Unknown`).
-//!
-//! `BoundsVerdict::WithinStackSlot` is sound (fail-closed to `Unknown` whenever any write,
-//! pointer escape, width truncation, off-by-one, or unconverged dataflow state cannot be proven
-//! safe). Emits only closed enums and numeric offsets/sizes (`INV-RED-1..7`, `INV-DB-5`).
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use iced_x86::{
@@ -34,7 +20,6 @@ use yaxpeax_arm::armv8::a64::{
 
 use crate::t0::RedactedSymMeta;
 
-/// Calling convention governing argument registers `1..=6` and copy-sink parameter slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CallConv {
     SysV64,
@@ -68,7 +53,6 @@ impl CallConv {
         }
     }
 
-    /// Canonical register slot index (`0..32`) for 1-based parameter `arg` (`1..=6`).
     fn reg_id_for_arg(self, arg: u8) -> Option<u16> {
         match self {
             Self::SysV64 => match arg {
@@ -91,7 +75,6 @@ impl CallConv {
         }
     }
 
-    /// Seed initial argument registers in a register map.
     fn initial_args(self) -> Vec<(u16, u8)> {
         (1..=self.max_reg_args())
             .filter_map(|i| self.reg_id_for_arg(i).map(|r| (r, i)))
@@ -99,11 +82,6 @@ impl CallConv {
     }
 }
 
-/// Cross-function read-only callee summary cache built lazily per T1 analysis.
-///
-/// Only internal callees actually called with a local stack pointer are inspected; each callee
-/// gets a bitmask over args `1..=6` where bit `k - 1` is set iff the callee is proven to execute
-/// zero non-frame stores and zero calls/escapes.
 pub(crate) struct BoundsCtx<'a> {
     functions: &'a [Function],
     fn_idx_by_va: HashMap<u64, usize>,
@@ -126,8 +104,6 @@ impl<'a> BoundsCtx<'a> {
         }
     }
 
-    /// Return bitmask of parameters (`bit (arg - 1)` for `arg in 1..=6`) proven read-only
-    /// (no store through the parameter and no escape to any callee).
     fn callee_ro_mask(&mut self, target_va: u64) -> u8 {
         if let Some(&cached) = self.ro_cache.get(&target_va) {
             return cached;
@@ -140,10 +116,6 @@ impl<'a> BoundsCtx<'a> {
     }
 }
 
-/// Analyze one non-library x86-64 or AArch64 function conservatively.
-///
-/// Returns `Some(FnBoundsRecord)` only when `buf_slot_bytes > 0 || guard_kind != None ||
-/// sink_kind != None`.
 pub(crate) fn analyze_fn_bounds(
     func: &Function,
     format: TargetFormatIsa,
@@ -156,18 +128,12 @@ pub(crate) fn analyze_fn_bounds(
     }
     let cc = CallConv::from_format(format, func.isa)?;
 
-    // Lightweight CFG without dominators/loops yet for guard extraction + frame sizing.
     let basic_cfg = BasicCfg::new(func);
 
-    // 1. Dominating entry guards along the early-return chain from entry.
     let (guard_chain, guard_dom_block, arg_guards) = extract_entry_guards(func, cc, &basic_cfg);
 
-    // 2. Stack frame geometry (searches entry block and first non-early-ret chain blocks to
-    //    handle shrink-wrapped functions where the entry guard precedes the prologue).
     let frame = analyze_stack_frame(func, &basic_cfg, &guard_chain);
 
-    // Fast skip (S10): if there is NO stack allocation AND no modeled call sink / rep string op,
-    // skip dominator computation, loop discovery, and forward value dataflow completely.
     if frame.frame_bytes == 0 && !has_nonframe_sink_candidate(func, sym_by_va) {
         let (guard_arg, guard_kind, guard_lo, guard_hi) = pick_guard_without_sinks(&arg_guards);
         if guard_kind == BoundsGuardKind::None {
@@ -187,10 +153,8 @@ pub(crate) fn analyze_fn_bounds(
         });
     }
 
-    // Full CFG (Cooper-Harvey-Kennedy dominators + Tarjan SCC natural/rotated loops).
     let cfg = CfgInfo::from_basic(func, basic_cfg);
 
-    // 3. Forward value dataflow + sink discovery (calls, rep movs/stos, natural loops, stores).
     let sinks = find_write_sinks(
         func,
         cc,
@@ -202,7 +166,6 @@ pub(crate) fn analyze_fn_bounds(
         ctx,
     );
 
-    // 4. Evaluate ALL stack-targeted sinks across ALL stack slots and produce conservative verdict.
     let eval = evaluate_verdict(&sinks, &arg_guards, &frame, &cfg);
 
     if eval.buf_slot_bytes == 0
@@ -226,8 +189,6 @@ pub(crate) fn analyze_fn_bounds(
     })
 }
 
-/// Quick linear check used when `frame_bytes == 0` to see if the function could emit a non-stack
-/// sink (`memcpy`/`strcpy`/etc. on a caller pointer or `rep movs`/`rep stos`).
 fn has_nonframe_sink_candidate(func: &Function, sym_by_va: &HashMap<u64, RedactedSymMeta>) -> bool {
     if func
         .calls
@@ -264,20 +225,12 @@ fn has_nonframe_sink_candidate(func: &Function, sym_by_va: &HashMap<u64, Redacte
     false
 }
 
-// ===========================================================================
-// Lightweight Read-Only Internal Callee Pre-Pass (S1)
-// ===========================================================================
-
-/// Conservatively prove that an internal function executes ZERO writes outside its own local stack
-/// frame and ZERO calls/tail-calls/escapes. Returns `0b0011_1111` if proven read-only on all
-/// pointer arguments `1..=6`, or `0` otherwise.
 fn compute_callee_readonly_mask(func: &Function, _format: TargetFormatIsa) -> u8 {
     if func.blocks.is_empty() {
         return 0;
     }
     let block_vas: HashSet<u64> = func.blocks.iter().map(|b| b.start_va).collect();
 
-    // Fail-closed if any call, indirect call, indirect branch, unresolved branch, or tail call exists.
     for blk in &func.blocks {
         for insn in &blk.insns {
             if !insn.is_valid() {
@@ -308,7 +261,6 @@ fn callee_readonly_x86(func: &Function) -> u8 {
     let mut saw_push_rbp = false;
     let mut sub_rsp: i64 = 0;
 
-    // Inspect entry block for simple `push rbp; mov rbp, rsp; sub rsp, imm` prologue.
     if let Some(entry_blk) = func
         .blocks
         .iter()
@@ -367,7 +319,6 @@ fn callee_readonly_x86(func: &Function) -> u8 {
                 return 0;
             }
             let m = ins.mnemonic();
-            // Dynamic stack adjustment invalidates frame bounds.
             if m == IcedMnemonic::Sub
                 && ins.op_count() == 2
                 && ins.op0_kind() == OpKind::Register
@@ -399,8 +350,6 @@ fn callee_readonly_x86(func: &Function) -> u8 {
                     return 0;
                 }
             }
-            // Track any post-prologue RSP increase/reassignment (`add rsp`, `lea rsp`, `mov rsp`)
-            // so a subsequent `[rsp + disp]` write cannot reach into the caller's stack frame.
             if matches!(
                 m,
                 IcedMnemonic::Add | IcedMnemonic::Lea | IcedMnemonic::Mov | IcedMnemonic::Pop
@@ -454,11 +403,9 @@ fn callee_readonly_arm64(func: &Function) -> u8 {
             }
             let raw = insn.raw();
             let word = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-            // Dynamic `sub sp, sp, xM`
             if (word & 0xFFE0_03FF) == 0xCB20_03FF {
                 return 0;
             }
-            // Epilogue `add sp, sp, #imm` (`(w & 0xFF80_03FF) == 0x9100_03FF`) or `ldp ..., [sp], #imm`.
             if (word & 0xFF80_03FF) == 0x9100_03FF || (word & 0xFFC0_03E0) == 0xA8C0_03E0 {
                 sp_increased = true;
                 continue;
@@ -473,7 +420,6 @@ fn callee_readonly_arm64(func: &Function) -> u8 {
             let Some(width) = arm64_store_byte_width(&dec) else {
                 return 0;
             };
-            // Allow only constant-offset / pre-index stores strictly inside own SP frame.
             let mem_ok = dec.operands.iter().any(|op| match *op {
                 ArmOperand::RegPreIndex(31, off, true) => !sp_increased && off < 0,
                 ArmOperand::RegPreIndex(31, off, false) => {
@@ -490,10 +436,6 @@ fn callee_readonly_arm64(func: &Function) -> u8 {
 
     0b0011_1111
 }
-
-// ===========================================================================
-// CFG Helpers, Dominators (Cooper-Harvey-Kennedy), Loops (Tarjan SCC), Early-Return
-// ===========================================================================
 
 struct BasicCfg {
     index: HashMap<u64, usize>,
@@ -536,8 +478,6 @@ struct NaturalLoop {
     header: usize,
     latch: usize,
     body: BTreeSet<usize>,
-    /// True iff `header` dominates `latch` (a standard single-header natural loop).
-    /// False for Tarjan SCC-discovered irreducible / rotated loops without a unique header.
     is_natural: bool,
 }
 
@@ -545,15 +485,10 @@ struct CfgInfo {
     index: HashMap<u64, usize>,
     entry: usize,
     preds: Vec<Vec<usize>>,
-    /// Reverse postorder of reachable blocks starting at `entry`.
     rpo: Vec<usize>,
-    /// Map block index -> position in `rpo` (`None` if unreachable).
     rpo_pos: Vec<Option<usize>>,
-    /// Immediate dominator in RPO indices (`idom[0] == 0`, `usize::MAX` if undefined).
     idom: Vec<usize>,
-    /// Natural and rotated loops discovered in O(V + E).
     loops: Vec<NaturalLoop>,
-    /// True if any loop exceeded `MAX_LOOP_BODY_BLOCKS` (forces `BoundsVerdict::Unknown`, S8).
     has_truncated_loop: bool,
 }
 
@@ -588,7 +523,6 @@ impl CfgInfo {
         }
     }
 
-    /// True iff block `a` dominates block `b` in the reachable CFG from `entry`.
     fn dominates(&self, a: usize, b: usize) -> bool {
         let (Some(ra), Some(rb)) = (self.rpo_pos[a], self.rpo_pos[b]) else {
             return false;
@@ -615,7 +549,6 @@ struct RpoResult {
     back_edges: Vec<(usize, usize)>,
 }
 
-/// Compute reachable RPO and DFS retreating edges `(u, v)` in one iterative O(V + E) DFS.
 fn compute_rpo_and_retreating_edges(
     func: &Function,
     index: &HashMap<u64, usize>,
@@ -670,7 +603,6 @@ fn compute_rpo_and_retreating_edges(
     }
 }
 
-/// Cooper-Harvey-Kennedy iterative dominator tree over RPO indices (`0..rpo.len()`).
 fn compute_idom_chk(rpo: &[usize], rpo_pos: &[Option<usize>], preds: &[Vec<usize>]) -> Vec<usize> {
     let m = rpo.len();
     if m == 0 {
@@ -718,8 +650,6 @@ fn compute_idom_chk(rpo: &[usize], rpo_pos: &[Option<usize>], preds: &[Vec<usize
     idom
 }
 
-/// Iterative Tarjan SCC over reachable blocks (`O(V + E)`), returning `scc_id` per block and
-/// member lists per SCC.
 fn compute_tarjan_sccs(
     func: &Function,
     index: &HashMap<u64, usize>,
@@ -790,8 +720,6 @@ fn compute_tarjan_sccs(
     (scc_id, sccs)
 }
 
-/// Discover natural loops via CHK dominators (`O(16)` backward walk per back-edge) and irreducible
-/// rotated loops (like `canary-pktparse`'s `0x401092 <-> 0x40109d`) via O(V + E) Tarjan SCCs.
 #[allow(clippy::too_many_arguments)]
 fn find_loops_linear(
     func: &Function,
@@ -817,8 +745,6 @@ fn find_loops_linear(
         };
 
         if dom_rpo(idom, rh, rl) {
-            // Standard natural loop: `header` dominates `latch`, so walking predecessors from
-            // `latch` up to `header` stays strictly inside the loop (never leaks into pre-loop).
             let mut body = BTreeSet::new();
             body.insert(header);
             if latch != header {
@@ -845,8 +771,6 @@ fn find_loops_linear(
                 is_natural: true,
             });
         } else {
-            // Irreducible / rotated loop (e.g. entry jumps straight to latch check): use the
-            // exact Tarjan SCC containing `header` and `latch` (computed at most once per fn).
             let (scc_id, sccs) =
                 lazy_sccs.get_or_insert_with(|| compute_tarjan_sccs(func, index, rpo, n));
             let sid = scc_id[header];
@@ -870,7 +794,6 @@ fn find_loops_linear(
     (loops, has_truncated_loop)
 }
 
-/// Mark blocks that return or trap without executing calls or loops within <= 2 direct hops.
 fn compute_early_returns(func: &Function, index: &HashMap<u64, usize>) -> Vec<bool> {
     let n = func.blocks.len();
     let mut direct = vec![false; n];
@@ -887,7 +810,6 @@ fn compute_early_returns(func: &Function, index: &HashMap<u64, usize>) -> Vec<bo
         }
     }
     let mut early = direct;
-    // Propagate backwards across at most 2 unconditional direct jumps (e.g. `mov eax, -1; jmp epilogue`).
     for _ in 0..2 {
         let prev = early.clone();
         for (i, blk) in func.blocks.iter().enumerate() {
@@ -916,22 +838,13 @@ fn compute_early_returns(func: &Function, index: &HashMap<u64, usize>) -> Vec<bo
     early
 }
 
-// ===========================================================================
-// Stage 1: Dominating Entry Guard Extraction (Width-Exact, S5/S6/S12/S15)
-// ===========================================================================
-
-/// How a tracked register relates in bit-width and extension to an entry parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ValExt {
-    /// Full 64-bit value of the parameter (upper bits untouched).
     Full64,
-    /// Zero-extended from the low `w` bits (`w` in `{8, 16, 32}`).
     ZeroExt(u8),
-    /// Sign-extended from the low `w` bits (`w` in `{8, 16, 32}`).
     SignExt(u8),
 }
 
-/// Guard facts accumulated at ONE exact comparison width (`8`, `16`, `32`, or `64`).
 #[derive(Clone, Copy, Debug, Default)]
 struct WidthGuardFacts {
     unsigned_range: Option<(u64, u64)>,
@@ -1026,23 +939,18 @@ fn sign_extend_bits(val: u64, bits: u8) -> i64 {
     }
 }
 
-/// Accumulated dominating guard facts for a single function parameter `1..=6`, separated by exact
-/// comparison width (`8`, `16`, `32`, `64`) so narrow checks never masquerade as 64-bit guards.
 #[derive(Clone, Copy, Debug, Default)]
 struct ArgGuardFacts {
     by_width: [WidthGuardFacts; 4],
 }
 
-/// Finalized guard summary for one argument across widths `[8, 16, 32, 64]`.
 #[derive(Clone, Copy, Debug, Default)]
 struct FinalArgGuard {
-    /// Finalized `(kind, lo, hi)` for each width slot `[8, 16, 32, 64]`.
     by_width: [Option<(BoundsGuardKind, u64, u64)>; 4],
 }
 
 impl FinalArgGuard {
     fn any(&self) -> Option<(u8, BoundsGuardKind, u64, u64)> {
-        // Prefer widest guard first (64 -> 32 -> 16 -> 8).
         for idx in (0..4).rev() {
             if let Some((k, lo, hi)) = self.by_width[idx] {
                 return Some((WIDTHS[idx], k, lo, hi));
@@ -1051,8 +959,6 @@ impl FinalArgGuard {
         None
     }
 
-    /// Find the tightest unsigned guard `(gw, kind, lo, hi)` that soundly bounds a sink length
-    /// represented as `(val_width, val_ext)` (S5).
     fn matching_unsigned_for_sink(
         &self,
         val_width: u8,
@@ -1085,8 +991,6 @@ impl FinalArgGuard {
         best
     }
 
-    /// Check if this argument has a `SignedMaxNoNegCheck` guard at any width that applies to a
-    /// sink length `(val_width, val_ext)` (returns `(gw, lo, hi)`).
     fn matching_signed_bypass(&self, val_width: u8, val_ext: ValExt) -> Option<(u8, u64, u64)> {
         let req_w = match val_ext {
             ValExt::Full64 => val_width,
@@ -1095,7 +999,6 @@ impl FinalArgGuard {
         for idx in (0..4).rev() {
             let gw = WIDTHS[idx];
             if let Some((BoundsGuardKind::SignedMaxNoNegCheck, lo, hi)) = self.by_width[idx] {
-                // If an unsigned guard at `gw` or wider already rules out negatives, not a bypass.
                 if self
                     .matching_unsigned_for_sink(val_width, val_ext)
                     .is_some()
@@ -1111,7 +1014,6 @@ impl FinalArgGuard {
     }
 }
 
-/// Finalized per-parameter entry guard summary indexed by `1..=6`.
 type ArgGuards = [FinalArgGuard; 7];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1148,7 +1050,6 @@ impl CmpOp {
         }
     }
 
-    /// Swap operand order: `a <op> b` <=> `b <op.swap()> a`.
     fn swap(self) -> Self {
         match self {
             Self::Eq => Self::Eq,
@@ -1181,12 +1082,9 @@ enum GuardRegExpr {
     Arg {
         arg: u8,
         disp: i64,
-        /// Low `valid_bits` bits equal `(arg + disp)` (8, 16, 32, or 64).
         valid_bits: u8,
         ext: ValExt,
     },
-    /// Disjunction of atomic conditions (`reg == 0` implies ALL atoms are false); valid at low
-    /// `valid_bits` bits (`8` after `setcc`, `64` after `movzx`).
     BoolOr {
         atoms: Vec<AtomCond>,
         valid_bits: u8,
@@ -1210,7 +1108,6 @@ enum FlagsState {
     TestBool(Vec<AtomCond>),
 }
 
-/// Apply one atomic condition known to HOLD on the body-entry path.
 fn apply_body_atom(atom: AtomCond, facts: &mut [ArgGuardFacts; 7]) {
     let idx = usize::from(atom.arg);
     if idx == 0 || idx > 6 {
@@ -1224,7 +1121,6 @@ fn apply_body_atom(atom: AtomCond, facts: &mut [ArgGuardFacts; 7]) {
 
     match atom.rhs_imm {
         None => {
-            // Came from `test arg, arg` (comparing `arg` against 0).
             if atom.disp != 0 {
                 return;
             }
@@ -1333,8 +1229,6 @@ fn apply_body_atom(atom: AtomCond, facts: &mut [ArgGuardFacts; 7]) {
     }
 }
 
-/// Walk the dominating chain of early-return guard blocks starting at `entry`.
-/// Returns `(chain_block_indices, guard_dom_block, finalized_guards_per_arg)`.
 fn extract_entry_guards(
     func: &Function,
     cc: CallConv,
@@ -1385,7 +1279,6 @@ fn extract_entry_guards(
         if applied_guard {
             guard_dom_block = Some(next);
         }
-        // Only continue down a strictly dominating chain (single non-back-edge predecessor).
         if cfg.preds[next].len() != 1 {
             chain.push(next);
             break;
@@ -1428,8 +1321,6 @@ fn x86_reg_key(r: IcedReg) -> u16 {
     x86_reg_slot(r).unwrap_or(31)
 }
 
-/// Bit-width of a low x86-64 GPR operand (`8`/`16`/`32`/`64`). Returns `None` for high-byte
-/// registers (`AH`, `BH`, `CH`, `DH`) and non-GPRs.
 fn x86_reg_bits(r: IcedReg) -> Option<u8> {
     if matches!(r, IcedReg::AH | IcedReg::BH | IcedReg::CH | IcedReg::DH) {
         return None;
@@ -1443,7 +1334,6 @@ fn x86_reg_bits(r: IcedReg) -> Option<u8> {
     }
 }
 
-/// Compute effective compare width when comparing register `op_bits` holding `GuardRegExpr::Arg`.
 fn effective_cmp_width(
     op_bits: u8,
     valid_bits: u8,
@@ -1458,8 +1348,6 @@ fn effective_cmp_width(
                 if op_bits <= ew {
                     Some(op_bits)
                 } else if disp == 0 {
-                    // S5: Comparing a zero-extended value at a strictly wider width only constrains
-                    // the `ew`-bit value when `disp == 0` and `imm` fits in `ew` bits (no truncation).
                     match rhs {
                         Some(imm) if imm <= width_mask(ew) => Some(ew),
                         None => Some(ew),
@@ -1473,8 +1361,6 @@ fn effective_cmp_width(
                 if op_bits <= ew {
                     Some(op_bits)
                 } else if disp == 0 {
-                    // Sign-extended register compared at wider width against a small non-negative
-                    // immediate constrains the `ew`-bit value.
                     match rhs {
                         Some(imm) if imm < (1u64 << (ew - 1)) => Some(ew),
                         None => Some(ew),
@@ -1486,7 +1372,6 @@ fn effective_cmp_width(
             }
         }
     } else {
-        // Reading wider than `valid_bits` includes unknown upper bits (unless zero/sign extended).
         match ext {
             ValExt::ZeroExt(ew) if ew == valid_bits && disp == 0 => match rhs {
                 Some(imm) if imm <= width_mask(ew) => Some(ew),
@@ -1525,12 +1410,10 @@ fn step_guard_block_x86(
         let is_last = idx + 1 == blk.insns.len();
         let m = ins.mnemonic();
 
-        // Stop guard chain on calls.
         if matches!(insn.flow, FlowKind::Call(_) | FlowKind::IndirectCall) {
             return None;
         }
 
-        // Handle terminating conditional branch.
         if is_last && let FlowKind::CondBranch(Some(tgt_va)) = insn.flow {
             let cond = x86_jcc_cond(m)?;
             let fall_va = insn.end_va();
@@ -1551,7 +1434,6 @@ fn step_guard_block_x86(
             return cfg.index.get(&tgt_va).copied().map(|n| (n, false));
         }
 
-        // Update flags & register expressions.
         match m {
             IcedMnemonic::Cmp if ins.op_count() == 2 => {
                 if ins.op0_kind() == OpKind::Register
@@ -1676,7 +1558,6 @@ fn step_guard_block_x86(
                                         },
                                     );
                                 } else if dst_bits == 32 {
-                                    // 32-bit `mov` zero-extends into the 64-bit register.
                                     let new_valid = valid_bits.min(32);
                                     let new_ext = match ext {
                                         ValExt::Full64 => ValExt::ZeroExt(32),
@@ -1697,8 +1578,6 @@ fn step_guard_block_x86(
                                         },
                                     );
                                 } else if key(dst) != key(src) && valid_bits >= dst_bits {
-                                    // 8/16-bit `mov` leaves upper bits of `dst` unknown; only
-                                    // the low `dst_bits` are valid for narrow compares.
                                     env.insert(
                                         key(dst),
                                         GuardRegExpr::Arg {
@@ -1842,8 +1721,6 @@ fn step_guard_block_x86(
                     } else {
                         *flags = FlagsState::None;
                     }
-                    // S5: Add/sub operating strictly wider than `width` (e.g. 32-bit `add eax, 10`
-                    // on `ZeroExt(8)`) can carry into upper bits, breaking `ZeroExt(ew)`/`SignExt(ew)`.
                     let new_ext = if op_bits > width {
                         ValExt::Full64
                     } else if op_bits == 32 {
@@ -1876,8 +1753,6 @@ fn step_guard_block_x86(
                 let src = ins.op1_register();
                 let dst_bits = x86_reg_bits(dst);
                 let src_bits = x86_reg_bits(src);
-                // S6: Require BOTH operands to be known `BoolOr` results (or self-or `or al, al`).
-                // If either operand is unknown, clear both flags and dst tracking!
                 if let (Some(db), Some(sb)) = (dst_bits, src_bits)
                     && db == sb
                 {
@@ -1944,7 +1819,6 @@ fn step_guard_block_x86(
                         env.remove(&key(dst));
                     }
                 } else {
-                    // Any other instruction: invalidate written registers; clear flags if modified.
                     let info = x86_info.info(&ins);
                     for r in info.used_registers() {
                         if x86_access_writes(r.access()) {
@@ -1994,7 +1868,6 @@ fn apply_x86_branch_flags(
     match flags {
         FlagsState::TestBool(atoms) => {
             if body_cond == CmpOp::Eq {
-                // `or` result == 0 -> EVERY atom in the disjunction is false on the body path.
                 for &atom in atoms {
                     apply_body_atom(
                         AtomCond {
@@ -2006,7 +1879,6 @@ fn apply_x86_branch_flags(
                 }
                 !atoms.is_empty()
             } else if body_cond == CmpOp::Ne && atoms.len() == 1 {
-                // Single boolean atom != 0 -> that atom holds on the body path.
                 apply_body_atom(atoms[0], facts);
                 true
             } else {
@@ -2024,10 +1896,6 @@ fn apply_x86_branch_flags(
     }
 }
 
-/// Closed allowlist of AArch64 opcodes guaranteed NEVER to modify NZCV flags (S12).
-/// Every other opcode (including `FCMP`, `FCMPE`, `FCCMP`, `FCCMPE`, `ADCS`, `SBCS`, `BICS`,
-/// `SETF8`, `SETF16`, `RMIF`, `MSR`, `ADDS`, `SUBS`, `ANDS`, `CCMP`, `CCMN`, and any unknown
-/// opcode) clears `*flags = FlagsState::None` by default.
 fn arm64_opcode_preserves_nzcv(op: ArmOpcode) -> bool {
     matches!(
         op,
@@ -2117,14 +1985,12 @@ fn step_guard_block_arm64(
                 _ => return None,
             };
 
-            // B.cond: `0101 0100 imm19 0 cond`
             if (word & 0xFF00_0010) == 0x5400_0000 {
                 let cond = arm64_cond_from_bits(word & 0xF)?;
                 let body_cond = if take_body { cond } else { cond.negate() };
                 let applied = apply_x86_branch_flags(flags, body_cond, facts);
                 return Some((next_idx, applied));
             }
-            // CBZ / CBNZ: `sf 011010 op imm19 Rt`
             if (word & 0x7E00_0000) == 0x3400_0000 {
                 let is_cbnz = ((word >> 24) & 1) != 0;
                 let op_bits = if (word >> 31) == 0 { 32u8 } else { 64u8 };
@@ -2155,7 +2021,6 @@ fn step_guard_block_arm64(
                 }
                 return Some((next_idx, applied));
             }
-            // TBZ / TBNZ: `b5 011011 op b40 imm14 Rt`
             if (word & 0x7E00_0000) == 0x3600_0000 {
                 let is_tbnz = ((word >> 24) & 1) != 0;
                 let bit = (((word >> 31) & 1) << 5) | ((word >> 19) & 0x1F);
@@ -2168,8 +2033,6 @@ fn step_guard_block_arm64(
                     ext,
                 }) = env.get(&rt)
                 {
-                    // S5: `tbnz #31` ONLY sets 32-bit `has_neg_check` (never 64-bit!).
-                    // `tbnz #63` sets 64-bit `has_neg_check` only on a Full64 value.
                     let body_sign_clear = is_tbnz != take_body;
                     if body_sign_clear {
                         if bit == 63 && valid_bits == 64 && ext == ValExt::Full64 {
@@ -2190,18 +2053,15 @@ fn step_guard_block_arm64(
             return cfg.index.get(&tgt_va).copied().map(|n| (n, false));
         }
 
-        // Decode AArch64 arithmetic/move/compare instructions.
         let rd = (word & 0x1F) as u16;
         let rn = ((word >> 5) & 0x1F) as u16;
         let op_bits: u8 = if (word >> 31) == 0 { 32 } else { 64 };
 
-        // SUBS/SUB/ADDS/ADD immediate: `sf op S 10001 sh imm12 Rn Rd`
         if (word & 0x1F80_0000) == 0x1100_0000 {
             let is_sub = ((word >> 30) & 1) != 0;
             let sets_flags = ((word >> 29) & 1) != 0;
             let sh = (word >> 22) & 1;
             let imm = u64::from((word >> 10) & 0xFFF) << (12 * sh);
-            // S15: Handle `adds`/`subs xD, sp, #imm` — clear flags when `sets_flags` and drop `rd`.
             if rn == 31 {
                 if sets_flags {
                     *flags = FlagsState::None;
@@ -2249,7 +2109,6 @@ fn step_guard_block_arm64(
                     } else {
                         imm as i64
                     };
-                    // S5: Add/sub operating strictly wider than `width` breaks `ZeroExt(ew)`/`SignExt(ew)`.
                     let new_ext = if op_bits > width {
                         ValExt::Full64
                     } else if op_bits == 32 {
@@ -2280,7 +2139,6 @@ fn step_guard_block_arm64(
             continue;
         }
 
-        // MOV Xd/Wd, Xm/Wm (`ORR Xd, XZR, Xm`): `(word & 0x7FE0_FFE0) == 0x2A00_03E0`
         if (word & 0x7FE0_FFE0) == 0x2A00_03E0 && rd < 31 {
             let rm = ((word >> 16) & 0x1F) as u16;
             if let Some(expr) = env.get(&rm).cloned() {
@@ -2292,7 +2150,6 @@ fn step_guard_block_arm64(
                         ext,
                     } => {
                         if op_bits == 32 {
-                            // S5: `mov wD, wS` is 32-bit zero-extending!
                             let new_ext = match ext {
                                 ValExt::Full64 => ValExt::ZeroExt(32),
                                 ValExt::ZeroExt(w) => ValExt::ZeroExt(w.min(32)),
@@ -2333,7 +2190,6 @@ fn step_guard_block_arm64(
             continue;
         }
 
-        // UXTB Wd, Wn (`0x5300_1C00`) / UXTH Wd, Wn (`0x5300_3C00`)
         if ((word & 0xFFFF_FC00) == 0x5300_1C00 || (word & 0xFFFF_FC00) == 0x5300_3C00) && rd < 31 {
             let ew: u8 = if (word & 0xFFFF_FC00) == 0x5300_1C00 {
                 8
@@ -2367,7 +2223,6 @@ fn step_guard_block_arm64(
             continue;
         }
 
-        // SXTB/SXTH/SXTW Xd, Wn
         if ((word & 0xFFFF_FC00) == 0x9340_1C00
             || (word & 0xFFFF_FC00) == 0x9340_3C00
             || (word & 0xFFFF_FC00) == 0x9340_7C00)
@@ -2401,7 +2256,6 @@ fn step_guard_block_arm64(
             continue;
         }
 
-        // TST Xn/Wn, Xn/Wn (`ANDS XZR, Xn, Xn`): `(word & 0x7FE0_FC1F) == 0x6A00_001F`
         if (word & 0x7FE0_FC1F) == 0x6A00_001F {
             let rm = ((word >> 16) & 0x1F) as u16;
             if rm == rn
@@ -2420,8 +2274,6 @@ fn step_guard_block_arm64(
             continue;
         }
 
-        // Any other instruction: invalidate written GPRs and fail-closed clear NZCV flags
-        // unless the decoded opcode is in the closed flag-preserving allowlist (S12).
         let mut reader = U8Reader::new(raw);
         let decoded = decoder.decode(&mut reader).ok();
         let writes = arm64_real_gpr_writes(insn, decoded.as_ref());
@@ -2440,59 +2292,34 @@ fn step_guard_block_arm64(
     None
 }
 
-// ===========================================================================
-// Stage 2: Stack Frame Geometry & Canary Boundaries (S9)
-// ===========================================================================
-
 #[derive(Debug, Default)]
 struct FrameInfo {
     frame_bytes: u32,
-    /// x86-64: `true` when `push rbp; mov rbp, rsp` establishes an RBP-relative coordinate system.
     uses_rbp: bool,
-    /// x86-64: canonical offset of `rsp` after prologue allocation (negative when `uses_rbp`, `0` otherwise).
     rsp_rel_origin: i32,
-    /// x86-64: canonical offset of `rsp` at function entry (before prologue pushes/`sub rsp`).
-    /// For any program point with tracked `rsp_delta = Some(d)`, `rsp` is at
-    /// `entry_rsp_canon + d` in canonical frame coordinates (S16b).
     entry_rsp_canon: i32,
-    /// AArch64: canonical offset of `sp` at function entry (before prologue `sub sp`/`stp [sp, #-N]!`).
-    /// For any program point with tracked `rsp_delta = Some(d)`, `sp` is at
-    /// `entry_sp_canon + d` in canonical frame coordinates (S26).
     entry_sp_canon: i32,
-    /// AArch64: canonical offset of `x29` relative to `sp` after prologue (`None` if no FP).
     arm64_fp_rel_sp: Option<i32>,
-    /// Upper boundary of the local variable region in canonical coordinates (`-pushed_after_rbp` for RBP frames, `frame_bytes` for SP frames).
     local_top: i32,
-    /// Known hard stack boundaries (saved registers, stack canary slots) strictly inside or at top of frame.
     boundary_slots: BTreeSet<i32>,
-    /// True if dynamic `alloca` / variable stack adjustment is seen anywhere in the function.
     has_dynamic_alloca: bool,
 }
 
-/// Resolution of an x86-64 `[base + disp]` stack reference using dynamic `ValMap::rsp_delta` (S16b).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum X86StackOff {
-    /// Not a frame-base (`rbp`/`rsp`) reference.
     NotFrame,
-    /// Known canonical offset in frame coordinates.
     Known(i32),
-    /// References `rsp` while `rsp_delta` is unknown (`None`) or arithmetic overflowed.
     UnknownRsp,
 }
 
-/// Resolution of an AArch64 `[sp/x29, #disp]` stack reference using dynamic `ValMap::rsp_delta` (S26).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arm64StackOff {
-    /// Not a frame-base (`sp`/`x29`) reference.
     NotFrame,
-    /// Known canonical offset in frame coordinates.
     Known(i32),
-    /// References `sp` while `rsp_delta` is unknown (`None`) or arithmetic overflowed.
     UnknownSp,
 }
 
 impl FrameInfo {
-    /// Convert a `[base + disp]` stack reference to canonical frame coordinates (static Stage 2).
     fn x86_canonical_off(&self, base: IcedReg, disp: i64) -> Option<i32> {
         let disp = i32::try_from(disp).ok()?;
         match base.full_register() {
@@ -2502,7 +2329,6 @@ impl FrameInfo {
         }
     }
 
-    /// Convert a `[base + disp]` stack reference to canonical frame coordinates using `state.rsp_delta` (S16b).
     fn x86_canonical_off_state(&self, base: IcedReg, disp: i64, state: &ValMap) -> X86StackOff {
         match base.full_register() {
             IcedReg::RBP if self.uses_rbp => match i32::try_from(disp) {
@@ -2528,9 +2354,6 @@ impl FrameInfo {
         }
     }
 
-    /// Convert an AArch64 `sp` (`base == 31`) or `x29` (`base == 29` when `arm64_fp_rel_sp.is_some()`)
-    /// reference with displacement `disp` to canonical frame coordinates using `state.rsp_delta` (S26, S29).
-    /// Any negative canonical offset (or negative `sp_canon`) fails closed as `UnknownSp`.
     fn arm64_sp_canon_off_state(&self, base: u16, disp: i64, state: &ValMap) -> Arm64StackOff {
         if base == 31 {
             let Some(delta) = state.rsp_delta else {
@@ -2574,12 +2397,9 @@ fn analyze_stack_frame(func: &Function, cfg: &BasicCfg, guard_chain: &[usize]) -
     }
 }
 
-/// Per-register tracking for x86-64 canary/cookie load chains (ELF/TLS, Mach-O GOT, PE `/GS`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum X86CanaryState {
-    /// Loaded from `[rip + disp]` (potential GOT pointer or PE `__security_cookie`).
     RipLoad,
-    /// Definite canary/cookie value ready to be stored into the frame.
     CanaryVal,
 }
 
@@ -2679,17 +2499,14 @@ fn analyze_frame_x86(func: &Function, cfg: &BasicCfg, guard_chain: &[usize]) -> 
                         if matches!(ins.memory_segment(), IcedReg::FS | IcedReg::GS)
                             && matches!(ins.memory_displacement64(), 0x28 | 0x30)
                         {
-                            // ELF/glibc TLS canary: `mov rax, fs:[0x28]` / `gs:[0x30]`.
                             canary_regs.insert(dst, X86CanaryState::CanaryVal);
                         } else if ins.is_ip_rel_memory_operand() {
-                            // Mach-O GOT (`mov rax, [rip+got]`) or PE `/GS` (`mov rax, [rip+cookie]`).
                             canary_regs.insert(dst, X86CanaryState::RipLoad);
                         } else if ins.memory_index() == IcedReg::None
                             && ins.memory_displacement64() == 0
                             && canary_regs.get(&key(ins.memory_base()))
                                 == Some(&X86CanaryState::RipLoad)
                         {
-                            // Mach-O GOT canary dereference: `mov rax, [rax]`.
                             canary_regs.insert(dst, X86CanaryState::CanaryVal);
                         } else {
                             canary_regs.remove(&dst);
@@ -2733,7 +2550,6 @@ fn analyze_frame_x86(func: &Function, cfg: &BasicCfg, guard_chain: &[usize]) -> 
                 {
                     let dst = key(ins.op0_register());
                     let src = ins.op1_register();
-                    // PE `/GS` cookie: `mov rax, [rip+cookie]; xor rax, rsp/rbp; mov [rbp-8], rax`.
                     if canary_regs.get(&dst) == Some(&X86CanaryState::RipLoad)
                         && matches!(src, IcedReg::RSP | IcedReg::RBP)
                     {
@@ -2781,7 +2597,6 @@ fn analyze_frame_x86(func: &Function, cfg: &BasicCfg, guard_chain: &[usize]) -> 
         prior_pushed = pushed_before_sub;
     }
 
-    // Fast mnemonic-filtered scan across entire function for dynamic `sub rsp, reg` or late canaries.
     for blk in &func.blocks {
         let mut canary_regs: HashMap<u16, X86CanaryState> = HashMap::new();
         for insn in &blk.insns {
@@ -2866,12 +2681,8 @@ fn analyze_frame_x86(func: &Function, cfg: &BasicCfg, guard_chain: &[usize]) -> 
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArmCanaryState {
-    /// Page base from `adrp xA, page` or TLS base from `mrs xA, tpidr_el0`.
     Base,
-    /// Address of `__stack_chk_guard` loaded from GOT (`ldr xA, [xA, #off]`) or `add xA, xA, #off`
-    /// or literal pool `ldr xA, [pc, #lit]`.
     GuardAddr,
-    /// Canary value loaded by dereferencing `GuardAddr` (`ldr xB, [xA]`) or TLS `[tpidr, #0x28]`.
     CanaryVal,
 }
 
@@ -2912,9 +2723,6 @@ fn analyze_frame_arm64(func: &Function, cfg: &BasicCfg, guard_chain: &[usize]) -
                 || (word & 0xBE80_0000) == 0x0C80_0000
                 || (word & 0xFF20_0400) == 0xD920_0400;
 
-            // S29: Track all SP writeback loads/stores (GPR `str`/`stp`, FP/SIMD `str`/`stp`
-            // `b`/`h`/`s`/`d`/`q`, epilogue restores) via the same `arm64_update_sp_delta` model
-            // used by Stage 3 dataflow, recording every pre-indexed SP save as a boundary.
             if is_ls_word && is_wb_word && rn == 31 {
                 let mut reader = U8Reader::new(raw);
                 if let Ok(dec) = decoder.decode(&mut reader) {
@@ -2950,8 +2758,6 @@ fn analyze_frame_arm64(func: &Function, cfg: &BasicCfg, guard_chain: &[usize]) -
                 continue;
             }
 
-            // Non-load/store SP updates (`SUB/ADD SP, SP/X29, #imm`, dynamic SP writes) via the
-            // same `arm64_update_sp_delta` model (S29).
             if !is_ls_word && arm64_writes_sp(word, None) {
                 let prev_delta = sp_state.rsp_delta;
                 let tmp_frame = FrameInfo {
@@ -2970,8 +2776,6 @@ fn analyze_frame_arm64(func: &Function, cfg: &BasicCfg, guard_chain: &[usize]) -
                 continue;
             }
 
-            // Signed-offset callee-save STP x19..30, [SP, #imm] : `(w & 0xFFC0_03E0) == 0xA900_03E0`
-            // and SIMD STP d8..15, [SP, #imm] : `(w & 0xFFC0_03E0) == 0x6D00_03E0`
             if frame_started
                 && ((word & 0xFFC0_03E0) == 0xA900_03E0 || (word & 0xFFC0_03E0) == 0x6D00_03E0)
             {
@@ -2993,7 +2797,6 @@ fn analyze_frame_arm64(func: &Function, cfg: &BasicCfg, guard_chain: &[usize]) -
                 }
                 continue;
             }
-            // ADD X29, SP, #imm (includes `mov x29, sp` when imm == 0): `(w & 0xFF80_03FF) == 0x9100_03FD`
             if (word & 0xFF80_03FF) == 0x9100_03FD {
                 let sh = (word >> 22) & 1;
                 let imm = (((word >> 10) & 0xFFF) << (12 * sh)) as i32;
@@ -3008,9 +2811,6 @@ fn analyze_frame_arm64(func: &Function, cfg: &BasicCfg, guard_chain: &[usize]) -
                 continue;
             }
 
-            // S9: Track AArch64 `__stack_chk_guard` canary load + store into frame:
-            // - ADRP xD, page: `(w & 0x9F00_0000) == 0x9000_0000`
-            // - MRS xD, tpidr_el0: `(w & 0xFFFF_FFE0) == 0xD53B_D040`
             if (word & 0x9F00_0000) == 0x9000_0000 && rd < 31 {
                 canary_regs.insert(rd, ArmCanaryState::Base);
                 continue;
@@ -3019,12 +2819,10 @@ fn analyze_frame_arm64(func: &Function, cfg: &BasicCfg, guard_chain: &[usize]) -
                 canary_regs.insert(rd, ArmCanaryState::GuardAddr);
                 continue;
             }
-            // Literal pool `LDR Xt, #imm19`: `(w & 0xFF00_0000) == 0x5800_0000`
             if (word & 0xFF00_0000) == 0x5800_0000 && rd < 31 {
                 canary_regs.insert(rd, ArmCanaryState::GuardAddr);
                 continue;
             }
-            // ADD Xd, Xn, #imm on `Base` -> `GuardAddr`
             if (word & 0xFF80_0000) == 0x9100_0000 && rd < 31 && rn < 31 {
                 if canary_regs.get(&rn) == Some(&ArmCanaryState::Base) {
                     canary_regs.insert(rd, ArmCanaryState::GuardAddr);
@@ -3033,7 +2831,6 @@ fn analyze_frame_arm64(func: &Function, cfg: &BasicCfg, guard_chain: &[usize]) -
                 }
                 continue;
             }
-            // 64-bit unsigned-offset `LDR Xt, [Xn, #uimm]`: `(w & 0xFFC0_0000) == 0xF940_0000`
             if (word & 0xFFC0_0000) == 0xF940_0000 && rd < 31 && rn < 31 {
                 match canary_regs.get(&rn).copied() {
                     Some(ArmCanaryState::Base) => {
@@ -3048,7 +2845,6 @@ fn analyze_frame_arm64(func: &Function, cfg: &BasicCfg, guard_chain: &[usize]) -
                 }
                 continue;
             }
-            // Optional `EOR Xd, Xn, Xm` mixing SP/X29 into canary value.
             if (word & 0xFF20_0000) == 0xCA00_0000 && rd < 31 {
                 let rm = ((word >> 16) & 0x1F) as u16;
                 if canary_regs.get(&rn) == Some(&ArmCanaryState::CanaryVal)
@@ -3060,7 +2856,6 @@ fn analyze_frame_arm64(func: &Function, cfg: &BasicCfg, guard_chain: &[usize]) -
                 }
                 continue;
             }
-            // `STR/STUR Xt, [SP/X29, #off]` of a `CanaryVal` register -> boundary slot!
             if frame_started && canary_regs.get(&rd) == Some(&ArmCanaryState::CanaryVal) {
                 let mut reader = U8Reader::new(raw);
                 if let Ok(dec) = decoder.decode(&mut reader)
@@ -3109,7 +2904,6 @@ fn analyze_frame_arm64(func: &Function, cfg: &BasicCfg, guard_chain: &[usize]) -
         }
     }
 
-    // Detect dynamic SP subtraction (`SUB SP, SP, Xm` extended register: `(w & 0xFFE0_03FF) == 0xCB20_03FF`).
     for blk in &func.blocks {
         for insn in &blk.insns {
             if !insn.is_valid() || insn.len < 4 {
@@ -3126,35 +2920,28 @@ fn analyze_frame_arm64(func: &Function, cfg: &BasicCfg, guard_chain: &[usize]) -
     info
 }
 
-// ===========================================================================
-// Stage 3: Forward Value Dataflow & Write Sink Discovery (S1, S2, S3, S4, S5, S7, S8)
-// ===========================================================================
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ValState {
-    /// Exact function parameter `1..=6` with tracked extension/width.
-    Arg { arg: u8, ext: ValExt },
-    /// Value proven `<= Arg(arg)` unsigned (e.g. `esi & 0x7c`).
-    /// `mask` (if `Some(m)`) records an exact bit-subset upper bound `val <= (arg & m)` whose
-    /// trailing zero bits prove alignment for loop steps.
+    Arg {
+        arg: u8,
+        ext: ValExt,
+    },
     LeqArg {
         arg: u8,
         mask: Option<u64>,
         ext: ValExt,
     },
-    /// Pointer derived from local stack slot `base`, currently pointing to canonical offset `off`.
-    StackPtr { base: i32, off: i32 },
-    /// Pointer derived from a local stack slot with an unknown/variable offset (e.g. `buf + idx`
-    /// or merged stack/non-stack pointer). Any store/escape through this blocks `WithinStackSlot`.
+    StackPtr {
+        base: i32,
+        off: i32,
+    },
     StackPtrUnknown(Option<i32>),
-    /// Known unsigned constant.
     Const(u64),
 }
 
 const MAX_SPILL_SLOTS: usize = 8;
 const MAX_PUSH_DEPTH: usize = 8;
 
-/// Tracked stack-pointer value stored in a stack spill slot or pushed onto the stack (S16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpillPtr {
     Exact { base: i32, off: i32 },
@@ -3200,24 +2987,15 @@ impl SpillPtr {
     }
 }
 
-/// Zero-allocation fixed-size GPR + stack-spill + push-stack + RSP-delta value map (S16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ValMap {
     regs: [Option<ValState>; 32],
-    /// Signed displacement of `rsp` relative to function entry (`Some(0)` at entry, `None` when
-    /// divergent across CFG joins or dynamically modified, S16b).
     rsp_delta: Option<i32>,
-    /// Sorted `(canonical_stack_off, SpillPtr)` entries for 8-byte stack-pointer spills.
-    /// Unused tail entries `[spill_len..]` are always `(0, SpillPtr::Unknown(None))`.
     spills: [(i32, SpillPtr); MAX_SPILL_SLOTS],
     spill_len: u8,
-    /// Absorbing top for stack spills if more than `MAX_SPILL_SLOTS` distinct slots are spilled.
     spill_overflow: bool,
-    /// LIFO push stack active while at least one stack pointer is pushed (`push_len > 0`).
-    /// Unused tail entries `[push_len..]` are always `None`.
     push_stack: [Option<SpillPtr>; MAX_PUSH_DEPTH],
     push_len: u8,
-    /// Absorbing top for push/pop if depth overflows or mismatches across CFG join.
     push_tainted: bool,
 }
 
@@ -3308,13 +3086,10 @@ impl ValMap {
         self.spills = [(0, SpillPtr::Unknown(None)); MAX_SPILL_SLOTS];
     }
 
-    /// Record an 8-byte stack-pointer spill at `slot_off`. Returns `false` if spill capacity
-    /// overflowed (caller should also record a conservative escape).
     fn record_spill(&mut self, slot_off: i32, ptr: SpillPtr) -> bool {
         if self.spill_overflow {
             return false;
         }
-        // Remove any distinct slots overlapping `[slot_off .. slot_off + 8)`.
         let st_end = slot_off.saturating_add(8);
         let len = usize::from(self.spill_len);
         let mut new_len = 0usize;
@@ -3353,7 +3128,6 @@ impl ValMap {
         true
     }
 
-    /// Invalidate or widen tracked spill slots overwritten by a non-stack-pointer store.
     fn invalidate_spill_range(&mut self, st_off: i32, width: u32) {
         if self.spill_len == 0 || width == 0 {
             return;
@@ -3365,10 +3139,8 @@ impl ValMap {
             let (s_off, s_ptr) = self.spills[i];
             let s_end = s_off.saturating_add(8);
             if st_off <= s_off && st_end >= s_end {
-                // Full 8-byte overwrite by non-stack-pointer: drop spill slot.
                 continue;
             } else if st_off < s_end && st_end > s_off {
-                // Partial overwrite: conservatively widen to unknown offset.
                 self.spills[new_len] = (s_off, s_ptr.widen_unknown());
                 new_len += 1;
             } else {
@@ -3407,8 +3179,6 @@ impl ValMap {
         self.push_tainted || self.push_len > 0
     }
 
-    /// Check whether a memory copy reading from `src_val` for `copy_len` bytes may read any
-    /// tracked spilled or pushed stack pointer (S27).
     fn find_spill_in_copy_range(
         &self,
         src_val: Option<ValState>,
@@ -3549,11 +3319,6 @@ fn meet_ext(a: ValExt, b: ValExt) -> Option<ValExt> {
     }
 }
 
-/// Strictly monotone finite-height join:
-/// - `StackPtr` uses may-alias propagation (`StackPtr` merged with any different value or missing
-///   entry becomes `StackPtrUnknown`, so stack pointers can NEVER vanish silently at CFG joins).
-/// - `Arg` / `LeqArg` / `Const` use must-analysis (`Const(0)` merges cleanly with `LeqArg` since
-///   `0 <= arg & m` always holds).
 fn meet_val_maps(a: &ValMap, b: &ValMap) -> ValMap {
     let mut out = ValMap::default();
     for i in 0..31 {
@@ -3572,7 +3337,6 @@ fn meet_val_maps(a: &ValMap, b: &ValMap) -> ValMap {
         };
     }
 
-    // May-alias sorted merge of stack spill slots (finite height, absorbing top on overflow).
     if a.spill_overflow || b.spill_overflow {
         out.set_spill_overflow();
     } else if a.spill_len > 0 || b.spill_len > 0 {
@@ -3607,7 +3371,6 @@ fn meet_val_maps(a: &ValMap, b: &ValMap) -> ValMap {
         }
     }
 
-    // May-alias merge of push stack (finite height, absorbing top on mismatch/taint).
     if a.push_tainted || b.push_tainted || a.push_len != b.push_len {
         out.set_push_tainted();
     } else if a.push_len > 0 {
@@ -3621,8 +3384,6 @@ fn meet_val_maps(a: &ValMap, b: &ValMap) -> ValMap {
         }
     }
 
-    // Flat finite-height join for `rsp_delta`: matching deltas preserve exact offset, any mismatch
-    // widens to `None` (S16b).
     out.rsp_delta = if a.rsp_delta == b.rsp_delta {
         a.rsp_delta
     } else {
@@ -3657,7 +3418,6 @@ fn meet_val_state(va: ValState, vb: ValState) -> Option<ValState> {
         (ValState::StackPtrUnknown(b), _) | (_, ValState::StackPtrUnknown(b)) => {
             Some(ValState::StackPtrUnknown(b))
         }
-        // `0 <= arg` and `0 == (arg & 0)` unsigned for all `arg`.
         (ValState::Const(0), ValState::LeqArg { arg, mask, ext })
         | (ValState::LeqArg { arg, mask, ext }, ValState::Const(0)) => {
             Some(ValState::LeqArg { arg, mask, ext })
@@ -3715,18 +3475,14 @@ fn meet_val_state(va: ValState, vb: ValState) -> Option<ValState> {
 
 #[derive(Clone, Copy, Debug)]
 enum SinkDst {
-    /// Targets a local stack slot originating at `base_slot`, writing starting at `off`.
     Stack { base_slot: i32, off: i32 },
-    /// Targets a local stack pointer at an unknown offset (optionally known `base_slot`).
     StackUnknown(Option<i32>),
-    /// Targets non-stack memory (caller pointer / heap / global).
     NonStack,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum SinkLen {
     Unbounded,
-    /// Max byte write extent = `max(min_bytes, arg * scale + extra_bytes)`.
     Arg {
         arg: u8,
         scale: u64,
@@ -3735,7 +3491,6 @@ enum SinkLen {
         val_width: u8,
         val_ext: ValExt,
     },
-    /// Max byte write extent <= `max(min_bytes, arg * scale + extra_bytes)`.
     LeqArg {
         arg: u8,
         scale: u64,
@@ -3753,28 +3508,21 @@ struct SinkSite {
     dst: SinkDst,
     sink_kind: BoundsSinkKind,
     len: SinkLen,
-    /// True if the sink interprets its length as unsigned (all libc `size_t` sinks and unsigned/neq loops).
     unsigned_len: bool,
-    /// True iff the entry guard chain dominates this sink's block (S7).
     dominated_by_guards: bool,
 }
 
 #[derive(Default)]
 struct SinkDiscovery {
     sites: Vec<SinkSite>,
-    /// All distinct address-taken stack slots (canonical offset).
     addr_taken_slots: BTreeSet<i32>,
-    /// Constant-offset stack stores `(canonical_off, byte_width)` for verifying no out-of-slot static store.
     static_stores: Vec<(i32, u32)>,
-    /// Direct constant-offset stack loads (canonical offset) for conservative scalar boundaries (S9).
     direct_stack_loads: BTreeSet<i32>,
-    /// True if the forward dataflow worklist exhausted its visit budget before convergence (S8).
     dataflow_incomplete: bool,
 }
 
 const DATAFLOW_VISITS_PER_BLOCK: usize = 32;
 
-/// Pre-decoded x86-64 instructions for a function so worklist iterations do not re-decode (S10).
 struct DecodedX86Fn {
     blocks: Vec<Vec<Option<IcedInsn>>>,
 }
@@ -3839,7 +3587,6 @@ fn find_write_sinks(
     let mut x86_info = InstructionInfoFactory::new();
     let empty_covered: HashSet<u64> = HashSet::new();
 
-    // RPO worklist iteration (converges in 1 pass on acyclic CFGs, S10).
     loop {
         let mut any = false;
         for &b in &cfg.rpo {
@@ -3898,7 +3645,6 @@ fn find_write_sinks(
         ..SinkDiscovery::default()
     };
 
-    // 1. Analyze natural / rotated loops FIRST and record every store VA covered by loop analysis.
     let mut loop_covered_store_vas: HashSet<u64> = HashSet::new();
     for lp in &cfg.loops {
         let header_state = entry_states[lp.header].unwrap_or_default();
@@ -3938,8 +3684,6 @@ fn find_write_sinks(
         }
     }
 
-    // 2. Discover sinks, escapes, and ALL non-loop stack stores across EVERY block (including
-    //    early-return blocks — S7!).
     for (i, blk) in func.blocks.iter().enumerate() {
         let mut state = entry_states[i].unwrap_or_default();
         let dom_by_guards = guard_dom_block.is_some_and(|g| cfg.dominates(g, i));
@@ -3963,8 +3707,6 @@ fn find_write_sinks(
     out
 }
 
-/// Meet exit states of all CFG predecessors entering `lp.body` from OUTSIDE `lp.body`.
-/// This recovers the true pre-loop initial value of induction variables (unclobbered by back-edges).
 fn compute_loop_entry_state(
     lp: &NaturalLoop,
     cfg: &CfgInfo,
@@ -3988,11 +3730,7 @@ fn compute_loop_entry_state(
     acc.unwrap_or_default()
 }
 
-/// True iff there is a conditional branch after the entry guard that can bypass `lp.header`
-/// (standard compiler zero-trip check before a bottom-tested `jne` loop).
 fn loop_has_skip_branch(lp: &NaturalLoop, cfg: &CfgInfo, guard_dom_block: Option<usize>) -> bool {
-    // If any external predecessor of `lp.header` (or its immediate predecessor) has > 1 successors
-    // where at least one successor is outside `lp.body`, the loop can be skipped.
     let start = guard_dom_block.unwrap_or(cfg.entry);
     for &b in &lp.body {
         for &p in &cfg.preds[b] {
@@ -4000,7 +3738,6 @@ fn loop_has_skip_branch(lp: &NaturalLoop, cfg: &CfgInfo, guard_dom_block: Option
                 continue;
             }
             if p == start {
-                // Direct edge from guard body entry with no intervening branch.
                 continue;
             }
             return true;
@@ -4085,7 +3822,6 @@ fn normalized_import_name(
     Some(name)
 }
 
-/// Classify a call target by its allowlisted `safe_token` name -> `(sink_kind, dst_arg, len_arg)`.
 fn classify_call_sink(
     target: u64,
     sym_by_va: &HashMap<u64, RedactedSymMeta>,
@@ -4101,7 +3837,6 @@ fn classify_call_sink(
     }
 }
 
-/// Source pointer argument index for memory-to-memory copy call sinks (S27).
 fn call_sink_src_arg(target: u64, sym_by_va: &HashMap<u64, RedactedSymMeta>) -> Option<u8> {
     let name = normalized_import_name(target, sym_by_va)?;
     match name {
@@ -4110,7 +3845,6 @@ fn call_sink_src_arg(target: u64, sym_by_va: &HashMap<u64, RedactedSymMeta>) -> 
     }
 }
 
-/// Closed read-only import allowlist (S1).
 fn is_readonly_import(target: u64, sym_by_va: &HashMap<u64, RedactedSymMeta>) -> bool {
     let Some(name) = normalized_import_name(target, sym_by_va) else {
         return false;
@@ -4204,8 +3938,6 @@ fn record_call_sink(
         return;
     }
 
-    // S1: Callee is NOT a modeled write sink. Check if ANY argument register carries a local stack
-    // pointer; allow ONLY closed read-only imports OR internal callees proven read-only for that arg!
     let ro_import = is_readonly_import(target, sym_by_va);
     let mut ro_mask_cache: Option<u8> = None;
 
@@ -4241,8 +3973,6 @@ fn record_call_sink(
     }
 }
 
-/// If any argument register `1..=cc.max_reg_args()` holds a local stack pointer, return
-/// `Some(ValState::StackPtrUnknown(common_base))` to taint the ABI return register (`rax`/`x0`, S16).
 fn call_stack_ptr_return_taint(cc: CallConv, state: &ValMap) -> Option<ValState> {
     let mut found = false;
     let mut common_base: Option<i32> = None;
@@ -4275,12 +4005,6 @@ fn record_stack_ptr_escape(val: ValState, out: &mut SinkDiscovery) {
     });
 }
 
-/// Handle memory-to-memory copy of spilled stack pointers (S27).
-///
-/// - If `src_val` may read a tracked spilled/pushed stack pointer and `dst_val` is on the stack,
-///   taint spills (`state.set_spill_overflow()`) so subsequent reloads preserve taint across CFG.
-/// - If `dst_val` is non-stack or `StackPtrUnknown`, record a stack-pointer escape (blocking
-///   `WithinStackSlot`).
 fn handle_mem_copy_spill(
     dst_val: Option<ValState>,
     src_val: Option<ValState>,
@@ -4309,7 +4033,6 @@ fn handle_mem_copy_spill(
     }
 }
 
-/// Propagate/detect spilled stack-pointer escapes through memory-copy calls (`memcpy`/`memmove`/etc., S27).
 fn propagate_call_copy_spills(
     cc: CallConv,
     target: u64,
@@ -4352,7 +4075,6 @@ fn record_unknown_rsp_access(out: &mut SinkDiscovery, sink_kind: BoundsSinkKind)
     });
 }
 
-/// Record an unknown stack write/escape whenever an indirect call receives a local stack pointer.
 fn record_indirect_call_escapes(cc: CallConv, state: &ValMap, out: &mut SinkDiscovery) {
     for arg in 1..=cc.max_reg_args() {
         let Some(reg) = cc.reg_id_for_arg(arg) else {
@@ -4412,7 +4134,6 @@ fn step_val_x86(
     let key = x86_reg_key;
     let m = ins.mnemonic();
 
-    // Direct calls, external tail calls, indirect calls, and indirect tail calls (S1, S16, S27).
     match insn.flow {
         FlowKind::Call(Some(target)) => {
             let ret_taint = call_stack_ptr_return_taint(cc, state);
@@ -4453,7 +4174,6 @@ fn step_val_x86(
         _ => {}
     }
 
-    // Inline `rep movsb/movsw/movsd/movsq` and `rep stosb/stosw/stosd/stosq`.
     if let Some((elem, is_copy)) = match m {
         IcedMnemonic::Movsb => Some((1u64, true)),
         IcedMnemonic::Movsw => Some((2, true)),
@@ -4473,7 +4193,6 @@ fn step_val_x86(
         } else {
             SinkLen::Const(elem)
         };
-        // S27: `[rep] movs*` copying from a stack spill escapes to non-stack or taints stack spills.
         if is_copy {
             handle_mem_copy_spill(
                 state.get(&rdi_k).copied(),
@@ -4497,7 +4216,6 @@ fn step_val_x86(
                 unsigned_len: true,
                 dominated_by_guards: dom_by_guards,
             });
-            // S16: `stosq` storing a stack pointer into memory escapes it.
             if m == IcedMnemonic::Stosq
                 && let Some(v) = state.get(&x86_reg_key(IcedReg::RAX)).copied()
                 && matches!(v, ValState::StackPtr { .. } | ValState::StackPtrUnknown(_))
@@ -4540,8 +4258,6 @@ fn step_val_x86(
         return;
     }
 
-    // S16: Model `push` / `pop` through `ValMap`'s LIFO push stack AND signed `rsp_delta` so
-    // both `push rax; pop rdi` and `push rbx; mov rdi, [rsp + 0x48]` preserve exact stack offsets.
     if m == IcedMnemonic::Push && ins.op_count() == 1 {
         let pushed = match ins.op0_kind() {
             OpKind::Register => {
@@ -4658,12 +4374,9 @@ fn step_val_x86(
         return;
     }
 
-    // Sink-discovery pass: record ALL stack stores (skipping loop-covered stores), direct stack
-    // loads (S9), and address-taken stack slots.
     if let Some(out) = sink_out.as_deref_mut() {
         let is_loop_covered = loop_covered_store_vas.contains(&insn.va);
 
-        // Record address-taken stack slots (`lea reg, [rbp - off]` / `[rsp + off]`).
         if m == IcedMnemonic::Lea
             && ins.op_count() == 2
             && ins.op0_kind() == OpKind::Register
@@ -4686,7 +4399,6 @@ fn step_val_x86(
             }
         }
 
-        // Direct constant-offset stack scalar loads (S9): `mov/cmp/add/... reg, [rbp/rsp + const]`.
         if !matches!(m, IcedMnemonic::Lea | IcedMnemonic::Pop)
             && !ins.is_ip_rel_memory_operand()
             && ins.memory_index() == IcedReg::None
@@ -4721,7 +4433,6 @@ fn step_val_x86(
             }
         }
 
-        // S2: Every memory store that targets (or may target) the stack frame.
         if !is_loop_covered
             && !matches!(m, IcedMnemonic::Push | IcedMnemonic::Lea)
             && ins.op_count() >= 1
@@ -4738,8 +4449,6 @@ fn step_val_x86(
         }
     }
 
-    // S16(b): Track stack-pointer spills into constant-offset stack slots, invalidate overwritten
-    // spill slots, and record an escape when a stack pointer is stored to non-stack/unmodeled memory.
     let has_mem_op = (0..ins.op_count()).any(|op| ins.op_kind(op) == OpKind::Memory);
     if has_mem_op && m != IcedMnemonic::Lea {
         let info = x86_info.info(&ins);
@@ -4813,7 +4522,6 @@ fn step_val_x86(
         }
     }
 
-    // Compute register transfer.
     let mut modeled = true;
     let new_val: Option<(u16, ValState)> = match m {
         IcedMnemonic::Lea
@@ -4868,7 +4576,6 @@ fn step_val_x86(
                     }
                 }
             } else {
-                // Indexed `lea`: if base (or unscaled index) is a stack pointer -> `StackPtrUnknown`.
                 match frame.x86_canonical_off_state(base, disp, state) {
                     X86StackOff::Known(off) => {
                         let b_opt =
@@ -4942,7 +4649,6 @@ fn step_val_x86(
                             Some((dst, ValState::StackPtrUnknown(Some(base))))
                         }
                     } else {
-                        // S3: `StackPtr + unknown_reg` -> `StackPtrUnknown`!
                         Some((dst, ValState::StackPtrUnknown(Some(base))))
                     }
                 }
@@ -4950,7 +4656,6 @@ fn step_val_x86(
                     Some((dst, ValState::StackPtrUnknown(base)))
                 }
                 _ => {
-                    // Check `add reg, stack_ptr` (where op1 is `StackPtr`/`StackPtrUnknown`).
                     if m == IcedMnemonic::Add && ins.op1_kind() == OpKind::Register {
                         match state.get(&key(ins.op1_register())).copied() {
                             Some(ValState::StackPtr { base, .. }) => {
@@ -5033,7 +4738,6 @@ fn step_val_x86(
                     }
                 }
             } else if ins.op1_kind() == OpKind::Memory {
-                // S16(b): Reload spilled stack pointer from stack slot or push stack.
                 if dst_bits == Some(64) {
                     x86_lookup_mem_spill(&ins, frame, state).map(|v| (dst, v))
                 } else if matches!(dst_bits, Some(8 | 16)) {
@@ -5235,9 +4939,6 @@ fn step_val_x86(
         }
     };
 
-    // S16(a): For ANY unmodeled instruction (e.g. `cmov*`, `xchg`, `inc`/`dec`, `or`, etc.) that
-    // reads a `StackPtr`/`StackPtrUnknown` value operand or spilled stack slot, mark every 64-bit
-    // GPR it writes as `StackPtrUnknown`, and preserve `StackPtrUnknown` across 8/16-bit partial writes.
     if !modeled {
         let mut taint_val: Option<ValState> = None;
         let info = x86_info.info(&ins);
@@ -5273,7 +4974,6 @@ fn step_val_x86(
                 });
             }
         }
-        // Also check implicit value register reads (excluding memory base/index and RSP/RBP).
         let mem_base = ins.memory_base().full_register();
         let mem_idx = ins.memory_index().full_register();
         for r in info.used_registers() {
@@ -5314,8 +5014,6 @@ fn step_val_x86(
                 continue;
             }
             let Some(k) = x86_reg_slot(full) else {
-                // S16(a): Moving a `StackPtr`/`StackPtrUnknown` into a SIMD/FP/MMX/mask register
-                // (e.g. `movq xmm0, rax`, `movd`, `pinsrq`, `vmovq`) escapes our GPR tracking.
                 if reg != IcedReg::None {
                     writes_non_gpr = true;
                 }
@@ -5361,8 +5059,6 @@ fn step_val_x86(
     x86_update_rsp_delta(&ins, frame, state, x86_info);
 }
 
-/// Update `ValMap::rsp_delta` (and `push_stack` when active) for any non-`push`/non-`pop`
-/// instruction modifying `rsp` (S16b).
 fn x86_update_rsp_delta(
     ins: &IcedInsn,
     frame: &FrameInfo,
@@ -5490,7 +5186,6 @@ fn x86_update_rsp_delta(
     }
 }
 
-/// Look up whether an x86-64 memory load operand reads a tracked spilled stack pointer (S16).
 fn x86_lookup_mem_spill(ins: &IcedInsn, frame: &FrameInfo, state: &ValMap) -> Option<ValState> {
     if ins.is_ip_rel_memory_operand() {
         return None;
@@ -5547,7 +5242,6 @@ fn clobber_written_x86(ins: &IcedInsn, state: &mut ValMap, x86_info: &mut Instru
     }
 }
 
-/// Record a non-loop x86-64 memory store if it targets (or may target) the stack frame (S2).
 fn record_x86_mem_store(
     ins: &IcedInsn,
     width: u32,
@@ -5563,7 +5257,6 @@ fn record_x86_mem_store(
     let disp = ins.memory_displacement64() as i64;
 
     if idx == IcedReg::None {
-        // Constant-offset store: `[rbp/rsp + const]` or `[stack_ptr + const]`.
         if matches!(base.full_register(), IcedReg::RBP | IcedReg::RSP) {
             match frame.x86_canonical_off_state(base, disp, state) {
                 X86StackOff::Known(off)
@@ -5617,7 +5310,6 @@ fn record_x86_mem_store(
         return;
     }
 
-    // Indexed store: `[base + idx*scale + disp]`. Check both `base` and unscaled `idx` for stack.
     let resolved: Option<(SinkDst, IcedReg, u64)> =
         if matches!(base.full_register(), IcedReg::RBP | IcedReg::RSP) {
             let dst = match frame.x86_canonical_off_state(base, disp, state) {
@@ -5691,7 +5383,6 @@ fn record_x86_mem_store(
     let len = if matches!(dst, SinkDst::StackUnknown(_)) {
         SinkLen::Unknown
     } else {
-        // S2: Non-loop indexed store `buf[idx] = val` writes `[idx * scale .. idx * scale + width)`.
         val_to_sink_len(
             state.get(&key(index_reg)).copied(),
             eff_scale,
@@ -5733,9 +5424,6 @@ fn x86_clobber_call(cc: CallConv, state: &mut ValMap) {
     state.retain(|&r, _| callee_saved.iter().any(|&cs| x86_reg_key(cs) == r));
 }
 
-/// Fast raw-bit check for common AArch64 non-writeback stores (unsigned-offset `STR*`, unscaled
-/// `STUR*`, register-offset `STR*`, and non-writeback `STP`/`STNP`) and flag-only compares
-/// (`CMP`/`CMN`/`TST`), which write ZERO GPRs. Avoids full `yaxpeax_arm` decoding during dataflow!
 #[inline]
 fn arm64_word_writes_zero_gprs(word: u32) -> bool {
     if (word & 0x3B00_0000) == 0x3900_0000 {
@@ -5750,8 +5438,6 @@ fn arm64_word_writes_zero_gprs(word: u32) -> bool {
         return true;
     }
     if (word & 0x3BC0_0000) == 0x3800_0000 {
-        // `STUR*` has bit21=0, mode=0; register-offset `STR*` has bit21=1, mode=2.
-        // Do NOT match LSE atomics (`LDADD`/`SWP`/etc.), which have bit21=1, mode=0 and write Rt!
         let bit21 = (word >> 21) & 1;
         let mode = (word >> 10) & 3;
         if (bit21 == 0 && mode == 0) || (bit21 == 1 && mode == 2) {
@@ -5776,10 +5462,6 @@ fn arm64_fast_gpr_writes(insn: &DecodedInsn, word: u32, ls_decoded: Option<&ArmI
     arm64_real_gpr_writes(insn, ls_decoded)
 }
 
-/// Exact GPR write bitmask for AArch64 instructions, avoiding false clobbers on read-only
-/// operand 0 of branches (`CBZ`/`CBNZ`/`TBZ`/`TBNZ`), compares (`CMP`/`TST`), and stores
-/// (`STR*`/`STUR*`/`STP`/`STNP`/`STLR*`) where `lyse_disasm::DecodedInsn::gpr_writes` is
-/// conservatively over-approximated.
 fn arm64_real_gpr_writes(insn: &DecodedInsn, dec: Option<&ArmInsn>) -> u32 {
     if matches!(
         insn.flow,
@@ -5849,7 +5531,6 @@ fn arm64_real_gpr_writes(insn: &DecodedInsn, dec: Option<&ArmInsn>) -> u32 {
     insn.gpr_writes
 }
 
-/// True iff `dec` is an AArch64 memory store, LSE atomic RMW store, MTE tag store, or `SYS` (`DC ZVA`, S20).
 fn arm64_is_any_store(dec: &ArmInsn) -> bool {
     matches!(
         dec.opcode,
@@ -5927,7 +5608,6 @@ fn arm64_is_any_store(dec: &ArmInsn) -> bool {
     )
 }
 
-/// Exact byte width written by an AArch64 store (`STR`/`STRB`/`STRH`/`STUR`/`STP`/`STNP`/SIMD).
 fn arm64_store_byte_width(dec: &ArmInsn) -> Option<u32> {
     match dec.opcode {
         ArmOpcode::STRB
@@ -6031,7 +5711,6 @@ fn step_val_arm64(
             if let Some(out) = sink_out {
                 record_call_sink(cc, target, sym_by_va, state, dom_by_guards, out, ctx);
             }
-            // Preserve callee-saved x19..=x29.
             state.retain(|&r, _| (19..=29).contains(&r));
             if let Some(t) = ret_taint {
                 state.insert(0, t);
@@ -6099,13 +5778,11 @@ fn step_val_arm64(
         None
     };
 
-    // Sink-discovery pass for AArch64 loads/stores (S2, S9, S20, S26).
     if let Some(out) = sink_out.as_deref_mut()
         && let Some(ref dec) = ls_decoded
     {
         let is_loop_covered = loop_covered_store_vas.contains(&insn.va);
         if arm64_is_any_load(dec) {
-            // Direct constant-offset stack load (S9) and unknown-SP load detection (S26).
             for op in dec.operands {
                 match op {
                     ArmOperand::RegPreIndex(base, off, wb) => {
@@ -6145,9 +5822,7 @@ fn step_val_arm64(
         }
     }
 
-    // S16: Model AArch64 load/store spills, reloads, non-stack escapes, and pre/post-index writeback.
     if let Some(ref dec) = ls_decoded {
-        // Compute pre/post-indexed writeback update on base register (if holding StackPtr).
         let mut wb_update: Option<(u16, ValState)> = None;
         for op in dec.operands {
             match op {
@@ -6192,7 +5867,6 @@ fn step_val_arm64(
             }
         }
 
-        // Reload spilled stack pointers on 64-bit loads.
         let mut load_reloads: [(u16, ValState); 2] = [(31, ValState::Const(0)); 2];
         let mut load_reload_len = 0usize;
         if arm64_is_any_load(dec) && state.has_spills() {
@@ -6345,7 +6019,6 @@ fn step_val_arm64(
                 record_stack_ptr_escape(ValState::StackPtrUnknown(None), out);
             }
         } else if arm64_is_any_store(dec) && !matches!(dec.opcode, ArmOpcode::SYS(_)) {
-            // S16(b): Track stack-pointer spills / invalidations / non-stack escapes on stores.
             arm64_handle_store_spills(dec, frame, state, sink_out.as_deref_mut());
         }
 
@@ -6368,7 +6041,6 @@ fn step_val_arm64(
     let mut modeled = true;
     let mut new_val: Option<(u16, ValState)> = None;
 
-    // ADD / SUB / ADDS / SUBS Xd, Xn/SP, #imm (`(w & 0x9F80_0000) == 0x9100_0000`, S25/S26)
     if (word & 0x9F80_0000) == 0x9100_0000 && rd < 31 {
         let is_sub = (word & 0x4000_0000) != 0;
         let sh = (word >> 22) & 1;
@@ -6409,7 +6081,6 @@ fn step_val_arm64(
                 _ => {}
             }
         } else if let Some(&ValState::StackPtr { base, off }) = state.get(&rn) {
-            // S3: `add/sub/adds/subs xD, stack_ptr, #imm`
             if let Ok(d) = i32::try_from(signed)
                 && let Some(next_off) = off.checked_add(d)
             {
@@ -6426,9 +6097,7 @@ fn step_val_arm64(
         } else if let Some(&ValState::StackPtrUnknown(base)) = state.get(&rn) {
             new_val = Some((rd, ValState::StackPtrUnknown(base)));
         }
-    }
-    // ADD / SUB / ADDS / SUBS Xd, Xn, Xm (shifted or extended register): S3/S25 `StackPtr + unknown_reg`!
-    else if ((word & 0x9F20_0000) == 0x8B00_0000 || (word & 0x9F20_0000) == 0x8B20_0000)
+    } else if ((word & 0x9F20_0000) == 0x8B00_0000 || (word & 0x9F20_0000) == 0x8B20_0000)
         && rd < 31
     {
         let is_ext = (word & 0x0020_0000) != 0;
@@ -6459,9 +6128,7 @@ fn step_val_arm64(
         {
             new_val = Some((rd, ValState::StackPtrUnknown(None)));
         }
-    }
-    // AND / ORR / EOR / ANDS Xd, Xn, #imm (64-bit logical immediate, S25): preserve stack-ptr provenance!
-    else if (word & 0x9F80_0000) == 0x9200_0000 && rd < 31 {
+    } else if (word & 0x9F80_0000) == 0x9200_0000 && rd < 31 {
         if rn < 31 {
             match state.get(&rn).copied() {
                 Some(ValState::StackPtr { base, .. } | ValState::StackPtrUnknown(Some(base))) => {
@@ -6473,13 +6140,10 @@ fn step_val_arm64(
                 _ => {}
             }
         }
-    }
-    // MOV Xd/Wd, Xm/Wm (`ORR Xd, XZR, Xm`)
-    else if (word & 0x7FE0_FFE0) == 0x2A00_03E0 && rd < 31 {
+    } else if (word & 0x7FE0_FFE0) == 0x2A00_03E0 && rd < 31 {
         let rm = ((word >> 16) & 0x1F) as u16;
         if let Some(&v) = state.get(&rm) {
             if is_32bit {
-                // S5: `mov wD, wS` is 32-bit zero-extending!
                 new_val = match v {
                     ValState::Arg { arg, ext } => match ext {
                         ValExt::Full64 => Some((
@@ -6526,9 +6190,7 @@ fn step_val_arm64(
                 new_val = Some((rd, v));
             }
         }
-    }
-    // UXTB / UXTH Wd, Wn
-    else if ((word & 0xFFFF_FC00) == 0x5300_1C00 || (word & 0xFFFF_FC00) == 0x5300_3C00)
+    } else if ((word & 0xFFFF_FC00) == 0x5300_1C00 || (word & 0xFFFF_FC00) == 0x5300_3C00)
         && rd < 31
     {
         let ew: u8 = if (word & 0xFFFF_FC00) == 0x5300_1C00 {
@@ -6568,9 +6230,7 @@ fn step_val_arm64(
             Some(ValState::Const(c)) => Some((rd, ValState::Const(c & smask))),
             _ => None,
         };
-    }
-    // SXTB / SXTH / SXTW Xd, Wn
-    else if ((word & 0xFFFF_FC00) == 0x9340_1C00
+    } else if ((word & 0xFFFF_FC00) == 0x9340_1C00
         || (word & 0xFFFF_FC00) == 0x9340_3C00
         || (word & 0xFFFF_FC00) == 0x9340_7C00)
         && rd < 31
@@ -6589,15 +6249,11 @@ fn step_val_arm64(
                 },
             ));
         }
-    }
-    // MOVZ Xd/Wd, #imm16{, LSL #shift}
-    else if (word & 0x7F80_0000) == 0x5280_0000 && rd < 31 {
+    } else if (word & 0x7F80_0000) == 0x5280_0000 && rd < 31 {
         let shift = ((word >> 21) & 3) * 16;
         let imm = u64::from((word >> 5) & 0xFFFF) << shift;
         new_val = Some((rd, ValState::Const(imm)));
-    }
-    // ADDG / SUBG Xd, Xn|SP, #uimm6, #uimm4 (`(w & 0xBFC0_0000) == 0x9180_0000`, S30)
-    else if (word & 0xBFC0_0000) == 0x9180_0000 && rd < 31 {
+    } else if (word & 0xBFC0_0000) == 0x9180_0000 && rd < 31 {
         if rn == 31 || (rn == 29 && frame.arm64_fp_rel_sp.is_some()) {
             new_val = Some((rd, ValState::StackPtrUnknown(None)));
         } else if let Some(
@@ -6614,10 +6270,6 @@ fn step_val_arm64(
 
     let writes = arm64_fast_gpr_writes(insn, word, ls_decoded.as_ref());
 
-    // S16(a), S30: Unmodeled AArch64 instruction reading SP (`rn == 31 || rs == 31`) or a
-    // `StackPtr`/`StackPtrUnknown` GPR:
-    // - If it writes a 64-bit GPR (`CSEL`, `CSINC`, `AND`, `ORR`, etc.), taint every written GPR.
-    // - If it writes a SIMD/FP register (`FMOV`, `INS`, `DUP`, SVE/SME, etc.), record an escape!
     if !modeled
         && (state.stack_ptr_mask() != 0 || rn == 31 || rs == 31)
         && !is_ls_word
@@ -6693,7 +6345,6 @@ fn step_val_arm64(
                 }
             }
             Err(_) if insn.is_fp_simd => {
-                // Undecoded SVE/SME FP/SIMD instruction reading a StackPtr in `Rn` (bits 9..5).
                 if rn < 31
                     && let Some(v) = state.get(&rn).copied()
                     && matches!(v, ValState::StackPtr { .. } | ValState::StackPtrUnknown(_))
@@ -6721,7 +6372,6 @@ fn step_val_arm64(
     }
 }
 
-/// True iff an AArch64 instruction modifies `sp` (`r31` as SP or load/store writeback on SP, S26).
 fn arm64_writes_sp(word: u32, dec: Option<&ArmInsn>) -> bool {
     if let Some(d) = dec {
         for op in d.operands {
@@ -6744,7 +6394,6 @@ fn arm64_writes_sp(word: u32, dec: Option<&ArmInsn>) -> bool {
         || (word & 0xBFC0_0000) == 0x9180_0000
 }
 
-/// Update `ValMap::rsp_delta` for any AArch64 instruction modifying `sp` (S26).
 fn arm64_update_sp_delta(
     word: u32,
     ls_decoded: Option<&ArmInsn>,
@@ -6772,7 +6421,6 @@ fn arm64_update_sp_delta(
         return;
     }
     let rn = ((word >> 5) & 0x1F) as u16;
-    // 64-bit ADD / SUB SP, Xn/SP, #imm (S=0): `(w & 0xBF80_0000) == 0x9100_0000`
     if (word & 0xBF80_0000) == 0x9100_0000 {
         let is_sub = (word & 0x4000_0000) != 0;
         let sh = (word >> 22) & 1;
@@ -6788,12 +6436,10 @@ fn arm64_update_sp_delta(
                 .and_then(|fp| i32::try_from(signed).ok().and_then(|d| fp.checked_add(d)))
                 .and_then(|canon| canon.checked_sub(frame.entry_sp_canon));
         } else {
-            // Dynamic SP write such as `mov sp, x8` (`add sp, x8, #0`).
             state.rsp_delta = None;
         }
         return;
     }
-    // Any other write to SP: 32-bit ADD/SUB WSP, extended ADD/SUB SP, AND/ORR/EOR SP imm, ADDG/SUBG.
     if arm64_writes_sp(word, None) {
         state.rsp_delta = None;
     }
@@ -6811,8 +6457,6 @@ fn arm64_is_simd_operand(op: ArmOperand) -> bool {
     )
 }
 
-/// Handle stack-pointer spill recording, overwrite invalidation, and non-stack escape detection
-/// for AArch64 store instructions (S16b).
 fn arm64_handle_store_spills(
     dec: &ArmInsn,
     frame: &FrameInfo,
@@ -6872,7 +6516,6 @@ fn arm64_handle_store_spills(
             }
         }
         ArmOpcode::CAS(_) | ArmOpcode::CASH(_) | ArmOpcode::CASB(_) => {
-            // `CAS Rs, Rt, [Xn]` stores `Rt` (operand 1) into memory.
             if let ArmOperand::Register(SizeCode::X, rt) = dec.operands[1]
                 && rt < 31
             {
@@ -6881,7 +6524,6 @@ fn arm64_handle_store_spills(
             }
         }
         ArmOpcode::CASP(_) => {
-            // `CASP Rs, Rs+1, Rt, Rt+1, [Xn]` stores `(Rt, Rt+1)` (operand 1 pair) into memory.
             if let ArmOperand::RegisterPair(SizeCode::X, rt) = dec.operands[1] {
                 if rt < 31 {
                     stored_regs[stored_len] = (rt, 0);
@@ -6894,9 +6536,6 @@ fn arm64_handle_store_spills(
             }
         }
         _ => {
-            // LSE atomics (`SWP`, `LDADD`, `LDCLR`, `LDEOR`, `LDSET`, `LD{S,U}{MAX,MIN}`):
-            // operand 0 (`Rs`) is the value written/combined into memory; operand 1 (`Rt`) is
-            // overwritten with the old memory value.
             if let ArmOperand::Register(SizeCode::X, rs) = dec.operands[0]
                 && rs < 31
             {
@@ -6906,7 +6545,6 @@ fn arm64_handle_store_spills(
         }
     }
 
-    // Check if this is a clean constant-offset stack store to `[sp/x29, #off]` (S16b/S26).
     let mut unknown_sp_store = false;
     let clean_stack_off = if matches!(
         dec.opcode,
@@ -6974,7 +6612,6 @@ fn arm64_handle_store_spills(
         if unknown_sp_store && state.has_spills() {
             state.set_spill_overflow();
         }
-        // Non-stack or unmodeled store: any 64-bit `StackPtr` value stored escapes!
         for &(rt, _) in &stored_regs[..stored_len] {
             if let Some(v) = state.get(&rt).copied()
                 && matches!(v, ValState::StackPtr { .. } | ValState::StackPtrUnknown(_))
@@ -6986,7 +6623,6 @@ fn arm64_handle_store_spills(
     }
 }
 
-/// Record a non-loop AArch64 memory store if it targets (or may target) the stack frame (S2).
 fn record_arm64_mem_store(
     word: u32,
     dec: &ArmInsn,
@@ -6995,9 +6631,6 @@ fn record_arm64_mem_store(
     dom_by_guards: bool,
     out: &mut SinkDiscovery,
 ) {
-    // Skip prologue pre-indexed `stp`/`str ..., [sp, #-imm]!` ONLY when `sp` resolves in-frame
-    // (`Arm64StackOff::Known(canon)` with `canon == 0 || boundary_slots.contains(&canon)`), so any
-    // negative or unknown SP writeback fails closed (S26, S29).
     if matches!(dec.opcode, ArmOpcode::STP | ArmOpcode::STR)
         && let Some(off) = dec.operands.iter().find_map(|op| match *op {
             ArmOperand::RegPreIndex(31, off, true) if off < 0 => Some(off),
@@ -7029,7 +6662,6 @@ fn record_arm64_mem_store(
         }
     }
 
-    // S20: `SYS` (`DC ZVA, Xt`) zeros a cache line at the address in `operands[0]`.
     if matches!(dec.opcode, ArmOpcode::SYS(_)) {
         if let ArmOperand::Register(_, reg) = dec.operands[0] {
             let dst = if reg == 31 {
@@ -7291,12 +6923,6 @@ fn apply_arm64_index_extend(val: Option<ValState>, style: ShiftStyle) -> Option<
     }
 }
 
-// ===========================================================================
-// Loop Analysis (x86-64 and AArch64, S4 + S2 + S5)
-// ===========================================================================
-
-/// Determine loop continuation condition (`idx <op> bound` holds to stay in loop) from a branch
-/// block's terminating conditional jump. Returns `None` if direction is ambiguous.
 fn loop_branch_continuation_cond(
     blk: &BasicBlock,
     lp: &NaturalLoop,
@@ -7319,8 +6945,6 @@ fn loop_branch_continuation_cond(
     }
 }
 
-/// Verify that induction variable `start_val` starts `<= bound_val` and is step-aligned (S4).
-/// Returns `(is_valid_start, bound_divisible_by_step)`.
 fn verify_loop_start_and_alignment(
     start_val: Option<ValState>,
     bound_val: Option<ValState>,
@@ -7345,8 +6969,6 @@ fn verify_loop_start_and_alignment(
             mask: Some(m_start),
             ..
         }) => {
-            // `start = (arg & m_start) <= bound` iff `bound` is `Arg(a_start)` or
-            // `LeqArg(a_start, Some(m_bound))` with `m_start` a bit-subset of `m_bound`.
             let (leq_ok, m_bound) = match bound_val {
                 Some(ValState::Arg { arg: a_b, .. }) if a_b == a_start => (true, u64::MAX),
                 Some(ValState::LeqArg {
@@ -7367,9 +6989,6 @@ fn verify_loop_start_and_alignment(
     }
 }
 
-/// Compute exact `SinkLen` for a verified loop store given continuation condition `cont_cond`
-/// (`idx <op> bound`), induction step `step`, index `scale`, `access_bytes`, `cmp_width`, and
-/// start/alignment verification (S4).
 #[allow(clippy::too_many_arguments)]
 fn compute_loop_sink_len(
     cont_cond: CmpOp,
@@ -7393,13 +7012,10 @@ fn compute_loop_sink_len(
         return (SinkLen::Unknown, unsigned_len);
     }
 
-    // Apply compare width truncation if `cmp_width < 64` (S5).
     let narrowed_bound = bound_val.and_then(|v| narrow_val_to_width(v, cmp_width));
 
     match cont_cond {
         CmpOp::Below | CmpOp::Less => {
-            // Strict `<`: max index `i_k` is `bound - dec` where `dec = step` if proven divisible,
-            // else `dec = 1`. Max written byte = `(bound - dec) * scale + access_bytes`.
             let dec = if div_by_step { step } else { 1 };
             let extra = access_bytes.saturating_sub(dec.saturating_mul(scale));
             let min_b = if is_pretested { 0 } else { access_bytes };
@@ -7422,9 +7038,6 @@ fn compute_loop_sink_len(
             (len, unsigned_len)
         }
         CmpOp::Ne => {
-            // `!=`: ONLY safe if `div_by_step` (so `idx` hits `bound` cleanly without skipping
-            // over it and wrapping around) AND zero-trip safe (cannot enter with `idx == bound`
-            // in a bottom-tested loop).
             if !div_by_step {
                 return (SinkLen::Unknown, unsigned_len);
             }
@@ -7461,8 +7074,6 @@ fn compute_loop_sink_len(
             (len, unsigned_len)
         }
         CmpOp::BelowOrEqual | CmpOp::LessOrEqual => {
-            // Inclusive `<=`: `for (i = 0; i <= bound; i++)` executes with `i_k == bound`!
-            // Max written byte = `bound * scale + access_bytes` (+1 iteration!).
             let len = match narrowed_bound {
                 Some(ValState::Const(imm)) => {
                     SinkLen::Const(imm.saturating_mul(scale).saturating_add(access_bytes))
@@ -7484,10 +7095,6 @@ fn narrow_val_to_width(v: ValState, cmp_width: u8) -> Option<ValState> {
         ValState::Const(c) => Some(ValState::Const(c & mask)),
         ValState::Arg { arg, ext } => match ext {
             ValExt::ZeroExt(w) if w <= cmp_width => Some(ValState::Arg { arg, ext }),
-            // A 32-bit loop compare `cmp eax, esi` only checks low 32 bits of `rsi`, which is
-            // NOT a 64-bit bound if `rsi` wasn't already 32-bit zero-extended unless the index
-            // itself is also 32-bit zero-extended — preserve exact width via `ZeroExt` only when
-            // already zero-extended; otherwise fail-closed to `None`!
             _ => None,
         },
         ValState::LeqArg { arg, mask: m, ext } => match ext {
@@ -7516,26 +7123,15 @@ struct LoopStore {
     blk_idx: usize,
     insn_idx: usize,
     dst: SinkDst,
-    /// Base register for indexed stores (`None` for pointer-walk stores or `SP`).
-    /// Must NOT be mutated anywhere inside the loop body (S17).
     base_reg: Option<u16>,
     idx_reg: u16,
     scale: u64,
     access_bytes: u32,
     is_ptr_walk: bool,
-    /// Bare pointer's own start canonical offset in `pre_header_state` (WITHOUT store `disp`),
-    /// used to compute the exact pointer-walk span and `span % step == 0` check (S18/S22).
     ptr_start_off: Option<i32>,
-    /// True iff the store instruction itself performs the post-increment (`AArch64 RegPostIndex`).
     is_post_index: bool,
 }
 
-/// Verify the ordering between a loop store, induction increment, and loop compare (S21):
-/// - For a pretested (header) compare, reject any store inside `lp.header` (it executes before
-///   the header compare/branch!).
-/// - For a bottom-tested (latch) compare, require the increment to execute strictly before the
-///   compare on every path from the store inside `lp.body` (and after the store), and require no
-///   path from the increment back to `lp.header` to bypass `ci.cmp_blk`.
 #[allow(clippy::too_many_arguments)]
 fn loop_cmp_order_valid(
     func: &Function,
@@ -7567,9 +7163,6 @@ fn loop_cmp_order_valid(
         if inc_blk == ci.cmp_blk {
             return inc_idx < ci.cmp_idx;
         }
-        // Multi-block irreducible SCC (e.g. shared latch compare entered directly from outside):
-        // verify every path from `inc_blk` inside `lp.body` passes through `ci.cmp_blk` before
-        // it can return to `st_blk` (or `lp.header`).
         let mut visited: BTreeSet<usize> = BTreeSet::new();
         let mut stack: Vec<usize> = Vec::new();
         for &succ_va in &func.blocks[inc_blk].succs {
@@ -7615,9 +7208,6 @@ fn loop_cmp_order_valid(
     }
 
     if st_blk == inc_blk {
-        // Store precedes increment in the same block (`!loop_inc_can_precede_store` already
-        // ensured `st_idx < inc_idx` or `is_post_index && st_idx == inc_idx`).
-        // Verify no path from `inc_blk` returns to `lp.header` bypassing `ci.cmp_blk`.
         let mut visited: BTreeSet<usize> = BTreeSet::new();
         let mut stack: Vec<usize> = Vec::new();
         for &succ_va in &func.blocks[inc_blk].succs {
@@ -7646,9 +7236,6 @@ fn loop_cmp_order_valid(
         return true;
     }
 
-    // Distinct blocks (`st_blk != inc_blk`, `st_blk != ci.cmp_blk`):
-    // 1. No path from `st_blk` inside `lp.body` may reach `ci.cmp_blk` or `lp.header` without
-    //    passing through `inc_blk`.
     let mut visited: BTreeSet<usize> = BTreeSet::new();
     let mut stack: Vec<usize> = Vec::new();
     for &succ_va in &func.blocks[st_blk].succs {
@@ -7675,8 +7262,6 @@ fn loop_cmp_order_valid(
         }
     }
 
-    // 2. If `inc_blk != ci.cmp_blk`, no path from `inc_blk` may return to `lp.header` bypassing
-    //    `ci.cmp_blk`.
     if inc_blk != ci.cmp_blk {
         let mut visited2: BTreeSet<usize> = BTreeSet::new();
         let mut stack2: Vec<usize> = Vec::new();
@@ -7708,15 +7293,6 @@ fn loop_cmp_order_valid(
     true
 }
 
-/// True iff an induction increment at `(inc_blk, inc_idx)` can execute BEFORE a store at
-/// `(st_blk, st_idx)` within the same iteration of `lp` (S4).
-///
-/// - For SCC-discovered irreducible/rotated loops without a unique dominating header
-///   (`!lp.is_natural`), require store and increment in the same block with the store strictly
-///   before the increment (or the same AArch64 post-index store instruction).
-/// - For single-header natural loops (`lp.is_natural`), reject same-block pre-increment AND any
-///   cross-block/inner-cycle path where `st_blk` is reachable from `inc_blk` inside `lp.body`
-///   without going back through `lp.header`.
 #[allow(clippy::too_many_arguments)]
 fn loop_inc_can_precede_store(
     func: &Function,
@@ -7777,7 +7353,6 @@ fn loop_inc_can_precede_store(
     false
 }
 
-/// Compute `SinkLen` for a pointer-walk loop store (`*p = val; p += step; p <op> end`, S18).
 fn compute_ptr_walk_sink_len(
     cont_cond: CmpOp,
     is_pretested: bool,
@@ -7794,8 +7369,6 @@ fn compute_ptr_walk_sink_len(
         return (SinkLen::Unknown, true);
     }
     let span = (end_off - start_off) as u64;
-    // S18: Pointer-walk `!=` termination requires exact divisibility (so `p` cannot jump past
-    // `end`) AND zero-trip safety (cannot enter bottom-tested loop with `p == end`).
     if cont_cond == CmpOp::Ne
         && (!span.is_multiple_of(step) || !(is_pretested || loop_has_skip || span > 0))
     {
@@ -7818,7 +7391,6 @@ fn compute_ptr_walk_sink_len(
     (SinkLen::Const(span.saturating_add(extra).max(min_b)), true)
 }
 
-/// Analyze a natural/rotated x86-64 loop for indexed stack writes / inline memory copies (S4, S17-S19).
 #[allow(clippy::too_many_arguments)]
 fn analyze_loop_x86(
     func: &Function,
@@ -7840,11 +7412,8 @@ fn analyze_loop_x86(
     let mut write_count: HashMap<u16, u32> = HashMap::new();
     let mut has_nonstack_load = false;
     let mut stack_stores: Vec<LoopStore> = Vec::new();
-    // Map reg -> (step, blk_idx, insn_idx)
     let mut idx_steps: HashMap<u16, (u64, usize, usize)> = HashMap::new();
 
-    // Pass 1 (S19): Collect complete `written_regs`, `write_count`, `idx_steps`, and
-    // `has_nonstack_load` over ALL blocks in `lp.body` (in deterministic `BTreeSet` order).
     for &b_idx in &lp.body {
         for (i_idx, insn) in func.blocks[b_idx].insns.iter().enumerate() {
             if !insn.is_valid() {
@@ -7871,7 +7440,6 @@ fn analyze_loop_x86(
                 }
             }
 
-            // Detect non-stack loads (distinguishes InlineCopyLoop vs StackIndexedWrite).
             for op in 0..ins.op_count() {
                 if ins.op_kind(op) == OpKind::Memory
                     && !matches!(ins.mnemonic(), IcedMnemonic::Lea)
@@ -7885,7 +7453,6 @@ fn analyze_loop_x86(
                 }
             }
 
-            // Track simple positive induction increments (`inc r`, `add r, k`, `lea r, [r + k]`).
             match ins.mnemonic() {
                 IcedMnemonic::Inc if ins.op_count() == 1 && ins.op0_kind() == OpKind::Register => {
                     idx_steps.insert(key(ins.op0_register()), (1, b_idx, i_idx));
@@ -7915,7 +7482,6 @@ fn analyze_loop_x86(
         }
     }
 
-    // Pass 2 (S19): Classify indexed and pointer-walking stack stores using complete `written_regs`.
     for &b_idx in &lp.body {
         for (i_idx, insn) in func.blocks[b_idx].insns.iter().enumerate() {
             if !insn.is_valid() {
@@ -8039,7 +7605,6 @@ fn analyze_loop_x86(
         return;
     }
 
-    // Inspect latch block (bottom-tested) or header block (pre-tested) for loop compare + branch.
     let cmp_info = extract_x86_loop_cmp(func, decoded_x86, lp.latch, lp, cfg, false, x86_info)
         .or_else(|| {
             (lp.header != lp.latch)
@@ -8071,11 +7636,8 @@ fn analyze_loop_x86(
     {
         loop_covered_store_vas.insert(store_va);
 
-        // S17: For indexed stores, require that the base register is NOT mutated inside the loop.
         let base_mutated = !is_ptr_walk && base_reg.is_some_and(|br| written_regs.contains(&br));
 
-        // S4: Require `idx_reg` to have a single verified positive step AFTER the store (rejecting
-        // both same-block and multi-block pre-increments, and requiring same-block ordering on SCC loops).
         let verified_inc = if !base_mutated && write_count.get(&idx_reg).copied() == Some(1) {
             idx_steps
                 .get(&idx_reg)
@@ -8096,7 +7658,6 @@ fn analyze_loop_x86(
             None
         };
 
-        // S21: Verify compare ordering vs store and increment.
         let valid_cmp_step = if let (Some(ci), Some((step, inc_blk, inc_idx))) =
             (cmp_info, verified_inc)
             && loop_cmp_order_valid(
@@ -8116,8 +7677,6 @@ fn analyze_loop_x86(
         };
 
         let (len, unsigned_len) = if is_ptr_walk {
-            // Pointer-walking loop (S18/S22/S24): require 64-bit compare against a known end
-            // `StackPtr`, computing span from the bare pointer's `ptr_start_off` (NOT `dst.off`!).
             if let (Some((ci, step)), Some(start_off), SinkDst::Stack { .. }) =
                 (valid_cmp_step, ptr_start_off, dst)
                 && ci.cmp_width == 64
@@ -8267,8 +7826,6 @@ fn extract_x86_loop_cmp(
                     cmp_reg_reg = None;
                     cmp_reg_imm = None;
                 } else if cmp_reg_reg.is_some() || cmp_reg_imm.is_some() {
-                    // S21: Reject if any flag-preserving instruction (e.g. `lea rcx, [rcx+1]`)
-                    // mutates a compared register between the compare and the branch.
                     let info = x86_info.info(&ins);
                     for r in info.used_registers() {
                         if !x86_access_writes(r.access()) {
@@ -8319,7 +7876,6 @@ fn extract_x86_loop_cmp(
     }
 }
 
-/// Analyze a natural/rotated AArch64 loop for indexed stack writes / inline copies (S2, S4, S17-S19).
 #[allow(clippy::too_many_arguments)]
 fn analyze_loop_arm64(
     func: &Function,
@@ -8341,11 +7897,8 @@ fn analyze_loop_arm64(
     let mut sp_written_in_loop = false;
     let mut stack_stores: Vec<LoopStore> = Vec::new();
     let mut idx_steps: HashMap<u16, (u64, usize, usize)> = HashMap::new();
-    // Cache decoded AArch64 instructions from Pass 1 for Pass 2.
     let mut decoded_stores: Vec<(usize, usize, u64, ArmInsn)> = Vec::new();
 
-    // Pass 1 (S19, S26): Collect complete `written_regs`, `write_count`, `idx_steps`,
-    // `sp_written_in_loop`, and `has_nonstack_load` over ALL blocks in `lp.body` (in deterministic `BTreeSet` order).
     for &b_idx in &lp.body {
         for (i_idx, insn) in func.blocks[b_idx].insns.iter().enumerate() {
             if !insn.is_valid() || insn.len < 4 {
@@ -8366,7 +7919,6 @@ fn analyze_loop_arm64(
                 }
             }
 
-            // Track `ADD Xd, Xd, #imm` (`(w & 0x7F80_0000) == 0x1100_0000`) step increments.
             if (word & 0x7F80_0000) == 0x1100_0000 {
                 let rd = (word & 0x1F) as u16;
                 let rn = ((word >> 5) & 0x1F) as u16;
@@ -8397,7 +7949,6 @@ fn analyze_loop_arm64(
         }
     }
 
-    // Pass 2 (S19): Classify indexed and pointer-walking stack stores using complete `written_regs`.
     for (b_idx, i_idx, va, dec) in decoded_stores {
         let Some(access_bytes) = arm64_store_byte_width(&dec) else {
             continue;
@@ -8521,10 +8072,8 @@ fn analyze_loop_arm64(
     {
         loop_covered_store_vas.insert(store_va);
 
-        // S17: For indexed stores, require that the base register is NOT mutated inside the loop.
         let base_mutated = !is_ptr_walk && base_reg.is_some_and(|br| written_regs.contains(&br));
 
-        // S4: Reject same-block and multi-block pre-increments (and require same-block ordering on SCC loops).
         let verified_inc = if !base_mutated && write_count.get(&idx_reg).copied() == Some(1) {
             idx_steps
                 .get(&idx_reg)
@@ -8545,7 +8094,6 @@ fn analyze_loop_arm64(
             None
         };
 
-        // S21: Verify compare ordering vs store and increment.
         let valid_cmp_step = if let (Some(ci), Some((step, inc_blk, inc_idx))) =
             (cmp_info, verified_inc)
             && loop_cmp_order_valid(
@@ -8565,7 +8113,6 @@ fn analyze_loop_arm64(
         };
 
         let (len, unsigned_len) = if is_ptr_walk {
-            // Pointer-walking loop (S18/S22/S24): require 64-bit compare and use bare `ptr_start_off`.
             if let (Some((ci, step)), Some(start_off), SinkDst::Stack { .. }) =
                 (valid_cmp_step, ptr_start_off, dst)
                 && ci.cmp_width == 64
@@ -8680,8 +8227,6 @@ fn extract_arm64_loop_cmp(
         let word = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
         let cmp_width: u8 = if (word >> 31) == 0 { 32 } else { 64 };
 
-        // CMP Xn, Xm (`SUBS XZR, Xn, Xm` shifted register): `(w & 0x7FE0_001F) == 0x6B00_001F`
-        // S4: REQUIRE shift amount `imm6` (`bits [15:10]`) == 0!
         if (word & 0x7FE0_001F) == 0x6B00_001F {
             let imm6 = (word >> 10) & 0x3F;
             if imm6 == 0 {
@@ -8695,7 +8240,6 @@ fn extract_arm64_loop_cmp(
             }
             continue;
         }
-        // CMP Xn, #imm12{, LSL #12} (`SUBS XZR, Xn, #imm`): `(w & 0x7F80_001F) == 0x7100_001F`
         if (word & 0x7F80_001F) == 0x7100_001F {
             let rn = ((word >> 5) & 0x1F) as u16;
             let sh = (word >> 22) & 1;
@@ -8713,8 +8257,6 @@ fn extract_arm64_loop_cmp(
             raw_cond = arm64_cond_from_bits(word & 0xF);
             continue;
         }
-        // Clear pending compare if any flag-clobbering instruction OR any write to a compared
-        // register (e.g. `add x9, x9, #1` between `cmp` and `b.lo`, S21) appears before branch.
         let mut reader = U8Reader::new(raw);
         let decoded = decoder.decode(&mut reader).ok();
         if !decoded
@@ -8768,10 +8310,6 @@ fn extract_arm64_loop_cmp(
     }
 }
 
-// ===========================================================================
-// Stage 4: Slot Sizing & Conservative Verdict Selection (S3, S5, S7, S8, S9)
-// ===========================================================================
-
 fn compute_slot_bytes(frame: &FrameInfo, slot_off: i32, all_slot_starts: &BTreeSet<i32>) -> u32 {
     if frame.frame_bytes == 0 || slot_off >= frame.local_top {
         return 0;
@@ -8790,9 +8328,6 @@ fn compute_slot_bytes(frame: &FrameInfo, slot_off: i32, all_slot_starts: &BTreeS
     (dist as u32).min(frame.frame_bytes)
 }
 
-/// Conservative upper bound on slot size used ONLY for the `WithinStackSlot` soundness check (S9).
-/// Shrinks `hard_slot_bytes` down to any direct constant-offset stack scalar load or non-contiguous
-/// store above `slot_off` (falling back to `Unknown`, never falsely claiming `ExceedsStackSlot`).
 fn conservative_within_slot_bytes(
     slot_off: i32,
     hard_slot_bytes: u32,
@@ -8800,8 +8335,6 @@ fn conservative_within_slot_bytes(
     static_stores: &[(i32, u32)],
 ) -> u32 {
     let hard_end = slot_off.saturating_add(hard_slot_bytes as i32);
-    // Compute contiguous static-store cover run starting at `slot_off` (e.g. vectorized head copy
-    // `movaps [rbp-0x60], [rbp-0x50], [rbp-0x40], [rbp-0x30]`).
     let mut stores_in_slot: Vec<(i32, u32)> = static_stores
         .iter()
         .copied()
@@ -8820,12 +8353,9 @@ fn conservative_within_slot_bytes(
     }
 
     let mut cons_upper = hard_end;
-    // Any direct scalar load strictly inside `(slot_off, hard_end)` is a conservative boundary.
     if let Some(&ld_off) = direct_stack_loads.range((slot_off + 1)..hard_end).next() {
         cons_upper = cons_upper.min(ld_off);
     }
-    // Any direct store strictly inside `(slot_off, hard_end)` NOT part of the contiguous cover run
-    // starting at `slot_off` is also a conservative boundary.
     for &(st_off, _) in &stores_in_slot {
         if st_off > slot_off && st_off >= cover_end {
             cons_upper = cons_upper.min(st_off);
@@ -8856,15 +8386,12 @@ fn pick_guard_without_sinks(arg_guards: &ArgGuards) -> (u8, BoundsGuardKind, u64
     (0, BoundsGuardKind::None, 0, 0)
 }
 
-/// Evaluate ALL stack-targeted sinks across ALL stack slots (S1–S9).
 fn evaluate_verdict(
     sinks: &SinkDiscovery,
     arg_guards: &ArgGuards,
     frame: &FrameInfo,
     cfg: &CfgInfo,
 ) -> VerdictResult {
-    // Collect all known stack slot start offsets (address-taken slots + explicit stack sink bases
-    // inside the local frame).
     let mut all_slots: BTreeSet<i32> = sinks.addr_taken_slots.clone();
     for s in &sinks.sites {
         match s.dst {
@@ -8882,14 +8409,12 @@ fn evaluate_verdict(
         }
     }
 
-    // Separate stack-targeted sinks from non-stack sinks.
     let stack_sinks: Vec<&SinkSite> = sinks
         .sites
         .iter()
         .filter(|s| !matches!(s.dst, SinkDst::NonStack))
         .collect();
 
-    // Choose reporting guard_arg (prefer an arg referenced by a stack sink, else any sink, else first guarded arg).
     let chosen_arg = stack_sinks
         .iter()
         .copied()
@@ -8918,7 +8443,6 @@ fn evaluate_verdict(
         chosen_arg
     };
 
-    // Prefer a real (non-None) sink_kind from stack sinks, falling back to any site.
     let sink_kind = stack_sinks
         .iter()
         .copied()
@@ -8931,7 +8455,6 @@ fn evaluate_verdict(
         })
         .map_or(BoundsSinkKind::None, |s| s.sink_kind);
 
-    // Primary slot for reporting (updated if another slot specifically exceeds/bypasses).
     let primary_slot = all_slots
         .iter()
         .copied()
@@ -8953,8 +8476,6 @@ fn evaluate_verdict(
         (0, 0)
     };
 
-    // S8: Fail-closed to `Unknown` on budget exhaustion or loop truncation, or dynamic alloca,
-    // or no stack sinks/slots.
     if cfg.has_truncated_loop
         || sinks.dataflow_incomplete
         || frame.has_dynamic_alloca
@@ -8979,7 +8500,6 @@ fn evaluate_verdict(
     let mut any_guarded_by_chosen_arg = false;
     let mut offending_slot: Option<(i32, u32)> = None;
 
-    // Evaluate EVERY stack-targeted sink across ALL slots (S3).
     for s in &stack_sinks {
         let (slot_off, slot_hard_bytes, rem_hard_cap, rem_cons_cap) = match s.dst {
             SinkDst::NonStack => continue,
@@ -8988,8 +8508,6 @@ fn evaluate_verdict(
                 continue;
             }
             SinkDst::Stack { base_slot, off } => {
-                // Attribute `off` to its enclosing slot (prefer `base_slot` if valid, else
-                // largest known slot `<= off`).
                 let encl_slot = if base_slot < frame.local_top && base_slot >= frame.rsp_rel_origin
                 {
                     base_slot
@@ -9013,7 +8531,6 @@ fn evaluate_verdict(
                 );
                 let cons_end = encl_slot.saturating_add(cons_bytes as i32);
 
-                // Pointer moved BEFORE slot start or AT/PAST slot end!
                 if off < encl_slot || off >= hard_end {
                     let writes_nonzero = !matches!(s.len, SinkLen::Const(0));
                     if writes_nonzero {
@@ -9054,7 +8571,6 @@ fn evaluate_verdict(
                 val_ext,
             } => {
                 if !s.dominated_by_guards {
-                    // S7: Entry guards do NOT dominate this sink (e.g. inside early-return block!).
                     all_proven_within = false;
                     continue;
                 }
@@ -9104,7 +8620,6 @@ fn evaluate_verdict(
                         .saturating_add(extra_bytes)
                         .max(min_bytes);
                     if max_bytes > rem_hard_cap || max_bytes > rem_cons_cap {
-                        // Only `<= arg`, so might not strictly exceed unless `Arg` also exceeds.
                         all_proven_within = false;
                     } else if arg == guard_arg {
                         any_guarded_by_chosen_arg = true;
@@ -9125,11 +8640,6 @@ fn evaluate_verdict(
         }
     }
 
-    // Check EVERY static store across ALL known stack slots AND against hard frame/canary
-    // boundaries (`frame.local_top` and `frame.boundary_slots`, S2/S3/S9).
-    // Crossing a hard boundary (`local_top` or canary/saved-reg) is `ExceedsStackSlot`; crossing
-    // only a soft `addr_taken_slots` offset (e.g. an interior struct field address) blocks
-    // `WithinStackSlot` without falsely claiming `ExceedsStackSlot`.
     for &(st_off, st_width) in &sinks.static_stores {
         let st_end = st_off.saturating_add(st_width as i32);
         let hard_upper = frame
@@ -9183,10 +8693,6 @@ fn evaluate_verdict(
         verdict,
     }
 }
-
-// ===========================================================================
-// ISA Utility Helpers
-// ===========================================================================
 
 fn x86_access_reads(access: OpAccess) -> bool {
     matches!(
@@ -9256,12 +8762,12 @@ fn arm64_cond_from_bits(bits: u32) -> Option<CmpOp> {
     match bits & 0xF {
         0x0 => Some(CmpOp::Eq),
         0x1 => Some(CmpOp::Ne),
-        0x2 => Some(CmpOp::AboveOrEqual), // CS / HS
-        0x3 => Some(CmpOp::Below),        // CC / LO
-        0x4 => Some(CmpOp::Sign),         // MI
-        0x5 => Some(CmpOp::NotSign),      // PL
-        0x8 => Some(CmpOp::Above),        // HI
-        0x9 => Some(CmpOp::BelowOrEqual), // LS
+        0x2 => Some(CmpOp::AboveOrEqual),
+        0x3 => Some(CmpOp::Below),
+        0x4 => Some(CmpOp::Sign),
+        0x5 => Some(CmpOp::NotSign),
+        0x8 => Some(CmpOp::Above),
+        0x9 => Some(CmpOp::BelowOrEqual),
         0xA => Some(CmpOp::GreaterOrEqual),
         0xB => Some(CmpOp::Less),
         0xC => Some(CmpOp::Greater),
@@ -9339,15 +8845,12 @@ mod tests {
         code.extend_from_slice(&rel.to_le_bytes());
     }
 
-    /// Build a small x86-64 function with a 64B stack buffer (`sub rsp, 0x40`), an entry guard on
-    /// `rsi` (arg 2), and a call to `memcpy(buf, src, len)` at `0x402000`.
     fn build_x86_memcpy_fn(guard: &[u8]) -> (Vec<u8>, HashMap<u64, RedactedSymMeta>) {
         let mut code = vec![0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40];
         code.extend_from_slice(guard);
         code.extend_from_slice(&[0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xc0]);
         push_rel32_call(&mut code, 0x401000, 0x402000);
         code.extend_from_slice(&[0xc9, 0xc3]);
-        // early_ret:
         code.extend_from_slice(&[0xb8, 0xff, 0xff, 0xff, 0xff, 0xc9, 0xc3]);
 
         let syms = HashMap::from([make_import_sym(0x402000, "memcpy")]);
@@ -9482,7 +8985,7 @@ mod tests {
             run_bounds_arm64(&words, &syms).expect("arm64 bounds emitted")
         };
 
-        let ok = mk(0x5400_00c8); // b.hi +24
+        let ok = mk(0x5400_00c8);
         assert_eq!(ok.frame_bytes, 64);
         assert_eq!(ok.buf_slot_off, 0);
         assert_eq!(ok.buf_slot_bytes, 64);
@@ -9492,35 +8995,23 @@ mod tests {
         assert_eq!(ok.sink_kind, BoundsSinkKind::Memcpy);
         assert_eq!(ok.verdict, BoundsVerdict::WithinStackSlot);
 
-        let bypass = mk(0x5400_00cc); // b.gt +24
+        let bypass = mk(0x5400_00cc);
         assert_eq!(bypass.guard_arg, 2);
         assert_eq!(bypass.guard_kind, BoundsGuardKind::SignedMaxNoNegCheck);
         assert_eq!(bypass.verdict, BoundsVerdict::SignedGuardBypass);
     }
 
-    // -----------------------------------------------------------------------
-    // Round 1 Soundness Regression Tests (S1–S12)
-    // -----------------------------------------------------------------------
-
     #[test]
     fn s1_unmodeled_gets_and_memset_after_guarded_memcpy_block_within() {
         for bad_import in ["gets", "memset"] {
-            // push rbp; mov rbp, rsp; sub rsp, 0x40
-            // cmp rsi, 0x40; ja early_ret (+26)
-            // mov rdx, rsi; mov rsi, rdi; lea rdi, [rbp - 0x40]; call memcpy
-            // lea rdi, [rbp - 0x40]; call <bad_import>
-            // leave; ret
-            // early_ret: mov eax, -1; leave; ret
             let mut code = vec![
-                0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, // prologue
-                0x48, 0x83, 0xfe, 0x40, 0x77, 26, // cmp rsi, 0x40; ja +26
+                0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, 0x48, 0x83, 0xfe, 0x40, 0x77, 26,
                 0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xc0,
             ];
-            push_rel32_call(&mut code, 0x401000, 0x402000); // memcpy
-            code.extend_from_slice(&[0x48, 0x8d, 0x7d, 0xc0]); // lea rdi, [rbp - 0x40]
-            push_rel32_call(&mut code, 0x401000, 0x402010); // gets / memset
+            push_rel32_call(&mut code, 0x401000, 0x402000);
+            code.extend_from_slice(&[0x48, 0x8d, 0x7d, 0xc0]);
+            push_rel32_call(&mut code, 0x401000, 0x402010);
             code.extend_from_slice(&[0xc9, 0xc3]);
-            // early_ret:
             code.extend_from_slice(&[0xb8, 0xff, 0xff, 0xff, 0xff, 0xc9, 0xc3]);
 
             let syms = HashMap::from([
@@ -9539,16 +9030,14 @@ mod tests {
 
     #[test]
     fn s1_internal_writing_helper_blocked_while_readonly_helper_allowed() {
-        // Caller at 0x401000 calls memcpy(buf, src, n) then internal helper at 0x401040(buf).
         let build_pair = |helper_code: &[u8]| -> FnBoundsRecord {
             let mut code = vec![
-                0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, // prologue
-                0x48, 0x83, 0xfe, 0x40, 0x77, 26, // cmp rsi, 0x40; ja early_ret
+                0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, 0x48, 0x83, 0xfe, 0x40, 0x77, 26,
                 0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xc0,
             ];
-            push_rel32_call(&mut code, 0x401000, 0x402000); // memcpy
-            code.extend_from_slice(&[0x48, 0x8d, 0x7d, 0xc0]); // lea rdi, [rbp - 0x40]
-            push_rel32_call(&mut code, 0x401000, 0x401040); // internal helper
+            push_rel32_call(&mut code, 0x401000, 0x402000);
+            code.extend_from_slice(&[0x48, 0x8d, 0x7d, 0xc0]);
+            push_rel32_call(&mut code, 0x401000, 0x401040);
             code.extend_from_slice(&[0xc9, 0xc3]);
             code.extend_from_slice(&[0xb8, 0xff, 0xff, 0xff, 0xff, 0xc9, 0xc3]);
             while code.len() < 0x40 {
@@ -9577,11 +9066,9 @@ mod tests {
                 .expect("bounds")
         };
 
-        // Read-only helper: `movzx eax, byte [rdi]; ret`
         let ro_rec = build_pair(&[0x0f, 0xb6, 0x07, 0xc3]);
         assert_eq!(ro_rec.verdict, BoundsVerdict::WithinStackSlot);
 
-        // Writing helper: `mov byte [rdi + 0x48], 0; ret`
         let wr_rec = build_pair(&[0xc6, 0x47, 0x48, 0x00, 0xc3]);
         assert_ne!(wr_rec.verdict, BoundsVerdict::WithinStackSlot);
         assert_eq!(wr_rec.verdict, BoundsVerdict::Unknown);
@@ -9589,39 +9076,24 @@ mod tests {
 
     #[test]
     fn s2_non_loop_indexed_oob_and_stack_ptr_oob_store() {
-        // Case A: `buf[n] = 0` with `n <= 64` -> writes at offset 64 (65 > 64 -> ExceedsStackSlot!)
-        // push rbp; mov rbp, rsp; sub rsp, 0x40
-        // cmp rsi, 0x40; ja early_ret (+22)
-        // mov rdx, rsi; mov rsi, rdi; lea rdi, [rbp - 0x40]; call memcpy
-        // mov byte [rbp + rdx - 0x40], 0   (c6 44 15 c0 00) -> Wait: rdx clobbered by call, use rbx!
         let mut code = vec![
-            0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x83, 0xec,
-            0x40, // push rbp; mov rbp,rsp; push rbx; sub rsp,0x40 (buf at rbp-0x48)
-            0x48, 0x83, 0xfe, 0x40, 0x77, 26, // cmp rsi, 0x40; ja +26
-            0x48, 0x89, 0xf3, // mov rbx, rsi
-            0x48, 0x89, 0xf2, // mov rdx, rsi
-            0x48, 0x89, 0xfe, // mov rsi, rdi
-            0x48, 0x8d, 0x7d, 0xb8, // lea rdi, [rbp - 0x48]
+            0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x83, 0xec, 0x40, 0x48, 0x83, 0xfe, 0x40, 0x77, 26,
+            0x48, 0x89, 0xf3, 0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xb8,
         ];
         push_rel32_call(&mut code, 0x401000, 0x402000);
-        // mov byte [rbp + rbx - 0x48], 0  (c6 44 1d b8 00) — 5 bytes
         code.extend_from_slice(&[0xc6, 0x44, 0x1d, 0xb8, 0x00]);
-        code.extend_from_slice(&[0x5b, 0xc9, 0xc3]); // pop rbx; leave; ret (3 bytes -> total 26)
-        // early_ret:
+        code.extend_from_slice(&[0x5b, 0xc9, 0xc3]);
         code.extend_from_slice(&[0xb8, 0xff, 0xff, 0xff, 0xff, 0x5b, 0xc9, 0xc3]);
 
         let syms = HashMap::from([make_import_sym(0x402000, "memcpy")]);
         let rec = run_bounds_x86(&code, &syms).expect("bounds emitted");
         assert_eq!(rec.verdict, BoundsVerdict::ExceedsStackSlot);
 
-        // Case B: `mov [rdi + 0x48], rax` through StackPtr(-0x40) after guarded memcpy.
         let mut code2 = vec![
-            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, 0x48, 0x83, 0xfe, 0x40, 0x77,
-            25, // ja +25
-            0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xc0,
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, 0x48, 0x83, 0xfe, 0x40, 0x77, 25, 0x48,
+            0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xc0,
         ];
         push_rel32_call(&mut code2, 0x401000, 0x402000);
-        // lea rdi, [rbp - 0x40] (4B); mov qword [rdi + 0x48], rax (4B) -> 48 89 47 48
         code2.extend_from_slice(&[0x48, 0x8d, 0x7d, 0xc0, 0x48, 0x89, 0x47, 0x48]);
         code2.extend_from_slice(&[0xc9, 0xc3]);
         code2.extend_from_slice(&[0xb8, 0xff, 0xff, 0xff, 0xff, 0xc9, 0xc3]);
@@ -9632,18 +9104,12 @@ mod tests {
 
     #[test]
     fn s3_interior_offset_buf_plus_8_memcpy_exceeds_stack_slot() {
-        // `lea r12, [rbp - 0x40]; lea rdi, [r12 + 8]; call memcpy(buf + 8, src, n)` with `n <= 64`!
-        // Remaining capacity from `buf + 8` is `56 < 64` -> `ExceedsStackSlot`!
         let mut code = vec![
-            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, 0x48, 0x83, 0xfe, 0x40, 0x77,
-            22, // cmp rsi, 0x40; ja +22
-            0x48, 0x89, 0xf2, // mov rdx, rsi (3)
-            0x48, 0x89, 0xfe, // mov rsi, rdi (3)
-            0x4c, 0x8d, 0x65, 0xc0, // lea r12, [rbp - 0x40] (4)
-            0x49, 0x8d, 0x7c, 0x24, 0x08, // lea rdi, [r12 + 8] (5)
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, 0x48, 0x83, 0xfe, 0x40, 0x77, 22, 0x48,
+            0x89, 0xf2, 0x48, 0x89, 0xfe, 0x4c, 0x8d, 0x65, 0xc0, 0x49, 0x8d, 0x7c, 0x24, 0x08,
         ];
-        push_rel32_call(&mut code, 0x401000, 0x402000); // 5 bytes
-        code.extend_from_slice(&[0xc9, 0xc3]); // 2 bytes -> total 22
+        push_rel32_call(&mut code, 0x401000, 0x402000);
+        code.extend_from_slice(&[0xc9, 0xc3]);
         code.extend_from_slice(&[0xb8, 0xff, 0xff, 0xff, 0xff, 0xc9, 0xc3]);
 
         let syms = HashMap::from([make_import_sym(0x402000, "memcpy")]);
@@ -9653,29 +9119,10 @@ mod tests {
 
     #[test]
     fn s4_loop_jbe_off_by_one_exceeds_stack_slot() {
-        // `for (i = 0; i <= n; i++) buf[i] = src[i]` with `n <= 64` -> writes 65 bytes -> ExceedsStackSlot!
-        // push rbp; mov rbp, rsp; sub rsp, 0x40
-        // cmp rsi, 0x40; ja early_ret (+22)
-        // xor rax, rax (3)
-        // loop:
-        //   mov dl, byte [rdi + rax] (3: 8a 14 07)
-        //   mov byte [rbp + rax - 0x40], dl (4: 88 54 05 c0)
-        //   inc rax (3: 48 ff c0)
-        //   cmp rax, rsi (3: 48 39 f0)
-        //   jbe loop (2: 76 ef = -17? 3+4+3+3+2 = 15 -> -15 = 0xf1)
-        // leave; ret (2)
-        // early_ret: mov eax, -1; leave; ret
         let code = vec![
-            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, // prologue
-            0x48, 0x83, 0xfe, 0x40, 0x77, 20, // cmp rsi, 0x40; ja +20
-            0x48, 0x31, 0xc0, // xor rax, rax (3)
-            0x8a, 0x14, 0x07, // mov dl, [rdi + rax] (3)
-            0x88, 0x54, 0x05, 0xc0, // mov [rbp + rax - 0x40], dl (4)
-            0x48, 0xff, 0xc0, // inc rax (3)
-            0x48, 0x39, 0xf0, // cmp rax, rsi (3)
-            0x76, 0xf1, // jbe -15 (2)
-            0xc9, 0xc3, // leave; ret (2) -> total 20
-            0xb8, 0xff, 0xff, 0xff, 0xff, 0xc9, 0xc3, // early_ret
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, 0x48, 0x83, 0xfe, 0x40, 0x77, 20, 0x48,
+            0x31, 0xc0, 0x8a, 0x14, 0x07, 0x88, 0x54, 0x05, 0xc0, 0x48, 0xff, 0xc0, 0x48, 0x39,
+            0xf0, 0x76, 0xf1, 0xc9, 0xc3, 0xb8, 0xff, 0xff, 0xff, 0xff, 0xc9, 0xc3,
         ];
         let rec = run_bounds_x86(&code, &HashMap::new()).expect("bounds emitted");
         assert_eq!(rec.verdict, BoundsVerdict::ExceedsStackSlot);
@@ -9683,7 +9130,6 @@ mod tests {
 
     #[test]
     fn s5_compare_width_truncation_bypass_8bit_and_32bit_never_within() {
-        // 8-bit `cmp sil, 0x40; ja early_ret` followed by 64-bit `mov rdx, rsi; call memcpy`
         let guard_8 = [0x40, 0x80, 0xfe, 0x40, 0x77, 17];
         let (code8, syms8) = build_x86_memcpy_fn(&guard_8);
         let rec8 = run_bounds_x86(&code8, &syms8).expect("bounds emitted");
@@ -9694,7 +9140,6 @@ mod tests {
         );
         assert_eq!(rec8.verdict, BoundsVerdict::Unknown);
 
-        // 32-bit `cmp esi, 0x40; ja early_ret` followed by 64-bit `mov rdx, rsi; call memcpy`
         let guard_32 = [0x83, 0xfe, 0x40, 0x77, 17];
         let (code32, syms32) = build_x86_memcpy_fn(&guard_32);
         let rec32 = run_bounds_x86(&code32, &syms32).expect("bounds emitted");
@@ -9708,12 +9153,8 @@ mod tests {
 
     #[test]
     fn s6_or_with_unknown_operand_never_claims_within_stack_slot() {
-        // `cmp rsi, 0x40; setbe al; or al, dl; je early_ret` (dl is UNKNOWN!)
         let guard = [
-            0x48, 0x83, 0xfe, 0x40, // cmp rsi, 0x40
-            0x0f, 0x96, 0xc0, // setbe al
-            0x08, 0xd0, // or al, dl
-            0x74, 17, // je +17 (early_ret)
+            0x48, 0x83, 0xfe, 0x40, 0x0f, 0x96, 0xc0, 0x08, 0xd0, 0x74, 17,
         ];
         let (code, syms) = build_x86_memcpy_fn(&guard);
         let rec = run_bounds_x86(&code, &syms).expect("bounds emitted");
@@ -9728,25 +9169,14 @@ mod tests {
 
     #[test]
     fn s7_overflow_inside_early_return_block_blocks_within() {
-        // `cmp rsi, 0x40; ja early_ret`
-        // body: `mov rdx, rsi; mov rsi, rdi; lea rdi, [rbp - 0x40]; call memcpy; leave; ret`
-        // early_ret: `mov rcx, rsi; mov rsi, rdi; lea rdi, [rbp - 0x40]; rep movsb; leave; ret`
-        // Note: `early_ret` has NO call, so it's classified as an early-return block, yet it
-        // executes an UNGUARDED `rep movsb` with `rsi > 64`!
         let mut code = vec![
-            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, 0x48, 0x83, 0xfe, 0x40, 0x77,
-            17, // cmp rsi, 0x40; ja +17
-            0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xc0,
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, 0x48, 0x83, 0xfe, 0x40, 0x77, 17, 0x48,
+            0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xc0,
         ];
         push_rel32_call(&mut code, 0x401000, 0x402000);
         code.extend_from_slice(&[0xc9, 0xc3]);
-        // early_ret: rep movsb into buf with unguarded rsi (> 64!)
         code.extend_from_slice(&[
-            0x48, 0x89, 0xf1, // mov rcx, rsi
-            0x48, 0x89, 0xfe, // mov rsi, rdi
-            0x48, 0x8d, 0x7d, 0xc0, // lea rdi, [rbp - 0x40]
-            0xf3, 0xa4, // rep movsb
-            0xc9, 0xc3, // leave; ret
+            0x48, 0x89, 0xf1, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xc0, 0xf3, 0xa4, 0xc9, 0xc3,
         ]);
 
         let syms = HashMap::from([make_import_sym(0x402000, "memcpy")]);
@@ -9761,18 +9191,9 @@ mod tests {
 
     #[test]
     fn s8_truncated_loop_body_forces_unknown() {
-        // Build a function with a guarded 64B memcpy PLUS a 18-block natural loop (> 16-block cap).
-        // Each chain block has a conditional branch to the next block (2 bytes: `test eax,eax; jne +0`
-        // won't split unless target differs; use `cmp eax, k; je +2; nop; nop` or distinct jump chain).
-        // Simplest 18-block natural loop:
-        // B0: prologue + guard (`cmp rsi, 0x40; ja early_ret`)
-        // B1: guarded memcpy + `jmp L0`
-        // L0..L16 (17 blocks): each `test eax, eax; je exit; ...` falling through to next `L_{i+1}`,
-        // L16 branches back to `L0`!
         let mut code = vec![
-            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, // prologue
-            0x48, 0x83, 0xfe, 0x40, // cmp rsi, 0x40
-            0x0f, 0x87, 0, 0, 0, 0, // ja early_ret (rel32 patched below)
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, 0x48, 0x83, 0xfe, 0x40, 0x0f, 0x87, 0,
+            0, 0, 0,
         ];
         let ja_patch = code.len() - 4;
         code.extend_from_slice(&[0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xc0]);
@@ -9781,17 +9202,14 @@ mod tests {
         let loop_header_off = code.len();
         let mut exit_patches = Vec::new();
         for _ in 0..17 {
-            // `test eax, eax; je exit_rel32` (creates a distinct basic block per iteration!)
             code.extend_from_slice(&[0x85, 0xc0, 0x0f, 0x84, 0, 0, 0, 0]);
             exit_patches.push(code.len() - 4);
         }
-        // Back-edge to `loop_header_off` (`jmp rel32`)
         let back_from = code.len() + 5;
         let back_rel = (loop_header_off as i64 - back_from as i64) as i32;
         code.push(0xe9);
         code.extend_from_slice(&back_rel.to_le_bytes());
 
-        // exit block:
         let exit_off = code.len();
         for p in exit_patches {
             let rel = (exit_off as i64 - (p as i64 + 4)) as i32;
@@ -9799,7 +9217,6 @@ mod tests {
         }
         code.extend_from_slice(&[0xc9, 0xc3]);
 
-        // early_ret:
         let early_off = code.len();
         let ja_rel = (early_off as i64 - (ja_patch as i64 + 4)) as i32;
         code[ja_patch..ja_patch + 4].copy_from_slice(&ja_rel.to_le_bytes());
@@ -9816,21 +9233,6 @@ mod tests {
 
     #[test]
     fn s9_aarch64_stack_chk_guard_canary_bounds_slot() {
-        // Frame: `sub sp, sp, #0x50` (80B).
-        // Canary via ADRP+LDR+LDR stored at `[sp, #0x40]`:
-        //   0x400000: sub sp, sp, #0x50        (0xd10143ff)
-        //   0x400004: adrp x8, #0x1000         (0x90000008)
-        //   0x400008: ldr x8, [x8, #0x10]      (0xf9400908)
-        //   0x40000c: ldr x8, [x8]             (0xf9400108)
-        //   0x400010: str x8, [sp, #0x40]      (0xf90023e8) -> canary boundary at +0x40!
-        //   0x400014: cmp x1, #0x48            (0xf101203f) -> allows up to 72 > 64!
-        //   0x400018: b.hi +24 (->0x400030)    (0x540000c8)
-        //   0x40001c: mov x2, x1               (0xaa0103e2)
-        //   0x400020: mov x1, x0               (0xaa0003e1)
-        //   0x400024: mov x0, sp               (0x910003e0)
-        //   0x400028: bl 0x401000              (0x940003f6 -> (0x401000 - 0x400028)/4 = 0x3f6)
-        //   0x40002c: ret                      (0xd65f03c0)
-        //   0x400030: ret                      (0xd65f03c0)
         let words: [u32; 13] = [
             0xd101_43ff,
             0x9000_0008,
@@ -9857,19 +9259,17 @@ mod tests {
 
     #[test]
     fn s12_aarch64_fcmp_clears_nzcv_flags() {
-        // `cmp x1, #0x40` followed by `fcmp d0, d1` (0x1e612000) before `b.hi early_ret`!
-        // `fcmp` overwrites NZCV, so `b.hi` tests the float comparison, NOT `x1 <= 64`!
         let words: [u32; 10] = [
-            0xd101_03ff, // sub sp, sp, #0x40
-            0xf101_003f, // cmp x1, #0x40
-            0x1e61_2000, // fcmp d0, d1 (clobbers NZCV!)
-            0x5400_00c8, // b.hi +24 (->0x400024 early_ret)
-            0xaa01_03e2, // mov x2, x1
-            0xaa00_03e1, // mov x1, x0
-            0x9100_03e0, // mov x0, sp
-            0x9400_03f9, // bl 0x401000 ((0x401000 - 0x40001c)/4 = 0x3f9)
-            0xd65f_03c0, // ret
-            0xd65f_03c0, // early_ret: ret
+            0xd101_03ff,
+            0xf101_003f,
+            0x1e61_2000,
+            0x5400_00c8,
+            0xaa01_03e2,
+            0xaa00_03e1,
+            0x9100_03e0,
+            0x9400_03f9,
+            0xd65f_03c0,
+            0xd65f_03c0,
         ];
         let syms = HashMap::from([make_import_sym(0x401000, "memcpy")]);
         let rec = run_bounds_arm64(&words, &syms).expect("arm64 bounds emitted");
@@ -9886,40 +9286,37 @@ mod tests {
     fn s2_s4_s5_aarch64_indexed_store_stp_shifted_cmp_and_tbnz31() {
         let syms = HashMap::from([make_import_sym(0x401000, "memcpy")]);
 
-        // S2 AArch64 non-loop `strb wzr, [sp, x19]` after guarded memcpy with `x1 <= 64` -> `64 + 1 = 65 > 64` -> ExceedsStackSlot!
         let words_strb: [u32; 11] = [
-            0xd101_03ff, // sub sp, sp, #0x40
-            0xf101_003f, // cmp x1, #0x40
-            0x5400_0108, // b.hi +32 (-> early_ret at +0x28)
-            0xaa01_03f3, // mov x19, x1 (callee-saved copy of n)
-            0xaa01_03e2, // mov x2, x1
-            0xaa00_03e1, // mov x1, x0
-            0x9100_03e0, // mov x0, sp
-            0x9400_03f9, // bl 0x401000 (memcpy)
-            0x3833_6bff, // strb wzr, [sp, x19]
-            0xd65f_03c0, // ret
-            0xd65f_03c0, // early_ret: ret
+            0xd101_03ff,
+            0xf101_003f,
+            0x5400_0108,
+            0xaa01_03f3,
+            0xaa01_03e2,
+            0xaa00_03e1,
+            0x9100_03e0,
+            0x9400_03f9,
+            0x3833_6bff,
+            0xd65f_03c0,
+            0xd65f_03c0,
         ];
         let rec_strb = run_bounds_arm64(&words_strb, &syms).expect("arm64 strb");
         assert_eq!(rec_strb.verdict, BoundsVerdict::ExceedsStackSlot);
 
-        // S2 AArch64 `stp q0, q1, [sp, #0x30]` (32B store at +48 -> ends at 80 > 64) after guarded memcpy!
         let words_stp: [u32; 10] = [
-            0xd101_03ff, // sub sp, sp, #0x40
-            0xf101_003f, // cmp x1, #0x40
-            0x5400_00e8, // b.hi +28 (-> early_ret)
-            0xaa01_03e2, // mov x2, x1
-            0xaa00_03e1, // mov x1, x0
-            0x9100_03e0, // mov x0, sp
-            0x9400_03fa, // bl 0x401000
-            0xad01_87e0, // stp q0, q1, [sp, #0x30]
-            0xd65f_03c0, // ret
-            0xd65f_03c0, // early_ret
+            0xd101_03ff,
+            0xf101_003f,
+            0x5400_00e8,
+            0xaa01_03e2,
+            0xaa00_03e1,
+            0x9100_03e0,
+            0x9400_03fa,
+            0xad01_87e0,
+            0xd65f_03c0,
+            0xd65f_03c0,
         ];
         let rec_stp = run_bounds_arm64(&words_stp, &syms).expect("arm64 stp");
         assert_eq!(rec_stp.verdict, BoundsVerdict::ExceedsStackSlot);
 
-        // S4 AArch64 shifted `cmp x8, x1, lsl #2` in loop must fail-closed to Unknown!
         let words_shift: [u32; 10] = [
             0xd101_03ff,
             0xf101_003f,
@@ -9936,18 +9333,17 @@ mod tests {
         assert_ne!(rec_shift.verdict, BoundsVerdict::WithinStackSlot);
         assert_eq!(rec_shift.verdict, BoundsVerdict::Unknown);
 
-        // S5 AArch64 `tbnz w1, #31, early` must NOT satisfy a 64-bit `cmp x1, #0x40; b.gt early`!
         let words_tbnz31: [u32; 10] = [
-            0xd101_03ff, // sub sp, sp, #0x40
-            0x37f8_0101, // tbnz w1, #31, +32 (-> early_ret at +0x24)
-            0xf101_003f, // cmp x1, #0x40 (64-bit!)
-            0x5400_00cc, // b.gt +24 (-> early_ret at +0x24)
-            0xaa01_03e2, // mov x2, x1
-            0xaa00_03e1, // mov x1, x0
-            0x9100_03e0, // mov x0, sp
-            0x9400_03f9, // bl 0x401000
-            0xd65f_03c0, // ret
-            0xd65f_03c0, // early_ret
+            0xd101_03ff,
+            0x37f8_0101,
+            0xf101_003f,
+            0x5400_00cc,
+            0xaa01_03e2,
+            0xaa00_03e1,
+            0x9100_03e0,
+            0x9400_03f9,
+            0xd65f_03c0,
+            0xd65f_03c0,
         ];
         let rec_tbnz = run_bounds_arm64(&words_tbnz31, &syms).expect("arm64 tbnz31");
         assert_ne!(rec_tbnz.verdict, BoundsVerdict::WithinStackSlot);
@@ -9956,17 +9352,15 @@ mod tests {
 
     #[test]
     fn s3_secondary_slot_overflow_and_stack_ptr_plus_unknown_block_within() {
-        // Two stack slots: buf1 at [rbp-0x80] (64B, guarded memcpy) and buf2 at [rbp-0x40] (64B, strcpy!).
         let mut code = vec![
-            0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00, // sub rsp, 0x80
-            0x48, 0x83, 0xfe, 0x40, 0x77, 0, // cmp rsi, 0x40; ja patched below
-            0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, // mov rdx, rsi; mov rsi, rdi
-            0x48, 0x8d, 0xbd, 0x80, 0xff, 0xff, 0xff, // lea rdi, [rbp - 0x80]
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00, 0x48, 0x83, 0xfe,
+            0x40, 0x77, 0, 0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0xbd, 0x80, 0xff, 0xff,
+            0xff,
         ];
-        push_rel32_call(&mut code, 0x401000, 0x402000); // memcpy
-        code.extend_from_slice(&[0x48, 0x8d, 0x7d, 0xc0]); // lea rdi, [rbp - 0x40]
-        push_rel32_call(&mut code, 0x401000, 0x402010); // strcpy
-        code.extend_from_slice(&[0xc9, 0xc3]); // leave; ret
+        push_rel32_call(&mut code, 0x401000, 0x402000);
+        code.extend_from_slice(&[0x48, 0x8d, 0x7d, 0xc0]);
+        push_rel32_call(&mut code, 0x401000, 0x402010);
+        code.extend_from_slice(&[0xc9, 0xc3]);
         let ja_pos = 16;
         let early_off = code.len();
         code[ja_pos] = (early_off - (ja_pos + 1)) as u8;
@@ -9979,13 +9373,9 @@ mod tests {
         let rec = run_bounds_x86(&code, &syms).expect("bounds emitted");
         assert_eq!(rec.verdict, BoundsVerdict::ExceedsStackSlot);
 
-        // S3 `StackPtr + unknown_reg`: `lea rdi, [rbp-0x40]; add rdi, rcx; call memcpy`
         let mut code2 = vec![
-            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, 0x48, 0x83, 0xfe, 0x40, 0x77,
-            20, // ja +20
-            0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d,
-            0xc0, // lea rdi, [rbp - 0x40]
-            0x48, 0x01, 0xcf, // add rdi, rcx
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, 0x48, 0x83, 0xfe, 0x40, 0x77, 20, 0x48,
+            0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xc0, 0x48, 0x01, 0xcf,
         ];
         push_rel32_call(&mut code2, 0x401000, 0x402000);
         code2.extend_from_slice(&[0xc9, 0xc3]);
@@ -10000,14 +9390,10 @@ mod tests {
     fn s9_macho_got_canary_pe_gs_cookie_and_scalar_local_boundary() {
         let syms = HashMap::from([make_import_sym(0x402000, "memcpy")]);
 
-        // Mach-O GOT canary: `mov rax, [rip+0x100]; mov rax, [rax]; mov [rbp-8], rax` with `sub rsp, 0x48`
         let mut code_macho = vec![
-            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x48, // sub rsp, 0x48
-            0x48, 0x8b, 0x05, 0x00, 0x01, 0x00, 0x00, // mov rax, [rip+0x100]
-            0x48, 0x8b, 0x00, // mov rax, [rax]
-            0x48, 0x89, 0x45, 0xf8, // mov [rbp-8], rax
-            0x48, 0x83, 0xfe, 0x44, 0x77, 17, // cmp rsi, 68; ja +17
-            0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xb8, // lea rdi, [rbp-0x48]
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x48, 0x48, 0x8b, 0x05, 0x00, 0x01, 0x00,
+            0x00, 0x48, 0x8b, 0x00, 0x48, 0x89, 0x45, 0xf8, 0x48, 0x83, 0xfe, 0x44, 0x77, 17, 0x48,
+            0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xb8,
         ];
         push_rel32_call(&mut code_macho, 0x401000, 0x402000);
         code_macho.extend_from_slice(&[0xc9, 0xc3]);
@@ -10016,14 +9402,10 @@ mod tests {
         assert_eq!(rec_macho.buf_slot_bytes, 64);
         assert_eq!(rec_macho.verdict, BoundsVerdict::ExceedsStackSlot);
 
-        // PE `/GS` cookie: `mov rax, [rip+0x100]; xor rax, rsp; mov [rbp-8], rax`
         let mut code_pe = vec![
-            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x48, // sub rsp, 0x48
-            0x48, 0x8b, 0x05, 0x00, 0x01, 0x00, 0x00, // mov rax, [rip+0x100]
-            0x48, 0x31, 0xe0, // xor rax, rsp
-            0x48, 0x89, 0x45, 0xf8, // mov [rbp-8], rax
-            0x48, 0x83, 0xfe, 0x44, 0x77, 17, // cmp rsi, 68; ja +17
-            0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xb8, // lea rdi, [rbp-0x48]
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x48, 0x48, 0x8b, 0x05, 0x00, 0x01, 0x00,
+            0x00, 0x48, 0x31, 0xe0, 0x48, 0x89, 0x45, 0xf8, 0x48, 0x83, 0xfe, 0x44, 0x77, 17, 0x48,
+            0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xb8,
         ];
         push_rel32_call(&mut code_pe, 0x401000, 0x402000);
         code_pe.extend_from_slice(&[0xc9, 0xc3]);
@@ -10032,15 +9414,13 @@ mod tests {
         assert_eq!(rec_pe.buf_slot_bytes, 64);
         assert_eq!(rec_pe.verdict, BoundsVerdict::ExceedsStackSlot);
 
-        // Direct scalar local `[rbp-0x10]` above `[rbp-0x40]` with `n <= 64`: must fall back to Unknown!
         let mut code_scalar = vec![
             0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40, 0xc7, 0x45, 0xf0, 0x00, 0x00, 0x00,
-            0x00, // mov dword [rbp-0x10], 0
-            0x48, 0x83, 0xfe, 0x40, 0x77, 20, // cmp rsi, 64; ja +20
-            0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xc0,
+            0x00, 0x48, 0x83, 0xfe, 0x40, 0x77, 20, 0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d,
+            0x7d, 0xc0,
         ];
         push_rel32_call(&mut code_scalar, 0x401000, 0x402000);
-        code_scalar.extend_from_slice(&[0x8b, 0x45, 0xf0]); // mov eax, [rbp-0x10]
+        code_scalar.extend_from_slice(&[0x8b, 0x45, 0xf0]);
         code_scalar.extend_from_slice(&[0xc9, 0xc3]);
         code_scalar.extend_from_slice(&[0xb8, 0xff, 0xff, 0xff, 0xff, 0xc9, 0xc3]);
         let rec_scalar = run_bounds_x86(&code_scalar, &syms).expect("scalar local bounds");
@@ -10106,10 +9486,6 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Round 2 counterexample regressions (S4, S5, S16, S17, S18, S19, S20)
-    // -----------------------------------------------------------------------
-
     const R2_BASE: u64 = 0x401000;
 
     fn r2_prologue_guarded_memcpy(frame: u8) -> (Vec<u8>, usize) {
@@ -10147,7 +9523,6 @@ mod tests {
     #[test]
     fn r2_s16_a1_memchr_return_taints_stack_ptr() {
         let (mut c, ja) = r2_prologue_guarded_memcpy(0x40);
-        // p = memchr(buf, ':', 64); strcpy(p, rbx)
         c.extend_from_slice(&[
             0x48, 0x8d, 0x7d, 0xc0, 0xbe, 0x3a, 0, 0, 0, 0xba, 0x40, 0, 0, 0,
         ]);
@@ -10161,7 +9536,6 @@ mod tests {
     #[test]
     fn r2_s16_a2_push_pop_preserves_stack_ptr() {
         let (mut c, ja) = r2_prologue_guarded_memcpy(0x40);
-        // lea rax,[rbp-0x40]; push rax; pop rdi; mov edx,0x100; call memcpy
         c.extend_from_slice(&[0x48, 0x8d, 0x45, 0xc0, 0x50, 0x5f, 0xba, 0x00, 0x01, 0, 0]);
         push_rel32_call(&mut c, R2_BASE, 0x402000);
         let rec = run_bounds_x86(&r2_epilogue(c, ja), &r2_syms()).expect("bounds");
@@ -10172,7 +9546,6 @@ mod tests {
     #[test]
     fn r2_s16_a3_cmov_preserves_stack_ptr_taint() {
         let (mut c, ja) = r2_prologue_guarded_memcpy(0x40);
-        // lea rax,[rbp-0x40]; test rcx,rcx; cmovne rdi,rax; mov edx,0x100; call memcpy
         c.extend_from_slice(&[
             0x48, 0x8d, 0x45, 0xc0, 0x48, 0x85, 0xc9, 0x48, 0x0f, 0x45, 0xf8, 0xba, 0x00, 0x01, 0,
             0,
@@ -10185,7 +9558,6 @@ mod tests {
     #[test]
     fn r2_s16_a4_spill_reload_preserves_stack_ptr() {
         let (mut c, ja) = r2_prologue_guarded_memcpy(0x50);
-        // lea rax,[rbp-0x40]; mov [rbp-0x48],rax; mov rdi,[rbp-0x48]; mov edx,0x100; call memcpy
         c.extend_from_slice(&[
             0x48, 0x8d, 0x45, 0xc0, 0x48, 0x89, 0x45, 0xb8, 0x48, 0x8b, 0x7d, 0xb8, 0xba, 0x00,
             0x01, 0, 0,
@@ -10198,23 +9570,22 @@ mod tests {
 
     #[test]
     fn r2_s4_b_cross_block_pre_increment_loop() {
-        // 16-byte frame; buf at rbp-0x10. Guard rsi <= 0x10, memcpy(buf, rdi, rsi).
         let mut c = vec![0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10];
         c.extend_from_slice(&[0x48, 0x83, 0xfe, 0x10, 0x77, 0x00]);
         let ja = c.len() - 1;
         c.extend_from_slice(&[0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xf0]);
         push_rel32_call(&mut c, R2_BASE, 0x402000);
-        c.extend_from_slice(&[0x31, 0xc9]); // xor ecx, ecx
+        c.extend_from_slice(&[0x31, 0xc9]);
         let h = c.len();
-        c.extend_from_slice(&[0x48, 0x83, 0xf9, 0x10, 0x73, 0x00]); // H: cmp rcx,16; jae EXIT
+        c.extend_from_slice(&[0x48, 0x83, 0xf9, 0x10, 0x73, 0x00]);
         let jae = c.len() - 1;
-        c.extend_from_slice(&[0x48, 0xff, 0xc1]); // B: inc rcx
-        c.extend_from_slice(&[0x45, 0x84, 0xc0, 0x74, 0x00]); // test r8b,r8b; je LATCH
+        c.extend_from_slice(&[0x48, 0xff, 0xc1]);
+        c.extend_from_slice(&[0x45, 0x84, 0xc0, 0x74, 0x00]);
         let je = c.len() - 1;
-        c.extend_from_slice(&[0xc6, 0x44, 0x0d, 0xf0, 0x41]); // C: mov byte [rbp+rcx-0x10], 0x41
+        c.extend_from_slice(&[0xc6, 0x44, 0x0d, 0xf0, 0x41]);
         let latch = c.len();
         c[je] = (latch - (je + 1)) as u8;
-        c.extend_from_slice(&[0xeb, 0x00]); // LATCH: jmp H
+        c.extend_from_slice(&[0xeb, 0x00]);
         let jmp = c.len() - 1;
         c[jmp] = (h as i64 - (jmp as i64 + 1)) as i8 as u8;
         let exit = c.len();
@@ -10226,10 +9597,8 @@ mod tests {
     #[test]
     fn r2_s5_c_zeroext_cmp_imm_out_of_range() {
         let mut c = vec![0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40];
-        // movzx eax, sil; cmp eax, 300; ja early
         c.extend_from_slice(&[0x40, 0x0f, 0xb6, 0xc6, 0x3d, 0x2c, 0x01, 0, 0, 0x77, 0x00]);
         let ja = c.len() - 1;
-        // mov edx, eax; mov rsi, rdi; lea rdi,[rbp-0x40]; call memcpy
         c.extend_from_slice(&[0x89, 0xc2, 0x48, 0x89, 0xfe, 0x48, 0x8d, 0x7d, 0xc0]);
         push_rel32_call(&mut c, R2_BASE, 0x402000);
         let rec = run_bounds_x86(&r2_epilogue(c, ja), &r2_syms()).expect("bounds");
@@ -10239,7 +9608,6 @@ mod tests {
     #[test]
     fn r2_s5_c2_zeroext_add_then_cmp() {
         let mut c = vec![0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40];
-        // movzx eax, sil; mov edx, eax; add eax, 10; cmp eax, 20; jb early
         c.extend_from_slice(&[
             0x40, 0x0f, 0xb6, 0xc6, 0x89, 0xc2, 0x83, 0xc0, 0x0a, 0x83, 0xf8, 0x14, 0x72, 0x00,
         ]);
@@ -10253,10 +9621,8 @@ mod tests {
     #[test]
     fn r2_s17_d_loop_indexed_store_base_advances() {
         let (mut c, ja) = r2_prologue_guarded_memcpy(0x40);
-        // lea rax,[rbp-0x40]; xor ecx,ecx
         c.extend_from_slice(&[0x48, 0x8d, 0x45, 0xc0, 0x31, 0xc9]);
         let h = c.len();
-        // H: mov byte [rax+rcx],0x41; add rax,8; inc rcx; cmp rcx,16; jb H
         c.extend_from_slice(&[
             0xc6, 0x04, 0x08, 0x41, 0x48, 0x83, 0xc0, 0x08, 0x48, 0xff, 0xc1, 0x48, 0x83, 0xf9,
             0x10, 0x72, 0x00,
@@ -10270,12 +9636,10 @@ mod tests {
     #[test]
     fn r2_s18_e_ptr_walk_ne_span_not_divisible() {
         let (mut c, ja) = r2_prologue_guarded_memcpy(0x40);
-        // lea rax,[rbp-0x40]; mov rdx,rax; add rdx,15
         c.extend_from_slice(&[
             0x48, 0x8d, 0x45, 0xc0, 0x48, 0x89, 0xc2, 0x48, 0x83, 0xc2, 0x0f,
         ]);
         let h = c.len();
-        // H: mov word [rax],0; add rax,2; cmp rax,rdx; jne H
         c.extend_from_slice(&[
             0x66, 0xc7, 0x00, 0x00, 0x00, 0x48, 0x83, 0xc0, 0x02, 0x48, 0x39, 0xd0, 0x75, 0x00,
         ]);
@@ -10288,19 +9652,15 @@ mod tests {
     #[test]
     fn r2_s19_f_ptr_walk_multiblock_deterministic() {
         let (mut c, ja) = r2_prologue_guarded_memcpy(0x40);
-        // lea rax,[rbp-0x40]; mov rdx,rax; add rdx,15
         c.extend_from_slice(&[
             0x48, 0x8d, 0x45, 0xc0, 0x48, 0x89, 0xc2, 0x48, 0x83, 0xc2, 0x0f,
         ]);
         let h = c.len();
-        // H: mov word [rax],0; test r8b,r8b; je L
         c.extend_from_slice(&[0x66, 0xc7, 0x00, 0x00, 0x00, 0x45, 0x84, 0xc0, 0x74, 0x00]);
         let je = c.len() - 1;
-        // M: mov r9d, 1
         c.extend_from_slice(&[0x41, 0xb9, 0x01, 0, 0, 0]);
         let l = c.len();
         c[je] = (l - (je + 1)) as u8;
-        // L: add rax,2; cmp rax,rdx; jne H
         c.extend_from_slice(&[0x48, 0x83, 0xc0, 0x02, 0x48, 0x39, 0xd0, 0x75, 0x00]);
         let j = c.len() - 1;
         c[j] = (h as i64 - (j as i64 + 1)) as i8 as u8;
@@ -10316,36 +9676,30 @@ mod tests {
 
     #[test]
     fn r2_s16_non_stack_store_escape_and_arm64_csel_s20_atomics() {
-        // S16(b): Storing a stack pointer into a non-stack memory address (`mov [r8], rax`) must
-        // block `WithinStackSlot`.
         let (mut c, ja) = r2_prologue_guarded_memcpy(0x40);
-        // lea rax, [rbp - 0x40]; mov [r8], rax
         c.extend_from_slice(&[0x48, 0x8d, 0x45, 0xc0, 0x49, 0x89, 0x00]);
         let rec = run_bounds_x86(&r2_epilogue(c, ja), &r2_syms()).expect("bounds");
         assert_ne!(rec.verdict, BoundsVerdict::WithinStackSlot);
 
-        // S16(a) AArch64 + S23: `CSEL x0, x8, x9, NE` where `x8 = sp` must taint `x0` as
-        // `StackPtrUnknown` -> `Unknown`, while the `mov x0, x9` control returns `WithinStackSlot`.
         let syms_arm = HashMap::from([make_import_sym(0x401000, "memcpy")]);
         let make_csel_words = |second: u32| -> [u32; 16] {
             [
-                0xd101_03ff, // sub sp, sp, #0x40
-                0xf101_003f, // cmp x1, #0x40
-                0x5400_0188, // b.hi early (+0x30 -> idx 14)
-                0xaa01_03e2, // mov x2, x1
-                0xaa00_03e1, // mov x1, x0
-                0x9100_03e0, // add x0, sp, #0
-                0x9400_03fa, // bl memcpy (0x401000)
-                0x9100_03e8, // add x8, sp, #0
-                second,      // mov x0, x9 (control) OR csel x0, x8, x9, ne
-                0xd503_201f, // nop
-                0xd280_2002, // mov x2, #0x100
-                0x9400_03f5, // bl memcpy (0x401000)
-                0x9101_03ff, // add sp, sp, #0x40
-                0xd65f_03c0, // ret
-                // early:
-                0x9101_03ff, // add sp, sp, #0x40
-                0xd65f_03c0, // ret
+                0xd101_03ff,
+                0xf101_003f,
+                0x5400_0188,
+                0xaa01_03e2,
+                0xaa00_03e1,
+                0x9100_03e0,
+                0x9400_03fa,
+                0x9100_03e8,
+                second,
+                0xd503_201f,
+                0xd280_2002,
+                0x9400_03f5,
+                0x9101_03ff,
+                0xd65f_03c0,
+                0x9101_03ff,
+                0xd65f_03c0,
             ]
         };
         let rec_ctrl =
@@ -10355,10 +9709,7 @@ mod tests {
             run_bounds_arm64(&make_csel_words(0x9a89_1100), &syms_arm).expect("arm64 csel");
         assert_eq!(rec_csel.verdict, BoundsVerdict::Unknown);
 
-        // S20: AArch64 LSE atomic `LDADD` and `DC ZVA` (`SYS`) must be recognized by `arm64_is_any_store`
-        // (blocking `callee_readonly_arm64` and store discovery).
         let decoder = ArmDecoder::default();
-        // `ldadd x1, x2, [x0]` = 0xf821_0002; `cas x1, x2, [x0]` = 0xc8a1_7c02; `dc zva, x0` = 0xd50b_7420
         for &w in &[0xf821_0002u32, 0xc8a1_7c02u32, 0xd50b_7420u32] {
             let bytes = w.to_le_bytes();
             let mut reader = U8Reader::new(&bytes);
@@ -10368,9 +9719,7 @@ mod tests {
                 "S20: expected {dec:?} (word {w:#x}) to be classified as store"
             );
         }
-        // Verify `arm64_word_writes_zero_gprs` does NOT misclassify `ldadd x1, x2, [x0]`!
         assert!(!arm64_word_writes_zero_gprs(0xf821_0002u32));
-        // Verify `callee_readonly_arm64` rejects a helper using `ldadd` or `dc zva`.
         for &w in &[0xf821_0002u32, 0xd50b_7420u32] {
             let helper_words: &[u32] = &[w, 0xd65f_03c0];
             let mut bytes = Vec::new();
@@ -10396,8 +9745,6 @@ mod tests {
         }
     }
 
-    // ---------------- Round 3 regression tests (S16, S18, S20-S24) ----------------
-
     fn r3_rel8(c: &mut [u8], at: usize, target: usize) {
         c[at] = (target as i64 - (at as i64 + 1)) as i8 as u8;
     }
@@ -10416,17 +9763,15 @@ mod tests {
     fn r3_s21_t1_x86_cmp_before_lea_inc() {
         let run = |cmp_first: bool| -> BoundsVerdict {
             let (mut c, ja) = r2_prologue_guarded_memcpy(0x40);
-            c.extend_from_slice(&[0x31, 0xc9]); // xor ecx, ecx
+            c.extend_from_slice(&[0x31, 0xc9]);
             let h = c.len();
-            c.extend_from_slice(&[0xc6, 0x44, 0x0d, 0xc0, 0x41]); // mov byte [rbp+rcx-0x40], 0x41
+            c.extend_from_slice(&[0xc6, 0x44, 0x0d, 0xc0, 0x41]);
             if cmp_first {
-                // cmp rcx, 0x40; lea rcx, [rcx+1]
                 c.extend_from_slice(&[0x48, 0x83, 0xf9, 0x40, 0x48, 0x8d, 0x49, 0x01]);
             } else {
-                // lea rcx, [rcx+1]; cmp rcx, 0x40
                 c.extend_from_slice(&[0x48, 0x8d, 0x49, 0x01, 0x48, 0x83, 0xf9, 0x40]);
             }
-            c.extend_from_slice(&[0x72, 0x00]); // jb H
+            c.extend_from_slice(&[0x72, 0x00]);
             let j = c.len() - 1;
             r3_rel8(&mut c, j, h);
             r3_x86(c, ja)
@@ -10439,17 +9784,17 @@ mod tests {
     fn r3_s21_t2_x86_store_before_header_test() {
         let run = |store_in_header: bool| -> BoundsVerdict {
             let (mut c, ja) = r2_prologue_guarded_memcpy(0x40);
-            c.extend_from_slice(&[0x31, 0xc9]); // xor ecx, ecx
+            c.extend_from_slice(&[0x31, 0xc9]);
             let h = c.len();
             if store_in_header {
                 c.extend_from_slice(&[0xc6, 0x44, 0x0d, 0xc0, 0x41]);
             }
-            c.extend_from_slice(&[0x48, 0x83, 0xf9, 0x40, 0x73, 0x00]); // cmp rcx, 0x40; jae exit
+            c.extend_from_slice(&[0x48, 0x83, 0xf9, 0x40, 0x73, 0x00]);
             let jae = c.len() - 1;
             if !store_in_header {
                 c.extend_from_slice(&[0xc6, 0x44, 0x0d, 0xc0, 0x41]);
             }
-            c.extend_from_slice(&[0x48, 0xff, 0xc1, 0xeb, 0x00]); // inc rcx; jmp H
+            c.extend_from_slice(&[0x48, 0xff, 0xc1, 0xeb, 0x00]);
             let jmp = c.len() - 1;
             r3_rel8(&mut c, jmp, h);
             let exit = c.len();
@@ -10462,7 +9807,6 @@ mod tests {
 
     #[test]
     fn r3_s18_s22_s24_t3_t4_x86_ptr_walk_disp_and_width() {
-        // T3: pointer walk `mov byte [rax+disp], 0x41; inc rax; cmp rax, rdx; jb` with end = buf+64.
         let run_t3 = |disp: u8, cmp_32bit: bool| -> BoundsVerdict {
             let (mut c, ja) = r2_prologue_guarded_memcpy(0x40);
             c.extend_from_slice(&[
@@ -10470,11 +9814,11 @@ mod tests {
             ]);
             let h = c.len();
             c.extend_from_slice(&[0xc6, 0x40, disp, 0x41]);
-            c.extend_from_slice(&[0x48, 0xff, 0xc0]); // inc rax
+            c.extend_from_slice(&[0x48, 0xff, 0xc0]);
             if cmp_32bit {
-                c.extend_from_slice(&[0x39, 0xd0, 0x72, 0x00]); // cmp eax, edx; jb H
+                c.extend_from_slice(&[0x39, 0xd0, 0x72, 0x00]);
             } else {
-                c.extend_from_slice(&[0x48, 0x39, 0xd0, 0x72, 0x00]); // cmp rax, rdx; jb H
+                c.extend_from_slice(&[0x48, 0x39, 0xd0, 0x72, 0x00]);
             }
             let j = c.len() - 1;
             r3_rel8(&mut c, j, h);
@@ -10484,7 +9828,6 @@ mod tests {
         assert_ne!(run_t3(8, false), BoundsVerdict::WithinStackSlot);
         assert_ne!(run_t3(0, true), BoundsVerdict::WithinStackSlot);
 
-        // T4: pointer walk `!=` with step 2 and span 15 (never hits end), store at `[rax+disp]`.
         let run_t4 = |disp: u8| -> BoundsVerdict {
             let (mut c, ja) = r2_prologue_guarded_memcpy(0x40);
             c.extend_from_slice(&[
@@ -10505,14 +9848,13 @@ mod tests {
     fn r3_s16a_t5_x86_stack_ptr_via_xmm() {
         let run = |via_xmm: bool| -> BoundsVerdict {
             let (mut c, ja) = r2_prologue_guarded_memcpy(0x40);
-            c.extend_from_slice(&[0x48, 0x8d, 0x45, 0xc0]); // lea rax, [rbp-0x40]
+            c.extend_from_slice(&[0x48, 0x8d, 0x45, 0xc0]);
             if via_xmm {
-                // movq xmm0, rax; movq rdi, xmm0
                 c.extend_from_slice(&[0x66, 0x48, 0x0f, 0x6e, 0xc0, 0x66, 0x48, 0x0f, 0x7e, 0xc7]);
             } else {
-                c.extend_from_slice(&[0x48, 0x89, 0xc7]); // mov rdi, rax
+                c.extend_from_slice(&[0x48, 0x89, 0xc7]);
             }
-            c.extend_from_slice(&[0xba, 0x00, 0x01, 0x00, 0x00]); // mov edx, 0x100
+            c.extend_from_slice(&[0xba, 0x00, 0x01, 0x00, 0x00]);
             push_rel32_call(&mut c, R2_BASE, 0x402000);
             r3_x86(c, ja)
         };
@@ -10522,23 +9864,20 @@ mod tests {
 
     #[test]
     fn r3_s16b_t6_x86_rsp_delta_push_pop_and_join() {
-        // T6: rsp-only frame; spill buf ptr at [rsp+0x40]; `push rbx` shifts rsp; reload [rsp+0x48].
         let run_t6 = |with_push: bool, copy_len: u32| -> BoundsVerdict {
-            let mut c = vec![0x48, 0x83, 0xec, 0x48]; // sub rsp, 0x48
-            c.extend_from_slice(&[0x48, 0x83, 0xfe, 0x40, 0x77, 0x00]); // cmp rsi, 0x40; ja early
+            let mut c = vec![0x48, 0x83, 0xec, 0x48];
+            c.extend_from_slice(&[0x48, 0x83, 0xfe, 0x40, 0x77, 0x00]);
             let ja = c.len() - 1;
-            c.extend_from_slice(&[0x48, 0x8d, 0x04, 0x24]); // lea rax, [rsp]
-            c.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x40]); // mov [rsp+0x40], rax
+            c.extend_from_slice(&[0x48, 0x8d, 0x04, 0x24]);
+            c.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x40]);
             c.extend_from_slice(&[0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x89, 0xc7]);
             push_rel32_call(&mut c, R2_BASE, 0x402000);
             if with_push {
-                // push rbx; mov rdi, [rsp+0x48]; pop rbx
                 c.extend_from_slice(&[0x53, 0x48, 0x8b, 0x7c, 0x24, 0x48, 0x5b]);
             } else {
-                // mov rdi, [rsp+0x40]
                 c.extend_from_slice(&[0x48, 0x8b, 0x7c, 0x24, 0x40]);
             }
-            c.push(0xba); // mov edx, copy_len
+            c.push(0xba);
             c.extend_from_slice(&copy_len.to_le_bytes());
             push_rel32_call(&mut c, R2_BASE, 0x402000);
             c.extend_from_slice(&[0x48, 0x83, 0xc4, 0x48, 0xc3]);
@@ -10549,25 +9888,22 @@ mod tests {
         };
         assert_ne!(run_t6(false, 0x100), BoundsVerdict::WithinStackSlot);
         assert_ne!(run_t6(true, 0x100), BoundsVerdict::WithinStackSlot);
-        // Clean control: same `push rbx; mov rdi, [rsp+0x48]; pop rbx` with bounded 0x20-byte copy.
         assert_eq!(run_t6(true, 0x20), BoundsVerdict::WithinStackSlot);
 
-        // Divergent `rsp_delta` join (`if (r8b) push rbx;` followed by `[rsp+0x40]` load):
-        // must join `rsp_delta` to `None` and block `WithinStackSlot`.
-        let mut c = vec![0x48, 0x83, 0xec, 0x48]; // sub rsp, 0x48
-        c.extend_from_slice(&[0x48, 0x83, 0xfe, 0x40, 0x77, 0x00]); // cmp rsi, 0x40; ja early
+        let mut c = vec![0x48, 0x83, 0xec, 0x48];
+        c.extend_from_slice(&[0x48, 0x83, 0xfe, 0x40, 0x77, 0x00]);
         let ja = c.len() - 1;
-        c.extend_from_slice(&[0x48, 0x8d, 0x04, 0x24]); // lea rax, [rsp]
-        c.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x40]); // mov [rsp+0x40], rax
+        c.extend_from_slice(&[0x48, 0x8d, 0x04, 0x24]);
+        c.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x40]);
         c.extend_from_slice(&[0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0x48, 0x89, 0xc7]);
         push_rel32_call(&mut c, R2_BASE, 0x402000);
-        c.extend_from_slice(&[0x45, 0x84, 0xc0, 0x74, 0x00]); // test r8b, r8b; je join
+        c.extend_from_slice(&[0x45, 0x84, 0xc0, 0x74, 0x00]);
         let je = c.len() - 1;
-        c.push(0x53); // push rbx (only on taken/fallthrough branch -> divergent rsp_delta!)
+        c.push(0x53);
         let join = c.len();
         c[je] = (join - (je + 1)) as u8;
-        c.extend_from_slice(&[0x48, 0x8b, 0x7c, 0x24, 0x40]); // mov rdi, [rsp+0x40]
-        c.extend_from_slice(&[0xba, 0x00, 0x01, 0x00, 0x00]); // mov edx, 0x100
+        c.extend_from_slice(&[0x48, 0x8b, 0x7c, 0x24, 0x40]);
+        c.extend_from_slice(&[0xba, 0x00, 0x01, 0x00, 0x00]);
         push_rel32_call(&mut c, R2_BASE, 0x402000);
         c.extend_from_slice(&[0x48, 0x83, 0xc4, 0x48, 0xc3]);
         let early = c.len();
@@ -10581,30 +9917,26 @@ mod tests {
     fn r3_s20_t7_arm64_lse_atomic_clobbers_guarded_reg() {
         let run = |insn_word: u32| -> BoundsVerdict {
             let words: [u32; 12] = [
-                0xd101_03ff, // sub sp, sp, #0x40
-                0xf101_003f, // cmp x1, #0x40
-                0x5400_0108, // b.hi early
-                insn_word, // nop / swp x9, x1, [x10] / ldadd x9, x1, [x10] / casp x0, x1, x2, x3, [x10]
-                0xaa01_03e2, // mov x2, x1
-                0xaa00_03e1, // mov x1, x0
-                0x9100_03e0, // add x0, sp, #0
-                0x9400_03f9, // bl memcpy (0x401000)
-                0x9101_03ff, // add sp, sp, #0x40
-                0xd65f_03c0, // ret
-                0x9101_03ff, // add sp, sp, #0x40
-                0xd65f_03c0, // ret
+                0xd101_03ff,
+                0xf101_003f,
+                0x5400_0108,
+                insn_word,
+                0xaa01_03e2,
+                0xaa00_03e1,
+                0x9100_03e0,
+                0x9400_03f9,
+                0x9101_03ff,
+                0xd65f_03c0,
+                0x9101_03ff,
+                0xd65f_03c0,
             ];
             run_bounds_arm64(&words, &r3_arm_syms())
                 .expect("arm64")
                 .verdict
         };
-        // Control: `nop` -> WithinStackSlot
         assert_eq!(run(0xd503_201f), BoundsVerdict::WithinStackSlot);
-        // T7: `swp x9, x1, [x10]` overwrites guarded x1
         assert_ne!(run(0xf829_8141), BoundsVerdict::WithinStackSlot);
-        // T7b: `ldadd x9, x1, [x10]` overwrites guarded x1
         assert_ne!(run(0xf829_0141), BoundsVerdict::WithinStackSlot);
-        // `casp x0, x1, x2, x3, [x10]` overwrites both x0 (Rs) and x1 (Rs + 1)
         assert_ne!(run(0x4820_7d42), BoundsVerdict::WithinStackSlot);
     }
 
@@ -10612,22 +9944,22 @@ mod tests {
     fn r3_s16a_t8_arm64_stack_ptr_via_fmov() {
         let run = |via_fmov: bool| -> BoundsVerdict {
             let words: [u32; 16] = [
-                0xd101_03ff,                                      // sub sp, sp, #0x40
-                0xf101_003f,                                      // cmp x1, #0x40
-                0x5400_0188,                                      // b.hi early
-                0xaa01_03e2,                                      // mov x2, x1
-                0xaa00_03e1,                                      // mov x1, x0
-                0x9100_03e0,                                      // add x0, sp, #0
-                0x9400_03fa,                                      // bl memcpy (0x401000)
-                0x9100_03e8,                                      // add x8, sp, #0
-                if via_fmov { 0x9e67_0100 } else { 0xaa08_03e0 }, // fmov d0, x8 / mov x0, x8
-                if via_fmov { 0x9e66_0000 } else { 0xd503_201f }, // fmov x0, d0 / nop
-                0xd280_2002,                                      // mov x2, #0x100
-                0x9400_03f5,                                      // bl memcpy (0x401000)
-                0x9101_03ff,                                      // add sp, sp, #0x40
-                0xd65f_03c0,                                      // ret
-                0x9101_03ff,                                      // add sp, sp, #0x40
-                0xd65f_03c0,                                      // ret
+                0xd101_03ff,
+                0xf101_003f,
+                0x5400_0188,
+                0xaa01_03e2,
+                0xaa00_03e1,
+                0x9100_03e0,
+                0x9400_03fa,
+                0x9100_03e8,
+                if via_fmov { 0x9e67_0100 } else { 0xaa08_03e0 },
+                if via_fmov { 0x9e66_0000 } else { 0xd503_201f },
+                0xd280_2002,
+                0x9400_03f5,
+                0x9101_03ff,
+                0xd65f_03c0,
+                0x9101_03ff,
+                0xd65f_03c0,
             ];
             run_bounds_arm64(&words, &r3_arm_syms())
                 .expect("arm64")
@@ -10641,27 +9973,27 @@ mod tests {
     fn r3_s21_t9_arm64_cmp_before_add() {
         let run = |cmp_first: bool| -> BoundsVerdict {
             let (a, b) = if cmp_first {
-                (0xf101_013f, 0x9100_0529) // cmp x9, #64; add x9, x9, #1
+                (0xf101_013f, 0x9100_0529)
             } else {
-                (0x9100_0529, 0xf101_013f) // add x9, x9, #1; cmp x9, #64
+                (0x9100_0529, 0xf101_013f)
             };
             let words: [u32; 16] = [
-                0xd101_03ff, // sub sp, sp, #0x40
-                0xf101_003f, // cmp x1, #0x40
-                0x5400_0188, // b.hi early
-                0xaa01_03e2, // mov x2, x1
-                0xaa00_03e1, // mov x1, x0
-                0x9100_03e0, // add x0, sp, #0
-                0x9400_03fa, // bl memcpy (0x401000)
-                0xd280_0009, // mov x9, #0
-                0x3829_6bea, // strb w10, [sp, x9]
+                0xd101_03ff,
+                0xf101_003f,
+                0x5400_0188,
+                0xaa01_03e2,
+                0xaa00_03e1,
+                0x9100_03e0,
+                0x9400_03fa,
+                0xd280_0009,
+                0x3829_6bea,
                 a,
                 b,
-                0x54ff_ffa3, // b.lo loop
-                0x9101_03ff, // add sp, sp, #0x40
-                0xd65f_03c0, // ret
-                0x9101_03ff, // add sp, sp, #0x40
-                0xd65f_03c0, // ret
+                0x54ff_ffa3,
+                0x9101_03ff,
+                0xd65f_03c0,
+                0x9101_03ff,
+                0xd65f_03c0,
             ];
             run_bounds_arm64(&words, &r3_arm_syms())
                 .expect("arm64")
@@ -10670,8 +10002,6 @@ mod tests {
         assert_eq!(run(false), BoundsVerdict::WithinStackSlot);
         assert_ne!(run(true), BoundsVerdict::WithinStackSlot);
     }
-
-    // ---------------- Round 4 regression tests (S25, S26, S27, S28) ----------------
 
     fn r4_arm(w8: u32, w9: u32) -> BoundsVerdict {
         let words: [u32; 16] = [
@@ -10699,8 +10029,6 @@ mod tests {
 
     #[test]
     fn r4_probe_arm64() {
-        // S25: `and x0, x8, #~0xf`, `adds x0, x8, #0`, `subs x0, x8, #0` (with `RegisterOrSP`
-        // operands in yaxpeax-arm) and SIMD lane transfers must all preserve stack-pointer taint.
         assert_eq!(
             r4_arm(0xaa08_03e0, 0xd503_201f),
             BoundsVerdict::ExceedsStackSlot
@@ -10725,7 +10053,6 @@ mod tests {
             r4_arm(0x4E08_0D00, 0x9E66_0000),
             BoundsVerdict::WithinStackSlot
         );
-        // Clean control: `mov x0, x9` (non-stack dst for second memcpy) stays `WithinStackSlot`.
         assert_eq!(
             r4_arm(0xaa09_03e0, 0xd503_201f),
             BoundsVerdict::WithinStackSlot
@@ -10736,29 +10063,23 @@ mod tests {
     fn r4_probe_x86_mem_copy_escape() {
         let run = |variant: u8| -> BoundsVerdict {
             let (mut c, ja) = r2_prologue_guarded_memcpy(0x50);
-            c.extend_from_slice(&[0x48, 0x8d, 0x45, 0xc0]); // lea rax,[rbp-0x40]
-            c.extend_from_slice(&[0x48, 0x89, 0x45, 0xb8]); // mov [rbp-0x48], rax (spill)
+            c.extend_from_slice(&[0x48, 0x8d, 0x45, 0xc0]);
+            c.extend_from_slice(&[0x48, 0x89, 0x45, 0xb8]);
             match variant {
                 0 => {}
                 1 => {
-                    // S27: lea rsi,[rbp-0x48]; mov rdi,r12; mov edx,8; call memcpy
                     c.extend_from_slice(&[
                         0x48, 0x8d, 0x75, 0xb8, 0x4c, 0x89, 0xe7, 0xba, 8, 0, 0, 0,
                     ]);
                     push_rel32_call(&mut c, R2_BASE, 0x402000);
                 }
                 2 => {
-                    // S27: lea rsi,[rbp-0x48]; mov rdi,r12; movsq
                     c.extend_from_slice(&[0x48, 0x8d, 0x75, 0xb8, 0x4c, 0x89, 0xe7, 0x48, 0xa5]);
                 }
                 3 => {
-                    // Control: mov rax,[rbp-0x48]; mov [r12], rax (direct escape)
                     c.extend_from_slice(&[0x48, 0x8b, 0x45, 0xb8, 0x49, 0x89, 0x04, 0x24]);
                 }
                 _ => {
-                    // S27 stack-to-stack spill copy + reload + overflow:
-                    // lea rdi,[rbp-0x50]; lea rsi,[rbp-0x48]; mov edx,8; call memcpy
-                    // mov rdi,[rbp-0x50]; mov edx,0x100; call memcpy
                     c.extend_from_slice(&[
                         0x48, 0x8d, 0x7d, 0xb0, 0x48, 0x8d, 0x75, 0xb8, 0xba, 8, 0, 0, 0,
                     ]);
@@ -10775,59 +10096,54 @@ mod tests {
         assert_ne!(run(3), BoundsVerdict::WithinStackSlot);
         assert_ne!(run(4), BoundsVerdict::WithinStackSlot);
 
-        // S28: `push ax` (16-bit) must adjust `rsp_delta` by -2 (via `stack_pointer_increment()`),
-        // not -8, so `push ax; sub rsp, 6; mov rdi, [rsp+0x48]; mov edx, 0x100; call memcpy`
-        // resolves `[rsp+0x48]` to `[rbp-0x48]` (the spilled stack pointer) and blocks `WithinStackSlot`.
         let run_push16 = |sp_sub: u8| -> BoundsVerdict {
             let mut c = Vec::new();
-            c.extend_from_slice(&[0x48, 0x83, 0xec, 0x50]); // sub rsp, 0x50
-            c.extend_from_slice(&[0x48, 0x83, 0xfe, 0x40]); // cmp rsi, 0x40
+            c.extend_from_slice(&[0x48, 0x83, 0xec, 0x50]);
+            c.extend_from_slice(&[0x48, 0x83, 0xfe, 0x40]);
             let ja = c.len();
-            c.extend_from_slice(&[0x0f, 0x87, 0, 0, 0, 0]); // ja epilogue
-            c.extend_from_slice(&[0x48, 0x89, 0xf2]); // mov rdx, rsi
-            c.extend_from_slice(&[0x48, 0x89, 0xfe]); // mov rsi, rdi
-            c.extend_from_slice(&[0x48, 0x8d, 0x7c, 0x24, 0x10]); // lea rdi, [rsp+0x10]
-            push_rel32_call(&mut c, R2_BASE, 0x402000); // call memcpy
-            c.extend_from_slice(&[0x48, 0x8d, 0x44, 0x24, 0x10]); // lea rax, [rsp+0x10]
-            c.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x08]); // mov [rsp+0x08], rax (spill at canon 0x08)
-            c.extend_from_slice(&[0x66, 0x50]); // push ax (rsp_delta -= 2)
-            c.extend_from_slice(&[0x48, 0x83, 0xec, sp_sub]); // sub rsp, sp_sub (total -8 when sp_sub==6)
-            c.extend_from_slice(&[0x48, 0x8b, 0x7c, 0x24, 0x10]); // mov rdi, [rsp+0x10] -> canon 0x08 when sp_sub==6!
-            c.extend_from_slice(&[0xba, 0x00, 0x01, 0x00, 0x00]); // mov edx, 0x100
-            push_rel32_call(&mut c, R2_BASE, 0x402000); // call memcpy
-            c.extend_from_slice(&[0x48, 0x83, 0xc4, sp_sub]); // add rsp, sp_sub
-            c.extend_from_slice(&[0x66, 0x58]); // pop ax
+            c.extend_from_slice(&[0x0f, 0x87, 0, 0, 0, 0]);
+            c.extend_from_slice(&[0x48, 0x89, 0xf2]);
+            c.extend_from_slice(&[0x48, 0x89, 0xfe]);
+            c.extend_from_slice(&[0x48, 0x8d, 0x7c, 0x24, 0x10]);
+            push_rel32_call(&mut c, R2_BASE, 0x402000);
+            c.extend_from_slice(&[0x48, 0x8d, 0x44, 0x24, 0x10]);
+            c.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x08]);
+            c.extend_from_slice(&[0x66, 0x50]);
+            c.extend_from_slice(&[0x48, 0x83, 0xec, sp_sub]);
+            c.extend_from_slice(&[0x48, 0x8b, 0x7c, 0x24, 0x10]);
+            c.extend_from_slice(&[0xba, 0x00, 0x01, 0x00, 0x00]);
+            push_rel32_call(&mut c, R2_BASE, 0x402000);
+            c.extend_from_slice(&[0x48, 0x83, 0xc4, sp_sub]);
+            c.extend_from_slice(&[0x66, 0x58]);
             let ep = c.len();
             let rel = (ep as i32) - ((ja + 6) as i32);
             c[ja + 2..ja + 6].copy_from_slice(&rel.to_le_bytes());
-            c.extend_from_slice(&[0x48, 0x83, 0xc4, 0x50, 0xc3]); // add rsp, 0x50; ret
+            c.extend_from_slice(&[0x48, 0x83, 0xc4, 0x50, 0xc3]);
             run_bounds_x86(&c, &r2_syms()).expect("bounds").verdict
         };
-        // With `push ax` (-2) + `sub rsp, 6` (-6) = -8, `[rsp+0x10]` reloads the spill at canon 0x08!
         assert_ne!(run_push16(6), BoundsVerdict::WithinStackSlot);
     }
 
     #[test]
     fn r4_probe_arm64_vla() {
-        // S26: x0 = src, x1 = n (guarded <= 0x40), x2 = m (VLA size, unguarded).
         let run = |vla: bool| -> BoundsVerdict {
             let words: [u32; 16] = [
-                0xd101_03ff,                                 // sub sp, sp, #0x40
-                0xf101_003f,                                 // cmp x1, #0x40
-                0x5400_0188,                                 // b.hi early (idx 14)
-                if vla { 0x9100_03e9 } else { 0xd503_201f }, // mov x9, sp
-                if vla { 0xcb02_0128 } else { 0xd503_201f }, // sub x8, x9, x2
-                if vla { 0x9100_011f } else { 0xd503_201f }, // mov sp, x8
-                0xaa00_03e3,                                 // mov x3, x0
-                0xaa01_03e2,                                 // mov x2, x1
-                0xaa03_03e1,                                 // mov x1, x3
-                0x9100_03e0,                                 // mov x0, sp
-                0x9400_03f6,                                 // bl memcpy (0x401000)
-                0xd503_201f,                                 // nop
-                0x9101_03ff,                                 // add sp, sp, #0x40
-                0xd65f_03c0,                                 // ret
-                0x9101_03ff,                                 // add sp, sp, #0x40
-                0xd65f_03c0,                                 // ret
+                0xd101_03ff,
+                0xf101_003f,
+                0x5400_0188,
+                if vla { 0x9100_03e9 } else { 0xd503_201f },
+                if vla { 0xcb02_0128 } else { 0xd503_201f },
+                if vla { 0x9100_011f } else { 0xd503_201f },
+                0xaa00_03e3,
+                0xaa01_03e2,
+                0xaa03_03e1,
+                0x9100_03e0,
+                0x9400_03f6,
+                0xd503_201f,
+                0x9101_03ff,
+                0xd65f_03c0,
+                0x9101_03ff,
+                0xd65f_03c0,
             ];
             run_bounds_arm64(&words, &r3_arm_syms())
                 .expect("arm64")
@@ -10839,26 +10155,24 @@ mod tests {
 
     #[test]
     fn r4_arm64_mem_copy_spill_escape() {
-        // S27 on AArch64: spill `add x8, sp, #0x10` at `[sp, #0x08]`, then copy 8 bytes from
-        // `[sp, #0x08]` into non-stack `x19` via `memcpy(x19, &spill, 8)`.
         let run = |escape: bool| -> BoundsVerdict {
             let words: [u32; 16] = [
-                0xd101_43ff,                                    // sub sp, sp, #0x50
-                0xf101_003f,                                    // cmp x1, #0x40
-                0x5400_0188,                                    // b.hi early (idx 14)
-                0xaa01_03e2,                                    // mov x2, x1
-                0xaa00_03e1,                                    // mov x1, x0
-                0x9100_43e0,                                    // add x0, sp, #0x10
-                0x9400_03fa,                                    // bl memcpy (0x401000)
-                0x9100_43e8,                                    // add x8, sp, #0x10
-                0xf900_07e8, // str x8, [sp, #0x08] (spill at canon 0x08)
-                if escape { 0x9100_23e1 } else { 0xd503_201f }, // add x1, sp, #0x08
-                if escape { 0xaa13_03e0 } else { 0xd503_201f }, // mov x0, x19 (non-stack dst)
-                if escape { 0xd280_0102 } else { 0xd503_201f }, // mov x2, #8
-                if escape { 0x9400_03f4 } else { 0xd503_201f }, // bl memcpy (0x401000)
-                0x9101_43ff, // add sp, sp, #0x50
-                0xd65f_03c0, // ret
-                0xd65f_03c0, // ret
+                0xd101_43ff,
+                0xf101_003f,
+                0x5400_0188,
+                0xaa01_03e2,
+                0xaa00_03e1,
+                0x9100_43e0,
+                0x9400_03fa,
+                0x9100_43e8,
+                0xf900_07e8,
+                if escape { 0x9100_23e1 } else { 0xd503_201f },
+                if escape { 0xaa13_03e0 } else { 0xd503_201f },
+                if escape { 0xd280_0102 } else { 0xd503_201f },
+                if escape { 0x9400_03f4 } else { 0xd503_201f },
+                0x9101_43ff,
+                0xd65f_03c0,
+                0xd65f_03c0,
             ];
             run_bounds_arm64(&words, &r3_arm_syms())
                 .expect("arm64")
@@ -10868,51 +10182,44 @@ mod tests {
         assert_ne!(run(true), BoundsVerdict::WithinStackSlot);
     }
 
-    // ---------------- Round 5 regression tests (S29, S30, S31) ----------------
-
     #[test]
     fn r5_s29_arm64_preindex_sp_saves_and_fail_closed_neg_off() {
-        // Opus S29 exact probe: prologue pre-indexed save (`stp d9, d8, [sp, #-16]!`,
-        // `str x30, [sp, #-16]!`, `stp q9, q8, [sp, #-32]!`, `stp s9, s8, [sp, #-16]!`,
-        // `str d8, [sp, #-16]!`, `str q8, [sp, #-16]!`), followed by `sub sp, sp, #0x40`,
-        // guarded `memcpy(sp + 0x30, src, n <= 0x10)`, and optional unguarded
-        // `memcpy(sp, x19, 0x100)`.
         let run_single = |push_insn: u32, pop_insn: u32, with_overflow: bool| -> BoundsVerdict {
             let words: [u32; 18] = [
                 push_insn,
-                0xd101_03ff, // sub sp, sp, #0x40
-                0xf100_403f, // cmp x1, #0x10
-                0x5400_0188, // b.hi early (idx 15)
-                0xaa01_03e2, // mov x2, x1
-                0xaa00_03e1, // mov x1, x0
-                0x9100_c3e0, // add x0, sp, #0x30
-                0x9400_03f9, // bl memcpy (0x401000)
+                0xd101_03ff,
+                0xf100_403f,
+                0x5400_0188,
+                0xaa01_03e2,
+                0xaa00_03e1,
+                0x9100_c3e0,
+                0x9400_03f9,
                 if with_overflow {
                     0x9100_03e0
                 } else {
                     0xd503_201f
-                }, // mov x0, sp
+                },
                 if with_overflow {
                     0xaa13_03e1
                 } else {
                     0xd503_201f
-                }, // mov x1, x19
+                },
                 if with_overflow {
                     0xd280_2002
                 } else {
                     0xd503_201f
-                }, // mov x2, #0x100
+                },
                 if with_overflow {
                     0x9400_03f5
                 } else {
                     0xd503_201f
-                }, // bl memcpy (0x401000)
-                0x9101_03ff, // add sp, sp, #0x40
+                },
+                0x9101_03ff,
                 pop_insn,
-                0xd65f_03c0, // ret
-                0x9101_03ff, // early: add sp, sp, #0x40
+                0xd65f_03c0,
+                0x9101_03ff,
                 pop_insn,
-                0xd65f_03c0, // ret
+                0xd65f_03c0,
             ];
             run_bounds_arm64(&words, &r3_arm_syms())
                 .expect("arm64")
@@ -10920,12 +10227,12 @@ mod tests {
         };
 
         let cases = [
-            (0x6dbf_23e9u32, 0x6cc1_23e9u32), // stp/ldp d9, d8, [sp, #-16]! / #16
-            (0xf81f_0ffeu32, 0xf841_07feu32), // str/ldr x30, [sp, #-16]! / #16
-            (0xadbf_23e9u32, 0xacc1_23e9u32), // stp/ldp q9, q8, [sp, #-32]! / #32
-            (0x2dbe_23e9u32, 0x2cc2_23e9u32), // stp/ldp s9, s8, [sp, #-16]! / #16
-            (0xfc1f_0fe8u32, 0xfc41_07e8u32), // str/ldr d8, [sp, #-16]! / #16
-            (0x3c9f_0fe8u32, 0x3cc1_07e8u32), // str/ldr q8, [sp, #-16]! / #16
+            (0x6dbf_23e9u32, 0x6cc1_23e9u32),
+            (0xf81f_0ffeu32, 0xf841_07feu32),
+            (0xadbf_23e9u32, 0xacc1_23e9u32),
+            (0x2dbe_23e9u32, 0x2cc2_23e9u32),
+            (0xfc1f_0fe8u32, 0xfc41_07e8u32),
+            (0x3c9f_0fe8u32, 0x3cc1_07e8u32),
         ];
         for (push_insn, pop_insn) in cases {
             assert_eq!(
@@ -10940,46 +10247,45 @@ mod tests {
             );
         }
 
-        // Combined prologue: both `stp d9, d8, [sp, #-16]!` and `str x30, [sp, #-16]!` before `sub sp, sp, #0x40`.
         let run_combined = |with_overflow: bool| -> BoundsVerdict {
             let words: [u32; 21] = [
-                0x6dbf_23e9, // stp d9, d8, [sp, #-16]!
-                0xf81f_0ffe, // str x30, [sp, #-16]!
-                0xd101_03ff, // sub sp, sp, #0x40
-                0xf100_403f, // cmp x1, #0x10
-                0x5400_01a8, // b.hi early (idx 17)
-                0xaa01_03e2, // mov x2, x1
-                0xaa00_03e1, // mov x1, x0
-                0x9100_c3e0, // add x0, sp, #0x30
-                0x9400_03f8, // bl memcpy (0x401000)
+                0x6dbf_23e9,
+                0xf81f_0ffe,
+                0xd101_03ff,
+                0xf100_403f,
+                0x5400_01a8,
+                0xaa01_03e2,
+                0xaa00_03e1,
+                0x9100_c3e0,
+                0x9400_03f8,
                 if with_overflow {
                     0x9100_03e0
                 } else {
                     0xd503_201f
-                }, // mov x0, sp
+                },
                 if with_overflow {
                     0xaa13_03e1
                 } else {
                     0xd503_201f
-                }, // mov x1, x19
+                },
                 if with_overflow {
                     0xd280_2002
                 } else {
                     0xd503_201f
-                }, // mov x2, #0x100
+                },
                 if with_overflow {
                     0x9400_03f4
                 } else {
                     0xd503_201f
-                }, // bl memcpy (0x401000)
-                0x9101_03ff, // add sp, sp, #0x40
-                0xf841_07fe, // ldr x30, [sp], #16
-                0x6cc1_23e9, // ldp d9, d8, [sp], #16
-                0xd65f_03c0, // ret
-                0x9101_03ff, // early: add sp, sp, #0x40
-                0xf841_07fe, // ldr x30, [sp], #16
-                0x6cc1_23e9, // ldp d9, d8, [sp], #16
-                0xd65f_03c0, // ret
+                },
+                0x9101_03ff,
+                0xf841_07fe,
+                0x6cc1_23e9,
+                0xd65f_03c0,
+                0x9101_03ff,
+                0xf841_07fe,
+                0x6cc1_23e9,
+                0xd65f_03c0,
             ];
             run_bounds_arm64(&words, &r3_arm_syms())
                 .expect("arm64")
@@ -10988,8 +10294,6 @@ mod tests {
         assert_eq!(run_combined(false), BoundsVerdict::WithinStackSlot);
         assert_eq!(run_combined(true), BoundsVerdict::ExceedsStackSlot);
 
-        // S29(b) direct fail-closed check: any negative `sp_canon` or negative `Known(off)` must
-        // resolve to `Arm64StackOff::UnknownSp`, blocking `WithinStackSlot`.
         let frame = FrameInfo {
             frame_bytes: 0x40,
             entry_sp_canon: 0x40,
@@ -10998,7 +10302,7 @@ mod tests {
             ..FrameInfo::default()
         };
         let mut st = ValMap {
-            rsp_delta: Some(-0x50), // sp_canon = -0x10 < 0
+            rsp_delta: Some(-0x50),
             ..ValMap::default()
         };
         assert_eq!(
@@ -11009,7 +10313,7 @@ mod tests {
             frame.arm64_sp_canon_off_state(31, 0x30, &st),
             Arm64StackOff::UnknownSp
         );
-        st.rsp_delta = Some(-0x40); // sp_canon = 0
+        st.rsp_delta = Some(-0x40);
         assert_eq!(
             frame.arm64_sp_canon_off_state(31, -0x10, &st),
             Arm64StackOff::UnknownSp
@@ -11019,26 +10323,24 @@ mod tests {
             Arm64StackOff::UnknownSp
         );
 
-        // End-to-end mid-function post-guard `sub sp, sp, #0x1000` (lsl #12, so not a prologue
-        // boundary) shifting SP negative (`sp_canon -> -0x1000 < 0`):
         let mid_sub_words: [u32; 17] = [
-            0xd101_03ff, // sub sp, sp, #0x40
-            0xf100_403f, // cmp x1, #0x10
-            0x5400_01a8, // b.hi early (idx 15)
-            0xaa01_03e2, // mov x2, x1
-            0xaa00_03e1, // mov x1, x0
-            0x9100_c3e0, // add x0, sp, #0x30
-            0x9400_03fa, // bl memcpy
-            0xd140_07ff, // sub sp, sp, #1, lsl #12 (sp_canon -> -0x1000 < 0)
-            0x9100_03e0, // mov x0, sp (must fail closed as StackPtrUnknown)
-            0xaa13_03e1, // mov x1, x19
-            0xd280_2002, // mov x2, #0x100
-            0x9400_03f5, // bl memcpy
-            0x9140_07ff, // add sp, sp, #1, lsl #12
-            0x9101_03ff, // add sp, sp, #0x40
-            0xd65f_03c0, // ret
-            0x9101_03ff, // early: add sp, sp, #0x40
-            0xd65f_03c0, // ret
+            0xd101_03ff,
+            0xf100_403f,
+            0x5400_01a8,
+            0xaa01_03e2,
+            0xaa00_03e1,
+            0x9100_c3e0,
+            0x9400_03fa,
+            0xd140_07ff,
+            0x9100_03e0,
+            0xaa13_03e1,
+            0xd280_2002,
+            0x9400_03f5,
+            0x9140_07ff,
+            0x9101_03ff,
+            0xd65f_03c0,
+            0x9101_03ff,
+            0xd65f_03c0,
         ];
         assert_ne!(
             run_bounds_arm64(&mid_sub_words, &r3_arm_syms())
@@ -11050,79 +10352,56 @@ mod tests {
 
     #[test]
     fn r5_s30_arm64_addg_subg_and_sp_fallback() {
-        // S30: With `stack_ptr_mask == 0` (after clearing `x0` post-memcpy), `addg`/`subg`
-        // reading SP (or a tracked stack pointer) must taint `x0` as `StackPtrUnknown`, and
-        // unmodeled instructions reading `RegisterOrSP(_, 31)` must still enter the fallback.
         let run = |w_clear: u32, w_probe: u32| -> BoundsVerdict {
             let words: [u32; 16] = [
-                0xd101_03ff, // sub sp, sp, #0x40
-                0xf101_003f, // cmp x1, #0x40
-                0x5400_0188, // b.hi early (idx 14)
-                0xaa01_03e2, // mov x2, x1
-                0xaa00_03e1, // mov x1, x0
-                0x9100_03e0, // mov x0, sp
-                0x9400_03fa, // bl memcpy (0x401000)
-                w_clear,     // clear x0 (or load stack ptr into x8)
-                w_probe,     // probe instruction deriving x0 from SP or x8
-                0xaa13_03e1, // mov x1, x19
-                0xd280_2002, // mov x2, #0x100
-                0x9400_03f5, // bl memcpy (0x401000)
-                0x9101_03ff, // add sp, sp, #0x40
-                0xd65f_03c0, // ret
-                0x9101_03ff, // early: add sp, sp, #0x40
-                0xd65f_03c0, // ret
+                0xd101_03ff,
+                0xf101_003f,
+                0x5400_0188,
+                0xaa01_03e2,
+                0xaa00_03e1,
+                0x9100_03e0,
+                0x9400_03fa,
+                w_clear,
+                w_probe,
+                0xaa13_03e1,
+                0xd280_2002,
+                0x9400_03f5,
+                0x9101_03ff,
+                0xd65f_03c0,
+                0x9101_03ff,
+                0xd65f_03c0,
             ];
             run_bounds_arm64(&words, &r3_arm_syms())
                 .expect("arm64")
                 .verdict
         };
-        let clear_x0 = 0xaa1f_03e0u32; // mov x0, xzr (stack_ptr_mask == 0!)
-        // `addg x0, sp, #0, #1` with `stack_ptr_mask == 0`
+        let clear_x0 = 0xaa1f_03e0u32;
         assert_ne!(run(clear_x0, 0x9180_07e0), BoundsVerdict::WithinStackSlot);
-        // `subg x0, sp, #0, #1` with `stack_ptr_mask == 0`
         assert_ne!(run(clear_x0, 0xd180_07e0), BoundsVerdict::WithinStackSlot);
-        // `addg x0, x8, #0, #1` where `x8 = sp` (`mov x8, sp`)
         assert_ne!(
             run(0x9100_03e8, 0x9180_0500),
             BoundsVerdict::WithinStackSlot
         );
-        // Clean control: `mov x0, x19` (non-stack dst for second memcpy) stays `WithinStackSlot`.
         assert_eq!(run(clear_x0, 0xaa13_03e0), BoundsVerdict::WithinStackSlot);
     }
 
     #[test]
     fn r5_s31_x86_lone_string_movsd() {
-        // S31: Lone `0xA5` string `movsd` (without `rep`) must be recognized as a 4-byte copy
-        // (escaping spilled stack pointers / detecting stack overflows), whereas SSE scalar
-        // `movsd xmm0, xmm1` (`F2 0F 10 C1`) must not be treated as a string copy.
         let run = |variant: u8| -> BoundsVerdict {
             let (mut c, ja) = r2_prologue_guarded_memcpy(0x50);
-            c.extend_from_slice(&[0x48, 0x8d, 0x45, 0xc0]); // lea rax, [rbp-0x40]
-            c.extend_from_slice(&[0x48, 0x89, 0x45, 0xb8]); // mov [rbp-0x48], rax (spill)
+            c.extend_from_slice(&[0x48, 0x8d, 0x45, 0xc0]);
+            c.extend_from_slice(&[0x48, 0x89, 0x45, 0xb8]);
             match variant {
                 0 => {
-                    // Control: SSE scalar `movsd xmm0, xmm1` with `rsi = &spill`, `rdi = r12`.
                     c.extend_from_slice(&[
-                        0x48, 0x8d, 0x75, 0xb8, // lea rsi, [rbp-0x48]
-                        0x4c, 0x89, 0xe7, // mov rdi, r12
-                        0xf2, 0x0f, 0x10, 0xc1, // movsd xmm0, xmm1
+                        0x48, 0x8d, 0x75, 0xb8, 0x4c, 0x89, 0xe7, 0xf2, 0x0f, 0x10, 0xc1,
                     ]);
                 }
                 1 => {
-                    // Lone string `movsd` (`0xA5`) copying 4 bytes from spilled stack ptr to `r12`.
-                    c.extend_from_slice(&[
-                        0x48, 0x8d, 0x75, 0xb8, // lea rsi, [rbp-0x48]
-                        0x4c, 0x89, 0xe7, // mov rdi, r12
-                        0xa5, // movsd
-                    ]);
+                    c.extend_from_slice(&[0x48, 0x8d, 0x75, 0xb8, 0x4c, 0x89, 0xe7, 0xa5]);
                 }
                 _ => {
-                    // Lone string `movsd` (`0xA5`) writing 4 bytes across `rbp` boundary `[rbp-2..rbp+2]`.
-                    c.extend_from_slice(&[
-                        0x48, 0x8d, 0x7d, 0xfe, // lea rdi, [rbp-2]
-                        0x4c, 0x89, 0xe6, // mov rsi, r12
-                        0xa5, // movsd
-                    ]);
+                    c.extend_from_slice(&[0x48, 0x8d, 0x7d, 0xfe, 0x4c, 0x89, 0xe6, 0xa5]);
                 }
             }
             r3_x86(c, ja)

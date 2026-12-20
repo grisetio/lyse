@@ -1,10 +1,3 @@
-//! In-process mock `lldb-dap` adapter for tests (feature `mock-adapter`).
-//!
-//! It speaks the same DAP framing as `lldb-dap`, follows the modern launch order
-//! (`initialized` after `launch`, the `launch` response after `configurationDone`),
-//! and plants a canary string in every adapter-controlled text field so tests can
-//! prove none of it reaches a closed output.
-
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -12,27 +5,18 @@ use std::thread::{self, JoinHandle};
 
 use crate::dap::{FrameDecoder, Json, base64_encode, encode_frame, parse_json, parse_u64_text};
 
-/// Canary planted in every adapter-controlled string.
 pub const MOCK_CANARY: &str = "LYSE-CANARY-7d1e0b2f";
 
-/// Scripted adapter behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MockBehavior {
-    /// Hit every instruction breakpoint once in ascending order, then exit.
     Normal,
-    /// Hit the lowest breakpoint again on every `continue`; never exit.
     NeverExit,
-    /// Never send `initialized` after `launch`.
     HangAfterLaunch,
-    /// Send a frame with an invalid header after `launch`.
     MalformedHeader,
-    /// Send a frame whose body is invalid JSON after `launch`.
     MalformedJson,
-    /// Answer `launch` with `success: false` and a hostile message.
     FailLaunch,
 }
 
-/// Mock configuration.
 #[derive(Debug, Clone)]
 pub struct MockAdapterConfig {
     pub program: String,
@@ -58,7 +42,6 @@ impl MockAdapterConfig {
     }
 }
 
-/// What the mock observed.
 #[derive(Debug, Clone, Default)]
 pub struct MockReport {
     pub commands: Vec<String>,
@@ -70,14 +53,12 @@ pub struct MockReport {
     pub disconnected: bool,
 }
 
-/// Spawn a mock adapter on one end of a socket pair and return the client end.
 pub fn spawn_mock_adapter(cfg: MockAdapterConfig) -> (UnixStream, JoinHandle<MockReport>) {
     let (client, server) = UnixStream::pair().expect("socketpair");
     let h = thread::spawn(move || Mock::new(cfg, server).run());
     (client, h)
 }
 
-/// Spawn a mock adapter that serves the first connection accepted on `listener`.
 pub fn spawn_mock_adapter_on_listener(
     listener: UnixListener,
     cfg: MockAdapterConfig,
@@ -229,7 +210,6 @@ impl Mock {
         }
     }
 
-    /// Returns `true` when the session ends.
     fn handle(&mut self, seq: i64, cmd: &str, args: &Json) -> bool {
         let hang = self.cfg.behavior == MockBehavior::HangAfterLaunch
             && self.report.launch_program.is_some();

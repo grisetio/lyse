@@ -1,6 +1,3 @@
-//! Closed wire protocol tests for `w-binja`: in-process service over framed
-//! byte streams, and the built binary without the `binja-sdk` feature.
-
 mod common;
 
 use std::io::Cursor;
@@ -98,7 +95,6 @@ fn decompile_and_analyze_round_trip() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    // Cached second answer is identical.
     assert_eq!(rs[0], rs[2]);
 }
 
@@ -176,7 +172,6 @@ fn open_failure_is_sticky_and_typed() {
 fn malformed_frame_keeps_stream_in_sync() {
     let mut svc = service(HostileBackend::new());
     let mut input = Vec::new();
-    // A well-framed payload with an unknown message tag.
     input.extend(&3u32.to_le_bytes());
     input.extend(&[0xff, 0xff, 0xff]);
     input.extend(frames(&[decompile(ENTRY)]));
@@ -212,8 +207,6 @@ fn oversized_prefix_stops_the_stream() {
     );
 }
 
-/// The default build has no live engine: the binary must still speak the
-/// closed protocol and say nothing on stderr.
 #[cfg(not(feature = "binja-sdk"))]
 #[test]
 fn binary_without_sdk_reports_tier_unavailable() {

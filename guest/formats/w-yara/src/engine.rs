@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Bounded YARA rule compiler and scanner with strict timeouts, match-count
-//! caps, and canonical `str@fo:0x<off>#<hash12>` handle-only match output.
-
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -15,7 +12,6 @@ use crate::parser::{
     parse_ruleset,
 };
 
-/// Strict safety caps for YARA compilation and scanning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct YaraLimits {
     pub max_rules: usize,
@@ -43,7 +39,6 @@ impl Default for YaraLimits {
     }
 }
 
-/// One redacted YARA match hit: zero raw target bytes!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StringMatchFact {
     pub pattern_index: u16,
@@ -52,7 +47,6 @@ pub struct StringMatchFact {
     pub match_handle: Handle,
 }
 
-/// Redacted rule hit containing only rule index, rule-name handle, and handle-only matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleMatchFact {
     pub rule_index: u32,
@@ -60,7 +54,6 @@ pub struct RuleMatchFact {
     pub matches: Vec<StringMatchFact>,
 }
 
-/// Closed scan report from `w-yara`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct YaraScanReport {
     pub rules_evaluated: u32,
@@ -83,13 +76,11 @@ struct CompiledRule {
     condition: CondExpr,
 }
 
-/// Compiled YARA ruleset ready for bounded scanning.
 pub struct CompiledRuleSet {
     rules: Vec<CompiledRule>,
 }
 
 impl CompiledRuleSet {
-    /// Compile YARA rule text under `limits`.
     pub fn compile(source: &str, limits: &YaraLimits) -> Result<Self, TypedError> {
         let parsed = parse_ruleset(source, limits.max_rules, limits.max_strings_per_rule)?;
         let mut rules = Vec::with_capacity(parsed.len());
@@ -103,8 +94,6 @@ impl CompiledRuleSet {
         self.rules.len()
     }
 
-    /// Scan `target` bytes under `limits`, redacting every matched span strictly
-    /// into a `str@fo:0x<off>#<hash12>` [`Handle`].
     pub fn scan(&self, target: &[u8], limits: &YaraLimits) -> Result<YaraScanReport, TypedError> {
         if target.len() > limits.max_input_bytes {
             return Err(TypedError::new(ErrorCode::SizeLimitExceeded, 820));
@@ -250,7 +239,6 @@ fn compile_text_variants(
         if hi < lo {
             return Err(TypedError::new(ErrorCode::ValidationFailed, 823));
         }
-        // Combine XOR variants into a single bounded alternation regex so scanning stays fast.
         let mut alt = String::from("(?s-u)(?:");
         let mut first = true;
         for key in lo..=hi {
@@ -354,9 +342,7 @@ impl<'a> EvalCtx<'a> {
             CondExpr::PatternMatch(id) => {
                 u64::from(self.hits.get(id.as_str()).is_some_and(|v| !v.is_empty()))
             }
-            CondExpr::PatternCount(id) => {
-                self.hits.get(id.as_str()).map_or(0, |v| v.len() as u64)
-            }
+            CondExpr::PatternCount(id) => self.hits.get(id.as_str()).map_or(0, |v| v.len() as u64),
             CondExpr::PatternOffset(id) => self
                 .hits
                 .get(id.as_str())
@@ -373,12 +359,8 @@ impl<'a> EvalCtx<'a> {
             CondExpr::Bool(b) => *b,
             CondExpr::Int(n) => *n != 0,
             CondExpr::Filesize => self.filesize != 0,
-            CondExpr::PatternMatch(id) => {
-                self.hits.get(id.as_str()).is_some_and(|v| !v.is_empty())
-            }
-            CondExpr::PatternCount(id) => {
-                self.hits.get(id.as_str()).is_some_and(|v| !v.is_empty())
-            }
+            CondExpr::PatternMatch(id) => self.hits.get(id.as_str()).is_some_and(|v| !v.is_empty()),
+            CondExpr::PatternCount(id) => self.hits.get(id.as_str()).is_some_and(|v| !v.is_empty()),
             CondExpr::PatternOffset(id) => {
                 self.hits.get(id.as_str()).is_some_and(|v| !v.is_empty())
             }

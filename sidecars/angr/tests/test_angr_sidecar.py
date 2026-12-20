@@ -14,12 +14,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-# Ensure `sidecars/angr` is importable regardless of working directory.
 _SIDECARS_DIR = Path(__file__).resolve().parents[2]
 if str(_SIDECARS_DIR) not in sys.path:
     sys.path.insert(0, str(_SIDECARS_DIR))
 
-from angr.schema import (  # noqa: E402
+from angr.schema import (
     MAX_FRAME_BYTES,
     MAX_TIER,
     AngrRequest,
@@ -30,7 +29,7 @@ from angr.schema import (  # noqa: E402
     normalize_arch,
     validate_response,
 )
-from angr.worker import AngrWorker  # noqa: E402
+from angr.worker import AngrWorker
 
 
 def _assert_no_canary(blob: bytes, canary: str) -> None:
@@ -57,7 +56,6 @@ class AngrSidecarTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_canonical_handles_match_lyse_proto(self) -> None:
-        # Matches lyse-proto/src/handle.rs test: SHA-256("abc")[:6] == ba7816bf8f01
         self.assertEqual(make_va_handle("str", 0x1000, b"abc"), "str@0x1000#ba7816bf8f01")
         self.assertEqual(make_va_handle("sym", 0, b"abc"), "sym@0x0#ba7816bf8f01")
         self.assertEqual(make_fo_handle("str", 0x9A40, b"abc"), "str@fo:0x9a40#ba7816bf8f01")
@@ -78,31 +76,26 @@ class AngrSidecarTest(unittest.TestCase):
         req = AngrRequest.from_dict(base)
         self.assertEqual(req.op, "symbolic_find")
 
-        # Unknown key rejected
         bad_key = dict(base, extra_field="nope")
         with self.assertRaises(SchemaError) as ctx:
             AngrRequest.from_dict(bad_key)
         self.assertEqual(ctx.exception.code, "E_INVALID_REQUEST")
 
-        # Bool masquerading as int rejected
         bad_bool = dict(base, timeout_s=True)
         with self.assertRaises(SchemaError) as ctx:
             AngrRequest.from_dict(bad_bool)
         self.assertEqual(ctx.exception.code, "E_INVALID_REQUEST")
 
-        # Missing target_vas for symbolic_find rejected
         bad_empty = dict(base, target_vas=[])
         with self.assertRaises(SchemaError) as ctx:
             AngrRequest.from_dict(bad_empty)
         self.assertEqual(ctx.exception.code, "E_INVALID_REQUEST")
 
-        # Nonexistent file -> E_NOT_FOUND
         bad_path = dict(base, sample_path=os.path.join(self._tmp.name, "missing.bin"))
         with self.assertRaises(SchemaError) as ctx:
             AngrRequest.from_dict(bad_path)
         self.assertEqual(ctx.exception.code, "E_NOT_FOUND")
 
-        # Too many avoid_vas -> E_SIZE_LIMIT_EXCEEDED
         too_many = dict(base, avoid_vas=list(range(300)))
         with self.assertRaises(SchemaError) as ctx:
             AngrRequest.from_dict(too_many)
@@ -272,7 +265,6 @@ class AngrSidecarTest(unittest.TestCase):
             }
         ).encode("utf-8")
 
-        # Length-prefixed framing
         in_buf = io.BytesIO(struct.pack("<I", len(req_bytes)) + req_bytes)
         out_buf = io.BytesIO()
         rc = worker.serve_length_framed(in_buf, out_buf)
@@ -283,7 +275,6 @@ class AngrSidecarTest(unittest.TestCase):
         self.assertTrue(resp["ok"])
         self.assertEqual(resp["arch"], "x86_64")
 
-        # Oversized length-prefixed frame rejected cleanly
         in_big = io.BytesIO(struct.pack("<I", MAX_FRAME_BYTES + 1))
         out_big = io.BytesIO()
         rc_big = worker.serve_length_framed(in_big, out_big)
@@ -293,7 +284,6 @@ class AngrSidecarTest(unittest.TestCase):
         err_resp = json.loads(out_big.read(err_len).decode("utf-8"))
         self.assertEqual(err_resp["error"]["code"], "E_SIZE_LIMIT_EXCEEDED")
 
-        # JSONL framing
         in_jl = io.BytesIO(req_bytes + b"\n")
         out_jl = io.BytesIO()
         rc_jl = worker.serve_jsonl(in_jl, out_jl)

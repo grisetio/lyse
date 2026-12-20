@@ -1,20 +1,3 @@
-//! Kernel-side programs for the lyse Zone 3 trace collector.
-//!
-//! Every program writes one fixed-size [`RawEvent`] (layout shared with user
-//! space through `../../src/layout.rs`) into the `EVENTS` ring buffer. The
-//! programs only copy bytes; all redaction happens in user space, which turns
-//! payloads and task names into hashes and handles.
-//!
-//! Maps:
-//! - `CONFIG` (`Array<u64>`): slot 0 is the target TGID (0 = any).
-//! - `PROBES` (`HashMap<u32, u64>`): capture rule per probe id, packed by
-//!   `layout::pack_capture`.
-//! - `EVENTS` (`RingBuf`): records for user space.
-//!
-//! Program names are part of the contract with `src/probe.rs`:
-//! `lyse_uprobe`, `lyse_uretprobe`, `lyse_kp_<n>`, `lyse_krp_<n>`,
-//! `lyse_sys_enter`, `lyse_sys_exit`.
-
 #![no_std]
 #![no_main]
 
@@ -42,7 +25,6 @@ static CONFIG: Array<u64> = Array::with_max_entries(CONFIG_SLOTS, 0);
 #[map]
 static PROBES: HashMap<u32, u64> = HashMap::with_max_entries(64, 0);
 
-/// Kernel probe ids, mirrored from `KernelProbe::probe_id` in `src/probe.rs`.
 const KPROBE_ID_BASE: u32 = 0x1_0000;
 
 #[inline(always)]
@@ -52,15 +34,12 @@ fn target_tgid() -> u32 {
 
 #[inline(always)]
 fn rule(probe_id: u32) -> u64 {
-    // SAFETY: plain `u64` read; user space writes the map before attaching.
     unsafe { PROBES.get(&probe_id) }.copied().unwrap_or(0)
 }
 
-/// Instruction pointer of the probed context.
 #[inline(always)]
 fn ip_of<C: EbpfContext>(ctx: &C) -> u64 {
     let regs = ctx.as_ptr() as *const aya_ebpf::bindings::pt_regs;
-    // SAFETY: probe contexts point at a `pt_regs`; read through the kernel.
     #[cfg(bpf_target_arch = "x86_64")]
     let ip = unsafe { aya_ebpf::helpers::bpf_probe_read(&raw const (*regs).rip) };
     #[cfg(bpf_target_arch = "aarch64")]
@@ -91,7 +70,6 @@ struct Record {
     ip: u64,
     args: [u64; ARG_COUNT],
     ret: u64,
-    /// `(user pointer, packed capture rule)`.
     capture: Option<(u64, u64)>,
 }
 
@@ -107,8 +85,6 @@ fn emit(r: Record) {
         return;
     };
     let ev = entry.as_mut_ptr();
-    // SAFETY: `ev` points at a reserved, exclusively owned ring-buffer slot of
-    // `size_of::<RawEvent>()` bytes. Every field is written before submit.
     unsafe {
         let mut flags = 0u16;
         (*ev).version = LAYOUT_VERSION;
@@ -116,8 +92,6 @@ fn emit(r: Record) {
         (*ev)._reserved = 0;
         (*ev).probe_id = r.probe_id;
         (*ev).nr = r.nr;
-        // The BPF target has no 64-bit atomic add in `core`; user space
-        // numbers records in ring order instead.
         (*ev).seq = 0;
         (*ev).ts_ns = bpf_ktime_get_ns();
         (*ev).pid = tgid;
@@ -189,7 +163,6 @@ fn capture_for(probe_id: u32, args: &[u64; ARG_COUNT]) -> Option<(u64, u64)> {
 
 #[uprobe]
 pub fn lyse_uprobe(ctx: ProbeContext) -> u32 {
-    // SAFETY: the context pointer comes from the kernel.
     let id = unsafe { bpf_get_attach_cookie(ctx.as_ptr()) } as u32;
     let args = args_of(&ctx);
     emit(Record {
@@ -206,7 +179,6 @@ pub fn lyse_uprobe(ctx: ProbeContext) -> u32 {
 
 #[uretprobe]
 pub fn lyse_uretprobe(ctx: RetProbeContext) -> u32 {
-    // SAFETY: the context pointer comes from the kernel.
     let id = unsafe { bpf_get_attach_cookie(ctx.as_ptr()) } as u32;
     emit(Record {
         kind: KIND_URETPROBE,
@@ -264,11 +236,8 @@ kernel_probe!(lyse_kp_7, lyse_krp_7, 7);
 kernel_probe!(lyse_kp_8, lyse_krp_8, 8);
 kernel_probe!(lyse_kp_9, lyse_krp_9, 9);
 
-/// `raw_syscalls:sys_enter`: `long id` at offset 8, `unsigned long args[6]`
-/// at offset 16.
 #[tracepoint]
 pub fn lyse_sys_enter(ctx: TracePointContext) -> u32 {
-    // SAFETY: offsets follow the tracepoint's format file.
     let nr = unsafe { ctx.read_at::<i64>(8) }.unwrap_or(-1);
     if nr < 0 {
         return 0;
@@ -291,10 +260,8 @@ pub fn lyse_sys_enter(ctx: TracePointContext) -> u32 {
     0
 }
 
-/// `raw_syscalls:sys_exit`: `long id` at offset 8, `long ret` at offset 16.
 #[tracepoint]
 pub fn lyse_sys_exit(ctx: TracePointContext) -> u32 {
-    // SAFETY: offsets follow the tracepoint's format file.
     let nr = unsafe { ctx.read_at::<i64>(8) }.unwrap_or(-1);
     if nr < 0 {
         return 0;

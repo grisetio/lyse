@@ -14,16 +14,8 @@ let
   abiVersion = "1";
   isDarwin = stdenv.hostPlatform.isDarwin;
   soExt = if isDarwin then "dylib" else "so";
-  libBinary =
-    if isDarwin then
-      "libkrun.${version}.dylib"
-    else
-      "libkrun.so.${version}";
-  libSoname =
-    if isDarwin then
-      "libkrun.${abiVersion}.dylib"
-    else
-      "libkrun.so.${abiVersion}";
+  libBinary = if isDarwin then "libkrun.${version}.dylib" else "libkrun.so.${version}";
+  libSoname = if isDarwin then "libkrun.${abiVersion}.dylib" else "libkrun.so.${abiVersion}";
   libBase = "libkrun.${soExt}";
   cargoFeatures = lib.concatStringsSep "," (lib.optional withBlk "blk");
 in
@@ -48,8 +40,6 @@ stdenv.mkDerivation (finalAttrs: {
     hash = "sha256-FrHkBeTO1RL/hRT0H6okuGdbGiGNljwUOepBsQvrEug=";
   };
 
-  # INV-LIC-4: Never dlopen or link libkrunfw. External kernels are always
-  # supplied as data files through krun_set_kernel().
   postPatch = ''
     substituteInPlace src/libkrun/src/lib.rs \
       --replace-fail \
@@ -64,9 +54,6 @@ stdenv.mkDerivation (finalAttrs: {
     pkg-config
   ];
 
-  # Build without default features (disables init-blob, which avoids
-  # cross-compiling or downloading a Linux sysroot on macOS) and without
-  # net/gpu/snd/input/efi/tee.
   buildPhase = ''
     runHook preBuild
 

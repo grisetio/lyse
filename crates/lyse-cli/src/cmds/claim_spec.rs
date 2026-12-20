@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `impl` claim helpers for `lyse claim impl`: `--domain` and `--stub` spec parsing, and
-//! inference of a default input domain from the candidate's C signature (§7.1, §7.3).
-//!
-//! Everything here is pure `std` (INV-CLI-1): the C reader only strips comments,
-//! literals, and preprocessor lines, then reads the parameter list of the first
-//! function definition.
-
 use std::collections::BTreeMap;
 
 use lyse_proto::claim::{
@@ -16,14 +9,12 @@ use lyse_proto::token::{lookup_safe_token, safe_token_name};
 
 use crate::error::CliError;
 
-/// Buffer length bounds used for pointer parameters (the verifier's own clamp).
 const PTR_MAX_LEN: i64 = 4096;
 
 fn usage(msg: impl Into<String>) -> CliError {
     CliError::usage(format!("E_INVALID_REQUEST: {}", msg.into()))
 }
 
-/// Full-width inclusive bounds of a parameter type, as the verifier interprets them.
 pub fn full_width(t: DomainParamType) -> (i64, i64) {
     match t {
         DomainParamType::U8 => (0, i64::from(u8::MAX)),
@@ -32,7 +23,6 @@ pub fn full_width(t: DomainParamType) -> (i64, i64) {
         DomainParamType::I16 => (i64::from(i16::MIN), i64::from(i16::MAX)),
         DomainParamType::U32 => (0, i64::from(u32::MAX)),
         DomainParamType::I32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
-        // Bounds are `i64`; the verifier reads `U64` as `0..=i64::MAX`.
         DomainParamType::U64 => (0, i64::MAX),
         DomainParamType::I64 => (i64::MIN, i64::MAX),
         DomainParamType::PtrConstBuf | DomainParamType::PtrMutBuf => (0, PTR_MAX_LEN),
@@ -71,7 +61,6 @@ fn parse_type_name(s: &str) -> Option<DomainParamType> {
     })
 }
 
-/// Parse a signed integer in decimal or `0x` hex (optionally negative).
 fn parse_i64(s: &str) -> Option<i64> {
     let (neg, body) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -85,20 +74,11 @@ fn parse_i64(s: &str) -> Option<i64> {
     i64::try_from(if neg { -mag } else { mag }).ok()
 }
 
-/// Parse `--domain`: comma-separated `type[:bounds][:null]` entries, or `void` for none.
-///
-/// Types: `u8 i8 u16 i16 u32 i32 u64 i64 ptr_const ptr_mut`. Bounds are inclusive:
-/// `lo..hi` or `lo..=hi`, `lo..` (up to the type's maximum), or one value `N` for exactly
-/// `N`. For pointers they bound the buffer length, so `ptr_const:16` is a fixed 16-byte
-/// block. Example: `u32:0..100,ptr_const:16,ptr_mut:16..:null`.
 #[cfg(test)]
 pub fn parse_domain_spec(spec: &str) -> Result<Vec<InputParamDomain>, CliError> {
     parse_domain_spec_with_source(spec, None)
 }
 
-/// [`parse_domain_spec`], where a pointer entry without bounds takes the buffer length
-/// [`infer_buf_lens`] reads from the candidate `source` (when given) instead of
-/// `0..=4096`, so a fixed-block routine is never fed a buffer shorter than it reads.
 pub fn parse_domain_spec_with_source(
     spec: &str,
     source: Option<&str>,
@@ -162,11 +142,6 @@ pub fn parse_domain_spec_with_source(
     Ok(out)
 }
 
-/// Parse one `--stub target:arity:behavior[:name]` entry.
-///
-/// `target` is a `0x` VA or an allowlisted safe-token import name. `behavior` is
-/// `const(N)`/`const=N`, `arg(N)`/`arg=N`, `hash`, or `trap`. `name` is the C symbol the
-/// candidate calls; it defaults to the safe token, or `sub_<va>` for a VA target.
 pub fn parse_stub_spec(spec: &str) -> Result<StubEntry, CliError> {
     let fields: Vec<&str> = spec.trim().split(':').collect();
     if !(3..=4).contains(&fields.len()) {
@@ -235,16 +210,6 @@ fn parse_stub_behavior(s: &str) -> Result<StubBehavior, CliError> {
     )))
 }
 
-// ---------------------------------------------------------------------------
-// C signature -> default input domain
-// ---------------------------------------------------------------------------
-
-/// Infer the input domain from the first C function definition in `source`.
-///
-/// Each parameter gets its type's full-width bounds; pointers become
-/// `PtrConstBuf`/`PtrMutBuf` buffers of up to 4096 bytes. `(void)` and `()` give an
-/// empty domain. Struct/union values, floats, function pointers, and variadic
-/// functions cannot be inferred and need an explicit `--domain`.
 pub fn infer_domain_from_c(source: &str) -> Result<Vec<InputParamDomain>, CliError> {
     let cleaned = strip_c(source);
     let tokens = tokenize_c(&cleaned);
@@ -278,13 +243,8 @@ pub fn infer_domain_from_c(source: &str) -> Result<Vec<InputParamDomain>, CliErr
     Ok(out)
 }
 
-/// Resolved parameter domain type and its inclusive bounds.
 type ResolvedParam = (DomainParamType, (i64, i64));
 
-/// Collect simple top-level `typedef <type> <alias>;` declarations so signatures written
-/// with local aliases (`typedef unsigned long long u64; u64 f(u64 a)`) infer domains.
-/// If the same alias is declared twice with different resolutions (for example across
-/// `#if`/`#else` branches), it is poisoned and omitted so inference fails closed.
 fn collect_typedefs(tokens: &[String]) -> BTreeMap<&str, ResolvedParam> {
     let mut raw: BTreeMap<&str, Option<ResolvedParam>> = BTreeMap::new();
     let mut i = 0usize;
@@ -352,7 +312,6 @@ fn collect_typedefs(tokens: &[String]) -> BTreeMap<&str, ResolvedParam> {
         .collect()
 }
 
-/// Remove comments, preprocessor lines, and the contents of string/char literals.
 fn strip_c(src: &str) -> String {
     let b = src.as_bytes();
     let mut out = String::with_capacity(b.len());
@@ -361,7 +320,6 @@ fn strip_c(src: &str) -> String {
     while i < b.len() {
         let c = b[i];
         if line_start && c == b'#' {
-            // Skip the directive, honoring backslash line continuations.
             while i < b.len() && b[i] != b'\n' {
                 if b[i] == b'\\' && i + 1 < b.len() && b[i + 1] == b'\n' {
                     i += 1;
@@ -439,7 +397,6 @@ fn is_ident(t: &str) -> bool {
         .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
 }
 
-/// Words that can precede `(` at file scope without naming a function.
 const NOT_A_FN_NAME: &[&str] = &[
     "__attribute__",
     "__declspec",
@@ -452,9 +409,6 @@ const NOT_A_FN_NAME: &[&str] = &[
     "__typeof__",
 ];
 
-/// Parameter and body tokens of the first global (non-`static`) `name ( params ) { body }`
-/// at brace depth 0, matching `w-verify`'s symbol selection; falls back to the first
-/// `static` definition if no non-`static` definition exists.
 fn first_definition(tokens: &[String]) -> Option<(&[String], &[String])> {
     let mut depth = 0usize;
     let mut i = 0usize;
@@ -471,7 +425,6 @@ fn first_definition(tokens: &[String]) -> Option<(&[String], &[String])> {
             {
                 let close = matching_paren(tokens, i)?;
                 let mut j = close + 1;
-                // Skip trailing `__attribute__((...))` and similar annotations.
                 while j < tokens.len() && is_ident(&tokens[j]) {
                     if tokens.get(j + 1).map(String::as_str) == Some("(") {
                         j = matching_paren(tokens, j + 1)? + 1;
@@ -482,7 +435,6 @@ fn first_definition(tokens: &[String]) -> Option<(&[String], &[String])> {
                 if tokens.get(j).map(String::as_str) == Some("{") {
                     let params = &tokens[i + 1..close];
                     let body = &tokens[j + 1..matching_brace(tokens, j).unwrap_or(tokens.len())];
-                    // Scan backwards to the start of this top-level declaration for `static`.
                     let mut k = i - 1;
                     let mut is_static = false;
                     while k > 0 {
@@ -529,7 +481,6 @@ fn matching_paren(tokens: &[String], open: usize) -> Option<usize> {
     None
 }
 
-/// Index of the `}` closing the `{` at `open`.
 fn matching_brace(tokens: &[String], open: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (k, t) in tokens.iter().enumerate().skip(open) {
@@ -547,21 +498,13 @@ fn matching_brace(tokens: &[String], open: usize) -> Option<usize> {
     None
 }
 
-// ---------------------------------------------------------------------------
-// Buffer lengths of pointer parameters
-// ---------------------------------------------------------------------------
-
-/// Byte length of a pointer parameter's buffer read from the candidate source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufLen {
-    /// A sized array declarator (`uint8_t in[16]`): exactly this many bytes.
     Exact(i64),
-    /// The body reads or writes at least this many bytes.
     AtLeast(i64),
 }
 
 impl BufLen {
-    /// Inclusive domain bounds for this length.
     pub fn bounds(self) -> (i64, i64) {
         match self {
             Self::Exact(n) => (n, n),
@@ -570,9 +513,6 @@ impl BufLen {
     }
 }
 
-/// [`BufLen`] of each parameter of the first C function definition in `source`, by
-/// parameter index; `None` for integers and for buffers without a fixed size or constant
-/// access. Empty when no definition is found.
 pub fn infer_buf_lens(source: &str) -> Vec<Option<BufLen>> {
     let cleaned = strip_c(source);
     let tokens = tokenize_c(&cleaned);
@@ -596,7 +536,6 @@ pub fn infer_buf_lens(source: &str) -> Vec<Option<BufLen>> {
         .collect()
 }
 
-/// An integer literal (`16`, `0x10`, `16u`, `0x10UL`).
 fn int_literal(t: &str) -> Option<i64> {
     if !t.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
         return None;
@@ -611,8 +550,6 @@ fn int_literal(t: &str) -> Option<i64> {
     (v >= 0).then_some(v)
 }
 
-/// Byte width of one element behind the pointer parameter `group`: 8 for a pointer to
-/// pointers, the integer width for an integer pointee, else 1.
 fn elem_width(group: &[&str], user_typedefs: &BTreeMap<&str, ResolvedParam>) -> i64 {
     let Some(first) = group.iter().position(|t| *t == "*" || *t == "[") else {
         return 1;
@@ -630,8 +567,6 @@ fn elem_width(group: &[&str], user_typedefs: &BTreeMap<&str, ResolvedParam>) -> 
     }
 }
 
-/// The parameter name of a declarator group: the last identifier before any `[`, if it
-/// is neither a type word nor a qualifier.
 fn param_name<'a>(
     group: &[&'a str],
     user_typedefs: &BTreeMap<&str, ResolvedParam>,
@@ -643,9 +578,6 @@ fn param_name<'a>(
     (is_ident(name) && !typeish).then_some(name)
 }
 
-/// [`BufLen`] of one pointer parameter: a sized array declarator gives an exact length;
-/// otherwise the largest byte extent the body touches through the parameter name with
-/// constant offsets (`p[15]`, `p[i]` under `i < 16`, `p + 12`, `memcpy(x, p, 16)`).
 fn buf_len_of(
     group: &[&str],
     body: &[String],
@@ -653,7 +585,6 @@ fn buf_len_of(
 ) -> Option<BufLen> {
     let elem = elem_width(group, user_typedefs);
     let clamp = |n: i64| n.saturating_mul(elem).clamp(1, PTR_MAX_LEN);
-    // `T name[N]` / `T name[static N]` / `T name[const N]`.
     if let Some(open) = group.iter().position(|t| *t == "[") {
         let inner: Vec<&str> = group[open + 1..]
             .iter()
@@ -673,8 +604,6 @@ fn buf_len_of(
     Some(BufLen::AtLeast(extent.clamp(1, PTR_MAX_LEN)))
 }
 
-/// Upper bound one past the largest value `var` takes in a `var < N` / `var <= N` /
-/// `var != N` loop condition in `body`.
 fn loop_bound(body: &[&str], var: &str) -> Option<i64> {
     let mut best: Option<i64> = None;
     for w in body.windows(4) {
@@ -694,8 +623,6 @@ fn loop_bound(body: &[&str], var: &str) -> Option<i64> {
     best
 }
 
-/// Elements one past the largest constant offset of `expr` (subscript or pointer offset
-/// tokens): a literal, a loop variable with a literal bound, or their sum.
 fn expr_extent(body: &[&str], expr: &[&str]) -> Option<i64> {
     let term = |t: &str| {
         int_literal(t)
@@ -713,7 +640,6 @@ fn expr_extent(body: &[&str], expr: &[&str]) -> Option<i64> {
     }
 }
 
-/// Bytes the body touches through the pointer `name` with constant offsets.
 fn body_extent(body: &[&str], name: &str, elem: i64) -> Option<i64> {
     let mut best: Option<i64> = None;
     let mut note = |bytes: i64| best = Some(best.map_or(bytes, |b: i64| b.max(bytes)));
@@ -722,7 +648,6 @@ fn body_extent(body: &[&str], name: &str, elem: i64) -> Option<i64> {
             continue;
         }
         match body.get(k + 1).copied() {
-            // `name[expr]`
             Some("[") => {
                 let expr: Vec<&str> = body[k + 2..]
                     .iter()
@@ -733,7 +658,6 @@ fn body_extent(body: &[&str], name: &str, elem: i64) -> Option<i64> {
                     note(n.saturating_mul(elem));
                 }
             }
-            // `name + K`: at least one element at offset `K`.
             Some("+") => {
                 if let Some(off) = body.get(k + 2).and_then(|t| int_literal(t))
                     && !matches!(body.get(k + 3).copied(), Some("*" | "/" | "<" | ">"))
@@ -744,8 +668,6 @@ fn body_extent(body: &[&str], name: &str, elem: i64) -> Option<i64> {
             _ => {}
         }
     }
-    // `memcpy(dst, src, N)` / `memmove` / `memcmp` / `memset(p, v, N)` with `name` as a
-    // whole pointer argument and a literal byte count.
     for (k, &t) in body.iter().enumerate() {
         if !matches!(t, "memcpy" | "memmove" | "memcmp" | "memset") || body.get(k + 1) != Some(&"(")
         {
@@ -831,7 +753,6 @@ const BUILTIN_TYPE_WORDS: &[&str] = &[
     "bool", "struct", "union", "enum",
 ];
 
-/// `(name, type)` for fixed-width and common `typedef` names.
 const TYPEDEFS: &[(&str, DomainParamType)] = &[
     ("uint8_t", DomainParamType::U8),
     ("int8_t", DomainParamType::I8),
@@ -856,7 +777,6 @@ fn is_type_word(w: &str) -> bool {
     BUILTIN_TYPE_WORDS.contains(&w) || TYPEDEFS.iter().any(|(n, _)| *n == w)
 }
 
-/// Map one parameter's tokens to a domain type with full-width bounds.
 fn classify_param(
     tokens: &[&str],
     user_typedefs: &BTreeMap<&str, ResolvedParam>,
@@ -1132,7 +1052,6 @@ uint64_t later(uint64_t z) { return z; }
         ] {
             assert!(parse_domain_spec(bad).is_err(), "{bad}");
         }
-        // Fixed-block domains validate as impl claims.
         let value = lyse_proto::claim::ImplClaimValue {
             source: "void f(const uint8_t *in, uint8_t *out) { out[0] = in[0]; }".to_string(),
             stub_spec: Vec::new(),
@@ -1151,14 +1070,12 @@ uint64_t later(uint64_t z) { return z; }
 
     #[test]
     fn infers_fixed_block_buffer_lengths_from_the_source() {
-        // Sized array declarators are exact, scaled by the element width.
         assert_eq!(
             lens(
                 "void enc(const uint8_t in[16], uint8_t out[static 16], const uint32_t rk[44]) { }"
             ),
             [(16, 16), (16, 16), (176, 176)]
         );
-        // Constant subscripts, loop bounds, offsets, and mem* lengths give a minimum.
         let src = r#"
             void blk(const uint8_t *in, uint8_t *out, const uint32_t *w, uint8_t *tmp,
                      const uint8_t *key, size_t n, const uint8_t *data) {
@@ -1181,13 +1098,10 @@ uint64_t later(uint64_t z) { return z; }
                 (0, PTR_MAX_LEN),
             ]
         );
-        // `<=` bounds, `i + K` subscripts, and member access with the same name.
         let src = "uint32_t f(const uint8_t *p, struct s *q) { uint32_t a = 0; \
                    for (unsigned i = 0; i <= 3; i++) a += p[i + 4]; return a + q->p; }";
         assert_eq!(lens(src), [(8, PTR_MAX_LEN), (0, PTR_MAX_LEN)]);
 
-        // The same inference fills a bare pointer entry of `--domain` when the source is
-        // given; explicit lengths always win.
         let src = "void f(const uint8_t *in, uint8_t *out, uint32_t r) { out[15] = in[15] + r; }";
         let d = parse_domain_spec_with_source("ptr_const,ptr_mut:0..4096,u32", Some(src)).unwrap();
         assert_eq!(
@@ -1207,8 +1121,6 @@ uint64_t later(uint64_t z) { return z; }
 
     #[test]
     fn huge_literal_offsets_saturate_instead_of_overflowing() {
-        // Every extent site adds one or a literal to an `i64::MAX` literal; each saturates
-        // and clamps to the buffer cap instead of panicking or wrapping negative.
         let src = "void f(uint8_t *a, uint8_t *b, uint8_t *c, uint8_t *d, uint8_t *e) { \
                    a[0x7fffffffffffffff] = 1; \
                    for (long j = 0; j <= 0x7fffffffffffffff; j++) b[j] = 0; \
@@ -1295,12 +1207,9 @@ uint64_t later(uint64_t z) { return z; }
         assert_eq!(dom[2].param_type, PtrConstBuf);
         assert_eq!(dom[3].param_type, PtrMutBuf);
 
-        // Struct typedefs still require explicit `--domain`.
         let bad = "typedef struct { int x; } pair_t; int f(pair_t p) { return p.x; }";
         assert!(infer_domain_from_c(bad).is_err());
 
-        // Parameter named after a typedef still infers its declared type, and
-        // conflicting typedefs (e.g. from `#if`/`#else`) fail closed.
         let shadowed = "typedef unsigned char u8; int f(int u8) { return u8; }";
         assert_eq!(infer_domain_from_c(shadowed).unwrap()[0].param_type, I32);
         let conflict = "#if 1\ntypedef uint64_t w;\n#else\ntypedef uint32_t w;\n#endif\nw f(w x) { return x; }";

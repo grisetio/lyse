@@ -1,24 +1,3 @@
-//! Background process-tree RSS and CPU sampler (zero `unsafe`).
-//!
-//! Samples two kinds of roots every 20 ms:
-//! - inclusive roots (backend daemons such as `lysed`, `lyse-trustd`, or an HTTP
-//!   `ghidra-mcp`): the root and all of its descendants;
-//! - descendant-only roots (the spawned `claude` / `codex` driver): every
-//!   descendant at depth >= 1 (MCP servers, `zword`, `objdump`, `lyse`, ...),
-//!   never the driver CLI itself.
-//!
-//! - macOS: `ps -A -o pid=,ppid=,rss=,time=,comm=` (`rss_method = "ps-tree-sample"`)
-//! - Linux: `/proc/<pid>/stat` + `/proc/<pid>/status` (`rss_method = "proc-tree-sample"`).
-//!   Each process counts `max(VmHWM, VmRSS)`, so a spike between two samples is
-//!   still seen.
-//!
-//! Besides the tree total, every sample sums RSS per executable basename (`lysed`,
-//! `lyse-trustd`, `lyse-guest`, `w-native`, `w-kuna`, `kuna`, `zword`, ...), and the
-//! sampler keeps each name's peak, so a run shows which process held the memory.
-//!
-//! Also provides single-core environment defaults and optional Linux `taskset`
-//! wrapping for reproducible Axis 2 latency/RSS measurements.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
@@ -29,7 +8,6 @@ use std::time::Duration;
 
 use crate::util::which;
 
-/// Single-core environment variables applied to every backend process for Axis 2 parity.
 pub const SINGLE_CORE_ENV: [(&str, &str); 4] = [
     ("RAYON_NUM_THREADS", "1"),
     ("TOKIO_WORKER_THREADS", "1"),
@@ -37,13 +15,9 @@ pub const SINGLE_CORE_ENV: [(&str, &str); 4] = [
     ("KUNA_DECODE_JOBS", "1"),
 ];
 
-/// Summary of one sampled backend run.
 #[derive(Debug, Clone)]
 pub struct RssSample {
     pub peak_rss_bytes: u64,
-    /// Peak RSS per executable basename over the run; processes sharing a name are
-    /// summed within a sample. Peaks of different names can fall in different samples,
-    /// so the values may add up to more than `peak_rss_bytes`.
     pub peak_rss_by_proc_bytes: BTreeMap<String, u64>,
     pub backend_cpu_ms: u64,
     pub rss_method: &'static str,
@@ -75,15 +49,12 @@ pub const fn default_rss_method() -> &'static str {
     }
 }
 
-/// Apply [`SINGLE_CORE_ENV`] to a command.
 pub fn apply_single_core_env(cmd: &mut Command) {
     for (k, v) in SINGLE_CORE_ENV {
         cmd.env(k, v);
     }
 }
 
-/// Build a [`Command`] for `program`, wrapping it in `taskset -c <cpu>` on Linux
-/// when `pinned_cpu` is `Some` and `taskset` is on `PATH`.
 pub fn command_with_cpu_pin(program: &Path, pinned_cpu: Option<u32>) -> (Command, Option<u32>) {
     #[cfg(target_os = "linux")]
     {
@@ -102,17 +73,14 @@ pub fn command_with_cpu_pin(program: &Path, pinned_cpu: Option<u32>) -> (Command
     (cmd, None)
 }
 
-/// Sampling period of [`RssSampler`].
 pub const SAMPLE_PERIOD: Duration = Duration::from_millis(20);
 
-/// Process roots sampled by [`RssSampler`]; roots may be added while it runs.
 #[derive(Debug, Default)]
 struct Roots {
     inclusive: Vec<u32>,
     descendant_only: Vec<u32>,
 }
 
-/// Active background RSS/CPU sampler handle.
 pub struct RssSampler {
     stop: Arc<AtomicBool>,
     roots: Arc<Mutex<Roots>>,
@@ -121,10 +89,6 @@ pub struct RssSampler {
 }
 
 impl RssSampler {
-    /// Start sampling every [`SAMPLE_PERIOD`]. `inclusive_roots` count with all of
-    /// their descendants. With `track_descendants`, the thread runs even with no
-    /// inclusive root, so roots registered later through
-    /// [`RssSampler::add_descendant_root`] are measured.
     pub fn start(
         inclusive_roots: Vec<u32>,
         pinned_cpu: Option<u32>,
@@ -170,7 +134,6 @@ impl RssSampler {
                 if stop_bg.load(Ordering::Acquire) {
                     break;
                 }
-                // `stop` unparks the thread, so shutdown never waits a full period.
                 thread::park_timeout(SAMPLE_PERIOD);
             }
             RssSample {
@@ -190,7 +153,6 @@ impl RssSampler {
         }
     }
 
-    /// Measure every descendant of `pid` (depth >= 1), but not `pid` itself.
     pub fn add_descendant_root(&self, pid: u32) {
         let mut r = lock(&self.roots);
         if pid != 0 && !r.descendant_only.contains(&pid) {
@@ -198,7 +160,6 @@ impl RssSampler {
         }
     }
 
-    /// Measure `pid` and all of its descendants.
     pub fn add_inclusive_root(&self, pid: u32) {
         let mut r = lock(&self.roots);
         if pid != 0 && !r.inclusive.contains(&pid) {
@@ -206,7 +167,6 @@ impl RssSampler {
         }
     }
 
-    /// Stop the sampler thread and return the peak RSS and CPU measurements.
     pub fn stop(mut self) -> RssSample {
         self.stop.store(true, Ordering::Release);
         match self.handle.take() {
@@ -241,22 +201,16 @@ struct ProcEntry {
     ppid: u32,
     rss_bytes: u64,
     cpu_ms: u64,
-    /// Executable basename ([`proc_name`]); `?` when unknown.
     name: String,
 }
 
-/// One sample of the measured process tree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TreeSample {
     rss_bytes: u64,
     cpu_ms: u64,
-    /// RSS summed per executable basename.
     rss_by_proc: BTreeMap<String, u64>,
 }
 
-/// Normalize an executable name or path to the basename used as the per-process
-/// key: the last path component, without a login shell's leading `-` and without
-/// a Nix wrapper's `.<name>-wrapped` decoration.
 fn proc_name(comm: &str) -> String {
     let base = comm
         .trim()
@@ -275,9 +229,6 @@ fn proc_name(comm: &str) -> String {
     }
 }
 
-/// Totals of every process reachable from `inclusive` (roots included) or strictly
-/// below a `descendant_only` root, with RSS also summed per process name. Each
-/// process counts once.
 fn sum_tree(
     procs: &BTreeMap<u32, ProcEntry>,
     inclusive: &[u32],
@@ -337,8 +288,6 @@ fn sample_tree_once(_inclusive: &[u32], _descendant_only: &[u32]) -> Option<Tree
     None
 }
 
-/// Parse `ps -A -o pid=,ppid=,rss=,time=,comm=` output. `comm` is the rest of the
-/// line (it may contain spaces); a line without it gets the name `?`.
 #[cfg(any(test, target_os = "macos"))]
 fn parse_ps_output(text: &str) -> BTreeMap<u32, ProcEntry> {
     let mut map = BTreeMap::new();
@@ -377,7 +326,6 @@ fn parse_ps_output(text: &str) -> BTreeMap<u32, ProcEntry> {
     map
 }
 
-/// Parse macOS/BSD `ps` time format: `MM:SS.cc`, `HH:MM:SS`, or `D-HH:MM:SS`.
 #[cfg(any(test, target_os = "macos"))]
 pub fn parse_ps_time_ms(s: &str) -> u64 {
     let (days, rest) = match s.split_once('-') {
@@ -424,7 +372,6 @@ fn read_proc_tree() -> BTreeMap<u32, ProcEntry> {
             .find('(')
             .filter(|&open| open < close)
             .map_or("", |open| &stat[open + 1..close]);
-        // `comm` is cut at 15 bytes; the executable's own name is then more exact.
         let name = if comm.len() >= 15 {
             std::fs::read_link(base.join("exe"))
                 .ok()
@@ -435,7 +382,6 @@ fn read_proc_tree() -> BTreeMap<u32, ProcEntry> {
             proc_name(comm)
         };
         let fields: Vec<&str> = after_comm.split_whitespace().collect();
-        // After ') ': field 0=state, 1=ppid, ..., 11=utime, 12=stime
         let ppid = fields
             .get(1)
             .and_then(|s| s.parse::<u32>().ok())
@@ -448,7 +394,6 @@ fn read_proc_tree() -> BTreeMap<u32, ProcEntry> {
             .get(12)
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
-        // Linux USER_HZ is universally 100 ticks/sec => 10 ms/tick.
         let cpu_ms = utime.saturating_add(stime).saturating_mul(10);
         let rss_bytes = std::fs::read_to_string(base.join("status"))
             .map(|status| status_peak_rss_bytes(&status))
@@ -466,8 +411,6 @@ fn read_proc_tree() -> BTreeMap<u32, ProcEntry> {
     map
 }
 
-/// `max(VmHWM, VmRSS)` of a `/proc/<pid>/status` text, in bytes: the process's peak
-/// resident set, which a periodic `VmRSS` sample can miss.
 #[cfg(any(test, target_os = "linux"))]
 fn status_peak_rss_bytes(status: &str) -> u64 {
     let kib = |key: &str| {
@@ -513,16 +456,13 @@ mod tests {
             vec![
                 ("kuna".to_string(), 2048 * 1024),
                 ("lysed".to_string(), 1024 * 1024),
-                // Two processes of one name are summed.
                 ("w-native".to_string(), (512 + 256) * 1024),
             ]
         );
-        // A descendant-only root counts its subtree but not itself.
         let t = sum_tree(&procs, &[], &[100]);
         assert_eq!(t.rss_bytes, (2048 + 512 + 256) * 1024);
         assert_eq!(t.cpu_ms, 3100);
         assert!(!t.rss_by_proc.contains_key("lysed"));
-        // Overlapping roots count each process once; a nameless line is `?`.
         let t = sum_tree(&procs, &[101, 200], &[100]);
         assert_eq!(t.rss_bytes, (2048 + 512 + 256 + 9999) * 1024);
         assert_eq!(t.rss_by_proc.get("?"), Some(&(9999 * 1024)));
@@ -581,15 +521,11 @@ mod tests {
         thread::sleep(Duration::from_millis(80));
         let res = s.stop();
         if res.samples == 0 && cfg!(target_os = "macos") {
-            // macOS Nix build sandboxes block `ps -A` via Seatbelt; parser coverage
-            // runs unconditionally in `parses_ps_output_and_tree_summation`.
             eprintln!("skipped: ps -A blocked in sandbox");
             return;
         }
         assert!(res.samples >= 1, "samples={}", res.samples);
         assert!(res.peak_rss_bytes > 0, "rss={}", res.peak_rss_bytes);
-        // The test binary is attributed under its own name (other tests may run
-        // children of this process at the same time, so other names can appear).
         let me = std::env::current_exe().unwrap();
         let me = proc_name(&me.to_string_lossy());
         let by_proc = &res.peak_rss_by_proc_bytes;

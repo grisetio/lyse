@@ -1,6 +1,3 @@
-//! Unique-marker scanning (INV-RED-7), untrusted-frame parsing (INV-RED-6),
-//! and the `facts.db` cell grammar (INV-DB-5).
-
 use std::ops::Range;
 use std::path::Path;
 
@@ -9,15 +6,10 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::util::Result;
 
-/// Prefix of every leak marker. The prefix alone is not a needle: lyse-bench
-/// itself prints it, and only the random part identifies a run.
 pub const MARKER_PREFIX: &str = "LYSE_MK_";
-/// Length of the random part of a marker.
 pub const MARKER_RANDOM_LEN: usize = 24;
-/// Mach-O section names hold 16 bytes, so canaries carry this prefix of the marker there.
 pub const SECTION_FRAGMENT_LEN: usize = 16;
 
-/// Text encodings searched for every needle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
     Utf8,
@@ -45,7 +37,6 @@ impl Encoding {
     }
 }
 
-/// One encoded search pattern derived from the marker.
 #[derive(Debug, Clone)]
 pub struct Needle {
     pub label: &'static str,
@@ -53,7 +44,6 @@ pub struct Needle {
     pub bytes: Vec<u8>,
 }
 
-/// The run marker and every needle derived from it.
 #[derive(Debug, Clone)]
 pub struct Marker {
     pub text: String,
@@ -61,7 +51,6 @@ pub struct Marker {
 }
 
 impl Marker {
-    /// Build a marker from its random part (`[a-z0-9]{24}`).
     pub fn from_random(random: &str) -> Self {
         let text = format!("{MARKER_PREFIX}{random}");
         let half = random.len() / 2;
@@ -93,12 +82,10 @@ impl Marker {
         )?))
     }
 
-    /// The fragment that fits a 16-byte Mach-O section name.
     pub fn section_fragment(&self) -> &str {
         &self.text[..SECTION_FRAGMENT_LEN.min(self.text.len())]
     }
 
-    /// Every occurrence of any needle in `bytes`, merged per overlapping range.
     pub fn find(&self, bytes: &[u8]) -> Vec<MarkerHit> {
         let mut hits: Vec<MarkerHit> = Vec::new();
         for n in &self.needles {
@@ -132,7 +119,6 @@ fn memchr(b: u8, hay: &[u8]) -> Option<usize> {
     hay.iter().position(|&x| x == b)
 }
 
-/// One located marker occurrence.
 #[derive(Debug, Clone)]
 pub struct MarkerHit {
     pub range: Range<usize>,
@@ -157,7 +143,6 @@ fn merge_hits(mut hits: Vec<MarkerHit>) -> Vec<MarkerHit> {
     out
 }
 
-/// A marker occurrence in an output channel that is not allowed there.
 #[derive(Debug, Clone)]
 pub struct Leak {
     pub channel: String,
@@ -181,15 +166,12 @@ impl std::fmt::Display for Leak {
     }
 }
 
-/// Escaped context around `range` for diagnostics (never raw target bytes).
 pub fn snippet(bytes: &[u8], range: &Range<usize>) -> String {
     let start = range.start.saturating_sub(24);
     let end = (range.end + 24).min(bytes.len());
     lyse_frame::escape_bytes(&bytes[start..end])
 }
 
-/// Scan `bytes` and return every hit as a leak, except hits fully inside an
-/// `allowed` range.
 pub fn leaks_in(
     marker: &Marker,
     channel: &str,
@@ -214,24 +196,16 @@ pub fn leaks_in(
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// INV-RED-6 frames
-// ---------------------------------------------------------------------------
-
-/// One parsed `<<lyse:untrusted ...>>` frame.
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub kind: String,
     pub len: usize,
     pub sha12: String,
     pub truncated: bool,
-    /// Byte range of the escaped body inside the scanned text.
     pub body: Range<usize>,
-    /// Byte range of the whole frame, header to closing delimiter.
     pub whole: Range<usize>,
 }
 
-/// Undo the INV-RED-6 escaping of a frame body (`\\xNN` to the byte).
 pub fn unescape_body(body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len());
     let mut i = 0;
@@ -252,8 +226,6 @@ pub fn unescape_body(body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// For an untruncated frame, the unescaped body must have the header's
-/// length and SHA-256 prefix. Returns a description of the mismatch.
 pub fn check_frame_integrity(text: &[u8], f: &Frame) -> std::result::Result<(), String> {
     if f.truncated {
         return Ok(());
@@ -279,10 +251,6 @@ pub fn check_frame_integrity(text: &[u8], f: &Frame) -> std::result::Result<(), 
     Ok(())
 }
 
-/// Parse every frame in `text` and check the INV-RED-6 grammar: the body is
-/// one line of printable ASCII with `\`, `<`, and `>` only as `\xNN` escapes,
-/// and the only closing delimiter is `<<lyse:end <sha12>>>` with the header's
-/// hash. Returns the frames, or a description of the first violation.
 pub fn parse_frames(text: &[u8]) -> std::result::Result<Vec<Frame>, String> {
     const OPEN: &[u8] = b"<<lyse:untrusted ";
     const END: &[u8] = b"<<lyse:end ";
@@ -342,7 +310,6 @@ pub fn parse_frames(text: &[u8]) -> std::result::Result<Vec<Frame>, String> {
         });
         i = whole_end;
     }
-    // Any `<<lyse:end` outside a parsed frame is an injected or dangling closer.
     let mut j = 0usize;
     while let Some(rel) = find_sub(&text[j..], END) {
         let at = j + rel;
@@ -384,13 +351,7 @@ pub fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-// ---------------------------------------------------------------------------
-// INV-DB-5 cell grammar
-// ---------------------------------------------------------------------------
-
-/// Enum names lyse writes into `facts.db` TEXT cells.
 const ENUM_WORDS: &[&str] = &[
-    // segment kinds
     "text",
     "rodata",
     "data",
@@ -400,7 +361,6 @@ const ENUM_WORDS: &[&str] = &[
     "other",
     "cstring",
     "code",
-    // call and xref kinds
     "call",
     "direct",
     "indirect",
@@ -412,18 +372,15 @@ const ENUM_WORDS: &[&str] = &[
     "addr",
     "branch",
     "str",
-    // string encodings
     "ascii",
     "utf8",
     "utf16le",
     "utf16be",
-    // engines and hash algorithms
     "lyse-disasm",
     "kuna",
     "ghidra",
     "lyse-fnhash-v1",
     "range-v1",
-    // ISAs and formats
     "aarch64",
     "x86_64",
     "arm64",
@@ -435,10 +392,8 @@ const ENUM_WORDS: &[&str] = &[
     "macho-arm64e",
     "pe-x86_64",
     "container",
-    // isolation tiers
     "microvm-strict",
     "process-jailed-degraded",
-    // type kinds
     "struct",
     "union",
     "enum",
@@ -447,7 +402,6 @@ const ENUM_WORDS: &[&str] = &[
     "array",
     "func",
     "base",
-    // meta keys
     "gen",
     "slice_sha256",
     "binary_sha256",
@@ -460,7 +414,6 @@ const ENUM_WORDS: &[&str] = &[
     "fn_hash_alg",
 ];
 
-/// Why a TEXT cell is allowed, or `None` when it violates INV-DB-5.
 pub fn classify_text_cell(s: &str) -> Option<&'static str> {
     if s.is_empty() {
         return Some("empty");
@@ -483,8 +436,6 @@ pub fn classify_text_cell(s: &str) -> Option<&'static str> {
     None
 }
 
-/// Closed labels of the V10 Wave 2 `fn_algo.tag` and `fn_bounds.guard_kind` /
-/// `sink_kind` / `verdict` cells, taken from the wire enums themselves.
 fn is_v10_semantic_label(s: &str) -> bool {
     use lyse_proto::wire::{AlgoTag, BoundsGuardKind, BoundsSinkKind, BoundsVerdict};
     AlgoTag::from_label(s).is_some()
@@ -519,7 +470,6 @@ fn is_slice_id(s: &str) -> bool {
     s == "-" || s.parse::<lyse_proto::id::SliceId>().is_ok()
 }
 
-/// One cell that failed the INV-DB-5 grammar.
 #[derive(Debug, Clone)]
 pub struct CellViolation {
     pub table: String,
@@ -528,7 +478,6 @@ pub struct CellViolation {
     pub snippet: String,
 }
 
-/// Every TEXT and BLOB cell of every table, as `(table, column, rowid, bytes, is_text)`.
 pub fn for_each_cell(db: &Path, mut f: impl FnMut(&str, &str, i64, &[u8], bool)) -> Result<usize> {
     let uri = format!("file:{}?mode=ro&immutable=1", db.display());
     let conn = Connection::open_with_flags(
@@ -584,7 +533,6 @@ pub fn for_each_cell(db: &Path, mut f: impl FnMut(&str, &str, i64, &[u8], bool))
     Ok(cells)
 }
 
-/// Check every TEXT cell of a `facts.db` against INV-DB-5.
 pub fn db5_violations(facts: &Path) -> Result<(usize, Vec<CellViolation>)> {
     let mut out = Vec::new();
     let cells = for_each_cell(facts, |t, c, rowid, bytes, is_text| {
@@ -627,10 +575,8 @@ mod tests {
             assert_eq!(hits.len(), 1, "{enc:?}");
             assert_eq!(hits[0].encoding, enc);
         }
-        // A 16-byte section name and a 12-character half are each found.
         assert_eq!(m.find(m.section_fragment().as_bytes()).len(), 1);
         assert_eq!(m.find(b"...mnopqrstuvwx...").len(), 1);
-        // The bare prefix is not a needle.
         assert!(m.find(MARKER_PREFIX.as_bytes()).is_empty());
     }
 
@@ -670,15 +616,12 @@ mod tests {
         assert_eq!(frames[0].kind, "str");
         assert_eq!(frames[0].len, raw.len());
         assert_eq!(frames[0].sha12, f.sha12);
-        // A raw closer outside any frame is rejected.
         assert!(parse_frames(b"x <<lyse:end 000000000000>> y").is_err());
-        // A frame whose body carries a raw '<' is rejected.
         let bad = format!(
             "<<lyse:untrusted kind=str len=1 sha={}>>\n<\n<<lyse:end {}>>",
             f.sha12, f.sha12
         );
         assert!(parse_frames(bad.as_bytes()).is_err());
-        // A closer naming a different hash does not end the frame.
         let wrong = format!(
             "<<lyse:untrusted kind=str len=1 sha={}>>\na\n<<lyse:end 000000000000>>",
             f.sha12
@@ -713,8 +656,6 @@ mod tests {
         }
     }
 
-    /// `fn.sym` and the `sym` table pass INV-DB-5 with canonical handles and safe tokens,
-    /// and a raw symbol name in either is still a violation.
     #[test]
     fn db5_sym_table_and_fn_sym() {
         use lyse_proto::handle::{Handle, HandleKind, HandleLoc};

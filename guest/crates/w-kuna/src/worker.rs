@@ -1,21 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse_proto::wire` request handling and the stdin/stdout serve loop.
-//!
-//! `lyse-guest` supervises `w-kuna` over pipes inside Zone 2A. Each request is
-//! one length-prefixed `WorkerRequest` frame. Each response is one
-//! `WorkerResponse` frame, written in request order. Requests are handled
-//! concurrently up to a bound, so a pipelining supervisor keeps the pool busy;
-//! a strict request/response supervisor sees the same bytes.
-//!
-//! `DecompileT2` and `DecompileT2Batch` go to the sample's persistent
-//! `kuna serve` process ([`KunaPool::serve_request`]); a batch is one request
-//! line. Each function's record goes through the same closed redacting
-//! translation (`INV-RED-2`, `INV-RED-7`). A batch function the server did not
-//! answer (for example because another address in the line was not a function)
-//! is asked for on its own, and one that still fails is reported as an entry with
-//! no tokens and a diagnostic, so one bad function never hides the others.
-
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -39,19 +23,15 @@ use crate::translate::{
     translate_record_parts,
 };
 
-/// One function's tokens and diagnostics, or why it failed.
 type Parts = Result<(Vec<Token>, Vec<DiagCode>), TypedError>;
 
-/// Largest request frame payload accepted. Worker requests are tiny.
 pub const MAX_REQUEST_LEN: usize = 64 * 1024;
 
-/// A sample this worker may decompile, with the handle index from its facts.
 pub struct Sample {
     pub path: PathBuf,
     pub index: HandleIndex,
 }
 
-/// The T2 worker: a `kuna` pool plus the samples it serves, keyed by slice hash.
 pub struct Worker {
     pool: KunaPool,
     samples: HashMap<[u8; 32], Sample>,
@@ -69,12 +49,10 @@ impl Worker {
         &self.pool
     }
 
-    /// Register a sample under the SHA-256 of its bytes.
     pub fn add_sample(&mut self, slice: SliceSha256, sample: Sample) {
         self.samples.insert(*slice.as_bytes(), sample);
     }
 
-    /// Handle one request. Every outcome is a closed response.
     pub fn handle(&self, req: &WorkerRequest) -> WorkerResponse {
         match req {
             WorkerRequest::DecompileT2 {
@@ -101,8 +79,6 @@ impl Worker {
         Ok(tokens)
     }
 
-    /// One function, on the sample's `kuna serve` process, or on a one-shot
-    /// `kuna decompile` process when this `kuna` has no `serve` mode.
     fn decompile_parts(&self, sample: &Sample, entry_va: u64) -> Parts {
         match self.pool.serve_request(&sample.path, &[entry_va])? {
             ServeAnswer::Doc(doc) => translate_kuna_doc_parts(&doc, entry_va, &sample.index),
@@ -114,8 +90,6 @@ impl Worker {
         let out = self.pool.decompile(&sample.path, entry_va)?;
         match translate_kuna_json_parts(&out.stdout, entry_va, &sample.index) {
             Ok(parts) => Ok(parts),
-            // A document that does not parse from a failed process: report the
-            // exit, classified by stderr. The engine's text is not forwarded.
             Err(e) if e.code == ErrorCode::WorkerFailed && e.detail == 0 && !out.exit.success() => {
                 Err(TypedError::new(
                     out.stderr_class.error_code(),
@@ -126,8 +100,6 @@ impl Worker {
         }
     }
 
-    /// Decompile up to [`MAX_T2_BATCH_VAS`] functions of one sample: one
-    /// `kuna serve` request line, then each missing function on its own.
     fn decompile_batch(&self, slice: &SliceSha256, entry_vas: &[u64]) -> WorkerResponse {
         let sample = match self.sample(slice) {
             Ok(s) => s,
@@ -152,14 +124,10 @@ impl Worker {
                         }
                     }
                 }
-                // No `serve` mode: every function runs one-shot below.
                 Ok(ServeAnswer::Unsupported) => {}
-                // No engine at all: nothing below could succeed.
                 Err(e) if e.code == ErrorCode::TierUnavailable => {
                     return WorkerResponse::Error(e);
                 }
-                // The line failed as a whole (timeout, crash): ask per function,
-                // so the failure stays with the function that caused it.
                 Err(_) => {}
             }
             for (slot, &va) in parts.iter_mut().zip(entry_vas) {
@@ -182,9 +150,6 @@ impl Worker {
     }
 }
 
-/// One batch entry. A function that failed, or whose tokens exceed the stream
-/// cap or fail validation, has no tokens and one diagnostic saying the host
-/// should show its disassembly (or that the decompiler ran out of time).
 fn batch_entry(entry_va: u64, parts: Parts) -> DecompileBatchEntry {
     let failed = |diag| DecompileBatchEntry {
         entry_va,
@@ -209,8 +174,6 @@ fn batch_entry(entry_va: u64, parts: Parts) -> DecompileBatchEntry {
     }
 }
 
-/// Wrap batch entries in a response that fits one frame: while it does not,
-/// the entry with the most tokens falls back to its disassembly.
 pub fn finalize_batch(mut results: Vec<DecompileBatchEntry>) -> WorkerResponse {
     loop {
         let resp = WorkerResponse::DecompileBatchResult {
@@ -238,7 +201,6 @@ pub fn finalize_batch(mut results: Vec<DecompileBatchEntry>) -> WorkerResponse {
     }
 }
 
-/// Check the token stream against host tables and caps before it leaves the worker.
 pub fn finalize(entry_va: u64, result: Result<Vec<Token>, TypedError>) -> WorkerResponse {
     match result {
         Ok(tokens) => {
@@ -261,7 +223,6 @@ pub fn finalize(entry_va: u64, result: Result<Vec<Token>, TypedError>) -> Worker
     }
 }
 
-/// Encode a response frame. An unencodable response becomes `E_INTERNAL`.
 pub fn encode_response(resp: &WorkerResponse) -> Vec<u8> {
     resp.encode_frame().unwrap_or_else(|_| {
         WorkerResponse::Error(TypedError::new(ErrorCode::Internal, 0))
@@ -274,7 +235,6 @@ fn error_frame(code: ErrorCode, detail: u64) -> Vec<u8> {
     encode_response(&WorkerResponse::Error(TypedError::new(code, detail)))
 }
 
-/// SHA-256 of a file, streamed.
 pub fn hash_file(path: &Path) -> io::Result<SliceSha256> {
     let mut f = File::open(path)?;
     let mut h = Sha256Hasher::new();
@@ -289,13 +249,6 @@ pub fn hash_file(path: &Path) -> io::Result<SliceSha256> {
     Ok(SliceSha256::from_bytes(h.finalize()))
 }
 
-/// Load the handle facts of `slice` from a `--facts` file.
-///
-/// The file is normally one compact [`HandleFacts`] frame (the supervisor's
-/// `t0t1-<slice>.facts`). Its slice must be `slice`, so facts saved for another
-/// slice never resolve this one's handles. A full `WorkerResponse::T0T1Result`
-/// frame (older supervisors) is still accepted and projected; it carries no
-/// slice identity to check.
 pub fn load_facts(path: &Path, slice: SliceSha256) -> io::Result<HandleFacts> {
     let bytes = std::fs::read(path)?;
     let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_owned());
@@ -313,16 +266,12 @@ pub fn load_facts(path: &Path, slice: SliceSha256) -> io::Result<HandleFacts> {
     }
 }
 
-/// One frame read from the supervisor.
 enum Incoming {
     Request(Box<WorkerRequest>),
-    /// A well-framed but invalid request: answer and continue.
     Rejected(Vec<u8>),
-    /// An oversized frame: answer and stop, since framing cannot be trusted.
     Fatal(Vec<u8>),
 }
 
-/// Read one frame. `Ok(None)` is a clean end of input at a frame boundary.
 fn read_request<R: Read>(r: &mut R) -> io::Result<Option<Incoming>> {
     let mut len_buf = [0u8; 4];
     let mut got = 0;
@@ -337,7 +286,6 @@ fn read_request<R: Read>(r: &mut R) -> io::Result<Option<Incoming>> {
     }
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > MAX_REQUEST_LEN {
-        // The stream cannot be trusted past an oversized frame.
         return Ok(Some(Incoming::Fatal(error_frame(
             ErrorCode::SizeLimitExceeded,
             len as u64,
@@ -354,8 +302,6 @@ fn read_request<R: Read>(r: &mut R) -> io::Result<Option<Incoming>> {
     ))
 }
 
-/// Serve requests from `input` until end of input, writing responses to
-/// `output` in request order. At most `max_in_flight` requests run at once.
 pub fn serve<R: Read, W: Write + Send>(
     worker: &Worker,
     mut input: R,
@@ -523,7 +469,6 @@ printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1;
                 .unwrap(),
             );
         }
-        // A well-sized frame with an unknown tag.
         input.extend([1, 0, 0, 0, 0xee]);
         let mut out = Vec::new();
         serve(&w, Cursor::new(input), &mut out, 4).unwrap();
@@ -561,9 +506,6 @@ printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1;
         );
     }
 
-    /// The supervisor's side of a resident worker: input that stays open
-    /// between requests and yields one frame only after the previous
-    /// response arrived, like `lyse-guest` writing to a pipe.
     struct Lockstep(mpsc::Receiver<Vec<u8>>, Vec<u8>);
 
     impl Read for Lockstep {
@@ -571,7 +513,6 @@ printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1;
             if self.1.is_empty() {
                 match self.0.recv() {
                     Ok(frame) => self.1 = frame,
-                    // The sender is dropped: stdin closed.
                     Err(_) => return Ok(0),
                 }
             }
@@ -582,8 +523,6 @@ printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1;
         }
     }
 
-    /// Output that forwards each write, so a response is visible as soon as
-    /// it is flushed.
     struct Forward(mpsc::Sender<Vec<u8>>);
 
     impl Write for Forward {
@@ -596,7 +535,6 @@ printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1;
         }
     }
 
-    /// Read one response frame from forwarded chunks, waiting at most 10 s.
     fn next_response(rx: &mpsc::Receiver<Vec<u8>>, pending: &mut Vec<u8>) -> WorkerResponse {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -618,8 +556,6 @@ printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1;
     #[test]
     fn serve_answers_sequential_requests_while_input_stays_open() {
         let dir = TempDir::new("resident");
-        // 0x2 fails inside kuna, 0x3 is killed by a signal, 0x4 hangs past
-        // the timeout. Each failure must stay inside its own request.
         let script = r#"#!/bin/sh
 case "$3" in
   0x2) echo 'kuna: broke' >&2; exit 3 ;;
@@ -665,11 +601,9 @@ printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1;
                         (3 | 4, WorkerResponse::Error(_)) => {}
                         _ => panic!("round {round}, 0x{va:x}: unexpected {resp:?}"),
                     }
-                    // Nothing is left running between requests.
                     assert_eq!(w.pool().in_flight(), 0, "round {round}, 0x{va:x}");
                 }
             }
-            // A request for another sample does not disturb the next one.
             in_tx
                 .send(
                     WorkerRequest::DecompileT2 {
@@ -689,13 +623,11 @@ printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1;
                 next_response(&out_rx, &mut pending),
                 WorkerResponse::DecompileResult { entry_va: 1, .. }
             ));
-            // Closing stdin ends the loop cleanly.
             drop(in_tx);
             served.join().unwrap().unwrap();
         });
         assert!(pending.is_empty(), "no stray bytes after the last response");
         assert!(out_rx.try_recv().is_err());
-        // Strict request/response: never more than one kuna at a time.
         assert_eq!(w.pool().peak_in_flight(), 1);
     }
 
@@ -723,21 +655,17 @@ printf '{"functions":[{"name":"f","address":"%s","code":"int f(void) { return 1;
         let compact = HandleFacts::from_t0t1(slice, &facts);
         let path = dir.path().join("facts.bin");
 
-        // The compact per-slice frame the supervisor writes.
         std::fs::write(&path, compact.encode_frame().unwrap()).unwrap();
         assert_eq!(load_facts(&path, slice).unwrap(), compact);
-        // ... is bound to its slice.
         let other = SliceSha256::digest(b"other");
         assert!(load_facts(&path, other).is_err());
 
-        // A full `T0T1Result` frame still loads, projected for the sample's slice.
         let frame = WorkerResponse::T0T1Result(Box::new(facts.clone()))
             .encode_frame()
             .unwrap();
         std::fs::write(&path, frame).unwrap();
         assert_eq!(load_facts(&path, slice).unwrap(), compact);
 
-        // Any other frame or junk is refused.
         let wrong = WorkerResponse::Error(TypedError::new(ErrorCode::Internal, 0))
             .encode_frame()
             .unwrap();

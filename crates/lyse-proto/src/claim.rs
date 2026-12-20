@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Claims overlay types, strict INV-CLM-1 grammar validators, idempotency keys
-//! (INV-ID-4), and precedence selection (§4.4, INV-CLM-2, INV-AUTH-1, INV-TIER-2).
-
 use core::fmt;
 use core::str::FromStr;
 
@@ -21,7 +18,6 @@ pub const MAX_STUB_ENTRIES: usize = 64;
 pub const MAX_INPUT_PARAMS: usize = 32;
 pub const MAX_BOUNDARY_VALUES: usize = 16;
 
-/// Errors returned by INV-CLM-1 grammar validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimValidationError {
     Empty,
@@ -67,7 +63,6 @@ impl fmt::Display for ClaimValidationError {
 
 impl std::error::Error for ClaimValidationError {}
 
-/// Claim kind (§4.4).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClaimKind {
@@ -107,12 +102,10 @@ impl ClaimKind {
         }
     }
 
-    /// True if `lyse check` can produce a Zone 2B `Verified` attestation for this kind (§4.4).
     pub const fn supports_verification(self) -> bool {
         matches!(self, Self::Const | Self::Impl)
     }
 
-    /// True if a write-time mechanical check exists for this kind (§4.4).
     pub const fn supports_mech_check(self) -> bool {
         matches!(self, Self::Sig | Self::Type | Self::Const)
     }
@@ -140,7 +133,6 @@ impl FromStr for ClaimKind {
     }
 }
 
-/// Epistemic claim tier ordered by precedence: `Guess < Evidenced < Verified < Human` (§4.4).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClaimTier {
@@ -181,10 +173,6 @@ impl fmt::Display for ClaimTier {
     }
 }
 
-/// Tier submittable over `trustd.sock` (INV-AUTH-1).
-///
-/// Structurally excludes `Verified` and `Human` so wire messages from Zone 1B
-/// cannot even represent minting either tier.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SubmittableClaimTier {
@@ -213,7 +201,6 @@ impl SubmittableClaimTier {
     }
 }
 
-/// Typed category tag required on every `note` claim (§4.4).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NoteTag {
@@ -272,7 +259,6 @@ impl NoteTag {
     }
 }
 
-/// Structured value for a `const` claim: byte range and expected bytes (§4.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConstClaimValue {
     pub va: u64,
@@ -299,39 +285,28 @@ impl ConstClaimValue {
     }
 }
 
-/// Target of an external call stub inside an `impl` claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StubTarget {
-    /// Function address in the target binary.
     TargetVa(u64),
-    /// Allowlisted library function by host table index (INV-RED-3).
     SafeToken(u16),
 }
 
-/// Deterministic behavior of a stub during Zone 2B `equiv` checking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StubBehavior {
-    /// Record call arguments and return a constant 64-bit value.
     ReturnConst(u64),
-    /// Record call arguments and return the Nth argument unchanged.
     ReturnArg(u8),
-    /// Record call arguments and return a deterministic value derived from the arguments.
     PureHash,
-    /// Abort/fault if invoked (asserts unreachable external call).
     Trap,
 }
 
-/// One stub definition inside an `impl` claim's stub specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StubEntry {
     pub target: StubTarget,
-    /// C symbol name used in candidate source (must pass [`validate_name`]).
     pub candidate_name: String,
     pub arity: u8,
     pub behavior: StubBehavior,
 }
 
-/// Primitive parameter type for structured input domains.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DomainParamType {
@@ -369,29 +344,20 @@ impl DomainParamType {
     }
 }
 
-/// Structured input generator constraint for one function parameter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputParamDomain {
     pub param_index: u8,
     pub param_type: DomainParamType,
-    /// Inclusive lower bound (for integer types) or minimum buffer length (for pointers).
     pub min_val: i64,
-    /// Inclusive upper bound (for integer types) or maximum buffer length (for pointers).
     pub max_val: i64,
-    /// Whether NULL is permitted for pointer parameters.
     pub allow_null: bool,
-    /// Explicit boundary values always included in the Zone 2B test corpus (§7.3).
     pub boundary_values: Vec<i64>,
 }
 
-/// Structured value for an `impl` claim (§4.4, §7.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplClaimValue {
-    /// Candidate C source code (`1..=65536` bytes, no NUL bytes).
     pub source: String,
-    /// Stub specifications for external calls.
     pub stub_spec: Vec<StubEntry>,
-    /// Input generator specifications and constraints.
     pub input_domain: Vec<InputParamDomain>,
 }
 
@@ -460,14 +426,12 @@ fn encode_input_domain_into_hash(h: &mut Sha256Hasher, params: &[InputParamDomai
     }
 }
 
-/// Structured value for a `note` claim (§4.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteClaimValue {
     pub tag: NoteTag,
     pub text: String,
 }
 
-/// Typed claim payload matching [`ClaimKind`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimValue {
     Name(String),
@@ -490,7 +454,6 @@ impl ClaimValue {
         }
     }
 
-    /// Validate against INV-CLM-1 grammar and size limits.
     pub fn validate(&self) -> Result<(), ClaimValidationError> {
         match self {
             Self::Name(s) => validate_name(s),
@@ -526,7 +489,6 @@ impl ClaimValue {
     }
 }
 
-/// Validate a `name` claim against `[A-Za-z_][A-Za-z0-9_]{0,63}` (INV-CLM-1).
 pub fn validate_name(s: &str) -> Result<(), ClaimValidationError> {
     let bytes = s.as_bytes();
     if bytes.is_empty() {
@@ -547,7 +509,6 @@ pub fn validate_name(s: &str) -> Result<(), ClaimValidationError> {
     Ok(())
 }
 
-/// Validate a `note` claim: `1..=96` bytes strictly from `[A-Za-z0-9 _.,:/()+-]` (INV-CLM-1).
 pub fn validate_note(_tag: NoteTag, text: &str) -> Result<(), ClaimValidationError> {
     let bytes = text.as_bytes();
     if bytes.is_empty() {
@@ -569,7 +530,6 @@ pub fn validate_note(_tag: NoteTag, text: &str) -> Result<(), ClaimValidationErr
     Ok(())
 }
 
-/// Parse and validate a `const` claim string `0x<va>:<len>:<hex>` (INV-CLM-1).
 pub fn parse_and_validate_const(s: &str) -> Result<ConstClaimValue, ClaimValidationError> {
     let mut parts = s.split(':');
     let va_str = parts
@@ -612,7 +572,6 @@ pub fn parse_and_validate_const(s: &str) -> Result<ConstClaimValue, ClaimValidat
     Ok(val)
 }
 
-/// Validate an `impl` claim (INV-CLM-1).
 pub fn validate_impl(val: &ImplClaimValue) -> Result<(), ClaimValidationError> {
     if val.source.is_empty() {
         return Err(ClaimValidationError::Empty);
@@ -666,21 +625,12 @@ pub fn validate_impl(val: &ImplClaimValue) -> Result<(), ClaimValidationError> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Lexical C token / preprocessor scanner for `impl` candidate sources (INV-CLM-1)
-// ---------------------------------------------------------------------------
-
-/// Freestanding headers an `impl` candidate may `#include` (angle-bracket form only).
 const IMPL_ALLOWED_HEADERS: [&str; 4] = ["stdint.h", "stddef.h", "stdbool.h", "limits.h"];
 
-/// Preprocessor directives an `impl` candidate may use. Everything else
-/// (`#embed`, `#include_next`, `#pragma`, `#line`, null directives, ...) is rejected.
 const IMPL_ALLOWED_DIRECTIVES: [&str; 9] = [
     "include", "define", "undef", "if", "ifdef", "ifndef", "elif", "else", "endif",
 ];
 
-/// Identifier tokens rejected anywhere in an `impl` candidate: GCC/Clang/MSVC inline
-/// assembly, naked functions, pragma operators, and file-probing preprocessor operators.
 const IMPL_FORBIDDEN_IDENTS: [&str; 10] = [
     "asm",
     "__asm",
@@ -694,12 +644,8 @@ const IMPL_FORBIDDEN_IDENTS: [&str; 10] = [
     "__has_embed",
 ];
 
-/// Assembler directives rejected in string literals and directive lines (defense in depth).
 const IMPL_FORBIDDEN_ASM_DIRECTIVES: [&str; 2] = ["incbin", "byte"];
 
-/// The only prefixes allowed directly before a string or character literal. Any other
-/// identifier glued to a quote (for example the raw-string prefix `R`) is rejected so the
-/// scanner and the compiler can never disagree about where a literal ends.
 const IMPL_LITERAL_PREFIXES: [&str; 4] = ["L", "u", "U", "u8"];
 
 fn is_impl_ident_start(c: u8) -> bool {
@@ -722,8 +668,6 @@ fn contains_asm_directive(text: &[u8]) -> bool {
     })
 }
 
-/// Translation phase 2: remove backslash-newline splices. Like Clang, horizontal
-/// whitespace between the backslash and the newline still forms a splice.
 fn splice_lines(src: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len());
     let mut i = 0;
@@ -747,7 +691,6 @@ fn splice_lines(src: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Skip a `/* ... */` comment starting at `i`. Returns the index just past `*/`.
 fn skip_block_comment(buf: &[u8], i: usize) -> Result<usize, ClaimValidationError> {
     let body = buf.get(i + 2..).unwrap_or_default();
     body.windows(2)
@@ -756,7 +699,6 @@ fn skip_block_comment(buf: &[u8], i: usize) -> Result<usize, ClaimValidationErro
         .ok_or(ClaimValidationError::InvalidImplSource)
 }
 
-/// Skip horizontal whitespace and block comments (never a newline).
 fn skip_directive_ws(buf: &[u8], mut i: usize) -> Result<usize, ClaimValidationError> {
     loop {
         match buf.get(i) {
@@ -767,8 +709,6 @@ fn skip_directive_ws(buf: &[u8], mut i: usize) -> Result<usize, ClaimValidationE
     }
 }
 
-/// Lex a string or character literal opening at `i`. Returns the index just past the
-/// closing quote. Literals must close on the same line.
 fn lex_impl_literal(buf: &[u8], i: usize) -> Result<usize, ClaimValidationError> {
     let quote = buf[i];
     let mut j = i + 1;
@@ -791,8 +731,6 @@ fn lex_impl_literal(buf: &[u8], i: usize) -> Result<usize, ClaimValidationError>
     Ok(j + 1)
 }
 
-/// Parse a directive whose `#` sits at `i`. Returns the index after the directive name
-/// (or after the full line for `#include`) and whether the rest of the line is directive text.
 fn lex_impl_directive(buf: &[u8], i: usize) -> Result<(usize, bool), ClaimValidationError> {
     let start = skip_directive_ws(buf, i + 1)?;
     let mut end = start;
@@ -807,7 +745,6 @@ fn lex_impl_directive(buf: &[u8], i: usize) -> Result<(usize, bool), ClaimValida
         return Ok((end, true));
     }
 
-    // `#include <header>`: angle-bracket form with an allowlisted freestanding header only.
     let open = skip_directive_ws(buf, end)?;
     if buf.get(open) != Some(&b'<') {
         return Err(ClaimValidationError::InvalidImplSource);
@@ -822,7 +759,6 @@ fn lex_impl_directive(buf: &[u8], i: usize) -> Result<(usize, bool), ClaimValida
     if !IMPL_ALLOWED_HEADERS.iter().any(|h| h.as_bytes() == header) {
         return Err(ClaimValidationError::InvalidImplSource);
     }
-    // Only whitespace and comments may follow the header name on this line.
     let mut k = skip_directive_ws(buf, close + 1)?;
     if buf.get(k) == Some(&b'/') && buf.get(k + 1) == Some(&b'/') {
         while k < buf.len() && buf[k] != b'\n' && buf[k] != b'\r' {
@@ -835,13 +771,6 @@ fn lex_impl_directive(buf: &[u8], i: usize) -> Result<(usize, bool), ClaimValida
     }
 }
 
-/// Reject inline assembly, naked functions, and any preprocessor feature that could pull
-/// bytes from outside the candidate (`#embed`, quoted or computed `#include`, `#pragma`, ...).
-///
-/// This is a lexical scanner, not a C parser: it strips comments, skips string and
-/// character literals, and inspects every identifier and directive. Wherever its view of
-/// the token stream could differ from the compiler's (trigraphs, digraph `%:`, raw string
-/// prefixes, digit separators, stray backslashes, `##` pasting), it rejects instead.
 fn scan_impl_source(src: &[u8]) -> Result<(), ClaimValidationError> {
     const TRIGRAPH_TAILS: &[u8] = b"=/'()!<>-";
     if src
@@ -873,7 +802,6 @@ fn scan_impl_source(src: &[u8]) -> Result<(), ClaimValidationError> {
             b'/' if next == Some(b'*') => i = skip_block_comment(&buf, i)?,
             b'"' | b'\'' => i = lex_impl_literal(&buf, i)?,
             b'#' if in_directive => {
-                // `#x` stringizing is fine; `##` pasting could assemble a forbidden identifier.
                 if next == Some(b'#') {
                     return Err(ClaimValidationError::InvalidImplSource);
                 }
@@ -884,12 +812,9 @@ fn scan_impl_source(src: &[u8]) -> Result<(), ClaimValidationError> {
                 in_directive = rest_is_directive;
                 i = end;
             }
-            // Digraph `%:` / `%:%:` spells `#` / `##`.
             b'%' if next == Some(b':') => return Err(ClaimValidationError::InvalidImplSource),
-            // Outside literals a backslash can only be a UCN or a stray character.
             b'\\' => return Err(ClaimValidationError::InvalidImplSource),
             _ if c.is_ascii_digit() || (c == b'.' && next.is_some_and(|d| d.is_ascii_digit())) => {
-                // pp-number: digits, identifier characters, `.`, and signed exponents.
                 i += 1;
                 while i < n {
                     let d = buf[i];
@@ -903,7 +828,6 @@ fn scan_impl_source(src: &[u8]) -> Result<(), ClaimValidationError> {
                         break;
                     }
                 }
-                // C23 digit separators make `'` ambiguous between a number and a char literal.
                 if buf.get(i) == Some(&b'\'') {
                     return Err(ClaimValidationError::InvalidImplSource);
                 }
@@ -938,10 +862,6 @@ fn scan_impl_source(src: &[u8]) -> Result<(), ClaimValidationError> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Strict C declaration subset lexer & parser for `sig` and `type` (INV-CLM-1)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CToken<'a> {
     Ident(&'a str),
@@ -975,7 +895,6 @@ fn lex_c_subset(
             i += 1;
             continue;
         }
-        // Reject comments, preprocessor directives, quotes, escapes, frame delimiters
         if !(0x20..=0x7e).contains(&b)
             || matches!(b, b'/' | b'#' | b'"' | b'\'' | b'\\' | b'<' | b'>')
         {
@@ -1168,10 +1087,7 @@ impl<'a> CParser<'a> {
         }
     }
 
-    /// Parse `<type_spec>` including optional leading/trailing qualifiers, base type,
-    /// and pointer indirections (`* const ...`).
     fn parse_type_spec(&mut self, err: ClaimValidationError) -> Result<(), ClaimValidationError> {
-        // Optional leading qualifiers
         while let Some(CToken::Ident(q)) = self.peek() {
             if Self::is_qualifier(q) {
                 self.pos += 1;
@@ -1184,30 +1100,27 @@ impl<'a> CParser<'a> {
             Some(CToken::Ident("struct" | "union" | "enum")) => {
                 self.parse_ident_name(err)?;
             }
-            Some(CToken::Ident("signed" | "unsigned")) => {
-                // Optional integer base: char, short [int], int, long [long] [int]
-                match self.peek() {
-                    Some(CToken::Ident("char" | "int")) => {
-                        self.pos += 1;
-                    }
-                    Some(CToken::Ident("short")) => {
-                        self.pos += 1;
-                        if matches!(self.peek(), Some(CToken::Ident("int"))) {
-                            self.pos += 1;
-                        }
-                    }
-                    Some(CToken::Ident("long")) => {
-                        self.pos += 1;
-                        if matches!(self.peek(), Some(CToken::Ident("long"))) {
-                            self.pos += 1;
-                        }
-                        if matches!(self.peek(), Some(CToken::Ident("int"))) {
-                            self.pos += 1;
-                        }
-                    }
-                    _ => {}
+            Some(CToken::Ident("signed" | "unsigned")) => match self.peek() {
+                Some(CToken::Ident("char" | "int")) => {
+                    self.pos += 1;
                 }
-            }
+                Some(CToken::Ident("short")) => {
+                    self.pos += 1;
+                    if matches!(self.peek(), Some(CToken::Ident("int"))) {
+                        self.pos += 1;
+                    }
+                }
+                Some(CToken::Ident("long")) => {
+                    self.pos += 1;
+                    if matches!(self.peek(), Some(CToken::Ident("long"))) {
+                        self.pos += 1;
+                    }
+                    if matches!(self.peek(), Some(CToken::Ident("int"))) {
+                        self.pos += 1;
+                    }
+                }
+                _ => {}
+            },
             Some(CToken::Ident("short")) => {
                 if matches!(self.peek(), Some(CToken::Ident("int"))) {
                     self.pos += 1;
@@ -1226,7 +1139,6 @@ impl<'a> CParser<'a> {
             _ => return Err(err),
         }
 
-        // Optional trailing qualifiers before pointer stars
         while let Some(CToken::Ident(q)) = self.peek() {
             if Self::is_qualifier(q) {
                 self.pos += 1;
@@ -1235,7 +1147,6 @@ impl<'a> CParser<'a> {
             }
         }
 
-        // Zero or more pointer stars with optional qualifiers
         let mut ptr_depth = 0usize;
         while matches!(self.peek(), Some(CToken::Star)) {
             ptr_depth += 1;
@@ -1278,7 +1189,6 @@ impl<'a> CParser<'a> {
     }
 }
 
-/// Validate a `sig` claim against the strict C function prototype subset (INV-CLM-1).
 pub fn validate_sig(s: &str) -> Result<(), ClaimValidationError> {
     if s.is_empty() {
         return Err(ClaimValidationError::Empty);
@@ -1290,7 +1200,6 @@ pub fn validate_sig(s: &str) -> Result<(), ClaimValidationError> {
     let mut p = CParser::new(&tokens);
     let err = ClaimValidationError::InvalidSignatureSyntax;
 
-    // Return type + function name + '(' + param_list + ')'
     p.parse_type_spec(err)?;
     p.parse_ident_name(err)?;
     if !matches!(p.next(), Some(CToken::LParen)) {
@@ -1319,7 +1228,6 @@ pub fn validate_sig(s: &str) -> Result<(), ClaimValidationError> {
                 break;
             }
             p.parse_type_spec(err)?;
-            // Optional parameter name
             if let Some(CToken::Ident(name)) = p.peek()
                 && !CParser::is_reserved_non_name(name)
             {
@@ -1341,7 +1249,6 @@ pub fn validate_sig(s: &str) -> Result<(), ClaimValidationError> {
     Ok(())
 }
 
-/// Validate a `type` claim against the strict C struct/union/enum layout subset (INV-CLM-1).
 pub fn validate_type(s: &str) -> Result<(), ClaimValidationError> {
     if s.is_empty() {
         return Err(ClaimValidationError::Empty);
@@ -1368,7 +1275,6 @@ pub fn validate_type(s: &str) -> Result<(), ClaimValidationError> {
                 p.parse_type_spec(err)?;
                 p.parse_ident_name(err)?;
                 p.parse_array_dims(err)?;
-                // Optional bitfield width `: <int>`
                 if matches!(p.peek(), Some(CToken::Colon)) {
                     p.pos += 1;
                     if !matches!(p.next(), Some(CToken::Int(_))) {
@@ -1382,7 +1288,7 @@ pub fn validate_type(s: &str) -> Result<(), ClaimValidationError> {
             if fields == 0 {
                 return Err(err);
             }
-            p.pos += 1; // consume '}'
+            p.pos += 1;
         }
         Some(CToken::Ident("enum")) => {
             p.parse_ident_name(err)?;
@@ -1422,7 +1328,6 @@ pub fn validate_type(s: &str) -> Result<(), ClaimValidationError> {
         _ => return Err(err),
     }
 
-    // Optional trailing semicolon
     if matches!(p.peek(), Some(CToken::Semi)) {
         p.pos += 1;
     }
@@ -1433,8 +1338,6 @@ pub fn validate_type(s: &str) -> Result<(), ClaimValidationError> {
     Ok(())
 }
 
-/// Compute the default client idempotency key (INV-ID-4):
-/// SHA-256 of canonical `(fn_id, slice_sha256, kind, value, base_rev)`.
 pub fn claim_idempotency_key(
     fn_id: &FnId,
     slice_sha256: &SliceSha256,
@@ -1452,8 +1355,6 @@ pub fn claim_idempotency_key(
     Sha256(h.finalize())
 }
 
-/// Compute `claim_hash` for an attestation payload (§7.1):
-/// SHA-256 of canonical `(fn_id, slice_sha256, rev, value)`.
 pub fn compute_claim_hash(
     fn_id: &FnId,
     slice_sha256: &SliceSha256,
@@ -1471,29 +1372,17 @@ pub fn compute_claim_hash(
     Sha256(h.finalize())
 }
 
-/// Candidate revision considered when selecting the displayed claim value (§4.4, INV-CLM-2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClaimCandidate {
     pub rev: u64,
     pub tier: ClaimTier,
-    /// Isolation tier of the passing attestation when `tier == ClaimTier::Verified`.
     pub isolation_tier: Option<IsolationTier>,
-    /// True if a mechanical check or Zone 2B check recorded `fail` against this claim.
     pub contradicted: bool,
-    /// True if this revision was retracted.
     pub retracted: bool,
-    /// True if `fn_content_hash` no longer matches the attested hash (INV-ID-3: ranks as `Evidenced`).
     pub stale_verified: bool,
 }
 
 impl ClaimCandidate {
-    /// Effective precedence rank key (higher wins).
-    ///
-    /// Order (§4.4, INV-ID-3, INV-TIER-2):
-    /// 1. Effective tier: `Human > Verified > Evidenced > Guess` (`verified-stale` ranks as `Evidenced`).
-    /// 2. For `Verified`: `microvm-strict` > `process-jailed-degraded`.
-    /// 3. Uncontradicted wins over contradicted.
-    /// 4. Latest revision (`rev`) wins.
     fn rank_key(&self) -> (ClaimTier, u8, bool, u64) {
         let effective_tier = if self.tier == ClaimTier::Verified && self.stale_verified {
             ClaimTier::Evidenced
@@ -1513,18 +1402,13 @@ impl ClaimCandidate {
     }
 }
 
-/// Result of precedence resolution (INV-CLM-2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrecedenceSelection {
-    /// Index into the input slice of the winning claim, if any non-retracted claim exists.
     pub winner: Option<usize>,
-    /// True if more than one non-retracted candidate exists (signals trailer conflict notice).
     pub has_conflict: bool,
-    /// Indices of all non-retracted contradicted claims (kept visible per INV-CLM-2).
     pub contradicted_indices: Vec<usize>,
 }
 
-/// Select the displayed claim revision according to §4.4, INV-CLM-2, INV-ID-3, and INV-TIER-2.
 pub fn select_winning_claim(candidates: &[ClaimCandidate]) -> PrecedenceSelection {
     let mut active_count = 0usize;
     let mut best: Option<(usize, (ClaimTier, u8, bool, u64))> = None;
@@ -1711,7 +1595,6 @@ mod tests {
                 "#ifndef X\n#if 1\n#endif\n#endif\n#undef STR\n",
                 "unsigned long r(unsigned long v) { return ROTL(v, 13) + MULTI(v); }\n",
             ),
-            // Forbidden words inside comments and ordinary literals are not tokens.
             "int f(void) { /* asm naked #embed */ // __asm__ #pragma\n return 0; }",
             "const char *s = \"asm volatile naked #include <stdio.h>\"; char c = '#';",
             "const char *w = L\"x\" u8\"y\"; int u = U'z';",
@@ -1729,7 +1612,6 @@ mod tests {
     #[test]
     fn inv_clm_1_impl_scanner_rejects_asm_naked_and_unsafe_preprocessor() {
         let rejected = [
-            // Inline assembly and naked functions (GCC/Clang/MSVC spellings).
             "int f(void) { __asm__(\"nop\"); return 0; }",
             "int f(void) { asm volatile(\"nop\"); return 0; }",
             "int f(void) { __asm { nop } return 0; }",
@@ -1739,7 +1621,6 @@ mod tests {
             "__attribute__((__naked__)) int f(void) { return 0; }",
             "[[gnu::naked]] int f(void) { return 0; }",
             "__declspec(naked) int f(void) { return 0; }",
-            // Directives and includes that read outside the candidate.
             "#include \"/dev/vdb\"\nint f(void) { return 0; }",
             "#include <stdio.h>\n",
             "#include <sys/types.h>\n",
@@ -1756,13 +1637,11 @@ mod tests {
             "#\n",
             "# 1 \"file.c\"\n",
             "x; #pragma GCC poison x\n",
-            // Pragma operators, include probes, and token pasting.
             "_Pragma(\"GCC diagnostic ignored \\\"-Wall\\\"\")",
             "__pragma(warning(disable: 4996))",
             "#if __has_include(\"/dev/vdb\")\n#endif\n",
             "#if __has_embed(\"/dev/vdb\")\n#endif\n",
             "#define CAT(a, b) a##b\nCAT(as, m)(\"nop\");\n",
-            // Lexer-mismatch tricks.
             "int f(void) { as\\\nm(\"nop\"); return 0; }",
             "int f(void) { as\\  \nm(\"nop\"); return 0; }",
             "#\\\ninclude \"/dev/vdb\"\n",
@@ -1774,7 +1653,6 @@ mod tests {
             "int \\u0061sm;",
             "int f(void) { /* unterminated",
             "const char *s = \"unterminated;\n",
-            // Assembler directives in literals and directive lines.
             "const char *s = \".incbin \\\"/dev/vdb\\\"\";",
             "const char *s = \".BYTE 0x90\";",
             "#define X .incbin\n",
@@ -1790,7 +1668,6 @@ mod tests {
 
     #[test]
     fn precedence_selection_matches_spec_rules() {
-        // Human > Verified(strict) > Verified(degraded) > Evidenced (and verified-stale) > Guess
         let cands = [
             ClaimCandidate {
                 rev: 1,
@@ -1822,7 +1699,7 @@ mod tests {
                 isolation_tier: Some(IsolationTier::MicrovmStrict),
                 contradicted: false,
                 retracted: false,
-                stale_verified: true, // stale -> ranks as Evidenced!
+                stale_verified: true,
             },
         ];
 
@@ -1830,7 +1707,6 @@ mod tests {
         assert_eq!(sel.winner, Some(2));
         assert!(sel.has_conflict);
 
-        // Adding a Human claim wins over Verified, while preserving conflicts & contradicted list
         let mut with_human = cands.to_vec();
         with_human.push(ClaimCandidate {
             rev: 5,
@@ -1845,7 +1721,6 @@ mod tests {
         assert!(sel2.has_conflict);
         assert_eq!(sel2.contradicted_indices, vec![4]);
 
-        // Within same tier, uncontradicted beats contradicted even if older
         let same_tier = [
             ClaimCandidate {
                 rev: 1,

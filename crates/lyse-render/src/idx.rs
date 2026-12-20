@@ -1,10 +1,3 @@
-//! Plain-text `idx/` index files (§3.5, INV-DB-5, INV-CLM-3).
-//!
-//! Each file is TSV with one `# `-prefixed column header line followed by data
-//! rows. Cells hold numbers, closed enums, canonical handles, safe-token names,
-//! and validated claim names only. Rows are sorted, so output is deterministic
-//! for any input order.
-
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
@@ -18,7 +11,6 @@ use crate::atomic::{PublishMode, sync_dir_data, write_atomic_batch_file};
 use crate::overlay::ClaimsOverlay;
 use crate::{RenderError, safe_token};
 
-/// Names of the `idx/` files, in the order [`render_idx_files`] returns them.
 pub const IDX_FILE_NAMES: [&str; 6] = [
     "functions.tsv",
     "imports.tsv",
@@ -28,7 +20,6 @@ pub const IDX_FILE_NAMES: [&str; 6] = [
     "xrefs.tsv",
 ];
 
-/// Whether a function belongs to the application or matched a library signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FnOrigin {
     App,
@@ -44,47 +35,31 @@ impl FnOrigin {
     }
 }
 
-/// One row of `facts.db` `fn`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FunctionRow {
     pub entry_va: u64,
     pub size: u64,
     pub origin: FnOrigin,
-    /// Safe-token index of the matched library signature, if any (INV-RED-3).
     pub lib_match: Option<u16>,
-    /// Symbol handle, if the binary names this function.
     pub sym: Option<Handle>,
-    /// Safe-token index of that symbol's name, if allowlisted (INV-RED-3).
     pub sym_safe_token: Option<u16>,
-    /// Basic blocks in the function.
     pub blocks: u32,
-    /// Call edges whose callee is this function.
     pub in_deg: u32,
-    /// Call edges made from this function.
     pub out_deg: u32,
-    /// Distinct strings referenced from this function.
     pub strs: u32,
     pub content_hash: Option<FnContentHash>,
-    /// T0/T1 landmark bitmask (`facts.db` `fn.flags`, `FN_FLAG_*`). Legacy rows carry
-    /// `0`. Rendered as closed host labels only; unknown bits are ignored.
     pub flags: u32,
 }
 
-/// One row of `facts.db` `imp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ImportRow {
-    /// Address of the import slot (GOT entry, IAT entry, or stub).
     pub slot_va: u64,
-    /// Address of the PLT / stub trampoline that calls through the slot, if any.
     pub stub_va: Option<u64>,
     pub sym: Handle,
-    /// Safe-token index when the imported name is on the allowlist.
     pub safe_token: Option<u16>,
-    /// Distinct functions that call this import.
     pub callers: u32,
 }
 
-/// Encoding of a scanned string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StrEncoding {
     Ascii,
@@ -104,20 +79,15 @@ impl StrEncoding {
     }
 }
 
-/// One row of `facts.db` `str`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StringRow {
     pub handle: Handle,
-    /// Length of the underlying bytes.
     pub len: u64,
     pub encoding: StrEncoding,
-    /// Cross-references that point at the string.
     pub xref_cnt: u32,
-    /// Lowest entry VA of a function that references the string.
     pub first_fn: Option<u64>,
 }
 
-/// Segment or section kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SegKind {
     Text,
@@ -143,7 +113,6 @@ impl SegKind {
     }
 }
 
-/// Segment permissions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct SegPerms {
     pub r: bool,
@@ -161,7 +130,6 @@ impl SegPerms {
     }
 }
 
-/// One row of `facts.db` `seg`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SegmentRow {
     pub va: u64,
@@ -170,11 +138,9 @@ pub struct SegmentRow {
     pub file_size: u64,
     pub perms: SegPerms,
     pub kind: SegKind,
-    /// Handle of the segment or section name.
     pub name: Option<Handle>,
 }
 
-/// Target of a call site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CallTarget {
     Direct(u64),
@@ -185,7 +151,6 @@ pub enum CallTarget {
     Indirect,
 }
 
-/// One row of `facts.db` `call`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CallRow {
     pub caller_va: u64,
@@ -193,7 +158,6 @@ pub struct CallRow {
     pub target: CallTarget,
 }
 
-/// Cross-reference kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum XrefKind {
     Call,
@@ -217,17 +181,14 @@ impl XrefKind {
     }
 }
 
-/// One row of `facts.db` `xref`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct XrefRow {
     pub from_va: u64,
     pub to_va: u64,
-    /// Entry VA of the function containing `from_va`, if any.
     pub fn_va: Option<u64>,
     pub kind: XrefKind,
 }
 
-/// Rows of one workspace that feed `idx/`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceFacts {
     pub functions: Vec<FunctionRow>,
@@ -238,12 +199,10 @@ pub struct WorkspaceFacts {
     pub xrefs: Vec<XrefRow>,
 }
 
-/// One rendered `idx/` file plus its `MANIFEST` metadata inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdxFile {
     pub name: &'static str,
     pub contents: String,
-    /// Number of data rows, excluding the column header line.
     pub rows: u64,
 }
 
@@ -252,7 +211,6 @@ impl IdxFile {
         Sha256::digest(self.contents.as_bytes())
     }
 
-    /// `MANIFEST` line data for this file at `generation` (§3.5).
     pub fn manifest_entry(&self, generation: u64) -> IdxEntry {
         IdxEntry {
             name: self.name.to_string(),
@@ -263,7 +221,6 @@ impl IdxFile {
     }
 }
 
-/// `MANIFEST.idx_files` map for a set of rendered files.
 pub fn idx_manifest_entries(files: &[IdxFile], generation: u64) -> BTreeMap<String, IdxEntry> {
     files
         .iter()
@@ -271,22 +228,10 @@ pub fn idx_manifest_entries(files: &[IdxFile], generation: u64) -> BTreeMap<Stri
         .collect()
 }
 
-/// Publish every file into `idx_dir` with mode `0444`.
-/// Call this before publishing `facts.db` and `MANIFEST` (INV-GEN-1).
-///
-/// Same as [`publish_idx_files_cached`] with an empty cache, so every file is written.
 pub fn publish_idx_files(idx_dir: &Path, files: &[IdxFile]) -> io::Result<()> {
     publish_idx_files_cached(idx_dir, files, &mut HashMap::new())
 }
 
-/// Publish the files of `files` that changed since the last call, with mode `0444`.
-///
-/// `prev_hashes` maps a file name to the SHA-256 of the contents last published by
-/// this caller. A file is skipped when its hash matches and it is still on disk.
-/// Changed files are replaced atomically with [`write_atomic_batch_file`], then
-/// `idx_dir` is synced once with [`sync_dir_data`]; only then is `prev_hashes`
-/// updated. `idx/` is a rebuildable cache (INV-GEN-1, INV-DB-1): `MANIFEST`,
-/// published after this, is the commit point and records every file's hash.
 pub fn publish_idx_files_cached(
     idx_dir: &Path,
     files: &[IdxFile],
@@ -353,8 +298,6 @@ impl Table {
     }
 }
 
-/// Function display name: claim name, else library safe token, else symbol safe
-/// token, else `sub_<va>`.
 fn fn_display(
     va: u64,
     lib: Option<u16>,
@@ -370,12 +313,8 @@ fn fn_display(
     Ok(overlay.display_fn_name(va))
 }
 
-/// Hex digits of `fn_content_hash` kept in `idx/functions.tsv`. The full hash stays
-/// in `facts.db` `fn.fn_content_hash`.
 pub const IDX_FN_HASH_PREFIX_HEX: usize = 12;
 
-/// Compact `idx/` spelling of a function content hash: `fnhash1:<12 hex>` or
-/// `range1:<12 hex>`.
 fn compact_fn_hash(h: &FnContentHash) -> String {
     let tag = match h.alg {
         FnHashAlg::LyseFnHashV1 => "fnhash1",
@@ -512,7 +451,6 @@ fn render_segments(rows: &[SegmentRow]) -> IdxFile {
     t.finish()
 }
 
-/// Host safe-token names by function entry VA: `(lib_match, sym_safe_token)`.
 type FnTokens = HashMap<u64, (Option<u16>, Option<u16>)>;
 
 fn fn_tokens(functions: &[FunctionRow]) -> FnTokens {
@@ -522,7 +460,6 @@ fn fn_tokens(functions: &[FunctionRow]) -> FnTokens {
         .collect()
 }
 
-/// [`fn_display`] for a VA that may or may not be a known function.
 fn fn_display_at(
     va: u64,
     tokens: &FnTokens,
@@ -590,8 +527,6 @@ fn render_xrefs(rows: &[XrefRow]) -> IdxFile {
     t.finish()
 }
 
-/// Render all `idx/` files for a workspace, in [`IDX_FILE_NAMES`] order.
-/// Any out-of-range safe-token index fails the whole render (INV-RED-3).
 pub fn render_idx_files(
     facts: &WorkspaceFacts,
     overlay: &ClaimsOverlay,

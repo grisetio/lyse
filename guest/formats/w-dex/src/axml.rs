@@ -1,11 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Android Binary XML (`AXML`) chunk walker and `ARSC` (`resources.arsc`)
-//! header and string-pool redactor.
-//!
-//! Every string-pool entry and package name is redacted into a canonical
-//! `str@fo:0x<off>#<hash12>` [`Handle`] (INV-RED-1..7).
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::id::Sha256;
 use lyse_proto::wire::{ErrorCode, TypedError};
@@ -28,14 +22,10 @@ pub const RES_TABLE_TYPE_SPEC_TYPE: u16 = 0x0202;
 
 const UTF8_FLAG: u32 = 1 << 8;
 
-/// `ResXMLTree_attribute` index meaning "no string" (no namespace, no raw value).
 const NO_INDEX: u32 = u32::MAX;
-/// `Res_value::dataType` for a string-pool reference.
 const RES_VALUE_TYPE_STRING: u8 = 0x03;
-/// Fixed `ResXMLTree_attribute` prefix read here: ns, name, rawValue, `Res_value`.
 const XML_ATTRIBUTE_LEN: usize = 20;
 
-/// Redacted start-element fact from an AXML stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AxmlElementFact {
     pub file_off: u64,
@@ -45,7 +35,6 @@ pub struct AxmlElementFact {
     pub attribute_count: u16,
 }
 
-/// Closed report for an Android Binary XML (`AXML`) document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AxmlReport {
     pub total_chunks: u32,
@@ -56,12 +45,9 @@ pub struct AxmlReport {
     pub namespace_count: u32,
     pub attribute_count: u32,
     pub cdata_count: u32,
-    /// SHA-256 of the root `<manifest package="...">` value. The name itself is decoded
-    /// and validated only inside this parser and never stored or returned as text.
     pub package_name_sha256: Option<Sha256>,
 }
 
-/// Closed report for one `ResTable_package` inside an `ARSC` resource table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArscPackageFact {
     pub package_id: u32,
@@ -72,7 +58,6 @@ pub struct ArscPackageFact {
     pub type_config_count: u32,
 }
 
-/// Closed report for an Android `resources.arsc` (`ARSC`) table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArscReport {
     pub declared_package_count: u32,
@@ -92,7 +77,6 @@ fn u32_le(data: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-/// Parse an Android `ResStringPool` chunk starting at `chunk_off` inside `data`.
 pub fn parse_string_pool(
     data: &[u8],
     chunk_off: usize,
@@ -192,8 +176,6 @@ fn read_axml_utf16_string(data: &[u8], off: usize, end: usize) -> Option<(usize,
     Some((start, &data[start..stop]))
 }
 
-/// Decode string `idx` of the `ResStringPool` chunk at `pool_off` to UTF-8 text. The
-/// result is used only for in-parser comparisons and hashing; it never leaves this module.
 fn pool_string(data: &[u8], pool_off: usize, pool_size: usize, idx: u32) -> Option<String> {
     let header_size = usize::from(u16_le(data, pool_off + 2)?);
     let string_count = u32_le(data, pool_off + 8)?;
@@ -229,8 +211,6 @@ fn pool_string(data: &[u8], pool_off: usize, pool_size: usize, idx: u32) -> Opti
     }
 }
 
-/// `true` for a package name Android's `PackageParser` accepts: two or more `.`-separated
-/// segments, each an ASCII letter followed by ASCII letters, digits, or `_`.
 fn is_valid_package_name(name: &str) -> bool {
     let mut segments = 0usize;
     for seg in name.split('.') {
@@ -246,12 +226,6 @@ fn is_valid_package_name(name: &str) -> bool {
     segments >= 2
 }
 
-/// SHA-256 of the `package` attribute on a root `<manifest>` start element whose
-/// attribute extension begins at `ext` and whose chunk ends at `chunk_end`.
-///
-/// The tag and attribute must both be un-namespaced, as `PackageParser` reads them. The
-/// value is the attribute's raw string, or its typed value when that is a string
-/// reference.
 fn manifest_package_sha256(
     data: &[u8],
     ext: usize,
@@ -298,7 +272,6 @@ fn manifest_package_sha256(
     None
 }
 
-/// Walk an Android Binary XML (`AXML`) stream and emit strictly redacted handles.
 pub fn parse_axml(data: &[u8], limits: &DexLimits) -> Result<AxmlReport, TypedError> {
     if data.len() < 8 {
         return Err(TypedError::new(ErrorCode::ValidationFailed, 310));
@@ -363,7 +336,6 @@ pub fn parse_axml(data: &[u8], limits: &DexLimits) -> Result<AxmlReport, TypedEr
                     let name_idx = u32_le(data, ext + 4).unwrap_or(u32::MAX);
                     let attr_cnt = u16_le(data, ext + 12).unwrap_or(0);
                     attribute_count = attribute_count.saturating_add(u32::from(attr_cnt));
-                    // Only the root element can be the manifest, as on device.
                     if elements.is_empty() {
                         package_name_sha256 =
                             manifest_package_sha256(data, ext, pos + csize, pool_loc);
@@ -398,8 +370,6 @@ pub fn parse_axml(data: &[u8], limits: &DexLimits) -> Result<AxmlReport, TypedEr
     })
 }
 
-/// Parse an Android `resources.arsc` (`ARSC`) resource table, redacting every
-/// package name and string pool strictly into handles.
 pub fn parse_arsc(data: &[u8], limits: &DexLimits) -> Result<ArscReport, TypedError> {
     if data.len() < 12 {
         return Err(TypedError::new(ErrorCode::ValidationFailed, 320));
@@ -437,7 +407,6 @@ pub fn parse_arsc(data: &[u8], limits: &DexLimits) -> Result<ArscReport, TypedEr
             }
             RES_TABLE_PACKAGE_TYPE if chdr >= 284 && pos + chdr <= pos + csize => {
                 let package_id = u32_le(data, pos + 8).unwrap_or(0);
-                // ResTable_package.name: 128 UTF-16LE code units (256 bytes) at offset +12.
                 let name_slice = &data[pos + 12..pos + 268];
                 let trimmed_len = trim_utf16_nul(name_slice);
                 let name_handle = Handle::from_raw_bytes(

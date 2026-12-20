@@ -1,6 +1,3 @@
-//! Round trips, frozen tags and codes, and cap and invariant enforcement for the
-//! `w-sleigh` protocol on both the encode and the decode side.
-
 use super::*;
 use crate::wire::{
     DaemonRequest, DaemonResponse, ErrorCode, MAX_FRAME_LEN, RunTraceResponse,
@@ -262,13 +259,11 @@ fn solve_transform_roundtrips_on_every_channel_with_fresh_tags() {
     assert_eq!(wr[4], 11);
     assert_eq!(&wr[5..], &res_body[..]);
 
-    // Fixed layout of the request head: slice, entry, mode, input count.
     assert_eq!(&body[..32], slice().as_bytes());
     assert_eq!(&body[32..40], &0x401000u64.to_le_bytes());
     assert_eq!(body[40], SolveMode::Invert.as_u8());
     assert_eq!(&body[41..45], &3u32.to_le_bytes());
 
-    // Every mode, input, goal, status, and stage kind round trips.
     for goal in [
         SolveGoal::Auto,
         SolveGoal::RetEq(0),
@@ -395,7 +390,6 @@ fn existing_tags_are_unchanged_and_other_reply_types_reject_the_new_ones() {
             WireError::UnknownTag(tag)
         );
     }
-    // A solver reply never masquerades as a trace or transfer reply.
     let internal = TypedError::new(ErrorCode::Internal, 0);
     assert_eq!(
         RunTraceResponse::from(DaemonResponse::SolveTransform(Box::new(sat_result()))),
@@ -405,20 +399,18 @@ fn existing_tags_are_unchanged_and_other_reply_types_reject_the_new_ones() {
         TransferClaimsDaemonResponse::from(DaemonResponse::EvalFn(Box::new(eval_result()))),
         TransferClaimsDaemonResponse::Error(internal)
     );
-    // Unknown variant tags inside the new messages.
     let mut body = vec![13u8];
     body.extend_from_slice(slice().as_bytes());
     body.extend_from_slice(&1u64.to_le_bytes());
     body.push(SolveMode::Summary.as_u8());
     body.extend_from_slice(&1u32.to_le_bytes());
-    body.push(9); // input tag
+    body.push(9);
     assert_eq!(
         DaemonRequest::decode_frame(&frame(&body), MAX_FRAME_LEN).unwrap_err(),
         WireError::UnknownTag(9)
     );
 }
 
-/// Encode `msg`'s body with `Encoder`, then let `patch` forge it, and decode.
 fn decode_forged<T: WireCodec + fmt::Debug>(
     msg: &T,
     patch: impl FnOnce(&mut Vec<u8>),
@@ -514,7 +506,6 @@ fn solve_request_caps_and_invariants_hold_on_both_sides() {
         &|r| r.timeout_ms = MAX_SOLVE_TIMEOUT_MS + 1,
         WireError::InvalidField,
     );
-    // The caps hold at their limits.
     let mut at_cap = solve_req();
     at_cap.inputs = (0..8)
         .map(|i| SolveInputSpec::SymBuf {
@@ -525,24 +516,18 @@ fn solve_request_caps_and_invariants_hold_on_both_sides() {
     at_cap.timeout_ms = MAX_SOLVE_TIMEOUT_MS;
     roundtrip(&WorkerRequest::SolveTransform(at_cap));
 
-    // Forged bytes are rejected on decode, before and after allocation.
     let req = solve_req();
-    // Input count above the cap.
     let e = decode_forged(&req, |b| b[41..45].copy_from_slice(&9u32.to_le_bytes()));
     assert_eq!(e.unwrap_err(), WireError::SizeLimitExceeded);
-    // SymBuf length 600 (`len` follows tag and arg_idx of the first input).
     let e = decode_forged(&req, |b| b[47..49].copy_from_slice(&600u16.to_le_bytes()));
     assert_eq!(e.unwrap_err(), WireError::SizeLimitExceeded);
-    // Unknown mode.
     let e = decode_forged(&req, |b| b[40] = 3);
     assert_eq!(e.unwrap_err(), WireError::InvalidEnum);
-    // Timeout 0 (last four bytes).
     let e = decode_forged(&req, |b| {
         let n = b.len();
         b[n - 4..].copy_from_slice(&0u32.to_le_bytes());
     });
     assert_eq!(e.unwrap_err(), WireError::InvalidField);
-    // Trailing byte.
     let e = decode_forged(&req, |b| b.push(0));
     assert_eq!(e.unwrap_err(), WireError::TrailingBytes);
 }
@@ -635,7 +620,6 @@ fn solve_result_caps_and_invariants_hold_on_both_sides() {
     );
 
     let res = sat_result();
-    // Unknown status byte, unknown reason byte, and a stage count above the cap.
     assert_eq!(
         decode_forged(&res, |b| b[0] = 6).unwrap_err(),
         WireError::InvalidEnum
@@ -648,12 +632,10 @@ fn solve_result_caps_and_invariants_hold_on_both_sides() {
         decode_forged(&res, |b| b[2..6].copy_from_slice(&65u32.to_le_bytes())).unwrap_err(),
         WireError::SizeLimitExceeded
     );
-    // A forged reason on a `Sat` result is a field error, not accepted.
     assert_eq!(
         decode_forged(&res, |b| b[1] = SolveUnknownReason::Timeout.as_u8()).unwrap_err(),
         WireError::InvalidField
     );
-    // An unknown stage kind (first stage's kind follows its callee_va).
     assert_eq!(
         decode_forged(&res, |b| b[14] = 10).unwrap_err(),
         WireError::InvalidEnum
@@ -709,7 +691,6 @@ fn eval_caps_and_invariants_hold_on_both_sides() {
         },
         WireError::InvalidField,
     );
-    // `Probe` needs a non-empty buffer: an empty one has no input bytes to perturb.
     bad_req(
         &|r| r.args[0] = EvalArg::Buf(Vec::new()),
         WireError::InvalidField,
@@ -792,7 +773,6 @@ fn eval_caps_and_invariants_hold_on_both_sides() {
     );
 
     let req = eval_req();
-    // Unknown mode, an argument count above the cap, and an unknown argument tag.
     assert_eq!(
         decode_forged(&req, |b| b[40] = 3).unwrap_err(),
         WireError::InvalidEnum
@@ -805,7 +785,6 @@ fn eval_caps_and_invariants_hold_on_both_sides() {
         decode_forged(&req, |b| b[45] = 3).unwrap_err(),
         WireError::UnknownTag(3)
     );
-    // A buffer length above the cap is refused before it is read.
     assert_eq!(
         decode_forged(&req, |b| b[46..50].copy_from_slice(&4097u32.to_le_bytes())).unwrap_err(),
         WireError::SizeLimitExceeded
@@ -815,7 +794,6 @@ fn eval_caps_and_invariants_hold_on_both_sides() {
         decode_forged(&res, |b| b[0] = 0).unwrap_err(),
         WireError::InvalidEnum
     );
-    // The probe presence flag is a strict bool.
     assert_eq!(
         decode_forged(&res, |b| {
             let probe_at = b.len() - (1 + 1 + 4 + 64 + 4 + 64);
@@ -830,14 +808,12 @@ fn eval_caps_and_invariants_hold_on_both_sides() {
 fn results_must_answer_their_request() {
     let req = solve_req();
     assert!(sat_result().answers(&req));
-    // A solution for an argument that is not a requested SymBuf, or of the wrong length.
     let mut r = sat_result();
     r.solutions[0].arg_idx = 1;
     assert!(!r.answers(&req));
     let mut r = sat_result();
     r.solutions[0].bytes.pop();
     assert!(!r.answers(&req));
-    // `Summary` never solves; `Invert` never stops at a summary.
     let summary = SolveTransformRequest {
         mode: SolveMode::Summary,
         ..solve_req()
@@ -870,7 +846,6 @@ fn results_must_answer_their_request() {
         ..eval_result()
     };
     assert!(no_probe.answers(&call));
-    // Output buffers only for `Buf` arguments, at their length.
     let mut r = no_probe.clone();
     r.out_bufs[0].0 = 1;
     assert!(!r.answers(&call));
@@ -880,7 +855,6 @@ fn results_must_answer_their_request() {
     let mut r = no_probe.clone();
     r.out_bufs[0].0 = 5;
     assert!(!r.answers(&call));
-    // Tap hits only at requested taps and within their length.
     let mut r = no_probe.clone();
     r.tap_hits[0].va += 1;
     assert!(!r.answers(&call));
@@ -890,7 +864,6 @@ fn results_must_answer_their_request() {
     let mut r = no_probe.clone();
     r.tap_hits[0].bytes.truncate(8);
     assert!(r.answers(&call));
-    // Memory diffs only inside a requested capture range.
     let mut r = no_probe.clone();
     r.mem_diffs[0].va = 0x60_0000 + 254;
     assert!(!r.answers(&call));

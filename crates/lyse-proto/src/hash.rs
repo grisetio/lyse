@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust SHA-256 (FIPS 180-4), HMAC-SHA256 (RFC 2104 / RFC 4231),
-//! and canonical hex helpers with zero external dependencies.
-
 const INITIAL_STATE: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
@@ -81,7 +78,6 @@ const K: [u32; 64] = [
     0xc671_78f2,
 ];
 
-/// Incremental FIPS 180-4 SHA-256 hasher.
 #[derive(Clone)]
 pub struct Sha256Hasher {
     state: [u32; 8],
@@ -226,14 +222,12 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(h);
 }
 
-/// Compute SHA-256 over a byte slice.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256Hasher::new();
     h.update(data);
     h.finalize()
 }
 
-/// Streaming HMAC-SHA256 (RFC 2104).
 #[derive(Clone)]
 pub struct HmacSha256 {
     inner: Sha256Hasher,
@@ -275,14 +269,12 @@ impl HmacSha256 {
     }
 }
 
-/// Compute HMAC-SHA256(key, data).
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut mac = HmacSha256::new(key);
     mac.update(data);
     mac.finalize()
 }
 
-/// Encode bytes as lowercase hex.
 pub fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -293,7 +285,6 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Decode strictly lowercase hex into a `Vec<u8>`.
 pub fn hex_decode_lower(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
     let (chunks, rem) = bytes.as_chunks::<2>();
@@ -309,7 +300,6 @@ pub fn hex_decode_lower(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decode strictly lowercase hex into a fixed-size byte array.
 pub fn hex_decode_lower_fixed<const N: usize>(s: &str) -> Option<[u8; N]> {
     let bytes = s.as_bytes();
     let (chunks, rem) = bytes.as_chunks::<2>();
@@ -358,7 +348,6 @@ mod tests {
 
     #[test]
     fn rfc_4231_hmac_sha256_vectors() {
-        // Test Case 1
         let key1 = [0x0bu8; 20];
         let data1 = b"Hi There";
         assert_eq!(
@@ -366,13 +355,11 @@ mod tests {
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
         );
 
-        // Test Case 2
         assert_eq!(
             hex_encode(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
 
-        // Test Case 3
         let key3 = [0xaau8; 20];
         let data3 = [0xddu8; 50];
         assert_eq!(
@@ -380,7 +367,6 @@ mod tests {
             "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
         );
 
-        // Test Case 4
         let key4 = hex_decode_lower("0102030405060708090a0b0c0d0e0f10111213141516171819").unwrap();
         let data4 = [0xcdu8; 50];
         assert_eq!(
@@ -388,7 +374,6 @@ mod tests {
             "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
         );
 
-        // Test Case 6 (key > 64 bytes)
         let key6 = [0xaau8; 131];
         let data6 = b"Test Using Larger Than Block-Size Key - Hash Key First";
         assert_eq!(
@@ -396,7 +381,6 @@ mod tests {
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
 
-        // Test Case 7 (key > 64 bytes and data > 64 bytes)
         let key7 = [0xaau8; 131];
         let data7 = b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.";
         assert_eq!(

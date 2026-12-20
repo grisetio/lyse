@@ -29,7 +29,6 @@ LLVM = os.environ["LLVM_BIN"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 TARGETS = [
-    # name, isa, source, ld flags, clang flags
     ("x86_64_pic", "X86_64", "switch.c", ["-shared"], ["--target=x86_64-linux-gnu", "-fPIC"]),
     ("x86_64_abs", "X86_64", "switch.c", ["-static"], ["--target=x86_64-linux-gnu", "-fno-pic"]),
     ("x86_pic", "X86", "switch.c", ["-shared"], ["--target=i386-linux-gnu", "-fPIC"]),
@@ -86,7 +85,7 @@ def tables(asm):
         while i < len(lines):
             line = lines[i].strip()
             if re.match(r"b\s+LBB\d+_\d+$", line):
-                width = 0  # a table of branch instructions is code
+                width = 0
                 targets.append(("slot", len(targets)))
             elif line.split()[0] in DATA_WIDTHS:
                 width = DATA_WIDTHS[line.split()[0]]
@@ -151,19 +150,15 @@ def main():
                 parts = line.split()
                 if len(parts) >= 8 and parts[3] == "FUNC":
                     funcs.append((parts[7], int(parts[1], 16), int(parts[2])))
-            # Shared objects list exported functions in both `.dynsym` and `.symtab`.
             funcs = sorted(set(funcs), key=lambda f: (f[1], f[0]))
-            # Function index in the module = order of `.type <name>,@function` / `%function`.
             order = re.findall(r"\.type\s+(\w+),\s*[@%]function", text)
             tabs = tables(text)
             dis = run(f"{LLVM}/llvm-objdump", "-d", "--no-show-raw-insn", elf)
-            # x86 has no mapping symbols: tables inside `.text` disassemble as garbage.
             inline = [(labels[t], labels[t] + len(targets) * width)
                       for tlist in tabs.values() for t, targets, width in tlist]
             starts = []
             for line in dis.splitlines():
                 m = re.match(r"^\s*([0-9a-f]+):\s", line)
-                # Data in code is printed as raw bytes and a `.word`/`.short`/`.byte` directive.
                 if m and not re.search(r"\t\.(word|short|hword|byte|long)\b", line):
                     va = int(m.group(1), 16)
                     if not any(lo <= va < hi for lo, hi in inline):

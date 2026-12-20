@@ -1,8 +1,3 @@
-//! Real end-to-end verification tests for `w-verify` (NO MOCKS for emulation!).
-//!
-//! Compiles real C functions with `clang` + `ld.lld` into x86-64 and AArch64 ELF
-//! (and Mach-O) binaries and executes the full 3-process `icicle-vm` pipeline.
-
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -59,7 +54,6 @@ fn test_config() -> VerifierConfig {
     }
 }
 
-/// Compile C source into a statically linked ELF executable using `clang` + `ld.lld`.
 fn build_elf(triple: &str, entry_sym: &str, c_source: &str) -> Vec<u8> {
     let id = FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -105,7 +99,6 @@ fn build_elf(triple: &str, entry_sym: &str, c_source: &str) -> Vec<u8> {
     bytes
 }
 
-/// Compile C source into a Mach-O `.o` object using `clang`.
 fn build_macho_obj(triple: &str, c_source: &str) -> Vec<u8> {
     let id = FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -212,7 +205,6 @@ uint64_t entry(void) { return SECRET_CONST[0]; }
     assert_eq!(verdict.coverage.total_blocks, 0);
     assert!(verdict.fail_feedback.is_none());
 
-    // Wrong bytes at index 3 -> Fail with stingy feedback (never reveals target bytes!).
     let mut wrong = expected.clone();
     wrong[3] = 0x00;
     let mut req_fail = req_pass;
@@ -294,7 +286,6 @@ uint64_t crc_step(uint64_t x, uint64_t y) {
         assert!(v_fail.fail_feedback.is_some());
     }
 
-    // Mach-O ARM64 `.o` bytes mode check.
     let macho = build_macho_obj("arm64-apple-darwin", src);
     let (va, hash) = fn_va_and_hash(&macho, "crc_step");
     let req_macho = VerifyRequest {
@@ -339,7 +330,6 @@ uint64_t mix_crc(uint64_t x, uint64_t y) {
     return acc;
 }
 "#;
-    // Semantically equivalent candidate written differently so machine bytes differ.
     let cand_src = r#"
 #include <stdint.h>
 uint64_t cand_mix(uint64_t a, uint64_t b) {
@@ -394,9 +384,6 @@ uint64_t cand_mix(uint64_t a, uint64_t b) {
     assert!(verdict.assumptions.windows(2).all(|w| w[0] < w[1]));
 }
 
-/// A candidate may use `uint64_t` without including `<stdint.h>`: the verifier
-/// prepends the freestanding headers. The default `uint64_t` domain
-/// (`0..=i64::MAX`, as a claim spec writes it) also covers the top half.
 #[test]
 fn equiv_candidate_without_includes_compiles_and_passes_on_full_u64_range() {
     let target_src = r#"
@@ -438,15 +425,12 @@ uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }
     }
 }
 
-/// Distinguishes a candidate that diverges only above `i64::MAX`: before
-/// `U64` domains reached the top half, this claim passed.
 #[test]
 fn equiv_default_u64_domain_catches_top_half_divergence() {
     let target_src = r#"
 #include <stdint.h>
 uint64_t half(uint64_t a) { return a >> 1; }
 "#;
-    // Signed shift: equal to `a >> 1` only while bit 63 is clear.
     let cand_src = "uint64_t half(uint64_t a) { return (uint64_t)((int64_t)a >> 1); }";
     let elf = build_elf("x86_64-unknown-linux-gnu", "half", target_src);
     let (va, hash) = fn_va_and_hash(&elf, "half");
@@ -476,16 +460,12 @@ uint64_t half(uint64_t a) { return a >> 1; }
     );
 }
 
-/// A candidate clang rejects never ran: `Inconclusive(CompileError)`, no case,
-/// no feedback, and nothing of clang's diagnostics in the verdict. A missing
-/// clang is a verifier error, not a verdict on the claim.
 #[test]
 fn candidate_that_does_not_compile_is_inconclusive_and_leaks_no_diagnostics() {
     let target_src = r#"
 #include <stdint.h>
 uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }
 "#;
-    // clang quotes the offending line and the undeclared name in its stderr.
     const MARKER: &str = "lyse_leak_marker_c0ffee";
     let broken = format!(
         "uint64_t add_xor(uint64_t a, uint64_t b) {{ return (a + b) ^ {MARKER} \"0x33\" }}"
@@ -496,7 +476,6 @@ uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }
     let arch_abi = parsed.arch_abi.expect("arch_abi");
     let cfg = test_config();
 
-    // The compiler itself does fail, and its stderr does name the marker.
     let err = compile_candidate_object(
         &broken,
         arch_abi,
@@ -547,7 +526,6 @@ uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }
             );
         }
 
-        // Without a clang there is no verdict at all.
         let mut no_clang = test_config();
         no_clang.clang_path = Some(PathBuf::from("/nonexistent/lyse-test/clang"));
         let mut good = req.clone();
@@ -666,7 +644,6 @@ uint64_t buggy(uint64_t x, uint64_t y) {
     assert_eq!(fb.observable, ObservableKind::ReturnValue);
     assert!(fb.target_pc >= va);
 
-    // INV-ATT-5: Target's return value (0x777788889999aaaa) MUST NEVER appear in feedback!
     let hex = fb.diverging_input_hex();
     assert!(!hex.contains("777788889999aaaa"));
     assert!(!hex.contains("aaaa999988887777"));
@@ -820,9 +797,6 @@ uint64_t honest_fn(uint64_t x) { return x ^ 0x1234ULL; }
     let elf = build_elf("x86_64-unknown-linux-gnu", "honest_fn", target_src);
     let (va, hash) = fn_va_and_hash(&elf, "honest_fn");
 
-    // Hostile candidate attempts to read the target function's machine code at `va`.
-    // Because target executable segments are NEVER mapped in candidate-emu (INV-2B-6),
-    // this read MUST fault, producing Fail with ObservableKind::Fault!
     let hostile_cand = format!(
         r#"
 #include <stdint.h>
@@ -868,16 +842,12 @@ uint64_t clean_fn(uint64_t x) { return (x << 1) ^ 0x55ULL; }
     let elf = build_elf("x86_64-unknown-linux-gnu", "clean_fn", target_src);
     let (va, hash) = fn_va_and_hash(&elf, "clean_fn");
 
-    // Distinctive 256-bit seed: four copies of 0x4c59534553454544 ("LYSESEED").
     let marker: u64 = 0x4c59_5345_5345_4544;
     let mut seed = [0u8; 32];
     for chunk in seed.as_chunks_mut::<8>().0 {
         *chunk = marker.to_le_bytes();
     }
 
-    // Hostile candidate scans its own stack pages looking for the 64-bit seed marker.
-    // If found, it returns a bogus sentinel 0xDEADBEEF to trigger Fail; if NOT found
-    // (as required by INV-2B-5), it returns the normal value and passes!
     let scanner_cand = r#"
 #include <stdint.h>
 uint64_t scan_for_seed(uint64_t x) {
@@ -993,7 +963,6 @@ uint64_t cand_transform(uint64_t x, uint8_t *out_buf) {
         },
     ];
 
-    // 1. Matching candidate passes and records StubbedExternals assumption.
     let req_good = VerifyRequest {
         nonce: [0x77; 32],
         seed: [0x88; 32],
@@ -1020,7 +989,6 @@ uint64_t cand_transform(uint64_t x, uint8_t *out_buf) {
             .contains(&AssumptionCode::StubbedExternals)
     );
 
-    // 2. Wrong stub argument -> Fail(StubCallSeq).
     let mut req_bad_stub = req_good.clone();
     req_bad_stub.claim_value = ClaimValue::Impl(ImplClaimValue {
         source: bad_stub_arg_cand.to_string(),
@@ -1034,7 +1002,6 @@ uint64_t cand_transform(uint64_t x, uint8_t *out_buf) {
         ObservableKind::StubCallSeq
     );
 
-    // 3. Wrong out-buffer mutation -> Fail(OutBuffer).
     let mut req_bad_buf = req_good;
     req_bad_buf.claim_value = ClaimValue::Impl(ImplClaimValue {
         source: bad_outbuf_cand.to_string(),
@@ -1120,7 +1087,6 @@ uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }
     }
 }
 
-/// `Equiv` request for `entry_sym` in `elf` against `cand_src`.
 fn equiv_req(
     elf: &[u8],
     entry_sym: &str,
@@ -1161,8 +1127,6 @@ fn buf_domain(idx: u8, ty: DomainParamType, len: i64) -> InputParamDomain {
     }
 }
 
-/// Calls that leave the binary's executable code (an unresolved weak import that
-/// links to address 0, a raw `syscall`) are `Inconclusive(UnstubbedCall)`.
 #[test]
 fn equiv_inconclusive_unstubbed_call() {
     let import_src = r#"
@@ -1199,8 +1163,6 @@ uint64_t raw_getpid(uint64_t x) {
     }
 }
 
-/// Closure mode: internal callees run natively (no stubs needed). A correct
-/// candidate passes; a candidate that differs only inside a callee fails.
 #[test]
 fn equiv_closure_runs_internal_callees_natively() {
     let target_src = r#"
@@ -1260,8 +1222,6 @@ uint64_t cand(uint64_t x, uint64_t y) {
     }
 }
 
-/// Unbounded recursion inside the closure stops at the call-depth bound and is
-/// `Inconclusive(BudgetExhausted)`, not a crash or an `UnstubbedCall`.
 #[test]
 fn equiv_closure_call_depth_is_bounded() {
     let target_src = r#"
@@ -1290,8 +1250,6 @@ uint64_t deep_root(uint64_t n) { return deep(n + 1000); }
     );
 }
 
-/// `-O2` auto-vectorized integer buffer code (SSE2 / NEON integer lanes) runs
-/// natively: no `FpSimd` abort, and an off-by-one in one lane is caught.
 #[test]
 fn equiv_o2_vectorized_integer_buffer_code_passes() {
     let target_src = r#"
@@ -1353,8 +1311,6 @@ uint64_t cand(const uint32_t *in, uint8_t *out) {
     }
 }
 
-/// A 16-case switch compiled to a jump table behind a 32-bit magic-constant guard:
-/// greybox mutation with the root function's immediates reaches every block.
 #[test]
 fn equiv_switch_jump_table_and_magic_constant_reach_full_coverage() {
     let target_src = r#"
@@ -1435,9 +1391,6 @@ uint64_t cand(uint64_t key, uint64_t sel, uint64_t x) {
     }
 }
 
-/// 32-bit x86/Arm and RISC-V/MIPS targets parse and hash (so `fn_id` binding works),
-/// but the attestation wire has no triple for them, so every mode is `Unsupported`
-/// and no candidate is compiled or run.
 #[test]
 fn non_64_bit_and_riscv_mips_targets_are_unsupported() {
     let src = r#"
@@ -1454,7 +1407,6 @@ uint32_t add3(uint32_t x) { return x + 3u; }
         let parsed = parse_target_slice(&elf, SliceId::Thin).expect("parse target");
         let va = parsed.symbols["add3"] & !1;
         let hash = parsed.analyze_function(va).map(|(_, h)| h);
-        // Native disassembly (and so hashing) exists for x86 and AArch32 only.
         assert_eq!(
             hash.is_some(),
             triple.starts_with("i386") || triple.starts_with("armv7"),
@@ -1504,7 +1456,7 @@ uint64_t spin_forever(uint64_t x) {
     let (va, hash) = fn_va_and_hash(&elf, "spin_forever");
 
     let mut cfg = test_config();
-    cfg.insn_budget = 200; // tightly bounded budget
+    cfg.insn_budget = 200;
 
     let req = VerifyRequest {
         nonce: [0x22; 32],
@@ -1666,7 +1618,6 @@ uint64_t bump_global(uint64_t x) {
     let g_va = *parsed.symbols.get("G_STATE").expect("G_STATE sym");
     let (va, hash) = fn_va_and_hash(&elf, "bump_global");
 
-    // Matching candidate mutates G_STATE at its exact target data VA (mapped in candidate-emu!).
     let good_cand = format!(
         r#"
 #include <stdint.h>
@@ -1677,7 +1628,6 @@ uint64_t cand_bump(uint64_t x) {{
 }}
 "#
     );
-    // Buggy candidate returns the right value but forgets to update G_STATE!
     let bad_cand = r#"
 #include <stdint.h>
 uint64_t cand_bump(uint64_t x) {
@@ -1736,7 +1686,6 @@ uint64_t sat_mul(uint64_t a, uint64_t b) {
     return p > 100000 ? 100000 : p;
 }
 "#;
-    // Buggy `plain-cli` candidate from Track E2: drops the 16-bit masks.
     let buggy_cand = r#"
 #include <stdint.h>
 uint64_t sat_mul(uint64_t a, uint64_t b) {
@@ -1754,7 +1703,6 @@ uint64_t sat_mul(uint64_t a, uint64_t b) {
         u64_domain(1, 0, 1 << 40, vec![0, 1, 2, 255, 65535, 65536]),
     ];
 
-    // 1. Correct candidate must pass 1024 cases + full boundary product.
     let req_good = VerifyRequest {
         nonce: [0x66; 32],
         seed,
@@ -1779,7 +1727,6 @@ uint64_t sat_mul(uint64_t a, uint64_t b) {
     assert!(v_good.coverage.meets_threshold_bps(9000));
     assert!(v_good.fail_feedback.is_none());
 
-    // 2. Buggy mask-omitting candidate MUST fail with stingy FailFeedback!
     let mut req_bad = req_good.clone();
     req_bad.claim_value = ClaimValue::Impl(ImplClaimValue {
         source: buggy_cand.to_string(),
@@ -1791,7 +1738,6 @@ uint64_t sat_mul(uint64_t a, uint64_t b) {
     let fb = v_bad.fail_feedback.expect("stingy fail feedback present");
     assert_eq!(fb.observable, ObservableKind::ReturnValue);
     assert!(fb.target_pc >= va);
-    // INV-ATT-5: diverging_input encodes only the two 8-byte concrete arguments (no outputs).
     assert_eq!(fb.diverging_input.len(), 16);
     let a = u64::from_le_bytes(fb.diverging_input[0..8].try_into().unwrap());
     let b = u64::from_le_bytes(fb.diverging_input[8..16].try_into().unwrap());
@@ -1802,8 +1748,6 @@ uint64_t sat_mul(uint64_t a, uint64_t b) {
         "reported counterexample ({a}, {b}) must actually diverge"
     );
 
-    // 3. Even with NO explicit boundary_values declared, classic width boundaries
-    //    and log-uniform sampling must still reject the mask-omitting candidate!
     let mut req_no_declared = req_good;
     req_no_declared.claim_value = ClaimValue::Impl(ImplClaimValue {
         source: buggy_cand.to_string(),
@@ -1841,7 +1785,6 @@ uint64_t fresh_fn(uint64_t x) { return (x ^ 0x5aULL) + 3ULL; }
     };
 
     for mode in [CheckMode::Equiv, CheckMode::Bytes] {
-        // (a) Non-zero wrong expected_fn_hash MUST still return Inconclusive(FnHashMismatch) (INV-2B-7).
         let req_mismatch = VerifyRequest {
             nonce: [0x91; 32],
             seed: [0x92; 32],
@@ -1869,8 +1812,6 @@ uint64_t fresh_fn(uint64_t x) { return (x ^ 0x5aULL) + 3ULL; }
         assert_eq!(v_mismatch.fn_content_hash, real_hash);
         assert_eq!(v_mismatch.cases_run, 0);
 
-        // (b) Unset/zero expected_fn_hash allows fresh binding (INV-ID-3) and returns the
-        //     exact recomputed fn_content_hash in TypedVerdict.
         let mut req_zero = req_mismatch;
         req_zero.expected_fn_hash = zero_hash;
         let v_fresh = run_verify_check(&test_config(), &elf, &req_zero).unwrap();
@@ -1948,7 +1889,6 @@ uint64_t clean_add(uint64_t x) { return x + 7ULL; }
 
     let cfg = test_config();
     for (name, src) in hostile_sources {
-        // 1. Direct Zone 2B compiler check MUST independently reject (A3 defense-in-depth).
         let compile_err = compile_candidate_object(
             src,
             arch_abi,
@@ -1961,7 +1901,6 @@ uint64_t clean_add(uint64_t x) { return x + 7ULL; }
             "expected DisallowedSource for {name}, got {compile_err:?}"
         );
 
-        // 2. End-to-end `run_verify_check` MUST NEVER produce `Pass`.
         let req = VerifyRequest {
             nonce: [0xa5; 32],
             seed: [0x5a; 32],
@@ -1997,7 +1936,6 @@ uint64_t clean_add(uint64_t x) { return x + 7ULL; }
     }
 }
 
-/// Compile C source into a relocatable `.o`/`.obj` object using `clang` (no linking).
 fn build_reloc_obj(triple: &str, c_source: &str) -> Vec<u8> {
     let id = FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -2059,7 +1997,6 @@ uint64_t cand_dispatch(uint64_t x, uint64_t y) {
     return (a >> 1) ^ (y + 17ULL);
 }
 "#;
-    // Linked ELF version where `target_helper_alpha` is resolved to a concrete VA.
     let target_linked_src = r#"
 #include <stdint.h>
 __attribute__((noinline))
@@ -2075,8 +2012,6 @@ uint64_t target_dispatch(uint64_t x, uint64_t y) {
 
     let cfg = test_config();
     for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
-        // (a) Direct relocatable ELF `.o` vs `.o` comparison with different function
-        //     names AND different relocation target symbols.
         let target_o = build_reloc_obj(triple, target_obj_src);
         let cand_o = build_reloc_obj(triple, cand_obj_src);
         let summary = diff_elf_coff_objects(
@@ -2099,8 +2034,6 @@ uint64_t target_dispatch(uint64_t x, uint64_t y) {
         assert_eq!(summary.matched_insns, summary.total_insns);
         assert_eq!(summary.first_mismatch_offset, None);
 
-        // (b) Linked ELF executable (concrete relocated call VA) vs candidate `.o`
-        //     through `check_impl_bytes_with_summary` AND full `run_verify_check`.
         let elf = build_elf(triple, "target_dispatch", target_linked_src);
         let parsed = parse_target_slice(&elf, SliceId::Thin).unwrap();
         let va = *parsed
@@ -2166,8 +2099,6 @@ uint64_t target_dispatch(uint64_t x, uint64_t y) {
 
 #[test]
 fn w2_objdiff_fuzzy_score_and_stingy_feedback_inv_att_5() {
-    // Target embeds distinctive secret symbol names and a distinctive 64-bit constant
-    // to prove INV-ATT-5 redaction on bytes-mode failure feedback.
     let target_src = r#"
 #include <stdint.h>
 __attribute__((noinline))
@@ -2193,8 +2124,6 @@ uint64_t LYSE_SECRET_TARGET_FN_9f8e7d(uint64_t x, uint64_t y) {
     return (b + x) ^ (y >> 1);
 }
 "#;
-    // Slightly different candidate: matches almost every instruction, differing only
-    // in the final shift/xor constant.
     let slightly_diff_cand = r#"
 #include <stdint.h>
 extern uint64_t cand_callee(uint64_t x);
@@ -2214,7 +2143,6 @@ uint64_t cand_fn(uint64_t x, uint64_t y) {
     let secret_be = secret_const.to_be_bytes();
 
     for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
-        // (a) Direct `.o` vs `.o` fuzzy score via `diff_elf_coff_objects`.
         let target_o = build_reloc_obj(triple, target_obj_src);
         let cand_o = build_reloc_obj(triple, slightly_diff_cand);
         let obj_summary = diff_elf_coff_objects(
@@ -2239,7 +2167,6 @@ uint64_t cand_fn(uint64_t x, uint64_t y) {
         assert!(obj_summary.first_mismatch_offset.is_some());
         assert!(!obj_summary.is_exact_match());
 
-        // (b) End-to-end `check_impl_bytes_with_summary` on linked ELF.
         let elf = build_elf(triple, "LYSE_SECRET_TARGET_FN_9f8e7d", target_src);
         let parsed = parse_target_slice(&elf, SliceId::Thin).unwrap();
         let va = *parsed
@@ -2285,7 +2212,6 @@ uint64_t cand_fn(uint64_t x, uint64_t y) {
         let fb = verdict.fail_feedback.expect("stingy fail feedback");
         assert_eq!(fb.observable, ObservableKind::OutBuffer);
         assert_eq!(fb.target_pc, va + mismatch_off);
-        // Bounded 16-byte numeric feedback: first_off(8) + match_bps(2) + total(2) + matched(2) + kind(1) + flags(1).
         assert_eq!(fb.diverging_input.len(), 16);
         let encoded_off = u64::from_le_bytes(fb.diverging_input[0..8].try_into().unwrap());
         let encoded_bps = u16::from_le_bytes(fb.diverging_input[8..10].try_into().unwrap());
@@ -2295,7 +2221,6 @@ uint64_t cand_fn(uint64_t x, uint64_t y) {
         assert_ne!(encoded_kind, BytesDiffKind::None);
         assert_eq!(fb.diverging_input[15] & 1, 1, "used_objdiff flag bit set");
 
-        // INV-ATT-5: NEVER leak raw target symbol names, callee names, or target constants.
         let hex = fb.diverging_input_hex();
         assert!(!hex.contains("5ec7e7c0ffee1234"));
         assert!(!hex.contains("3412eeffc0e7c75e"));
@@ -2353,7 +2278,6 @@ uint64_t coff_cand_work(uint64_t x, uint64_t y) {
     let cand_match_obj = build_reloc_obj(triple, matching_cand_src);
     let cand_diff_obj = build_reloc_obj(triple, fuzzy_diff_cand_src);
 
-    // 1. Direct COFF `.obj` vs `.obj` relocation-aware exact match.
     let s_match = diff_elf_coff_objects(
         &target_obj,
         &cand_match_obj,
@@ -2366,7 +2290,6 @@ uint64_t coff_cand_work(uint64_t x, uint64_t y) {
     assert!(s_match.is_exact_match());
     assert_eq!(s_match.first_mismatch_offset, None);
 
-    // 2. Direct COFF `.obj` vs `.obj` fuzzy partial match.
     let s_diff = diff_elf_coff_objects(
         &target_obj,
         &cand_diff_obj,
@@ -2381,8 +2304,6 @@ uint64_t coff_cand_work(uint64_t x, uint64_t y) {
     );
     assert!(s_diff.first_mismatch_offset.is_some());
 
-    // 3. `check_impl_bytes_with_summary` on a PE/COFF target returns `Unsupported` with
-    //    `ConstOnly` (S2: `pe-x86_64` `check-bytes` is `degraded(const_only)` per §8.1).
     let cfg = test_config();
     let parsed = parse_target_slice(&target_obj, SliceId::Thin).expect("parse COFF target");
     let va = *parsed.symbols.get("coff_work").expect("coff_work sym");
@@ -2438,13 +2359,11 @@ uint64_t macho_mix(uint64_t x, uint64_t y) {
     let macho = build_macho_obj("arm64-apple-darwin", src);
     let macho_diff = build_macho_obj("arm64-apple-darwin", diff_src);
 
-    // Direct `diff_elf_coff_objects` cleanly reports UnsupportedContainer for Mach-O.
     assert_eq!(
         diff_elf_coff_objects(&macho, &macho_diff, None, None),
         Err(BytesDiffError::UnsupportedContainer)
     );
 
-    // `check_impl_bytes_with_summary` falls back cleanly to `object` relocation masking.
     let cfg = test_config();
     let parsed = parse_target_slice(&macho, SliceId::Thin).expect("parse Mach-O");
     let va = *parsed.symbols.get("macho_mix").expect("macho_mix sym");

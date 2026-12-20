@@ -3,7 +3,7 @@ name = "w-wasm"
 version = "0.1.0"
 edition = "2024"
 license-file = "../../../LICENSE"
-description = "lyse Wave 2 WebAssembly format worker: static wasmparser-based parsing and validation into closed facts"
+description = "lyse WebAssembly format worker: static wasmparser-based parsing and validation into closed facts"
 publish = false
 
 [lib]
@@ -14,10 +14,6 @@ path = "src/lib.rs"
 name = "w-wasm"
 path = "src/main.rs"
 
-# `wasmparser` (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) is the
-# parser and validator inside the pinned `wasm-tools` 1.264.0 release. The
-# `serde`, `component-model` (semver), and `hash-collections` (hashbrown,
-# indexmap) features are off, so its only dependency is `bitflags`.
 [dependencies]
 lyse-proto = { path = "../../../crates/lyse-proto" }
 wasmparser = { version = "=0.264.0", default-features = false, features = ["std", "validate", "features", "simd"] }

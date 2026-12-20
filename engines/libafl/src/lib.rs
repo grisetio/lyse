@@ -1,21 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `lyse-engine-libafl`: the Wave 2 fuzzing engine (docs/ARCHITECTURE.md §9.4,
-//! docs/SOTA-STACK.md: LibAFL 0.16.1 with a custom Icicle executor).
-//!
-//! The engine fuzzes one function of a sample and reports unique crashes as
-//! closed, `Evidenced`-capped [`wire::Finding`]s:
-//!
-//! - [`executor`] holds the [`executor::Target`] trait, AFL-style edge
-//!   coverage, the deterministic pure-Rust [`executor::Driver`], and the
-//!   [`executor::CrashCollector`] that both loops share.
-//! - [`corpus`] is the content-addressed corpus, the on-disk store named by
-//!   SHA-256, and the ddmin minimizer.
-//! - [`wire`] is the closed message set and its strict codec. Input bytes
-//!   never cross it; only [`wire::InputId`]s do (INV-RED-1, INV-RED-5).
-//! - `icicle` and `fuzz` (feature `libafl-fuzz`) add the icicle-vm target and
-//!   the LibAFL 0.16.1 fuzzing loop.
-
 pub mod corpus;
 pub mod executor;
 pub mod wire;
@@ -35,7 +19,6 @@ use crate::corpus::DiskStore;
 use crate::executor::{Driver, DriverConfig, Event, Target};
 use crate::wire::{CampaignSpec, CampaignStats, FuzzRequest, FuzzResponse, LoopKind, MAX_MSG_LEN};
 
-/// Numeric details carried in [`TypedError::detail`]. Numbers only.
 pub mod detail {
     pub const NONE: u64 = 0;
     pub const BACKEND_NOT_BUILT: u64 = 1;
@@ -50,22 +33,14 @@ pub mod detail {
     pub const LOOP_NOT_BUILT: u64 = 10;
 }
 
-/// Why a campaign could not run. Closed and text-free (INV-RED-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineError {
-    /// This build has no live target (the `libafl-fuzz` feature is off).
     BackendNotBuilt,
-    /// The SLEIGH processor specs could not be loaded.
     SleighUnavailable,
-    /// The sample could not be read or parsed.
     LoadFailed,
-    /// The sample's architecture has no icicle target.
     UnsupportedArch,
-    /// `entry_va` is not inside an executable segment.
     EntryUnmapped,
-    /// The LibAFL loop failed.
     LoopFailed,
-    /// The requested loop is not built (LibAFL without `libafl-fuzz`).
     LoopNotBuilt,
 }
 
@@ -86,7 +61,6 @@ const fn err(code: ErrorCode, d: u64) -> FuzzResponse {
     FuzzResponse::Error(TypedError::new(code, d))
 }
 
-/// Builds the target for a campaign.
 pub type TargetFactory = Box<dyn FnMut(&CampaignSpec) -> Result<Box<dyn Target>, EngineError>>;
 
 pub struct Service {
@@ -104,8 +78,6 @@ impl Service {
         }
     }
 
-    /// Run one request, streaming `Finding`/`Progress` frames through `out`,
-    /// and finish with exactly one `Done` or `Error`.
     pub fn handle(
         &mut self,
         req: &FuzzRequest,
@@ -125,7 +97,6 @@ impl Service {
             Err(e) => return out(&FuzzResponse::Error(engine_error(e))),
         };
 
-        // Resolve seeds by content address. Bad ones are counted, not fatal.
         let mut seeds = Vec::new();
         let mut rejected = 0u32;
         for id in &spec.seeds {
@@ -199,17 +170,13 @@ pub fn driver_config(spec: &CampaignSpec) -> DriverConfig {
     }
 }
 
-/// One inbound frame.
 pub enum Inbound {
     Request(Box<FuzzRequest>),
-    /// The payload was read in full but does not decode. Framing is intact.
     Malformed,
-    /// The length prefix exceeds the cap. Framing is lost; the caller stops.
     Oversized,
     Eof,
 }
 
-/// Read one length-prefixed request frame.
 pub fn read_inbound<R: Read>(input: &mut R) -> io::Result<Inbound> {
     let mut len_buf = [0u8; 4];
     match input.read_exact(&mut len_buf) {
@@ -229,7 +196,6 @@ pub fn read_inbound<R: Read>(input: &mut R) -> io::Result<Inbound> {
     })
 }
 
-/// Write one response frame.
 pub fn write_response<W: Write>(w: &mut W, resp: &FuzzResponse) -> io::Result<()> {
     let bytes = resp
         .encode_frame()
@@ -238,7 +204,6 @@ pub fn write_response<W: Write>(w: &mut W, resp: &FuzzResponse) -> io::Result<()
     w.flush()
 }
 
-/// Serve framed requests until EOF.
 pub fn serve<R: Read, W: Write>(
     input: &mut R,
     output: &mut W,

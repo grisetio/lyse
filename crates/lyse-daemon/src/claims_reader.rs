@@ -1,10 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Read-only immutable snapshot reader for `<state>/trust-pub/claims.db` (`INV-DB-2`, `INV-GEN-3`).
-//!
-//! Builds a [`lyse_render::ClaimsOverlay`] from the published claims snapshot without ever
-//! taking a lock on or writing to `claims.db`.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::thread;
@@ -21,7 +16,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::util::open_immutable_ro;
 
-/// Read `meta.claims_seq` from `<state>/trust-pub/claims.db` (returns `0` if absent).
 pub fn read_claims_seq(claims_db_path: &Path) -> Result<u64, rusqlite::Error> {
     if !claims_db_path.is_file() {
         return Ok(0);
@@ -39,8 +33,6 @@ fn read_claims_seq_on_conn(conn: &Connection) -> Result<u64, rusqlite::Error> {
     Ok(val.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0))
 }
 
-/// Wait until `<state>/trust-pub/claims.db` publishes a snapshot with `claims_seq >= target_seq`
-/// (`INV-GEN-3`). Returns the observed `claims_seq`, or the latest observed value on timeout.
 pub fn wait_for_claims_seq(
     claims_db_path: &Path,
     target_seq: u64,
@@ -62,7 +54,6 @@ pub fn wait_for_claims_seq(
     }
 }
 
-/// Look up the `(slice_sha256, entry_va, kind)` of one claim ID in `claims.db` (for retractions/checks).
 pub fn lookup_claim_target(
     claims_db_path: &Path,
     claim_id: u64,
@@ -93,8 +84,6 @@ pub fn lookup_claim_target(
     }
 }
 
-/// Load the current `claims_seq` and winning [`ClaimsOverlay`] for `slice_sha256` from the
-/// immutable published snapshot `<state>/trust-pub/claims.db`.
 pub fn load_claims_overlay(
     claims_db_path: &Path,
     slice_sha256: &SliceSha256,
@@ -215,8 +204,6 @@ fn parse_claim_value(kind: ClaimKind, raw: &str) -> Option<ClaimValue> {
             }
         }
         ClaimKind::Impl => {
-            // `impl` claims are never rendered into `fn/` or `idx/` (`INV-CLM-1`),
-            // so `ClaimsOverlay` does not display them.
             return None;
         }
     };

@@ -1,47 +1,23 @@
-//! Debug Adapter Protocol base framing and a bounded, strict JSON reader and writer.
-//!
-//! Framing follows the DAP "Base protocol": an ASCII header block of
-//! `Name: value\r\n` fields terminated by an empty line, then exactly
-//! `Content-Length` bytes of UTF-8 JSON. Everything read here comes from a
-//! Zone 3 guest and is treated as hostile: every size, depth, and count is capped,
-//! and errors carry closed codes only, never adapter text.
-
 use core::fmt;
 use std::io;
 
-/// Maximum size of one header block, including the terminating empty line.
 pub const MAX_HEADER_BYTES: usize = 1024;
-/// Maximum size of one JSON body.
 pub const MAX_BODY_BYTES: usize = 1 << 20;
-/// Maximum nesting depth of a JSON document.
 pub const MAX_JSON_DEPTH: usize = 32;
-/// Maximum decoded length of one JSON string.
 pub const MAX_JSON_STRING_BYTES: usize = 256 * 1024;
-/// Maximum number of JSON values in one document.
 pub const MAX_JSON_VALUES: usize = 65_536;
 
-/// Closed error type of the DAP client. No variant carries adapter or target text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DapError {
-    /// Transport error, reduced to its kind.
     Io(io::ErrorKind),
-    /// The wall-clock deadline of the trace passed.
     Timeout,
-    /// The adapter closed the connection.
     Disconnected,
-    /// Header block malformed, too long, or missing `Content-Length`.
     BadHeader,
-    /// `Content-Length` above [`MAX_BODY_BYTES`].
     FrameTooLarge,
-    /// Body is not strict, bounded JSON.
     BadJson(JsonErrorCode),
-    /// JSON is valid but is not a well-formed DAP message.
     BadMessage,
-    /// The adapter answered a request with `success: false`.
     RequestFailed(DapCommand),
-    /// A response field the client needs is missing or out of range.
     BadResponse(DapCommand),
-    /// A caller-supplied argument failed validation.
     InvalidArgument,
 }
 
@@ -77,7 +53,6 @@ impl From<io::Error> for DapError {
     }
 }
 
-/// Closed set of DAP requests the client sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DapCommand {
     Initialize,
@@ -121,7 +96,6 @@ impl DapCommand {
     }
 }
 
-/// Closed JSON parse error codes.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonErrorCode {
@@ -137,7 +111,6 @@ pub enum JsonErrorCode {
     TrailingData = 10,
 }
 
-/// A parsed JSON value. Integers keep full `i64`/`u64` range through `i128`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
     Null,
@@ -146,7 +119,6 @@ pub enum Json {
     Float(f64),
     Str(String),
     Arr(Vec<Json>),
-    /// Insertion-ordered members. Duplicate keys are rejected by the parser.
     Obj(Vec<(String, Json)>),
 }
 
@@ -193,7 +165,6 @@ impl Json {
         }
     }
 
-    /// Build an object from `(key, value)` pairs.
     pub fn obj<const N: usize>(members: [(&str, Json); N]) -> Self {
         Self::Obj(
             members
@@ -211,7 +182,6 @@ impl Json {
         Self::Int(v.into())
     }
 
-    /// Serialize to compact JSON text.
     pub fn to_json_string(&self) -> String {
         let mut out = String::with_capacity(64);
         self.write_into(&mut out);
@@ -271,7 +241,6 @@ fn write_json_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// Parse one strict RFC 8259 JSON document with the caps of this module.
 pub fn parse_json(input: &[u8]) -> Result<Json, JsonErrorCode> {
     let mut p = Parser {
         buf: input,
@@ -444,7 +413,6 @@ impl Parser<'_> {
         if self.pos - start > 64 {
             return Err(JsonErrorCode::BadNumber);
         }
-        // The slice is ASCII digits, sign, dot, and exponent only.
         let text = core::str::from_utf8(&self.buf[start..self.pos])
             .map_err(|_| JsonErrorCode::BadNumber)?;
         if !is_float && let Ok(v) = text.parse::<i128>() {
@@ -522,7 +490,6 @@ impl Parser<'_> {
     }
 }
 
-/// Encode one DAP message as `Content-Length: N\r\n\r\n<json>`.
 pub fn encode_frame(msg: &Json) -> Result<Vec<u8>, DapError> {
     let body = msg.to_json_string();
     if body.len() > MAX_BODY_BYTES {
@@ -533,7 +500,6 @@ pub fn encode_frame(msg: &Json) -> Result<Vec<u8>, DapError> {
     Ok(out)
 }
 
-/// Incremental, bounded decoder of the DAP base protocol.
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
@@ -544,17 +510,14 @@ impl FrameDecoder {
         Self::default()
     }
 
-    /// Append bytes read from the transport.
     pub fn push(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
     }
 
-    /// Bytes buffered but not yet returned as a frame.
     pub fn buffered(&self) -> usize {
         self.buf.len()
     }
 
-    /// Return the next complete JSON body, `Ok(None)` when more bytes are needed.
     pub fn next_frame(&mut self) -> Result<Option<Vec<u8>>, DapError> {
         let search_len = self.buf.len().min(MAX_HEADER_BYTES);
         let Some(hdr_end) = self.buf[..search_len]
@@ -600,7 +563,6 @@ fn parse_header_block(block: &[u8]) -> Result<usize, DapError> {
             }
             content_len = Some(n);
         } else if name.eq_ignore_ascii_case("Content-Type") {
-            // Allowed by the base protocol; the body is always UTF-8 JSON here.
         } else {
             return Err(DapError::BadHeader);
         }
@@ -608,7 +570,6 @@ fn parse_header_block(block: &[u8]) -> Result<usize, DapError> {
     content_len.ok_or(DapError::BadHeader)
 }
 
-/// One decoded DAP protocol message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DapMessage {
     Response {
@@ -620,7 +581,6 @@ pub enum DapMessage {
         event: String,
         body: Option<Json>,
     },
-    /// Reverse request from the adapter (for example `runInTerminal`). Always refused.
     Request {
         seq: i64,
         command: String,
@@ -628,8 +588,6 @@ pub enum DapMessage {
 }
 
 impl DapMessage {
-    /// Classify a parsed JSON body. Unknown `type` values and missing fields are rejected.
-    /// The `message` field of failed responses is dropped (INV-RED-5).
     pub fn from_json(v: Json) -> Result<Self, DapError> {
         let ty = v
             .get("type")
@@ -693,7 +651,6 @@ fn take_member(v: Json, key: &str) -> Option<Json> {
     }
 }
 
-/// Parse `0x`-prefixed hex or plain decimal into `u64` (register values, addresses).
 pub fn parse_u64_text(s: &str) -> Option<u64> {
     let s = s.trim();
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -711,7 +668,6 @@ pub fn parse_u64_text(s: &str) -> Option<u64> {
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// Standard base64 with padding (the encoding of `readMemory.data`).
 pub fn base64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -737,7 +693,6 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// Strict standard base64 decoder with an output cap.
 pub fn base64_decode(s: &str, max_out: usize) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
     if !bytes.len().is_multiple_of(4) || bytes.len() / 4 * 3 > max_out + 2 {

@@ -1,26 +1,15 @@
-//! Opaque capture of target output into SHA-256 content-addressed blobs (§5.7, INV-RED-1).
-//!
-//! Target stdout, stderr, and debugger console text are hostile bytes. They are
-//! appended here and leave this module only as a [`CapturedBlob`], whose `Debug`
-//! shows the hash and length and which has no `Display`. The bytes are reachable
-//! only through [`CapturedBlob::bytes_for_blob_store`], which the daemon writes to
-//! `ws/<slice>/blob/<sha256>` and nowhere else.
-
 use core::fmt;
 
 use lyse_proto::id::Sha256;
 use lyse_proto::wire::{TraceBlobRef, TraceOutputStream};
 
-/// Default per-stream capture cap (1 MiB). Bytes past the cap are counted, not stored.
 pub const DEFAULT_CAPTURE_CAP: usize = 1 << 20;
 
-/// Map a DAP `output` event category to a closed stream. `telemetry` is dropped.
 pub fn stream_for_category(category: Option<&str>) -> Option<TraceOutputStream> {
     match category {
         Some("stdout") => Some(TraceOutputStream::Stdout),
         Some("stderr") => Some(TraceOutputStream::Stderr),
         Some("telemetry") => None,
-        // `console`, `important`, absent, and any other category.
         _ => Some(TraceOutputStream::Console),
     }
 }
@@ -32,7 +21,6 @@ struct StreamCapture {
     truncated: bool,
 }
 
-/// Accumulates target output per stream with a byte cap.
 pub struct OutputCapture {
     cap: usize,
     streams: [StreamCapture; 3],
@@ -71,7 +59,6 @@ impl OutputCapture {
         }
     }
 
-    /// Append raw output bytes to `stream`.
     pub fn push(&mut self, stream: TraceOutputStream, data: &[u8]) {
         let cap = self.cap;
         let s = &mut self.streams[Self::slot(stream)];
@@ -83,7 +70,6 @@ impl OutputCapture {
         s.bytes.extend_from_slice(&data[..data.len().min(room)]);
     }
 
-    /// Finish capture and return one blob per non-empty stream, in stream order.
     pub fn finish(self) -> Vec<CapturedBlob> {
         let mut out = Vec::new();
         for (stream, s) in TraceOutputStream::ALL.into_iter().zip(self.streams) {
@@ -102,7 +88,6 @@ impl OutputCapture {
     }
 }
 
-/// Captured target output. Opaque: no `Display`, and `Debug` prints the hash only.
 pub struct CapturedBlob {
     stream: TraceOutputStream,
     sha256: Sha256,
@@ -127,12 +112,10 @@ impl CapturedBlob {
         self.stream
     }
 
-    /// SHA-256 of the stored bytes (the blob's content address).
     pub fn sha256(&self) -> Sha256 {
         self.sha256
     }
 
-    /// Closed wire reference to this blob.
     pub fn blob_ref(&self) -> TraceBlobRef {
         TraceBlobRef {
             stream: self.stream,
@@ -142,7 +125,6 @@ impl CapturedBlob {
         }
     }
 
-    /// Raw bytes, for writing to the content-addressed blob store only.
     pub fn bytes_for_blob_store(&self) -> &[u8] {
         &self.bytes
     }

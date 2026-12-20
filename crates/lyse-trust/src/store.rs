@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Hash-chained `claims.db` store, `CHECKPOINT` rollback protection (INV-DB-4),
-//! derived claim/check/attestation tables matching `tests/perf/queries.sql`,
-//! and immutable rollback-journal snapshot publication (INV-DB-1, INV-DB-2).
-
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -31,13 +27,8 @@ use crate::event::{
 
 static SNAPSHOT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Default rate-limit interval for `claims.db` snapshot publication (§4.2: 50 ms).
 pub const DEFAULT_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
 
-/// SQLite DDL for `claims.db`.
-///
-/// Columns and indexes on `claim` and `"check"` match `tests/perf/queries.sql`
-/// and `docs/ARCHITECTURE.md` §4.2–§4.4.
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -175,7 +166,6 @@ CREATE INDEX IF NOT EXISTS idx_check_nonces_rate
     ON check_nonces(slice_sha256, requested_at_ms);
 "#;
 
-/// Errors returned by [`TrustStore`].
 #[derive(Debug)]
 pub enum StoreError {
     Io(io::Error),
@@ -236,7 +226,6 @@ impl From<CryptoError> for StoreError {
 }
 
 impl StoreError {
-    /// Map store error to a closed numeric [`TypedError`] (INV-RED-5).
     pub fn to_typed_error(&self) -> TypedError {
         match self {
             Self::RollbackDetected => TypedError::new(ErrorCode::RollbackDetected, 0),
@@ -254,7 +243,6 @@ impl StoreError {
     }
 }
 
-/// Summary of a full hash-chain and `CHECKPOINT` verification (INV-DB-4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainVerification {
     pub db_head_seq: u64,
@@ -264,7 +252,6 @@ pub struct ChainVerification {
     pub recovered_ahead: bool,
 }
 
-/// Stored claim row retrieved from `claims.db`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredClaim {
     pub id: u64,
@@ -283,7 +270,6 @@ pub struct StoredClaim {
     pub attested_fn_hash: Option<FnContentHash>,
 }
 
-/// Stored proposal record joined with its source claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredProposal {
     pub proposal_id: u64,
@@ -292,7 +278,6 @@ pub struct StoredProposal {
     pub confirmed: bool,
 }
 
-/// Stored attestation row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredAttestation {
     pub att_id: u64,
@@ -306,7 +291,6 @@ pub struct StoredAttestation {
     pub key_id: [u8; 16],
 }
 
-/// Result of inserting or deduplicating a claim submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClaimCommitOutcome {
     pub claim_id: u64,
@@ -316,7 +300,6 @@ pub struct ClaimCommitOutcome {
     pub deduplicated: bool,
 }
 
-/// Result of confirming a human proposal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProposalConfirmOutcome {
     pub claim_id: u64,
@@ -324,14 +307,12 @@ pub struct ProposalConfirmOutcome {
     pub claims_seq: u64,
 }
 
-/// Result of finalizing a Zone 2B check attestation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttestationCommitOutcome {
     pub attestation_id: u64,
     pub claims_seq: u64,
 }
 
-/// Parameters for committing a new claim submission.
 pub struct NewClaimParams<'a> {
     pub fn_id: FnId,
     pub slice_sha256: SliceSha256,
@@ -346,12 +327,6 @@ pub struct NewClaimParams<'a> {
     pub claimed_fn_hash: Option<FnContentHash>,
 }
 
-/// One validated claim transfer item ready for atomic commit (§4.3).
-///
-/// Enforces all three fixed transfer constraints in `TrustStore::apply_claim_transfers`:
-/// - `fn_content_hash` MUST be non-zero `LyseFnHashV1`.
-/// - Zero attestations or check rows are ever created (`attested_fn_hash = None`).
-/// - `effective_tier` MUST NOT exceed `ClaimTier::Evidenced`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedTransferClaim {
     pub src_claim_id: u64,
@@ -365,8 +340,6 @@ pub struct PlannedTransferClaim {
     pub effective_tier: ClaimTier,
 }
 
-/// Durable Zone 1A store managing `<state>/trust/claims.db`, `<state>/trust/CHECKPOINT`,
-/// and immutable snapshot publication to `<state>/trust-pub/claims.db`.
 pub struct TrustStore {
     conn: Connection,
     trust_dir: PathBuf,
@@ -383,9 +356,6 @@ pub struct TrustStore {
 }
 
 impl TrustStore {
-    /// Open or initialize the private write store under `<state_dir>/trust/` and verify
-    /// the hash chain + `CHECKPOINT` (INV-DB-4). Fails with [`StoreError::RollbackDetected`]
-    /// if the database is behind or diverged from `CHECKPOINT`.
     pub fn open(
         state_dir: &Path,
         secrets: HostSecrets,
@@ -394,8 +364,6 @@ impl TrustStore {
         Self::open_with_verify_gid(state_dir, secrets, publish_min_interval, None)
     }
 
-    /// Open or initialize the store, also setting `verify_gid` group ownership + mode `0750`
-    /// on `<state_dir>/trust-v2b/` (S15).
     pub fn open_with_verify_gid(
         state_dir: &Path,
         secrets: HostSecrets,
@@ -405,9 +373,6 @@ impl TrustStore {
         Self::open_internal(state_dir, secrets, publish_min_interval, false, verify_gid)
     }
 
-    /// Like [`Self::open`], except if rollback is detected it keeps the store open in
-    /// `rollback_locked` mode so callers (e.g. a daemon returning `E_ROLLBACK` to clients)
-    /// deterministically refuse every write while still allowing read inspection.
     pub fn open_allow_locked(
         state_dir: &Path,
         secrets: HostSecrets,
@@ -416,8 +381,6 @@ impl TrustStore {
         Self::open_internal(state_dir, secrets, publish_min_interval, true, None)
     }
 
-    /// Like [`Self::open_allow_locked`], also setting `verify_gid` group ownership + mode `0750`
-    /// on `<state_dir>/trust-v2b/` (S15).
     pub fn open_allow_locked_with_verify_gid(
         state_dir: &Path,
         secrets: HostSecrets,
@@ -439,9 +402,6 @@ impl TrustStore {
         let v2b_sock_dir = state_dir.join("trust-v2b");
         ensure_dir_mode(&trust_dir, 0o700)?;
         ensure_dir_mode(&pub_dir, 0o755)?;
-        // Dedicated Zone 2B socket directory outside `trust/` (0700) so `lyse-verify`
-        // can traverse/connect via group ownership (`lyse-trust:lyse-verify`, mode 0750)
-        // while `lyse-users` and `lyse-daemon` remain denied (S1, S15).
         ensure_dir_group_mode(&v2b_sock_dir, verify_gid, 0o750)?;
         ensure_dir_mode(&trust_dir.join("samples"), 0o700)?;
 
@@ -465,8 +425,6 @@ impl TrustStore {
         let (head_seq, head_hash, rollback_locked) =
             match verify_chain_on_conn(&conn, &checkpoint_path, &vk) {
                 Ok(ver) => {
-                    // If CHECKPOINT was absent on a brand-new empty DB, or DB is ahead of CHECKPOINT
-                    // (crash recovery after commit), write/advance CHECKPOINT now.
                     if !checkpoint_path.exists() || ver.recovered_ahead {
                         let cp = secrets.sign_checkpoint(ver.db_head_seq, &ver.db_head_hash);
                         cp.write_atomic(&checkpoint_path)?;
@@ -495,7 +453,6 @@ impl TrustStore {
             published_seq: 0,
         };
 
-        // Ensure meta table reflects key_id & current seq on fresh DB (without locking if rolled back)
         if !store.rollback_locked {
             store.conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES ('key_id', ?1)",
@@ -511,7 +468,6 @@ impl TrustStore {
             )?;
         }
 
-        // Ensure an initial published snapshot exists when healthy.
         if !store.rollback_locked && !store.published_db_path().exists() {
             store.publish_snapshot_now()?;
         }
@@ -547,7 +503,6 @@ impl TrustStore {
         &self.v2b_sock_dir
     }
 
-    /// Ensure `dir` exists with group ownership `verify_gid` (when set) and mode `0750` (S15).
     pub fn configure_v2b_sock_dir(
         &mut self,
         dir: PathBuf,
@@ -581,7 +536,6 @@ impl TrustStore {
         Ok(())
     }
 
-    /// Commit a new claim (or return deduplicated result for an existing idempotency key, INV-ID-4).
     pub fn submit_claim(
         &mut self,
         params: NewClaimParams<'_>,
@@ -601,7 +555,6 @@ impl TrustStore {
 
         let tx = self.conn.unchecked_transaction()?;
 
-        // INV-ID-4: Idempotency deduplication before mutating state.
         if let Some((claim_id, rev, tier_str, created_seq)) = tx
             .query_row(
                 "SELECT id, rev, tier, created_seq FROM claim WHERE idempotency_key = ?1",
@@ -628,7 +581,6 @@ impl TrustStore {
             });
         }
 
-        // INV-ID-1: Enforce functional mapping (binary_sha256, slice_id) -> slice_sha256.
         if let Some(existing_slice) = tx
             .query_row(
                 "SELECT slice_sha256 FROM slice_map WHERE binary_sha256 = ?1 AND slice_id = ?2",
@@ -648,7 +600,6 @@ impl TrustStore {
             )?;
         }
 
-        // Next revision for subject (slice_sha256, entry_va, kind) and next claim_id.
         let max_rev: i64 = tx.query_row(
             "SELECT COALESCE(MAX(rev), 0) FROM claim
              WHERE slice_sha256 = ?1 AND entry_va = ?2 AND kind = ?3",
@@ -780,7 +731,6 @@ impl TrustStore {
         })
     }
 
-    /// Retract a claim (never touches attestations or check rows, INV-CLM-2).
     pub fn retract_claim(&mut self, claim_id: u64, by_human: bool) -> Result<u64, StoreError> {
         self.ensure_writable()?;
         let tx = self.conn.unchecked_transaction()?;
@@ -811,7 +761,6 @@ impl TrustStore {
         Ok(next_seq)
     }
 
-    /// Enroll a human-held Ed25519 public key (INV-AUTH-3).
     pub fn enroll_human_key(
         &mut self,
         key_id: [u8; 16],
@@ -821,7 +770,6 @@ impl TrustStore {
         self.ensure_writable()?;
         let tx = self.conn.unchecked_transaction()?;
 
-        // Reject duplicate key_id or pubkey with a different mapping.
         if let Some(existing_pk) = tx
             .query_row(
                 "SELECT pubkey FROM human_keys WHERE key_id = ?1",
@@ -862,7 +810,6 @@ impl TrustStore {
         Ok(next_seq)
     }
 
-    /// Confirm a proposed claim into a new `Human`-tier revision (INV-AUTH-3, INV-CLM-2).
     pub fn confirm_proposal(
         &mut self,
         proposal_id: u64,
@@ -978,7 +925,6 @@ impl TrustStore {
         })
     }
 
-    /// Count how many Zone 2B checks were requested for `slice_sha256` since `since_ms`.
     pub fn count_recent_checks(
         &self,
         slice_sha256: &SliceSha256,
@@ -994,7 +940,6 @@ impl TrustStore {
         Ok(count.max(0) as u32)
     }
 
-    /// Append a `CheckRequested` event and reserve a fresh 256-bit nonce (INV-ATT-2).
     pub fn record_check_requested(
         &mut self,
         nonce: [u8; 32],
@@ -1007,7 +952,6 @@ impl TrustStore {
         let slice_hex = slice_sha256.as_sha256().to_hex();
         let tx = self.conn.unchecked_transaction()?;
 
-        // Unique check on nonce (INV-ATT-2)
         let dup: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM check_nonces WHERE nonce = ?1",
@@ -1049,7 +993,6 @@ impl TrustStore {
         Ok(next_seq)
     }
 
-    /// Record a signed Zone 2B attestation for a pending nonce (INV-ATT-1, INV-ATT-2, INV-ID-1, INV-CLM-2).
     #[allow(clippy::too_many_arguments)]
     pub fn record_check_completed(
         &mut self,
@@ -1069,7 +1012,6 @@ impl TrustStore {
 
         let tx = self.conn.unchecked_transaction()?;
 
-        // Verify pending nonce exists and has NOT been consumed (INV-ATT-2).
         let nonce_row: Option<(i64, i64)> = tx
             .query_row(
                 "SELECT claim_id, completed FROM check_nonces WHERE nonce = ?1",
@@ -1084,10 +1026,6 @@ impl TrustStore {
             Some(_) => {}
         }
 
-        // INV-ID-1 (S4): Zone 2B slice mapping is authoritative (`authoritative = 1`).
-        // A non-authoritative entry (`authoritative = 0`) MUST NEVER block a Zone 2B report:
-        // if it disagrees, Zone 2B replaces it and upgrades it to `authoritative = 1`.
-        // Only two conflicting `authoritative = 1` mappings return `SliceMappingConflict`.
         if let Some((existing_slice, existing_auth)) = tx
             .query_row(
                 "SELECT slice_sha256, authoritative FROM slice_map
@@ -1217,7 +1155,6 @@ impl TrustStore {
             ],
         )?;
 
-        // INV-ATT-1: Only `Pass` raises a claim to `Verified` (and never downgrades `Human`, INV-CLM-2).
         match payload.verdict {
             Verdict::Pass => {
                 tx.execute(
@@ -1257,14 +1194,6 @@ impl TrustStore {
         })
     }
 
-    /// Atomically commit a batch of `fn_content_hash`-transferred claims (§4.3).
-    ///
-    /// Enforces unconditionally at the store boundary:
-    /// 1. `fn_content_hash` is non-zero `LyseFnHashV1`.
-    /// 2. ZERO attestation or `"check"` rows are copied or inserted (`attested_fn_hash = NULL`).
-    /// 3. `effective_tier` NEVER exceeds `ClaimTier::Evidenced`.
-    /// 4. Every transferred claim appends a hash-chained `TrustEvent::ClaimTransferred` event
-    ///    and advances `trust/CHECKPOINT` atomically.
     pub fn apply_claim_transfers(
         &mut self,
         transfers: &[PlannedTransferClaim],
@@ -1274,7 +1203,6 @@ impl TrustStore {
             return Ok(Vec::new());
         }
 
-        // Defense-in-depth validation before opening the transaction.
         for item in transfers {
             if item.fn_content_hash.alg != FnHashAlg::LyseFnHashV1
                 || item.fn_content_hash.hash == Sha256::ZERO
@@ -1306,7 +1234,6 @@ impl TrustStore {
             let dst_entry_va_i64 = item.dst_fn_id.entry_va as i64;
             let kind_str = item.value.kind().as_str();
 
-            // INV-ID-1: Enforce functional mapping (binary_sha256, slice_id) -> slice_sha256.
             if let Some(existing_slice) = tx
                 .query_row(
                     "SELECT slice_sha256 FROM slice_map WHERE binary_sha256 = ?1 AND slice_id = ?2",
@@ -1386,10 +1313,6 @@ impl TrustStore {
             };
             let claimed_hash_hex = item.fn_content_hash.hash.to_hex();
 
-            // §4.3 constraint 2 & 3:
-            // - `tier` is strictly `guess` or `evidenced` (verified above).
-            // - `isolation_tier`, `attested_fn_hash_alg`, `attested_fn_hash` are NULL.
-            // - `assumptions_count` is 0; ZERO rows inserted into `attestation` or `"check"`.
             tx.execute(
                 "INSERT INTO claim(
                     id, slice_sha256, binary_sha256, slice_id, entry_va, kind, value,
@@ -1441,7 +1364,6 @@ impl TrustStore {
         Ok(new_ids)
     }
 
-    /// List all stored claims belonging to `slice_sha256`, deterministically ordered.
     pub fn list_claims_for_slice(
         &self,
         slice_sha256: &SliceSha256,
@@ -1465,12 +1387,10 @@ impl TrustStore {
         Ok(out)
     }
 
-    /// Look up a claim by ID.
     pub fn get_claim(&self, claim_id: u64) -> Result<Option<StoredClaim>, StoreError> {
         query_claim(&self.conn, claim_id)
     }
 
-    /// Look up the current `(slice_sha256, authoritative)` mapping for `(binary_sha256, slice_id)`.
     pub fn get_slice_mapping(
         &self,
         binary_sha256: &BinarySha256,
@@ -1498,7 +1418,6 @@ impl TrustStore {
         }
     }
 
-    /// Look up a proposal by ID.
     pub fn get_proposal(&self, proposal_id: u64) -> Result<Option<StoredProposal>, StoreError> {
         let row: Option<(i64, i64, i64)> = self
             .conn
@@ -1523,7 +1442,6 @@ impl TrustStore {
         }
     }
 
-    /// Fetch all enrolled human public keys (`key_id`, `VerifyingKey`).
     pub fn list_human_keys(&self) -> Result<Vec<([u8; 16], VerifyingKey)>, StoreError> {
         let mut stmt = self
             .conn
@@ -1546,7 +1464,6 @@ impl TrustStore {
         Ok(out)
     }
 
-    /// Fetch a stored attestation by ID from `"check"`.
     pub fn get_attestation(&self, att_id: u64) -> Result<Option<StoredAttestation>, StoreError> {
         let row = self
             .conn
@@ -1617,7 +1534,6 @@ impl TrustStore {
         }
     }
 
-    /// Publish an immutable rollback-journal snapshot if the rate-limit interval has elapsed.
     pub fn publish_snapshot_rate_limited(&mut self) -> Result<bool, StoreError> {
         if self.rollback_locked {
             return Err(StoreError::RollbackDetected);
@@ -1634,8 +1550,6 @@ impl TrustStore {
         Ok(true)
     }
 
-    /// Immediately publish an immutable rollback-journal (`PRAGMA journal_mode = DELETE`)
-    /// snapshot into `<state>/trust-pub/claims.db` (`0444`, zero `-wal`/`-shm`, INV-DB-1, INV-DB-2).
     pub fn publish_snapshot_now(&mut self) -> Result<(), StoreError> {
         if self.rollback_locked {
             return Err(StoreError::RollbackDetected);
@@ -1651,13 +1565,8 @@ impl TrustStore {
             let tmp_str = tmp_path.to_str().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 snapshot path")
             })?;
-            // `VACUUM INTO` produces a clean, self-contained rollback-journal database
-            // without creating any -wal or -shm files next to `tmp_path`.
             self.conn.execute("VACUUM INTO ?1", params![tmp_str])?;
 
-            // Verify rollback-journal header bytes (bytes 18..20 must be 0x01, 0x01)
-            // and sync the fresh inode before chmod + rename (INV-DB-1). The snapshot is
-            // rebuildable from `trust/claims.db`, so a plain data sync is enough.
             let mut f = File::open(&tmp_path)?;
             let mut hdr = [0u8; 20];
             f.read_exact(&mut hdr)?;
@@ -1697,7 +1606,6 @@ impl TrustStore {
     }
 }
 
-/// Standalone hash-chain + `CHECKPOINT` verifier for `lyse-trust checkpoint-verify` (INV-DB-4).
 pub fn verify_database_chain(
     db_path: &Path,
     checkpoint_path: &Path,
@@ -1707,7 +1615,6 @@ pub fn verify_database_chain(
     verify_chain_on_conn(&conn, checkpoint_path, vk)
 }
 
-/// Read a proposal from a published or private `claims.db` in read-only mode (for `lyse-trust confirm`).
 pub fn read_proposal_readonly(
     db_path: &Path,
     proposal_id: u64,
@@ -1743,7 +1650,6 @@ pub fn read_proposal_readonly(
     }
 }
 
-/// Read a claim from a published or private `claims.db` in read-only mode (for `lyse-trust retract`).
 pub fn read_claim_readonly(
     db_path: &Path,
     claim_id: u64,
@@ -1803,7 +1709,6 @@ fn verify_chain_on_conn(
         if stored_hash.as_slice() != computed.as_bytes() {
             return Err(StoreError::ChainCorrupted(seq));
         }
-        // Verify payload decodes cleanly and carries matching seq.
         let (decoded_seq, _) =
             TrustEvent::decode_canonical(&payload).map_err(|_| StoreError::ChainCorrupted(seq))?;
         if decoded_seq != seq {
@@ -1824,7 +1729,6 @@ fn verify_chain_on_conn(
     match cp_opt {
         None => {
             if db_head_seq > 0 {
-                // Non-empty DB with missing CHECKPOINT file -> refuse (potential rollback/tamper).
                 return Err(StoreError::RollbackDetected);
             }
             Ok(ChainVerification {

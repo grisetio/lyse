@@ -1,26 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Pure-static SLEIGH p-code symbolic lifter, stage decomposer, and stage-wise mechanical inverter.
-//!
-//! Architecture:
-//! 1. [`BvArena`] — hash-consed, algebraically simplifying fixed-width bit-vector DAG (`1..=128`
-//!    bits) with first-class 256-entry [`BvNode::TableLookup`] nodes.
-//! 2. [`SymVm`] — pure-static symbolic interpreter over `icicle-vm`'s SLEIGH p-code lifter
-//!    (`enable_jit = false`), supporting x86-64 (SysV/Win64), AArch64 (AAPCS64), x86 (cdecl), and
-//!    ARM32 (AAPCS/Thumb), SIMD & Crypto-ISA userops, concrete-table `.rodata` indexed lookups,
-//!    internal/external diamond merging, and early-exit branch path constraints.
-//! 3. Stage decomposer — splits execution checkpoints and DAG frontiers (`TableLookup` cuts for
-//!    SPN rounds, backward unrolled-Feistel peeling) and classifies each stage into `ConstXor`,
-//!    `Gf2Linear`, `SubBytes`, `Feistel`, `AffineMod`, `LaneNonlinear`, `Arx`, `FinalCompare`, or
-//!    `NonInvertible`.
-//! 4. Backward mechanical inverter — inverts each stage analytically (GF(2) Gaussian elimination,
-//!    bijective S-box inversion, Feistel forward-`F` peel, modular affine inverse, per-lane
-//!    exhaustive lookup) and falls back to connected-component CDCL bit-blasting via [`crate::sat`]
-//!    for coupled nonlinear ARX stages.
-//! 5. Mandatory concrete forward verification — replays recovered candidate inputs through
-//!    `icicle-vm`'s pure-Rust interpreter and refuses to emit `SolveStatus::Sat` unless concrete
-//!    execution reaches the requested goal.
-
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -42,18 +21,11 @@ use crate::binary::ParsedTarget;
 use crate::crypto_isa;
 use crate::sat::{BitBlaster, Lit, SatLimits, SatResult, SatStopReason};
 
-// ---------------------------------------------------------------------------
-// Public Entry Point
-// ---------------------------------------------------------------------------
-
 const MAX_SYM_STEPS: u32 = 400_000;
 const FWD_STEP_CHUNK: u64 = 4_096;
 const MAX_EXPR_DEPTH: usize = 2048;
 
 thread_local! {
-    /// Per-thread cache of initialized pure-Rust `icicle-vm` instances keyed by
-    /// `(icicle_triple, sleigh_dir)` so repeated `solve_transform` calls reuse compiled SLEIGH data
-    /// instead of re-parsing `.slaspec` files from disk.
     static SLEIGH_VM_CACHE: RefCell<HashMap<(&'static str, PathBuf), Vm>> =
         RefCell::new(HashMap::new());
 }
@@ -98,8 +70,6 @@ fn release_lifter_vm(vm: Vm, sleigh_dir: &Path, abi_kind: AbiKind, reusable: boo
     });
 }
 
-/// Lift `req.entry_va` from SLEIGH p-code, decompose into algebraic stages, and (in `Invert` mode)
-/// invert stage by stage with mandatory forward semantic verification.
 pub fn solve_transform(
     target: &ParsedTarget,
     sleigh_dir: &Path,
@@ -133,7 +103,6 @@ pub fn solve_transform(
         ));
     };
 
-    // Acquire cached or freshly built pure-Rust SLEIGH lifter VM (no JIT, no PROT_EXEC).
     let mut vm = match acquire_lifter_vm(target, sleigh_dir, abi_kind) {
         Ok(v) => v,
         Err(_) => {
@@ -159,7 +128,6 @@ pub fn solve_transform(
         ));
     };
 
-    // Step A: Symbolic execution over lifted SLEIGH p-code.
     let step_budget = req.max_steps.clamp(2_000, MAX_SYM_STEPS);
     let mut sym_vm = SymVm::new(
         target,
@@ -198,7 +166,6 @@ pub fn solve_transform(
     let insns_lifted = exec_out.insns_lifted;
     let total_sym_bytes = exec_out.total_sym_bytes;
 
-    // Step B: Extract goal constraints + final state bytes, and decompose stages.
     let extracted = extract_goal_and_state(&mut sym_vm.arena, &exec_out, req);
     let mut stages_model = Vec::new();
 
@@ -241,7 +208,6 @@ pub fn solve_transform(
             })
         }
         ExtractedGoal::NoGoal => {
-            // Even without a goal, in Summary mode decompose checkpoints if we have symbolic state.
             if total_sym_bytes > 0 {
                 let init_state: Vec<SymVal> = (0..total_sym_bytes)
                     .map(|i| sym_vm.arena.sym_byte(i as u32))
@@ -322,11 +288,9 @@ pub fn solve_transform(
                 });
             }
 
-            // Step C: Backward stage-wise mechanical inversion.
             let invert_res = if !final_state.is_empty() && extra_predicates.is_empty() {
                 invert_stages(&sym_vm.arena, &stages_model, &target_bytes, deadline)
             } else {
-                // Fallback: bit-blast the combined predicate directly into CDCL SAT.
                 invert_predicates_sat(
                     &sym_vm.arena,
                     total_sym_bytes,
@@ -361,8 +325,6 @@ pub fn solve_transform(
                 } => {
                     let solutions = split_solutions(req, &input_bytes);
                     let has_libc = !exec_out.libc_stubs.is_empty();
-                    // Mandatory concrete forward verification reusing the already-built pure-Rust
-                    // `icicle-vm` interpreter (avoids re-parsing SLEIGH specs).
                     let verified = verify_forward(
                         &mut vm,
                         &abi_regs_fwd,
@@ -459,7 +421,6 @@ fn make_unknown(
     }
 }
 
-/// Enforce every protocol invariant required by `SolveTransformResult::validate()` and `answers(req)`.
 fn sanitize_result(
     req: &SolveTransformRequest,
     mut res: SolveTransformResult,
@@ -489,7 +450,6 @@ fn sanitize_result(
             && s.bytes.len() <= MAX_SOLVE_BUF_BYTES
     });
 
-    // Enforce mode compatibility.
     match req.mode {
         SolveMode::Summary if matches!(res.status, SolveStatus::Sat | SolveStatus::Unsat) => {
             res.status = SolveStatus::SummaryOnly;
@@ -555,10 +515,6 @@ fn split_solutions(req: &SolveTransformRequest, full_bytes: &[u8]) -> Vec<Solved
     }
     out
 }
-
-// ---------------------------------------------------------------------------
-// Bit-Vector DAG (`BvArena`)
-// ---------------------------------------------------------------------------
 
 type NodeId = u32;
 
@@ -887,7 +843,6 @@ impl BvArena {
                 }
             }
         }
-        // Recognize rotate idiom `(x << s) | (x >> (w - s))`.
         if let (Some(aid), Some(bid)) = (a.as_node(), b.as_node()) {
             match (self.node(aid), self.node(bid)) {
                 (
@@ -983,7 +938,6 @@ impl BvArena {
                 return self.add(x, SymVal::konst(c1.wrapping_add(cb), w));
             }
         }
-        // Recognize rotate idiom `(x << s) + (x >> (w - s))` (e.g. AArch64 NEON `shl` + `usra`).
         if let (Some(aid), Some(bid)) = (a.as_node(), b.as_node()) {
             match (self.node(aid), self.node(bid)) {
                 (
@@ -1049,7 +1003,6 @@ impl BvArena {
                     BvNode::Mul(x, SymVal::Const { val: c1, .. }, _) => {
                         return self.mul(x, SymVal::konst(c1.wrapping_mul(cb), w));
                     }
-                    // `zext(bit_1, w) * c == ite(bit_1, c, 0)` (used by SLEIGH `pcmpeqb` / `cmeq`).
                     BvNode::Zext { src, .. } if self.node_width(src) == 1 => {
                         return self.ite(
                             SymVal::Node { id: src, width: 1 },
@@ -1343,7 +1296,6 @@ impl BvArena {
                     let ex = self.extract(x, lo, w);
                     self.xor(ex, SymVal::konst(c >> lo, w))
                 }
-                // Split wide SIMD bitwise ops into lane ops when extracting byte slices.
                 BvNode::Xor(x, y, bw) if bw > 64 && w <= 8 => {
                     let ex = self.extract(x, lo, w);
                     let ey = self.extract(y, lo, w);
@@ -1390,7 +1342,6 @@ impl BvArena {
         if hi.as_const() == Some(0) {
             return self.zext(lo, total);
         }
-        // Coalesce adjacent extracts from the same source back into a single slice/node.
         if let (Some(lid), Some(hid)) = (lo.as_node(), hi.as_node()) {
             let l_src = match self.node(lid) {
                 BvNode::Extract { src, lo: l0, width } => Some((src, l0, width)),
@@ -1625,8 +1576,6 @@ impl BvArena {
         }
     }
 
-    /// Evaluate `val` concretely with optional `node_overrides` (cut nodes) and `sym_bytes`.
-    /// Uses an explicit heap stack and returns `None` if expression depth exceeds [`MAX_EXPR_DEPTH`].
     fn eval_concrete(
         &self,
         val: SymVal,
@@ -1862,10 +1811,6 @@ impl BvArena {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Symbolic Register File & Memory (`SymRegs`, `SymMem`)
-// ---------------------------------------------------------------------------
-
 const REG_FILE_OFFSET: isize = 0x200 * 16;
 
 #[inline]
@@ -1875,11 +1820,8 @@ fn var_byte_offset(var: VarNode) -> isize {
 
 #[derive(Clone)]
 struct SymRegs {
-    /// Byte-addressed register/temp space matching `icicle-cpu`'s `Regs::var_offset`.
     bytes: HashMap<isize, SymVal>,
-    /// Auxiliary `Op::Arg` slots for multi-operand `PcodeOp` userops.
     args: [SymVal; 4],
-    /// Return register byte offset and width, used to detect 1-byte `AL` (`bool`) returns.
     ret_reg_base: isize,
     ret_reg_size: u8,
     ret_last_write_bytes: u8,
@@ -1992,13 +1934,9 @@ impl SymRegs {
 
 struct SymMem<'a> {
     target: &'a ParsedTarget,
-    /// Sparse byte overlay (stack, buffers, `.data`/`.bss` writes).
     overlay: HashMap<u64, SymVal>,
-    /// Optional secondary write-capture overlay used during branch probing.
     probe_overlay: Option<HashMap<u64, SymVal>>,
-    /// Concrete `.rodata` slices read during execution, for `target_va` attribution.
     rodata_reads: Vec<(u64, Vec<u8>)>,
-    /// Concrete `.rodata` bytes read (including 1/2-byte loads), for contiguous `target_va` lookup.
     rodata_bytes: BTreeMap<u64, u8>,
     is_big_endian: bool,
 }
@@ -2116,8 +2054,6 @@ impl<'a> SymMem<'a> {
             .collect()
     }
 
-    /// Try to interpret a symbolic `Load` address `addr_val` as `base_va + (idx << shift)` into a
-    /// concrete 256-entry (or masked smaller) table in `.rodata` or concrete `SymMem`.
     fn try_symbolic_table_load(
         &self,
         arena: &mut BvArena,
@@ -2154,7 +2090,6 @@ impl<'a> SymMem<'a> {
     }
 }
 
-/// Decompose a symbolic address expression into `(base_va, idx_8bit, element_stride, max_entries)`.
 fn extract_table_addr(arena: &mut BvArena, addr: SymVal) -> Option<(u64, SymVal, u8, usize)> {
     let id = addr.as_node()?;
     let (base_va, off_expr) = match arena.node(id) {
@@ -2163,7 +2098,6 @@ fn extract_table_addr(arena: &mut BvArena, addr: SymVal) -> Option<(u64, SymVal,
         _ => return None,
     };
 
-    // Unwrap optional scaling shift (`idx << k` for k in 1..=3).
     let (inner, stride) = if let Some(oid) = off_expr.as_node() {
         match arena.node(oid) {
             BvNode::Shl(x, SymVal::Const { val: s, .. }, _) if s <= 3 => (x, 1u8 << (s as u8)),
@@ -2205,10 +2139,6 @@ fn extract_8bit_index(arena: &mut BvArena, expr: SymVal) -> Option<(SymVal, usiz
         _ => None,
     }
 }
-
-// ---------------------------------------------------------------------------
-// Pure-Static SLEIGH Symbolic VM (`SymVm`)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LibcStubKind {
@@ -2338,7 +2268,6 @@ impl<'a> SymVm<'a> {
         let mut all_bufs = HashMap::new();
         let mut total_sym_bytes = 0usize;
 
-        // Assign argument values and initialize symbolic / concrete input buffers.
         let max_arg_idx = req
             .inputs
             .iter()
@@ -2375,7 +2304,6 @@ impl<'a> SymVm<'a> {
             }
         }
 
-        // Also map an output buffer if `OutBufEq` targets an arg_idx not listed in `inputs`.
         if let SolveGoal::OutBufEq { arg_idx, bytes } = &req.goal
             && !all_bufs.contains_key(arg_idx)
         {
@@ -2390,7 +2318,6 @@ impl<'a> SymVm<'a> {
             arg_vals[usize::from(*arg_idx)] = va;
         }
 
-        // Initialize registers & stack frame matching `AbiRegs::setup_call`.
         setup_sym_call(&mut arena, &mut regs, &mut mem, &abi_regs, &arg_vals);
 
         let active_state_va = sym_bufs.first().map(|&(_, va, _)| va);
@@ -2435,7 +2362,6 @@ impl<'a> SymVm<'a> {
         };
         let sentinel = self.abi_kind.return_sentinel_va();
 
-        // Lift entry block and run until return to sentinel.
         let mut block_id = self.lift_block_id(pc)?;
         let mut prev_block_start = pc;
 
@@ -2472,7 +2398,6 @@ impl<'a> SymVm<'a> {
                         if next_pc <= prev_block_start {
                             self.maybe_record_loop_checkpoint();
                         }
-                        // Tail-call to libc stub or external address check.
                         if let Some(&stub) = self.libc_stubs.get(&next_pc) {
                             let ret_pc = self.exec_libc_stub(stub)?;
                             if ret_pc == sentinel {
@@ -2567,8 +2492,6 @@ impl<'a> SymVm<'a> {
                             Target::Invalid(_, _) => return Err(SymError::DecodeError),
                         }
                     } else {
-                        // Symbolic branch: try internal diamond merge, short external diamond
-                        // merge, or early-exit path constraint selection.
                         match self.handle_symbolic_branch(cond_bit, target, fallthrough)? {
                             BranchResolution::ContinueBlock(next_id) => {
                                 block_id = next_id;
@@ -3124,7 +3047,6 @@ impl<'a> SymVm<'a> {
                 self.regs.write_var(&mut self.arena, dst, full);
                 Ok(())
             }
-            // AArch64 NEON vector comparisons (`cmeq`, `cmhs`, `cmhi`, `cmge`, `cmgt`)
             "NEON_cmeq" | "NEON_cmhs" | "NEON_cmhi" | "NEON_cmge" | "NEON_cmgt" => {
                 let esize = self.regs.args[0].as_const().unwrap_or(1) as u8;
                 if !matches!(esize, 1 | 2 | 4 | 8) {
@@ -3162,7 +3084,6 @@ impl<'a> SymVm<'a> {
                 }
                 Ok(())
             }
-            // AArch64 NEON horizontal min/max reductions (`uminv`, `sminv`, `umaxv`, `smaxv`)
             "NEON_uminv" | "NEON_sminv" | "NEON_umaxv" | "NEON_smaxv" => {
                 let esize = self
                     .regs
@@ -3206,13 +3127,11 @@ impl<'a> SymVm<'a> {
                 self.regs.write_var(&mut self.arena, dst, z);
                 Ok(())
             }
-            // Hardware AES-NI / ARMv8 AES rounds
             "aesenc" | "vaesenc_vaes" | "aesenclast" | "vaesenclast_vaes" | "aesdec"
             | "vaesdec_vaes" | "aesdeclast" | "vaesdeclast_vaes" | "NEON_aese" | "NEON_aesd" => {
                 self.exec_symbolic_aes_binary(name, dst, args)
             }
             "aesimc" => self.exec_symbolic_aes_unary(name, dst, args[0]),
-            // Ghidra `AARCH64neon.sinc` lifts `Rd = NEON_aes{i}mc(Rd, Rn)` with source in `args[1]`.
             "NEON_aesmc" | "NEON_aesimc" => self.exec_symbolic_aes_unary(name, dst, args[1]),
             "aeskeygenassist" => {
                 let s = self.regs.read_val(&mut self.arena, args[0]);
@@ -3229,14 +3148,11 @@ impl<'a> SymVm<'a> {
                     Err(SymError::UnsupportedOp)
                 }
             }
-            // Hardware CRC32 / CRC32C
             "crc32" | "crc32b" | "crc32h" | "crc32w" | "crc32x" | "crc32cb" | "crc32ch"
             | "crc32cw" | "crc32cx" => self.exec_symbolic_crc32(name, dst, args),
-            // Carry-less multiply
             "pclmulqdq" | "vpclmulqdq_vpclmulqdq" | "NEON_pmull" | "NEON_pmull2" => {
                 self.exec_symbolic_clmul(name, dst, args)
             }
-            // x86 SSE2 / SSSE3 / SSE4.1 integer SIMD
             "psllw" | "psraw" => self.exec_symbolic_x86_pshiftw(name, dst, args),
             "pshufb" => self.exec_symbolic_x86_pshufb(dst, args),
             "pmovzxbw" | "pmovzxbd" | "pmovzxbq" | "pmovzxwd" | "pmovzxwq" | "pmovzxdq"
@@ -3349,7 +3265,6 @@ impl<'a> SymVm<'a> {
                     src_bytes[(c as usize) & index_mask]
                 };
             } else {
-                // Exact balanced binary ITE mux tree over bits `0..index_bits`, then bit-7 zeroing.
                 let mut cur = [zero8; 16];
                 cur[..n].copy_from_slice(&src_bytes[..n]);
                 let mut len = n;
@@ -3402,7 +3317,6 @@ impl<'a> SymVm<'a> {
         };
         let nlanes = 16 / dst_lane_bytes;
         let needed_bytes = nlanes * src_lane_bytes;
-        // Ghidra `ia.sinc` lifts `XmmReg = pmov{z,s}x*(XmmReg, src)` with source in `args[1]`.
         let src_sz = args[1].size();
         if src_sz != needed_bytes && src_sz != 16 {
             return Err(SymError::UnsupportedOp);
@@ -3467,7 +3381,6 @@ impl<'a> SymVm<'a> {
                 if dst.size != 16 {
                     return Err(SymError::UnsupportedOp);
                 }
-                // Even 32-bit lanes (dword 0 at byte 0, dword 2 at byte 8), sign-extended to 64.
                 let a0 = self.regs.read_val(&mut self.arena, args[0].slice(0, 4));
                 let b0 = self.regs.read_val(&mut self.arena, args[1].slice(0, 4));
                 let a2 = self.regs.read_val(&mut self.arena, args[0].slice(8, 4));
@@ -3725,7 +3638,6 @@ impl<'a> SymVm<'a> {
             return Ok(());
         }
 
-        // Symbolic lowering into ShiftRows + TableLookup(FIPS-197 SBOX) + MixColumns + AddRoundKey.
         let mut s = [SymVal::konst(0, 8); 16];
         let mut k = [SymVal::konst(0, 8); 16];
         for i in 0..16u8 {
@@ -3744,7 +3656,6 @@ impl<'a> SymVm<'a> {
                 s[i] = self.arena.xor(s[i], k[i]);
             }
         }
-        // ShiftRows / InvShiftRows
         let sr_perm: [usize; 16] = if is_dec {
             [0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3]
         } else {
@@ -3754,7 +3665,6 @@ impl<'a> SymVm<'a> {
         for i in 0..16 {
             shifted[i] = s[sr_perm[i]];
         }
-        // SubBytes / InvSubBytes
         let tbl = if is_dec { aes_inv_sbox() } else { aes_sbox() };
         let tid = self.arena.register_table(None, 256, tbl);
         let mut subbed = [SymVal::konst(0, 8); 16];
@@ -3822,8 +3732,6 @@ impl<'a> SymVm<'a> {
                 usize::from(args[1].size()).min(8),
             ),
             "crc32b" | "crc32h" | "crc32w" | "crc32x" => {
-                // Ghidra `AARCH64base.sinc` lifts both IEEE `crc32*` and Castagnoli `crc32c*`
-                // as `crc32{b,h,w,x}(Rn, Rm, crcpoly)` with normal-form poly in `regs.args[0]`.
                 let Some(raw_poly) = self.regs.args[0].as_const() else {
                     return Err(SymError::UnsupportedOp);
                 };
@@ -3893,7 +3801,6 @@ impl<'a> SymVm<'a> {
                         .write_var(&mut self.arena, dst, SymVal::konst(out, 128));
                     return Ok(());
                 }
-                // 8 lanes of 8x8 -> 16-bit carry-less multiply over GF(2)[x].
                 let zero16 = SymVal::konst(0, 16);
                 let mut out_bytes = [SymVal::konst(0, 8); 16];
                 for lane in 0..8u8 {
@@ -3945,7 +3852,6 @@ impl<'a> SymVm<'a> {
                 .write_var(&mut self.arena, dst, SymVal::konst(p, 128));
             return Ok(());
         }
-        // Build exact GF(2)[x] carry-less product; if one operand is constant, simplifies to GF(2) linear!
         let (sym_op, mul_op) = if x.as_const().is_some() {
             (y, x)
         } else {
@@ -4126,13 +4032,11 @@ impl<'a> SymVm<'a> {
         }
     }
 
-    /// Detect the `N`-byte symbolic state buffer passed to an internal callee.
     fn detect_call_state_buf(&mut self) -> Option<u64> {
         let state_len = self.total_sym_bytes;
         if state_len == 0 || state_len > MAX_SOLVE_BUF_BYTES {
             return None;
         }
-        // Check first two pointer arguments for a buffer containing symbolic bytes.
         for arg_i in 0..2 {
             let av = self.read_call_arg(arg_i);
             if let Some(va_c) = av.as_const() {
@@ -4174,8 +4078,6 @@ impl<'a> SymVm<'a> {
     }
 
     fn maybe_record_loop_checkpoint(&mut self) {
-        // Never slice mid-loop inside an internal callee that already has CallEntry/CallReturn
-        // round checkpoints.
         if !self.call_stack.is_empty() || self.checkpoints.len() >= 96 {
             return;
         }
@@ -4189,7 +4091,6 @@ impl<'a> SymVm<'a> {
         if bytes.iter().all(|b| b.as_const().is_some()) {
             return;
         }
-        // Record only if all state bytes changed (avoids per-byte inner loops).
         let prev = self.checkpoints.last().map(|c| c.bytes.as_slice());
         let changed = match prev {
             Some(p) => bytes.iter().zip(p.iter()).filter(|(a, b)| a != b).count(),
@@ -4209,18 +4110,15 @@ impl<'a> SymVm<'a> {
         target: Target,
         fallthrough: Target,
     ) -> Result<BranchResolution, SymError> {
-        // 1. Internal micro-branch diamond (e.g. CMOV, CSEL, shift-by-0 guard).
         if let (Target::Internal(t_id), Target::Internal(f_id)) = (target, fallthrough)
             && let Some(join_id) = self.try_merge_internal_diamond(cond, t_id, f_id)?
         {
             return Ok(BranchResolution::ContinueBlock(join_id));
         }
 
-        // 2. External branch probing: check for short diamond merge or early-exit return arm.
         let t_probe = self.probe_arm(target, 28);
         let f_probe = self.probe_arm(fallthrough, 28);
 
-        // Case 2a: Both arms return quickly -> merge return value with `Ite(cond, t_ret, f_ret)`.
         if let (
             ArmProbe::Returned {
                 regs: t_regs,
@@ -4236,7 +4134,6 @@ impl<'a> SymVm<'a> {
             return Ok(BranchResolution::Finished);
         }
 
-        // Case 2b: Short diamond reconvergence (e.g. `if (x & 0x80) x ^= 0x1b;`).
         if let (ArmProbe::Trace(t_trace), ArmProbe::Trace(f_trace)) = (&t_probe, &f_probe)
             && let Some((ti, fi, join_pc)) = find_earliest_reconvergence(t_trace, f_trace)
         {
@@ -4250,7 +4147,6 @@ impl<'a> SymVm<'a> {
             return Ok(BranchResolution::ContinuePc(join_pc));
         }
 
-        // Case 2c: Early-exit failure branch (`if (a[i] != b[i]) return 0;`).
         let t_returns_early = matches!(t_probe, ArmProbe::Returned { .. });
         let f_returns_early = matches!(f_probe, ArmProbe::Returned { .. });
 
@@ -4287,8 +4183,6 @@ impl<'a> SymVm<'a> {
         match self.req.goal {
             SolveGoal::RetEq(v) => ret_val.as_const().is_some_and(|c| c as u64 != v),
             SolveGoal::RetNe(v) => ret_val.as_const().is_some_and(|c| c as u64 == v),
-            // In `Auto` / `OutBufEq`, an early return while the other arm continues looping is
-            // the mismatch exit (e.g. `return 0;` or `return a[i] - b[i];`).
             SolveGoal::Auto | SolveGoal::OutBufEq { .. } => true,
         }
     }
@@ -4490,7 +4384,6 @@ impl<'a> SymVm<'a> {
                             Target::Invalid(_, _) => break,
                         }
                     } else {
-                        // Hit another symbolic branch while probing (e.g., next loop iteration!).
                         result = ArmProbe::Trace(trace);
                         break;
                     }
@@ -4698,10 +4591,6 @@ fn setup_sym_call(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Goal & `FinalCompare` Extraction
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy, Debug)]
 struct AutoRetCheck {
     expect_nonzero: bool,
@@ -4778,8 +4667,6 @@ fn extract_goal_and_state(
                 );
             }
 
-            // Try `ret != 0` (match-returns-1, e.g. `sete al`, `pcmpeqb+pmovmskb == 0xffff`,
-            // `NEON_cmeq+uminv == 0xff`).
             let rw = auto_ret.width();
             let ret_eq_0 = arena.eq(auto_ret, SymVal::konst(0, rw));
             let ret_ne_0 = arena.not(ret_eq_0);
@@ -4797,7 +4684,6 @@ fn extract_goal_and_state(
                 );
             }
 
-            // Try `ret == 0` (`memcmp`-style signed Ite chain or OR-accumulator returning 0 on match).
             let (eqs_eq0, rem_eq0, unsat_eq0) =
                 decompose_predicate_list(arena, ret_eq_0, &exec.path_constraints);
             if !unsat_eq0 && !eqs_eq0.is_empty() && rem_eq0.is_empty() {
@@ -4862,7 +4748,6 @@ fn finish_extracted_equalities(
     rem: Vec<SymVal>,
     auto_ret_check: Option<AutoRetCheck>,
 ) -> ExtractedGoal {
-    // Deduplicate identical byte equations and check for contradictions.
     let mut eq_map: HashMap<SymVal, u8> = HashMap::new();
     let mut ordered_eqs: Vec<(SymVal, u8)> = Vec::new();
     for (expr, val) in byte_eqs {
@@ -4882,7 +4767,6 @@ fn finish_extracted_equalities(
         }
     }
 
-    // Reorder `ordered_eqs` to match the final checkpoint's state-buffer byte order if available.
     if let Some(last_cp) = exec.checkpoints.last()
         && last_cp.bytes.len() == ordered_eqs.len()
         && last_cp.bytes.iter().all(|b| eq_map.contains_key(b))
@@ -4893,7 +4777,6 @@ fn finish_extracted_equalities(
     let final_state: Vec<SymVal> = ordered_eqs.iter().map(|&(e, _)| e).collect();
     let target_bytes: Vec<u8> = ordered_eqs.iter().map(|&(_, b)| b).collect();
 
-    // Attribute `target_va` if `target_bytes` matches a concrete `.rodata` read.
     let target_va = if !target_bytes.is_empty() {
         find_rodata_target_va(&exec.rodata_reads, &exec.rodata_bytes, &target_bytes)
     } else {
@@ -4936,7 +4819,6 @@ fn find_rodata_target_va(
     rodata_bytes: &BTreeMap<u64, u8>,
     target: &[u8],
 ) -> Option<u64> {
-    // Exact block match first (e.g. `pcmpeqb xmm0, [0x402010]`).
     for (va, bytes) in reads.iter().rev() {
         if bytes.as_slice() == target {
             return Some(*va);
@@ -4947,7 +4829,6 @@ fn find_rodata_target_va(
             return Some(va.wrapping_add(pos as u64));
         }
     }
-    // Contiguous multi-read match (e.g. byte-by-byte or dword-by-dword loop over `.rodata`).
     if target.len() >= 4 {
         for &start_va in rodata_bytes.keys() {
             let mut matched = true;
@@ -4965,7 +4846,6 @@ fn find_rodata_target_va(
     None
 }
 
-/// Decompose a conjunction of 1-bit predicates into byte equalities `(expr_8bit, const_byte)`.
 fn decompose_predicate_list(
     arena: &mut BvArena,
     main_pred: SymVal,
@@ -5003,7 +4883,6 @@ fn decompose_predicate_list(
                     work.push(na);
                 }
                 BvNode::Eq(x, SymVal::Const { val: 0, width: w }) => {
-                    // `x != 0`: check for `NEON_uminv` / `Ite(p, c!=0, 0)` / `Zext(bit, w)`.
                     if !decompose_nonzero(arena, x, w, &mut work) {
                         rem.push(pred);
                     }
@@ -5064,7 +4943,6 @@ fn decompose_nonzero(arena: &mut BvArena, x: SymVal, _w: u8, work: &mut Vec<SymV
                     _ => {}
                 }
             }
-            // `NEON_uminv`: `min_u(t, e) = Ite(Ult(t, e), t, e) != 0` iff `t != 0 && e != 0`.
             if let BvNode::Ult(ua, ub) = arena.node(cond)
                 && ua == t
                 && ub == e
@@ -5102,7 +4980,6 @@ fn decompose_eq_const(
         return false;
     };
 
-    // Unwrap structural wrappers first.
     match arena.node(eid) {
         BvNode::Zext { src, .. } => {
             let sw = arena.node_width(src);
@@ -5131,7 +5008,6 @@ fn decompose_eq_const(
             );
         }
         BvNode::Or(a, b, _) if c == 0 => {
-            // `(a | b) == 0` iff `a == 0 && b == 0` (covers branchless OR-accumulators!).
             let p1 = arena.eq(a, SymVal::konst(0, w));
             let p2 = arena.eq(b, SymVal::konst(0, w));
             work.push(p2);
@@ -5139,7 +5015,6 @@ fn decompose_eq_const(
             return true;
         }
         BvNode::And(a, b, _) if c == bit_mask(w) => {
-            // `(a & b) == all1` iff `a == all1 && b == all1`.
             let p1 = arena.eq(a, SymVal::konst(bit_mask(w), w));
             let p2 = arena.eq(b, SymVal::konst(bit_mask(w), w));
             work.push(p2);
@@ -5165,7 +5040,6 @@ fn decompose_eq_const(
                     (true, true) => return true,
                 }
             }
-            // `max_u(t, e) = Ite(Ult(e, t), t, e) == 0` iff `t == 0 && e == 0` (`NEON_umaxv`).
             if c == 0
                 && let BvNode::Ult(ua, ub) = arena.node(cond)
                 && ua == e
@@ -5177,7 +5051,6 @@ fn decompose_eq_const(
                 work.push(p1);
                 return true;
             }
-            // `min_u(t, e) = Ite(Ult(t, e), t, e) == all1` iff `t == all1 && e == all1` (`NEON_uminv`).
             if c == bit_mask(w)
                 && let BvNode::Ult(ua, ub) = arena.node(cond)
                 && ua == t
@@ -5189,9 +5062,6 @@ fn decompose_eq_const(
                 work.push(p1);
                 return true;
             }
-            // `memcmp` `Ite` chain fast path: when `(e == 0) <=> cond` (or `e` is provably
-            // nonzero), `Ite(cond, t, e) == 0` is equivalent to `cond && t == 0`. Handle both
-            // polarities in case `BvArena::ite` swapped branches to eliminate `Not(cond)`.
             if c == 0 {
                 let cond_val = SymVal::Node { id: cond, width: 1 };
                 let e_eq0 = arena.eq(e, SymVal::konst(0, w));
@@ -5221,7 +5091,6 @@ fn decompose_eq_const(
             work.push(p1);
             return true;
         }
-        // `pmovmskb` bit-packed OR/ADD of shifted 1-bit predicates!
         BvNode::Or(_, _, _) | BvNode::Add(_, _, _) => {
             let mut bit_terms = Vec::new();
             if collect_disjoint_shifted_bits(arena, expr, 0, &mut bit_terms)
@@ -5249,13 +5118,11 @@ fn decompose_eq_const(
         _ => {}
     }
 
-    // Direct 8-bit byte equality!
     if w == 8 {
         eqs.push((expr, c as u8));
         return true;
     }
 
-    // Multi-byte word equality (16/32/64/128-bit): split into little-endian 8-bit slices!
     if w.is_multiple_of(8) && w >= 16 {
         let nbytes = w / 8;
         for i in 0..nbytes {
@@ -5266,7 +5133,6 @@ fn decompose_eq_const(
         return true;
     }
 
-    // 1-bit predicate equality (`p == 1` or `p == 0`).
     if w == 1 {
         let p = if c == 1 { expr } else { arena.not(expr) };
         work.push(p);
@@ -5276,8 +5142,6 @@ fn decompose_eq_const(
     false
 }
 
-/// Recognize bit-packed sums/ORs of shifted 1-bit expressions (such as x86 `pmovmskb`),
-/// including nested `((acc << 1) | bit)` shift-accumulators emitted by SLEIGH.
 fn collect_disjoint_shifted_bits(
     arena: &BvArena,
     expr: SymVal,
@@ -5370,10 +5234,6 @@ fn unwrap_single_bit(arena: &BvArena, expr: SymVal) -> Option<SymVal> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Stage Decomposition & Algebraic Classifiers
-// ---------------------------------------------------------------------------
-
 struct StageModel {
     meta: TransformStage,
     in_state: Vec<SymVal>,
@@ -5386,7 +5246,6 @@ enum StageRepr {
         key: Vec<u8>,
     },
     Gf2Linear {
-        /// Row-major bit-packed matrix `M` (`out_bits` rows, `ceil(in_bits/64)` words per row).
         rows: Vec<Vec<u64>>,
         const_bits: Vec<bool>,
     },
@@ -5397,22 +5256,16 @@ enum StageRepr {
         table_ids: Vec<u16>,
     },
     Feistel {
-        /// Output indices that copy input indices directly: `(out_idx, in_idx, xor_const)`.
         pass_map: Vec<(usize, usize, u8)>,
-        /// Remaining half updated as `other_out = other_in (op) F(pass)`.
         other_op: FeistelOp,
-        /// Byte width of each `other` lane (1 for XOR/byte-add, 4 or 8 for word-add/sub).
         lane_bytes: usize,
-        /// `(out_byte_start, in_byte_start, f_expr)` per lane of `other`.
         other_lanes: Vec<(usize, usize, SymVal)>,
     },
     AffineMod {
         lane_bytes: usize,
-        /// Per output lane: `(in_lane_idx, ops_from_in_to_out)`.
         lanes: Vec<(usize, Vec<AffineLaneOp>)>,
     },
     LaneNonlinear {
-        /// Per output byte: `(in_byte_idx, lut[in_byte] -> out_byte)`.
         lanes: Vec<(usize, [u8; 256])>,
     },
     Arx,
@@ -5424,7 +5277,7 @@ enum StageRepr {
 enum FeistelOp {
     Xor,
     Add,
-    SubFromF, // out = F(pass) - prev  => prev = F(pass) - out
+    SubFromF,
 }
 
 #[derive(Clone, Copy)]
@@ -5488,21 +5341,17 @@ fn decompose_transition(
         return Vec::new();
     }
 
-    // 1. Direct single-stage classifiers.
     if let Some(st) = try_classify_direct(arena, s_in, s_out, callee_va) {
         return vec![st];
     }
 
     if depth < 24 {
-        // 2. SPN / TableLookup frontier splitting: peels `SubBytes` + `Gf2Linear` (even across
-        //    fully inlined/unrolled multi-round SPN ciphers!).
         if s_in.len() == s_out.len()
             && let Some(split) = try_split_table_frontier(arena, s_in, s_out, callee_va, depth)
         {
             return split;
         }
 
-        // 3. Unrolled Feistel backward peeling: peels one Feistel round off the end of `s_out`.
         if s_in.len() == s_out.len()
             && s_in.len().is_multiple_of(2)
             && let Some(split) = try_peel_feistel_backward(arena, s_in, s_out, callee_va, depth)
@@ -5511,7 +5360,6 @@ fn decompose_transition(
         }
     }
 
-    // 4. Fallback classification (`NonInvertible` if strictly compressing, else `Arx`).
     let in_bits = (s_in.len() * 8).min(usize::from(u16::MAX)) as u16;
     let out_bits = (s_out.len() * 8).min(usize::from(u16::MAX)) as u16;
     if out_bits < in_bits {
@@ -5585,8 +5433,6 @@ fn try_classify_direct(
     None
 }
 
-// --- Classifier 1 & 2: ConstXor & Gf2Linear ---
-
 #[derive(Clone)]
 struct Gf2Vec {
     words: Vec<u64>,
@@ -5638,7 +5484,6 @@ fn try_gf2_linear_or_const_xor(
     }
     let nwords = in_bits.div_ceil(64);
 
-    // Map each distinct non-const `s_in` byte node to its input byte index.
     let mut in_map: HashMap<NodeId, usize> = HashMap::with_capacity(s_in.len());
     for (i, &sv) in s_in.iter().enumerate() {
         let nid = sv.as_node()?;
@@ -5659,7 +5504,6 @@ fn try_gf2_linear_or_const_xor(
         }
     }
 
-    // Check if matrix `M` is the exact identity matrix -> `ConstXor`.
     if in_bits == out_bits {
         let is_identity = rows.iter().enumerate().all(|(r, row)| {
             row.iter().enumerate().all(|(wi, &word)| {
@@ -5885,7 +5729,6 @@ fn eval_gf2_symval(
                         )
                     }
                     BvNode::Or(a, b, _) | BvNode::Add(a, b, _) => {
-                        // Linear when bit supports of `a` and `b` are disjoint (zero carry / overlap).
                         let va = lookup(a, memo)?;
                         let vb = lookup(b, memo)?;
                         let disjoint = va.iter().zip(vb.iter()).all(|(x, y)| {
@@ -5968,7 +5811,6 @@ fn eval_gf2_symval(
                         out.extend_from_slice(&va[..s]);
                         Some(out)
                     }
-                    // `Ite(cond_bit, t, e)` where `t ^ e` is constant (e.g. `xtime` / `crc32`!).
                     BvNode::Ite { cond, t, e, .. } => {
                         let vc = lookup(SymVal::Node { id: cond, width: 1 }, memo)?;
                         let vt = lookup(t, memo)?;
@@ -6029,7 +5871,6 @@ fn gf2_rank(rows: &[Vec<u64>], num_cols: usize) -> usize {
     rank
 }
 
-/// Solve `M * x = target_bits ^ const_bits` over GF(2) using bit-packed Gauss-Jordan elimination.
 fn gf2_solve(
     rows: &[Vec<u64>],
     const_bits: &[bool],
@@ -6075,7 +5916,6 @@ fn gf2_solve(
         r += 1;
     }
 
-    // Check consistency on remaining zero rows.
     for &b in rhs.iter().skip(r) {
         if b {
             return None;
@@ -6092,8 +5932,6 @@ fn gf2_solve(
     }
     Some(x)
 }
-
-// --- Classifier 3: SubBytes ---
 
 fn try_sub_bytes(
     arena: &BvArena,
@@ -6199,8 +6037,6 @@ fn unwrap_byte_xor_const(arena: &BvArena, mut v: SymVal) -> (SymVal, u8) {
     (v, k)
 }
 
-// --- SPN / TableLookup Frontier Splitter ---
-
 fn try_split_table_frontier(
     arena: &mut BvArena,
     s_in: &[SymVal],
@@ -6214,8 +6050,6 @@ fn try_split_table_frontier(
         in_set.insert(sv.as_node()?);
     }
 
-    // Collect the bottom-most `TableLookup` nodes reachable from `s_out` (stopping at `s_in`)
-    // whose index sub-DAG contains NO deeper `TableLookup` nodes above `s_in`.
     let mut visited: HashSet<NodeId> = HashSet::new();
     let mut has_table_memo: HashMap<NodeId, bool> = HashMap::new();
     let mut frontier: Vec<NodeId> = Vec::new();
@@ -6241,7 +6075,6 @@ fn try_split_table_frontier(
         return None;
     }
 
-    // Extract `(lookup_node, idx_node)` for each frontier entry.
     let mut f_outputs: Vec<SymVal> = frontier
         .iter()
         .map(|&id| SymVal::Node { id, width: 8 })
@@ -6255,7 +6088,6 @@ fn try_split_table_frontier(
         }
     }
 
-    // Order frontier entries to align with `s_in` when `idx` is `s_in[i] ^ k`.
     let in_map: HashMap<NodeId, usize> = s_in
         .iter()
         .enumerate()
@@ -6282,7 +6114,6 @@ fn try_split_table_frontier(
         }
     }
 
-    // Case 1: `s_in -> f_outputs` is directly `SubBytes` (e.g. `0x401100` Round 0!).
     if let Some(sub_stage) = try_sub_bytes(arena, s_in, &f_outputs, callee_va) {
         let mut rest = decompose_transition(arena, &f_outputs, s_out, callee_va, depth + 1);
         let mut stages = Vec::with_capacity(1 + rest.len());
@@ -6291,8 +6122,6 @@ fn try_split_table_frontier(
         return Some(stages);
     }
 
-    // Case 2: `s_in -> f_inputs` is a clean pre-stage (`Gf2Linear`/`ConstXor`/`AffineMod`),
-    // followed by `SubBytes(f_inputs -> f_outputs)`, then recurse on `f_outputs -> s_out`!
     if f_inputs != s_in
         && let Some(pre_stage) = try_classify_direct(arena, s_in, &f_inputs, callee_va)
         && let Some(sub_stage) = try_sub_bytes(arena, &f_inputs, &f_outputs, callee_va)
@@ -6455,8 +6284,6 @@ fn node_children(node: BvNode) -> Vec<NodeId> {
     out
 }
 
-// --- Classifier 4: Feistel (Direct & Unrolled Backward Peeler) ---
-
 fn is_computable_from(
     arena: &BvArena,
     val: SymVal,
@@ -6586,7 +6413,6 @@ fn try_feistel_direct(
         in_map.insert(sv.as_node()?, i);
     }
 
-    // Find all output bytes that pass through an input byte unchanged (or XOR a constant).
     let mut pass_map: Vec<(usize, usize, u8)> = Vec::new();
     let mut used_in = vec![false; n];
     let mut is_pass_out = vec![false; n];
@@ -6618,7 +6444,6 @@ fn try_feistel_direct(
         .filter_map(|&ii| s_in[ii].as_node().map(|id| (id, ii)))
         .collect();
 
-    // Try byte-wise XOR Feistel first.
     let in_cut: HashSet<NodeId> = in_map.keys().copied().collect();
     let mut memo = HashMap::new();
     let mut other_lanes: Vec<(usize, usize, SymVal)> = Vec::with_capacity(half);
@@ -6688,12 +6513,10 @@ fn try_feistel_direct(
         });
     }
 
-    // Try word-wise Add/Sub Feistel (32-bit or 64-bit contiguous halves).
     for lane_bytes in [8usize, 4, 1] {
         if !half.is_multiple_of(lane_bytes) {
             continue;
         }
-        // Check contiguous blocks in `rem_out` and `rem_in`.
         let contiguous_out = rem_out.windows(2).all(|w| w[0] + 1 == w[1]);
         let contiguous_in = rem_in.windows(2).all(|w| w[0] + 1 == w[1]);
         if !contiguous_out || !contiguous_in {
@@ -6794,10 +6617,6 @@ fn try_feistel_direct(
     None
 }
 
-/// Peel one Feistel round off the END of an unrolled/inlined Feistel DAG (`s_out`).
-///
-/// Works even when `clang -O2` completely unrolls an 8/16/32-round Feistel loop into a single
-/// straight-line block with no calls or loop checkpoints!
 fn try_peel_feistel_backward(
     arena: &mut BvArena,
     s_in: &[SymVal],
@@ -6811,7 +6630,6 @@ fn try_peel_feistel_backward(
         return None;
     }
 
-    // Try both half orientations: `(pass = 0..half, other = half..n)` and swapped.
     for &(pass_start, other_start) in &[(0usize, half), (half, 0usize)] {
         let pass_slice = &s_out[pass_start..pass_start + half];
         let mut pass_nodes: HashSet<NodeId> = HashSet::with_capacity(half);
@@ -6828,7 +6646,6 @@ fn try_peel_feistel_backward(
             continue;
         }
 
-        // Try byte-wise XOR peel first: `other[j] = prev_other[j] ^ F_j(pass)`.
         let empty_cut: HashSet<NodeId> = HashSet::new();
         let mut memo = HashMap::new();
         let mut prev_other = Vec::with_capacity(half);
@@ -6869,14 +6686,11 @@ fn try_peel_feistel_backward(
         }
 
         if xor_peeled && any_nonempty_f {
-            // Check canonical Feistel swap order: `prev_state = (prev_other, pass)` when
-            // `pass` is in the first half (`L' = R, R' = L ^ F(R)`), or `(pass, prev_other)`.
             let mut prev_state = vec![SymVal::konst(0, 8); n];
             let mut pass_map = Vec::with_capacity(half);
             let mut other_lanes = Vec::with_capacity(half);
 
             if pass_start == 0 {
-                // Output is `(L' = R, R' = L ^ F(R))` => previous state is `(L = prev_other, R = pass)`.
                 prev_state[0..half].copy_from_slice(&prev_other);
                 prev_state[half..n].copy_from_slice(pass_slice);
                 for (j, &fe) in f_exprs.iter().enumerate().take(half) {
@@ -6884,7 +6698,6 @@ fn try_peel_feistel_backward(
                     other_lanes.push((half + j, j, fe));
                 }
             } else {
-                // Output is `(L' = L ^ F(R), R' = R)` => previous state is `(L = prev_other, R = pass)`.
                 prev_state[0..half].copy_from_slice(&prev_other);
                 prev_state[half..n].copy_from_slice(pass_slice);
                 for (j, &fe) in f_exprs.iter().enumerate().take(half) {
@@ -6927,7 +6740,6 @@ fn try_peel_feistel_backward(
             }
         }
 
-        // Also try 32-bit / 64-bit word-wise additive Feistel peel (`other_w = prev_w + F(pass)`).
         for lane_bytes in [8usize, 4] {
             if !half.is_multiple_of(lane_bytes) {
                 continue;
@@ -7040,8 +6852,6 @@ fn try_peel_feistel_backward(
 
     None
 }
-
-// --- Classifier 5: AffineMod (lane-wise invertible arithmetic) ---
 
 fn try_affine_mod(
     arena: &mut BvArena,
@@ -7179,10 +6989,6 @@ fn match_affine_lane(
     }
 }
 
-// --- Classifier 6: LaneNonlinear (independent 8-bit lanes) ---
-
-/// Returns `Some(true)` if all dependencies are contained in `in_map`, `Some(false)` if an
-/// unmapped `SymByte` was reached, or `None` if expression depth exceeded [`MAX_EXPR_DEPTH`].
 fn collect_input_deps(
     arena: &BvArena,
     val: SymVal,
@@ -7294,10 +7100,6 @@ fn try_lane_nonlinear(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Stage-Wise Backward Mechanical Inversion
-// ---------------------------------------------------------------------------
-
 enum InvertOutcome {
     Solved {
         input_bytes: Vec<u8>,
@@ -7347,7 +7149,6 @@ fn invert_stages(
         }
         match &stage.repr {
             StageRepr::FinalCompare => {
-                // Target bytes already extracted from `FinalCompare`.
                 continue;
             }
             StageRepr::NonInvertible => {
@@ -7422,7 +7223,6 @@ fn invert_stages(
                 let mut overrides: HashMap<NodeId, u128> =
                     HashMap::with_capacity(pass_map.len() * 2);
 
-                // Step 1: recover `pass` bytes directly from `cur`.
                 for &(oi, ii, k) in pass_map {
                     let v = cur[oi] ^ k;
                     prev[ii] = v;
@@ -7434,7 +7234,6 @@ fn invert_stages(
                     }
                 }
 
-                // Step 2: evaluate `F(pass)` concretely on the lifted DAG and invert `other`.
                 let mut memo = HashMap::new();
                 for &(ob, ib, f_expr) in other_lanes {
                     let Some(f_val) = arena.eval_concrete(f_expr, &[], &overrides, &mut memo)
@@ -7538,9 +7337,6 @@ fn invert_stages(
                         stages_inverted: inverted,
                     };
                 }
-                // Propagate exact per-byte preimage sets across any contiguous run of
-                // `LaneNonlinear` stages so composed non-bijective lane maps (e.g. `x^2`
-                // followed by `x^2`) find valid preimages instead of failing on one choice.
                 let mut allowed: Vec<[bool; 256]> = cur
                     .iter()
                     .map(|&b| {
@@ -7616,7 +7412,6 @@ fn invert_stages(
                 match invert_stage_via_sat(arena, &stage.in_state, &stage.out_state, &cur, deadline)
                 {
                     Ok(prev) => {
-                        // A single SAT model does not prove the ARX stage is injective.
                         all_injective = false;
                         cur = prev;
                         inverted = inverted.saturating_add(1);
@@ -7658,8 +7453,6 @@ enum SatStageErr {
     TooComplex,
 }
 
-/// Invert a single nonlinear stage `s_in -> s_out == target_bytes` using connected-component
-/// partitioning + [`BitBlaster`] CDCL SAT.
 fn invert_stage_via_sat(
     arena: &BvArena,
     s_in: &[SymVal],
@@ -7680,8 +7473,6 @@ fn invert_stage_via_sat(
         }
     }
 
-    // Partition input/output bytes into connected components so independent 32/64-bit words
-    // solve in parallel-independent tiny SAT instances!
     let mut out_deps: Vec<BTreeSet<usize>> = Vec::with_capacity(n_out);
     for &ov in s_out {
         let mut visited = HashSet::new();
@@ -7692,7 +7483,6 @@ fn invert_stage_via_sat(
         out_deps.push(deps);
     }
 
-    // Union-Find over input byte indices `0..n_in`.
     let mut parent: Vec<usize> = (0..n_in).collect();
     fn find(p: &mut [usize], mut x: usize) -> usize {
         while p[x] != x {
@@ -8062,10 +7852,6 @@ fn blast_symval(
     Ok(memo[&root_id].clone())
 }
 
-// ---------------------------------------------------------------------------
-// Mandatory Concrete Forward Verification (`icicle-vm` interpreter)
-// ---------------------------------------------------------------------------
-
 const FWD_EVENT_LIBC_BASE: u64 = 0x2000;
 
 struct ForwardVerifyEnv {
@@ -8173,7 +7959,6 @@ impl Environment for ForwardVerifyEnv {
 }
 
 fn map_target_segments(vm: &mut Vm, target: &ParsedTarget) -> Result<(), String> {
-    // Map target segments with page-aligned merging.
     let mut page_perms: BTreeMap<u64, u8> = BTreeMap::new();
     for seg in &target.target_segments {
         if seg.mem_size == 0 {
@@ -8249,7 +8034,6 @@ fn verify_forward(
     libc_stubs: HashMap<u64, LibcStubKind>,
     deadline: Instant,
 ) -> bool {
-    // Map stack.
     if !vm.cpu.mem.map_memory_len(
         abi_kind.stack_base(),
         STACK_SIZE,
@@ -8261,7 +8045,6 @@ fn verify_forward(
         return false;
     }
 
-    // Map return sentinel + breakpoint.
     let sentinel = abi_kind.return_sentinel_va();
     if !vm.cpu.mem.map_memory_len(
         sentinel,
@@ -8283,7 +8066,6 @@ fn verify_forward(
     }
     vm.add_breakpoint(sentinel);
 
-    // Hook pure libc stubs if any were encountered during symbolic execution.
     if !libc_stubs.is_empty() {
         let mut stub_list = Vec::new();
         for (va, kind) in libc_stubs {
@@ -8450,18 +8232,9 @@ fn verify_forward(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Arithmetic & Symbolic Crypto Helpers
-// ---------------------------------------------------------------------------
-
 fn fold_neon_minmax_u(arena: &mut BvArena, a: SymVal, b: SymVal, is_min: bool) -> SymVal {
     let w = a.width();
     let all1 = bit_mask(w);
-    // Collapse boolean mask reductions from `cmeq` / `mvn(cmeq)`:
-    // - `min_u(Ite(p, all1, 0), Ite(q, all1, 0))` = `Ite(p & q, all1, 0)`
-    // - `max_u(Ite(p, 0, all1), Ite(q, 0, all1))` = `Ite(p & q, 0, all1)`
-    // - `max_u(Ite(p, all1, 0), Ite(q, all1, 0))` = `Ite(p | q, all1, 0)`
-    // - `min_u(Ite(p, 0, all1), Ite(q, 0, all1))` = `Ite(p | q, 0, all1)`
     if let (Some(aid), Some(bid)) = (a.as_node(), b.as_node())
         && let (
             BvNode::Ite {
@@ -8509,7 +8282,6 @@ fn fold_neon_minmax_u(arena: &mut BvArena, a: SymVal, b: SymVal, is_min: bool) -
 }
 
 fn modinv_pow2(a: u64, bits: u32) -> u64 {
-    // Newton-Raphson multiplicative inverse of odd `a` modulo `2^bits`.
     let mut inv = 1u64;
     for _ in 0..6 {
         inv = inv.wrapping_mul(2u64.wrapping_sub(a.wrapping_mul(inv)));
@@ -8632,10 +8404,6 @@ fn sym_aes_mix_columns(arena: &mut BvArena, s: [SymVal; 16], inv: bool) -> [SymV
     out
 }
 
-// ---------------------------------------------------------------------------
-// Comprehensive Tests (canary-crypto-flag + compiled C generalization suite)
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8667,8 +8435,6 @@ mod tests {
         let bin_path = dir.path.join(format!("{name}.elf"));
         fs::write(&c_path, c_src).expect("write C source");
 
-        // Use the freestanding `clang` + `ld.lld` toolchain so tests run identically inside
-        // Nix static-musl check sandboxes (`lyse-guest-bins`), where bare `cc` and libc are absent.
         let status = Command::new(resolve_clang_path(None))
             .env_remove("NIX_CFLAGS_COMPILE")
             .env_remove("NIX_LDFLAGS")
@@ -8785,7 +8551,6 @@ mod tests {
         let target = parse_target_slice(&raw, SliceId::Thin).expect("parse canary-crypto-flag");
         let sleigh_dir = default_sleigh_processors_dir();
 
-        // 1. Summary mode on `0x401000`.
         let summary_req = SolveTransformRequest {
             slice_sha256: target.slice_sha256,
             entry_va: 0x40_1000,
@@ -8861,7 +8626,6 @@ mod tests {
         );
         assert_eq!(fc_stages[0].target_bytes, expected_target);
 
-        // 2. Invert mode on `0x401000` recovers exact `FLAG{fc_sbox_7a}` in < 500 ms.
         let invert_req = SolveTransformRequest {
             mode: SolveMode::Invert,
             ..summary_req.clone()
@@ -8882,7 +8646,6 @@ mod tests {
             "canary-crypto-flag solve took {elapsed:?}, expected < 500ms"
         );
 
-        // 3. Single-round inversion on `0x401100` (`SymBuf(0, 16)`, `ConstU64(1, 3)`, `OutBufEq(0, target)`).
         let round_req = SolveTransformRequest {
             slice_sha256: target.slice_sha256,
             entry_va: 0x40_1100,
@@ -8916,8 +8679,6 @@ mod tests {
 
     #[test]
     fn compiled_feistel_8_rounds_noninvertible_f() {
-        // 8-round Feistel cipher with a deliberately NON-INVERTIBLE round function F
-        // (lossy AND/OR bit-mixing + non-bijective lookup + truncation).
         let c_src = r#"
 #include <stdint.h>
 
@@ -8974,7 +8735,6 @@ int main(void) {
         let sleigh_dir = default_sleigh_processors_dir();
         let entry_va = find_fn_va(&target, "feistel_encrypt");
 
-        // Compute ground-truth ciphertext of a known 16-byte plaintext via the concrete formula.
         let plaintext: [u8; 16] = *b"FEISTEL_TEST_123";
         let mut ct = plaintext;
         let non_bij: [u8; 256] = {
@@ -9071,7 +8831,6 @@ int main(void) {
     return check_secret(z);
 }
 "#;
-        // Compute exact expected plaintext for TARGET above.
         let expected_plain: [u8; 16] = *b"EARLY_EXIT_OK_42";
         let mut target_bytes = [0u8; 16];
         for i in 0..16 {
@@ -9116,8 +8875,6 @@ int main(void) {
 
     #[test]
     fn compiled_nonvectorized_branching_early_exit_comparator() {
-        // Force genuine per-byte conditional branches (`if (state[i] != target[i]) return 0;`)
-        // via a volatile barrier so the compiler cannot vectorize the loop into SIMD.
         let expected_plain: [u8; 16] = *b"BRANCH_EARLY_EX!";
         let mut target_bytes = [0u8; 16];
         for i in 0..16 {
@@ -9286,7 +9043,6 @@ int main(void) {
         let sleigh_dir = default_sleigh_processors_dir();
         let entry_va = find_fn_va(&target, "check_fnv1a");
 
-        // Summary mode reports NonInvertible cleanly.
         let sum_req = SolveTransformRequest {
             slice_sha256: target.slice_sha256,
             entry_va,
@@ -9315,7 +9071,6 @@ int main(void) {
             sum_res.stages
         );
 
-        // Invert mode returns Unknown(NonInvertibleStage) with zero hangs / false positives.
         let inv_req = SolveTransformRequest {
             mode: SolveMode::Invert,
             ..sum_req
@@ -9387,8 +9142,6 @@ int main(void) {
 
     #[test]
     fn s1_non_injective_double_square_never_returns_unsat() {
-        // Reviewer's counterexample: two squaring stages `x -> x^2 mod 256` with target 49.
-        // `7^2 = 49` has no square root mod 256, whereas `11^2 = 121` and `121^2 = 49 mod 256`!
         let mut sq_lut = [0u8; 256];
         for (i, slot) in sq_lut.iter_mut().enumerate() {
             let x = i as u8;
@@ -9419,7 +9172,6 @@ int main(void) {
         let arena = BvArena::new();
         let deadline = Instant::now() + Duration::from_secs(5);
 
-        // 1. Adjacent non-injective `LaneNonlinear` stages solve directly via preimage sets.
         let adj_stages = vec![make_sq_stage(), make_sq_stage()];
         match invert_stages(&arena, &adj_stages, &[49], deadline) {
             InvertOutcome::Solved { input_bytes, .. } => {
@@ -9435,9 +9187,6 @@ int main(void) {
             }
         }
 
-        // 2. Non-adjacent non-injective stages (separated by a ConstXor(0) barrier so stage 2
-        // picks `7` and stage 0 has no preimage for `7`) MUST return Unknown(NonInvertibleStage),
-        // never Unsat!
         let barrier = StageModel {
             meta: TransformStage {
                 callee_va: 0x1010,
@@ -9473,7 +9222,6 @@ int main(void) {
             }
         }
 
-        // 3. End-to-end compiled C fixture with two `noinline` calls squaring each byte mod 256.
         let c_src = r#"
 #include <stdint.h>
 
@@ -9538,18 +9286,14 @@ int main(void) {
             let stub_va = 0x40_1100u64;
             let rodata_va = 0x40_2000u64;
             let mut code = Vec::new();
-            // mov esi, 0x402000
             code.push(0xbe);
             code.extend_from_slice(&(rodata_va as u32).to_le_bytes());
-            // mov edx, cmp_len
             code.push(0xba);
             code.extend_from_slice(&cmp_len.to_le_bytes());
-            // call 0x401100
             let next_rip = code_va + code.len() as u64 + 5;
             let rel = (stub_va as i64 - next_rip as i64) as i32;
             code.push(0xe8);
             code.extend_from_slice(&rel.to_le_bytes());
-            // test eax, eax; sete al; ret
             code.extend_from_slice(&[0x85, 0xc0, 0x0f, 0x94, 0xc0, 0xc3]);
 
             let stub_seg = MappedSegment {
@@ -9574,8 +9318,6 @@ int main(void) {
 
         let sleigh_dir = default_sleigh_processors_dir();
 
-        // 1. 4-byte memcmp + `sete al` wrapper: wrong candidate with `0x01 < 0x10` must NOT pass
-        //    `verify_forward`, while the true candidate `[0x10, 0x20, 0x30, 0x40]` passes and solves.
         let target = build_wrapper(4, vec![0x10, 0x20, 0x30, 0x40]);
         let req = SolveTransformRequest {
             slice_sha256: target.slice_sha256,
@@ -9643,8 +9385,6 @@ int main(void) {
             res.stages
         );
 
-        // 2. Oversize `n = 513 > MAX_SOLVE_BUF_BYTES`: rejected cleanly in both symbolic and
-        //    concrete forward verification (never silently truncated to 512).
         let big_target = build_wrapper(513, vec![0x55; 513]);
         let big_req = SolveTransformRequest {
             slice_sha256: big_target.slice_sha256,
@@ -9699,21 +9439,12 @@ int main(void) {
         ];
         let poison: [u8; 16] = [0xaa; 16];
 
-        // Test both `aesmc v0.16b, v1.16b` and `aesimc v0.16b, v1.16b` with Rd=0 != Rn=1
-        // and `v0` pre-poisoned with `[0xaa; 16]` so reading `args[0]` instead of `args[1]`
-        // produces the wrong result.
         let cases: [(u32, [u8; 16]); 2] = [
-            (0x4e28_6820, crypto_isa::arm_aesmc(plain)), // aesmc  v0.16b, v1.16b
-            (0x4e28_7820, crypto_isa::arm_aesimc(plain)), // aesimc v0.16b, v1.16b
+            (0x4e28_6820, crypto_isa::arm_aesmc(plain)),
+            (0x4e28_7820, crypto_isa::arm_aesimc(plain)),
         ];
         for (aes_insn, expected_out) in cases {
-            let insns: [u32; 5] = [
-                0x3dc0_0020, // ldr q0, [x1]  (poison v0)
-                0x3dc0_0001, // ldr q1, [x0]  (load symbolic input into v1)
-                aes_insn,    // aes{i}mc v0.16b, v1.16b
-                0x3d80_0000, // str q0, [x0]
-                0xd65f_03c0, // ret
-            ];
+            let insns: [u32; 5] = [0x3dc0_0020, 0x3dc0_0001, aes_insn, 0x3d80_0000, 0xd65f_03c0];
             let mut code = Vec::with_capacity(insns.len() * 4);
             for w in insns {
                 code.extend_from_slice(&w.to_le_bytes());
@@ -9763,32 +9494,21 @@ int main(void) {
         use lyse_proto::caps::TargetFormatIsa;
 
         let sleigh_dir = default_sleigh_processors_dir();
-        // Use non-zero upper bytes `0xde, 0xad` in the 32-bit loaded word so any bug that
-        // reads `args[1].size() == 4` instead of 1 (`crc32cb`) or 2 (`crc32ch`) is caught.
         let sample_word: [u8; 4] = [0x42, 0x99, 0xde, 0xad];
         let seed: u32 = 0xffff_ffff;
 
         let expected_cb = crypto_isa::arm_crc32cb(seed, sample_word[0]);
         let expected_ch =
             crypto_isa::arm_crc32ch(seed, u16::from_le_bytes([sample_word[0], sample_word[1]]));
-        // Sanity: Castagnoli differs from IEEE on these inputs.
         assert_ne!(expected_cb, crypto_isa::arm_crc32b(seed, sample_word[0]));
         assert_ne!(
             expected_ch,
             crypto_isa::arm_crc32h(seed, u16::from_le_bytes([sample_word[0], sample_word[1]]))
         );
 
-        let cases: [(u32, u32); 2] = [
-            (0x1ac2_5021, expected_cb), // crc32cb w1, w1, w2
-            (0x1ac2_5421, expected_ch), // crc32ch w1, w1, w2
-        ];
+        let cases: [(u32, u32); 2] = [(0x1ac2_5021, expected_cb), (0x1ac2_5421, expected_ch)];
         for (crc_insn, expected_crc) in cases {
-            let insns: [u32; 4] = [
-                0xb940_0002, // ldr w2, [x0]
-                crc_insn,    // crc32c{b,h} w1, w1, w2
-                0xb900_0001, // str w1, [x0]
-                0xd65f_03c0, // ret
-            ];
+            let insns: [u32; 4] = [0xb940_0002, crc_insn, 0xb900_0001, 0xd65f_03c0];
             let mut code = Vec::with_capacity(insns.len() * 4);
             for w in insns {
                 code.extend_from_slice(&w.to_le_bytes());
@@ -9861,7 +9581,6 @@ int main(void) {
                 "symbolic crc mismatch for {crc_insn:#x}"
             );
 
-            // Concrete forward verification agrees with symbolic output.
             let sol = vec![SolvedArg {
                 arg_idx: 0,
                 bytes: sample_word.to_vec(),
@@ -9886,11 +9605,11 @@ int main(void) {
 
         let sleigh_dir = default_sleigh_processors_dir();
         let insns: [u32; 5] = [
-            0xfd40_0001, // ldr d1, [x0]
-            0xfd40_0022, // ldr d2, [x1]
-            0x0e22_e020, // pmull v0.8h, v1.8b, v2.8b  (esize = 1)
-            0x3d80_0040, // str q0, [x2]
-            0xd65f_03c0, // ret
+            0xfd40_0001,
+            0xfd40_0022,
+            0x0e22_e020,
+            0x3d80_0040,
+            0xd65f_03c0,
         ];
         let mut code = Vec::with_capacity(insns.len() * 4);
         for w in insns {
@@ -9910,8 +9629,6 @@ int main(void) {
         let expected_8b = crypto_isa::arm_pmull_8b(secret, key);
         assert_ne!(expected_8b, crypto_isa::arm_pmull(secret, key));
 
-        // 1. Symbolic input with constant key: verify symbolic output matches `arm_pmull_8b` and
-        //    `verify_forward` agrees.
         let req = SolveTransformRequest {
             slice_sha256: target.slice_sha256,
             entry_va: 0x40_1000,
@@ -9979,8 +9696,6 @@ int main(void) {
         let mut arena = BvArena::new();
         let x0 = arena.sym_byte(0);
         let mut cur = x0;
-        // Build a non-simplifying chain deeper than `MAX_EXPR_DEPTH` using `Add(cur, x0)` / `Xor`
-        // alternating with `Rotl(cur, 1)` so algebraic folding cannot collapse it.
         for i in 0..(MAX_EXPR_DEPTH + 64) {
             if i % 2 == 0 {
                 cur = arena.rotl(cur, SymVal::konst(1, 8));
@@ -10022,10 +9737,9 @@ int main(void) {
         let a = arena.sym_byte(0);
         let b = arena.sym_byte(1);
         let lt_ab = arena.ult(a, b);
-        let min_ab = arena.ite(lt_ab, a, b); // min_u(a, b) = Ite(Ult(a, b), a, b)
-        let max_ab = arena.ite(lt_ab, b, a); // max_u(a, b) = Ite(Ult(a, b), b, a)
+        let min_ab = arena.ite(lt_ab, a, b);
+        let max_ab = arena.ite(lt_ab, b, a);
 
-        // `min_u(a, b) != 0` decomposes into `a != 0 && b != 0`, whereas `max_u(a, b) != 0` must NOT!
         let mut work = Vec::new();
         assert!(decompose_nonzero(&mut arena, min_ab, 8, &mut work));
         assert_eq!(work.len(), 2);
@@ -10034,7 +9748,6 @@ int main(void) {
         assert!(!decompose_nonzero(&mut arena, max_ab, 8, &mut work));
         assert!(work.is_empty());
 
-        // `max_u(a, b) == 0` decomposes into `a == 0 && b == 0`, whereas `min_u(a, b) == 0` must NOT!
         let mut eqs = Vec::new();
         work.clear();
         assert!(decompose_eq_const(
@@ -10044,14 +9757,12 @@ int main(void) {
 
         work.clear();
         eqs.clear();
-        // `min_u(a, b) == 0` falls through to direct 8-bit eq `(min_ab, 0)`, NOT splitting into `a == 0 && b == 0`.
         assert!(decompose_eq_const(
             &mut arena, min_ab, 0, &mut work, &mut eqs
         ));
         assert!(work.is_empty());
         assert_eq!(eqs, vec![(min_ab, 0)]);
 
-        // `min_u(a, b) == 0xff` decomposes into `a == 0xff && b == 0xff`, whereas `max_u(a, b) == 0xff` must NOT!
         work.clear();
         eqs.clear();
         assert!(decompose_eq_const(
@@ -10072,32 +9783,10 @@ int main(void) {
     fn s9_outbuf_eq_pruned_early_branch_never_returns_unsat() {
         use lyse_proto::caps::TargetFormatIsa;
 
-        // x86-64:
-        //   cmp byte ptr [rdi], 0x42
-        //   jne .loop_arm
-        //   mov byte ptr [rdi], 0x99
-        //   xor eax, eax
-        //   ret
-        // .loop_arm:
-        //   mov ecx, 32
-        // .L:
-        //   dec ecx
-        //   jnz .L
-        //   mov byte ptr [rdi], 0x11
-        //   mov eax, 1
-        //   ret
         let code: Vec<u8> = vec![
-            0x80, 0x3f, 0x42, // cmp byte ptr [rdi], 0x42
-            0x75, 0x06, // jne +6
-            0xc6, 0x07, 0x99, // mov byte ptr [rdi], 0x99
-            0x31, 0xc0, // xor eax, eax
-            0xc3, // ret
-            0xb9, 0x20, 0x00, 0x00, 0x00, // mov ecx, 32
-            0xff, 0xc9, // dec ecx
-            0x75, 0xfc, // jnz -4
-            0xc6, 0x07, 0x11, // mov byte ptr [rdi], 0x11
-            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
-            0xc3, // ret
+            0x80, 0x3f, 0x42, 0x75, 0x06, 0xc6, 0x07, 0x99, 0x31, 0xc0, 0xc3, 0xb9, 0x20, 0x00,
+            0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0xc6, 0x07, 0x11, 0xb8, 0x01, 0x00, 0x00, 0x00,
+            0xc3,
         ];
         let target = make_synthetic_target(
             TargetFormatIsa::ElfX86_64,
@@ -10142,13 +9831,10 @@ int main(void) {
             let stub_va = 0x40_1100u64;
             let rodata_va = 0x40_2000u64;
             let mut code = Vec::new();
-            // mov esi, 0x402000
             code.push(0xbe);
             code.extend_from_slice(&(rodata_va as u32).to_le_bytes());
-            // mov edx, key.len()
             code.push(0xba);
             code.extend_from_slice(&(key.len() as u32).to_le_bytes());
-            // call 0x401100
             let next_rip = code_va + code.len() as u64 + 5;
             let rel = (stub_va as i64 - next_rip as i64) as i32;
             code.push(0xe8);
@@ -10178,8 +9864,6 @@ int main(void) {
         let sleigh_dir = default_sleigh_processors_dir();
         let key = vec![0x10u8, 0x20, 0x30, 0x40];
 
-        // 1. Reviewer repro: `call memcmp(x, key, 4); shr eax, 31; ret`
-        //    Tests `memcmp(x, key, 4) < 0` for both `RetEq(1)` and `RetNe(0)`.
         let neg_target = build_memcmp_target(&[0xc1, 0xe8, 0x1f, 0xc3], key.clone());
         for goal in [SolveGoal::RetEq(1), SolveGoal::RetNe(0)] {
             let req = SolveTransformRequest {
@@ -10208,8 +9892,6 @@ int main(void) {
             );
         }
 
-        // 2. `memcmp(x, key, 4) == 0` via `test eax, eax; sete al; ret` AND direct `call memcmp; ret`
-        //    must stay on the O(n) `FinalCompare` fast path without falling through to SAT.
         for tail in [&[0x85u8, 0xc0, 0x0f, 0x94, 0xc0, 0xc3][..], &[0xc3][..]] {
             let eq_target = build_memcmp_target(tail, key.clone());
             let req = SolveTransformRequest {
@@ -10243,7 +9925,6 @@ int main(void) {
         let x0 = arena.sym_byte(0);
         let x1 = arena.sym_byte(1);
 
-        // 1. Deep alternating Add/Rotl chain exceeding `MAX_EXPR_DEPTH`.
         let mut deep_chain = x0;
         for i in 0..(MAX_EXPR_DEPTH + 64) {
             if i % 2 == 0 {
@@ -10285,7 +9966,6 @@ int main(void) {
             &mut comp_memo
         ));
 
-        // 2. Deep XOR chain and deep Add/Sub chain exceeding `MAX_EXPR_DEPTH`.
         let mut deep_xor = x0;
         let mut deep_add = x0;
         for i in 0..(MAX_EXPR_DEPTH + 64) {
@@ -10312,65 +9992,18 @@ int main(void) {
     fn s16_auto_goal_pruned_early_branch_never_returns_unsat() {
         use lyse_proto::caps::TargetFormatIsa;
 
-        // Case 1: ExtractedGoal::Unsat after pruning an early-returning branch under `Auto`.
-        //   cmp byte ptr [rdi], 0x42
-        //   je .loop1
-        //   mov eax, 1        ; early return pruned under Auto (pushes [rdi] == 0x42)
-        //   ret
-        // .loop1:
-        //   mov ecx, 32
-        // .L1:
-        //   dec ecx
-        //   jnz .L1
-        //   cmp byte ptr [rdi], 0x43
-        //   je .loop2
-        //   xor eax, eax      ; early return pruned under Auto (pushes [rdi] == 0x43)
-        //   ret
-        // .loop2:
-        //   mov ecx, 32
-        // .L2:
-        //   dec ecx
-        //   jnz .L2
-        //   mov eax, 1
-        //   ret
         let code_extracted_unsat: Vec<u8> = vec![
-            0x80, 0x3f, 0x42, // cmp byte ptr [rdi], 0x42
-            0x74, 0x06, // je +6
-            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
-            0xc3, // ret
-            0xb9, 0x20, 0x00, 0x00, 0x00, // mov ecx, 32
-            0xff, 0xc9, // dec ecx
-            0x75, 0xfc, // jnz -4
-            0x80, 0x3f, 0x43, // cmp byte ptr [rdi], 0x43
-            0x74, 0x03, // je +3
-            0x31, 0xc0, // xor eax, eax
-            0xc3, // ret
-            0xb9, 0x20, 0x00, 0x00, 0x00, // mov ecx, 32
-            0xff, 0xc9, // dec ecx
-            0x75, 0xfc, // jnz -4
-            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
-            0xc3, // ret
+            0x80, 0x3f, 0x42, 0x74, 0x06, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xb9, 0x20, 0x00,
+            0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0x80, 0x3f, 0x43, 0x74, 0x03, 0x31, 0xc0, 0xc3,
+            0xb9, 0x20, 0x00, 0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0xb8, 0x01, 0x00, 0x00, 0x00,
+            0xc3,
         ];
 
-        // Case 2: InvertOutcome::Unsat after pruning an early-returning branch under `Auto`
-        //   (path constraints `[rdi] != 0x42` and `[rdi] == 0x42` solved via SAT -> Unsat).
         let code_invert_unsat: Vec<u8> = vec![
-            0x80, 0x3f, 0x42, // cmp byte ptr [rdi], 0x42
-            0x75, 0x06, // jne +6
-            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
-            0xc3, // ret
-            0xb9, 0x20, 0x00, 0x00, 0x00, // mov ecx, 32
-            0xff, 0xc9, // dec ecx
-            0x75, 0xfc, // jnz -4
-            0x80, 0x3f, 0x42, // cmp byte ptr [rdi], 0x42
-            0x74, 0x03, // je +3
-            0x31, 0xc0, // xor eax, eax
-            0xc3, // ret
-            0xb9, 0x20, 0x00, 0x00, 0x00, // mov ecx, 32
-            0xff, 0xc9, // dec ecx
-            0x75, 0xfc, // jnz -4
-            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
-            0xc3, // ret
+            0x80, 0x3f, 0x42, 0x75, 0x06, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0xb9, 0x20, 0x00,
+            0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0x80, 0x3f, 0x42, 0x74, 0x03, 0x31, 0xc0, 0xc3,
+            0xb9, 0x20, 0x00, 0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0xb8, 0x01, 0x00, 0x00, 0x00,
+            0xc3,
         ];
 
         let sleigh_dir = default_sleigh_processors_dir();
@@ -10423,14 +10056,6 @@ int main(void) {
             target_bytes[i] = x.rotate_left(3) ^ xor_vec[i];
         }
 
-        // .rodata at 0x40_2000 (16-byte aligned tables):
-        //   +0x00: MUL37_W   ([37u16; 8])
-        //   +0x10: MASK_00FF ([0x00ffu16; 8])
-        //   +0x20: ADD_VEC
-        //   +0x30: MASK_F8   ([0xf8u8; 16])
-        //   +0x40: MASK_07   ([0x07u8; 16])
-        //   +0x50: XOR_VEC
-        //   +0x60: TARGET
         let rodata_va = 0x40_2000u64;
         let mut rodata = Vec::with_capacity(0x70);
         for _ in 0..8 {
@@ -10445,64 +10070,18 @@ int main(void) {
         rodata.extend_from_slice(&xor_vec);
         rodata.extend_from_slice(&target_bytes);
 
-        // Exact GCC -O2 SSE2 vectorized `check_secret(const uint8_t *in)` sequence:
-        //   movabs rsi, 0x402000
-        //   movdqu xmm0, [rdi]
-        //   pxor   xmm5, xmm5
-        //   movdqa xmm1, xmm0
-        //   punpcklbw xmm0, xmm5
-        //   punpckhbw xmm1, xmm5
-        //   movdqu xmm2, [rsi]
-        //   pmullw xmm0, xmm2
-        //   pmullw xmm1, xmm2
-        //   movdqu xmm2, [rsi + 0x10]
-        //   pand   xmm0, xmm2
-        //   pand   xmm1, xmm2
-        //   packuswb xmm0, xmm1
-        //   paddb  xmm0, [rsi + 0x20]
-        //   movdqa xmm1, xmm0
-        //   psrlw  xmm0, 5
-        //   psllw  xmm1, 3
-        //   pand   xmm0, [rsi + 0x40]
-        //   pand   xmm1, [rsi + 0x30]
-        //   por    xmm0, xmm1
-        //   pxor   xmm0, [rsi + 0x50]
-        //   pcmpeqb xmm0, [rsi + 0x60]
-        //   pmovmskb eax, xmm0
-        //   cmp    eax, 0xffff
-        //   sete   al
-        //   movzx  eax, al
-        //   ret
         let mut code = Vec::new();
         code.extend_from_slice(&[0x48, 0xbe]);
         code.extend_from_slice(&rodata_va.to_le_bytes());
         code.extend_from_slice(&[
-            0xf3, 0x0f, 0x6f, 0x07, // movdqu xmm0, [rdi]
-            0x66, 0x0f, 0xef, 0xed, // pxor xmm5, xmm5
-            0x66, 0x0f, 0x6f, 0xc8, // movdqa xmm1, xmm0
-            0x66, 0x0f, 0x60, 0xc5, // punpcklbw xmm0, xmm5
-            0x66, 0x0f, 0x68, 0xcd, // punpckhbw xmm1, xmm5
-            0xf3, 0x0f, 0x6f, 0x16, // movdqu xmm2, [rsi]
-            0x66, 0x0f, 0xd5, 0xc2, // pmullw xmm0, xmm2
-            0x66, 0x0f, 0xd5, 0xca, // pmullw xmm1, xmm2
-            0xf3, 0x0f, 0x6f, 0x56, 0x10, // movdqu xmm2, [rsi + 0x10]
-            0x66, 0x0f, 0xdb, 0xc2, // pand xmm0, xmm2
-            0x66, 0x0f, 0xdb, 0xca, // pand xmm1, xmm2
-            0x66, 0x0f, 0x67, 0xc1, // packuswb xmm0, xmm1
-            0x66, 0x0f, 0xfc, 0x46, 0x20, // paddb xmm0, [rsi + 0x20]
-            0x66, 0x0f, 0x6f, 0xc8, // movdqa xmm1, xmm0
-            0x66, 0x0f, 0x71, 0xd0, 0x05, // psrlw xmm0, 5
-            0x66, 0x0f, 0x71, 0xf1, 0x03, // psllw xmm1, 3
-            0x66, 0x0f, 0xdb, 0x46, 0x40, // pand xmm0, [rsi + 0x40]
-            0x66, 0x0f, 0xdb, 0x4e, 0x30, // pand xmm1, [rsi + 0x30]
-            0x66, 0x0f, 0xeb, 0xc1, // por xmm0, xmm1
-            0x66, 0x0f, 0xef, 0x46, 0x50, // pxor xmm0, [rsi + 0x50]
-            0x66, 0x0f, 0x74, 0x46, 0x60, // pcmpeqb xmm0, [rsi + 0x60]
-            0x66, 0x0f, 0xd7, 0xc0, // pmovmskb eax, xmm0
-            0x3d, 0xff, 0xff, 0x00, 0x00, // cmp eax, 0xffff
-            0x0f, 0x94, 0xc0, // sete al
-            0x0f, 0xb6, 0xc0, // movzx eax, al
-            0xc3, // ret
+            0xf3, 0x0f, 0x6f, 0x07, 0x66, 0x0f, 0xef, 0xed, 0x66, 0x0f, 0x6f, 0xc8, 0x66, 0x0f,
+            0x60, 0xc5, 0x66, 0x0f, 0x68, 0xcd, 0xf3, 0x0f, 0x6f, 0x16, 0x66, 0x0f, 0xd5, 0xc2,
+            0x66, 0x0f, 0xd5, 0xca, 0xf3, 0x0f, 0x6f, 0x56, 0x10, 0x66, 0x0f, 0xdb, 0xc2, 0x66,
+            0x0f, 0xdb, 0xca, 0x66, 0x0f, 0x67, 0xc1, 0x66, 0x0f, 0xfc, 0x46, 0x20, 0x66, 0x0f,
+            0x6f, 0xc8, 0x66, 0x0f, 0x71, 0xd0, 0x05, 0x66, 0x0f, 0x71, 0xf1, 0x03, 0x66, 0x0f,
+            0xdb, 0x46, 0x40, 0x66, 0x0f, 0xdb, 0x4e, 0x30, 0x66, 0x0f, 0xeb, 0xc1, 0x66, 0x0f,
+            0xef, 0x46, 0x50, 0x66, 0x0f, 0x74, 0x46, 0x60, 0x66, 0x0f, 0xd7, 0xc0, 0x3d, 0xff,
+            0xff, 0x00, 0x00, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3,
         ]);
 
         let target = make_synthetic_target(
@@ -10560,15 +10139,9 @@ int main(void) {
         code.extend_from_slice(&[0x48, 0xbe]);
         code.extend_from_slice(&rodata_va.to_le_bytes());
         code.extend_from_slice(&[
-            0xf3, 0x0f, 0x6f, 0x07, // movdqu xmm0, [rdi]
-            0x66, 0x0f, 0x38, 0x00, 0x06, // pshufb xmm0, [rsi]
-            0x66, 0x0f, 0xef, 0x46, 0x10, // pxor xmm0, [rsi + 0x10]
-            0x66, 0x0f, 0x74, 0x46, 0x20, // pcmpeqb xmm0, [rsi + 0x20]
-            0x66, 0x0f, 0xd7, 0xc0, // pmovmskb eax, xmm0
-            0x3d, 0xff, 0xff, 0x00, 0x00, // cmp eax, 0xffff
-            0x0f, 0x94, 0xc0, // sete al
-            0x0f, 0xb6, 0xc0, // movzx eax, al
-            0xc3, // ret
+            0xf3, 0x0f, 0x6f, 0x07, 0x66, 0x0f, 0x38, 0x00, 0x06, 0x66, 0x0f, 0xef, 0x46, 0x10,
+            0x66, 0x0f, 0x74, 0x46, 0x20, 0x66, 0x0f, 0xd7, 0xc0, 0x3d, 0xff, 0xff, 0x00, 0x00,
+            0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3,
         ]);
 
         let target = make_synthetic_target(
@@ -10604,14 +10177,6 @@ int main(void) {
     fn x86_64_symbolic_sse_simd_ops_match_concrete_execution() {
         use lyse_proto::caps::TargetFormatIsa;
 
-        // Exercise symbolic lowering for: psllw, psraw, pshufb (symbolic control mask!),
-        // pmovzxbw, pmovsxbw, pmulld, pmuldq, pmulhw, pmulhuw, packsswb, packssdw, packusdw,
-        // pblendw, pblendvb — and assert symbolic evaluation matches `crypto_isa` bit-for-bit.
-        // Inputs:
-        //   arg0 (`rdi`): 16-byte symbolic buffer `a`
-        //   arg1 (`rsi`): 16-byte symbolic buffer `b`
-        //   arg2 (`rdx`): 16-byte symbolic buffer `mask` (also used for `pblendvb` via `xmm0`)
-        // Writes result back to `[rdi]`.
         let sleigh_dir = default_sleigh_processors_dir();
         let sample_a: [u8; 16] = [
             0x81, 0x00, 0xfe, 0x02, 0xff, 0x01, 0x80, 0x7f, 0x12, 0x34, 0xab, 0xcd, 0xef, 0x05,
@@ -10632,132 +10197,132 @@ int main(void) {
         let cases: &[(&str, Vec<u8>, u128)] = &[
             (
                 "psllw_imm",
-                vec![0x66, 0x0f, 0x71, 0xf1, 0x03], // psllw xmm1, 3
+                vec![0x66, 0x0f, 0x71, 0xf1, 0x03],
                 crypto_isa::x86_psllw_128(a_u128, 3),
             ),
             (
                 "psllw_sym_cnt",
-                vec![0x66, 0x0f, 0xf1, 0xca], // psllw xmm1, xmm2 (count >= 16 -> 0)
+                vec![0x66, 0x0f, 0xf1, 0xca],
                 crypto_isa::x86_psllw_128(a_u128, b_u128 as u64),
             ),
             (
                 "psraw_imm",
-                vec![0x66, 0x0f, 0x71, 0xe1, 0x05], // psraw xmm1, 5
+                vec![0x66, 0x0f, 0x71, 0xe1, 0x05],
                 crypto_isa::x86_psraw_128(a_u128, 5),
             ),
             (
                 "psraw_sym_cnt",
-                vec![0x66, 0x0f, 0xe1, 0xca], // psraw xmm1, xmm2 (count >= 15 -> sign fill)
+                vec![0x66, 0x0f, 0xe1, 0xca],
                 crypto_isa::x86_psraw_128(a_u128, b_u128 as u64),
             ),
             (
                 "pshufb_sym_ctrl",
-                vec![0x66, 0x0f, 0x38, 0x00, 0xca], // pshufb xmm1, xmm2
+                vec![0x66, 0x0f, 0x38, 0x00, 0xca],
                 u128::from_le_bytes(crypto_isa::x86_pshufb_128(sample_a, sample_b)),
             ),
             (
                 "pmovzxbw",
-                vec![0x66, 0x0f, 0x38, 0x30, 0xca], // pmovzxbw xmm1, xmm2
+                vec![0x66, 0x0f, 0x38, 0x30, 0xca],
                 crypto_isa::x86_pmovzxbw(b_u128 as u64),
             ),
             (
                 "pmovsxbw",
-                vec![0x66, 0x0f, 0x38, 0x20, 0xca], // pmovsxbw xmm1, xmm2
+                vec![0x66, 0x0f, 0x38, 0x20, 0xca],
                 crypto_isa::x86_pmovsxbw(b_u128 as u64),
             ),
             (
                 "pmovzxbd",
-                vec![0x66, 0x0f, 0x38, 0x31, 0xca], // pmovzxbd xmm1, xmm2
+                vec![0x66, 0x0f, 0x38, 0x31, 0xca],
                 crypto_isa::x86_pmovzxbd(b_u128 as u32),
             ),
             (
                 "pmovsxbd",
-                vec![0x66, 0x0f, 0x38, 0x21, 0xca], // pmovsxbd xmm1, xmm2
+                vec![0x66, 0x0f, 0x38, 0x21, 0xca],
                 crypto_isa::x86_pmovsxbd(b_u128 as u32),
             ),
             (
                 "pmovzxbq",
-                vec![0x66, 0x0f, 0x38, 0x32, 0xca], // pmovzxbq xmm1, xmm2
+                vec![0x66, 0x0f, 0x38, 0x32, 0xca],
                 crypto_isa::x86_pmovzxbq(b_u128 as u16),
             ),
             (
                 "pmovsxbq",
-                vec![0x66, 0x0f, 0x38, 0x22, 0xca], // pmovsxbq xmm1, xmm2
+                vec![0x66, 0x0f, 0x38, 0x22, 0xca],
                 crypto_isa::x86_pmovsxbq(b_u128 as u16),
             ),
             (
                 "pmovzxwd",
-                vec![0x66, 0x0f, 0x38, 0x33, 0xca], // pmovzxwd xmm1, xmm2
+                vec![0x66, 0x0f, 0x38, 0x33, 0xca],
                 crypto_isa::x86_pmovzxwd(b_u128 as u64),
             ),
             (
                 "pmovsxwd",
-                vec![0x66, 0x0f, 0x38, 0x23, 0xca], // pmovsxwd xmm1, xmm2
+                vec![0x66, 0x0f, 0x38, 0x23, 0xca],
                 crypto_isa::x86_pmovsxwd(b_u128 as u64),
             ),
             (
                 "pmovzxwq",
-                vec![0x66, 0x0f, 0x38, 0x34, 0xca], // pmovzxwq xmm1, xmm2
+                vec![0x66, 0x0f, 0x38, 0x34, 0xca],
                 crypto_isa::x86_pmovzxwq(b_u128 as u32),
             ),
             (
                 "pmovsxwq",
-                vec![0x66, 0x0f, 0x38, 0x24, 0xca], // pmovsxwq xmm1, xmm2
+                vec![0x66, 0x0f, 0x38, 0x24, 0xca],
                 crypto_isa::x86_pmovsxwq(b_u128 as u32),
             ),
             (
                 "pmovzxdq",
-                vec![0x66, 0x0f, 0x38, 0x35, 0xca], // pmovzxdq xmm1, xmm2
+                vec![0x66, 0x0f, 0x38, 0x35, 0xca],
                 crypto_isa::x86_pmovzxdq(b_u128 as u64),
             ),
             (
                 "pmovsxdq",
-                vec![0x66, 0x0f, 0x38, 0x25, 0xca], // pmovsxdq xmm1, xmm2
+                vec![0x66, 0x0f, 0x38, 0x25, 0xca],
                 crypto_isa::x86_pmovsxdq(b_u128 as u64),
             ),
             (
                 "pmulld",
-                vec![0x66, 0x0f, 0x38, 0x40, 0xca], // pmulld xmm1, xmm2
+                vec![0x66, 0x0f, 0x38, 0x40, 0xca],
                 crypto_isa::x86_pmulld(a_u128, b_u128),
             ),
             (
                 "pmuldq",
-                vec![0x66, 0x0f, 0x38, 0x28, 0xca], // pmuldq xmm1, xmm2
+                vec![0x66, 0x0f, 0x38, 0x28, 0xca],
                 crypto_isa::x86_pmuldq(a_u128, b_u128),
             ),
             (
                 "pmulhw",
-                vec![0x66, 0x0f, 0xe5, 0xca], // pmulhw xmm1, xmm2
+                vec![0x66, 0x0f, 0xe5, 0xca],
                 crypto_isa::x86_pmulhw_128(a_u128, b_u128),
             ),
             (
                 "pmulhuw",
-                vec![0x66, 0x0f, 0xe4, 0xca], // pmulhuw xmm1, xmm2
+                vec![0x66, 0x0f, 0xe4, 0xca],
                 crypto_isa::x86_pmulhuw_128(a_u128, b_u128),
             ),
             (
                 "packsswb",
-                vec![0x66, 0x0f, 0x63, 0xca], // packsswb xmm1, xmm2
+                vec![0x66, 0x0f, 0x63, 0xca],
                 crypto_isa::x86_packsswb_128(a_u128, b_u128),
             ),
             (
                 "packssdw",
-                vec![0x66, 0x0f, 0x6b, 0xca], // packssdw xmm1, xmm2
+                vec![0x66, 0x0f, 0x6b, 0xca],
                 crypto_isa::x86_packssdw_128(a_u128, b_u128),
             ),
             (
                 "packusdw",
-                vec![0x66, 0x0f, 0x38, 0x2b, 0xca], // packusdw xmm1, xmm2
+                vec![0x66, 0x0f, 0x38, 0x2b, 0xca],
                 crypto_isa::x86_packusdw(a_u128, b_u128),
             ),
             (
                 "pblendw",
-                vec![0x66, 0x0f, 0x3a, 0x0e, 0xca, 0xa5], // pblendw xmm1, xmm2, 0xa5
+                vec![0x66, 0x0f, 0x3a, 0x0e, 0xca, 0xa5],
                 crypto_isa::x86_pblendw(a_u128, b_u128, 0xa5),
             ),
             (
                 "pblendvb",
-                vec![0x66, 0x0f, 0x38, 0x10, 0xca], // pblendvb xmm1, xmm2 (<xmm0>)
+                vec![0x66, 0x0f, 0x38, 0x10, 0xca],
                 crypto_isa::x86_pblendvb(a_u128, b_u128, m_u128),
             ),
         ];
@@ -10770,15 +10335,10 @@ int main(void) {
         for (label, op_bytes, expected) in cases {
             let mut code = Vec::new();
             code.extend_from_slice(&[
-                0xf3, 0x0f, 0x6f, 0x0f, // movdqu xmm1, [rdi]
-                0xf3, 0x0f, 0x6f, 0x16, // movdqu xmm2, [rsi]
-                0xf3, 0x0f, 0x6f, 0x02, // movdqu xmm0, [rdx]
+                0xf3, 0x0f, 0x6f, 0x0f, 0xf3, 0x0f, 0x6f, 0x16, 0xf3, 0x0f, 0x6f, 0x02,
             ]);
             code.extend_from_slice(op_bytes);
-            code.extend_from_slice(&[
-                0xf3, 0x0f, 0x7f, 0x0f, // movdqu [rdi], xmm1
-                0xc3, // ret
-            ]);
+            code.extend_from_slice(&[0xf3, 0x0f, 0x7f, 0x0f, 0xc3]);
             let target = make_synthetic_target(
                 TargetFormatIsa::ElfX86_64,
                 0x40_1000,
@@ -10847,7 +10407,6 @@ int main(void) {
                 "symbolic mismatch for {label}"
             );
 
-            // Concrete forward verification agrees with symbolic output.
             let sols = vec![
                 SolvedArg {
                     arg_idx: 0,

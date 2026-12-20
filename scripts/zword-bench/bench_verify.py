@@ -162,11 +162,9 @@ int main(void) {{
 
 def extract_c_func_name(code, fallback):
     """Find the defined function name in decompiled C output."""
-    # Match header line before '{'
     m = re.search(r"^\s*(?:[A-Za-z_][A-Za-z0-9_\s\*]+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*\{", code, re.M)
     if m:
         return m.group(1)
-    # Multi-line signature (Ghidra puts '{' on its own line)
     m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*\([^\)]*\)\s*\n\s*\{", code, re.M)
     if m:
         return m.group(1)
@@ -178,7 +176,6 @@ def compile_and_test(func_name, arity, code):
     if not code or not code.strip():
         return {"decompiled": False, "compiled": False, "exec_ok": False, "passed": 0, "total": 1000, "reason": "empty_code"}
 
-    # Clean Ghidra calling convention annotations if present (never alter body)
     cleaned = re.sub(r"\b(?:__cdecl|__stdcall|__fastcall|processEntry)\b", "", code)
     c_fn_name = extract_c_func_name(cleaned, func_name)
 
@@ -239,7 +236,6 @@ def main():
         va_by_name = {f["name"]: f["va"] for f in syms[tid]}
         print(f"\n=== VERIFY {tid} ===", flush=True)
 
-        # Decompile all 9 functions via zword (warm store)
         zw_codes = {}
         tmp_zw = Path(tempfile.mkdtemp(prefix="zw_ver_"))
         try:
@@ -256,7 +252,6 @@ def main():
         finally:
             shutil.rmtree(tmp_zw, ignore_errors=True)
 
-        # Decompile all 9 functions via kuna
         ku_codes = {}
         for fname, _ in VERIFY_FUNCS:
             va = va_by_name[fname]
@@ -276,7 +271,6 @@ def main():
                     err = str(e)
             ku_codes[fname] = (code, "ok" if (code and not err) else str(err), r["wall_ms"])
 
-        # Decompile all 9 functions via ghidra
         out_gh = OUT_DIR / f"tmp_gh_verify_{tid}.json"
         vas_csv = ",".join(va_by_name[fn] for fn, _ in VERIFY_FUNCS)
         r_gh = run_ghidra(bin_path, "targets", [vas_csv, out_gh, "30"], out_gh, timeout=180)
@@ -314,7 +308,6 @@ def main():
                 mark = "PASS" if res["exec_ok"] else ("COMP" if res["compiled"] else "FAIL")
                 print(f"  {eng:6s} {fname:12s}: {mark:4s} ({res['passed']:4d}/1000) gotos={metrics['gotos']} lines={metrics['lines']:2d} | {res['reason'][:75]}", flush=True)
 
-    # Summary by target & engine
     summary = {}
     for tid in VERIFY_TARGETS:
         summary[tid] = {}

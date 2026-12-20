@@ -1,15 +1,7 @@
 #!/usr/bin/env bash
-# Eval arm "zword-mcp": the agent gets only the tools of a stdio zword-mcp
-# server over the run's own store, with an import root that holds nothing but
-# a staged copy of the target. setup stages the target, runs
-# `zword prepare --wait` into the same store (timed as setup_ms), writes
-# mcp.json, and checks that the server answers tools/list.
-# LYSE_ZWORD_MCP_TOOLS selects the catalog: all (default), core, or compact.
-# Usage: zword-mcp.sh setup|teardown. Contract: scripts/eval-arms/README.md.
 set -euo pipefail
 
 ARM='zword-mcp'
-# shellcheck source-path=SCRIPTDIR source=lib/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
 setup() {

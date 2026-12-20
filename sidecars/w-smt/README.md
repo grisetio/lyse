@@ -13,10 +13,10 @@
 
 ```sh
 cd sidecars/w-smt
-CARGO_TARGET_DIR=/Users/kgriset/lyse/target/sidecars cargo test
-CARGO_TARGET_DIR=/Users/kgriset/lyse/target/sidecars cargo clippy --all-targets -- -D warnings
+CARGO_TARGET_DIR=../../target/sidecars cargo test
+CARGO_TARGET_DIR=../../target/sidecars cargo clippy --all-targets -- -D warnings
 
 # With live nixpkgs z3 on PATH:
 nix shell nixpkgs#z3 --command bash -c \
-  'cd sidecars/w-smt && CARGO_TARGET_DIR=/Users/kgriset/lyse/target/sidecars cargo test'
+  'cd sidecars/w-smt && CARGO_TARGET_DIR=../../target/sidecars cargo test'
 ```

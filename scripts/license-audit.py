@@ -57,12 +57,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# Policy constants (normative values from docs/ARCHITECTURE.md section 2)
-# ---------------------------------------------------------------------------
 
-# INV-LIC-1 (docs/adr/0003-fsl-1.1-alv2.md): every workspace member sets
-# `license-file` to the repository root LICENSE, which holds FSL-1.1-ALv2.
 MEMBER_LICENSE = "FSL-1.1-ALv2"
 MEMBER_LICENSE_FILE = "LICENSE"
 MEMBER_LICENSE_MARKERS = (
@@ -70,8 +65,6 @@ MEMBER_LICENSE_MARKERS = (
     "FSL-1.1-ALv2",
 )
 
-# INV-LIC-2: exactly these, in deny.toml and for every dependency. The last
-# entry is the only one with an exception (docs/adr/0001-apache-llvm-exception.md).
 ALLOWED_DEP_LICENSES = (
     "MIT",
     "Apache-2.0",
@@ -84,7 +77,6 @@ ALLOWED_DEP_LICENSES = (
     "Apache-2.0 WITH LLVM-exception",
 )
 
-# INV-LIC-7 and docs/SOTA-STACK.md "Banned, skipped, or dead items".
 BANNED_CRATES = (
     "unicorn-engine",
     "il2cpp_dumper",
@@ -108,12 +100,10 @@ BANNED_CRATES = (
     "sleigh-config",
 )
 
-# INV-LIC-6: optional sidecars that must never appear in a lockfile.
 SIDECAR_ONLY = ("speakeasy", "angr", "unblob", "pyvex")
 
 WORKSPACES = (("root", Path("Cargo.toml")), ("guest", Path("guest/Cargo.toml")))
 
-# OSI-approved SPDX identifiers that lyse may plausibly ship (INV-LIC-5/7).
 OSI_APPROVED = {
     "0BSD", "AFL-3.0", "AGPL-3.0-only", "AGPL-3.0-or-later", "Apache-2.0",
     "Artistic-2.0", "BSD-1-Clause", "BSD-2-Clause", "BSD-2-Clause-Patent",
@@ -125,22 +115,18 @@ OSI_APPROVED = {
     "PostgreSQL", "PSF-2.0", "Python-2.0", "Unicode-3.0", "Unicode-DFS-2016",
     "Unlicense", "UPL-1.0", "W3C", "Zlib", "ZPL-2.1",
 }
-# Public-domain dedications. Not OSI licenses, but ARCHITECTURE.md 2.3 lists
-# SQLite ("Public domain") explicitly.
 PUBLIC_DOMAIN = {"blessing", "CC0-1.0", "LicenseRef-PublicDomain"}
 AGGREGATE = "LicenseRef-lyse-aggregate"
 KNOWN_EXCEPTIONS = {
     "LLVM-exception", "Classpath-exception-2.0", "GCC-exception-3.1",
     "Linux-syscall-note", "OpenJDK-assembly-exception-1.0",
 }
-# Source-available or otherwise non-OSI licenses, rejected with a clear reason.
 NON_OSI = {
     "FSL-1.0", "FSL-1.1", "FSL-1.1-MIT", "FSL-1.1-ALv2", "FSL-1.1-Apache-2.0",
     "BUSL-1.1", "SSPL-1.0", "Elastic-2.0", "Commons-Clause",
     "LicenseRef-Proprietary", "LicenseRef-FSL-1.1",
 }
 NON_OSI_PREFIXES = ("PolyForm-", "FSL-", "BUSL-", "CC-BY-NC")
-# Tools banned by name regardless of the license string written down.
 BANNED_TOOLS = {"tart": "FSL-1.1 is source-available, not OSI-approved (ARCHITECTURE.md 2.5)",
                 "disrobe": "proprietary, restricts competing development (SOTA-STACK.md)"}
 
@@ -150,7 +136,6 @@ ARTIFACT_REQUIRED = {
     "redistributed": bool,
 }
 ARTIFACT_KINDS = {"runtime", "library", "toolchain", "data", "image"}
-# Minimum coverage required by the table in ARCHITECTURE.md 2.3.
 REQUIRED_ARTIFACT_IDS = (
     "linux-guest-kernel", "guest-glibc", "openjdk", "ghidra", "clang", "kuna",
     "libkrun", "sqlite",
@@ -164,20 +149,17 @@ AUDIT_COLUMNS = (
 )
 UNREVIEWED = "UNREVIEWED"
 
-# ---------------------------------------------------------------------------
-# Reporting
-# ---------------------------------------------------------------------------
 
 
 @dataclass
 class Result:
     key: str
     title: str
-    status: str = "ok"  # ok | fail | skip
+    status: str = "ok"
     summary: str = ""
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
-    details: list[str] = field(default_factory=list)  # long tool output
+    details: list[str] = field(default_factory=list)
 
     def fail(self, msg: str) -> None:
         self.status = "fail"
@@ -206,9 +188,6 @@ def need_tool(res: Result, tool: str) -> bool:
     return False
 
 
-# ---------------------------------------------------------------------------
-# SPDX expressions
-# ---------------------------------------------------------------------------
 
 TOKEN_RE = re.compile(r"\s*(\(|\)|[A-Za-z0-9.\-+:]+)")
 
@@ -319,9 +298,6 @@ def is_copyleft_gpl(lic: str) -> bool:
     return bool(re.match(r"^(A|L)?GPL-", lic))
 
 
-# ---------------------------------------------------------------------------
-# License text detection (INV-LIC-3)
-# ---------------------------------------------------------------------------
 
 LICENSE_FILE_RE = re.compile(r"^(licen[sc]e|copying|unlicense|copyright)", re.IGNORECASE)
 
@@ -411,15 +387,12 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-# ---------------------------------------------------------------------------
-# Workspace helpers
-# ---------------------------------------------------------------------------
 
 
 @dataclass
 class Workspace:
     name: str
-    manifest: Path  # absolute
+    manifest: Path
 
     @property
     def lockfile(self) -> Path:
@@ -457,9 +430,6 @@ def source_label(source: str) -> str:
     return source
 
 
-# ---------------------------------------------------------------------------
-# lic1: INV-LIC-1
-# ---------------------------------------------------------------------------
 
 
 def check_lic1(repo: Path, args) -> Result:
@@ -513,13 +483,9 @@ def check_lic1(repo: Path, args) -> Result:
                 resolved = (Path(pkg["manifest_path"]).parent / lf).resolve()
                 if resolved != root_license:
                     res.fail(f"{where} has license-file = {lf!r}, which resolves to {resolved}, not the root {MEMBER_LICENSE_FILE}")
-            # cargo-deny skips private crates ([licenses.private] ignore = true in
-            # deny.toml), which is only sound while every member stays unpublished.
             if pkg.get("publish") != []:
                 res.fail(f"{where} must set publish = false (cargo-deny skips only private members)")
         counts.append(f"{ws.name} {n}")
-    # Crates under crates/ or guest/ that belong to neither workspace escape
-    # every other check, so they are errors too.
     for base in ("crates", "guest"):
         root = repo / base
         if not root.is_dir():
@@ -545,9 +511,6 @@ def check_lic1(repo: Path, args) -> Result:
     return res
 
 
-# ---------------------------------------------------------------------------
-# lic2: INV-LIC-2
-# ---------------------------------------------------------------------------
 
 
 def load_deny(repo: Path, res: Result) -> dict | None:
@@ -574,9 +537,6 @@ def check_lic2(repo: Path, args) -> Result:
                 res.fail(f"deny.toml [[licenses.clarify]] entry {c!r} needs `crate`, `expression`, and `license-files`")
         if (deny.get("licenses") or {}).get("exceptions"):
             res.fail("deny.toml [licenses] exceptions must be empty (INV-LIC-2 allows no other identifiers)")
-        # Only the unpublished workspace members (INV-LIC-1, FSL-1.1-ALv2) may
-        # be skipped; no registry, source URL, or extra private option may widen
-        # the set of crates skipped by cargo-deny.
         private = (deny.get("licenses") or {}).get("private")
         if private is None:
             private = {}
@@ -599,10 +559,6 @@ def check_lic2(repo: Path, args) -> Result:
     if not need_tool(res, "cargo") or not need_tool(res, "cargo-deny"):
         return res
 
-    # cargo-deny's `[licenses.private] ignore = true` skips ANY package with
-    # `publish = false`, including external git or out-of-workspace path
-    # dependencies. Enforce here that only members of the root and `guest/`
-    # workspaces have `publish = false` or `source = null`.
     all_member_ids: set[str] = set()
     full_metas: list[tuple[Workspace, dict]] = []
     for ws in wss:
@@ -650,9 +606,6 @@ def check_lic2(repo: Path, args) -> Result:
     return res
 
 
-# ---------------------------------------------------------------------------
-# lic3: INV-LIC-3
-# ---------------------------------------------------------------------------
 
 
 def read_audit(path: Path) -> dict[tuple[str, str, str], dict]:
@@ -745,8 +698,6 @@ def clarified_files(clarify: dict, src_dir: Path | None) -> tuple[list[tuple[str
     if src_dir is None:
         return [], "original source directory unknown (cargo metadata)"
     top = src_dir.resolve()
-    # Walk up to the checkout root (the directory that holds `.git` or
-    # cargo's `.cargo-ok` marker); registry crates stop at their own dir.
     root = top
     for parent in (top, *top.parents):
         if (parent / ".git").exists() or (parent / ".cargo-ok").exists():
@@ -782,9 +733,6 @@ def compute_row(pkg: dict, vendor_dir: Path, clarify: dict | None = None,
     spdx = normalize_expr(lic) if isinstance(lic, str) else f"LicenseRef-file:{package.get('license-file', 'none')}"
     files = [(p.relative_to(crate_dir).as_posix(), p) for p in license_files(crate_dir, manifest)]
     if clarify is not None:
-        # deny.toml [[licenses.clarify]] overrides the crate metadata, as in
-        # cargo-deny. Its files are hashed here as well, from the original
-        # source, because `cargo vendor` copies only the crate directory.
         spdx = normalize_expr(clarify["expression"])
         extra, err = clarified_files(clarify, src_dir)
         if err:
@@ -854,13 +802,12 @@ def check_lic3(repo: Path, args) -> Result:
     if res.status == "fail" or not need_tool(res, "cargo"):
         return res
 
-    # Every registry or git package of both lockfiles.
     pkgs: dict[tuple[str, str, str], dict] = {}
     lock_of: dict[tuple[str, str, str], list[str]] = {}
     for ws in wss:
         for pkg in read_lock(ws.lockfile):
             if not pkg.get("source"):
-                continue  # workspace or path crate
+                continue
             key = lock_key(pkg)
             pkgs[key] = pkg
             lock_of.setdefault(key, []).append(ws.name)
@@ -960,9 +907,6 @@ def check_lic3(repo: Path, args) -> Result:
     return res
 
 
-# ---------------------------------------------------------------------------
-# lic5: INV-LIC-5 (and INV-LIC-4 when --check-closure)
-# ---------------------------------------------------------------------------
 
 
 def load_artifacts(repo: Path, res: Result) -> dict | None:
@@ -1068,9 +1012,6 @@ def check_closure(repo: Path, args, artifacts: list[dict], ignore: list[dict], r
                 res.fail(f"{attr}: closure path {name} (pname {pname!r}) is not listed in licenses/artifacts.toml")
             seen_ids.update(ids)
         for a in artifacts:
-            # `systems` limits where `closures` is expected (for example the
-            # host C library, which only Linux hosts have). Listing a path
-            # found in a closure is required on every system.
             if "systems" in a and system not in a["systems"]:
                 continue
             if a.get("status") == "pinned" and closure_matches(a.get("closures", []) or [], attr) and a["id"] not in seen_ids:
@@ -1176,9 +1117,6 @@ def check_lic5(repo: Path, args) -> Result:
     return res
 
 
-# ---------------------------------------------------------------------------
-# lic7: INV-LIC-7 (and INV-LIC-6 lockfile half)
-# ---------------------------------------------------------------------------
 
 
 def check_lic7(repo: Path, args) -> Result:
@@ -1218,7 +1156,7 @@ def check_lic7(repo: Path, args) -> Result:
         try:
             leaves = expr_leaves(parse_expr(spdx)) if spdx and spdx != AGGREGATE else []
         except ValueError:
-            leaves = []  # reported by lic5
+            leaves = []
         for lic, _ in leaves:
             if is_non_osi(lic):
                 res.fail(f"licenses/artifacts.toml entry {a.get('id')!r} uses non-OSI license {lic}")
@@ -1227,9 +1165,6 @@ def check_lic7(repo: Path, args) -> Result:
     return res
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
 
 CHECKS = {"lic1": check_lic1, "lic2": check_lic2, "lic3": check_lic3, "lic5": check_lic5, "lic7": check_lic7}
 

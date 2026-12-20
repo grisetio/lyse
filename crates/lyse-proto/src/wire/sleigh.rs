@@ -1,60 +1,28 @@
 #![forbid(unsafe_code)]
 
-//! Zone 2A `w-sleigh` protocol: pure-static transform solving (`SolveTransform`) and
-//! capability-gated concrete micro-emulation (`EvalFn`) over SLEIGH p-code.
-//!
-//! Every type is closed (INV-RED-1, INV-RED-7): `u8` enums, integers, virtual addresses,
-//! and capped raw byte buffers. No field carries target-derived text; target bytes travel
-//! only as bounded `Vec<u8>` and are rendered as hex by the CLI. Encoders and decoders
-//! both run the same `validate` so an over-cap or self-contradictory message is rejected
-//! on either side. `answers` binds a result to the request it claims to answer; the guest
-//! supervisor and `lysed` both check it before a result leaves Zone 2A or reaches a client.
-
 use core::fmt;
 
 use super::{Decoder, Encoder, WireCodec, WireError, get_count};
 use crate::id::SliceSha256;
 
-/// Argument indexes (`arg_idx`) are below this bound: integer and pointer arguments of
-/// the target calling convention, in order.
 pub const MAX_CALL_ARGS: u8 = 8;
-/// Cap on [`SolveTransformRequest::inputs`].
 pub const MAX_SOLVE_INPUTS: usize = 8;
-/// Cap on every byte buffer of the solver protocol (symbolic and concrete inputs, goal
-/// bytes, stage targets, solutions).
 pub const MAX_SOLVE_BUF_BYTES: usize = 512;
-/// Cap on [`SolveTransformResult::stages`].
 pub const MAX_SOLVE_STAGES: usize = 64;
-/// Cap on [`SolveTransformResult::solutions`].
 pub const MAX_SOLVE_SOLUTIONS: usize = 8;
-/// Upper bound on [`SolveTransformRequest::timeout_ms`]. One solve holds the binary's
-/// single Zone 2A channel (INV-2A-3), so it stays well below the daemon's RPC timeout.
 pub const MAX_SOLVE_TIMEOUT_MS: u32 = 60_000;
-/// Cap on [`EvalFnRequest::args`].
 pub const MAX_EVAL_ARGS: usize = 8;
-/// Cap on an [`EvalArg::Buf`] and on each returned output buffer.
 pub const MAX_EVAL_BUF_BYTES: usize = 4096;
-/// Cap on [`EvalFnRequest::taps`].
 pub const MAX_EVAL_TAPS: usize = 8;
-/// Cap on [`EvalTap::len`] and on the bytes of each [`EvalTapHit`].
 pub const MAX_EVAL_TAP_BYTES: u16 = 512;
-/// Cap on [`EvalFnRequest::captures`].
 pub const MAX_EVAL_CAPTURES: usize = 8;
-/// Cap on [`EvalCaptureRange::len`] and on the bytes of each [`EvalMemDiff`].
 pub const MAX_EVAL_CAPTURE_BYTES: u32 = 4096;
-/// Cap on [`EvalFnResult::out_bufs`].
 pub const MAX_EVAL_OUT_BUFS: usize = 8;
-/// Cap on [`EvalFnResult::mem_diffs`].
 pub const MAX_EVAL_MEM_DIFFS: usize = 16;
-/// Cap on [`EvalFnResult::tap_hits`].
 pub const MAX_EVAL_TAP_HITS: usize = 32;
-/// Cap on each byte vector of an [`EvalProbeSummary`].
 pub const MAX_EVAL_PROBE_BYTES: usize = 512;
-/// Upper bound on [`EvalFnRequest::max_insns`].
 pub const MAX_EVAL_INSNS: u64 = 100_000_000;
 
-/// A closed `#[repr(u8)]` enum with `ALL`, `as_u8`, `from_u8`, `as_str`, `Display`, and
-/// `FromStr`. Codes and names are frozen once published.
 macro_rules! closed_u8_enum {
     (
         $(#[$meta:meta])*
@@ -110,42 +78,27 @@ macro_rules! closed_u8_enum {
 }
 
 closed_u8_enum! {
-    /// What [`SolveTransformRequest`] asks for.
     pub enum SolveMode {
-        /// Lift and decompose the transform into stages; solve nothing.
         Summary = 1 => "summary",
-        /// Decompose, then invert stage by stage (algebraic first, SAT/SMT for the rest)
-        /// to find inputs that reach the goal.
         Invert = 2 => "invert",
     }
 }
 
 closed_u8_enum! {
-    /// Algebraic class of one recovered [`TransformStage`].
     pub enum StageKind {
-        /// Byte substitution through a lookup table.
         SubBytes = 1 => "sub-bytes",
-        /// Linear map over GF(2) (bit permutation, XOR network, MixColumns-like).
         Gf2Linear = 2 => "gf2-linear",
-        /// `x * a + b mod 2^n` (or another modulus).
         AffineMod = 3 => "affine-mod",
-        /// Add-rotate-XOR round function.
         Arx = 4 => "arx",
-        /// Feistel network round.
         Feistel = 5 => "feistel",
-        /// XOR with a constant (keystream or fixed key).
         ConstXor = 6 => "const-xor",
-        /// Lane-wise nonlinear function without a table (e.g. chi-like).
         LaneNonlinear = 7 => "lane-nonlinear",
-        /// The final comparison against a target value.
         FinalCompare = 8 => "final-compare",
-        /// A stage with no inverse (hash compression, truncation, lossy map).
         NonInvertible = 9 => "non-invertible",
     }
 }
 
 closed_u8_enum! {
-    /// Why a solve ended without a definite answer. `None` for definite answers.
     pub enum SolveUnknownReason {
         None = 0 => "none",
         Timeout = 1 => "timeout",
@@ -161,55 +114,36 @@ closed_u8_enum! {
 }
 
 closed_u8_enum! {
-    /// Outcome of a [`SolveTransformRequest`].
     pub enum SolveStatus {
-        /// `Summary` mode: stages recovered, nothing solved.
         SummaryOnly = 1 => "summary-only",
-        /// A solution reaches the goal.
         Sat = 2 => "sat",
-        /// No input reaches the goal.
         Unsat = 3 => "unsat",
-        /// Budget or modelling limit; see [`SolveUnknownReason`].
         Unknown = 4 => "unknown",
-        /// The function or architecture cannot be lifted; see [`SolveUnknownReason`].
         Unsupported = 5 => "unsupported",
     }
 }
 
 closed_u8_enum! {
-    /// What [`EvalFnRequest`] asks for.
     pub enum EvalMode {
-        /// Call the function once with the given arguments.
         Call = 1 => "call",
-        /// Gray-box diffusion and keystream probe over the buffer arguments.
         Probe = 2 => "probe",
     }
 }
 
 closed_u8_enum! {
-    /// Outcome of an [`EvalFnRequest`].
     pub enum EvalStatus {
-        /// The function returned.
         Ok = 1 => "ok",
-        /// `max_insns` ran out.
         BudgetExceeded = 2 => "budget-exceeded",
-        /// Invalid memory access or undefined instruction at `detail_va`.
         Fault = 3 => "fault",
-        /// A call to an unmodelled external function at `detail_va`.
         UnstubbedCall = 4 => "unstubbed-call",
-        /// The function or architecture cannot be emulated.
         Unsupported = 5 => "unsupported",
     }
 }
 
-/// One input of the transform under solve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SolveInputSpec {
-    /// A symbolic buffer of `len` (`1..=512`) bytes, passed by pointer.
     SymBuf { arg_idx: u8, len: u16 },
-    /// A concrete integer argument.
     ConstU64 { arg_idx: u8, val: u64 },
-    /// A concrete buffer (`<= 512` bytes), passed by pointer.
     ConstBuf { arg_idx: u8, bytes: Vec<u8> },
 }
 
@@ -223,98 +157,66 @@ impl SolveInputSpec {
     }
 }
 
-/// The condition an `Invert` solve must reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SolveGoal {
-    /// Take the final equality or target comparison from the return value or the
-    /// deciding branch predicate.
     Auto,
     RetEq(u64),
     RetNe(u64),
-    /// The buffer behind argument `arg_idx` equals `bytes` (`1..=512` bytes) on return.
-    OutBufEq {
-        arg_idx: u8,
-        bytes: Vec<u8>,
-    },
+    OutBufEq { arg_idx: u8, bytes: Vec<u8> },
 }
 
-/// One recovered stage of a transform, in data-flow order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransformStage {
-    /// The function implementing the stage (the entry itself when inlined).
     pub callee_va: u64,
     pub kind: StageKind,
     pub in_bits: u16,
     pub out_bits: u16,
-    /// GF(2) rank for linear stages; at most `min(in_bits, out_bits)`.
     pub rank: Option<u16>,
     pub invertible: bool,
-    /// Lookup table of a `SubBytes`-like stage.
     pub table_va: Option<u64>,
-    /// Table entries; only with `table_va`.
     pub table_len: Option<u32>,
-    /// Whether the table is a permutation; only with `table_va`.
     pub table_bijective: Option<bool>,
-    /// Address of the comparison target or constant operand.
     pub target_va: Option<u64>,
-    /// The comparison target or constant operand bytes (`<= 512`).
     pub target_bytes: Vec<u8>,
     pub rounds: u16,
-    /// Numeric stage detail defined by `w-sleigh` (never text).
     pub detail_code: u16,
 }
 
-/// Solved bytes of one symbolic input buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolvedArg {
     pub arg_idx: u8,
     pub bytes: Vec<u8>,
 }
 
-/// `DaemonRequest::SolveTransform` / `WorkerRequest::SolveTransform`: lift `entry_va`
-/// statically and decompose (and with `Invert`, invert) its transform. No target code runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolveTransformRequest {
     pub slice_sha256: SliceSha256,
     pub entry_va: u64,
     pub mode: SolveMode,
-    /// At most [`MAX_SOLVE_INPUTS`], with distinct `arg_idx < MAX_CALL_ARGS`. `Invert`
-    /// needs at least one `SymBuf`.
     pub inputs: Vec<SolveInputSpec>,
     pub goal: SolveGoal,
-    /// Lifting budget in p-code steps (`w-sleigh` applies its own floor and ceiling).
     pub max_steps: u32,
-    /// Solver wall-clock budget, `1..=MAX_SOLVE_TIMEOUT_MS`.
     pub timeout_ms: u32,
 }
 
-/// Reply to a [`SolveTransformRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolveTransformResult {
     pub status: SolveStatus,
-    /// `None` exactly when `status` is `SummaryOnly`, `Sat`, or `Unsat`.
     pub unknown_reason: SolveUnknownReason,
     pub stages: Vec<TransformStage>,
-    /// Non-empty exactly when `status` is `Sat`.
     pub solutions: Vec<SolvedArg>,
-    /// The solutions were replayed forward through the lifted transform and reach the
-    /// goal. Only with `Sat`.
     pub verified_forward: bool,
     pub insns_lifted: u32,
-    /// At most `stages.len()`.
     pub stages_inverted: u16,
     pub elapsed_ms: u32,
 }
 
-/// One argument of an [`EvalFnRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvalArg {
     U64(u64),
-    /// A buffer (`<= 4096` bytes) passed by pointer.
     Buf(Vec<u8>),
 }
 
-/// Read `len` (`1..=512`) bytes behind argument `arg_idx` each time execution reaches `va`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvalTap {
     pub va: u64,
@@ -322,7 +224,6 @@ pub struct EvalTap {
     pub len: u16,
 }
 
-/// Bytes read by an [`EvalTap`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalTapHit {
     pub va: u64,
@@ -330,69 +231,47 @@ pub struct EvalTapHit {
     pub bytes: Vec<u8>,
 }
 
-/// A memory range (`1..=4096` bytes) read back after the call. Its mapped bytes are
-/// reported as [`EvalMemDiff`]s whether or not the call changed them; unmapped bytes are
-/// left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvalCaptureRange {
     pub va: u64,
     pub len: u32,
 }
 
-/// Post-call contents of one mapped run of bytes inside a requested
-/// [`EvalCaptureRange`], changed by the call or not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalMemDiff {
     pub va: u64,
     pub bytes: Vec<u8>,
 }
 
-/// Result of an `EvalMode::Probe` run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalProbeSummary {
-    /// The output is the input XOR a fixed keystream.
     pub is_affine_xor: bool,
-    /// That keystream (`<= 512` bytes) when `is_affine_xor`.
     pub keystream: Vec<u8>,
-    /// Per input byte, how many output bytes it influences (`<= 512` entries).
     pub byte_influence_counts: Vec<u8>,
 }
 
-/// `DaemonRequest::EvalFn` / `WorkerRequest::EvalFn`: emulate `entry_va` on SLEIGH p-code
-/// inside Zone 2A. Off unless `lysed` runs with `--enable-eval`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalFnRequest {
     pub slice_sha256: SliceSha256,
     pub entry_va: u64,
-    /// `Probe` needs at least one non-empty `Buf` argument; it probes the first one.
     pub mode: EvalMode,
     pub args: Vec<EvalArg>,
     pub taps: Vec<EvalTap>,
     pub captures: Vec<EvalCaptureRange>,
-    /// Instruction budget, `1..=MAX_EVAL_INSNS`.
     pub max_insns: u64,
 }
 
-/// Reply to an [`EvalFnRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalFnResult {
     pub status: EvalStatus,
-    /// Faulting or unstubbed-call address for `Fault` and `UnstubbedCall`.
     pub detail_va: u64,
     pub ret: u64,
     pub insns: u64,
-    /// Final contents of `Buf` arguments: `(arg_idx, bytes)`, distinct indexes, each
-    /// as long as the argument.
     pub out_bufs: Vec<(u8, Vec<u8>)>,
     pub mem_diffs: Vec<EvalMemDiff>,
     pub tap_hits: Vec<EvalTapHit>,
-    /// Only for `EvalMode::Probe`.
     pub probe: Option<EvalProbeSummary>,
 }
-
-// ---------------------------------------------------------------------------
-// Validation
-// ---------------------------------------------------------------------------
 
 fn check_len(len: usize, cap: usize) -> Result<(), WireError> {
     if len > cap {
@@ -410,7 +289,6 @@ fn check_arg_idx(arg_idx: u8) -> Result<(), WireError> {
     }
 }
 
-/// Every index is in range and none repeats.
 fn check_distinct_args(idxs: impl Iterator<Item = u8>) -> Result<(), WireError> {
     let mut seen = 0u8;
     for i in idxs {
@@ -423,7 +301,6 @@ fn check_distinct_args(idxs: impl Iterator<Item = u8>) -> Result<(), WireError> 
     Ok(())
 }
 
-/// A length in `1..=cap`: over the cap is a size error, zero an invalid field.
 fn check_nonzero_len(len: u64, cap: u64) -> Result<(), WireError> {
     if len > cap {
         Err(WireError::SizeLimitExceeded)
@@ -486,7 +363,6 @@ impl SolveTransformRequest {
         Ok(())
     }
 
-    /// The length of the `SymBuf` input at `arg_idx`, if there is one.
     pub fn sym_buf_len(&self, arg_idx: u8) -> Option<u16> {
         self.inputs.iter().find_map(|i| match i {
             SolveInputSpec::SymBuf { arg_idx: a, len } if *a == arg_idx => Some(*len),
@@ -521,8 +397,6 @@ impl SolveTransformResult {
         Ok(())
     }
 
-    /// `true` when this result can answer `req`: `Summary` never solves and `Invert`
-    /// never stops at a summary, and every solution fills one requested `SymBuf` exactly.
     pub fn answers(&self, req: &SolveTransformRequest) -> bool {
         let mode_ok = match req.mode {
             SolveMode::Summary => !matches!(self.status, SolveStatus::Sat | SolveStatus::Unsat),
@@ -606,9 +480,6 @@ impl EvalFnResult {
         Ok(())
     }
 
-    /// `true` when this result can answer `req`: the probe summary only for `Probe`,
-    /// output buffers only for `Buf` arguments and as long as them, tap hits only for
-    /// requested taps, and memory diffs only inside requested capture ranges.
     pub fn answers(&self, req: &EvalFnRequest) -> bool {
         let probe_ok = self.probe.is_none() || req.mode == EvalMode::Probe;
         let bufs_ok = self.out_bufs.iter().all(|(i, bytes)| {
@@ -629,10 +500,6 @@ impl EvalFnResult {
         probe_ok && bufs_ok && taps_ok && diffs_ok
     }
 }
-
-// ---------------------------------------------------------------------------
-// Codecs
-// ---------------------------------------------------------------------------
 
 fn put_count(enc: &mut Encoder, n: usize) {
     enc.put_u32(n as u32);

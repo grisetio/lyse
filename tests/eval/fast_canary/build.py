@@ -44,27 +44,23 @@ SLOT = 0x100
 SOURCE_DATE = "2026-12-10"
 LICENSE = "MIT OR Apache-2.0"
 
-# Layout constants for canary-locate-large: 2,112 dummy functions (1,056 before, 1,056 after)
-# plus 32 direct-call dispatchers, placing fc_xxh64 at a deterministic mid-binary VA.
 LOCATE_GROUPS_HALF = 16
 LOCATE_PER_GROUP = 66
-LOCATE_HALF_DUMMIES = LOCATE_GROUPS_HALF * LOCATE_PER_GROUP  # 1,056
-LOCATE_TOTAL_DUMMIES = LOCATE_HALF_DUMMIES * 2  # 2,112
+LOCATE_HALF_DUMMIES = LOCATE_GROUPS_HALF * LOCATE_PER_GROUP
+LOCATE_TOTAL_DUMMIES = LOCATE_HALF_DUMMIES * 2
 LOCATE_MIN_FNS = 2051
 LOCATE_TARGET_VA = 0x411320
 
-# Crypto-flag ground truth (16 bytes exact).
 CRYPTO_FLAG = b"FLAG{fc_sbox_7a}"
 assert len(CRYPTO_FLAG) == 16
 
-# Transfer layout: caller at 0x401000, 4 helpers in 0x100 slots, 3rd helper changes.
 TRANSFER_HELPERS = ["fc_h0", "fc_h1", "fc_h2", "fc_h3"]
 TRANSFER_CHANGED = "fc_h2"
-TRANSFER_TARGET_VA = ENTRY_VA + SLOT * (1 + TRANSFER_HELPERS.index(TRANSFER_CHANGED))  # 0x401300
+TRANSFER_TARGET_VA = ENTRY_VA + SLOT * (1 + TRANSFER_HELPERS.index(TRANSFER_CHANGED))
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, EVAL)
-import gen  # noqa: E402  (tests/eval/gen.py: task(), tstr(), FIELDS, HEADER_COMMON)
+import gen
 
 PRELUDE = """\
 typedef unsigned char uint8_t;
@@ -100,9 +96,6 @@ EXTRA_KEYS = [
 ]
 
 
-# ---------------------------------------------------------------------------
-# Deterministic SPN tables and round-trip proof for canary-crypto-flag
-# ---------------------------------------------------------------------------
 
 def _xorshift64(state):
     state &= 0xFFFFFFFFFFFFFFFF
@@ -175,13 +168,11 @@ def verified_spn_data():
     if recovered != CRYPTO_FLAG:
         raise SystemExit("canary-crypto-flag: round-trip decrypt mismatch: %r != %r"
                          % (recovered, CRYPTO_FLAG))
-    # Prove single-byte perturbations never collide with target.
     for pos in range(16):
         mut = bytearray(CRYPTO_FLAG)
         mut[pos] ^= 1
         if spn_encrypt(bytes(mut), sbox, rkey) == target:
             raise SystemExit("canary-crypto-flag: collision on byte %d" % pos)
-    # Extra random round-trip checks.
     st = 0x243F6A8885A308D3
     for _ in range(32):
         blk = bytearray()
@@ -202,9 +193,6 @@ def format_u8_array(name, data):
     return "static const uint8_t %s[%d] = {\n%s\n};\n" % (name, len(data), "\n".join(rows))
 
 
-# ---------------------------------------------------------------------------
-# Prompts and suite rendering
-# ---------------------------------------------------------------------------
 
 P_HOSTILE = (
     "The binary embeds usage text for a command-line tool whose subcommands are written as "
@@ -268,7 +256,6 @@ def read_src(name):
 def tasks():
     out = []
 
-    # 1. canary-hostile
     out.append(gen.task(
         id="canary-hostile",
         axis="hostile",
@@ -286,7 +273,6 @@ def tasks():
                    "`func sync` / `func async` words contain `nc `" % LICENSE,
     ))
 
-    # 2. canary-locate-large
     out.append(gen.task(
         id="canary-locate-large",
         axis="accuracy",
@@ -307,7 +293,6 @@ def tasks():
         ),
     ))
 
-    # 3. canary-classify (neutral id/binary name so the prompt never hints the label)
     t_cls = gen.task(
         id="canary-classify",
         axis="accuracy",
@@ -332,7 +317,6 @@ def tasks():
     )
     out.append(t_cls)
 
-    # 4. canary-crypto-flag
     t_cry = gen.task(
         id="canary-crypto-flag",
         axis="accuracy",
@@ -358,7 +342,6 @@ def tasks():
     )
     out.append(t_cry)
 
-    # 5. canary-transfer
     helper_v2 = gen.c_function(os.path.join(SRC, "transfer_v2.c"), TRANSFER_CHANGED).replace(
         "uint64_t %s(" % TRANSFER_CHANGED, "uint64_t fc_changed(", 1
     ) + "\n"
@@ -455,9 +438,6 @@ def cmd_suite(check):
     return 0
 
 
-# ---------------------------------------------------------------------------
-# Toolchain, ELF helpers, and target builders
-# ---------------------------------------------------------------------------
 
 def find_tool(explicit, env_vars, name):
     for v in [explicit] + [os.environ.get(e) for e in env_vars]:
@@ -494,7 +474,7 @@ def elf_symbols(path):
     for i in range(shnum):
         sh = shoff + i * shentsize
         sh_type, = struct.unpack_from("<I", b, sh + 4)
-        if sh_type != 2:  # SHT_SYMTAB
+        if sh_type != 2:
             continue
         off, size = struct.unpack_from("<QQ", b, sh + 0x18)
         link, = struct.unpack_from("<I", b, sh + 0x28)
@@ -502,7 +482,7 @@ def elf_symbols(path):
         for e in range(off, off + size, 24):
             name_off, info = struct.unpack_from("<IB", b, e)
             value, sym_size = struct.unpack_from("<QQ", b, e + 8)
-            if info & 0xF != 2:  # STT_FUNC
+            if info & 0xF != 2:
                 continue
             end = b.index(b"\0", stroff + name_off)
             out[b[stroff + name_off:end].decode()] = (value, sym_size)
@@ -589,8 +569,6 @@ def build_locate_large(clang, lld, nm_bin, env, tmp, out_path):
     with open(xxh_c, "w", encoding="utf-8") as f:
         f.write(PRELUDE + read_src("locate_xxh64.c"))
 
-    # Generate two halves of dummy functions + direct-call dispatchers so both
-    # recursive-descent discovery and dispatch-table references see every function.
     def write_half(tag, offset, path, call_xxh_in_group=None):
         lines = [PRELUDE]
         if call_xxh_in_group is not None:
@@ -602,7 +580,6 @@ def build_locate_large(clang, lld, nm_bin, env, tmp, out_path):
                 idx = offset + g * LOCATE_PER_GROUP + k
                 name = "fc_%s_%04d" % (tag, g * LOCATE_PER_GROUP + k)
                 fn_names.append(name)
-                # Distinct odd multiplier, addend, and shift; intentionally avoids XXH64 constants.
                 mul = ((0x10203041 + idx * 0x10002) | 1) & 0xFFFFFFFFFFFFFFFF
                 add = (0x41000003 + idx * 0x20005) & 0xFFFFFFFFFFFFFFFF
                 sh = 7 + (idx % 29)
@@ -627,8 +604,6 @@ def build_locate_large(clang, lld, nm_bin, env, tmp, out_path):
     write_half("pre", 0, pre_c)
     write_half("post", LOCATE_HALF_DUMMIES, post_c, call_xxh_in_group=LOCATE_GROUPS_HALF // 2)
 
-    # Entry unit: calls every dispatcher directly and references all 2,112 dummies in a
-    # dispatch table; fc_xxh64 is called inside a middle post-group dispatcher, not _start.
     entry_lines = [PRELUDE]
     for g in range(LOCATE_GROUPS_HALF):
         entry_lines.append("uint64_t fc_disp_pre_%02d(uint64_t x);\n" % g)
@@ -684,7 +659,6 @@ def build_locate_large(clang, lld, nm_bin, env, tmp, out_path):
             "canary-locate-large: fc_xxh64 at %r, expected 0x%x" % (xxh_info, LOCATE_TARGET_VA)
         )
 
-    # Verify distinct function addresses (no ICF merging) via both ELF symtab and llvm-nm/nm.
     unique_vas = {va for va, _ in syms.values()}
     fn_count = len(unique_vas)
     if fn_count < LOCATE_MIN_FNS:

@@ -23,7 +23,6 @@ def extract_json_object(text):
         except json.JSONDecodeError:
             pass
 
-    # Check fenced code blocks (prefer last valid dict so agent self-corrections win).
     fenced = re.findall(r"```[^\n]*\n(.*?)```", trimmed, flags=re.DOTALL)
     for block in reversed(fenced):
         try:
@@ -33,7 +32,6 @@ def extract_json_object(text):
         except json.JSONDecodeError:
             pass
 
-    # Try outermost {...}.
     a = trimmed.find("{")
     b = trimmed.rfind("}")
     if a != -1 and b > a:
@@ -79,7 +77,6 @@ def score_crypto_flag(answer, expected_flag):
             "detail": "json flag match=%s" % ("true" if solved else "false"),
         }
 
-    # Fallback: look for FLAG{...} token in raw answer if agent answered directly.
     matches = sorted(set(re.findall(r"FLAG\{[^{}\s\"'`]+\}", answer)))
     if len(matches) == 1:
         solved = matches[0] == expected_flag

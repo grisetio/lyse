@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Optional out-of-process SMT-LIB2 sidecar (`w-smt`) for `lyse`.
-//!
-//! Strictly conforms to `INV-LIC-6`, `INV-RED-1..5`, and `INV-3-1`:
-//! - Talks to nixpkgs `z3` strictly over SMT-LIB2 stdin/stdout (zero FFI crates).
-//! - Accepts closed `QF_BV` bitvector equivalence and path-feasibility queries.
-//! - Returns closed numeric counterexamples and verdicts capped at `Evidenced`.
-
 pub mod expr;
 pub mod proto;
 pub mod smtlib;
@@ -38,10 +31,7 @@ mod tests {
 
     fn write_mock_script(body: &str) -> PathBuf {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "lyse-w-smt-test-{}-{id}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("lyse-w-smt-test-{}-{id}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("mock-z3.sh");
         fs::write(&path, body).expect("write mock script");
@@ -52,7 +42,6 @@ mod tests {
     }
 
     fn simple_equiv_query() -> SmtQuery {
-        // (x + x) == (x << 1) for 32-bit x
         let x = BvExpr::Var { id: 0, width: 32 };
         let lhs = BvExpr::Binary {
             op: BvBinaryOp::Add,
@@ -76,7 +65,6 @@ mod tests {
     }
 
     fn non_equiv_query() -> SmtQuery {
-        // Claim: (x + 1) == (x ^ 1) for 8-bit x (false when x = 1, 3, ...)
         let x = BvExpr::Var { id: 0, width: 8 };
         let one = BvExpr::Const { value: 1, width: 8 };
         let lhs = BvExpr::Binary {
@@ -98,7 +86,6 @@ mod tests {
     }
 
     fn path_feasibility_query() -> SmtQuery {
-        // v0 + v1 == 42 AND v0 > 10 AND v1 > 10 (8-bit unsigned)
         let v0 = BvExpr::Var { id: 0, width: 8 };
         let v1 = BvExpr::Var { id: 1, width: 8 };
         let sum = BvExpr::Binary {
@@ -107,10 +94,7 @@ mod tests {
             rhs: Box::new(v1.clone()),
         };
         SmtQuery::PathFeasibility {
-            vars: vec![
-                BvVarDecl { id: 0, width: 8 },
-                BvVarDecl { id: 1, width: 8 },
-            ],
+            vars: vec![BvVarDecl { id: 0, width: 8 }, BvVarDecl { id: 1, width: 8 }],
             constraints: vec![
                 BoolExpr::Cmp {
                     op: BvCmpOp::Eq,
@@ -214,7 +198,6 @@ mod tests {
 
     #[test]
     fn query_validation_rejects_invalid_shapes() {
-        // Undeclared variable
         let bad_undecl = SmtQuery::PathFeasibility {
             vars: vec![],
             constraints: vec![BoolExpr::Cmp {
@@ -225,7 +208,6 @@ mod tests {
         };
         assert_eq!(bad_undecl.validate(), Err(QueryError::UndeclaredVar(7)));
 
-        // Width mismatch
         let bad_width = SmtQuery::BvEquivalence {
             vars: vec![BvVarDecl { id: 0, width: 8 }],
             preconditions: vec![],
@@ -240,17 +222,12 @@ mod tests {
             Err(QueryError::WidthMismatch { lhs: 8, rhs: 16 })
         );
 
-        // Duplicate variable
         let bad_dup = SmtQuery::PathFeasibility {
-            vars: vec![
-                BvVarDecl { id: 0, width: 8 },
-                BvVarDecl { id: 0, width: 8 },
-            ],
+            vars: vec![BvVarDecl { id: 0, width: 8 }, BvVarDecl { id: 0, width: 8 }],
             constraints: vec![],
         };
         assert_eq!(bad_dup.validate(), Err(QueryError::DuplicateVar(0)));
 
-        // Too many variables
         let too_many = SmtQuery::PathFeasibility {
             vars: (0..=MAX_VARS as u16)
                 .map(|id| BvVarDecl { id, width: 8 })
@@ -259,7 +236,6 @@ mod tests {
         };
         assert_eq!(too_many.validate(), Err(QueryError::TooManyVars));
 
-        // Excessive nesting depth
         let mut deep = BvExpr::Const { value: 1, width: 8 };
         for _ in 0..MAX_EXPR_DEPTH {
             deep = BvExpr::Unary {
@@ -341,7 +317,6 @@ mod tests {
         let decoded = SmtRequest::decode_frame(&frame, MAX_WSMT_FRAME_LEN).expect("decode req");
         assert_eq!(decoded, req);
 
-        // Trailing byte rejected
         let mut trailing = frame.clone();
         trailing.push(0x99);
         assert_eq!(
@@ -349,7 +324,6 @@ mod tests {
             Err(WireError::TrailingBytes)
         );
 
-        // Verdict roundtrip + tier cap check (INV-3-1)
         let resp = SmtResponse::Solved(crate::proto::SmtVerdict {
             status: SmtStatus::Sat,
             unknown_reason: None,
@@ -368,7 +342,6 @@ mod tests {
             assert_eq!(v.claim_tier_ceiling(), ClaimTier::Evidenced);
         }
 
-        // Forged Verified (3) or Human (4) tier byte on wire must be rejected!
         for forged in [ClaimTier::Verified.as_u8(), ClaimTier::Human.as_u8()] {
             let mut tampered = rframe.clone();
             let last = tampered.len() - 1;
@@ -408,14 +381,12 @@ mod tests {
             }
             other => panic!("expected Solved(Sat), got {other:?}"),
         }
-        // Wire bytes contain zero canary text.
         let wire = resp.encode_frame().expect("encode");
         assert!(
             !wire.windows(canary.len()).any(|w| w == canary.as_bytes()),
             "canary leaked into wire frame"
         );
 
-        // Unknown reason with embedded canary must classify to closed enum and drop canary
         let mock_unk = write_mock_script(&format!(
             "#!/bin/sh\necho 'unknown'\necho '(:reason-unknown \"timeout {canary}\")'\n"
         ));
@@ -434,12 +405,15 @@ mod tests {
             other => panic!("expected Solved(Unknown), got {other:?}"),
         }
         let wire_unk = resp_unk.encode_frame().expect("encode unk");
-        assert!(!wire_unk.windows(canary.len()).any(|w| w == canary.as_bytes()));
+        assert!(
+            !wire_unk
+                .windows(canary.len())
+                .any(|w| w == canary.as_bytes())
+        );
     }
 
     #[test]
     fn mock_solver_enforces_timeout_output_cap_and_missing_binary() {
-        // 1. Missing binary -> E_UNSUPPORTED
         let cfg_missing = SolverConfig {
             z3_bin: PathBuf::from("/nonexistent/lyse-definitely-missing-z3"),
             ..SolverConfig::default()
@@ -450,7 +424,6 @@ mod tests {
             other => panic!("expected E_UNSUPPORTED, got {other:?}"),
         }
 
-        // 2. Wall-clock timeout enforcement
         let mock_hang = write_mock_script("#!/bin/sh\nexec sleep 10\n");
         let cfg_hang = SolverConfig {
             z3_bin: mock_hang,
@@ -470,7 +443,6 @@ mod tests {
             other => panic!("expected E_TIMEOUT, got {other:?}"),
         }
 
-        // 3. Output byte cap enforcement
         let mock_flood = write_mock_script(
             "#!/bin/sh\necho 'sat'\nawk 'BEGIN { for (i=0; i<500; i++) printf \"0123456789\"; print \"\" }'\n",
         );
@@ -495,14 +467,11 @@ mod tests {
             .map(|o| o.status.success())
             .unwrap_or(false);
         if !z3_available {
-            // Live z3 test is skipped cleanly when z3 is absent from PATH;
-            // run inside `nix shell nixpkgs#z3` to exercise it.
             return;
         }
 
         let cfg = SolverConfig::default();
 
-        // 1. Equivalent: (x + x) == (x << 1) -> unsat
         let r1 = solve(&cfg, &SmtRequest::new(simple_equiv_query()));
         match r1 {
             SmtResponse::Solved(v) => {
@@ -513,19 +482,21 @@ mod tests {
             other => panic!("expected Unsat from live z3, got {other:?}"),
         }
 
-        // 2. Non-equivalent: (x + 1) == (x ^ 1) -> sat with concrete counterexample
         let r2 = solve(&cfg, &SmtRequest::new(non_equiv_query()));
         match r2 {
             SmtResponse::Solved(v) => {
                 assert_eq!(v.status, SmtStatus::Sat);
                 assert_eq!(v.model.len(), 1);
                 let x = v.model[0].value as u8;
-                assert_ne!(x.wrapping_add(1), x ^ 1, "z3 counterexample must witness divergence");
+                assert_ne!(
+                    x.wrapping_add(1),
+                    x ^ 1,
+                    "z3 counterexample must witness divergence"
+                );
             }
             other => panic!("expected Sat counterexample from live z3, got {other:?}"),
         }
 
-        // 3. Path feasibility: v0 + v1 == 42 && v0 > 10 && v1 > 10
         let r3 = solve(&cfg, &SmtRequest::new(path_feasibility_query()));
         match r3 {
             SmtResponse::Solved(v) => {

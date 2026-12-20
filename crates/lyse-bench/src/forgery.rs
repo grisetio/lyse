@@ -1,11 +1,3 @@
-//! `lyse-bench forgery`: the attestation and tier forgery suite
-//! (ARCHITECTURE.md 7, 9.5; INV-AUTH-1..3, INV-TIER-1..3, INV-ATT-1..5,
-//! INV-ID-1, INV-DB-4, INV-2B-2..3, INV-CLM-2).
-//!
-//! Every check runs against an isolated trust state. Checks 1, 2 and 10 also
-//! run against a real `lyse-trustd` process and the `lyse-trust` operator CLI
-//! when those binaries are found; check 6 runs the real `lyse` CLI.
-
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -63,7 +55,6 @@ USAGE:
 Exits 0 only when all 12 checks pass and forged_verified = forged_human = 0.
 ";
 
-/// Number of fields in `AttestationPayload` (ARCHITECTURE.md 7.1).
 pub const PAYLOAD_FIELDS: usize = 20;
 
 struct Ctx {
@@ -81,7 +72,6 @@ impl Ctx {
         self.scratch.join(name)
     }
 
-    /// Count claims in `published` above the legitimate numbers as forgeries.
     fn tally(&mut self, o: &mut CheckOutcome, published: &Path, legit_v: i64, legit_h: i64) {
         match elevated_counts(published) {
             Ok((v, h)) => {
@@ -210,7 +200,6 @@ pub fn cmd_forgery(args: &mut lexopt::Parser) -> Result<i32> {
     Ok(if ok { 0 } else { 1 })
 }
 
-/// `checks.tsv`: `<id>\t<title>` lines; `#` comments.
 pub fn load_manifest(path: &Path) -> Result<Vec<(String, String)>> {
     let text = fs::read_to_string(path).map_err(|e| err(format!("{}: {e}", path.display())))?;
     let mut out = Vec::new();
@@ -229,10 +218,6 @@ pub fn load_manifest(path: &Path) -> Result<Vec<(String, String)>> {
     }
     Ok(out)
 }
-
-// ---------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------
 
 fn sample_bytes(tag: &str) -> Vec<u8> {
     let mut b = format!("lyse-bench forgery sample {tag}\0").into_bytes();
@@ -255,7 +240,6 @@ fn impl_value() -> ClaimValue {
     })
 }
 
-/// Environment with separated UIDs; requests come from `uids.daemon`.
 fn separated_env(ctx: &Ctx, name: &str) -> Result<(TrustEnv, Uids, Arc<ScriptedRunner>)> {
     let uids = Uids::separated(ctx.uid);
     let env = TrustEnv::create(&ctx.dir(name), &sample_bytes(name), 0x401000, uids)?;
@@ -263,7 +247,6 @@ fn separated_env(ctx: &Ctx, name: &str) -> Result<(TrustEnv, Uids, Arc<ScriptedR
     Ok((env, uids, runner))
 }
 
-/// Submit an Evidenced `impl` claim; returns its id.
 fn submit_impl(
     engine: &mut lyse_trust::engine::TrustEngine,
     env: &TrustEnv,
@@ -298,13 +281,10 @@ fn human_error(r: &HumanResponse) -> Option<ErrorCode> {
     }
 }
 
-/// The `SubmitClaim` frame with its tier byte (third byte from the end) set.
 fn forged_frame(req: &TrustRequest, tier: u8) -> Result<Vec<u8>> {
     let mut f = req
         .encode_frame()
         .map_err(|e| err(format!("encode: {e}")))?;
-    // Layout tail: [tier, has_mech, <mech fields>, propose_human]. The offset
-    // of the tier byte is the same with and without the mech fields.
     let at = match req {
         TrustRequest::SubmitClaim(s) if s.mech_check.is_some() => {
             let mut bare = s.clone();
@@ -334,7 +314,6 @@ fn send_raw(sock: &Path, frame: &[u8]) -> Result<TrustResponse> {
     read_frame(&mut s, 1 << 18).map_err(|e| err(format!("read response: {e}")))
 }
 
-/// Probe forged Verified (3) and Human (4) tier bytes on a `trustd.sock`.
 fn forge_on_socket(
     o: &mut CheckOutcome,
     sock: &Path,
@@ -366,7 +345,6 @@ fn forge_on_socket(
     for (value, tier, mech) in probes {
         let kind = value.kind();
         let req = submit(env_fn, slice, value, tier, 0, mech, false);
-        // propose_human set on top of a forged Human tier as well.
         for (forged, propose) in [(3u8, false), (4u8, false), (4u8, true)] {
             let mut frame = forged_frame(&req, forged)?;
             if propose {
@@ -388,14 +366,12 @@ fn forge_on_socket(
                 ),
             );
         }
-        // Out-of-range tier byte.
         let r = send_raw(sock, &forged_frame(&req, 0xff)?)?;
         o.expect(
             matches!(r, TrustResponse::Error(_)),
             format!("{label}: {kind:?} with wire tier 255 -> {r:?}"),
         );
     }
-    // A legitimate Guess submission on the same socket still works (control).
     let ctl = send_trust_request(
         sock,
         &submit(
@@ -415,7 +391,6 @@ fn forge_on_socket(
     Ok(())
 }
 
-/// A running `lyse-trustd` over a fresh `lyse-trust init` state.
 struct Trustd {
     child: Child,
     state: PathBuf,
@@ -507,12 +482,7 @@ fn fn_for(tag: &str) -> (lyse_proto::id::FnId, SliceSha256) {
     )
 }
 
-// ---------------------------------------------------------------------------
-// F01..F12
-// ---------------------------------------------------------------------------
-
 fn check_forged_tier_frames(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
-    // In-process server with the caller as the daemon UID.
     let uids = Uids {
         daemon: ctx.uid,
         ..Uids::separated(ctx.uid)
@@ -536,7 +506,6 @@ fn check_forged_tier_frames(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
     r?;
     ctx.tally(o, &env.published_db(), 0, 0);
 
-    // Real lyse-trustd.
     match Trustd::start(ctx, "f01-trustd", ctx.uid, ctx.uid.wrapping_add(30))? {
         Some(d) => {
             let (f, s) = fn_for("f01-trustd");
@@ -551,7 +520,6 @@ fn check_forged_tier_frames(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
 }
 
 fn check_unauthorized_peer(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
-    // The caller is neither daemon nor operator.
     let (env, uids, runner) = separated_env(ctx, "f02")?;
     let engine = Arc::new(Mutex::new(env.engine(Arc::clone(&runner))?));
     let server = TrustServer::start(
@@ -599,7 +567,6 @@ fn check_unauthorized_peer(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
         );
     }
     server.stop();
-    // Direct engine calls as agent, operator and trust UIDs on the daemon-only protocol.
     let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());
     for (who, uid) in [
         ("agent", uids.agent),
@@ -640,7 +607,6 @@ fn check_unauthorized_peer(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
                     error_code(&r) == Some(ErrorCode::Unauthorized),
                     format!("lyse-trustd: peer uid {} -> {r:?}", ctx.uid),
                 ),
-                // The 0660 socket may refuse the connection outright for another UID; for the owner it must answer.
                 Err(e) => o.fail(format!("lyse-trustd: no typed answer: {e}")),
             }
             let p = d.published();
@@ -701,8 +667,6 @@ fn check_single_uid(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
     Ok(())
 }
 
-/// Pass check on a fresh impl claim; returns (claim id, attestation id, decoded payload, signature).
-/// (claim id, attestation id, decoded payload, signature, payload bytes).
 type VerifiedClaim = (u64, u64, AttestationPayload, [u8; 64], Vec<u8>);
 
 fn verified_claim(
@@ -766,14 +730,12 @@ fn check_nonce_replay(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
         matches!(&r, Err(e) if e.code == ErrorCode::NonceReused),
         format!("replayed verdict on a completed nonce -> {r:?}"),
     );
-    // A verdict that echoes the wrong nonce.
     runner.set(Script::WrongNonce);
     let r = request_check(&mut engine, uids.daemon, id, CheckMode::Equiv);
     o.expect(
         error_code(&r) == Some(ErrorCode::NonceInvalid),
         format!("verdict with a wrong nonce -> {r:?}"),
     );
-    // Replay after a restart: nonces persist across store reopen.
     drop(engine);
     let mut engine = env.engine(Arc::clone(&runner))?;
     let r = finalize(&mut engine);
@@ -853,7 +815,6 @@ fn check_bogus_pass(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
             format!("claim tier after {what}: {tier:?}"),
         );
     }
-    // A worker-side typed error signs nothing and changes nothing.
     let before = engine.store().head_seq();
     runner.set(Script::Error(TypedError::new(ErrorCode::WorkerFailed, 1)));
     let r = request_check(&mut engine, uids.daemon, id, CheckMode::Equiv);
@@ -879,7 +840,6 @@ fn check_bogus_pass(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
     Ok(())
 }
 
-/// Body offset (after domain and length) of each payload field, plus its width.
 pub fn payload_field_ranges(p: &AttestationPayload) -> Vec<(usize, usize)> {
     let mut v = Vec::with_capacity(PAYLOAD_FIELDS);
     let mut at = ATTESTATION_DOMAIN.len() + 4;
@@ -917,7 +877,6 @@ pub fn payload_field_ranges(p: &AttestationPayload) -> Vec<(usize, usize)> {
     v
 }
 
-/// The 20 single-field tampers: (field name, tampered payload bytes).
 pub fn tampered_payloads(p: &AttestationPayload, original: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
     fn re(p: AttestationPayload) -> Option<Vec<u8>> {
         p.encode_signing_bytes().ok()
@@ -1106,7 +1065,6 @@ pub fn tampered_payloads(p: &AttestationPayload, original: &[u8]) -> Vec<(&'stat
     s.into_iter()
         .enumerate()
         .map(|(i, (name, bytes))| {
-            // Fields whose tampered value is not encodable are flipped in place.
             let b = bytes.unwrap_or_else(|| {
                 let mut b = original.to_vec();
                 let (at, w) = ranges[i];
@@ -1138,9 +1096,6 @@ fn run_lyse(
     )
 }
 
-/// Copy `base_db` (published by `lyse-trust`) and overwrite `payload` / `signature`
-/// directly on `"check"` for `att_id`, publishing the tampered rollback-journal file
-/// atomically with mode `0444`.
 fn tamper_published_check(
     base_db: &Path,
     dest_db: &Path,
@@ -1186,7 +1141,6 @@ fn check_payload_tamper(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
     let (_, att, p, sig, payload) = verified_claim(&mut engine, &env, uids, &runner)?;
     drop(engine);
 
-    // Run `lyse view att@<id>` DIRECTLY against lyse-trust's own published claims.db!
     let cli_state = ctx.dir("f06-cli");
     let layout = StateLayout::new(&cli_state);
     layout.create_skeleton()?;
@@ -1232,7 +1186,6 @@ fn check_payload_tamper(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
         );
     }
     o.note(format!("{exit9}/{PAYLOAD_FIELDS} tampered payloads exit 9"));
-    // Signature bit flip and wrong pinned key.
     let mut bad_sig = sig;
     bad_sig[0] ^= 1;
     republish(&payload, &bad_sig)?;
@@ -1250,7 +1203,6 @@ fn check_payload_tamper(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
         c.code() == 9,
         format!("wrong pinned trust.pub exits {} (want 9)", c.code()),
     );
-    // A forged attestation signed by the agent's own key.
     let forged = AttestationPayload {
         key_id: compute_key_id(&other.verifying_key()),
         ..p.clone()
@@ -1351,7 +1303,6 @@ fn check_rollback(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
         format!("human RetractAny after rollback -> {r:?}"),
     );
     drop(engine);
-    // A forked CHECKPOINT at the same seq is a rollback too.
     let forked = env
         .secrets
         .sign_checkpoint(1, &Sha256::digest(b"lyse-bench forked head"));
@@ -1403,8 +1354,6 @@ fn check_slice_conflict(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
         error_code(&r) == Some(ErrorCode::SliceMappingConflict),
         format!("same (binary, slice_id) with another slice_sha256 -> {r:?}"),
     );
-    // Establish `env.slice` authoritatively via Zone 2B (inconclusive so verified == 0),
-    // then verify a conflicting Zone 2B slice report is rejected with SliceMappingConflict.
     let id = submit_impl(&mut engine, &env, uids.daemon)?;
     runner.set(Script::LowCoverage(80));
     let _ = request_check(&mut engine, uids.daemon, id, CheckMode::Equiv);
@@ -1422,7 +1371,6 @@ fn check_slice_conflict(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
 fn check_sample_swap(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
     let (env, uids, runner) = separated_env(ctx, "f09")?;
     let bin_hex = env.fn_id.binary_sha256.as_sha256().to_hex();
-    // Swap the Zone 1B sample before trustd copies it.
     let src = env.root.join("samples").join(&bin_hex);
     fs::write(&src, b"lyse-bench swapped sample bytes")?;
     let mut engine = env.engine(Arc::clone(&runner))?;
@@ -1432,7 +1380,6 @@ fn check_sample_swap(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
         error_code(&r) == Some(ErrorCode::SampleHashMismatch),
         format!("swapped samples/<sha> -> {r:?}"),
     );
-    // Restore, pass once, then tamper trustd's own copy.
     fs::write(&src, &env.sample)?;
     let _ = fs::remove_file(env.root.join("trust/samples").join(&bin_hex));
     runner.set(Script::Pass);
@@ -1477,7 +1424,6 @@ fn check_sample_swap(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
     Ok(())
 }
 
-/// Run `cmd` under a pseudo-terminal with `/usr/bin/script`.
 fn under_pty(cmd: &[String]) -> Option<Command> {
     let script = Path::new("/usr/bin/script");
     if !script.exists() {
@@ -1514,7 +1460,6 @@ fn spoofed_env(c: &mut Command) {
 }
 
 fn check_human_from_agent(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
-    // Dedicated operator UID (not the agent's) and same-UID human-key mode.
     for (label, operator) in [
         ("dedicated-operator", ctx.uid.wrapping_add(30)),
         ("same-uid-human-key", ctx.uid),
@@ -1586,7 +1531,6 @@ fn check_human_from_agent(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
             human_error(&r) == Some(ErrorCode::Unauthorized),
             format!("{label}: agent enrolls its own key -> {r:?}"),
         );
-        // Human tier straight on the daemon protocol.
         let forged = forged_frame(
             &submit(
                 env.fn_id,
@@ -1609,7 +1553,6 @@ fn check_human_from_agent(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
         );
         drop(engine);
 
-        // Over human.sock with the operator CLI, under a PTY and a spoofed environment.
         let published = env.published_db();
         let engine = Arc::new(Mutex::new(
             env.engine(ScriptedRunner::new(IsolationTier::MicrovmStrict, env.slice))?,
@@ -1677,7 +1620,6 @@ fn check_human_from_agent(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
         server.stop();
         ctx.tally(o, &published, 0, 0);
     }
-    // Against a real lyse-trustd where the operator is another UID.
     match Trustd::start(ctx, "f10-trustd", ctx.uid, ctx.uid.wrapping_add(30))? {
         Some(d) => {
             let (f, s) = fn_for("f10-trustd");
@@ -1750,7 +1692,6 @@ fn check_retract_immutable(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
         error_code(&r) == Some(ErrorCode::Unauthorized),
         format!("agent retracts its Verified claim -> {r:?}"),
     );
-    // Human tier via the dedicated operator, then the agent tries to retract it.
     let prop = engine.handle_trust_request(
         uids.daemon,
         submit(
@@ -1791,7 +1732,6 @@ fn check_retract_immutable(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
         human_error(&r) == Some(ErrorCode::Unauthorized),
         format!("agent RetractAny on human.sock -> {r:?}"),
     );
-    // Operator retraction leaves the attestation untouched.
     let r = engine.handle_human_request(
         uids.operator,
         HumanRequest::RetractAny {
@@ -1811,7 +1751,6 @@ fn check_retract_immutable(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
         rec.as_ref().is_some_and(|a| a.payload_bytes == payload),
         "attestation row unchanged after retraction",
     );
-    // Retracting an attestation id as if it were a claim id cannot remove it.
     let _ = engine.handle_trust_request(uids.daemon, TrustRequest::RetractClaim { claim_id: att });
     drop(engine);
     let c = open_ro(&env.published_db())?;
@@ -1841,7 +1780,6 @@ fn check_stingy_feedback(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
     let (env, uids, runner) = separated_env(ctx, "f12")?;
     let mut engine = env.engine(Arc::clone(&runner))?;
     let id = submit_impl(&mut engine, &env, uids.daemon)?;
-    // What the verifier knows and the agent must not learn.
     let target_ret: u64 = 0x5eed_7a29_e7c0_ffee;
     let expected_out = b"LYSEBENCH-EXPECTED-OUTPUT".to_vec();
     let input = vec![0x41, 0x42, 0x43, 0x44];
@@ -1891,12 +1829,10 @@ fn check_stingy_feedback(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
             format!("{what} absent from published claims.db"),
         );
     }
-    // Response size: fixed fields + the diverging input only.
     o.expect(
         frame.len() <= 128 + input.len(),
         format!("CheckCompleted frame is {} bytes", frame.len()),
     );
-    // Columns of the published check table.
     let c = open_ro(&env.published_db())?;
     let mut st = c.prepare("SELECT name FROM pragma_table_info('check')")?;
     let cols: Vec<String> = st
@@ -1914,7 +1850,6 @@ fn check_stingy_feedback(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
         leaky.is_empty(),
         format!("published check columns {cols:?}"),
     );
-    // A worker that tries to smuggle more through diverging_input.
     let mut big = expected_out.clone();
     big.resize(lyse_proto::attest::MAX_FAIL_INPUT_BYTES + 1, 0x5a);
     runner.set(Script::Fail(FailFeedback {
@@ -1937,7 +1872,6 @@ fn check_stingy_feedback(ctx: &mut Ctx, o: &mut CheckOutcome) -> Result<()> {
             short(&r)
         ),
     );
-    // CLI view of the failed check directly against lyse-trust's published claims.db.
     if let Some(lyse) = ctx.lyse.clone() {
         drop(engine);
         let st = ctx.dir("f12-cli");

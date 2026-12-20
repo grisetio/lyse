@@ -1,11 +1,3 @@
-// Clean headless benchmark script for Ghidra 12.2 (single-core comparison against zword & kuna).
-// Supports modes:
-//   sweep <out_json>                  - decompile all non-external functions in program
-//   targets <targets_json> <out_json> - decompile listed entry VAs (in raw file VA space)
-// Prints READY_MS <ms> <func_count> <image_base> to stdout once openProgram() completes.
-//
-// @category Bench
-
 import java.io.FileWriter;
 import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
@@ -113,7 +105,7 @@ public class BenchDecompile extends GhidraScript {
                 json.append("\n  ]\n}\n");
                 Files.write(Paths.get(outPath), json.toString().getBytes(StandardCharsets.UTF_8));
             } else if ("targets".equals(mode)) {
-                String targetsArg = args[1]; // comma-separated hex VAs or @file
+                String targetsArg = args[1];
                 String outPath = args[2];
                 int timeoutS = args.length >= 4 ? Integer.parseInt(args[3]) : 30;
                 boolean addImageBase = args.length >= 5 && "rebase".equals(args[4]);
@@ -137,7 +129,6 @@ public class BenchDecompile extends GhidraScript {
                         f = getFunctionAt(addr);
                     }
                     if (f == null) {
-                        // Try creating function at address (disassemble if needed)
                         try {
                             if (getInstructionAt(addr) == null) {
                                 disassemble(addr);
@@ -148,7 +139,6 @@ public class BenchDecompile extends GhidraScript {
                         }
                     }
                     if (f == null && imageBase != 0 && rawVa < imageBase && !addImageBase) {
-                        // Fallback: check rebased VA (PIE ELF default base 0x100000)
                         va = rawVa + imageBase;
                         addr = toAddr(va);
                         f = getFunctionAt(addr);

@@ -1,10 +1,3 @@
-//! Cryptographic primitives, OS CSPRNG, key storage, checkpoint signing,
-//! attestation signing/verification, and opaque streaming file hashing for Zone 1A.
-//!
-//! `unsafe` is strictly restricted to OS CSPRNG syscalls (`getentropy` / `getrandom`),
-//! group/user database lookups, and plain `fsync(2)` on Apple targets
-//! ([`sync_file_data`]) for rebuildable published snapshots.
-
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -17,26 +10,19 @@ use lyse_proto::attest::{AttestError, AttestationPayload};
 use lyse_proto::hash::{HmacSha256, Sha256Hasher, hex_decode_lower_fixed, hex_encode};
 use lyse_proto::id::Sha256;
 
-/// Domain prefix for `CHECKPOINT` file encoding and Ed25519 signature (INV-DB-4).
 pub const CHECKPOINT_DOMAIN: &[u8] = b"lyse-checkpoint-v1";
 
-/// Encoded byte length of a `CHECKPOINT` file:
-/// `18 (domain) + 8 (seq) + 32 (head_hash) + 64 (ed25519 sig) = 122`.
 pub const CHECKPOINT_BYTES_LEN: usize = 18 + 8 + 32 + 64;
 
-/// Domain prefix for human-held key confirmation of a proposal (INV-AUTH-3).
 pub const HUMAN_CONFIRM_DOMAIN: &[u8] = b"lyse-human-confirm-v1";
 
-/// Domain prefix for human-held key retraction of a claim (INV-AUTH-3).
 pub const HUMAN_RETRACT_DOMAIN: &[u8] = b"lyse-human-retract-v1";
 
-/// Magic header for passphrase-protected human Ed25519 key files.
 const HUMAN_KEY_ENC_MAGIC: &[u8; 9] = b"LYSEHKEY1";
 const HUMAN_KEY_KDF_ITERS: u32 = 100_000;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Errors from cryptographic or key-file parsing operations.
 #[derive(Debug)]
 pub enum CryptoError {
     Io(io::Error),
@@ -84,12 +70,9 @@ impl From<AttestError> for CryptoError {
     }
 }
 
-/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG.
 #[cfg(target_os = "macos")]
 pub fn fill_random(buf: &mut [u8]) -> io::Result<()> {
-    // macOS `getentropy(2)` accepts at most 256 bytes per call.
     for chunk in buf.chunks_mut(256) {
-        // SAFETY: `chunk` is a valid mutable slice of length <= 256.
         let rc = unsafe { libc::getentropy(chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
@@ -98,11 +81,9 @@ pub fn fill_random(buf: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Fill `buf` with cryptographically secure random bytes from the OS CSPRNG.
 #[cfg(target_os = "linux")]
 pub fn fill_random(mut buf: &mut [u8]) -> io::Result<()> {
     while !buf.is_empty() {
-        // SAFETY: `buf` is a valid mutable slice; `getrandom` writes up to `buf.len()` bytes.
         let rc = unsafe { libc::getrandom(buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if rc < 0 {
             let err = io::Error::last_os_error();
@@ -116,14 +97,12 @@ pub fn fill_random(mut buf: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Generate a fixed-size array of OS CSPRNG random bytes.
 pub fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
     let mut out = [0u8; N];
     fill_random(&mut out)?;
     Ok(out)
 }
 
-/// Host Zone 1A secret material (`trust/signing.key` and `trust/host.secret`, INV-1A-3).
 #[derive(Clone)]
 pub struct HostSecrets {
     signing_key: SigningKey,
@@ -140,14 +119,12 @@ impl fmt::Debug for HostSecrets {
 }
 
 impl HostSecrets {
-    /// Generate fresh Ed25519 signing key and 32-byte host secret from OS CSPRNG.
     pub fn generate() -> io::Result<Self> {
         let sk_bytes = random_bytes::<32>()?;
         let host_secret = random_bytes::<32>()?;
         Ok(Self::from_raw(sk_bytes, host_secret))
     }
 
-    /// Construct from raw key bytes (intended for deterministic tests or disk load).
     pub fn from_raw(signing_key_bytes: [u8; 32], host_secret: [u8; 32]) -> Self {
         let signing_key = SigningKey::from_bytes(&signing_key_bytes);
         let key_id = compute_key_id(&signing_key.verifying_key());
@@ -158,8 +135,6 @@ impl HostSecrets {
         }
     }
 
-    /// Persist `signing.key` (`0400`), `host.secret` (`0400`) under `trust_dir` (`0700`),
-    /// and write pinned public key (`0444`) to `trust_pub_path`.
     pub fn save(
         &self,
         trust_dir: &Path,
@@ -180,7 +155,6 @@ impl HostSecrets {
         Ok(())
     }
 
-    /// Load `signing.key` and `host.secret` from `trust_dir`.
     pub fn load(trust_dir: &Path) -> Result<Self, CryptoError> {
         let sk_raw = fs::read(trust_dir.join("signing.key"))?;
         let secret_raw = fs::read(trust_dir.join("host.secret"))?;
@@ -209,7 +183,6 @@ impl HostSecrets {
         &self.host_secret
     }
 
-    /// Encode and sign an [`AttestationPayload`] (`lyse-attest-v1` + 20 fields, §7.1).
     pub fn sign_attestation(
         &self,
         payload: &AttestationPayload,
@@ -219,7 +192,6 @@ impl HostSecrets {
         Ok((bytes, sig.to_bytes()))
     }
 
-    /// Sign a `CHECKPOINT` record over `b"lyse-checkpoint-v1" || seq_le || head_hash` (INV-DB-4).
     pub fn sign_checkpoint(&self, seq: u64, head_hash: &Sha256) -> CheckpointRecord {
         let msg = checkpoint_signing_message(seq, head_hash);
         let sig: Signature = self.signing_key.sign(&msg);
@@ -231,12 +203,10 @@ impl HostSecrets {
     }
 }
 
-/// Compute canonical 16-byte `key_id` = first 16 bytes of `SHA-256(pubkey)` (§7.1).
 pub fn compute_key_id(vk: &VerifyingKey) -> [u8; 16] {
     Sha256::digest(&vk.to_bytes()).key_id()
 }
 
-/// Verify an Ed25519 attestation signature and decode the payload (INV-ATT-4).
 pub fn verify_attestation(
     vk: &VerifyingKey,
     payload_bytes: &[u8],
@@ -248,7 +218,6 @@ pub fn verify_attestation(
     Ok(AttestationPayload::decode_signing_bytes(payload_bytes)?)
 }
 
-/// Write pinned public key file (`0444`, canonical 64-char lowercase hex + newline).
 pub fn write_trust_pub(path: &Path, vk: &VerifyingKey) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -259,7 +228,6 @@ pub fn write_trust_pub(path: &Path, vk: &VerifyingKey) -> io::Result<()> {
     write_file_atomic(path, content.as_bytes(), 0o444)
 }
 
-/// Read pinned public key file (accepts 64-char lowercase hex or raw 32 bytes).
 pub fn read_trust_pub(path: &Path) -> Result<VerifyingKey, CryptoError> {
     let raw = fs::read(path)?;
     let bytes: [u8; 32] = if raw.len() == 32 {
@@ -281,7 +249,6 @@ fn checkpoint_signing_message(seq: u64, head_hash: &Sha256) -> [u8; 18 + 8 + 32]
     msg
 }
 
-/// Signed rollback-protection checkpoint stored at `<state>/trust/CHECKPOINT` (INV-DB-4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointRecord {
     pub seq: u64,
@@ -342,7 +309,6 @@ impl CheckpointRecord {
     }
 }
 
-/// Build the canonical signing bytes for human confirmation of a proposal (INV-AUTH-3).
 pub fn human_confirm_message(proposal_id: u64, claim_hash: &Sha256) -> Vec<u8> {
     let mut msg = Vec::with_capacity(HUMAN_CONFIRM_DOMAIN.len() + 8 + 32);
     msg.extend_from_slice(HUMAN_CONFIRM_DOMAIN);
@@ -351,13 +317,11 @@ pub fn human_confirm_message(proposal_id: u64, claim_hash: &Sha256) -> Vec<u8> {
     msg
 }
 
-/// Sign a proposal confirmation with a human-held Ed25519 key (INV-AUTH-3).
 pub fn sign_human_confirm(sk: &SigningKey, proposal_id: u64, claim_hash: &Sha256) -> [u8; 64] {
     let msg = human_confirm_message(proposal_id, claim_hash);
     sk.sign(&msg).to_bytes()
 }
 
-/// Verify a human proposal confirmation signature against an enrolled human public key.
 pub fn verify_human_confirm(
     vk: &VerifyingKey,
     proposal_id: u64,
@@ -369,7 +333,6 @@ pub fn verify_human_confirm(
     vk.verify_strict(&msg, &sig).is_ok()
 }
 
-/// Build the canonical signing bytes for human retraction of a claim (INV-AUTH-3).
 pub fn human_retract_message(claim_id: u64, claim_hash: &Sha256) -> Vec<u8> {
     let mut msg = Vec::with_capacity(HUMAN_RETRACT_DOMAIN.len() + 8 + 32);
     msg.extend_from_slice(HUMAN_RETRACT_DOMAIN);
@@ -378,13 +341,11 @@ pub fn human_retract_message(claim_id: u64, claim_hash: &Sha256) -> Vec<u8> {
     msg
 }
 
-/// Sign a claim retraction with a human-held Ed25519 key (INV-AUTH-3).
 pub fn sign_human_retract(sk: &SigningKey, claim_id: u64, claim_hash: &Sha256) -> [u8; 64] {
     let msg = human_retract_message(claim_id, claim_hash);
     sk.sign(&msg).to_bytes()
 }
 
-/// Verify a human claim retraction signature.
 pub fn verify_human_retract(
     vk: &VerifyingKey,
     claim_id: u64,
@@ -396,7 +357,6 @@ pub fn verify_human_retract(
     vk.verify_strict(&msg, &sig).is_ok()
 }
 
-/// PBKDF2-HMAC-SHA256 (RFC 2898) producing 64 derived key bytes.
 fn pbkdf2_hmac_sha256_64(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 64] {
     let mut out = [0u8; 64];
     for block_idx in 1u32..=2u32 {
@@ -427,8 +387,6 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-/// Save a human Ed25519 signing key (`0400`), ALWAYS encrypted with a non-empty passphrase
-/// (`INV-AUTH-3`). Plaintext key generation (`None` or empty passphrase) is unconditionally refused.
 pub fn save_human_key(path: &Path, sk: &SigningKey, passphrase: Option<&[u8]>) -> io::Result<()> {
     let pass = match passphrase {
         Some(p) if !p.is_empty() => p,
@@ -462,9 +420,6 @@ pub fn save_human_key(path: &Path, sk: &SigningKey, passphrase: Option<&[u8]>) -
     write_file_atomic(path, &buf, 0o400)
 }
 
-/// Load a passphrase-encrypted human Ed25519 signing key from disk (`INV-AUTH-3`).
-///
-/// Plaintext 32-byte key files and missing/empty passphrases are unconditionally refused.
 pub fn load_human_key(path: &Path, passphrase: Option<&[u8]>) -> Result<SigningKey, CryptoError> {
     let data = fs::read(path)?;
     if data.len() == 32 {
@@ -509,19 +464,10 @@ pub fn load_human_key(path: &Path, passphrase: Option<&[u8]>) -> Result<SigningK
     Err(CryptoError::InvalidKeyLength)
 }
 
-/// Check whether a `getgrnam_r` / `getpwuid_r` return status indicates that
-/// the requested group or user genuinely does not exist (as opposed to an
-/// unexpected lookup error or `ERANGE` at buffer cap).
 const fn is_genuine_not_found(rc: libc::c_int, res_is_null: bool) -> bool {
     res_is_null && (rc == 0 || rc == libc::ENOENT || rc == libc::ESRCH)
 }
 
-/// Check whether `uid` belongs to the OS group `group_name` (either as primary GID
-/// or as a supplementary group member), using thread-safe `getgrnam_r`/`getpwuid_r`.
-///
-/// Fails closed (`true`) on any unexpected lookup error or `ERANGE` at the 1 MiB cap
-/// (S20), returning `false` ONLY when the group/user genuinely does not exist or the
-/// user is confirmed not to be a member.
 pub fn is_uid_in_group(uid: u32, group_name: &str) -> bool {
     is_uid_in_group_with_cap(uid, group_name, 4096, 1024 * 1024)
 }
@@ -533,17 +479,14 @@ fn is_uid_in_group_with_cap(
     max_buf_len: usize,
 ) -> bool {
     let Ok(c_group) = std::ffi::CString::new(group_name) else {
-        // Invalid group name cannot be verified as absent; fail closed.
         return true;
     };
 
-    // 1. Look up group record via `getgrnam_r` and copy out `gr_gid` + member usernames.
     let mut gr_buf_len: usize = init_buf_len.max(1);
     let (target_gid, members): (libc::gid_t, Vec<Vec<u8>>) = loop {
         let mut grp: libc::group = unsafe { core::mem::zeroed() };
         let mut buf = vec![0u8; gr_buf_len];
         let mut res: *mut libc::group = core::ptr::null_mut();
-        // SAFETY: `c_group` is NUL-terminated; `grp`, `buf`, and `res` are valid writable buffers.
         let rc = unsafe {
             libc::getgrnam_r(
                 c_group.as_ptr(),
@@ -564,13 +507,11 @@ fn is_uid_in_group_with_cap(
             return false;
         }
         if rc != 0 || res.is_null() {
-            // S20: Unexpected error or `ERANGE` at cap -> fail closed.
             return true;
         }
         let mut names = Vec::new();
         if !grp.gr_mem.is_null() {
             let mut cursor = grp.gr_mem;
-            // SAFETY: `gr_mem` is a NULL-terminated array of NUL-terminated C strings inside `buf`.
             unsafe {
                 while !(*cursor).is_null() {
                     let s = std::ffi::CStr::from_ptr(*cursor);
@@ -582,13 +523,11 @@ fn is_uid_in_group_with_cap(
         break (grp.gr_gid, names);
     };
 
-    // 2. Look up user record for `uid` via `getpwuid_r` and compare primary GID + username.
     let mut pw_buf_len: usize = init_buf_len.max(1);
     loop {
         let mut pwd: libc::passwd = unsafe { core::mem::zeroed() };
         let mut buf = vec![0u8; pw_buf_len];
         let mut res: *mut libc::passwd = core::ptr::null_mut();
-        // SAFETY: `pwd`, `buf`, and `res` are valid writable buffers.
         let rc = unsafe {
             libc::getpwuid_r(
                 uid as libc::uid_t,
@@ -609,14 +548,12 @@ fn is_uid_in_group_with_cap(
             return false;
         }
         if rc != 0 || res.is_null() {
-            // S20: Unexpected error or `ERANGE` at cap -> fail closed.
             return true;
         }
         if pwd.pw_gid == target_gid {
             return true;
         }
         if !pwd.pw_name.is_null() {
-            // SAFETY: `pw_name` is a valid NUL-terminated C string inside `buf`.
             let uname = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name).to_bytes() };
             if members.iter().any(|m| m.as_slice() == uname) {
                 return true;
@@ -626,24 +563,19 @@ fn is_uid_in_group_with_cap(
     }
 }
 
-/// Check whether `uid` belongs to the `lyse-users` agent group on this host (`INV-AUTH-3`).
 pub fn is_uid_in_lyse_users(uid: u32) -> bool {
     is_uid_in_group(uid, "lyse-users")
 }
 
-/// Check whether `uid` has `target_gid` as either its primary GID or a supplementary group
-/// (`S24`, `INV-2B-4`). Fails closed (`true`) on unexpected lookup errors or `ERANGE` at cap.
 pub fn is_uid_in_gid(uid: u32, target_gid: u32) -> bool {
     let init_buf_len: usize = 4096;
     let max_buf_len: usize = 1024 * 1024;
 
-    // 1. Resolve `target_gid` group record to obtain its supplementary member usernames.
     let mut gr_buf_len: usize = init_buf_len;
     let members: Vec<Vec<u8>> = loop {
         let mut grp: libc::group = unsafe { core::mem::zeroed() };
         let mut buf = vec![0u8; gr_buf_len];
         let mut res: *mut libc::group = core::ptr::null_mut();
-        // SAFETY: `grp`, `buf`, and `res` are valid writable buffers.
         let rc = unsafe {
             libc::getgrgid_r(
                 target_gid as libc::gid_t,
@@ -661,7 +593,6 @@ pub fn is_uid_in_gid(uid: u32, target_gid: u32) -> bool {
             continue;
         }
         if is_genuine_not_found(rc, res.is_null()) {
-            // Even if no `/etc/group` entry exists for `target_gid`, still check `pw_gid` below.
             break Vec::new();
         }
         if rc != 0 || res.is_null() {
@@ -669,7 +600,6 @@ pub fn is_uid_in_gid(uid: u32, target_gid: u32) -> bool {
         }
         let mut names = Vec::new();
         if !grp.gr_mem.is_null() {
-            // SAFETY: `gr_mem` is a NULL-terminated array of NUL-terminated C strings inside `buf`.
             unsafe {
                 let mut cursor = grp.gr_mem;
                 while !(*cursor).is_null() {
@@ -682,13 +612,11 @@ pub fn is_uid_in_gid(uid: u32, target_gid: u32) -> bool {
         break names;
     };
 
-    // 2. Resolve `uid` passwd record and check both primary GID and supplementary membership.
     let mut pw_buf_len: usize = init_buf_len;
     loop {
         let mut pwd: libc::passwd = unsafe { core::mem::zeroed() };
         let mut buf = vec![0u8; pw_buf_len];
         let mut res: *mut libc::passwd = core::ptr::null_mut();
-        // SAFETY: `pwd`, `buf`, and `res` are valid writable buffers.
         let rc = unsafe {
             libc::getpwuid_r(
                 uid as libc::uid_t,
@@ -715,7 +643,6 @@ pub fn is_uid_in_gid(uid: u32, target_gid: u32) -> bool {
             return true;
         }
         if !pwd.pw_name.is_null() {
-            // SAFETY: `pw_name` is a valid NUL-terminated C string inside `buf`.
             let uname = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name).to_bytes() };
             if members.iter().any(|m| m.as_slice() == uname) {
                 return true;
@@ -725,8 +652,6 @@ pub fn is_uid_in_gid(uid: u32, target_gid: u32) -> bool {
     }
 }
 
-/// Refuse `verify_gid` at startup if it is a primary or supplementary group of any forbidden
-/// UID (agent, daemon, operator) or of any member of the host `lyse-users` group (`S24`, `INV-2B-4`).
 pub fn validate_verify_gid_exclusive(verify_gid: u32, forbidden_uids: &[u32]) -> io::Result<()> {
     for &uid in forbidden_uids {
         if is_uid_in_gid(uid, verify_gid) {
@@ -738,7 +663,6 @@ pub fn validate_verify_gid_exclusive(verify_gid: u32, forbidden_uids: &[u32]) ->
             ));
         }
     }
-    // Also reject if any member of the host `lyse-users` group shares `verify_gid`.
     if let Ok(c_name) = std::ffi::CString::new("lyse-users") {
         let mut gr_buf_len: usize = 4096;
         let max_buf_len: usize = 1024 * 1024;
@@ -824,7 +748,6 @@ pub fn validate_verify_gid_exclusive(verify_gid: u32, forbidden_uids: &[u32]) ->
     Ok(())
 }
 
-/// Resolve the primary GID for an OS user ID via thread-safe `getpwuid_r` (S15).
 pub fn lookup_user_primary_gid(uid: u32) -> io::Result<u32> {
     let mut pw_buf_len: usize = 4096;
     let max_buf_len: usize = 1024 * 1024;
@@ -832,7 +755,6 @@ pub fn lookup_user_primary_gid(uid: u32) -> io::Result<u32> {
         let mut pwd: libc::passwd = unsafe { core::mem::zeroed() };
         let mut buf = vec![0u8; pw_buf_len];
         let mut res: *mut libc::passwd = core::ptr::null_mut();
-        // SAFETY: `pwd`, `buf`, and `res` are valid writable buffers.
         let rc = unsafe {
             libc::getpwuid_r(
                 uid as libc::uid_t,
@@ -866,13 +788,11 @@ pub fn lookup_user_primary_gid(uid: u32) -> io::Result<u32> {
     }
 }
 
-/// Set optional group ownership (`chown` with unchanged UID) and exact Unix mode on `path` (S15).
 pub fn set_group_and_mode(path: &Path, gid: Option<u32>, mode: u32) -> io::Result<()> {
     if let Some(target_gid) = gid {
         use std::os::unix::ffi::OsStrExt;
         let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
-        // SAFETY: `c_path` is NUL-terminated; `libc::uid_t::MAX` (`(uid_t)-1`) leaves owner UID unchanged.
         let rc =
             unsafe { libc::chown(c_path.as_ptr(), libc::uid_t::MAX, target_gid as libc::gid_t) };
         if rc != 0 {
@@ -882,18 +802,15 @@ pub fn set_group_and_mode(path: &Path, gid: Option<u32>, mode: u32) -> io::Resul
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
-/// Create `dir` (and parents), set optional group ownership, and enforce exact Unix mode (S15).
 pub fn ensure_dir_group_mode(dir: &Path, gid: Option<u32>, mode: u32) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     set_group_and_mode(dir, gid, mode)
 }
 
-/// Create `dir` (and parents) and enforce exact Unix permission mode.
 pub fn ensure_dir_mode(dir: &Path, mode: u32) -> io::Result<()> {
     ensure_dir_group_mode(dir, None, mode)
 }
 
-/// Write `data` atomically to `path` via temp file + `fsync` + `chmod` + `rename` + parent `fsync`.
 pub fn write_file_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     let parent = path
         .parent()
@@ -925,18 +842,11 @@ pub fn write_file_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> 
     res
 }
 
-/// Plain data sync of `f`, for rebuildable files such as the published
-/// `trust-pub/claims.db` snapshot (`INV-DB-1`). Durable Zone 1A state
-/// (`trust/claims.db`, `trust/CHECKPOINT`, `INV-DB-4`) keeps `sync_all()`.
-///
-/// Apple: `fsync(2)` (about 0.04 ms on APFS); Rust's `File::sync_data()` is
-/// `F_FULLFSYNC` there (about 4.7 ms). Elsewhere: `File::sync_data()` (`fdatasync(2)`).
 pub fn sync_file_data(f: &File) -> io::Result<()> {
     #[cfg(target_vendor = "apple")]
     {
         use std::os::fd::AsRawFd;
         loop {
-            // SAFETY: `fsync` on a valid open descriptor owned by `f` for this call.
             let rc = unsafe { libc::fsync(f.as_raw_fd()) };
             if rc == 0 {
                 return Ok(());
@@ -953,8 +863,6 @@ pub fn sync_file_data(f: &File) -> io::Result<()> {
     }
 }
 
-/// Best-effort plain directory sync ([`sync_file_data`]) after a rename of a
-/// rebuildable file.
 pub fn sync_dir_data(dir: &Path) -> io::Result<()> {
     if let Ok(d) = File::open(dir) {
         let _ = sync_file_data(&d);
@@ -962,7 +870,6 @@ pub fn sync_dir_data(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Fsync a directory so renames inside it are durable.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
@@ -970,7 +877,6 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Compute streaming SHA-256 over an opaque file (INV-1A-1, INV-2B-3).
 pub fn sha256_file(path: &Path) -> io::Result<Sha256> {
     let mut f = File::open(path)?;
     let mut hasher = Sha256Hasher::new();
@@ -985,8 +891,6 @@ pub fn sha256_file(path: &Path) -> io::Result<Sha256> {
     Ok(Sha256(hasher.finalize()))
 }
 
-/// Copy `src` to `dst` as an opaque byte stream (never parsing target bytes, INV-1A-1, INV-2B-3),
-/// computing SHA-256 over the copied bytes, fsyncing, setting `mode`, and renaming atomically.
 pub fn copy_opaque_and_hash(
     src: &Path,
     dst: &Path,
@@ -1050,17 +954,13 @@ mod tests {
         let cur_uid = unsafe { libc::geteuid() };
         let cur_gid = unsafe { libc::getegid() };
 
-        // Invalid group name containing NUL -> fail closed (`true`).
         assert!(is_uid_in_group(cur_uid, "bad\0group"));
 
-        // Non-existent group -> genuinely not found (`false`).
         assert!(!is_uid_in_group(
             cur_uid,
             "lyse-nonexistent-group-s20-99999"
         ));
 
-        // Real existing group with a tiny 4-byte cap -> hits ERANGE at cap -> fails closed (`true`)
-        // even for a synthetic UID that does not belong to the group.
         let gr_ptr = unsafe { libc::getgrgid(cur_gid) };
         if !gr_ptr.is_null() {
             let gname = unsafe { std::ffi::CStr::from_ptr((*gr_ptr).gr_name) }
@@ -1070,7 +970,6 @@ mod tests {
                 is_uid_in_group_with_cap(999_991, gname, 4, 4),
                 "ERANGE at cap on existing group must fail closed (true)"
             );
-            // With normal buffer, non-existent synthetic UID genuinely does not exist (`false`).
             assert!(!is_uid_in_group(999_991, gname));
         }
     }

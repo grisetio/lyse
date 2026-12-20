@@ -1,18 +1,5 @@
-# Reference hosts for the performance gates (ARCHITECTURE.md 3.9).
-#
-# One reference host per supported host platform. G-READ and G-ACK are
-# gated on these machines; numbers from any other machine are reported only.
-# `scripts/perf-gate.py` matches the current machine against this file by
-# `nix_system` and `cpu`.
-#
-# status: "reference"   the machine whose numbers gate the step
-#         "placeholder" a platform whose reference machine is not chosen yet;
-#                       the gate for that platform cannot pass until it is
-
 schema_version = 1
 
-# Gate thresholds and method. Changing a threshold needs change control
-# (ARCHITECTURE.md header); the method may be tuned.
 [gates.G-READ]
 scope = "view, q, mem, status on warm published data; q runs tests/perf/queries.sql"
 p50_ms_max = 5.0
@@ -33,14 +20,14 @@ id = "macos-arm64-m4pro"
 platform = "macos-arm64"
 nix_system = "aarch64-darwin"
 status = "reference"
-cpu = "Apple M4 Pro"            # sysctl -n machdep.cpu.brand_string
-cores = 12                      # sysctl -n hw.ncpu
-performance_cores = 8           # hw.perflevel0.physicalcpu
-efficiency_cores = 4            # hw.perflevel1.physicalcpu
-memory_gib = 24                 # hw.memsize
+cpu = "Apple M4 Pro"
+cores = 12
+performance_cores = 8
+efficiency_cores = 4
+memory_gib = 24
 storage = "internal SSD (Apple Fabric)"
-os = "macOS 27.2.1 (26B131)"    # sw_vers
-kernel = "Darwin 27.2.0"        # uname -r
+os = "macOS 27.2.1 (26B131)"
+kernel = "Darwin 27.2.0"
 nix = "2.35.3"
 nixpkgs_rev = "31ecbaca1bdefa45dffc409f0250bd8039ea0010"
 recorded = 2026-12-05

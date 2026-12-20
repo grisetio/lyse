@@ -24,7 +24,6 @@ LUA_PAIRS = [
     ("macho-arm64", "macho-arm64-lua-debug", "macho-arm64-lua-stripped"),
 ]
 
-# 25 canonical Lua 5.4.8 functions spanning tiny helpers, medium logic, and large VM/parser loops.
 TARGET_LUA_NAMES = [
     "lua_checkstack",
     "lua_xmove",
@@ -66,7 +65,6 @@ def resolve_lua_sample_vas(syms_list):
     for name in TARGET_LUA_NAMES:
         if name in by_name:
             resolved.append({"name": name, "va": by_name[name]})
-    # Pad up to 25 if any name was inlined/missing
     if len(resolved) < 25:
         seen = {x["va"] for x in resolved}
         step = max(1, len(syms_list) // 30)
@@ -100,7 +98,6 @@ def bench_t0_index(target_id, bin_path, gt_vas):
     """Measure cold T0/index latency, peak RSS, and function recovery."""
     res = {"target": target_id, "gt_funcs": len(gt_vas)}
 
-    # 1) zword prepare --wait (cold + 3 repeats)
     zw_runs = []
     zw_nostr_runs = []
     for i in range(4):
@@ -118,7 +115,6 @@ def bench_t0_index(target_id, bin_path, gt_vas):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    # Extract zword recovered function count via functions command on one store
     tmp_fc = Path(tempfile.mkdtemp(prefix="zw_fc_"))
     zw_rec_vas = set()
     try:
@@ -160,7 +156,6 @@ def bench_t0_index(target_id, bin_path, gt_vas):
         "gt_recall": round(len(gt_vas & zw_rec_vas) / len(gt_vas), 4) if gt_vas else 0.0,
     }
 
-    # 2) kuna functions --json --jobs 1 (cold + 3 repeats)
     ku_runs = []
     ku_rec_vas = set()
     for i in range(4):
@@ -194,14 +189,11 @@ def bench_ondemand_25(target_id, bin_path, sample_funcs):
     print(f"  [on-demand 25 funcs] {target_id}...", flush=True)
     results = {"target": target_id, "sample_count": len(sample_funcs)}
 
-    # 1) zword warm store (prepare once, then decompile each of 25 functions)
     tmp_w = Path(tempfile.mkdtemp(prefix="zw_lua_w_"))
     zw_warm_rows = []
     try:
         prep = run_timed([ZWORD_BIN, "prepare", "--store", tmp_w / "s", "--wait", bin_path])
-        # Warmup on first function
         run_timed([ZWORD_BIN, "decompile", "--store", tmp_w / "s", bin_path, sample_funcs[0]["va"]])
-        # Now measure all 25 functions (first-time decompile of each on warm store, plus cached second call on first 10)
         for sf in sample_funcs:
             r = run_timed([ZWORD_BIN, "decompile", "--store", tmp_w / "s", bin_path, sf["va"]])
             ok = False
@@ -217,7 +209,6 @@ def bench_ondemand_25(target_id, bin_path, sample_funcs):
                 "name": sf["name"], "va": sf["va"], "ok": ok, "status": status,
                 "wall_ms": r["wall_ms"], "peak_rss_mib": r["peak_rss_mib"],
             })
-        # Also measure cached re-read on warm store (5 functions)
         zw_cached_ms = []
         for sf in sample_funcs[:10]:
             r = run_timed([ZWORD_BIN, "decompile", "--store", tmp_w / "s", bin_path, sf["va"]])
@@ -226,7 +217,6 @@ def bench_ondemand_25(target_id, bin_path, sample_funcs):
     finally:
         shutil.rmtree(tmp_w, ignore_errors=True)
 
-    # 2) zword cold store --assume-entry (fresh store per function, no whole-binary index, matching w-kuna's contract)
     zw_cold_assume_rows = []
     for sf in sample_funcs:
         tmp_c = Path(tempfile.mkdtemp(prefix="zw_lua_ca_"))
@@ -251,7 +241,6 @@ def bench_ondemand_25(target_id, bin_path, sample_funcs):
         finally:
             shutil.rmtree(tmp_c, ignore_errors=True)
 
-    # 3) zword cold store default (first 5 sampled functions, full cold start + index + decompile)
     zw_cold_default_rows = []
     for sf in sample_funcs[:5]:
         tmp_cd = Path(tempfile.mkdtemp(prefix="zw_lua_cd_"))
@@ -276,7 +265,6 @@ def bench_ondemand_25(target_id, bin_path, sample_funcs):
         finally:
             shutil.rmtree(tmp_cd, ignore_errors=True)
 
-    # 4) kuna cold per-function subprocess (exact w-kuna contract) across all 25 functions
     ku_rows = []
     for sf in sample_funcs:
         r = run_timed([
@@ -304,7 +292,6 @@ def bench_ondemand_25(target_id, bin_path, sample_funcs):
             "peak_footprint_mib": r["peak_footprint_mib"],
         })
 
-    # 5) ghidra warm-session targets (exact w-ghidra model) across all 25 functions
     out_gh = OUT_DIR / f"tmp_gh_lua25_{target_id}.json"
     vas_csv = ",".join(sf["va"] for sf in sample_funcs)
     r_gh = run_ghidra(bin_path, "targets", [vas_csv, out_gh, "30"], out_gh, timeout=300)
@@ -373,7 +360,6 @@ def bench_lua_sweep(target_id, bin_path, gt_vas):
     print(f"  [whole-binary sweep] {target_id}...", flush=True)
     out = {"target": target_id, "gt_funcs": len(gt_vas)}
 
-    # zword sweep-export --workers 1 (cold + 2 repeats)
     zw_runs = []
     zw_rows = None
     for i in range(3):
@@ -409,7 +395,6 @@ def bench_lua_sweep(target_id, bin_path, gt_vas):
         "runs": zw_runs,
     }
 
-    # kuna decompile-all --jobs 1 (cold + 1 repeat)
     ku_runs = []
     ku_doc = None
     for i in range(2):
@@ -442,12 +427,10 @@ def bench_lua_sweep(target_id, bin_path, gt_vas):
         "runs": ku_runs,
     }
 
-    # ghidra sweep (single cold run, 600s timeout)
     out_gh = OUT_DIR / f"tmp_gh_luasw_{target_id}.json"
     r_gh = run_ghidra(bin_path, "sweep", [out_gh, "30"], out_gh, timeout=600)
     gh_funcs = r_gh["parsed"].get("results", []) if r_gh.get("parsed") else []
     gh_vas = {int(f["va"], 16) for f in gh_funcs if isinstance(f.get("va"), str) and f["va"].startswith("0x")}
-    # Account for PIE rebase in Ghidra if needed
     gh_base = int(r_gh["ghidra_image_base"], 16) if r_gh.get("ghidra_image_base") else 0
     gh_hits = max(len(gt_vas & gh_vas), len(gt_vas & {v - gh_base for v in gh_vas if v >= gh_base}))
     if out_gh.exists():
@@ -487,16 +470,13 @@ def main():
         sample_funcs = resolve_lua_sample_vas(gt_syms)
         print(f"\n=== LUA {arch_key} (GT={len(gt_vas)} funcs, sampled={len(sample_funcs)}) ===", flush=True)
 
-        # T0 index on both debug and stripped
         t0_results.append(bench_t0_index(dbg_id, CORPUS_BIN / dbg_id, gt_vas))
         t0_results.append(bench_t0_index(str_id, CORPUS_BIN / str_id, gt_vas))
 
-        # On-demand 25 functions on stripped (all 3 arches) + debug (elf-x86_64)
         ondemand_results.append(bench_ondemand_25(str_id, CORPUS_BIN / str_id, sample_funcs))
         if arch_key == "elf-x86_64":
             ondemand_results.append(bench_ondemand_25(dbg_id, CORPUS_BIN / dbg_id, sample_funcs))
 
-        # Whole-binary sweep on stripped (all 3 arches) + debug (elf-x86_64)
         sweep_results.append(bench_lua_sweep(str_id, CORPUS_BIN / str_id, gt_vas))
         if arch_key == "elf-x86_64":
             sweep_results.append(bench_lua_sweep(dbg_id, CORPUS_BIN / dbg_id, gt_vas))
@@ -508,7 +488,6 @@ def main():
     }
     (OUT_DIR / "suite2_lua.json").write_text(json.dumps(out, indent=2))
 
-    # Write flat CSVs for on-demand and sweeps
     od_rows = []
     for item in ondemand_results:
         tid = item["target"]

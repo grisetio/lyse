@@ -16,10 +16,7 @@ impl TempDir {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "lyse_wfw_cli_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("lyse_wfw_cli_{}_{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -60,7 +57,7 @@ fn build_canary_uefi_capsule() -> Vec<u8> {
         (total_sec & 0xff) as u8,
         ((total_sec >> 8) & 0xff) as u8,
         ((total_sec >> 16) & 0xff) as u8,
-        0x15, // USER_INTERFACE
+        0x15,
     ];
     sec.extend_from_slice(&ui_utf16);
     while !sec.len().is_multiple_of(4) {
@@ -71,7 +68,7 @@ fn build_canary_uefi_capsule() -> Vec<u8> {
     ffs.extend_from_slice(&[
         0,
         0,
-        0x07, // DRIVER
+        0x07,
         0,
         (total_ffs & 0xff) as u8,
         ((total_ffs >> 8) & 0xff) as u8,
@@ -137,7 +134,6 @@ fn cli_stdout_and_stderr_have_zero_canary_leaks() {
     assert_zero_leaks("w-firmware bad stdout", &bad_out.stdout);
     assert_zero_leaks("w-firmware bad stderr", &bad_out.stderr);
 
-    // Absent unblob sidecar returns E_UNSUPPORTED without leaking sample path
     let unblob_out = Command::new(env!("CARGO_BIN_EXE_w-firmware"))
         .arg("--sample")
         .arg(&cap_path)

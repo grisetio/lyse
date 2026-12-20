@@ -1,13 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Canonical target-text handles (`str@<loc>#<hash>`, `sym@<loc>#<hash>`) per §6.3 and INV-DB-5.
-
 use core::fmt;
 use core::str::FromStr;
 
 use crate::hash::{hex_decode_lower_fixed, hex_encode, sha256};
 
-/// Errors when parsing a canonical handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandleError {
     InvalidKind,
@@ -29,7 +26,6 @@ impl fmt::Display for HandleError {
 
 impl std::error::Error for HandleError {}
 
-/// Kind of target-derived text referenced by a [`Handle`].
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HandleKind {
@@ -64,18 +60,12 @@ impl fmt::Display for HandleKind {
     }
 }
 
-/// Format-generalized location inside a target (§6.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HandleLoc {
-    /// Virtual address: `0x401230`.
     Va(u64),
-    /// File offset: `fo:0x9a40`.
     FileOff(u64),
-    /// JVM constant-pool index: `cp:42`.
     ConstPool(u32),
-    /// .NET user-string heap offset: `us:0x1a0`.
     UserStr(u32),
-    /// Read-only data offset in JS or WASM: `ro:0x120`.
     RoData(u64),
 }
 
@@ -147,17 +137,14 @@ impl FromStr for HandleLoc {
     }
 }
 
-/// Canonical handle referencing target-derived text without exposing its bytes (§6.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Handle {
     pub kind: HandleKind,
     pub loc: HandleLoc,
-    /// First 6 bytes (12 lowercase hex digits) of SHA-256 of the raw target bytes.
     pub hash6: [u8; 6],
 }
 
 impl Handle {
-    /// Construct a handle from raw target bytes by hashing with SHA-256 and taking the first 6 bytes.
     pub fn from_raw_bytes(kind: HandleKind, loc: HandleLoc, raw: &[u8]) -> Self {
         let digest = sha256(raw);
         let mut hash6 = [0u8; 6];
@@ -195,7 +182,6 @@ impl FromStr for Handle {
     }
 }
 
-/// Strict INV-DB-5 check: returns `true` iff `s` is an exact canonical handle string.
 pub fn is_valid_handle_str(s: &str) -> bool {
     match s.parse::<Handle>() {
         Ok(h) => h.to_string() == s,
@@ -271,7 +257,6 @@ mod tests {
     #[test]
     fn from_raw_bytes_matches_sha256_prefix() {
         let h = Handle::from_raw_bytes(HandleKind::Str, HandleLoc::Va(0x1000), b"abc");
-        // SHA-256("abc") starts with ba7816bf8f01
         assert_eq!(h.to_string(), "str@0x1000#ba7816bf8f01");
     }
 

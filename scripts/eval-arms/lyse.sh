@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
-# Eval arm "lyse": the agent gets only the lyse CLI, through a wrapper in
-# $LYSE_EVAL_RUN_DIR/.arm-bin/lyse that pins LYSE_STATE, LYSE_WS,
-# LYSE_TRUST_PUB and LYSE_SOCK from the LyseStack that lyse-bench started.
-# Usage: lyse.sh setup|teardown. Contract: scripts/eval-arms/README.md.
 set -euo pipefail
 
 ARM='lyse'
-# shellcheck source-path=SCRIPTDIR source=lib/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
 setup() {

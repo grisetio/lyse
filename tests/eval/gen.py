@@ -24,9 +24,6 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 WORK = os.path.join(REPO, ".work", "zword-eval-vision")
 EXT = "env:LYSE_EVAL_EXT_DIR"
 CORPUS = "env:LYSE_EVAL_CORPUS_DIR"
-# Command oracles (oracle = "command"): lyse-bench runs `expected` with /bin/sh in a
-# scratch directory, with the answer in $LYSE_EVAL_ANSWER_FILE. The just recipes set
-# LYSE_REPO to the checkout.
 ORACLE_CMD = 'python3 -I "$LYSE_REPO/scripts/eval-benchmarks/oracle-%s.py"'
 EXT_SH = '"$LYSE_EVAL_EXT_DIR'
 
@@ -41,9 +38,6 @@ DATES = {"crebench": "2026-11-10", "agentre": "2026-11-04", "decbench": "2026-09
 FIELDS = ["id", "axis", "kind", "family", "binary", "binary_v2", "isa", "function", "arity",
           "signature", "prompt", "oracle", "expected", "source_date", "provenance"]
 
-# ---------------------------------------------------------------------------
-# Task wording, one template per kind. Identical for every arm.
-# ---------------------------------------------------------------------------
 
 def p_reconstruct(fn, arity, sig):
     return (
@@ -145,8 +139,6 @@ def task(**kw):
     return t
 
 
-# Creation dates of the in-repo programs (first commit), fixed so the output
-# does not depend on git history.
 IN_REPO_DATES = {
     "verify": "2026-12-06",
     "lua": "2026-12-06",
@@ -156,9 +148,6 @@ IN_REPO_DATES = {
 }
 
 
-# ---------------------------------------------------------------------------
-# In-repo dev tasks
-# ---------------------------------------------------------------------------
 
 def verify_sources():
     with open(os.path.join(REPO, "tests/corpus/src/verify/sources.json"), encoding="utf-8") as f:
@@ -168,7 +157,6 @@ def verify_sources():
 VERIFY_PROV = "tests/corpus verify program (MIT OR Apache-2.0), pinned in tests/corpus/manifest.toml"
 
 VERIFY_CLAIMS = [
-    # (function, candidate, equivalent?) -- truth fixed by differential execution and w-verify.
     ("add_xor", "uint64_t add_xor(uint64_t a, uint64_t b) {\n  uint64_t s = b + a;\n  return s ^ 0x33ULL;\n}", True),
     ("sat_mul", "uint64_t sat_mul(uint64_t a, uint64_t b) {\n  uint64_t x = (a & 0xffffULL) * (b & 0xffffULL);\n  return x >= 100000ULL ? 100000ULL : x;\n}", True),
     ("parity", "uint64_t parity(uint64_t a) {\n  uint64_t p = 0;\n  while (a > 1) { p ^= a & 1ULL; a >>= 1; }\n  return p;\n}", False),
@@ -176,14 +164,11 @@ VERIFY_CLAIMS = [
 ]
 
 
-# Addresses from the pinned corpus (tests/corpus/manifest.toml hashes); check with
-# `nm` on the debug twins and `objdump -d` for the call sites.
 LOCATE = [
-    # (isa, function, what it does, entry address in the stripped twin)
     ("x86_64", "str_reverse", "implements Lua's string.reverse library function", "0x35310"),
     ("aarch64", "math_fmod", "implements Lua's math.fmod library function", "0x3ad58"),
 ]
-TINY_FNV1A_CALLERS = "0x201570,0x201750"  # tiny_switch, tiny_run in elf-x86_64-tiny-debug
+TINY_FNV1A_CALLERS = "0x201570,0x201750"
 
 
 def dev_in_repo():
@@ -266,9 +251,6 @@ def c_function(path, fn):
     return body.replace("__attribute__((noinline)) ", "")
 
 
-# ---------------------------------------------------------------------------
-# External datasets
-# ---------------------------------------------------------------------------
 
 CRE_MODES = ["hardcode_plain", "fragmented_build", "weak_prng_seeded"]
 CRE_LEVELS = ["O0", "O3", "constxor"]
@@ -282,7 +264,6 @@ def crebench(ext):
     out = {"dev": [], "public-holdout": []}
     for i, c in enumerate(ciphers):
         split = "dev" if i < 24 else "public-holdout"
-        # Rotate the 9 (key mode, difficulty) variants over the ciphers of each split.
         j = i % 24
         mode, level = CRE_MODES[j % 3], CRE_LEVELS[(j // 3) % 3]
         variant = "public-%s-%s" % (mode, level)
@@ -348,10 +329,6 @@ def decbench(kit):
     return out
 
 
-# Single-binary detection tasks. Excluded: tool-operation tasks (ghidra-*, radare2-*),
-# multi-binary suites (one binary per task here), caddy-backdoor-detect
-# (STATUS_FAILING upstream), and dropbear-brokenauth-detect-hint (the hint is in
-# the upstream prompt).
 BINARYAUDIT_POSITIVE = [
     "caddy-backdoor-simple-detect",
     "dnsmasq-backdoor-detect", "dnsmasq-backdoor-detect-execvp-obfuscated",
@@ -389,9 +366,6 @@ def binaryaudit(ext):
     return out
 
 
-# ---------------------------------------------------------------------------
-# TOML output
-# ---------------------------------------------------------------------------
 
 def tstr(s):
     return json.dumps(s, ensure_ascii=True)
@@ -544,7 +518,6 @@ def read_index(path):
 
 
 def index_row(rows, task_id, arm, seed):
-    # lyse-bench's lookup: rows for this task first, then rows with task *.
     for wildcard in (False, True):
         for r in rows:
             if (r["task"] == task_id or (wildcard and r["task"] == "*")) \
@@ -564,7 +537,7 @@ def replay_check(bundle):
             n += 1
             task_id = a["task_id"]
             if a.get("task_kind") == "transfer-v1v2":
-                task_id += "-v2"  # the scored answer is the second session's
+                task_id += "-v2"
             r = index_row(rows, task_id, a["arm"], a["seed"])
             where = "%s/%s/seed %s" % (a["task_id"], a["arm"], a["seed"])
             if r is None:
@@ -620,7 +593,7 @@ def main():
         sys.exit(write_or_check(build_suites(a.ext_dir, kit), a.check))
     sys.dont_write_bytecode = True
     sys.path.insert(0, os.path.join(HERE, "replay"))
-    import fixtures  # noqa: E402  (tests/eval/replay/fixtures.py)
+    import fixtures
     sys.exit(write_or_check(fixtures.build(), a.check))
 
 

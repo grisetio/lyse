@@ -1,19 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Subprocess adapters for the pinned `wakaru` and `webcrack` CLIs.
-//!
-//! - A missing binary, or one whose `--version` does not report the pinned
-//!   version, yields a typed `E_UNSUPPORTED`.
-//! - `webcrack` runs with `--no-deobfuscate`: its deobfuscation step evaluates
-//!   target-defined decoder functions, which is forbidden outside Zone 3. Only
-//!   the static unpack and unminify passes run.
-//! - The child gets an empty environment, a fresh working directory, no stdin,
-//!   a wall-clock timeout, and output caps. Its stdout and stderr are counted
-//!   and discarded, never parsed or forwarded (INV-RED-5).
-//! - Produced files are read back with size and count caps and reported as
-//!   size, SHA-256, and a token summary from the in-process JS lexer. Their
-//!   names, which the tool derives from the target, are never reported.
-
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -39,7 +25,6 @@ pub const MAX_FILE_BYTES: u64 = 64 << 20;
 pub const MAX_TOTAL_BYTES: u64 = 512 << 20;
 const MAX_WALK_DEPTH: usize = 32;
 
-/// `E_UNSUPPORTED` details.
 pub const UNSUPPORTED_ABSENT: u64 = 1;
 pub const UNSUPPORTED_VERSION: u64 = 2;
 
@@ -71,7 +56,6 @@ impl Tool {
         }
     }
 
-    /// Arguments for a static run on `input` writing to `outdir`.
     fn args(self, input: &Path, outdir: &Path) -> Vec<std::ffi::OsString> {
         let mut a: Vec<std::ffi::OsString> = Vec::new();
         match self {
@@ -142,13 +126,11 @@ pub struct ToolReport {
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
     pub output_truncated: bool,
-    /// Sorted by SHA-256 so the order does not depend on target-chosen names.
     pub files: Vec<OutFile>,
     pub skipped_files: u64,
     pub elapsed_ms: u64,
 }
 
-/// A directory that is removed on drop.
 pub struct WorkDir(PathBuf);
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -180,7 +162,6 @@ fn err(code: ErrorCode, detail: u64) -> TypedError {
     TypedError::new(code, detail)
 }
 
-/// Drain a pipe in a thread, keeping at most `cap` bytes and counting the rest.
 fn drain<R: Read + Send + 'static>(
     mut r: R,
     cap: usize,
@@ -264,7 +245,6 @@ fn spawn_retry(c: &mut Command) -> std::io::Result<Child> {
     c.spawn()
 }
 
-/// Check that the configured binary exists and reports the pinned version.
 pub fn probe(cfg: &ToolConfig) -> Result<(), TypedError> {
     let meta =
         fs::metadata(&cfg.bin).map_err(|_| err(ErrorCode::Unsupported, UNSUPPORTED_ABSENT))?;
@@ -326,13 +306,11 @@ fn collect(dir: &Path, depth: usize, files: &mut Vec<OutFile>, skipped: &mut u64
                 summary: js_ast::summarize(&data, &lx, d),
             });
         } else {
-            // Symlinks and special files are never followed.
             *skipped += 1;
         }
     }
 }
 
-/// Run the tool on `input` (a target file inside the guest).
 pub fn run(cfg: &ToolConfig, input: &Path) -> Result<ToolReport, TypedError> {
     probe(cfg)?;
     let input = fs::canonicalize(input).map_err(|_| err(ErrorCode::NotFound, 1))?;

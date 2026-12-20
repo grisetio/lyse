@@ -1,31 +1,12 @@
-//! Bounded text form of a [`TraceScript`].
-//!
-//! One directive per line, `#` starts a comment, ASCII only:
-//!
-//! ```text
-//! stop-on-entry
-//! bp 0x401000
-//! max-stops 16
-//! timeout-ms 5000
-//! mem 0x601000 32
-//! regs 8
-//! ```
-//!
-//! The parser builds the closed `lyse_proto` type and runs its validation, so the
-//! text form can never express more than the wire form.
-
 use core::fmt;
 
 use lyse_proto::wire::{TraceBreakpoint, TraceMemProbe, TraceScript};
 
 use crate::dap::parse_u64_text;
 
-/// Maximum script text size.
 pub const MAX_SCRIPT_BYTES: usize = 16 * 1024;
-/// Maximum length of one line.
 pub const MAX_SCRIPT_LINE: usize = 256;
 
-/// Closed parse error with the 1-based line number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptError {
     TooLarge,
@@ -34,7 +15,6 @@ pub enum ScriptError {
     UnknownDirective(usize),
     BadArgument(usize),
     Duplicate(usize),
-    /// The finished script failed the closed-schema caps.
     Invalid,
 }
 
@@ -54,7 +34,6 @@ impl fmt::Display for ScriptError {
 
 impl std::error::Error for ScriptError {}
 
-/// Parse and validate a trace script.
 pub fn parse_script(text: &str) -> Result<TraceScript, ScriptError> {
     if text.len() > MAX_SCRIPT_BYTES {
         return Err(ScriptError::TooLarge);

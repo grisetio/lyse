@@ -14,10 +14,8 @@ impl TempDir {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "lyse_wdex_cli_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("lyse_wdex_cli_{}_{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -129,7 +127,6 @@ fn cli_stdout_and_stderr_have_zero_canary_leaks() {
     assert_zero_leaks("w-dex stdout", &out.stdout);
     assert_zero_leaks("w-dex stderr", &out.stderr);
 
-    // Malformed sample + canary filename
     let bad_path = dir.0.join(format!("{MARKER}_bad.bin"));
     std::fs::write(&bad_path, format!("BADMAGIC {MARKER}").as_bytes()).unwrap();
     let bad_out = Command::new(env!("CARGO_BIN_EXE_w-dex"))
@@ -141,7 +138,6 @@ fn cli_stdout_and_stderr_have_zero_canary_leaks() {
     assert_zero_leaks("w-dex bad stdout", &bad_out.stdout);
     assert_zero_leaks("w-dex bad stderr", &bad_out.stderr);
 
-    // Missing decompiler returns E_UNSUPPORTED without leaking sample path
     let decomp_out = Command::new(env!("CARGO_BIN_EXE_w-dex"))
         .arg("--sample")
         .arg(&dex_path)

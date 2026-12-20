@@ -1,22 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-apple`: the lyse Wave 2 Apple format worker (§9.4).
-//!
-//! - [`macho`]: clean-room thin and fat Mach-O reader.
-//! - [`objc`]: Objective-C class lists, method lists, selector and class
-//!   references.
-//! - [`swift`]: Swift 5 type descriptors, field records, and conformances.
-//! - [`plist_parse`]: clean-room XML and binary property list reader.
-//! - [`entitlements`]: clean-room `CS_SuperBlob`, CodeDirectory, and XML/DER
-//!   entitlements reader (§8.3 component 4; no `apple-codesign`).
-//! - [`ipsw`]: pinned `ipsw class-dump` subprocess adapter.
-//! - [`ipa`]: clean-room `.ipa` ZIP reader, FairPlay fail-closed check, and
-//!   bounded native Mach-O extraction for the Zone 2A wire mode.
-//!
-//! Every class, method, selector, type, field, protocol, key, and string
-//! value is a canonical handle. Reports go through [`out::JsonOut`], which
-//! accepts only closed names, numbers, digests, and handles (INV-RED-2..5).
-
 pub mod entitlements;
 #[doc(hidden)]
 pub mod fixture;
@@ -59,7 +42,6 @@ impl Kind {
     }
 }
 
-/// Section names reported by name; all others are only counted.
 const KNOWN_SECTIONS: &[(&[u8], &[u8], &str)] = &[
     (b"__TEXT", b"__text", "text"),
     (b"__TEXT", b"__stubs", "stubs"),
@@ -146,9 +128,7 @@ pub struct ImageReport {
     pub big_endian: bool,
     pub cputype: u32,
     pub filetype: u32,
-    /// `LC_ENCRYPTION_INFO{,_64}` with a nonzero `cryptid`.
     pub fairplay_encrypted: bool,
-    /// `cryptid` of the encryption command, or 0 when there is none.
     pub cryptid: u32,
     pub segments: u64,
     pub sections: u64,
@@ -263,7 +243,6 @@ fn looks_like_xml_plist(file: &[u8]) -> bool {
         && head.windows(6).any(|w| w == b"<plist")
 }
 
-/// Analyze one target file. Malformed content becomes numeric error codes.
 pub fn analyze(file: &[u8]) -> Report {
     use entitlements::{DER_ENTITLEMENTS_MAGIC, ENTITLEMENTS_MAGIC, SUPERBLOB_MAGIC};
     let mut r = Report {
@@ -296,7 +275,6 @@ pub fn analyze(file: &[u8]) -> Report {
                 r.images = imgs.iter().map(image_report).collect();
                 return r;
             }
-            // A 0xcafebabe Java class file is not a fat binary.
             Err(macho::MachoError::NotMachO) => {}
             Err(e) => {
                 r.kind = Kind::MachO;
@@ -376,7 +354,6 @@ impl Report {
     }
 }
 
-/// Read a target file with the [`MAX_INPUT`] cap.
 pub fn read_target(path: &std::path::Path) -> Result<Vec<u8>, TypedError> {
     use std::io::Read;
     let f = std::fs::File::open(path).map_err(|_| TypedError::new(ErrorCode::NotFound, 1))?;

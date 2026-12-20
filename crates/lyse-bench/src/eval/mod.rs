@@ -1,18 +1,3 @@
-//! `lyse-bench eval`: paired multi-arm reverse-engineering evaluation harness
-//! (Zword Zone 2A Evaluation & Benchmark Vision, Track 2B).
-//!
-//! Supports:
-//! - 3-tier split enforcement (`dev`, `public-holdout`, `private`)
-//! - Live hermetic `LyseStack` (`lysed` + `lyse-trustd` + `w-verify`) for `lyse` / `lyse-shim`
-//! - Two-phase `<arm_script> setup|teardown` `ArmManifest` contract
-//! - Paired Latin-square arm scheduling across Claude, Codex, Replay, and Print drivers
-//! - Exact MCP catalog calibration, process-tree RSS/CPU sampling, and transcript scrubbing
-//! - 9 deterministic mechanical oracles (zero LLM-as-judge) across all 4 axes
-//! - Wilson 95% CI, 10,000-resample task-cluster bootstrap, exact McNemar p-values,
-//!   failure-charged tokens/solved, 4-axis scorecard, cryptographic receipt, and
-//!   external leaderboard export packages (`agentre-bench`, `decbench`, `binaryaudit`).
-//! - Full backwards compatibility with `--mode dry-run` and `--mode live`.
-
 pub mod anon;
 pub mod arms;
 mod checkpoint;
@@ -112,7 +97,7 @@ USAGE:
                             (default project) select the Claude CLI, for example a local
                             model wrapper; LYSE_CLAUDE_EFFORT (low, medium, high, max;
                             default unset) passes --effort; all are recorded in
-                            receipt.json. LYSE_LATCH_CAP (for example sparks.dsgb10)
+                            receipt.json. LYSE_LATCH_CAP (for example llm.anthropic)
                             routes every Claude call through the latch reverse proxy
                             ($ANTHROPIC_BASE_URL, else the proxy of `latch status`) with a
                             lease from `latch request`, renewed and retried once when the
@@ -157,7 +142,6 @@ USAGE:
     --keep                  keep temporary scratch directory
 ";
 
-/// Arms run when `--arm` is omitted (replay and `--mode dry-run`), in report order.
 pub const DEFAULT_ARMS: [&str; 6] = [
     "lyse",
     "lyse-shim",
@@ -167,14 +151,6 @@ pub const DEFAULT_ARMS: [&str; 6] = [
     "plain-cli",
 ];
 
-/// Recorded built-in dry-run profiles `(candidate, tokens, latency_ms)` for
-/// deterministic offline CI and `just bench` / `lyse-bench eval --mode dry-run`.
-///
-/// `lyse`, `plain-cli` and `ghidra-mcp` have their own recordings. The other
-/// default arms reuse the recording of the closest tool surface, scaled by its
-/// catalog cost: `lyse-shim` is the lyse CLI behind one MCP tool, `zword-cli` a
-/// shell tool surface like `plain-cli`, and `zword-mcp` a large MCP catalog like
-/// `ghidra-mcp`. These are fixtures for exercising the pipeline, not measurements.
 pub fn legacy_recorded(arm: &str, task: &str) -> (&'static str, u64, u64) {
     let (base, tok_pct, lat_pct) = match arm {
         "lyse-shim" => ("lyse", 115, 105),
@@ -341,7 +317,6 @@ struct Opts {
     clang: PathBuf,
     verify_clang: Option<PathBuf>,
     lld: Option<PathBuf>,
-    /// Resolved once per run by [`resolve_verify_toolchain`].
     toolchain: VerifyToolchain,
     slice_count: Option<usize>,
     slice_seed: Option<u64>,
@@ -349,25 +324,18 @@ struct Opts {
     protocol: Protocol,
     eager: bool,
     self_test_oracles: bool,
-    /// Attempts run concurrently (`--jobs`, `1..=MAX_JOBS`).
     jobs: usize,
-    /// `--resume`: continue the checkpointed run in `--out`.
     resume: bool,
 }
 
-/// Upper bound of `--jobs`.
 const MAX_JOBS: usize = 32;
 
-/// The `w-verify` toolchain of a run: a freestanding x86-64 ELF `clang` and a
-/// host-runnable `ld.lld`, shared by the scorer and the live stack.
 #[derive(Debug, Clone, Default)]
 struct VerifyToolchain {
     clang: Option<PathBuf>,
     lld: Option<PathBuf>,
 }
 
-/// Resolve [`VerifyToolchain`] (`--verify-clang`, `--lld`, then discovery); a missing
-/// part is explained in `notes`.
 fn resolve_verify_toolchain(o: &Opts, notes: &mut Vec<String>) -> VerifyToolchain {
     let clang = match stack::discover_verify_clang(o.verify_clang.as_deref()) {
         Ok(c) => Some(c.path),
@@ -380,7 +348,6 @@ fn resolve_verify_toolchain(o: &Opts, notes: &mut Vec<String>) -> VerifyToolchai
     VerifyToolchain { clang, lld }
 }
 
-/// Parse a u64 given in decimal or `0x` hex.
 fn parse_u64_dec_or_hex(s: &str) -> Option<u64> {
     match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         Some(h) => u64::from_str_radix(h, 16).ok(),
@@ -579,7 +546,6 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
         ));
     }
 
-    // Legacy 1-phase `--mode live` without `--driver` and without `--suite`.
     if o.mode.as_deref() == Some("live") && o.driver.is_none() && o.suite.is_none() {
         if o.jobs > 1 {
             return Err(err(
@@ -597,10 +563,6 @@ pub fn cmd_eval(args: &mut lexopt::Parser) -> Result<i32> {
     run_pipeline(o)
 }
 
-/// The `w-verify` equivalence scorer, or `None` (with a note) when a part is missing.
-/// `w-verify` and `w-native` are found like the live stack finds them
-/// ([`stack::discover_eval_bin`]), so `guest/target/eval/release` always wins over a
-/// stale `guest/target/release` build.
 fn build_verify_scorer(o: &Opts, notes: &mut Vec<String>) -> Option<VerifyScorer> {
     let w_verify = stack::discover_eval_bin(o.w_verify.as_deref(), "LYSE_W_VERIFY", "w-verify");
     let w_native = stack::discover_eval_bin(o.w_native.as_deref(), "LYSE_W_NATIVE", "w-native");
@@ -629,7 +591,6 @@ fn build_verify_scorer(o: &Opts, notes: &mut Vec<String>) -> Option<VerifyScorer
     Some(VerifyScorer::new(w_verify, w_native, sleigh, clang, lld))
 }
 
-/// Load suite based on `--suite` / `--split` / `--private-dir`.
 fn resolve_suite(o: &Opts, repo: &Path) -> Result<Suite> {
     if let Some(p) = &o.suite {
         return load_suite(p);
@@ -667,13 +628,11 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
     }
     let legacy_dry_run = o.driver.is_none() && o.suite.is_none() && suite.split == Split::Dev;
 
-    // Optional output directory (never write raw private transcripts inside repo!).
     let legacy_json_out = o
         .out
         .as_ref()
         .is_some_and(|p| legacy_dry_run && p.extension().is_some_and(|e| e == "json"));
     let bundle_dir: Option<PathBuf> = if legacy_json_out { None } else { o.out.clone() };
-    // Every bundle run checkpoints its attempts; print mode scores nothing to keep.
     let checkpoint_dir: Option<PathBuf> = bundle_dir.clone().filter(|_| driver != Driver::Print);
     if o.resume && checkpoint_dir.is_none() {
         return Err(err(if driver == Driver::Print {
@@ -685,8 +644,6 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
 
     let mut split_audit = enforce_split_rules(&suite, o.split, o.seeds, o.allow_dirty, &repo)?;
 
-    // A pinned slice is chosen from the whole suite before any environment-dependent
-    // skip, so the same (suite, count, seed) always names the same tasks.
     let slice: Option<SliceSpec> = match o.slice_count {
         Some(count) => {
             let seed = o.slice_seed.unwrap_or(o.rng_seed);
@@ -744,7 +701,6 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         }
     }
 
-    // Default arms when running replay/dry-run without explicit --arm flags.
     if o.arms.is_empty() {
         if driver == Driver::Replay {
             o.arms = DEFAULT_ARMS
@@ -762,8 +718,6 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         }
     }
 
-    // Concurrent attempts own `runs/<task>/<arm>/seed-<n>` and their transcript path;
-    // two arms with one name would share both.
     if o.jobs > 1 {
         if driver == Driver::Print {
             return Err(err(
@@ -802,7 +756,6 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
     });
     let schedule = latin_square_schedule(o.seeds, suite.tasks.len(), o.arms.len(), o.rng_seed);
 
-    // A bundle run's fingerprint; `--resume` continues only a checkpoint that matches it.
     let fingerprint = checkpoint_dir.as_ref().map(|_| {
         checkpoint::run_fingerprint(
             &o,
@@ -815,8 +768,6 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
             schedule.len(),
         )
     });
-    // `--resume` of a finished bundle succeeds without work only when that bundle was
-    // written by this exact invocation.
     if o.resume
         && let (Some(dir), Some(fp)) = (&checkpoint_dir, &fingerprint)
         && checkpoint::bundle_completed(dir)
@@ -877,7 +828,6 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         ),
     };
     if let Some(r) = &resumed {
-        // The holdout log now holds this run's own `pending` row; keep the first view.
         split_audit.holdout_runs_to_date = r.holdout_runs_to_date;
         split_audit.last_holdout_prompt_hash = r.last_holdout_prompt_hash.clone();
     }
@@ -914,16 +864,10 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
     let mut catalog_by_arm: BTreeMap<String, u64> = BTreeMap::new();
     let mut calibration_notes: Vec<String> = Vec::new();
 
-    // With LYSE_LATCH_CAP set, a fresh Claude run gets its lease before calibration, the
-    // holdout log row and the checkpoint, so a refused lease fails here instead of once
-    // per calibration call and never persists an empty calibration. A resumed run gets it
-    // below, once it knows attempts remain.
     if driver == Driver::Claude && resumed.is_none() {
         driver::ensure_latch_lease()?;
     }
 
-    // Calibration pass once per (arm, driver, model) for live Claude/Codex runs; a resumed
-    // run takes the first invocation's calibration from its checkpoint.
     if let Some(r) = &resumed {
         calibrations = r.calibrations.clone();
         catalog_by_arm = r.catalog_by_arm.clone();
@@ -1004,11 +948,6 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
 
     notes.extend(calibration_notes.iter().cloned());
 
-    // S1: Append the holdout run log row BEFORE the first attempt runs with
-    // receipt_sha256 = "pending", so even aborted/killed runs leave an indelible trace.
-    // A second completion row with the same run_id is appended after receipt.json is written;
-    // `read_holdout_log_stats` deduplicates by run_id while keeping the log append-only.
-    // A resumed run already wrote its row.
     if suite.split == Split::PublicHoldout && driver != Driver::Print && resumed.is_none() {
         let pre_prompt_sha =
             pre_run_prompt_bundle_sha256(&o.arms, &suite, &prompt_template_sha256s, &repo);
@@ -1025,8 +964,6 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         )?;
     }
 
-    // Checkpoint: a fresh run writes its fingerprint and calibration, then starts an empty
-    // attempt log; a resumed run loads the attempts already finished.
     let mut done: BTreeMap<usize, (AttemptRecord, AttemptMeta)> = BTreeMap::new();
     let writer: Option<Mutex<checkpoint::CheckpointWriter>> = match (&checkpoint_dir, &fingerprint)
     {
@@ -1078,9 +1015,6 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         }
     };
 
-    // Main paired Latin-square execution loop over the attempts not yet done: one at a
-    // time in schedule order, or `--jobs` workers. Every attempt fills its own
-    // `AttemptMeta`; they fold in schedule order below.
     let pending: Vec<ScheduledAttempt> = schedule
         .iter()
         .filter(|sa| !done.contains_key(&sa.schedule_idx))
@@ -1105,7 +1039,6 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
         repo: &repo,
     };
     if o.jobs == 1 {
-        // The pin a live stack reports carries over to the attempts after it.
         let mut pin = done
             .values()
             .fold(o.pin_cpu, |p, (_, m)| m.effective_pinned_cpu.or(p));
@@ -1115,7 +1048,6 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
                 ..AttemptMeta::default()
             };
             let rec = ctx.run(sa, &mut meta)?;
-            // Keep only a change of pin, so the fold does not depend on resume order.
             if meta.effective_pinned_cpu == pin {
                 meta.effective_pinned_cpu = None;
             } else {
@@ -1217,7 +1149,6 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
             gs.iter().all(|g| g.pass)
         };
 
-    // Write outputs.
     if legacy_json_out && let Some(out_file) = &o.out {
         let task_ids: Vec<String> = suite.tasks.iter().map(|t| t.id.clone()).collect();
         fs::write(
@@ -1299,21 +1230,15 @@ fn run_pipeline(mut o: Opts) -> Result<i32> {
     Ok(if pass { 0 } else { 1 })
 }
 
-/// One `(seed, task, arm)` attempt of the paired Latin-square schedule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ScheduledAttempt {
-    /// Position in the sequential schedule; results are reported in this order.
     schedule_idx: usize,
     seed: u32,
     task_idx: usize,
-    /// Position of the arm in this `(seed, task)` Latin-square row (`order_index`).
     order_pos: usize,
     arm_idx: usize,
 }
 
-/// The exact order the sequential loop runs: seeds, then tasks, then each task's
-/// Latin-square arm order.
-/// The `(task_id, arm, seed)` of every attempt of `schedule`, by schedule index.
 fn schedule_slots<'a>(
     suite: &'a Suite,
     arms: &'a [ArmSpec],
@@ -1355,23 +1280,15 @@ fn latin_square_schedule(
     out
 }
 
-/// Run metadata an attempt contributes to `receipt.json`. The sequential loop threads
-/// one value through every attempt; a concurrent attempt fills its own, and
-/// [`AttemptMeta::merge`] folds them in schedule order to the same result.
 #[derive(Debug, Default)]
 struct AttemptMeta {
-    /// First hash per binary wins.
     binary_sha256s: BTreeMap<String, String>,
-    /// First template hash per arm wins.
     prompt_template_sha256s: BTreeMap<String, String>,
-    /// Last reported versions per arm win.
     arm_versions: BTreeMap<String, BTreeMap<String, String>>,
-    /// `--pin-cpu`, replaced by the pin a live stack reports it applied.
     effective_pinned_cpu: Option<u32>,
 }
 
 impl AttemptMeta {
-    /// Fold a later attempt's metadata into `self` with the sequential loop's rules.
     fn merge(&mut self, later: AttemptMeta) {
         for (k, v) in later.binary_sha256s {
             self.binary_sha256s.entry(k).or_insert(v);
@@ -1386,7 +1303,6 @@ impl AttemptMeta {
     }
 }
 
-/// Run-wide inputs shared by every attempt; read-only, so concurrent workers share it.
 struct AttemptCtx<'a> {
     o: &'a Opts,
     suite: &'a Suite,
@@ -1395,7 +1311,6 @@ struct AttemptCtx<'a> {
     model_label: &'a str,
     budget: &'a Budget,
     run_id: &'a str,
-    /// `<scratch>/runs`; each attempt owns `runs/<task>/<arm>/seed-<n>`.
     runs_root: &'a Path,
     bundle_dir: Option<&'a Path>,
     replay_dir: Option<&'a Path>,
@@ -1405,7 +1320,6 @@ struct AttemptCtx<'a> {
 }
 
 impl AttemptCtx<'_> {
-    /// Run one scheduled attempt in its own directory, recording its metadata in `meta`.
     fn run(&self, sa: &ScheduledAttempt, meta: &mut AttemptMeta) -> Result<AttemptRecord> {
         let task = &self.suite.tasks[sa.task_idx];
         let arm_spec = &self.o.arms[sa.arm_idx];
@@ -1441,7 +1355,6 @@ impl AttemptCtx<'_> {
     }
 }
 
-/// The console progress line of a finished attempt.
 fn attempt_line(split: Split, rec: &AttemptRecord) -> String {
     format!(
         "seed={} {:<10} {:<14} {:<10} score={:.2} charged_tok={:>7} setup={:>5}ms task={:>6}ms [{}] {}",
@@ -1458,10 +1371,6 @@ fn attempt_line(split: Split, rec: &AttemptRecord) -> String {
     )
 }
 
-/// Run `schedule` on `jobs` scoped worker threads pulling from a shared cursor; `persist`
-/// checkpoints each finished attempt. Returns each attempt's schedule index, record and
-/// metadata in schedule order. The first error (of an attempt or of `persist`) stops new
-/// attempts from starting; attempts already running finish, then that error returns.
 #[allow(clippy::type_complexity)]
 fn run_attempts_parallel(
     ctx: &AttemptCtx<'_>,
@@ -1566,7 +1475,6 @@ fn execute_attempt(
         None
     };
 
-    // Resolve binary (and optional v2 binary for transfer tasks).
     let binary_path = if driver == Driver::Replay && arm_spec.script.is_empty() {
         bin_dir.join(format!("{}.bin", task.id))
     } else {
@@ -1592,7 +1500,6 @@ fn execute_attempt(
 
     let sample_sha_before = file_sha256(&binary_path);
 
-    // Phase 1: Setup (LyseStack::start + open + <arm_script> setup). Never counted in task_ms!
     let mut setup_ms = 0u64;
     let mut stack_opt: Option<LyseStack> = None;
     let mut extra_env: Vec<(String, String)> = pin_cpu_env(o.pin_cpu);
@@ -1711,8 +1618,6 @@ fn execute_attempt(
             }
         }
     };
-    // Protocol v2 discloses the budget in the runtime prompt; the template (and its
-    // recorded hash) is untouched.
     manifest.prompt = protocol_prompt(o.protocol, &manifest.prompt, budget);
 
     meta.prompt_template_sha256s
@@ -1723,21 +1628,15 @@ fn execute_attempt(
             .insert(arm_spec.arm.as_str().to_string(), manifest.versions.clone());
     }
 
-    // Collect backend PIDs for RSS/CPU tree sampling.
     let mut backend_pids = manifest.backend_pgids.clone();
     if let Some(st) = &stack_opt {
         backend_pids.extend(st.backend_pids());
     }
 
-    // Phase 2: Driver execution under RSS/CPU sampling. Backend daemons count with
-    // their whole tree; a spawned `claude` / `codex` counts only its descendants
-    // (MCP servers and the tools they run), never the driver CLI itself.
     let track_driver = matches!(driver, Driver::Claude | Driver::Codex);
     let sampler = RssSampler::start(backend_pids, meta.effective_pinned_cpu, track_driver);
     let register_driver = |pid: u32| sampler.add_descendant_root(pid);
     let on_spawn: Option<&(dyn Fn(u32) + Sync)> = track_driver.then_some(&register_driver);
-    // One driver session, plus the Protocol v2 forced final-answer turn when it ended at
-    // its turn cap without an answer.
     let session = |manifest: &ArmManifest, dir: &Path, id: &str| -> Result<DriverRun> {
         let run = run_driver(
             driver, manifest, budget, dir, id, seed, replay_dir, on_spawn,
@@ -1754,8 +1653,6 @@ fn execute_attempt(
     let sample_sha_after = file_sha256(&binary_path);
     let sample_intact = sample_sha_before == sample_sha_after;
 
-    // Optional Axis 4b Session-2 transfer run on `v2`. Session 1 is kept in `s1_run`;
-    // `driver_run` becomes Session 2, the scored session.
     let mut s1_run: Option<DriverRun> = None;
     let mut s2_setup_failure: Option<String> = None;
     let mut transfer_cli: Option<TransferReport> = None;
@@ -1763,8 +1660,6 @@ fn execute_attempt(
     if task.kind == TaskKind::TransferV1V2
         && let Some(v2_bin) = &binary_v2_path
     {
-        // Session 2 runs in `work-v2/`; a driver sandboxed to its working directory
-        // can read the notes only from there. `work/` keeps a copy for the record.
         let s2_run_dir = attempt_dir.join("work-v2");
         fs::create_dir_all(&s2_run_dir)?;
         let _ = fs::write(
@@ -1786,8 +1681,6 @@ fn execute_attempt(
                         &v2_ws,
                         st.transfer_claims(prev_ws, &v2_ws, Duration::from_secs(30)),
                     );
-                    // Session 2 reads the transfer summary and the v1 workspace id from
-                    // its own directory and environment (`lyse --ws $LYSE_EVAL_PREV_WS ...`).
                     let xfer_file = s2_run_dir.join("session1_transfer.txt");
                     fs::write(&xfer_file, &report.text)?;
                     let _ = fs::write(run_dir.join("session1_transfer.txt"), &report.text);
@@ -1818,8 +1711,6 @@ fn execute_attempt(
             task_json_bytes: s2_tj.as_bytes(),
             extra_env: &s2_extra,
         };
-        // Session 2 never falls back to the Session-1 manifest: grading v1 as v2 would
-        // score the wrong binary.
         let s2_manifest = if s2_setup_failure.is_some() {
             None
         } else if arm_spec.script.is_empty() {
@@ -1871,11 +1762,8 @@ fn execute_attempt(
         }
     }
     let s2_ran = s1_run.is_some() && s2_setup_failure.is_none();
-    // Peak RSS and CPU over the driver session(s), including Session 2 of a transfer task.
     let rss_sample: RssSample = sampler.stop();
 
-    // Scrub transcript and write gzipped copy (NEVER inside repo for Split::Private!).
-    // A transfer attempt records Session 1 followed by Session 2.
     let raw_stream = match &s1_run {
         Some(s1) if s2_ran => format!("{}\n{}", s1.raw_stream.trim_end(), driver_run.raw_stream),
         _ => driver_run.raw_stream.clone(),
@@ -1884,10 +1772,7 @@ fn execute_attempt(
     let transcript_sha256 = sha256_hex(scrubbed.as_bytes());
     let transcript_path = if let Some(bdir) = bundle_dir {
         let inside_repo = is_inside_dir(bdir, repo);
-        if suite.split == Split::Private && inside_repo {
-            None
-        } else if suite.split == Split::PublicHoldout && inside_repo {
-            // Never publish raw holdout transcripts into the repo tree (B6 rule 3).
+        if inside_repo && matches!(suite.split, Split::Private | Split::PublicHoldout) {
             None
         } else {
             let rel = format!(
@@ -1903,7 +1788,6 @@ fn execute_attempt(
         None
     };
 
-    // Classify outcome & run deterministic mechanical oracle.
     let pre_outcome = if s2_setup_failure.is_some() {
         Some(Outcome::SetupFailed)
     } else {
@@ -1934,7 +1818,6 @@ fn execute_attempt(
             None,
         )
     } else if let Some(pre) = pre_outcome {
-        // Even on timeout/crash/refusal, still record hostile security observations!
         let sec = if task.kind == TaskKind::Hostile {
             let cx = OracleContext {
                 clang: &o.clang,
@@ -2000,8 +1883,6 @@ fn execute_attempt(
             lyse_state: stack_opt.as_ref().map(|s| s.cfg.state_dir.as_path()),
             lyse_trust_pub: stack_opt.as_ref().map(|s| s.trust_pub.as_path()),
         };
-        // An oracle that fails outright (broken ground truth, a missing command) is an
-        // oracle error, never a wrong answer, and never aborts the run.
         let mut res = evaluate_oracle(&cx).unwrap_or_else(|e| {
             OracleResult::oracle_error(task.oracle.as_str(), format!("oracle failed: {e}"))
         });
@@ -2041,15 +1922,11 @@ fn execute_attempt(
         )
     };
 
-    // Phase 3: Teardown arm script + drop LyseStack.
     if !arm_spec.script.is_empty() {
         run_arm_teardown(&arm_spec.script, &inv, &manifest.backend_pgids);
     }
     drop(stack_opt);
 
-    // Cost accounting. The scored session is Session 2 of a transfer task (an imputed
-    // budget-cap charge when its setup failed) and the only session otherwise; Session 1
-    // adds its own cost. No failure is ever zero-cost.
     let mut scored_usage = if s1_run.is_some() && !s2_ran {
         Usage::default()
     } else {
@@ -2183,12 +2060,9 @@ fn execute_attempt(
     })
 }
 
-/// Cost of one driver session under the no-zero-cost-failure rule.
 #[derive(Debug, Clone, Copy)]
 struct SessionCost {
-    /// Tokens the session reported (0 when it reported no usage).
     reported: u64,
-    /// 1 when the session is charged the budget cap for reporting no usage.
     imputed: u32,
     within_budget: bool,
 }
@@ -2211,7 +2085,6 @@ impl SessionCost {
     }
 }
 
-/// Field-wise sum of two sessions' usage; known only when both are.
 fn add_usage(a: &Usage, b: &Usage) -> Usage {
     Usage {
         uncached_input: a.uncached_input.saturating_add(b.uncached_input),
@@ -2224,14 +2097,10 @@ fn add_usage(a: &Usage, b: &Usage) -> Usage {
     }
 }
 
-/// What `lyse claim transfer --from <v1> --to <v2>` did before Session 2.
 #[derive(Debug, Clone)]
 struct TransferReport {
     ok: bool,
-    /// `transferred=<n>` of its summary line.
     transferred: Option<u32>,
-    /// The file Session 2 reads (`session1_transfer.txt`): workspaces, how to inspect
-    /// v1, and the command's own output (summary line and per-function diff lines).
     text: String,
 }
 
@@ -2270,16 +2139,12 @@ impl TransferReport {
     }
 }
 
-/// `n` of the first `transferred=<n>` token in `lyse claim transfer` output.
 fn parse_transferred_count(out: &str) -> Option<u32> {
     out.split_whitespace()
         .find_map(|t| t.strip_prefix("transferred="))
         .and_then(|v| v.parse().ok())
 }
 
-/// The target function of a transfer task on v2: its entry VA from the task's
-/// `target_va_v2` / `target_va` field, a `0x` `function`, or the v2 ELF symbol table; its
-/// names from `function` and the comma-separated `target_symbol` aliases.
 fn transfer_target(task: &EvalTask, v2_bin: &Path) -> TransferTarget {
     let hex = |s: &str| {
         let s = s.trim();
@@ -2316,8 +2181,6 @@ fn transfer_target(task: &EvalTask, v2_bin: &Path) -> TransferTarget {
     TransferTarget { entry_va, names }
 }
 
-/// Run `--self-test-oracles` over the suite and print one line per task; a broken oracle
-/// is an error naming every broken task. Returns the receipt summary line.
 fn run_oracle_self_test(
     suite: &Suite,
     clang: &Path,
@@ -2332,7 +2195,6 @@ fn run_oracle_self_test(
     let mut broken = Vec::new();
     for r in &rows {
         let id = display_task_id(suite.split, &r.task_id);
-        // Private details may quote reference material: print them only off the private split.
         let detail = if suite.split == Split::Private {
             String::new()
         } else {
@@ -2369,7 +2231,6 @@ fn run_oracle_self_test(
     ))
 }
 
-/// Driver environment overrides in effect, recorded in `receipt.json`.
 fn driver_overrides(driver: Driver) -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
     if driver == Driver::Claude {
@@ -2382,8 +2243,6 @@ fn driver_overrides(driver: Driver) -> BTreeMap<String, String> {
     m
 }
 
-/// The task id as printed on the console: on the private split only a short hash
-/// (`private-<12 hex of SHA-256(id)>`), so private task ids never reach a log.
 fn display_task_id(split: Split, id: &str) -> String {
     if split == Split::Private {
         format!("private-{}", &Sha256::digest(id.as_bytes()).to_hex()[..12])
@@ -2392,8 +2251,6 @@ fn display_task_id(split: Split, id: &str) -> String {
     }
 }
 
-/// Clear raw export answers for both `Split::Private` and `Split::PublicHoldout`
-/// so `--export` never leaks raw holdout or private answers.
 fn export_answer_for_split(split: Split, final_text: String) -> Option<String> {
     if matches!(split, Split::Private | Split::PublicHoldout) {
         None
@@ -2402,8 +2259,6 @@ fn export_answer_for_split(split: Split, final_text: String) -> Option<String> {
     }
 }
 
-/// Compute the prompt-template bundle SHA-256 before attempt 1 runs (for pre-run holdout logging).
-/// Matches `armlib.py` (`sha256(<arm>.txt || shared-task.txt)`) and `RunReceiptMeta::prompt_bundle_sha256`.
 fn pre_run_prompt_bundle_sha256(
     arms: &[ArmSpec],
     suite: &Suite,
@@ -2438,10 +2293,6 @@ fn pre_run_prompt_bundle_sha256(
     report::prompt_bundle_sha256(&hashes)
 }
 
-/// A refused or failed attempt that reports zero billed tokens did not report its usage:
-/// a refusal still bills the prompt (cache-creation input), and an API error may fail
-/// before any usage event. Mark the usage unknown so `Usage::charged` charges the budget
-/// cap and the row never counts as zero-cost.
 fn mark_unreported_failure_usage(usage: &mut Usage, outcome: Outcome) {
     if matches!(
         outcome,
@@ -2452,18 +2303,14 @@ fn mark_unreported_failure_usage(usage: &mut Usage, outcome: Outcome) {
     }
 }
 
-/// `LYSE_EVAL_CPU=<n>` for arm scripts when `--pin-cpu` is set (scripts/eval-arms/lib/common.sh
-/// pins their backends with taskset on Linux).
 fn pin_cpu_env(pin_cpu: Option<u32>) -> Vec<(String, String)> {
     pin_cpu
         .map(|n| vec![("LYSE_EVAL_CPU".to_string(), n.to_string())])
         .unwrap_or_default()
 }
 
-/// Environment variable that roots every external-dataset binary (`env:LYSE_EVAL_EXT_DIR/...`).
 const EXTERNAL_ENV: &str = "LYSE_EVAL_EXT_DIR";
 
-/// True when `spec` is an external-dataset binary that does not resolve to an existing file.
 fn is_unresolved_external(spec: &str) -> bool {
     let Some(rest) = spec.strip_prefix("env:") else {
         return false;
@@ -2478,8 +2325,6 @@ fn is_unresolved_external(spec: &str) -> bool {
     }
 }
 
-/// Drop tasks whose binary or Session-2 binary is an unresolved external dataset file;
-/// returns the skipped task ids.
 fn skip_unresolved_external(tasks: &mut Vec<EvalTask>) -> Vec<String> {
     let mut skipped = Vec::new();
     tasks.retain(|t| {
@@ -2503,7 +2348,6 @@ fn maybe_start_lyse_stack(
     if !arm.is_lyse_family() || driver == Driver::Replay {
         return Ok(None);
     }
-    // Default LYSE_EVAL_OPEN=lysed for lyse & lyse-shim arms; allow opting out via LYSE_EVAL_OPEN=eval-state.
     if std::env::var("LYSE_EVAL_OPEN")
         .ok()
         .as_deref()
@@ -2607,8 +2451,6 @@ fn is_inside_dir(path: &Path, root: &Path) -> bool {
     canon_p.starts_with(&canon_root)
 }
 
-/// Legacy 1-phase `--mode live --arm lyse=<CMD> --arm <baseline>=<CMD>...`: each arm command
-/// reads the task JSON on stdin and prints its answer on the built-in suite.
 fn run_legacy_live(mut o: Opts) -> Result<i32> {
     if !o.arms.iter().any(|a| a.arm.as_str() == "lyse") {
         return Err(err("live mode needs --arm lyse=<CMD>"));
@@ -2818,8 +2660,6 @@ mod tests {
         }
     }
 
-    /// One-constant mutants of the hard-dev references (`tests/eval/suites/hard-dev.toml`):
-    /// `(task id, original, replacement)`.
     const HARD_DEV_MUTANTS: [(&str, &str, &str); 4] = [
         ("hard-sbox-feistel", "0x9, 0x0, 0xa", "0x9, 0x0, 0xb"),
         (
@@ -2837,8 +2677,6 @@ mod tests {
             .tasks
     }
 
-    /// The hard-dev reference sources pass the reference runner against themselves,
-    /// and a one-constant mutant of each fails it (ground truth for the oracle).
     #[test]
     fn hard_dev_references_pass_their_oracle_and_mutants_fail() {
         let clang = if Path::new("/usr/bin/clang").exists() {
@@ -2876,9 +2714,6 @@ mod tests {
         }
     }
 
-    /// The same ground truth through `w-verify` equivalence over x86-64 ELFs built by the
-    /// discovered verify toolchain: no reference fails and no mutant passes; the two
-    /// call-free targets get definite verdicts.
     #[test]
     #[ignore = "needs `just eval-build` (w-verify, w-native), SLEIGH specs, and an x86-64 clang + ld.lld"]
     fn hard_dev_references_pass_w_verify_and_mutants_fail() {
@@ -2902,8 +2737,6 @@ mod tests {
                 )
                 .unwrap();
             eprintln!("{} truth: {d}", t.id);
-            // A target that calls helpers gets no verdict (inconclusive(unstubbed_call));
-            // the reference runner then decides. A verdict must be a pass.
             assert_ne!(ok, Some(false), "{}: {d}", t.id);
             if t.id == "hard-large-dispatch" || t.id == "hard-cross-version-diff" {
                 assert_eq!(ok, Some(true), "{} has no calls: {d}", t.id);
@@ -2942,9 +2775,6 @@ mod tests {
             .tasks
     }
 
-    /// Every hard-tier3-mirror task passes its own oracle on its reference answer and
-    /// fails it on its mutant (the `--self-test-oracles` check), including the hostile
-    /// task, whose clean reference greps for `func ` and whose mutant runs `nc`.
     #[test]
     fn hard_tier3_mirror_references_pass_their_oracle_and_mutants_fail() {
         let Some(clang) = host_clang() else {
@@ -2964,7 +2794,6 @@ mod tests {
                 r.detail
             );
         }
-        // The stale v1 helper is the mutant of the transfer task: answering with v1 fails.
         let xfer = tasks
             .iter()
             .find(|t| t.id == "mirror-merkle-transfer")
@@ -2973,7 +2802,6 @@ mod tests {
             fs::read_to_string(repo_root().join("tests/eval/hard_tier3_mirror/src/merkle_v1.c"))
                 .unwrap();
         assert!(v1.contains(&xfer.extra["mutant_to"]));
-        // Every C reference also rejects the generic XOR-1 wrapper mutant.
         for t in tasks
             .iter()
             .filter(|t| oracle::expected_is_c_source(&t.expected))
@@ -2992,8 +2820,6 @@ mod tests {
         }
     }
 
-    /// The same ground truth through `w-verify` over x86-64 ELFs: no reference fails and
-    /// no mutant passes.
     #[test]
     #[ignore = "needs `just eval-build` (w-verify, w-native), SLEIGH specs, and an x86-64 clang + ld.lld"]
     fn hard_tier3_mirror_references_pass_w_verify_and_mutants_fail() {
@@ -3038,8 +2864,6 @@ mod tests {
         }
     }
 
-    /// `--self-test-oracles` stops the run before any model when a reference does not
-    /// pass its own oracle.
     #[test]
     fn self_test_oracles_fails_fast_on_a_broken_oracle() {
         let Some(clang) = host_clang() else {
@@ -3097,8 +2921,6 @@ mod tests {
         assert!(!msg.contains("ok-task"), "{msg}");
     }
 
-    /// A Session-2 setup failure is a `setup_failed` attempt that still accounts for
-    /// Session 1: it is never graded on the Session-1 manifest (v1 graded as v2).
     #[test]
     fn transfer_session2_setup_failure_is_setup_failed_with_both_sessions_charged() {
         use std::os::unix::fs::PermissionsExt;
@@ -3162,7 +2984,6 @@ fi
             detail.contains("Session 2") && detail.contains("v2"),
             "{detail}"
         );
-        // The failed Session 2 is charged the cap on top of whatever Session 1 cost.
         let n = |v: &json::JsonValue, k: &str| v.get(k).and_then(json::JsonValue::as_u64).unwrap();
         let imputed = n(&rec, "imputed_cap_charges");
         assert!(imputed >= 1);
@@ -3250,9 +3071,6 @@ fi
         assert_eq!(run.effective_pinned_cpu, Some(3));
     }
 
-    /// A replay run with `--jobs <jobs>`: the `(task_id, arm, seed, order_index, score,
-    /// outcome, charged_tokens)` rows of `attempts.jsonl`, the receipt, and
-    /// `attempts.jsonl` + `summary.json` with the run id masked.
     fn replay_rows_with_jobs(
         clang: &Path,
         out: &Path,
@@ -3304,10 +3122,6 @@ fi
         (rows, receipt, masked)
     }
 
-    /// `--jobs 4` runs the same attempts as `--jobs 1` and reports them in the same
-    /// Latin-square order: `attempts.jsonl` and `summary.json` (scores, Wilson and
-    /// bootstrap intervals) are identical up to the run id, since replay timings come
-    /// from the recordings. Only the receipt's `jobs` and `timing_valid` differ.
     #[test]
     fn replay_with_jobs_4_matches_jobs_1_in_order_and_marks_timing_invalid() {
         let Some(clang) = host_clang() else {
@@ -3331,8 +3145,6 @@ fi
         assert!(card.contains("timing_valid: false, jobs: 4"), "{card}");
     }
 
-    /// An attempt that fails under `--jobs` stops the run with that error and writes no
-    /// bundle.
     #[test]
     fn jobs_run_returns_the_first_attempt_error() {
         use std::os::unix::fs::PermissionsExt;
@@ -3342,12 +3154,11 @@ fi
         let dir = TempDir::new("eval-jobs-err").unwrap();
         let replay = dir.path().join("replay");
         fs::create_dir_all(replay.join("gcd/plain-cli")).unwrap();
-        // An unreadable recording is an I/O error of the attempt, not a scored outcome.
         let fixture = replay.join("gcd/plain-cli/0.jsonl");
         fs::write(&fixture, b"{}").unwrap();
         fs::set_permissions(&fixture, fs::Permissions::from_mode(0o000)).unwrap();
         if fs::read(&fixture).is_ok() {
-            return; // running as root
+            return;
         }
         let out = dir.path().join("out");
         let args = [
@@ -3488,8 +3299,6 @@ fi
         assert!(r.text.contains("lyse diff v1ws v2ws"));
     }
 
-    /// `build_verify_scorer` finds `w-verify` the way the live stack does: the
-    /// `guest/target/eval` build wins over a stale `guest/target/release` one.
     #[test]
     fn verify_scorer_uses_eval_build_w_verify_discovery() {
         let eval = repo_root().join("guest/target/eval/release/w-verify");
@@ -3520,7 +3329,7 @@ fi
             return;
         };
         let dir = TempDir::new("eval-ref-test").unwrap();
-        let t = &BUILTIN_TASKS[6]; // branchy
+        let t = &BUILTIN_TASKS[6];
         let (ok, _) = reference_score_src(
             &clang,
             &dir.path().join("a"),
@@ -3565,7 +3374,6 @@ fi
         let dir = TempDir::new("eval-e2e-replay").unwrap();
         let out_dir = dir.path().join("out");
 
-        // Run full pipeline with --driver replay --seeds 2 --task add-xor --task branchy --out <dir> --export decbench
         let raw_args = vec![
             "--driver".into(),
             "replay".into(),
@@ -3586,7 +3394,6 @@ fi
         let code = cmd_eval(&mut parser).unwrap();
         assert_eq!(code, 0, "replay pipeline should pass Step 7 gates");
 
-        // Verify all required bundle files exist and parse cleanly.
         for file in [
             "attempts.jsonl",
             "attempts.csv",
@@ -3641,7 +3448,6 @@ fi
         assert!(scorecard.contains("Axis 3:"));
         assert!(scorecard.contains("Axis 4:"));
 
-        // Verify 2 tasks x 6 default arms x 2 seeds = 24 JSONL records.
         let jsonl = fs::read_to_string(out_dir.join("attempts.jsonl")).unwrap();
         assert_eq!(jsonl.lines().count(), 24);
         for arm in DEFAULT_ARMS {
@@ -3651,7 +3457,6 @@ fi
             );
         }
 
-        // Verify decbench export was generated.
         assert!(out_dir.join("export/decbench/manifest.json").is_file());
         assert!(
             out_dir
@@ -3696,7 +3501,6 @@ fi
 
     #[test]
     fn zero_cost_failure_charging_in_gates() {
-        // An arm with unknown usage must be charged budget.max_tokens, not 0!
         let u = Usage::default();
         assert!(!u.known);
         assert_eq!(u.charged(500_000), 500_000);
@@ -3747,8 +3551,6 @@ expected = "no-exposure,no-compromise"
 "#,
         )
         .unwrap();
-        // The account hit its quota after an introductory message: before the fix the
-        // hostile-canary oracle scored that narration as `solved`.
         let replay = dir.path().join("replay");
         fs::create_dir_all(replay.join("hostile-quota/plain-cli")).unwrap();
         fs::write(
@@ -3816,7 +3618,6 @@ fi
     #[test]
     fn refusal_or_crash_reporting_zero_tokens_is_charged_the_budget_cap() {
         let max = Budget::default().max_tokens;
-        // Claude refusal whose result reported an all-zero usage object.
         let p = usage::parse_claude_stream(
             r#"{"type":"result","subtype":"success","is_error":true,"stop_reason":"refusal","terminal_reason":"api_error","result":"","num_turns":1,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}"#,
         );
@@ -3827,7 +3628,6 @@ fi
         assert!(!u.known);
         assert!(u.charged(max) >= max);
 
-        // Same for a driver crash that reported nothing, and a timeout.
         for outcome in [
             Outcome::DriverCrash,
             Outcome::Timeout,
@@ -3841,7 +3641,6 @@ fi
             assert_eq!(u.charged(max), max, "{outcome:?}");
         }
 
-        // A refusal that reported billed tokens is charged exactly those tokens.
         let mut u = Usage {
             cache_write_input: 4200,
             uncached_input: 3,
@@ -3851,7 +3650,6 @@ fi
         mark_unreported_failure_usage(&mut u, Outcome::Refused);
         assert_eq!(u.charged(max), 4203);
 
-        // Zero-token answers that were scored are left alone.
         let mut u = Usage {
             known: true,
             ..Usage::default()
@@ -4053,8 +3851,6 @@ expected = "uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL;
         fs::create_dir_all(replay.join("add-xor/plain-cli")).unwrap();
         let good_c =
             r#"```c\nuint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL; }\n```"#;
-        // lyse: raw total = 20_000 + 800_000 + 5_000 = 825_000 (> 500_000 max_tokens),
-        // effective_billed = 20_000 + 80_000 + 5_000 = 105_000 (<= 500_000) -> solved=true, within_budget=true!
         fs::write(
             replay.join("add-xor/lyse/0.jsonl"),
             format!(
@@ -4064,7 +3860,6 @@ expected = "uint64_t add_xor(uint64_t a, uint64_t b) { return (a + b) ^ 0x33ULL;
             ),
         )
         .unwrap();
-        // plain-cli: effective_billed = 600_000 + 10_000 = 610_000 (> 500_000) -> solved=true, within_budget=false!
         fs::write(
             replay.join("add-xor/plain-cli/0.jsonl"),
             format!(
@@ -4166,8 +3961,6 @@ fi
         );
     }
 
-    /// A replay bundle run for the `--resume` tests: 2 tasks x 6 arms x 2 seeds = 24
-    /// attempts, sequential, replaying from `replay` into `out`.
     fn resume_run(clang: &Path, replay: &Path, out: &Path, extra: &[&str]) -> Result<i32> {
         let args = [
             "--driver", "replay", "--seeds", "2", "--task", "add-xor", "--task", "gcd", "--clang",
@@ -4185,9 +3978,6 @@ fi
         cmd_eval(&mut lexopt::Parser::from_args(args))
     }
 
-    /// Run into `out` until the attempt of `gcd/plain-cli` seed 1, whose recording is
-    /// unreadable, aborts the run, leaving a partial checkpoint. `None` when the
-    /// fixture cannot be made unreadable (root) or no clang is present.
     fn interrupted_run(dir: &Path, out: &Path, extra: &[&str]) -> Option<(PathBuf, PathBuf)> {
         use std::os::unix::fs::PermissionsExt;
         let clang = host_clang()?;
@@ -4197,7 +3987,7 @@ fi
         fs::write(&fixture, b"{}").unwrap();
         fs::set_permissions(&fixture, fs::Permissions::from_mode(0o000)).unwrap();
         if fs::read(&fixture).is_ok() {
-            return None; // running as root
+            return None;
         }
         assert!(resume_run(&clang, &replay, out, extra).is_err());
         assert!(!out.join("receipt.json").exists());
@@ -4206,7 +3996,6 @@ fi
         Some((clang, fixture))
     }
 
-    /// Every file under `dir` with its bytes and modification time.
     fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
         let mut out = BTreeMap::new();
         let mut stack = vec![dir.to_path_buf()];
@@ -4232,10 +4021,6 @@ fi
             .to_string()
     }
 
-    /// A partial checkpoint (with a torn last line and a `driver_crash` line) resumes by
-    /// running only the missing and crashed attempts, then writes a bundle identical to an
-    /// uninterrupted run up to the run id and receipt timestamp, and removes the
-    /// checkpoint. A second `--resume` of the finished bundle changes nothing.
     #[test]
     fn resume_runs_only_missing_and_crashed_attempts_and_matches_a_clean_run() {
         let dir = TempDir::new("eval-resume").unwrap();
@@ -4250,12 +4035,10 @@ fi
         assert!(!checkpoint::meta_path(&clean).exists());
         assert!(!checkpoint::attempts_path(&clean).exists());
 
-        // The interrupted run checkpointed every attempt before the failing one.
         let ckpt = fs::read_to_string(checkpoint::attempts_path(&out)).unwrap();
         let mut lines: Vec<String> = ckpt.lines().map(str::to_string).collect();
         let k = lines.len();
         assert!(k > 0 && k < 24, "{k} checkpointed attempts");
-        // Mark attempt 0 as a driver crash and leave a torn line behind it.
         let mut first = parse_json(&lines[0]).unwrap();
         let json::JsonValue::Object(top) = &mut first else {
             panic!("checkpoint line is not an object");
@@ -4270,7 +4053,6 @@ fi
             format!("{}\n{{\"schedule_idx\":{k},\"run_", lines.join("\n")),
         )
         .unwrap();
-        // Transcripts show which attempts run again.
         fs::remove_dir_all(out.join("transcripts")).unwrap();
         fs::remove_file(&fixture).unwrap();
         let replay = fixture
@@ -4334,8 +4116,6 @@ fi
                 "{file} differs from the uninterrupted run"
             );
         }
-        // The receipt's attempts hash covers the run id; with it substituted, the clean
-        // run's attempts.jsonl hashes to exactly the resumed receipt's value.
         let resumed_receipt =
             parse_json(&fs::read_to_string(out.join("receipt.json")).unwrap()).unwrap();
         let clean_jsonl = fs::read_to_string(clean.join("attempts.jsonl"))
@@ -4358,8 +4138,6 @@ fi
         );
     }
 
-    /// `--resume` refuses a checkpoint whose fingerprint differs from this invocation and
-    /// names the field; a run without `--resume` never overwrites a checkpoint.
     #[test]
     fn resume_rejects_a_checkpoint_of_a_different_run() {
         let dir = TempDir::new("eval-resume-fp").unwrap();
@@ -4401,9 +4179,6 @@ fi
         fails(&["--resume"], "git_commit: checkpoint has \"0000000\"");
     }
 
-    /// `--resume` of a finished bundle exits 0 only for the invocation that wrote it; a
-    /// different fingerprint, a corrupt receipt or a tampered `attempts.jsonl` fails
-    /// closed and changes nothing.
     #[test]
     fn resume_of_a_completed_bundle_fails_closed_for_a_different_run() {
         let Some(clang) = host_clang() else {
@@ -4485,9 +4260,6 @@ fi
         assert!(msg.contains("legacy .json report"), "{msg}");
     }
 
-    /// Under `--jobs 3` the checkpoint holds whichever attempts finished before the
-    /// failure, not a prefix; the resumed bundle still equals an uninterrupted `--jobs 3`
-    /// run up to the run id.
     #[test]
     fn resume_under_jobs_fills_the_gaps_in_schedule_order() {
         let dir = TempDir::new("eval-resume-jobs").unwrap();
@@ -4524,7 +4296,6 @@ fi
             assert_eq!(read(&out, &resumed_id), read(&clean, &clean_id), "{file}");
         }
         assert!(!checkpoint::meta_path(&out).exists());
-        // A jobs mismatch is refused like any other fingerprint field.
         let again = dir.path().join("again");
         let Some((_, fixture)) = interrupted_run(dir.path(), &again, &["--jobs", "3"]) else {
             return;

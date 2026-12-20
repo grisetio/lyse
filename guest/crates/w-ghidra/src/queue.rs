@@ -1,16 +1,7 @@
-//! Background work ordering for T3 (§8.2 routing rule 3).
-//!
-//! `lysed` sends `DecompileT3` requests for application functions already
-//! ordered by call-graph centrality, and may pipeline the whole list. The
-//! adapter keeps that order exactly: one response per request, in request
-//! order. Repeated requests for the same function are served from a small
-//! bounded cache so a re-queued hot function costs no second decompile.
-
 use std::collections::{HashMap, VecDeque};
 
 use lyse_proto::wire::WorkerResponse;
 
-/// FIFO of pending work. `T` is a decoded request or a decode failure.
 #[derive(Debug)]
 pub struct WorkQueue<T> {
     items: VecDeque<T>,
@@ -29,12 +20,10 @@ impl<T> WorkQueue<T> {
         Self::default()
     }
 
-    /// Append in arrival order, which is `lysed`'s priority order.
     pub fn push(&mut self, item: T) {
         self.items.push_back(item);
     }
 
-    /// Append a batch that is already ordered by priority.
     pub fn extend_prioritized<I: IntoIterator<Item = T>>(&mut self, batch: I) {
         self.items.extend(batch);
     }
@@ -52,8 +41,6 @@ impl<T> WorkQueue<T> {
     }
 }
 
-/// Order a function list by descending centrality score. Ties keep their
-/// input order, so equal-score functions stay in `lysed`'s order.
 pub fn order_by_centrality(mut fns: Vec<(u64, u32)>) -> Vec<u64> {
     fns.sort_by_key(|f| std::cmp::Reverse(f.1));
     let mut seen = std::collections::HashSet::new();
@@ -62,8 +49,6 @@ pub fn order_by_centrality(mut fns: Vec<(u64, u32)>) -> Vec<u64> {
         .collect()
 }
 
-/// Bounded FIFO-evicting cache of finished results keyed by
-/// `(slice_sha256, entry_va)`.
 #[derive(Debug)]
 pub struct ResultCache {
     cap: usize,

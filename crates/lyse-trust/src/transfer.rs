@@ -1,30 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Wave 2 `fn_content_hash` claim transfer (`ARCHITECTURE.md` §4.3, §9.4).
-//!
-//! Enforces all three fixed transfer constraints unconditionally inside Zone 1A (`lyse-trustd`):
-//! 1. **Uniqueness on both sides:** applies ONLY when a valid, non-zero `LyseFnHashV1` hash
-//!    appears in exactly 1 function in the source slice AND exactly 1 function in the
-//!    destination slice. Duplicate, missing, or invalid hashes are refused/skipped and never
-//!    transferred.
-//! 2. **Zero attestation copying:** `attestation` and `"check"` rows are never duplicated;
-//!    transferred claims carry no attestation (`attested_fn_hash = None`).
-//! 3. **Tier cap at `Evidenced` (§4.3 + §4.4):** a transferred claim never exceeds
-//!    `ClaimTier::Evidenced` (`ClaimKind::Note` is capped at `Guess` per §4.4;
-//!    `ClaimKind::Const` is skipped because `fn_content_hash` v1 normalizes relocated
-//!    bytes per INV-ID-2(c)). `Verified` and `Human` claims are downgraded; `Guess`
-//!    stays `Guess`; `Evidenced` stays `Evidenced`; contradicted (`Refuted`) and
-//!    retracted claims are skipped.
-//!
-//! `ClaimKind::Impl` additionally requires equal *closure keys* (see [`crate::closure`]):
-//! `fn_content_hash` v1 zeroes call targets and relocated operands, so a byte-identical
-//! caller can sit on top of a changed callee or a changed constant table. An `impl` claim
-//! transfers only when the closure key of the source function equals the closure key of
-//! the destination function; a changed or unknown closure skips the `impl` claim while
-//! `Name`, `Sig`, `Type`, and `Note` still transfer on the `fn_content_hash` match. The
-//! closure inputs are the published `ws/<slice>/facts.db` of each slice and its
-//! content-addressed slice copy `samples/<slice_sha256>`.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -39,12 +14,9 @@ use crate::engine::TrustConfig;
 use crate::event::encode_claim_value;
 use crate::store::{PlannedTransferClaim, StoredClaim, TrustStore};
 
-/// Where `lyse-trustd` reads the closure evidence of a slice for `impl` transfer.
 #[derive(Debug, Clone, Copy)]
 pub struct ClosureEvidence<'a> {
-    /// `$LYSE_STATE`; the published facts live at `<state>/ws/<slice_sha256>/facts.db`.
     pub state_dir: &'a Path,
-    /// Content-addressed sample store; the slice copy is `<samples_dir>/<slice_sha256>`.
     pub samples_dir: &'a Path,
 }
 
@@ -81,28 +53,27 @@ impl<'a> ClosureEvidence<'a> {
     }
 }
 
-/// Which slice of a transfer a closure problem was found in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransferSide {
     Source,
     Destination,
 }
 
-/// Outcome of the closure check for one matched pair whose `impl` claim was considered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImplClosureStatus {
-    /// Both closure keys are known and equal: the `impl` claim may transfer.
-    Unchanged { key: Sha256 },
-    /// Both closure keys are known and differ (`changed_closure`): `impl` is skipped.
-    Changed { src_key: Sha256, dst_key: Sha256 },
-    /// A closure key could not be computed: `impl` is skipped.
+    Unchanged {
+        key: Sha256,
+    },
+    Changed {
+        src_key: Sha256,
+        dst_key: Sha256,
+    },
     Unknown {
         side: TransferSide,
         reason: ClosureUnknown,
     },
 }
 
-/// Closure decision for one matched `(src, dst)` pair with a transferable `impl` claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImplClosureDecision {
     pub src_entry_va: u64,
@@ -111,25 +82,15 @@ pub struct ImplClosureDecision {
     pub status: ImplClosureStatus,
 }
 
-/// Full result of [`execute_transfer`].
-///
-/// `response` is the closed wire summary. The `impl` closure fields are not on the wire
-/// yet: carrying them needs new `TransferClaimsResponse` fields in `lyse-proto`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferOutcome {
     pub response: TransferClaimsResponse,
-    /// `true` iff at least one claim was committed to `claims.db`.
     pub mutated: bool,
-    /// Matched pairs whose `impl` claim was skipped because the closure keys differ.
     pub skipped_impl_changed_closure: u32,
-    /// Matched pairs whose `impl` claim was skipped because a closure key is unknown.
     pub skipped_impl_unknown_closure: u32,
-    /// One entry per matched pair whose winning `impl` claim reached the closure check,
-    /// in source `entry_va` order.
     pub impl_closure: Vec<ImplClosureDecision>,
 }
 
-/// Lazily loaded closure facts for both slices of one transfer.
 struct ImplClosureGate<'a> {
     evidence: ClosureEvidence<'a>,
     req: &'a TransferClaimsRequest,
@@ -191,20 +152,14 @@ impl<'a> ImplClosureGate<'a> {
     }
 }
 
-/// Typed reason why a source function entry was not eligible for transfer (§4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransferSkipReason {
-    /// Hash algorithm is not `LyseFnHashV1` or digest is all-zero.
     InvalidHash,
-    /// `fn_content_hash` appears more than once in the source slice.
     AmbiguousInSource,
-    /// `fn_content_hash` appears more than once in the destination slice.
     AmbiguousInDestination,
-    /// `fn_content_hash` does not appear in the destination slice.
     UnmatchedInDestination,
 }
 
-/// One uniquely matched `(src_fn_id -> dst_fn_id)` pair carrying its validated `LyseFnHashV1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UniqueFnMatch {
     pub src_fn_id: FnId,
@@ -212,7 +167,6 @@ pub struct UniqueFnMatch {
     pub fn_content_hash: FnContentHash,
 }
 
-/// Result of computing the uniqueness-enforced function map between source and destination slices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferMatchPlan {
     pub matches: Vec<UniqueFnMatch>,
@@ -222,7 +176,6 @@ pub struct TransferMatchPlan {
     pub skipped_reasons: Vec<(u64, TransferSkipReason)>,
 }
 
-/// Return `true` iff `h` is a valid non-zero `LyseFnHashV1` transfer key (§4.3).
 pub const fn is_valid_transfer_hash(h: &FnContentHash) -> bool {
     matches!(h.alg, FnHashAlg::LyseFnHashV1) && !is_zero_sha256(&h.hash)
 }
@@ -238,15 +191,6 @@ const fn is_zero_sha256(h: &Sha256) -> bool {
     true
 }
 
-/// §4.3 constraint 3 + §4.4 tier-by-kind table: cap any transferred claim's tier.
-///
-/// - `ClaimKind::Note` is only allowed at `Guess` or `Human` (§4.4), so a
-///   transferred note is always capped at `Guess`.
-/// - Other transferable kinds (`Name`, `Sig`, `Type`, `Impl`) are capped at `Evidenced`:
-///   - `Verified` -> `Evidenced`
-///   - `Human` -> `Evidenced`
-///   - `Evidenced` -> `Evidenced`
-///   - `Guess` -> `Guess`
 pub const fn cap_transferred_tier(kind: ClaimKind, tier: ClaimTier) -> ClaimTier {
     if matches!(kind, ClaimKind::Note) {
         return ClaimTier::Guess;
@@ -257,12 +201,10 @@ pub const fn cap_transferred_tier(kind: ClaimKind, tier: ClaimTier) -> ClaimTier
     }
 }
 
-/// Compute the deterministic set of uniquely matched `(src, dst)` function pairs (§4.3 constraint 1).
 pub fn match_unique_functions(
     src_fns: &[TransferFnEntry],
     dst_fns: &[TransferFnEntry],
 ) -> Result<TransferMatchPlan, TypedError> {
-    // Reject duplicate `entry_va` within either slice table.
     let mut src_vas = HashSet::with_capacity(src_fns.len());
     for entry in src_fns {
         if !src_vas.insert(entry.fn_id.entry_va) {
@@ -276,7 +218,6 @@ pub fn match_unique_functions(
         }
     }
 
-    // Count occurrences of valid non-zero `LyseFnHashV1` digests in source and destination.
     let mut src_counts: HashMap<Sha256, usize> = HashMap::with_capacity(src_fns.len());
     for entry in src_fns {
         if is_valid_transfer_hash(&entry.fn_content_hash) {
@@ -293,7 +234,6 @@ pub fn match_unique_functions(
             if *count == 1 {
                 dst_by_hash.insert(entry.fn_content_hash.hash, entry.fn_id);
             } else {
-                // Ambiguous in destination: remove so it can never be matched.
                 dst_by_hash.remove(&entry.fn_content_hash.hash);
             }
         }
@@ -345,7 +285,6 @@ pub fn match_unique_functions(
         }
     }
 
-    // Deterministic ordering by source entry_va.
     matches.sort_by_key(|m| m.src_fn_id.entry_va);
 
     Ok(TransferMatchPlan {
@@ -357,11 +296,6 @@ pub fn match_unique_functions(
     })
 }
 
-/// Execute (or dry-run) a `fn_content_hash` claim transfer against `store` (§4.3).
-///
-/// `impl` claims additionally pass the closure check against `evidence`. When
-/// `outcome.mutated` is `true`, at least one claim was committed to `claims.db`, so the
-/// caller should publish a fresh snapshot.
 pub fn execute_transfer(
     store: &mut TrustStore,
     req: &TransferClaimsRequest,
@@ -386,7 +320,6 @@ pub fn execute_transfer(
         .list_claims_for_slice(&req.dst_slice_sha256)
         .map_err(|e| e.to_typed_error())?;
 
-    // Index source claims by `(entry_va, kind)`.
     let mut src_by_subject: BTreeMap<(u64, ClaimKind), Vec<&StoredClaim>> = BTreeMap::new();
     for c in &src_claims {
         src_by_subject
@@ -395,7 +328,6 @@ pub fn execute_transfer(
             .push(c);
     }
 
-    // Index active destination canonical claim values by `(entry_va, kind)` to avoid duplicates.
     let mut dst_existing: HashMap<(u64, ClaimKind), HashSet<Vec<u8>>> = HashMap::new();
     for c in &dst_claims {
         if !c.retracted {
@@ -417,10 +349,6 @@ pub fn execute_transfer(
     let mut skipped_impl_unknown_closure = 0u32;
 
     for m in &plan.matches {
-        // `ClaimKind::Const` is intentionally excluded: `const` asserts exact bytes,
-        // whereas `fn_content_hash` v1 normalizes PC-relative displacements, branch/call
-        // targets, and relocated fields (INV-ID-2(c)), so raw destination bytes can differ
-        // even for a unique hash match. Re-run `check --mode bytes` on the destination.
         for kind in [
             ClaimKind::Name,
             ClaimKind::Sig,
@@ -438,7 +366,6 @@ pub fn execute_transfer(
                     continue;
                 }
                 if c.contradicted {
-                    // Refuted / contradicted claims are NEVER transferred as positive evidence.
                     skipped_refuted = skipped_refuted.saturating_add(1);
                     continue;
                 }
@@ -449,9 +376,6 @@ pub fn execute_transfer(
                 continue;
             }
 
-            // Pick the winning active positive revision for this `(src_va, kind)` subject
-            // (e.g., `Human` beats its unconfirmed `Guess` proposal row, `Verified` beats
-            // superseded `Guess`, latest `rev` beats older revisions).
             let candidates: Vec<ClaimCandidate> = positive
                 .iter()
                 .map(|c| ClaimCandidate {
@@ -474,8 +398,6 @@ pub fn execute_transfer(
                 continue;
             }
 
-            // `impl` describes the whole computation: require an unchanged closure
-            // (callees, imports, referenced data), not only an equal own body.
             if kind == ClaimKind::Impl {
                 let decision = gate.decide(m);
                 impl_closure.push(decision);

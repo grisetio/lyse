@@ -1,28 +1,13 @@
-//! Closed probe plans.
-//!
-//! lyse decides where to probe from facts it already holds: a uprobe names
-//! the function by its lyse `entry_va` and its file offset in the sample, both
-//! numbers from T0/T1. A plan never carries a symbol name, so no
-//! target-derived text reaches the attach path. Kernel probes come from the
-//! closed [`KernelProbe`] enum, which maps to kernel function names per
-//! architecture inside this crate.
-
 use crate::layout::{
     CAPTURE_NONE, CAPTURE_USER_BYTES, CAPTURE_USER_CSTR, PAYLOAD_CAP, pack_capture,
 };
 
-/// Most probes in one plan (uprobes plus kernel probes).
 pub const MAX_PROBES: usize = 64;
-/// Most events one trace may emit.
 pub const MAX_EVENTS_CAP: u32 = 1_000_000;
-/// Longest trace, in seconds.
 pub const MAX_SECS_CAP: u32 = 600;
-/// Uprobe ids are below this; kernel probe ids live above it.
 pub const UPROBE_ID_LIMIT: u32 = 0x1_0000;
-/// `RawEvent::probe_id` of a kernel probe is `KPROBE_ID_BASE + KernelProbe as u32`.
 pub const KPROBE_ID_BASE: u32 = 0x1_0000;
 
-/// Kernel architecture, for the per-arch symbol table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelArch {
     X86_64,
@@ -30,7 +15,6 @@ pub enum KernelArch {
 }
 
 impl KernelArch {
-    /// The architecture this binary was built for, if supported.
     pub const fn host() -> Option<Self> {
         if cfg!(target_arch = "x86_64") {
             Some(Self::X86_64)
@@ -42,27 +26,17 @@ impl KernelArch {
     }
 }
 
-/// Closed set of kernel functions lyse may probe.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KernelProbe {
-    /// `do_sys_openat2(dfd, filename, how)`: captures the user path.
     OpenAt = 1,
-    /// `vfs_read(file, buf, count, pos)`.
     VfsRead = 2,
-    /// `vfs_write(file, buf, count, pos)`: captures the user buffer.
     VfsWrite = 3,
-    /// `execve` syscall wrapper.
     Execve = 4,
-    /// `kernel_clone(args)`.
     Clone = 5,
-    /// `do_exit(code)`.
     Exit = 6,
-    /// `do_mmap(...)`.
     Mmap = 7,
-    /// `do_mprotect_pkey(start, len, prot, pkey)`.
     Mprotect = 8,
-    /// `ptrace` syscall wrapper.
     Ptrace = 9,
 }
 
@@ -98,7 +72,6 @@ impl KernelProbe {
         })
     }
 
-    /// `RawEvent::probe_id` the kernel program for this probe writes.
     pub const fn probe_id(self) -> u32 {
         KPROBE_ID_BASE + self as u32
     }
@@ -110,7 +83,6 @@ impl KernelProbe {
         Self::from_u8((id - KPROBE_ID_BASE) as u8)
     }
 
-    /// Kernel function to attach to on `arch`.
     pub const fn symbol(self, arch: KernelArch) -> &'static str {
         match (self, arch) {
             (Self::OpenAt, _) => "do_sys_openat2",
@@ -127,7 +99,6 @@ impl KernelProbe {
         }
     }
 
-    /// Name of the entry program in the `kern` object.
     pub const fn entry_program(self) -> &'static str {
         match self {
             Self::OpenAt => "lyse_kp_1",
@@ -142,7 +113,6 @@ impl KernelProbe {
         }
     }
 
-    /// Name of the return program in the `kern` object.
     pub const fn return_program(self) -> &'static str {
         match self {
             Self::OpenAt => "lyse_krp_1",
@@ -157,8 +127,6 @@ impl KernelProbe {
         }
     }
 
-    /// The fixed capture rule for this probe. Kernel probes never take a
-    /// capture rule from the plan.
     pub const fn capture(self) -> Capture {
         match self {
             Self::OpenAt => Capture::UserCStr {
@@ -174,25 +142,14 @@ impl KernelProbe {
     }
 }
 
-/// What a probe copies out of the traced process. Every copy is capped at
-/// [`PAYLOAD_CAP`] and becomes a content-addressed handle in user space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Capture {
     None,
-    /// `len` bytes at the user pointer in register argument `arg`.
-    UserBytes {
-        arg: u8,
-        len: u16,
-    },
-    /// A NUL-terminated user string at register argument `arg`.
-    UserCStr {
-        arg: u8,
-        max_len: u16,
-    },
+    UserBytes { arg: u8, len: u16 },
+    UserCStr { arg: u8, max_len: u16 },
 }
 
 impl Capture {
-    /// Packed `PROBES` map value (see [`crate::layout::pack_capture`]).
     pub const fn packed(self) -> u64 {
         match self {
             Self::None => pack_capture(CAPTURE_NONE, 0, 0),
@@ -217,16 +174,11 @@ impl Capture {
     }
 }
 
-/// A uprobe on the sample, addressed only by numbers lyse already holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UprobeSpec {
-    /// Attach cookie written into every event. `1..UPROBE_ID_LIMIT`.
     pub id: u32,
-    /// The function's entry in lyse's address space (reported back).
     pub entry_va: u64,
-    /// Offset of that instruction in the sample file (used to attach).
     pub file_offset: u64,
-    /// Also fire on return.
     pub on_return: bool,
     pub capture: Capture,
 }
@@ -237,21 +189,16 @@ pub struct KprobeSpec {
     pub on_return: bool,
 }
 
-/// One scripted trace (NG-5: it runs to completion, no stepping).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TracePlan {
-    /// Process to trace. 0 traces any process that hits a uprobe in the
-    /// sample, and is rejected when kernel probes or syscalls are on.
     pub target_tgid: u32,
     pub uprobes: Vec<UprobeSpec>,
     pub kprobes: Vec<KprobeSpec>,
-    /// Trace `raw_syscalls:sys_enter` and `sys_exit` for `target_tgid`.
     pub syscalls: bool,
     pub max_events: u32,
     pub max_secs: u32,
 }
 
-/// Why a plan was rejected. Closed and text-free.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanError {
     Empty,
@@ -319,13 +266,6 @@ impl TracePlan {
 
 #[cfg(all(feature = "aya-ebpf", target_os = "linux"))]
 pub mod live {
-    //! Live collector over `aya` 0.16.0 (Linux only).
-    //!
-    //! Loads the `kern/` object from a path, writes the target TGID and the
-    //! capture rules into its maps, attaches uprobes by file offset (with the
-    //! probe id as the attach cookie), attaches kernel probes by the closed
-    //! per-arch symbol table, and drains the `EVENTS` ring buffer. Errors are
-    //! mapped to closed [`BackendError`] values; aya's error text is dropped.
 
     use std::num::NonZeroU32;
     use std::path::PathBuf;
@@ -339,12 +279,9 @@ pub mod live {
     use crate::layout::CONFIG_TARGET_TGID;
     use crate::{BackendError, PollStatus, TraceBackend};
 
-    /// Where to find the kernel object and the sample.
     #[derive(Debug, Clone)]
     pub struct AyaConfig {
-        /// `kern` build output (`bpfel-unknown-none/release/lyse-ebpf-kern`).
         pub object: PathBuf,
-        /// The sample the uprobes attach to.
         pub sample: PathBuf,
     }
 
@@ -510,8 +447,6 @@ pub mod live {
         }
 
         fn stop(&mut self) {
-            // Dropping the ring and the `Ebpf` detaches every managed link
-            // and unloads the programs.
             self.ring = None;
             self.ebpf = None;
             self.tgid = 0;

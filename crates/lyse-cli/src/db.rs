@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Read-only immutable SQLite snapshot access, INV-GEN-1 verification, authorizer,
-//! and progress handler (§3.3, §4.2, INV-DB-2).
-
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,11 +21,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row};
 use crate::env::LyseEnv;
 use crate::error::CliError;
 
-/// Default `lyse q` timeout in milliseconds (§3.3).
 pub const DEFAULT_QUERY_TIMEOUT_MS: u64 = 2000;
 
-/// Build a SQLite `file:<path>?immutable=1&mode=ro` URI safely percent-encoding
-/// URI-special characters (`%`, `?`, `#`).
 pub fn sqlite_immutable_ro_uri(path: &Path) -> Result<String, CliError> {
     let raw = path.to_str().ok_or_else(|| {
         CliError::internal("E_INTERNAL: non-UTF-8 path cannot be opened as SQLite URI")
@@ -47,7 +41,6 @@ pub fn sqlite_immutable_ro_uri(path: &Path) -> Result<String, CliError> {
     Ok(uri)
 }
 
-/// Open an existing SQLite snapshot with `immutable=1&mode=ro` and `NO_MUTEX` (INV-DB-2).
 pub fn open_immutable_ro(path: &Path) -> Result<Connection, CliError> {
     if !path.is_file() {
         return Err(CliError::not_found(format!(
@@ -67,8 +60,6 @@ pub fn open_immutable_ro(path: &Path) -> Result<Connection, CliError> {
     })
 }
 
-/// Attach `claims.db` as schema `claims` using `immutable=1&mode=ro`.
-/// Returns `Ok(true)` if attached, `Ok(false)` if `claims.db` does not exist.
 pub fn attach_claims_ro(conn: &Connection, claims_db: &Path) -> Result<bool, CliError> {
     if !claims_db.is_file() {
         return Ok(false);
@@ -83,10 +74,6 @@ pub fn attach_claims_ro(conn: &Connection, claims_db: &Path) -> Result<bool, Cli
     Ok(true)
 }
 
-/// Install the strict `lyse q` authorizer and progress handler timeout (§3.3).
-///
-/// Denies `ATTACH`, `DETACH`, all write/DDL/transaction operations, extension loading,
-/// and every state-mutating `PRAGMA`. Aborts queries that run past `timeout`.
 pub fn install_query_guards(conn: &mut Connection, timeout: Duration) -> Result<(), CliError> {
     let _ = conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, 262_144);
     let _ = conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, 200);
@@ -98,9 +85,6 @@ pub fn install_query_guards(conn: &mut Connection, timeout: Duration) -> Result<
                 table_name,
                 column_name,
             } => {
-                // INV-CLM-1 / INV-RED-6: raw `impl` candidate source must NEVER be
-                // readable via `lyse q`; it is shown only via `lyse view claim@<id>`
-                // inside untrusted framing.
                 if table_name.eq_ignore_ascii_case("claim_impl")
                     || (table_name.eq_ignore_ascii_case("event")
                         && column_name.eq_ignore_ascii_case("payload"))
@@ -161,7 +145,6 @@ pub fn install_query_guards(conn: &mut Connection, timeout: Duration) -> Result<
     Ok(())
 }
 
-/// Resolve query timeout from `LYSE_QUERY_TIMEOUT_MS` (default 2000 ms).
 pub fn query_timeout_from_env() -> Duration {
     let ms = std::env::var("LYSE_QUERY_TIMEOUT_MS")
         .ok()
@@ -170,7 +153,6 @@ pub fn query_timeout_from_env() -> Duration {
     Duration::from_millis(ms)
 }
 
-/// Opened workspace snapshot with `MANIFEST` parsed and `INV-GEN-1` verified.
 pub struct WorkspaceSnapshot {
     pub slice_sha256: SliceSha256,
     pub ws_dir: PathBuf,
@@ -179,8 +161,6 @@ pub struct WorkspaceSnapshot {
 }
 
 impl WorkspaceSnapshot {
-    /// Open the resolved workspace, parse `MANIFEST`, open `facts.db` read-only immutable,
-    /// and enforce `INV-GEN-1` (`facts.meta.gen >= MANIFEST.gen`, else exit 9).
     pub fn open(env: &LyseEnv) -> Result<Self, CliError> {
         let (slice_sha256, ws_dir) = env.resolve_workspace()?;
         Self::open_dir(slice_sha256, ws_dir)
@@ -258,7 +238,6 @@ impl WorkspaceSnapshot {
                 .map_err(|e| CliError::internal(format!("E_INTERNAL: fn query failed: {e}")));
         }
 
-        // Fallback for `tests/perf/queries.sql` schema (`fn_hash_ver`, `fn_hash`).
         let fallback_sql = "SELECT entry_va, c_need_gen, asm_need_gen, fn_hash_ver, fn_hash FROM fn WHERE entry_va = ?1";
         let mut stmt = self.facts.prepare(fallback_sql).map_err(|e| {
             CliError::integrity(format!("E_INTEGRITY_FAILURE: fn schema error: {e}"))
@@ -343,8 +322,6 @@ impl WorkspaceSnapshot {
                 .map_err(|e| CliError::internal(format!("E_INTERNAL: str query: {e}")))
             }
             HandleKind::Sym => {
-                // Function and data symbols live in `sym`; import names in `imp`.
-                // Older snapshots have no `sym` table, so a prepare failure falls through.
                 if let Ok(mut stmt) = self
                     .facts
                     .prepare("SELECT file_off, byte_len FROM sym WHERE handle = ?1")
@@ -494,7 +471,6 @@ pub struct CheckRow {
     pub fail_input_hex: Option<String>,
     pub fail_observable: Option<String>,
     pub fail_pc: Option<u64>,
-    /// Closed inconclusive reason (`lyse-trust` schema only).
     pub reason: Option<String>,
     pub coverage_hit: Option<u32>,
     pub coverage_total: Option<u32>,
@@ -648,9 +624,6 @@ pub fn load_claim_by_id(
         .map_err(|e| CliError::internal(format!("E_INTERNAL: claim lookup: {e}")))
 }
 
-/// Read the raw candidate C source of an `impl` claim from `claim_impl` (INV-CLM-1 / INV-RED-6).
-///
-/// Returns `Ok(None)` if the table or row is absent (legacy synthetic DB fallback).
 pub fn load_claim_impl_source(
     claims_conn: &Connection,
     claim_id: &str,
@@ -664,10 +637,6 @@ pub fn load_claim_impl_source(
         .map_err(|e| CliError::internal(format!("E_INTERNAL: claim_impl lookup: {e}")))
 }
 
-/// Input domain of an `impl` claim, decoded from its canonical value blob
-/// (`claim_impl.value_blob`, else `claim.value_blob`).
-///
-/// Returns `None` when the claim has no blob, is not an `impl`, or the blob is malformed.
 pub fn load_claim_input_domain(
     claims_conn: &Connection,
     claim_id: &str,
@@ -694,8 +663,6 @@ pub fn load_claim_input_domain(
     None
 }
 
-/// The candidate C source of an `impl` claim: `claim_impl.source`, else decoded from
-/// the canonical value blob. `None` for other claim kinds or an unknown claim.
 pub fn load_impl_candidate_source(claims_conn: &Connection, claim_id: &str) -> Option<String> {
     if let Ok(Some(src)) = load_claim_impl_source(claims_conn, claim_id)
         && !src.is_empty()
@@ -724,7 +691,6 @@ pub fn load_impl_candidate_source(claims_conn: &Connection, claim_id: &str) -> O
     None
 }
 
-/// The source field of a canonical `impl` claim value blob (tag 5, u32 LE length, bytes).
 pub fn decode_impl_source(blob: &[u8]) -> Option<String> {
     let (&tag, rest) = blob.split_first()?;
     if tag != 5 || rest.len() < 4 {
@@ -738,8 +704,6 @@ pub fn decode_impl_source(blob: &[u8]) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Decode the input domain from a canonical `impl` claim value blob
-/// (`lyse-trust` `encode_claim_value`: tag 5, source, stub spec, input domain).
 pub fn decode_impl_input_domain(blob: &[u8]) -> Option<Vec<InputParamDomain>> {
     struct Rd<'a>(&'a [u8]);
     impl<'a> Rd<'a> {
@@ -848,7 +812,6 @@ fn map_full_check_row(row: &Row<'_>) -> rusqlite::Result<CheckRow> {
     })
 }
 
-/// [`map_full_check_row`] plus `reason`, `coverage_hit`, `coverage_total`, `checked_items` (columns 12..=15).
 fn map_check_row_with_outcome(row: &Row<'_>) -> rusqlite::Result<CheckRow> {
     let mut ck = map_full_check_row(row)?;
     ck.reason = row.get::<_, Option<String>>(12)?.filter(|s| !s.is_empty());
@@ -915,9 +878,6 @@ pub fn load_checks_for_claim(
     Ok(out)
 }
 
-/// Current `claims_seq` of a published `claims.db` snapshot.
-///
-/// Reads `meta.claims_seq`, falling back to the highest `"check".created_seq`, then 0.
 pub fn read_claims_seq(claims_conn: &Connection) -> u64 {
     let from_meta = claims_conn
         .query_row(
@@ -940,13 +900,6 @@ pub fn read_claims_seq(claims_conn: &Connection) -> u64 {
         .unwrap_or(0)
 }
 
-/// Attested `"check"` rows for one `lyse check` request, oldest first.
-///
-/// Only rows of the requested `mode` (`bytes` or `equiv`) that carry an attestation
-/// (`att_id IS NOT NULL`) and were committed after `after_seq` qualify. Write-time
-/// mechanical rows (`mode = 'mech'`, `att_id IS NULL`) and rows of the other mode never
-/// match. A snapshot whose schema has no `mode` column cannot prove the mode, so it
-/// yields no rows.
 pub fn load_attested_checks_for_request(
     claims_conn: &Connection,
     claim_id: &str,
@@ -1074,15 +1027,6 @@ pub fn load_job_from_snapshot(jobs_db: &Path, job_id: &JobId) -> Result<Option<J
     .map_err(|e| CliError::internal(format!("E_INTERNAL: job lookup: {e}")))
 }
 
-// ---------------------------------------------------------------------------
-// Agent-facing context queries (view trailers, status triage, idx search).
-//
-// Every helper introspects the live schema with `PRAGMA table_info` so older
-// synthetic snapshots (no `sym` table, no `fn.sym`, legacy column names) degrade
-// to fewer facts instead of failing.
-// ---------------------------------------------------------------------------
-
-/// Lowercase column names of `table`, or an empty list when the table is absent.
 pub fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
     let sql = format!("PRAGMA table_info(\"{table}\")");
     let Ok(mut stmt) = conn.prepare(&sql) else {
@@ -1096,7 +1040,6 @@ pub fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
         .collect()
 }
 
-/// Column sets of the `facts.db` tables the context queries read.
 pub struct FactsSchema {
     pub fn_cols: Vec<String>,
     pub call_cols: Vec<String>,
@@ -1111,7 +1054,6 @@ pub(crate) fn has(cols: &[String], name: &str) -> bool {
     cols.iter().any(|c| c == name)
 }
 
-/// First of `candidates` present in `cols`, qualified by `alias`, else `fallback`.
 pub(crate) fn pick(cols: &[String], alias: &str, candidates: &[&str], fallback: &str) -> String {
     candidates
         .iter()
@@ -1137,12 +1079,10 @@ impl FactsSchema {
         has(&self.call_cols, "caller_va") && has(&self.call_cols, "callee_va")
     }
 
-    /// `str.va` joins `xref.to_va`; needed for every string cross-reference.
     pub(crate) fn has_str_va(&self) -> bool {
         has(&self.str_cols, "va") && has(&self.xref_cols, "to_va")
     }
 
-    /// Expression for the function that owns an `xref` row aliased `x`.
     fn xref_fn_expr(&self) -> Option<String> {
         if has(&self.xref_cols, "fn_va") {
             Some("x.fn_va".to_string())
@@ -1173,7 +1113,6 @@ impl FactsSchema {
         )
     }
 
-    /// Expression matching an `imp` row aliased `i` to a callee VA expression.
     pub(crate) fn imp_match(&self, callee: &str) -> Option<String> {
         let mut conds = Vec::new();
         for col in ["slot_va", "stub_va"] {
@@ -1193,7 +1132,6 @@ pub(crate) fn sql_u64(v: Option<i64>) -> u64 {
     v.unwrap_or(0).max(0) as u64
 }
 
-/// `fn.flags` as the `u32` bitmask it is written as; out-of-range values read as 0.
 pub(crate) fn sql_flags(v: Option<i64>) -> u32 {
     v.and_then(|f| u32::try_from(f).ok()).unwrap_or(0)
 }
@@ -1216,76 +1154,51 @@ pub(crate) fn ctx_err(what: &str, e: rusqlite::Error) -> CliError {
     CliError::internal(format!("E_INTERNAL: {what} query failed: {e}"))
 }
 
-/// Maximum callers listed in a function context trailer.
 pub const CTX_MAX_CALLERS: usize = 12;
-/// Maximum callees listed in a function context trailer.
 pub const CTX_MAX_CALLEES: usize = 16;
-/// Maximum referenced strings listed in a function context trailer.
 pub const CTX_MAX_STRS: usize = 12;
 
-/// Facts about one function for the `lyse view 0xVA` context trailer.
-///
-/// Every text field holds host-derived text only: allowlisted safe tokens,
-/// `sub_<va>` names, or canonical handles (INV-RED-1..7).
 #[derive(Debug, Clone, Default)]
 pub struct FnContext {
     pub va: u64,
     pub size: u64,
     pub n_blocks: Option<u64>,
     pub lib: bool,
-    /// `fn.name` (a safe token for library functions, `sub_<va>` otherwise).
     pub name: Option<String>,
-    /// `fn.sym` symbol handle, when the format has one.
     pub sym: Option<String>,
     pub fn_hash_short: Option<String>,
     pub callers: Vec<u64>,
     pub callers_total: u64,
-    /// Callee VA plus its raw name candidates (`imp.safe_token`, `fn.name`, `imp.handle`).
     pub callees: Vec<(u64, Option<String>)>,
     pub callees_total: u64,
-    /// `str@...` handles referenced by the function.
     pub strs: Vec<String>,
     pub strs_total: u64,
-    /// `fn.flags` bitmask (`lyse_proto::FN_FLAG_*`), 0 when the column is absent.
     pub flags: u32,
-    /// Non-string data references into read-only segments, ascending by VA.
     pub data_refs: Vec<DataRef>,
 }
 
-/// Maximum read-only data references listed in a function context trailer.
 pub const CTX_MAX_DATA_REFS: usize = 12;
 
-/// One non-string data reference from a function into a read-only segment.
-///
-/// Holds only numbers and the closed `seg.perm` label, never target bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataRef {
     pub va: u64,
     pub perm: String,
-    /// Offset of `va` in the sample (slice) file.
     pub file_off: u64,
-    /// File-backed bytes left in the segment from `va` on.
     pub max_avail: u64,
-    /// When T0 also recorded a short `str` run at `va` (e.g., binary tables like the
-    /// AES S-box starting with 4 printable bytes `"c|w{"`), holds its `byte_len` so
-    /// callers can distinguish NUL-terminated strings from binary tables.
     pub str_byte_len: Option<u64>,
 }
 
 impl WorkspaceSnapshot {
-    /// Load the context trailer facts for function `va`, or `None` if `fn` has no row.
     pub fn load_fn_context(&self, va: u64) -> Result<Option<FnContext>, CliError> {
         let schema = FactsSchema::load(&self.facts);
         load_fn_context_with(&self.facts, &schema, va)
     }
 
-    /// Single-pass triage summary for `lyse status`.
     pub fn load_triage_summary(&self) -> Result<TriageSummary, CliError> {
         let schema = FactsSchema::load(&self.facts);
         load_triage_summary_with(&self.facts, &schema, Some(&self.manifest))
     }
 
-    /// Every string with its referencing functions, for `view idx/strings.tsv` search.
     pub fn load_strings_with_xrefs(
         &self,
         referenced_only: bool,
@@ -1294,7 +1207,6 @@ impl WorkspaceSnapshot {
         load_strings_with_xrefs_with(&self.facts, &schema, referenced_only)
     }
 
-    /// Function rows with graph degrees, for `view idx/functions.tsv` filtering.
     pub fn load_functions_for_view(
         &self,
         app_only: bool,
@@ -1304,8 +1216,6 @@ impl WorkspaceSnapshot {
         load_functions_for_view_with(&self.facts, &schema, app_only, sort)
     }
 
-    /// Every function with its name and `f.sym` backing range, application functions
-    /// first, for `lyse view --match` (no graph degrees, so it stays a single scan).
     pub fn load_fn_match_rows(&self) -> Result<Vec<FnMatchRow>, CliError> {
         let schema = FactsSchema::load(&self.facts);
         if !has(&schema.fn_cols, "entry_va") {
@@ -1342,7 +1252,6 @@ impl WorkspaceSnapshot {
         Ok(out)
     }
 
-    /// The first `limit` application function VAs by entry VA, and the total count.
     pub fn load_app_fn_vas(&self, limit: usize) -> Result<(Vec<u64>, u64), CliError> {
         let schema = FactsSchema::load(&self.facts);
         if !has(&schema.fn_cols, "entry_va") {
@@ -1374,8 +1283,6 @@ impl WorkspaceSnapshot {
         Ok((vas, total))
     }
 
-    /// Breadth-first call-graph slice: `seeds`, then the application functions they call
-    /// directly, up to `depth` levels and `cap` VAs in total, in BFS order.
     pub fn expand_app_callees(
         &self,
         seeds: &[u64],
@@ -1427,9 +1334,6 @@ impl WorkspaceSnapshot {
         Ok(out)
     }
 
-    /// Stub targets for the non-application callees of `va`: an allowlisted import safe
-    /// token when one names the callee, else `0x<va>`. Falls back to every callee when
-    /// all of them are application functions.
     pub fn load_stub_targets(&self, va: u64, limit: usize) -> Result<Vec<String>, CliError> {
         let schema = FactsSchema::load(&self.facts);
         if !schema.has_call_graph() {
@@ -1477,7 +1381,6 @@ impl WorkspaceSnapshot {
         let mut internal = Vec::new();
         for r in rows {
             let (callee, tok, app, name) = r.map_err(|e| ctx_err("stub targets", e))?;
-            // `--stub` accepts only allowlisted import tokens; anything else is a VA.
             let allowlisted = |t: &String| lyse_proto::token::lookup_safe_token(t).is_some();
             let target = tok
                 .filter(allowlisted)
@@ -1504,7 +1407,6 @@ impl WorkspaceSnapshot {
     }
 }
 
-/// One `fn` row for `lyse view --match`: names, handle, and `f.sym` backing range.
 #[derive(Debug, Clone)]
 pub struct FnMatchRow {
     pub va: u64,
@@ -1667,10 +1569,6 @@ fn load_fn_context_with(
     Ok(Some(ctx))
 }
 
-/// Non-string data `xref` targets of `va` inside read-only segments (`r--`, `rodata`,
-/// `const`, or `r-x` outside any function body such as Mach-O `__TEXT,__const`), via the
-/// `(fn_va, from_va)` index and a `LIMIT`, so it stays cheap on any binary size.
-/// Returns only VAs, offsets, optional short-string lengths, and the closed `seg.perm` label.
 fn load_data_refs(
     conn: &Connection,
     schema: &FactsSchema,
@@ -1754,12 +1652,10 @@ fn load_data_refs(
     Ok(out)
 }
 
-/// `true` iff `s` is an exact canonical `str@`/`sym@` handle (never raw target text).
 pub fn is_canonical_handle(s: &str) -> bool {
     s.parse::<Handle>().is_ok_and(|h| h.to_string() == s)
 }
 
-/// Pick a printable callee name: an allowlisted safe token, else a canonical handle.
 pub(crate) fn safe_callee_name(
     tok: Option<String>,
     fn_name: Option<String>,
@@ -1770,7 +1666,6 @@ pub(crate) fn safe_callee_name(
         .or_else(|| imp_handle.filter(|h| is_canonical_handle(h)))
 }
 
-/// One ranked application function in the `lyse status` triage block.
 #[derive(Debug, Clone)]
 pub struct TopFn {
     pub va: u64,
@@ -1780,29 +1675,21 @@ pub struct TopFn {
     pub out_deg: u64,
     pub strs: u64,
     pub sym_present: bool,
-    /// `fn.flags` bitmask (`lyse_proto::FN_FLAG_*`).
     pub flags: u32,
 }
 
-/// `lyse status` triage facts.
 #[derive(Debug, Clone, Default)]
 pub struct TriageSummary {
     pub format: Option<String>,
-    /// `(name, count)` in display order; tables missing from the snapshot are omitted.
     pub counts: Vec<(&'static str, u64)>,
     pub top_fns: Vec<TopFn>,
-    /// `true` when `top_fns` lists every application function (small binaries).
     pub all_app_fns: bool,
-    /// Allowlisted import safe tokens with their distinct caller counts.
     pub safe_imports: Vec<(String, u64)>,
     pub safe_imports_total: u64,
 }
 
-/// Functions listed in the triage block.
 pub const TRIAGE_TOP_FNS: usize = 8;
-/// At or below this many application functions, the triage block lists all of them.
 pub const TRIAGE_ALL_APP_FNS: usize = 24;
-/// Safe-token imports listed in the triage block.
 pub const TRIAGE_SAFE_IMPORTS: usize = 25;
 
 fn degree_ctes(schema: &FactsSchema) -> Option<&'static str> {
@@ -1812,8 +1699,6 @@ fn degree_ctes(schema: &FactsSchema) -> Option<&'static str> {
     )
 }
 
-/// Above this function count, `lyse status` reads table counts from `MANIFEST`
-/// and avoids full-table `call`/`xref` `GROUP BY` scans so G-READ stays <= 5 ms.
 const TRIAGE_FULL_SCAN_MAX_FNS: u64 = 2_000;
 
 fn load_triage_summary_with(
@@ -1870,7 +1755,6 @@ fn load_triage_summary_with(
             out.counts.push(("xrefs", n));
         }
     } else {
-        // Counts in one statement; absent tables are skipped.
         let mut parts: Vec<(&'static str, String)> = Vec::new();
         if !schema.seg_cols.is_empty() {
             parts.push(("segs", "(SELECT COUNT(*) FROM seg)".into()));
@@ -1940,7 +1824,6 @@ fn load_triage_summary_with(
         }
     }
 
-    // Small binaries list every application function; others list the top few.
     let app_fns = out
         .counts
         .iter()
@@ -1954,8 +1837,6 @@ fn load_triage_summary_with(
         TRIAGE_TOP_FNS
     };
 
-    // Top application functions: full call-graph degree ranking on small/medium
-    // binaries, or indexed sample + per-row degree lookups on very large binaries.
     if has(&schema.fn_cols, "entry_va") {
         if large_snapshot {
             let sql = format!(
@@ -2060,8 +1941,6 @@ fn load_triage_summary_with(
         }
     }
 
-    // Allowlisted imports ranked by distinct callers via indexed `idx_call_callee` lookups
-    // (avoiding an unindexed `slot_va = callee_va OR stub_va = callee_va` nested-loop join).
     if has(&schema.imp_cols, "safe_token") {
         let has_stub = has(&schema.imp_cols, "stub_va");
         let has_slot = has(&schema.imp_cols, "slot_va");
@@ -2107,7 +1986,6 @@ fn load_triage_summary_with(
     Ok(out)
 }
 
-/// One `str` row with the functions that reference it.
 #[derive(Debug, Clone)]
 pub struct StrXrefRow {
     pub handle: String,
@@ -2116,7 +1994,6 @@ pub struct StrXrefRow {
     pub byte_len: u64,
     pub enc: String,
     pub blob_rel: Option<String>,
-    /// Distinct referencing function entry VAs, ascending.
     pub fn_vas: Vec<u64>,
 }
 
@@ -2198,12 +2075,10 @@ fn load_strings_with_xrefs_with(
     Ok(out)
 }
 
-/// Sort order for `lyse view idx/functions.tsv --sort`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FnSort {
     Va,
     Size,
-    /// `in_deg + out_deg` descending, then size descending.
     Centrality,
 }
 
@@ -2218,7 +2093,6 @@ impl FnSort {
     }
 }
 
-/// One function row for filtered `lyse view idx/functions.tsv` output.
 #[derive(Debug, Clone)]
 pub struct FnViewRow {
     pub va: u64,
@@ -2236,8 +2110,6 @@ pub struct FnViewRow {
     pub flags: u32,
 }
 
-/// SQL resolving the backing bytes of `f.sym` the way `lookup_handle` does: the `sym`
-/// table first, then `imp`. Returns `(join, file_off expr, byte_len expr)`.
 fn sym_backing_exprs(schema: &FactsSchema) -> (Option<&'static str>, String, String) {
     let fn_sym = has(&schema.fn_cols, "sym");
     let has_sym_tbl = fn_sym
@@ -2357,7 +2229,6 @@ fn load_functions_for_view_with(
     Ok(out)
 }
 
-/// `(state, result_id, slice_sha256)` of a job in the published `pub/jobs.db` snapshot.
 pub fn load_job_outcome(
     jobs_db: &Path,
     job_id: &JobId,
@@ -2384,7 +2255,6 @@ pub fn load_job_outcome(
     .flatten()
 }
 
-/// Function rows `(entry_va, content_hash)` of application functions, for transfer diffs.
 pub fn load_app_fn_hashes(conn: &Connection) -> Vec<(u64, String)> {
     let cols = table_columns(conn, "fn");
     if !has(&cols, "entry_va") {
@@ -2409,17 +2279,6 @@ pub fn load_app_fn_hashes(conn: &Connection) -> Vec<(u64, String)> {
     rows.filter_map(Result::ok).collect()
 }
 
-// ---------------------------------------------------------------------------
-// V10 Wave 2 indexed semantics: `fn_imm`, `fn_algo`, `fn_profile`, `fn_bounds`.
-//
-// Older snapshots lack these tables or carry them empty. Callers probe presence once
-// ([`SemTables::load`], one `sqlite_master` read) and fall back to the byte scanners in
-// `cmds::semantics` / `cmds::query` when a table is absent or empty. Every `TEXT` cell is
-// re-validated through its closed enum's `from_label`, so only closed labels print
-// (INV-RED-6); rows with an unknown label or an out-of-range number are skipped.
-// ---------------------------------------------------------------------------
-
-/// Which V10 Wave 2 semantic tables exist in `facts.db`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SemTables {
     pub has_fn_imm: bool,
@@ -2429,7 +2288,6 @@ pub struct SemTables {
 }
 
 impl SemTables {
-    /// One `sqlite_master` lookup for all four tables.
     pub fn load(conn: &Connection) -> Self {
         let mut t = Self::default();
         let Ok(mut stmt) = conn.prepare(
@@ -2454,7 +2312,6 @@ impl SemTables {
     }
 }
 
-/// `true` when `table` has at least one row (one index or rowid probe).
 fn table_has_rows(conn: &Connection, table: &str) -> bool {
     conn.query_row(
         &format!("SELECT 1 FROM \"{table}\" LIMIT 1"),
@@ -2467,8 +2324,6 @@ fn table_has_rows(conn: &Connection, table: &str) -> bool {
     .is_some()
 }
 
-/// SQL condition that keeps `<alias>.fn_va` rows whose function is not a library
-/// function. Functions missing from `fn` count as application code.
 fn app_fn_cond(conn: &Connection, alias: &str) -> String {
     let cols = table_columns(conn, "fn");
     if !has(&cols, "entry_va") {
@@ -2478,7 +2333,6 @@ fn app_fn_cond(conn: &Connection, alias: &str) -> String {
     format!("NOT EXISTS (SELECT 1 FROM fn f WHERE f.entry_va = {alias}.fn_va AND {lib} <> 0)")
 }
 
-/// `'a', 'b', ...` SQL literal list of closed algorithm labels.
 fn algo_label_list(generic: bool) -> String {
     AlgoTag::ALL
         .iter()
@@ -2488,7 +2342,6 @@ fn algo_label_list(generic: bool) -> String {
         .join(", ")
 }
 
-/// Structural algorithm tags that name no specific crypto/hash algorithm.
 pub(crate) const fn is_generic_algo(tag: AlgoTag) -> bool {
     matches!(
         tag,
@@ -2496,7 +2349,6 @@ pub(crate) const fn is_generic_algo(tag: AlgoTag) -> bool {
     )
 }
 
-/// One validated `fn_algo` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DbFnAlgo {
     pub fn_va: u64,
@@ -2505,8 +2357,6 @@ pub struct DbFnAlgo {
     pub total: u16,
 }
 
-/// Add `a` to one function's tags. A repeated tag keeps the row with the largest
-/// `(hits, total)`.
 fn merge_fn_algo(tags: &mut Vec<DbFnAlgo>, a: DbFnAlgo) {
     match tags.iter_mut().find(|t| t.tag == a.tag) {
         Some(t) if (t.hits, t.total) < (a.hits, a.total) => *t = a,
@@ -2527,24 +2377,18 @@ fn map_fn_algo(fn_va: i64, tag: &str, hits: i64, total: i64) -> Option<DbFnAlgo>
     })
 }
 
-/// Ranked `fn_algo` summary for `lyse status`.
 #[derive(Debug, Clone, Default)]
 pub struct FnAlgoSummary {
-    /// At most `limit` application functions, best first, each with all of its tags
-    /// (specific tags first, then by hits).
     pub fns: Vec<(u64, Vec<DbFnAlgo>)>,
-    /// Application functions carrying each specific tag across the whole workspace.
     pub specific_fns: HashMap<AlgoTag, usize>,
 }
 
 impl FnAlgoSummary {
-    /// `true` when any application function carries a specific crypto/hash tag.
     pub fn has_specific(&self) -> bool {
         !self.specific_fns.is_empty()
     }
 }
 
-/// One validated `fn_profile` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DbFnProfile {
     pub fn_va: u64,
@@ -2556,14 +2400,12 @@ pub struct DbFnProfile {
     pub n_simd: u16,
 }
 
-/// One validated `fn_bounds` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DbFnBounds {
     pub fn_va: u64,
     pub frame_bytes: u32,
     pub buf_slot_off: i32,
     pub buf_slot_bytes: u32,
-    /// `0` = none, `1..=6` = 1-based positional argument.
     pub guard_arg: u8,
     pub guard_kind: BoundsGuardKind,
     pub guard_lo: u64,
@@ -2572,13 +2414,11 @@ pub struct DbFnBounds {
     pub verdict: BoundsVerdict,
 }
 
-/// One `fn_imm` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DbFnImm {
     pub fn_va: u64,
     pub insn_va: u64,
     pub val: u64,
-    /// Operand size in bytes (`1 | 2 | 4 | 8`).
     pub width: u8,
 }
 
@@ -2591,11 +2431,6 @@ fn map_fn_imm(r: &Row<'_>) -> rusqlite::Result<DbFnImm> {
     })
 }
 
-/// Site and count statements for one function (`?1`) and the `n` stored forms of one
-/// searched constant (`?2..`); the site statement takes its row limit last.
-///
-/// `insn_va + 0` keeps `idx_fn_imm_fn` from serving the sort: with it SQLite walks every
-/// `fn_imm` row of the function, while `idx_fn_imm_val` seeks exactly the matching rows.
 fn fn_imm_site_sql(n: usize) -> (String, String) {
     let cond = format!("fn_va = ?1 AND val IN ({})", placeholders(2, n));
     (
@@ -2608,25 +2443,18 @@ fn fn_imm_site_sql(n: usize) -> (String, String) {
     )
 }
 
-/// Sites of one searched constant in one function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbFnImmSites {
-    /// The first sites by instruction VA.
     pub sites: Vec<DbFnImm>,
-    /// Every matching `fn_imm` row of the function, listed or not.
     pub total: usize,
 }
 
-/// One function that holds every searched constant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbFnImmAllOf {
     pub fn_va: u64,
-    /// One entry per searched constant, in search order.
     pub per_val: Vec<DbFnImmSites>,
 }
 
-/// Stored `fn_imm.val` forms that match a searched constant `v`: `v` itself and its 64-
-/// and 32-bit two's-complement negations (`add r, -K` encodes `K` negated).
 pub(crate) fn imm_match_vals(v: u64) -> Vec<u64> {
     let mut out = vec![v, v.wrapping_neg()];
     if let Ok(w) = u32::try_from(v) {
@@ -2637,7 +2465,6 @@ pub(crate) fn imm_match_vals(v: u64) -> Vec<u64> {
     out
 }
 
-/// `?N, ?N+1, ...` placeholders for `n` values starting at `first`.
 fn placeholders(first: usize, n: usize) -> String {
     (first..first + n)
         .map(|i| format!("?{i}"))
@@ -2645,28 +2472,17 @@ fn placeholders(first: usize, n: usize) -> String {
         .join(", ")
 }
 
-/// Generic-tag rows read per tag when filling `algo:` with generic-only functions.
 const GENERIC_POOL_PER_TAG: usize = 64;
 
 impl WorkspaceSnapshot {
-    /// Presence of the V10 Wave 2 semantic tables (one `sqlite_master` read).
     pub fn sem_tables(&self) -> SemTables {
         SemTables::load(&self.facts)
     }
 
-    /// `true` when `fn_imm` exists and has rows, so constant lookups can use the index.
     pub fn fn_imm_indexed(&self) -> bool {
         self.sem_tables().has_fn_imm && table_has_rows(&self.facts, "fn_imm")
     }
 
-    /// Ranked `fn_algo` summary of application functions, or `None` when `fn_algo` is
-    /// absent or empty (older snapshots: callers fall back to the byte scanners).
-    ///
-    /// Functions with a specific crypto/hash tag rank strictly above functions with only
-    /// generic tags (`simd-vector`, `jump-table`, `bitmix-loop`); within each group more
-    /// matched signature features (`hits`) rank first, then lower VA. Specific rows are
-    /// read through `idx_fn_algo_tag`. Generic-only functions are read only when fewer
-    /// than `limit` functions carry a specific tag, from a bounded index pool (see below).
     pub fn load_fn_algo_summary(&self, limit: usize) -> Option<FnAlgoSummary> {
         if !self.sem_tables().has_fn_algo || !table_has_rows(&self.facts, "fn_algo") {
             return None;
@@ -2674,7 +2490,6 @@ impl WorkspaceSnapshot {
         let app = app_fn_cond(&self.facts, "a");
         let mut summary = FnAlgoSummary::default();
 
-        // Specific tags: every row (rare), for ranking and per-tag workspace counts.
         let mut specific: BTreeMap<u64, Vec<DbFnAlgo>> = BTreeMap::new();
         let sql = format!(
             "SELECT a.fn_va, a.tag, a.hits, a.total FROM fn_algo a \
@@ -2707,11 +2522,6 @@ impl WorkspaceSnapshot {
         ranked.sort_by_key(|&(va, hits)| (std::cmp::Reverse(hits), va));
         let mut chosen: Vec<u64> = ranked.into_iter().take(limit).map(|(va, _)| va).collect();
 
-        // Generic-only functions fill the remaining slots. An exact hits ranking would
-        // aggregate every generic row (O(rows): ~25 ms for 60k rows on a 20k-function
-        // snapshot, far past G-READ), and producers emit generic tags as `1/1`, so hits
-        // barely separate them. Instead read the lowest-VA `GENERIC_POOL_PER_TAG` app
-        // rows of each generic tag straight from `idx_fn_algo_tag` and rank that pool.
         if chosen.len() < limit {
             let sql = format!(
                 "SELECT a.fn_va, a.hits FROM fn_algo a WHERE a.tag = ?1 AND {app} \
@@ -2739,7 +2549,6 @@ impl WorkspaceSnapshot {
             chosen.extend(pool.into_iter().take(room).map(|(va, _)| va));
         }
 
-        // Every tag of each listed function (`idx_fn_algo_fn`).
         let Ok(mut stmt) = self
             .facts
             .prepare("SELECT fn_va, tag, hits, total FROM fn_algo WHERE fn_va = ?1")
@@ -2775,8 +2584,6 @@ impl WorkspaceSnapshot {
         Some(summary)
     }
 
-    /// Validated `fn_algo` tags of one function, specific tags first, then by hits.
-    /// Empty when `fn_algo` is absent.
     pub fn load_fn_algo_tags(&self, fn_va: u64) -> Vec<DbFnAlgo> {
         let Ok(mut stmt) = self
             .facts
@@ -2808,14 +2615,6 @@ impl WorkspaceSnapshot {
         tags
     }
 
-    /// Top `limit` application functions whose `fn_profile` counters look like an
-    /// unrecognized hash/cipher round: a loop with `rot + mul + xor >= 6`, or a table
-    /// lookup with `xor >= 3`. Ranked by `rot*4 + mul*3 + tbl*3 + xor`, then VA. Empty
-    /// when `fn_profile` is absent.
-    ///
-    /// One pass over `fn_profile` with a bounded top-N sort. The library filter runs only
-    /// on the returned rows: a per-row `fn` lookup would touch most of the much larger
-    /// `fn` table on every cold `lyse` start, and producers write no library rows anyway.
     pub fn load_fn_algo_outliers(&self, limit: usize) -> Vec<DbFnProfile> {
         if limit == 0 || !self.sem_tables().has_fn_profile {
             return Vec::new();
@@ -2846,8 +2645,6 @@ impl WorkspaceSnapshot {
                     .is_some_and(|l| l != 0)
             })
         };
-        // Over-fetch so a few library rows cannot crowd out application rows; widen
-        // only if they did.
         let mut fetch = limit.saturating_mul(4);
         loop {
             let Ok(rows) = stmt.query_map([fetch as i64], |r| {
@@ -2885,7 +2682,6 @@ impl WorkspaceSnapshot {
         }
     }
 
-    /// `fn_profile` rows (a b-tree page count, not a row scan); `0` when absent.
     pub fn count_fn_profiles(&self) -> usize {
         self.facts
             .query_row("SELECT count(*) FROM fn_profile", [], |r| {
@@ -2895,8 +2691,6 @@ impl WorkspaceSnapshot {
             .unwrap_or(0)
     }
 
-    /// The validated `fn_bounds` row of `fn_va` (primary-key lookup), or `None` when the
-    /// table or the row is absent, or a cell is out of range or not a closed label.
     pub fn load_fn_bounds(&self, fn_va: u64) -> Option<DbFnBounds> {
         self.facts
             .query_row(
@@ -2937,9 +2731,6 @@ impl WorkspaceSnapshot {
             })
     }
 
-    /// Indexed `fn_imm` lookup of one constant (`idx_fn_imm_val`): up to `limit` rows
-    /// whose value is `v` or one of its 32/64-bit two's-complement negations
-    /// ([`imm_match_vals`]), ordered by function then instruction.
     pub fn query_fn_imms(&self, v: u64, limit: usize) -> Vec<DbFnImm> {
         let set: Vec<i64> = imm_match_vals(v).into_iter().map(|x| x as i64).collect();
         let sql = format!(
@@ -2958,14 +2749,6 @@ impl WorkspaceSnapshot {
             .unwrap_or_default()
     }
 
-    /// Functions whose `fn_imm` rows hold *every* value of `vals` (each value also
-    /// matches its negations, [`imm_match_vals`]): SQL `INTERSECT` on `idx_fn_imm_val`,
-    /// lowest VA first. Returns up to `limit` functions and whether more exist.
-    ///
-    /// Every function carries one [`DbFnImmSites`] per searched value, in `vals` order:
-    /// its first `sites_per_val` sites by instruction VA and the exact site count. Each
-    /// `(fn_va, value)` pair is read on its own through `idx_fn_imm_val`, so a value with
-    /// many sites never crowds out another value's sites.
     pub fn query_fn_imms_all_of(
         &self,
         vals: &[u64],
@@ -3004,7 +2787,6 @@ impl WorkspaceSnapshot {
         let more = fns.len() > limit;
         fns.truncate(limit);
 
-        // One site statement and one count statement per searched value.
         let mut per_val = Vec::with_capacity(sets.len());
         for set in &sets {
             let (sites, count) = fn_imm_site_sql(set.len());
@@ -3037,8 +2819,6 @@ impl WorkspaceSnapshot {
                     sites.len()
                 };
                 sites.truncate(sites_per_val);
-                // The INTERSECT guarantees a site; a failed read drops the function rather
-                // than printing a constant with no address.
                 if total == 0 {
                     continue 'fns;
                 }
@@ -3052,7 +2832,6 @@ impl WorkspaceSnapshot {
         (out, more)
     }
 
-    /// Distinct functions whose `fn_imm` rows hold `v` (or its negations).
     pub fn count_fn_imm_fns(&self, v: u64) -> usize {
         let set: Vec<i64> = imm_match_vals(v).into_iter().map(|x| x as i64).collect();
         let sql = format!(
@@ -3068,8 +2847,6 @@ impl WorkspaceSnapshot {
     }
 }
 
-/// `rot=4,mul=3,xor=5,loop=1` counters of one `fn_profile` row (`tbl=` and `simd=` only
-/// when non-zero).
 pub(crate) fn format_profile_counts(p: &DbFnProfile) -> String {
     let mut c = format!("rot={},mul={},xor={}", p.n_rot, p.n_mul, p.n_xor);
     if p.n_tbl > 0 {
@@ -3082,12 +2859,6 @@ pub(crate) fn format_profile_counts(p: &DbFnProfile) -> String {
     c
 }
 
-/// Compact factual `// bounds:` line for one function: closed enum labels and numbers
-/// only (INV-RED-6/7). `None` when the row carries no finding (unknown verdict, no stack
-/// slot, no sink).
-///
-/// `// bounds: frame=0x70 stack_slot[bp-0x60]=64B guard=arg2:1..=64(unsigned-range)
-/// sink=inline-copy -> within-stack-slot`
 pub(crate) fn format_fn_bounds(b: &DbFnBounds) -> Option<String> {
     use core::fmt::Write as _;
     if b.verdict == BoundsVerdict::Unknown
@@ -3133,7 +2904,6 @@ pub(crate) fn format_fn_bounds(b: &DbFnBounds) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// Canonical `impl` value blob as `lyse-trust` `encode_claim_value` writes it.
     fn impl_blob(stubs: &[(u8, Vec<u8>)], domain: &[InputParamDomain]) -> Vec<u8> {
         let mut out = vec![5u8];
         let src = b"int f(int x) { return x; }";
@@ -3144,7 +2914,7 @@ mod tests {
             out.extend_from_slice(target);
             out.extend_from_slice(&3u32.to_le_bytes());
             out.extend_from_slice(b"foo");
-            out.push(2); // arity
+            out.push(2);
             out.push(*behavior);
             match behavior {
                 1 => out.extend_from_slice(&7u64.to_le_bytes()),
@@ -3208,7 +2978,6 @@ mod tests {
     #[test]
     fn rejects_malformed_impl_blobs() {
         let good = impl_blob(&[], &domain());
-        // Not an impl value, truncated, trailing garbage, unknown param type.
         let mut name = good.clone();
         name[0] = 1;
         assert_eq!(decode_impl_input_domain(&name), None);
@@ -3217,7 +2986,6 @@ mod tests {
         long.push(0);
         assert_eq!(decode_impl_input_domain(&long), None);
         let mut bad_type = good.clone();
-        // tag + len + source + stub count + param count, then param_index, param_type.
         let type_at = 1 + 4 + 26 + 4 + 4 + 1;
         bad_type[type_at] = 99;
         assert_eq!(decode_impl_input_domain(&bad_type), None);
@@ -3269,8 +3037,6 @@ mod tests {
                 "// bounds: frame=0x70 stack_slot[bp-0x60]=64B guard=arg2:1..=64(unsigned-range) sink=inline-copy -> within-stack-slot"
             )
         );
-        // Non-negative slot offsets are stack-pointer relative; a guard without a known
-        // argument or lower bound prints only its upper bound; unknown verdicts drop `->`.
         let b = DbFnBounds {
             frame_bytes: 0,
             buf_slot_off: 0x10,
@@ -3376,8 +3142,6 @@ mod tests {
 
     #[test]
     fn fn_imms_all_of_lists_every_value_with_exact_totals() {
-        // 0x1000: 35 sites of A below 2 sites of B (one stored negated); 0x2000: one of
-        // each; 0x3000: only A.
         let snap = sem_snapshot(
             "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 34)
              INSERT INTO fn_imm SELECT 4096, 4100 + i * 4, 43981, 4 FROM n;
@@ -3412,7 +3176,6 @@ mod tests {
         );
         assert_eq!(fns[1].per_val[0].total, 1);
         assert_eq!(fns[1].per_val[1].sites[0].insn_va, 8200);
-        // Search order decides the order of `per_val`; `limit` caps functions.
         let (fns, more) = snap.query_fn_imms_all_of(&[0x1234, 0xabcd], 1, 4);
         assert!(more);
         assert_eq!(fns.len(), 1);
@@ -3425,7 +3188,6 @@ mod tests {
                 .is_empty()
         );
 
-        // Each `(fn_va, value)` read seeks `idx_fn_imm_val` instead of walking the function.
         let (sites, count) = fn_imm_site_sql(2);
         for (sql, params) in [
             (sites, &[4096, 43981, -43981, 5][..]),

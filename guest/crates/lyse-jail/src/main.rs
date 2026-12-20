@@ -1,5 +1,3 @@
-//! `lyse-jail` command-line entry point. See `lyse-jail --help`.
-
 use lyse_jail::bpf::disassemble;
 use lyse_jail::cli::{Command, USAGE, parse};
 use lyse_jail::profile::{exec_gate_spec, filter_spec};

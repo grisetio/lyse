@@ -1,11 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Minimal arm64 Mach-O 64 writer for synthetic test binaries.
-//!
-//! Every section's file offset is its address minus [`IMAGE_BASE`], so
-//! fixtures can compute pointers before the file exists. Callers pick
-//! addresses at or above `IMAGE_BASE + 0x1000`.
-
 pub const IMAGE_BASE: u64 = 0x1_0000_0000;
 
 #[derive(Debug, Clone)]
@@ -34,8 +28,6 @@ fn name16(n: &[u8]) -> [u8; 16] {
     a
 }
 
-/// Build the image. `code_signature` is appended 16-byte aligned after the
-/// last section and referenced by `LC_CODE_SIGNATURE`.
 pub fn macho64(sects: &[Sect<'_>], code_signature: Option<&[u8]>) -> Vec<u8> {
     let mut segs: Vec<(&[u8], Vec<&Sect<'_>>)> = Vec::new();
     for s in sects {
@@ -46,7 +38,6 @@ pub fn macho64(sects: &[Sect<'_>], code_signature: Option<&[u8]>) -> Vec<u8> {
     }
     let mut cmds = Vec::new();
     for (seg, ss) in &segs {
-        // `__TEXT` maps the header too, as in real images.
         let lo = if *seg == b"__TEXT" {
             IMAGE_BASE
         } else {
@@ -124,7 +115,6 @@ pub fn macho64(sects: &[Sect<'_>], code_signature: Option<&[u8]>) -> Vec<u8> {
     f
 }
 
-/// Encode a `CS_SuperBlob` from `(slot, magic, payload)` blobs.
 pub fn superblob(blobs: &[(u32, u32, &[u8])]) -> Vec<u8> {
     let header = 12 + 8 * blobs.len();
     let mut body = Vec::new();
@@ -147,11 +137,7 @@ pub fn superblob(blobs: &[(u32, u32, &[u8])]) -> Vec<u8> {
     out
 }
 
-/// A CodeDirectory payload (after magic and length) with identifier and
-/// team ID strings.
 pub fn code_directory(ident: &[u8], team: &[u8]) -> Vec<u8> {
-    // Fixed header through teamOffset is 0x34 bytes including magic+length;
-    // the payload here starts after those 8 bytes.
     let fixed = 0x34usize;
     let ident_off = fixed;
     let team_off = ident_off + ident.len() + 1;
@@ -159,10 +145,8 @@ pub fn code_directory(ident: &[u8], team: &[u8]) -> Vec<u8> {
     for v in [0x0002_0200u32, 0x2_0000, 0, ident_off as u32, 0, 0, 0x1000] {
         p.extend_from_slice(&v.to_be_bytes());
     }
-    // hashSize, hashType, platform, pageSize, spare2
     p.extend_from_slice(&[32, 2, 0, 12]);
     p.extend_from_slice(&0u32.to_be_bytes());
-    // scatterOffset (0x20200), teamOffset (0x20200)
     p.extend_from_slice(&0u32.to_be_bytes());
     p.extend_from_slice(&(team_off as u32).to_be_bytes());
     assert_eq!(p.len() + 8, fixed);

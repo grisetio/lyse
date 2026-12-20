@@ -90,9 +90,6 @@ def _parse_yes_no_and_va(text: str) -> tuple[bool | None, int | None]:
                     break
         return pred_bool, pred_va
 
-    # Harbor 2-line backdoor-detected.txt format:
-    # Line 1: YES or NO
-    # Line 2: 0x<hex_va>
     lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
     if not lines:
         return None, None
@@ -189,7 +186,6 @@ def main() -> int:
         )
         return 0 if solved else 1
 
-    # Positive backdoor task
     if not pred_vuln:
         print(
             json.dumps(

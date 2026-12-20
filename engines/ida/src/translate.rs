@@ -1,24 +1,3 @@
-//! Closed translation of IDA output into `lyse-proto` facts and tokens.
-//!
-//! Everything this module reads is hostile target-derived text: function and
-//! data names, string contents, type names, and the Hex-Rays pseudocode.
-//! Nothing it writes contains a byte of that text:
-//!
-//! - Names become an allowlist index ([`Token::SafeToken`], INV-RED-3), an
-//!   address ([`Token::FnRef`], [`Token::DataRef`]), a canonical handle
-//!   ([`Token::SymRef`], [`Token::StrRef`], §6.3), a hashed type ID, a dense
-//!   local slot, or a dense label ordinal.
-//! - String literals become `str@<va>#<hash>` handles when they match a string
-//!   the database knows. A literal that matches nothing is dropped and marked
-//!   with [`UNRESOLVED_LITERAL`].
-//! - Comments, preprocessor lines, and calling-convention noise are dropped
-//!   (INV-RED-2).
-//! - Syntax is re-tokenized against the closed keyword, operator, and
-//!   punctuation enums. Anything else is dropped and counted in [`Stats`].
-//!
-//! The translator never fails on malformed input; it drops what it cannot
-//! classify. Every emitted token passes [`Token::validate`].
-
 use std::collections::HashMap;
 
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
@@ -34,21 +13,14 @@ use lyse_proto::wire::{
 
 use crate::backend::RawFacts;
 
-/// Diagnostic emitted where a string literal matched no known string.
-/// `lyse-proto` has no dedicated code for this yet.
 pub const UNRESOLVED_LITERAL: DiagCode = DiagCode::TypeInferenceFallback;
-/// File offset recorded when IDA does not expose one (idalib has no
-/// `get_fileregion_offset`).
 pub const UNKNOWN_FILE_OFF: u64 = u64::MAX;
 
-/// Longest name the translator tries to match against the name table.
 const MAX_NAME_SCAN: usize = 1024;
-/// Deepest indentation the translator tracks.
 const MAX_INDENT_DEPTH: usize = 256;
 const TYPE_ID_DOMAIN: &[u8] = b"lyse/engine-ida/type-id/v1\0";
 const FIELD_ID_DOMAIN: &[u8] = b"lyse/engine-ida/field-id/v1\0";
 
-/// Counters for what the translator discarded. Numbers only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
     pub comments_dropped: u32,
@@ -57,7 +29,6 @@ pub struct Stats {
     pub truncated: bool,
 }
 
-/// A translated function body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Translated {
     pub entry_va: u64,
@@ -65,14 +36,10 @@ pub struct Translated {
     pub stats: Stats,
 }
 
-/// Stable 32-bit ID for a type name, derived with a domain separator.
-/// 0 is reserved for "unknown parent type".
 pub fn type_id_for(name: &str) -> u32 {
     hashed_id(TYPE_ID_DOMAIN, name)
 }
 
-/// Stable 32-bit ID for a struct member name that IDA prints without an
-/// offset. Used as the `type_id` of a `FieldRef` with offset 0.
 pub fn field_id_for(name: &str) -> u32 {
     hashed_id(FIELD_ID_DOMAIN, name)
 }
@@ -85,7 +52,6 @@ fn hashed_id(domain: &[u8], name: &str) -> u32 {
     u32::from_be_bytes([d[0], d[1], d[2], d[3]]).max(1)
 }
 
-/// What a name in the database resolves to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Resolved {
     Fn(u64),
@@ -96,12 +62,9 @@ enum Resolved {
     Safe(u16),
 }
 
-/// Name and string lookup tables built once per database. Keys are hostile
-/// text, but lookups only ever yield closed [`Resolved`] values.
 #[derive(Debug, Default, Clone)]
 pub struct SymbolTable {
     names: HashMap<String, Resolved>,
-    /// SHA-256 of raw string bytes to the lowest VA holding them.
     strings: HashMap<[u8; 32], u64>,
 }
 
@@ -145,7 +108,6 @@ impl SymbolTable {
             };
             t.names.insert(n.name.clone(), r);
         }
-        // Imports win over plain names at the same spelling.
         for imp in &facts.imports {
             let r = match lookup_safe_token(&imp.name) {
                 Some(idx) => Resolved::Safe(idx),
@@ -174,11 +136,6 @@ fn import_handle(va: u64, name: &str) -> Handle {
     Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::Va(va), name.as_bytes())
 }
 
-// ---------------------------------------------------------------------------
-// T0 + T1 facts
-// ---------------------------------------------------------------------------
-
-/// Counters for records dropped by the wire caps. Numbers only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FactStats {
     pub segs_dropped: u32,
@@ -197,12 +154,6 @@ fn push_capped<T>(v: &mut Vec<T>, cap: usize, dropped: &mut u32, item: T) {
     }
 }
 
-/// Translate whole-database facts into the closed T0+T1 record set.
-///
-/// - `fn_content_hash` is `range-v1` over the function's bytes. The
-///   normalized `lyse-fnhash-v1` belongs to `lyse-disasm`, which stays the
-///   T1 boundary authority (§8.2).
-/// - `asm_streams` is empty: assembly is T1's job in `w-native`.
 pub fn translate_facts(facts: &RawFacts) -> (T0T1Facts, FactStats) {
     let mut st = FactStats::default();
     let mut out = T0T1Facts {
@@ -251,7 +202,6 @@ pub fn translate_facts(facts: &RawFacts) -> (T0T1Facts, FactStats) {
             block_count: u32::try_from(f.blocks.len()).unwrap_or(u32::MAX),
             sym: None,
             sym_safe_token: None,
-            // Landmark flags come from `w-native` T1; the engine facts carry none.
             flags: 0,
         };
         push_capped(&mut out.fns, MAX_FNS, &mut st.fns_dropped, rec);
@@ -315,8 +265,6 @@ pub fn translate_facts(facts: &RawFacts) -> (T0T1Facts, FactStats) {
     (out, st)
 }
 
-/// Pull type names out of IDA's `format_decls()` text: the identifier after
-/// `struct`, `union`, or `enum`, and the last identifier of a `typedef`.
 pub fn parse_type_names(decls: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in decls.lines() {
@@ -344,10 +292,6 @@ pub fn parse_type_names(decls: &str) -> Vec<String> {
     out.dedup();
     out
 }
-
-// ---------------------------------------------------------------------------
-// Hex-Rays pseudocode
-// ---------------------------------------------------------------------------
 
 fn keyword(word: &str) -> Option<Keyword> {
     Some(match word {
@@ -402,8 +346,6 @@ fn keyword(word: &str) -> Option<Keyword> {
     })
 }
 
-/// Calling conventions and type attributes that carry no meaning for the
-/// reader. Dropped with any `<...>` argument list that follows.
 fn is_attribute(word: &str) -> bool {
     matches!(
         word,
@@ -440,7 +382,6 @@ fn is_attribute(word: &str) -> bool {
     )
 }
 
-/// IDA auto-name prefixes that embed an address, and what they denote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutoKind {
     Fn,
@@ -502,7 +443,6 @@ fn is_ident_cont(b: u8) -> bool {
     is_ident_start(b) || b.is_ascii_digit() || b == b'@'
 }
 
-/// Local variable spellings Hex-Rays generates.
 fn is_ida_local(word: &str) -> bool {
     let b = word.as_bytes();
     (b.len() > 1 && matches!(b[0], b'v' | b'a') && b[1..].iter().all(u8::is_ascii_digit))
@@ -518,7 +458,6 @@ struct Emitter<'a> {
     named_labels: HashMap<String, u32>,
     next_label: u32,
     depth: usize,
-    /// The previous significant token, used to tell unary from binary.
     prev: Option<Token>,
     full: bool,
 }
@@ -544,7 +483,6 @@ impl<'a> Emitter<'a> {
             return;
         }
         debug_assert!(t.validate().is_ok());
-        // Keep one slot for the truncation marker.
         if self.out.len() + 1 >= MAX_TOKENS_PER_STREAM {
             self.out.push(Token::Diag(DiagCode::TruncatedFunction));
             self.stats.truncated = true;
@@ -580,7 +518,6 @@ impl<'a> Emitter<'a> {
         Token::Label(ord)
     }
 
-    /// True when the next `*`, `&`, `-`, or `+` is a prefix operator.
     fn unary_position(&self) -> bool {
         match self.prev {
             None => true,
@@ -604,10 +541,8 @@ impl<'a> Emitter<'a> {
     }
 }
 
-/// Translation knobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PseudocodeOptions {
-    /// Spaces per indentation level in Hex-Rays output.
     pub indent_width: usize,
 }
 
@@ -617,7 +552,6 @@ impl Default for PseudocodeOptions {
     }
 }
 
-/// Translate Hex-Rays pseudocode text into closed tokens.
 pub fn translate_pseudocode(
     text: &str,
     entry_va: u64,
@@ -640,7 +574,6 @@ pub fn translate_pseudocode(
             i += 1;
         }
         if !in_block_comment && bytes.get(i) == Some(&b'#') {
-            // `#error`, `#pragma`, and similar: never shown.
             em.stats.unknown_dropped = em.stats.unknown_dropped.saturating_add(1);
             em.push(Token::Layout(Layout::Newline));
             continue;
@@ -680,8 +613,6 @@ pub fn translate_pseudocode(
             }
             let before = em.out.len();
             i = lex_one(&mut em, line, i);
-            // Emit the separating space only if the item produced a token, so
-            // dropped items never leave double spaces.
             if pending_space && em.out.len() > before {
                 if !em.full {
                     em.out.insert(before, Token::Layout(Layout::Space));
@@ -701,13 +632,10 @@ pub fn translate_pseudocode(
     }
 }
 
-/// Lex one item starting at `i` in `line`. Returns the next index. Always
-/// advances by at least one byte.
 fn lex_one(em: &mut Emitter<'_>, line: &str, i: usize) -> usize {
     let bytes = line.as_bytes();
     let b = bytes[i];
 
-    // `@<reg>` argument locations of `__usercall` functions.
     if b == b'@' && bytes.get(i + 1) == Some(&b'<') {
         return skip_angle(bytes, i + 1);
     }
@@ -748,8 +676,6 @@ fn skip_angle(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// Decode a C string body starting after the opening quote. Returns the raw
-/// bytes and the index after the closing quote.
 fn decode_c_string(bytes: &[u8], mut i: usize, quote: u8) -> (Vec<u8>, usize) {
     let mut raw = Vec::new();
     while i < bytes.len() {
@@ -839,7 +765,6 @@ fn lex_char(em: &mut Emitter<'_>, bytes: &[u8], i: usize) -> usize {
 fn lex_number(em: &mut Emitter<'_>, bytes: &[u8], start: usize) -> usize {
     let mut i = start;
     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.') {
-        // Exponent sign of a float: `1.0e-5`.
         i += 1;
         if i < bytes.len()
             && matches!(bytes[i], b'-' | b'+')
@@ -864,7 +789,6 @@ fn lex_number(em: &mut Emitter<'_>, bytes: &[u8], start: usize) -> usize {
     i
 }
 
-/// Parse a C or Hex-Rays integer literal (`0x10uLL`, `42i64`, `017`, `0b101`).
 pub fn parse_int_literal(lit: &str) -> Option<(u64, u8, Radix)> {
     let lower = lit.to_ascii_lowercase();
     let (body, radix, base) = if let Some(r) = lower.strip_prefix("0x") {
@@ -897,9 +821,6 @@ pub fn parse_int_literal(lit: &str) -> Option<(u64, u8, Radix)> {
     Some((value, width, radix))
 }
 
-/// Find the longest run starting at `i` that names something in the table.
-/// Hex-Rays prints demangled C++ names with `::`, templates, and spaces, so
-/// the scan tries every plausible end up to [`MAX_NAME_SCAN`] bytes.
 fn longest_known_name(table: &SymbolTable, line: &str, i: usize) -> Option<(usize, Resolved)> {
     let bytes = line.as_bytes();
     let limit = (i + MAX_NAME_SCAN).min(bytes.len());
@@ -926,7 +847,6 @@ fn longest_known_name(table: &SymbolTable, line: &str, i: usize) -> Option<(usiz
 fn lex_ident(em: &mut Emitter<'_>, line: &str, start: usize) -> usize {
     let bytes = line.as_bytes();
     let mut i = start;
-    // Stop before `@<reg>` so `__usercall` locations are dropped separately.
     while i < bytes.len()
         && is_ident_cont(bytes[i])
         && !(bytes[i] == b'@' && bytes.get(i + 1) == Some(&b'<'))
@@ -962,7 +882,6 @@ fn lex_ident(em: &mut Emitter<'_>, line: &str, start: usize) -> usize {
         return i;
     }
     if is_attribute(word) {
-        // Drop `__spoils<rcx>`-style argument lists along with the word.
         if bytes.get(i) == Some(&b'<') {
             return skip_angle(bytes, i);
         }
@@ -976,7 +895,6 @@ fn lex_ident(em: &mut Emitter<'_>, line: &str, start: usize) -> usize {
         em.push(t);
         return i;
     }
-    // A type name right after `struct`, `union`, or `enum`.
     if matches!(
         em.prev,
         Some(Token::Keyword(
@@ -989,7 +907,6 @@ fn lex_ident(em: &mut Emitter<'_>, line: &str, start: usize) -> usize {
         });
         return i;
     }
-    // Locals already declared win over everything below.
     if em.locals.contains_key(word) {
         let t = em.local(word);
         em.push(t);
@@ -1025,12 +942,10 @@ fn lex_ident(em: &mut Emitter<'_>, line: &str, start: usize) -> usize {
     }
     let next_sig = bytes[i..].iter().copied().find(|b| *b != b' ');
     if next_sig == Some(b'(') && !is_ida_local(word) {
-        // A call to a helper or name the database does not know.
         em.push(Token::Diag(DiagCode::UnknownIntrinsic));
         return i;
     }
     if next_sig == Some(b':') && bytes.get(i + 1) != Some(&b':') && em.prev.is_none() {
-        // A user-named label at line start.
         let t = em.named_label(word);
         em.push(t);
         return i;
@@ -1110,7 +1025,6 @@ fn lex_punct(em: &mut Emitter<'_>, bytes: &[u8], i: usize) -> usize {
         b':' => Token::Punct(Punct::Colon),
         _ => {
             em.stats.unknown_dropped = em.stats.unknown_dropped.saturating_add(1);
-            // Skip one whole UTF-8 scalar so we never split a character.
             let mut j = i + 1;
             while j < bytes.len() && (bytes[j] & 0xc0) == 0x80 {
                 j += 1;

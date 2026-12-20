@@ -1,14 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-firmware`: Wave 2 firmware container analyzer covering pure-Rust
-//! SquashFS (`hsqs`/`sqsh`), UEFI Firmware Volumes (`_FVH` / FFS / sections /
-//! capsules), strict size/file-count quotas, path-traversal prevention, and an
-//! optional out-of-process `sidecars/unblob` hook (`INV-LIC-6`).
-//!
-//! All target-derived member names, symlink targets, and UEFI UI/version
-//! strings are emitted strictly as canonical [`lyse_proto::handle::Handle`]
-//! values (`str@fo:0x<off>#<hash12>`) (INV-RED-1..7).
-
 pub mod path_guard;
 pub mod squashfs;
 pub mod uefi;
@@ -17,7 +8,6 @@ pub mod unblob;
 use lyse_proto::hash::sha256;
 use lyse_proto::wire::{ErrorCode, TypedError};
 
-/// Strict quotas enforced across SquashFS, UEFI, and optional unblob extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FirmwareLimits {
     pub max_files: usize,
@@ -37,14 +27,12 @@ impl Default for FirmwareLimits {
     }
 }
 
-/// Closed firmware analysis report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FirmwareReport {
     SquashFs(squashfs::SquashFsReport),
     Uefi(uefi::UefiImageReport),
 }
 
-/// Detect SquashFS or UEFI Firmware Volume / Capsule and parse into a redacted report.
 pub fn analyze_bytes(data: &[u8], limits: &FirmwareLimits) -> Result<FirmwareReport, TypedError> {
     if data.len() < 4 {
         return Err(TypedError::new(ErrorCode::ValidationFailed, 1));
@@ -60,8 +48,6 @@ pub fn analyze_bytes(data: &[u8], limits: &FirmwareLimits) -> Result<FirmwareRep
     Err(TypedError::new(ErrorCode::Unsupported, 100))
 }
 
-/// Format a closed tab-separated firmware report containing strictly enums,
-/// numbers, GUIDs, hex SHA-256 hashes, and canonical handles.
 pub fn format_closed_report(report: &FirmwareReport, sample_bytes: &[u8]) -> String {
     use core::fmt::Write as _;
     let mut out = String::new();

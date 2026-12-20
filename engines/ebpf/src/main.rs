@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-ebpf`: closed `TraceRequest` frames on stdin, closed `TraceResponse`
-//! frames on stdout. Stderr carries fixed usage text only and never echoes an
-//! argument, a path, or any traced data (INV-RED-5).
-
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;

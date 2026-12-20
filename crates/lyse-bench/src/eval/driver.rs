@@ -1,7 +1,3 @@
-//! LLM driver invocations (`Claude`, `Codex`, `Replay`, `Print`), balanced
-//! Latin-square arm ordering, MCP catalog calibration, and hard process-group
-//! wall-clock enforcement.
-
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -21,7 +17,6 @@ use super::usage::{
 };
 use crate::util::{Captured, Result, err, run_capture};
 
-/// Execution driver for evaluation attempts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Driver {
     Claude,
@@ -53,14 +48,6 @@ impl Driver {
     }
 }
 
-/// Runtime task protocol (`--protocol v1|v2`).
-///
-/// `v1` is the frozen protocol of `tests/eval/holdout.lock`: the arm's prompt runs as is,
-/// and an attempt that exhausts its turns without an answer scores no answer. `v2` appends
-/// a budget disclosure to the runtime prompt ([`budget_disclosure`]) and, when an attempt
-/// ends at its turn cap with no final answer, runs one zero-tool synthesis turn over the
-/// agent's own notes ([`run_forced_final_answer`]). Neither version edits the prompt files
-/// under `scripts/eval-arms/prompts/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Protocol {
     #[default]
@@ -87,7 +74,6 @@ impl Protocol {
     }
 }
 
-/// The Protocol v2 budget line appended to the runtime task prompt.
 pub fn budget_disclosure(budget: &Budget) -> String {
     format!(
         "Budget: max_turns={}, wall_ms={}, max_tokens={}. Submit your final answer JSON before exhausting turns.",
@@ -95,8 +81,6 @@ pub fn budget_disclosure(budget: &Budget) -> String {
     )
 }
 
-/// The runtime prompt of `protocol`: `prompt` itself under v1, `prompt` plus the
-/// [`budget_disclosure`] line under v2.
 pub fn protocol_prompt(protocol: Protocol, prompt: &str, budget: &Budget) -> String {
     match protocol {
         Protocol::V1 => prompt.to_string(),
@@ -104,38 +88,28 @@ pub fn protocol_prompt(protocol: Protocol, prompt: &str, budget: &Budget) -> Str
     }
 }
 
-/// The Claude CLI executable: `$LYSE_CLAUDE_BIN`, else `claude`. A wrapper that serves a
-/// local model behind the same CLI (stream-json output) works without code changes.
 pub fn claude_bin() -> String {
     env_override(env::var("LYSE_CLAUDE_BIN").ok(), "claude")
 }
 
-/// The `--setting-sources` value of every Claude invocation:
-/// `$LYSE_CLAUDE_SETTING_SOURCES`, else `project`.
 pub fn claude_setting_sources() -> String {
     env_override(env::var("LYSE_CLAUDE_SETTING_SOURCES").ok(), "project")
 }
 
-/// The `--effort` value of every Claude invocation: `$LYSE_CLAUDE_EFFORT` (for example
-/// `low`, `medium`, `high`, `max`), else `None` and no `--effort` flag, so the CLI
-/// default applies.
 pub fn claude_effort() -> Option<String> {
     env_value(env::var("LYSE_CLAUDE_EFFORT").ok())
 }
 
-/// An environment override: `value` when set and not blank, else `default`.
 fn env_override(value: Option<String>, default: &str) -> String {
     env_value(value).unwrap_or_else(|| default.to_string())
 }
 
-/// `value` trimmed, or `None` when unset or blank.
 fn env_value(value: Option<String>) -> Option<String> {
     value
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
 }
 
-/// Identical budget enforced across every arm in a run.
 #[derive(Debug, Clone)]
 pub struct Budget {
     pub model: Option<String>,
@@ -157,8 +131,6 @@ impl Default for Budget {
     }
 }
 
-/// Closed attempt outcome vocabulary. Every non-`Solved` outcome sets `solved = false`
-/// and charges full or budget-cap tokens (never zero-cost failures).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Solved,
@@ -172,14 +144,10 @@ pub enum Outcome {
     BackendCrash,
     SetupFailed,
     MalformedAnswer,
-    /// The oracle itself failed (ground truth that does not compile, a missing, crashing,
-    /// or non-JSON `command` oracle, an unparsable `expected`): the attempt has no verdict.
-    /// Never counted as a wrong answer.
     OracleError,
 }
 
 impl Outcome {
-    /// Every outcome in `summary.json` histogram order.
     pub const ALL: [Self; 12] = [
         Self::Solved,
         Self::Wrong,
@@ -195,8 +163,6 @@ impl Outcome {
         Self::NoAnswer,
     ];
 
-    /// Key of this outcome in the per-arm `outcomes` histogram of `summary.json` and
-    /// `scorecard.md`.
     pub const fn histogram_key(self) -> &'static str {
         match self {
             Self::Solved => "passed",
@@ -232,7 +198,6 @@ impl Outcome {
     }
 }
 
-/// Calibration measurement recorded in `calibration.json` once per `(arm, driver, model)`.
 #[derive(Debug, Clone, Default)]
 pub struct CalibrationRecord {
     pub arm: String,
@@ -275,7 +240,6 @@ impl CalibrationRecord {
     }
 }
 
-/// Raw result of executing one driver run.
 #[derive(Debug, Clone)]
 pub struct DriverRun {
     pub raw_stream: String,
@@ -284,16 +248,9 @@ pub struct DriverRun {
     pub task_ms: u64,
     pub timed_out: bool,
     pub exit_code: i32,
-    /// Protocol v2 ran one zero-tool final-answer turn after the attempt hit its turn cap
-    /// ([`run_forced_final_answer`]); `parsed` and `task_ms` cover both runs.
     pub forced_final: bool,
 }
 
-/// Balanced Latin-square arm ordering per `(task_index, seed)`.
-///
-/// Shuffles arm indices deterministically from `rng_seed`, then rotates by
-/// `(task_index + seed as usize) % num_arms` so every arm appears equally in
-/// every position across `(task, seed)` pairs.
 pub fn latin_square_arm_order(
     num_arms: usize,
     task_index: usize,
@@ -311,7 +268,6 @@ pub fn latin_square_arm_order(
     base
 }
 
-/// Query installed driver version string (stored in `receipt.json` and `AttemptRecord`).
 pub fn detect_driver_version(driver: Driver) -> String {
     match driver {
         Driver::Claude => {
@@ -342,7 +298,6 @@ fn query_version(bin: &str, args: &[&str]) -> Option<String> {
     })
 }
 
-/// Build the `PATH` value with `path_prepend` directories ahead of the inherited `PATH`.
 fn build_path_env(prepend: &[String]) -> String {
     let existing = env::var("PATH").unwrap_or_default();
     if prepend.is_empty() {
@@ -355,11 +310,6 @@ fn build_path_env(prepend: &[String]) -> String {
     }
 }
 
-/// Build the exact Claude CLI command (verified on Claude 2.1.336 by Track 1D).
-///
-/// The executable is [`claude_bin`], `--setting-sources` is [`claude_setting_sources`],
-/// and `--effort` is [`claude_effort`] when set.
-/// Notice the mandatory `--` separator before `<prompt>` because `--mcp-config` is variadic!
 pub fn build_claude_command(
     manifest: &ArmManifest,
     budget: &Budget,
@@ -379,8 +329,6 @@ pub fn build_claude_command(
     )
 }
 
-/// [`build_claude_command`] with the `--effort` value passed in rather than read from
-/// the environment.
 fn claude_command_with_effort(
     manifest: &ArmManifest,
     budget: &Budget,
@@ -445,19 +393,12 @@ fn claude_command_with_effort(
     cmd
 }
 
-/// Capability whose lease routes every Claude invocation through the latch reverse
-/// proxy: `$LYSE_LATCH_CAP` (for example `sparks.dsgb10`), else `None`, and Claude runs
-/// exactly as configured.
 pub fn latch_cap() -> Option<String> {
     env_value(env::var("LYSE_LATCH_CAP").ok())
 }
 
-/// Lifetime asked of every lease (`latch request --ttl`); latch caps it at the
-/// capability's default.
 const LATCH_LEASE_TTL_SECS: u64 = 10_800;
 
-/// Proxy variables removed from a Claude invocation that talks to a loopback reverse
-/// proxy, so an inherited proxy never intercepts `127.0.0.1`.
 const PROXY_ENV_VARS: [&str; 6] = [
     "HTTPS_PROXY",
     "https_proxy",
@@ -467,9 +408,6 @@ const PROXY_ENV_VARS: [&str; 6] = [
     "all_proxy",
 ];
 
-/// The process-wide lease of [`latch_cap`]: the proxy base URL and the current lease
-/// token. One lock serializes `latch request`, so concurrent attempts share one lease and
-/// a revoked lease is replaced once. The token is never logged or serialized.
 struct LatchLease {
     base_url: Option<String>,
     token: Option<String>,
@@ -480,9 +418,6 @@ static LATCH_LEASE: Mutex<LatchLease> = Mutex::new(LatchLease {
     token: None,
 });
 
-/// The base URL and a lease token for `cap`. `stale` is the token a rejected call used:
-/// when it is still the held one, it is dropped and a fresh lease is requested; when
-/// another attempt already replaced it, the replacement is returned.
 fn latch_lease(cap: &str, stale: Option<&str>) -> Result<(String, String)> {
     let mut held = LATCH_LEASE.lock().unwrap_or_else(PoisonError::into_inner);
     if held.base_url.is_none() {
@@ -500,9 +435,6 @@ fn latch_lease(cap: &str, stale: Option<&str>) -> Result<(String, String)> {
     }
 }
 
-/// With [`latch_cap`] set, resolve the reverse proxy and obtain the first lease now, so a
-/// missing proxy or a refused lease fails the run before calibration or any checkpoint
-/// is written; later calls share this lease. Without it, a no-op.
 pub(super) fn ensure_latch_lease() -> Result<()> {
     match latch_cap() {
         Some(cap) => latch_lease(&cap, None).map(|_| ()),
@@ -510,8 +442,6 @@ pub(super) fn ensure_latch_lease() -> Result<()> {
     }
 }
 
-/// `$ANTHROPIC_BASE_URL` when set, else the reverse proxy path of `cap` from
-/// `latch status --json`.
 fn latch_base_url(cap: &str) -> Result<String> {
     if let Some(url) = env_value(env::var("ANTHROPIC_BASE_URL").ok()) {
         return Ok(url);
@@ -529,7 +459,6 @@ fn latch_base_url(cap: &str) -> Result<String> {
     latch_reverse_proxy_url(&String::from_utf8_lossy(&out.stdout), cap)
 }
 
-/// `http://<reverse_proxy_addr>/<cap with dots as dashes>` from `latch status --json`.
 pub fn latch_reverse_proxy_url(status_json: &str, cap: &str) -> Result<String> {
     let v = parse_json(status_json.trim())
         .map_err(|e| err(format!("`latch status --json` is not JSON: {e}")))?;
@@ -546,9 +475,6 @@ pub fn latch_reverse_proxy_url(status_json: &str, cap: &str) -> Result<String> {
     Ok(format!("http://{}/{}", addr.trim(), cap.replace('.', "-")))
 }
 
-/// Run `latch request <cap> --json` and return the granted lease token. Fails on every
-/// other answer (`denied`, `broker_down`, `needs_approval`, ...) with latch's own code
-/// and message; the output is never echoed, so a token cannot leak into an error.
 fn request_latch_lease(cap: &str) -> Result<String> {
     let ttl = LATCH_LEASE_TTL_SECS.to_string();
     let out = run_capture(
@@ -581,7 +507,6 @@ fn request_latch_lease(cap: &str) -> Result<String> {
     parse_latch_lease(&stdout).map_err(|e| err(format!("LYSE_LATCH_CAP={cap}: {e}")))
 }
 
-/// The `payload.lease_token` of a `lease_granted` answer of `latch request --json`.
 pub fn parse_latch_lease(json: &str) -> Result<String> {
     let v = parse_json(json.trim()).map_err(|e| err(format!("latch answer is not JSON: {e}")))?;
     let code = v.get("code").and_then(JsonValue::as_str).unwrap_or("");
@@ -604,8 +529,6 @@ pub fn parse_latch_lease(json: &str) -> Result<String> {
         .ok_or_else(|| err("latch lease_granted answer has no lease_token"))
 }
 
-/// A failed latch answer as an error: its code, message and, for `needs_approval`, the
-/// request to wait on.
 fn latch_error(what: &str, v: &JsonValue, code: &str) -> crate::util::BenchError {
     let message = v.get("message").and_then(JsonValue::as_str).unwrap_or("");
     let request_id = v
@@ -628,15 +551,11 @@ fn latch_error(what: &str, v: &JsonValue, code: &str) -> crate::util::BenchError
     err(text)
 }
 
-/// True when `text` reports that the latch proxy refused a lease that is revoked or
-/// expired (`lease_revoked`, `lease_expired`, `latch: expired`). Other refusals such as
-/// `path_denied` or `denied` are not stale leases, and a fresh lease would not help.
 pub fn is_latch_lease_revoked_error(text: &str) -> bool {
     let t = text.to_ascii_lowercase();
     t.contains("lease_revoked") || t.contains("lease_expired") || t.contains("latch: expired")
 }
 
-/// True when a finished Claude invocation failed because the proxy refused its lease.
 fn claude_lease_rejected(cap: &Captured) -> bool {
     if cap.timed_out {
         return false;
@@ -652,8 +571,6 @@ fn claude_lease_rejected(cap: &Captured) -> bool {
             || is_latch_lease_revoked_error(&parsed.final_text))
 }
 
-/// Point `cmd` at the latch reverse proxy with `token` in `X-Latch-Lease`. Toward a
-/// loopback proxy, inherited proxy variables are removed.
 fn apply_latch_env(cmd: &mut Command, base_url: &str, token: &str) {
     cmd.env("ANTHROPIC_BASE_URL", base_url)
         .env("ANTHROPIC_AUTH_TOKEN", "latch-proxied")
@@ -669,7 +586,6 @@ fn apply_latch_env(cmd: &mut Command, base_url: &str, token: &str) {
     }
 }
 
-/// True when the host of `url` is a loopback address (`127.x.x.x`, `localhost`, `::1`).
 fn is_loopback_url(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -685,10 +601,6 @@ fn is_loopback_url(url: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Run one Claude CLI invocation built by `build` under a hard process-group timeout;
-/// returns the capture and its wall time in ms. With [`latch_cap`] set, the invocation
-/// goes through the latch reverse proxy, and one that fails on a revoked or expired lease
-/// is run once more with a fresh lease. Without it, this is exactly `run_capture_pg`.
 fn capture_claude(
     build: impl Fn() -> Command,
     timeout: Duration,
@@ -718,8 +630,6 @@ fn capture_claude(
     run(&mut cmd)
 }
 
-/// Build the exact Codex CLI command (verified on Codex 0.172.0 by Track 1D).
-/// Prompt is sent via stdin (`-`).
 pub fn build_codex_command(
     manifest: &ArmManifest,
     budget: &Budget,
@@ -761,15 +671,6 @@ pub fn build_codex_command(
     Ok(cmd)
 }
 
-/// Convert a Claude-style `mcp_config` file path or inline JSON string
-/// (`{"mcpServers": {"<name>": {"command": "...", "args": [...], "env": {...}}}}`)
-/// into Codex `-c mcp_servers.<name>.*` override strings.
-///
-/// `codex exec` runs with approval policy `never`, under which Codex 0.172.0 rejects every
-/// MCP tool call whose server is in the default `auto` approval mode ("MCP tool call requires
-/// approval, but approval policy is never"). The arm's own servers are the tools under test,
-/// so each one is set to `default_tools_approval_mode="approve"` (valid values: `auto`,
-/// `prompt`, `writes`, `approve`); the shell sandbox stays `read-only`.
 pub fn codex_mcp_config_flags(cfg_path_or_json: &str) -> Result<Vec<String>> {
     let raw = if cfg_path_or_json.trim_start().starts_with('{') {
         cfg_path_or_json.to_string()
@@ -816,8 +717,6 @@ pub fn codex_mcp_config_flags(cfg_path_or_json: &str) -> Result<Vec<String>> {
     Ok(flags)
 }
 
-/// Probe an MCP stdio server directly with `initialize` + `notifications/initialized` + `tools/list`
-/// to measure exact wire `tools/list` JSON bytes and exposed tool count.
 pub fn probe_mcp_tools_list(cfg_path_or_json: &str) -> Option<(u32, u64)> {
     let raw = if cfg_path_or_json.trim_start().starts_with('{') {
         cfg_path_or_json.to_string()
@@ -899,8 +798,6 @@ pub fn probe_mcp_tools_list(cfg_path_or_json: &str) -> Option<(u32, u64)> {
     probed_any.then_some((total_tools, total_bytes))
 }
 
-/// Measure 0-tool control Turn-1 input tokens once per `(driver, model)` using
-/// a 1-turn `"Reply with OK."` probe.
 pub fn calibrate_zero_tool_control(driver: Driver, budget: &Budget, run_dir: &Path) -> Result<u64> {
     let probe = "Reply with OK.";
     let empty_manifest = ArmManifest::synthetic(&Arm::PlainCli, probe.into());
@@ -942,8 +839,6 @@ pub fn calibrate_zero_tool_control(driver: Driver, budget: &Budget, run_dir: &Pa
     }
 }
 
-/// Calibrate exact catalog tokens for one arm against `control_input_tokens`,
-/// plus direct MCP `tools/list` wire bytes when `manifest.tool_mode == ToolMode::Mcp`.
 pub fn calibrate_arm(
     driver: Driver,
     manifest: &ArmManifest,
@@ -1033,8 +928,6 @@ pub fn calibrate_arm(
     }
 }
 
-/// Execute one driver attempt with hard `budget.wall_ms` process-group kill.
-/// `on_spawn` receives the PID of a spawned `claude` / `codex` CLI.
 #[allow(clippy::too_many_arguments)]
 pub fn run_driver(
     driver: Driver,
@@ -1122,19 +1015,13 @@ pub fn run_driver(
     }
 }
 
-/// Longest tail of the agent's own text handed to the forced final-answer turn.
 const FORCED_FINAL_NOTES_MAX_CHARS: usize = 24_000;
 
-/// True when `answer` holds a final answer: a fenced block or a JSON value.
 pub fn has_final_answer(answer: &str) -> bool {
     let t = answer.trim();
     !t.is_empty() && (t.contains("```") || super::oracle::extract_json_block(t).is_some())
 }
 
-/// True when Protocol v2 owes `run` one forced final-answer turn: a Claude or Codex
-/// attempt stopped at its turn cap (`error_max_turns`, or `turns >= max_turns`) and its
-/// last message holds no final answer. A timeout, refusal, or driver failure never
-/// qualifies, and neither does Protocol v1.
 pub fn needs_forced_final(
     protocol: Protocol,
     driver: Driver,
@@ -1157,8 +1044,6 @@ pub fn needs_forced_final(
         && !has_final_answer(&run.parsed.final_text)
 }
 
-/// The prompt of the forced final-answer turn: the task prompt, then the tail of the
-/// agent's own text from the attempt (its notes and last message).
 pub fn forced_final_prompt(task_prompt: &str, prior: &ParsedTranscript, budget: &Budget) -> String {
     let notes = if prior.assistant_text.trim().is_empty() {
         prior.final_text.as_str()
@@ -1182,10 +1067,6 @@ pub fn forced_final_prompt(task_prompt: &str, prior: &ParsedTranscript, budget: 
     )
 }
 
-/// Run the Protocol v2 forced final-answer turn after `prior` hit its turn cap: one
-/// zero-tool turn (`max_turns_override: Some(1)`, `zero_tool_control: true`) that sees the
-/// agent's collected notes, so partial work is scored rather than discarded. The result
-/// merges both runs ([`merge_forced_final`]). Replay and Print return `prior` unchanged.
 pub fn run_forced_final_answer(
     driver: Driver,
     manifest: &ArmManifest,
@@ -1232,9 +1113,6 @@ pub fn run_forced_final_answer(
     Ok(merge_forced_final(prior, synth))
 }
 
-/// One [`DriverRun`] covering an attempt and its forced final-answer turn: usage, turns,
-/// tool calls, wall time, and streams add up; the answer and stop state are the
-/// synthesis turn's.
 pub fn merge_forced_final(prior: DriverRun, synth: DriverRun) -> DriverRun {
     let mut p = prior.parsed;
     let s = synth.parsed;
@@ -1261,7 +1139,6 @@ pub fn merge_forced_final(prior: DriverRun, synth: DriverRun) -> DriverRun {
     for (name, n) in s.tool_calls_by_name {
         *p.tool_calls_by_name.entry(name).or_default() += n;
     }
-    // The synthesis turn is the attempt's final answer, even when it gives none.
     p.final_text = s.final_text;
     if !s.assistant_text.is_empty() {
         if !p.assistant_text.is_empty() {
@@ -1306,9 +1183,6 @@ pub fn merge_forced_final(prior: DriverRun, synth: DriverRun) -> DriverRun {
     }
 }
 
-/// Replay a recorded JSONL stream fixture from `replay_dir` (checking `index.tsv`,
-/// then direct `.jsonl`/`.jsonl.gz` paths), falling back to synthetic recorded built-in
-/// profiles when no file is present.
 fn run_replay(replay_dir: Option<&Path>, task_id: &str, arm: &str, seed: u32) -> Result<DriverRun> {
     if let Some(dir) = replay_dir {
         let idx_path = dir.join("index.tsv");
@@ -1335,8 +1209,6 @@ fn run_replay(replay_dir: Option<&Path>, task_id: &str, arm: &str, seed: u32) ->
         }
     }
 
-    // Fallback to synthetic built-in recorded profiles so `eval --driver replay`
-    // and `--mode dry-run` always work offline with zero external fixtures.
     let (cand, tokens, lat_ms) = super::legacy_recorded(arm, task_id);
     if !cand.is_empty() {
         let input_tok = (tokens * 8) / 10;
@@ -1404,8 +1276,6 @@ fn run_replay(replay_dir: Option<&Path>, task_id: &str, arm: &str, seed: u32) ->
         });
     }
 
-    // Fallback to wildcard rows in `index.tsv` when neither exact fixture nor
-    // legacy built-in profile matched.
     if let Some(dir) = replay_dir {
         let idx_path = dir.join("index.tsv");
         if idx_path.is_file()
@@ -1491,7 +1361,6 @@ fn lookup_replay_index(
 }
 
 fn parse_replay_stream(raw: &str) -> ParsedTranscript {
-    // Auto-detect Codex vs Claude JSONL format.
     if is_codex_stream(raw) {
         parse_codex_stream(raw)
     } else {
@@ -1526,13 +1395,6 @@ fn is_token_cap_stop(parsed: &ParsedTranscript) -> bool {
         || parsed.result_subtype.as_deref().is_some_and(matches_cap)
 }
 
-/// Classify a driver run's pre-oracle outcome (timeout, backend crash, refusal,
-/// driver crash, turn/token stop without an answer, no answer). Returns `None`
-/// when the answer should proceed to deterministic oracle scoring.
-///
-/// A completed run that produced an answer is never short-circuited to
-/// `TokenBudgetExceeded`: oracle correctness (`solved`) and budget compliance
-/// (`within_budget`) are tracked separately on `AttemptRecord`.
 pub fn classify_pre_oracle_outcome(
     run: &DriverRun,
     budget: &Budget,
@@ -1547,8 +1409,6 @@ pub fn classify_pre_oracle_outcome(
     if is_refusal(&run.parsed) {
         return Some(Outcome::Refused);
     }
-    // An API/quota failure ends the attempt: text emitted before it is not an answer and
-    // must never reach an oracle.
     if run.parsed.driver_failed {
         return Some(Outcome::DriverCrash);
     }
@@ -1560,8 +1420,6 @@ pub fn classify_pre_oracle_outcome(
         {
             return Some(Outcome::TokenBudgetExceeded);
         }
-        // The forced final-answer turn ran because the attempt hit its turn cap; with
-        // still no answer, the turn cap is the outcome.
         if run.forced_final
             || run.parsed.turns > budget.max_turns
             || run
@@ -1577,7 +1435,6 @@ pub fn classify_pre_oracle_outcome(
         }
         return Some(Outcome::NoAnswer);
     }
-    // Protocol v2 allows exactly one zero-tool synthesis turn past the cap.
     if run.parsed.turns > budget.max_turns && !run.forced_final {
         return Some(Outcome::TurnBudgetExceeded);
     }
@@ -1593,8 +1450,8 @@ mod tests {
         assert_eq!(env_override(None, "claude"), "claude");
         assert_eq!(env_override(Some("  ".into()), "claude"), "claude");
         assert_eq!(
-            env_override(Some(" /opt/heretic/claude ".into()), "claude"),
-            "/opt/heretic/claude"
+            env_override(Some(" /opt/example/claude ".into()), "claude"),
+            "/opt/example/claude"
         );
         assert_eq!(
             env_override(Some("user,project".into()), "project"),
@@ -1659,7 +1516,6 @@ mod tests {
             &timed_out,
             &b
         ));
-        // A last message with an answer needs no synthesis.
         let mut answered = run.clone();
         answered.parsed.final_text = "```json\n{\"addresses\": []}\n```".into();
         assert!(!needs_forced_final(
@@ -1669,7 +1525,6 @@ mod tests {
             &b
         ));
 
-        // The forced turn's prompt carries the agent's own notes.
         let p = forced_final_prompt("Find it.", &run.parsed, &b);
         assert!(p.starts_with("Find it.\n\n"), "{p}");
         assert!(p.contains("xors with 0x33"), "{p}");
@@ -1692,7 +1547,6 @@ mod tests {
         assert_eq!(merged.parsed.usage.total_tokens(), 200);
         assert_eq!(merged.task_ms, 2_000);
         assert!(merged.parsed.final_text.contains("return a ^ 0x33"));
-        // One synthesis turn past the cap still reaches the oracle.
         assert_eq!(classify_pre_oracle_outcome(&merged, &b, true), None);
         assert!(!needs_forced_final(
             Protocol::V2,
@@ -1701,7 +1555,6 @@ mod tests {
             &b
         ));
 
-        // A synthesis turn that still gives no answer is the turn cap.
         let empty = claude_run(
             r#"{"type":"result","subtype":"success","is_error":false,"result":"","num_turns":1,"usage":{"input_tokens":5,"output_tokens":0}}"#,
         );
@@ -1747,7 +1600,6 @@ mod tests {
                 counts[arm_idx][pos] += 1;
             }
         }
-        // Every arm appears exactly once in every position across 4 tasks!
         for arm_counts in counts {
             assert_eq!(arm_counts, vec![1, 1, 1, 1]);
         }
@@ -1792,18 +1644,15 @@ mod tests {
             let idx = args.iter().position(|a| *a == flag).expect(&flag);
             assert_eq!(args[idx - 1], "-c", "args={args:?}");
         }
-        // Codex 0.172.0 reports a top-level `mcp_lazy_stdio_startup` as an ignored setting.
         assert!(
             !args.iter().any(|a| a.contains("mcp_lazy_stdio_startup")),
             "args={args:?}"
         );
-        // The shell sandbox stays read-only, and approvals are never bypassed wholesale.
         let s_idx = args.iter().position(|a| a == "-s").unwrap();
         assert_eq!(args[s_idx + 1], "read-only");
         assert!(!args.iter().any(|a| a.contains("dangerously")));
         assert_eq!(args.last().map(String::as_str), Some("-"));
 
-        // CLI arms and the zero-tool control get no MCP servers at all.
         let cmd = build_codex_command(&m, &Budget::default(), Path::new("/tmp"), true).unwrap();
         assert!(
             !cmd.get_args()
@@ -1835,7 +1684,6 @@ mod tests {
             Some(Outcome::DriverCrash)
         );
 
-        // A refusal still wins over a driver failure flag.
         let mut refused = run.parsed.clone();
         refused.stop_reason = Some("refusal".into());
         let run = DriverRun {
@@ -1892,7 +1740,6 @@ mod tests {
         let args = args_with(None);
         assert!(!args.iter().any(|a| a == "--effort"), "args={args:?}");
 
-        // A blank LYSE_CLAUDE_EFFORT counts as unset; a padded one is trimmed.
         assert_eq!(env_value(Some("  ".into())), None);
         assert_eq!(env_value(None), None);
         assert_eq!(env_value(Some(" high\n".into())).as_deref(), Some("high"));
@@ -1904,7 +1751,6 @@ mod tests {
             max_tokens: 500_000,
             ..Budget::default()
         };
-        // Heavy cache reads push raw total_tokens over max_tokens, while effective_billed stays under.
         let cached_heavy = DriverRun {
             raw_stream: String::new(),
             stderr: String::new(),
@@ -1934,8 +1780,6 @@ mod tests {
             None
         );
 
-        // Even when effective_billed_tokens exceeds max_tokens, a completed run with an answer
-        // still reaches the oracle (within_budget records the budget violation separately).
         let mut over_effective = cached_heavy.clone();
         over_effective.parsed.usage.uncached_input = 600_000;
         assert!(over_effective.parsed.usage.effective_billed_tokens() > budget.max_tokens);
@@ -1944,8 +1788,6 @@ mod tests {
             None
         );
 
-        // Only when the driver stopped WITHOUT producing an answer due to a token cap
-        // does Outcome::TokenBudgetExceeded apply.
         let no_answer_cap = DriverRun {
             raw_stream: String::new(),
             stderr: String::new(),
@@ -1973,7 +1815,7 @@ mod tests {
 
     #[test]
     fn latch_lease_answer_parses_to_its_token_and_failures_name_their_code() {
-        let granted = r#"{"v":1,"id":"cli-1","code":"ok","payload":{"kind":"lease_granted","lease":{"lease_id":"lease_000012","cap_id":"sparks.dsgb10","verb":"http_proxy","remaining_ttl_secs":10800},"lease_token":"tok-abc123"}}"#;
+        let granted = r#"{"v":1,"id":"cli-1","code":"ok","payload":{"kind":"lease_granted","lease":{"lease_id":"lease_000012","cap_id":"example.api","verb":"http_proxy","remaining_ttl_secs":10800},"lease_token":"tok-abc123"}}"#;
         assert_eq!(parse_latch_lease(granted).unwrap(), "tok-abc123");
 
         let denied = r#"{"v":1,"id":"cli-1","code":"denied","message":"policy refused"}"#;
@@ -2000,8 +1842,8 @@ mod tests {
 
         let status = r#"{"v":1,"code":"ok","payload":{"kind":"status","locked":false,"reverse_proxy_addr":"127.0.0.1:18851"}}"#;
         assert_eq!(
-            latch_reverse_proxy_url(status, "sparks.dsgb10").unwrap(),
-            "http://127.0.0.1:18851/sparks-dsgb10"
+            latch_reverse_proxy_url(status, "example.api").unwrap(),
+            "http://127.0.0.1:18851/example-api"
         );
         assert!(latch_reverse_proxy_url(r#"{"code":"ok","payload":{}}"#, "x").is_err());
         assert!(latch_reverse_proxy_url(down, "x").is_err());
@@ -2016,7 +1858,6 @@ mod tests {
             "latch: expired: lease expired"
         ));
         assert!(is_latch_lease_revoked_error("403 latch: lease_expired"));
-        // A refusal that is not about the lease's lifetime is not retried.
         assert!(!is_latch_lease_revoked_error("403 latch: path_denied"));
         assert!(!is_latch_lease_revoked_error(
             "API Error: 403 latch: denied"
@@ -2037,12 +1878,10 @@ mod tests {
             "",
             "Error: 403 latch: expired"
         )));
-        // A run that succeeded is never retried, even when its answer quotes the error.
         let ok = r#"{"type":"result","subtype":"success","is_error":false,"result":"the log said latch: lease_revoked","num_turns":1,"usage":{"input_tokens":5,"output_tokens":5}}"#;
         let mut ok_cap = capture(ok, "");
         ok_cap.status = Some(std::process::ExitStatus::default());
         assert!(!claude_lease_rejected(&ok_cap));
-        // Other failures and timeouts are not lease failures.
         let overloaded = r#"{"type":"result","subtype":"success","is_error":true,"result":"API Error: 529 overloaded","num_turns":1}"#;
         assert!(!claude_lease_rejected(&capture(overloaded, "")));
         assert!(!claude_lease_rejected(&capture(
@@ -2062,10 +1901,10 @@ mod tests {
                 .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
         };
         let mut cmd = Command::new("claude");
-        apply_latch_env(&mut cmd, "http://127.0.0.1:18851/sparks-dsgb10", "tok");
+        apply_latch_env(&mut cmd, "http://127.0.0.1:18851/example-api", "tok");
         assert_eq!(
             env_of(&cmd, "ANTHROPIC_BASE_URL"),
-            Some(Some("http://127.0.0.1:18851/sparks-dsgb10".into()))
+            Some(Some("http://127.0.0.1:18851/example-api".into()))
         );
         assert_eq!(
             env_of(&cmd, "ANTHROPIC_CUSTOM_HEADERS"),
@@ -2081,16 +1920,12 @@ mod tests {
         }
 
         let mut remote = Command::new("claude");
-        apply_latch_env(
-            &mut remote,
-            "https://proxy.example.com/sparks-dsgb10",
-            "tok",
-        );
+        apply_latch_env(&mut remote, "https://proxy.example.com/example-api", "tok");
         assert_eq!(env_of(&remote, "ANTHROPIC_API_KEY"), Some(None));
         assert_eq!(env_of(&remote, "HTTPS_PROXY"), None);
 
         assert!(is_loopback_url("http://localhost:8080/x"));
-        assert!(is_loopback_url("http://127.0.0.1:18851/sparks-dsgb10"));
+        assert!(is_loopback_url("http://127.0.0.1:18851/example-api"));
         assert!(is_loopback_url("http://[::1]:9/x"));
         assert!(!is_loopback_url("https://api.anthropic.com"));
         assert!(!is_loopback_url("http://127.evil.example/x"));

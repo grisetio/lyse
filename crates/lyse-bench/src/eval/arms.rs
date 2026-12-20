@@ -1,21 +1,3 @@
-//! Arm definitions and two-phase `setup` / `teardown` arm-script contract.
-//!
-//! Matches Track 2C's `ArmManifest` JSON schema verbatim:
-//! ```json
-//! {
-//!   "arm": "lyse",
-//!   "tool_mode": "cli",
-//!   "path_prepend": ["/abs/path/.arm-bin"],
-//!   "allowed_tools": ["Bash(/abs/path/.arm-bin/lyse:*)"],
-//!   "mcp_config": null,
-//!   "prompt": "full rendered prompt text...",
-//!   "prompt_template_sha256": "...",
-//!   "backend_pgids": [],
-//!   "env": {"KEY": "VAL"},
-//!   "versions": {"lyse": "0.1.0"}
-//! }
-//! ```
-
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
@@ -29,7 +11,6 @@ use super::stack::{kill_process_group, run_capture_pg};
 use super::suite::EvalTask;
 use crate::util::{Result, err};
 
-/// Evaluation arm identifier.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Arm {
     Lyse,
@@ -69,25 +50,21 @@ impl Arm {
         }
     }
 
-    /// True for `lyse` and `lyse-shim` (both run over a live `LyseStack`).
     pub fn is_lyse_family(&self) -> bool {
         matches!(self, Self::Lyse | Self::LyseShim)
     }
 
-    /// True for baseline arms compared against `lyse` in Step 7 gates.
     pub fn is_baseline(&self) -> bool {
         !self.is_lyse_family()
     }
 }
 
-/// Configured arm specification (`--arm NAME=SCRIPT`).
 #[derive(Debug, Clone)]
 pub struct ArmSpec {
     pub arm: Arm,
     pub script: String,
 }
 
-/// Tool framing mode returned by `<arm_script> setup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolMode {
     Cli,
@@ -113,7 +90,6 @@ impl ToolMode {
     }
 }
 
-/// Manifest emitted on stdout by `<arm_script> setup`.
 #[derive(Debug, Clone)]
 pub struct ArmManifest {
     pub arm: String,
@@ -129,7 +105,6 @@ pub struct ArmManifest {
 }
 
 impl ArmManifest {
-    /// Parse strictly from the JSON output of `<arm_script> setup`.
     pub fn from_json_str(raw: &str, expected_arm: &str) -> Result<Self> {
         let trimmed = raw.trim();
         let doc = parse_json(trimmed).map_err(|e| {
@@ -192,7 +167,6 @@ impl ArmManifest {
         })
     }
 
-    /// Synthesize a minimal CLI manifest for replay/dry-run when no arm script is invoked.
     pub fn synthetic(arm: &Arm, prompt: String) -> Self {
         let hash = Sha256::digest(prompt.as_bytes()).to_hex();
         Self {
@@ -238,7 +212,6 @@ fn json_str_map(val: Option<&JsonValue>) -> BTreeMap<String, String> {
     out
 }
 
-/// Environment passed to both `<arm_script> setup` and `<arm_script> teardown`.
 pub struct ArmInvocationEnv<'a> {
     pub arm: &'a Arm,
     pub task: &'a EvalTask,
@@ -265,8 +238,6 @@ fn apply_arm_env(cmd: &mut Command, env: &ArmInvocationEnv<'_>) {
     }
 }
 
-/// Build command for `<arm_script> <phase>`, supporting either a direct script path
-/// or a shell command string.
 fn build_arm_phase_cmd(script: &str, phase: &str) -> Command {
     if Path::new(script).is_file() {
         let mut cmd = Command::new(script);
@@ -279,7 +250,6 @@ fn build_arm_phase_cmd(script: &str, phase: &str) -> Command {
     }
 }
 
-/// Run phase 1: `<arm_script> setup`. Measures setup wall time separately from `task_ms`.
 pub fn run_arm_setup(
     script: &str,
     env: &ArmInvocationEnv<'_>,
@@ -310,8 +280,6 @@ pub fn run_arm_setup(
     Ok((manifest, setup_ms))
 }
 
-/// Run phase 2: `<arm_script> teardown`, then unconditionally kill any remaining
-/// backend process groups reported in `manifest.backend_pgids`.
 pub fn run_arm_teardown(script: &str, env: &ArmInvocationEnv<'_>, backend_pgids: &[u32]) {
     let mut cmd = build_arm_phase_cmd(script, "teardown");
     apply_arm_env(&mut cmd, env);

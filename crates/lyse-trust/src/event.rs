@@ -1,11 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Deterministic canonical event log encoding for `claims.db` (`event` table, INV-DB-4).
-//!
-//! Each event hash is defined as:
-//! `event_hash = SHA-256(prev_hash || canonical(event))`
-//! with genesis `prev_hash = [0u8; 32]`.
-
 use core::fmt;
 
 use lyse_proto::attest::{CheckMode, FailFeedback, ObservableKind};
@@ -19,16 +13,12 @@ use lyse_proto::hash::Sha256Hasher;
 use lyse_proto::id::{BinarySha256, FnContentHash, FnHashAlg, FnId, Sha256, SliceId, SliceSha256};
 use lyse_proto::wire::MechCheckResult;
 
-/// Domain header embedded in every canonical event blob.
 pub const EVENT_DOMAIN: &[u8] = b"lyse-event-v1";
 
-/// Maximum label length for an enrolled human key.
 pub const MAX_HUMAN_KEY_LABEL: usize = 64;
 
-/// Maximum attestation payload bytes stored in an event.
 pub const MAX_ATTESTATION_PAYLOAD_BYTES: usize = 16_384;
 
-/// Errors returned while decoding canonical events or stored claim values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventError {
     InvalidDomain,
@@ -58,7 +48,6 @@ impl fmt::Display for EventError {
 
 impl std::error::Error for EventError {}
 
-/// Canonical append-only events recorded in `claims.db`'s `event` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustEvent {
     ClaimSubmitted {
@@ -110,9 +99,6 @@ pub enum TrustEvent {
         signature: [u8; 64],
         fail_feedback: Option<FailFeedback>,
     },
-    /// Wave 2 `fn_content_hash` claim transfer (§4.3).
-    /// Records full provenance; `effective_tier` is structurally capped at `<= Evidenced`
-    /// and zero attestations are ever copied.
     ClaimTransferred {
         new_claim_id: u64,
         src_claim_id: u64,
@@ -130,7 +116,6 @@ pub enum TrustEvent {
     },
 }
 
-/// Compute `SHA-256(prev_hash || canonical_payload)` (INV-DB-4).
 pub fn compute_event_hash(prev_hash: &[u8; 32], canonical_payload: &[u8]) -> Sha256 {
     let mut h = Sha256Hasher::new();
     h.update(prev_hash);
@@ -139,7 +124,6 @@ pub fn compute_event_hash(prev_hash: &[u8; 32], canonical_payload: &[u8]) -> Sha
 }
 
 impl TrustEvent {
-    /// Encode `(seq, event)` into its deterministic canonical byte sequence.
     pub fn encode_canonical(&self, seq: u64) -> Vec<u8> {
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(EVENT_DOMAIN);
@@ -300,7 +284,6 @@ impl TrustEvent {
         out
     }
 
-    /// Decode and validate a canonical event blob.
     pub fn decode_canonical(bytes: &[u8]) -> Result<(u64, Self), EventError> {
         let rest = bytes
             .strip_prefix(EVENT_DOMAIN)
@@ -444,7 +427,6 @@ impl TrustEvent {
                 let value = decode_claim_value(val_bytes)?;
                 let src_tier = ClaimTier::from_u8(r.u8()?).ok_or(EventError::InvalidEnum)?;
                 let effective_tier = ClaimTier::from_u8(r.u8()?).ok_or(EventError::InvalidEnum)?;
-                // §4.3 constraint 3: a transferred claim NEVER exceeds Evidenced.
                 if !matches!(effective_tier, ClaimTier::Guess | ClaimTier::Evidenced) {
                     return Err(EventError::InvalidEnum);
                 }
@@ -475,7 +457,6 @@ impl TrustEvent {
     }
 }
 
-/// Deterministic canonical binary serialization for [`ClaimValue`].
 pub fn encode_claim_value(val: &ClaimValue) -> Vec<u8> {
     let mut out = Vec::with_capacity(128);
     match val {
@@ -549,7 +530,6 @@ pub fn encode_claim_value(val: &ClaimValue) -> Vec<u8> {
     out
 }
 
-/// Decode and validate a canonical [`ClaimValue`] binary blob.
 pub fn decode_claim_value(bytes: &[u8]) -> Result<ClaimValue, EventError> {
     let mut r = Reader(bytes);
     let val = match r.u8()? {
@@ -663,19 +643,11 @@ pub fn decode_claim_value(bytes: &[u8]) -> Result<ClaimValue, EventError> {
     Ok(val)
 }
 
-/// Canonical safe handle stored in `claim.value` for `kind = 'impl'` (INV-CLM-1, INV-RED-6).
-///
-/// Format: `impl@<claim_id>#<sha12>`, where `<sha12>` is the first 12 lowercase hex
-/// characters of `SHA-256(source)`.
 pub fn impl_claim_handle(claim_id: u64, source: &str) -> String {
     let hex = Sha256::digest(source.as_bytes()).to_hex();
     format!("impl@{claim_id}#{}", &hex[..12])
 }
 
-/// Format a [`ClaimValue`] into its safe canonical text for the `claim.value` column.
-///
-/// For `ClaimValue::Impl`, returns only the safe handle `impl@<claim_id>#<sha12>` so raw
-/// candidate C source never appears in `claim.value` or `lyse q` output (INV-CLM-1, INV-RED-6).
 pub fn claim_value_table_display(claim_id: u64, val: &ClaimValue) -> String {
     match val {
         ClaimValue::Impl(imp) => impl_claim_handle(claim_id, &imp.source),
@@ -683,7 +655,6 @@ pub fn claim_value_table_display(claim_id: u64, val: &ClaimValue) -> String {
     }
 }
 
-/// Format a [`ClaimValue`] into its full display string (for framed human review prompts).
 pub fn claim_value_display(val: &ClaimValue) -> String {
     match val {
         ClaimValue::Name(s) | ClaimValue::Sig(s) | ClaimValue::Type(s) => s.clone(),

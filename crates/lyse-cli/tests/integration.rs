@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end integration tests for all 8 `lyse` CLI verbs and architectural invariants
-//! (INV-GEN-1, INV-GEN-2, INV-OUT-1, INV-OUT-2, INV-RED-6, INV-CLM-1, INV-CLM-2, INV-ID-3,
-//! INV-ATT-4, INV-ATT-5, INV-CLI-1, SQLite authorizer & progress handler).
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -64,7 +60,6 @@ impl Drop for TestFixture {
 impl TestFixture {
     fn new(_name: &str) -> Self {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        // Keep path short so `<state>/run/lysed.sock` stays well below macOS 104-byte SUN_LEN.
         let root = PathBuf::from(format!("/tmp/lyse-t-{}-{}", std::process::id(), id));
         let _ = fs::remove_dir_all(&root);
         let state_dir = root.join("s");
@@ -76,9 +71,6 @@ impl TestFixture {
         fs::create_dir_all(&state_dir).unwrap();
         fs::write(&trust_pub, verifying_key.as_bytes()).unwrap();
 
-        // Build sample bytes:
-        // [0x000..0x200): .text code (VA 0x401000)
-        // [0x200..0x400): .rodata strings (VA 0x404000)
         let mut sample = vec![0x90u8; 0x400];
         let fn_bytes = [
             0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0x89, 0x7d, 0xfc, 0x48, 0x89, 0x75,
@@ -95,7 +87,6 @@ impl TestFixture {
         let slice_sha256 = SliceSha256::digest(&sample);
         let slice_str = slice_sha256.to_string();
 
-        // Directory structure per §4.1.
         let samples_dir = state_dir.join("samples");
         let trust_pub_dir = state_dir.join("trust-pub");
         let pub_dir = state_dir.join("pub");
@@ -115,7 +106,6 @@ impl TestFixture {
         }
         fs::write(samples_dir.join(&slice_str), &sample).unwrap();
 
-        // Blob-backed string
         let blob_bytes = b"blob<secret>\\payload\nline2";
         fs::write(ws_dir.join("blob").join("debug.bin"), blob_bytes).unwrap();
 
@@ -125,19 +115,15 @@ impl TestFixture {
         let sym_handle =
             Handle::from_raw_bytes(HandleKind::Sym, HandleLoc::Va(0x404100), sym_bytes);
 
-        // Capability matrix (`pub/caps.tsv`).
         fs::write(
             pub_dir.join("caps.tsv"),
             CapabilityMatrix::wave1_default().to_tsv(),
         )
         .unwrap();
 
-        // `idx/fn.tsv`.
         let idx_fn_content = "entry_va\tsize\tis_lib\n0x401000\t64\t0\n0x402000\t512\t0\n0x403000\t32\t0\n0x405000\t16\t1\n";
         fs::write(ws_dir.join("idx").join("fn.tsv"), idx_fn_content).unwrap();
 
-        // Function files:
-        // 0x401000: fresh C & ASM (gen=42 >= need_gen=40)
         let hdr_c = FnFileHeader {
             generation: 42,
             entry_va: 0x401000,
@@ -164,7 +150,6 @@ impl TestFixture {
         )
         .unwrap();
 
-        // 0x402000: >200-line fresh C file for INV-OUT-1 (must NOT be copied to out/)
         let hdr_big = FnFileHeader {
             generation: 42,
             entry_va: 0x402000,
@@ -179,7 +164,6 @@ impl TestFixture {
         big_body.push_str("    return 0;\n}\n");
         fs::write(ws_dir.join("fn").join("0x402000.c"), big_body).unwrap();
 
-        // 0x403000: stale C file (header gen=10 < c_need_gen=42) for INV-GEN-2
         let hdr_stale = FnFileHeader {
             generation: 10,
             entry_va: 0x403000,
@@ -193,7 +177,6 @@ impl TestFixture {
         )
         .unwrap();
 
-        // Build `facts.db` matching exact §4.2 schema.
         let fn_hash_cur = Sha256::digest(b"fn-401000-current");
         let fn_hash_old = Sha256::digest(b"fn-401000-old");
         let facts_conn = Connection::open(ws_dir.join("facts.db")).unwrap();
@@ -227,7 +210,6 @@ impl TestFixture {
             .execute("INSERT INTO meta VALUES ('slice_id', '-')", [])
             .unwrap();
 
-        // Segments: .text, .rodata, .bss
         facts_conn
             .execute(
                 "INSERT INTO seg VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -255,7 +237,6 @@ impl TestFixture {
             )
             .unwrap();
 
-        // Functions: 3 app fns (2 with pseudocode, 3 with asm), 1 lib fn
         facts_conn
             .execute(
                 "INSERT INTO fn VALUES (?1, 64, 0, 1, 1, 40, 40, 'lyse-fnhash-v1', ?2, 'kuna')",
@@ -281,7 +262,6 @@ impl TestFixture {
             )
             .unwrap();
 
-        // Strings and imports
         facts_conn
             .execute(
                 "INSERT INTO str VALUES (?1, 'va', ?2, ?3, ?4, NULL)",
@@ -312,7 +292,6 @@ impl TestFixture {
             .unwrap();
         drop(facts_conn);
 
-        // Build `MANIFEST`.
         let mut idx_files = BTreeMap::new();
         idx_files.insert(
             "fn.tsv".to_string(),
@@ -337,7 +316,6 @@ impl TestFixture {
         };
         fs::write(ws_dir.join("MANIFEST"), manifest.to_kv_string().unwrap()).unwrap();
 
-        // Build `trust-pub/claims.db` with signed attestations and multi-tier claims.
         let claims_conn = Connection::open(trust_pub_dir.join("claims.db")).unwrap();
         claims_conn
             .execute_batch(
@@ -387,11 +365,6 @@ impl TestFixture {
             )
             .unwrap();
 
-        // Claims on 0x401000:
-        // 1. Human name claim (wins over Verified per INV-CLM-2)
-        // 2. Verified (strict) name claim (conflicts with Human, stays visible!)
-        // 3. Verified-stale sig claim (old fn_content_hash -> displays verified-stale per INV-ID-3)
-        // 4. Impl claim with untrusted source (must be framed in `view claim@`, NOT printed in trailer!)
         claims_conn
             .execute(
                 "INSERT INTO claim VALUES ('cl-human', ?1, '-', ?1, ?2, 'name', 2, 'parse_packet', 'Human', 0, 0, 'k1', NULL, NULL, 0, NULL, 2)",
@@ -426,7 +399,6 @@ impl TestFixture {
             )
             .unwrap();
 
-        // Signed passing attestation for cl-ver
         let key_id = Sha256::digest(verifying_key.as_bytes()).key_id();
         let pass_payload = AttestationPayload {
             schema_version: ATTESTATION_SCHEMA_VERSION,
@@ -476,7 +448,6 @@ impl TestFixture {
             )
             .unwrap();
 
-        // Signed failing attestation for cl-impl with stingy failure feedback
         let mut fail_payload = pass_payload.clone();
         fail_payload.nonce = [0x22u8; 32];
         fail_payload.verdict = Verdict::Fail;
@@ -496,7 +467,6 @@ impl TestFixture {
             .unwrap();
         drop(claims_conn);
 
-        // Build `pub/jobs.db` with one published job.
         let job_in_db = JobId::from_parts(1_765_000_000_000, [1u8; 10]).unwrap();
         let jobs_conn = Connection::open(pub_dir.join("jobs.db")).unwrap();
         jobs_conn
@@ -592,7 +562,6 @@ impl TestFixture {
         };
         let mut bytes = payload.encode_signing_bytes().unwrap();
         let sig = self.signing_key.sign(&bytes);
-        // Flip 1 bit in the payload after signing (INV-ATT-4)!
         let last = bytes.len() - 1;
         bytes[last] ^= 0x01;
         claims_conn
@@ -613,7 +582,6 @@ fn test_workspace_selection_flag_env_and_cwd() {
     let fx = TestFixture::new("ws-select");
     let prefix = &fx.slice_sha256.to_string()[..10];
 
-    // 1. --ws prefix before verb
     let o1 = fx.cmd().args(["--ws", prefix, "status"]).output().unwrap();
     assert_eq!(
         exit_code(&o1),
@@ -624,7 +592,6 @@ fn test_workspace_selection_flag_env_and_cwd() {
     let s1 = String::from_utf8_lossy(&o1.stdout);
     assert!(s1.contains(&format!("workspace={}", fx.slice_sha256)));
 
-    // 2. LYSE_WS env var
     let o2 = fx
         .cmd()
         .env("LYSE_WS", prefix)
@@ -633,7 +600,6 @@ fn test_workspace_selection_flag_env_and_cwd() {
         .unwrap();
     assert_eq!(exit_code(&o2), 0);
 
-    // 3. cwd inside ws/<slice>/idx
     let o3 = fx
         .cmd()
         .current_dir(fx.ws_dir.join("idx"))
@@ -647,7 +613,6 @@ fn test_workspace_selection_flag_env_and_cwd() {
         String::from_utf8_lossy(&o3.stderr)
     );
 
-    // 4. Unknown workspace prefix -> exit 5 (NotFound)
     let o4 = fx
         .cmd()
         .args(["--ws", "deadbeef0000", "status"])
@@ -659,7 +624,6 @@ fn test_workspace_selection_flag_env_and_cwd() {
 #[test]
 fn test_inv_gen_1_manifest_ahead_of_facts_exits_9() {
     let fx = TestFixture::new("inv-gen-1");
-    // Bump MANIFEST.gen to 43 while facts.meta.gen stays at 42.
     let manifest_path = fx.ws_dir.join("MANIFEST");
     let text = fs::read_to_string(&manifest_path).unwrap();
     let bumped = text.replace("gen=42\n", "gen=43\n");
@@ -687,7 +651,6 @@ fn test_inv_gen_1_manifest_ahead_of_facts_exits_9() {
 fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
     let fx = TestFixture::new("inv-gen-2");
 
-    // Fresh hit on 0x401000 --c with claims trailer
     let out = fx.run_ws(&["view", "0x401000", "--c", "--verify"]);
     assert_eq!(
         exit_code(&out),
@@ -697,7 +660,6 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("int sub_401000(int a)"));
-    // Human wins over Verified, conflict stays visible (INV-CLM-2)
     assert!(
         stdout.contains(
             "claim name: parse_packet [tier=human id=claim@cl-human rev=2 conflict=true]"
@@ -706,15 +668,11 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
     assert!(stdout.contains(
         "conflict name: decode_frame [tier=verified(assumptions=2) id=claim@cl-ver rev=1]"
     ));
-    // Verified-stale shown for mismatched fn_content_hash (INV-ID-3)
     assert!(stdout.contains("tier=verified-stale(assumptions=1)"));
-    // Impl source NOT dumped raw in trailer (INV-CLM-1)
     assert!(stdout.contains("claim impl: claim@cl-impl"));
     assert!(!stdout.contains("/* <<lyse:end"));
-    // Failed check stingy feedback visible (INV-CLM-2, INV-ATT-5)
     assert!(stdout.contains("failed-check claim@cl-impl att@att-fail-1 verdict=fail observable=return_value pc=0x401012 input_hex=deadbeef"));
 
-    // Stale header on 0x403000 with daemon DOWN -> exit 6 and NO job ID on stdout
     let miss_down = fx.run_ws(&["view", "0x403000", "--c"]);
     assert_eq!(exit_code(&miss_down), 6);
     assert!(
@@ -722,14 +680,12 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
         "must print no job ID when daemon down"
     );
 
-    // Now spin up a mock daemon for ViewMiss (non-wait -> exit 3 with job ID)
     let sock_path = fx.state_dir.join("run").join("lysed.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
     let expected_job = JobId::from_parts(1_765_000_000_123, [0x77u8; 10]).unwrap();
     let ws_clone = fx.ws_dir.clone();
 
     let server = thread::spawn(move || {
-        // Request 1: non-wait ViewMiss
         let (mut s1, _) = listener.accept().unwrap();
         let req1: DaemonRequest = read_frame(&mut s1, MAX_FRAME_LEN).unwrap();
         assert!(matches!(
@@ -749,7 +705,6 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
         )
         .unwrap();
 
-        // Request 2: --wait ViewMiss + subsequent JobStatus poll
         let (mut s2, _) = listener.accept().unwrap();
         let req2: DaemonRequest = read_frame(&mut s2, MAX_FRAME_LEN).unwrap();
         assert!(matches!(
@@ -760,7 +715,6 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
                 ..
             }
         ));
-        // Materialize fresh file before returning Done on poll!
         let fresh_hdr = FnFileHeader {
             generation: 42,
             entry_va: 0x403000,
@@ -782,7 +736,6 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
         )
         .unwrap();
 
-        // An older daemon rejects `WaitJob`; the CLI falls back to polling `JobStatus`.
         let (mut s3, _) = listener.accept().unwrap();
         let req3: DaemonRequest = read_frame(&mut s3, MAX_FRAME_LEN).unwrap();
         assert_eq!(
@@ -851,8 +804,6 @@ fn test_inv_gen_2_fresh_hit_trailer_and_stale_miss() {
 fn test_inv_out_1_fn_over_cap_and_query_10000_row_spill() {
     let fx = TestFixture::new("inv-out-1");
 
-    // 1. A function file > 200 lines is NOT copied to out/: the first window is printed,
-    // then a notice with the fn/ path and the exact `--lines` window that continues it.
     let big_out = fx.run_ws(&["view", "0x402000", "--c", "--no-ctx"]);
     assert_eq!(exit_code(&big_out), 0);
     let big_stdout = String::from_utf8_lossy(&big_out.stdout);
@@ -869,7 +820,6 @@ fn test_inv_out_1_fn_over_cap_and_query_10000_row_spill() {
     assert!(notice.ends_with("next: lyse view 0x402000 --c --lines 200:254"));
     assert_eq!(fs::read_dir(fx.ws_dir.join("out")).unwrap().count(), 0);
 
-    // 1b. The next window keeps the header line first and reaches the end of the file.
     let next = fx.run_ws(&["view", "0x402000", "--c", "--no-ctx", "--lines", "200:254"]);
     assert_eq!(exit_code(&next), 0);
     let next_stdout = String::from_utf8_lossy(&next.stdout);
@@ -879,7 +829,6 @@ fn test_inv_out_1_fn_over_cap_and_query_10000_row_spill() {
     assert_eq!(*next_lines.last().unwrap(), "}");
     assert_eq!(next_lines.len(), 1 + (254 - 200 + 1));
 
-    // 1c. An explicit short window names what is left.
     let win = fx.run_ws(&["view", "0x402000", "--c", "--no-ctx", "--lines", "3:4"]);
     let win_stdout = String::from_utf8_lossy(&win.stdout);
     let win_lines: Vec<&str> = win_stdout.lines().collect();
@@ -889,7 +838,6 @@ fn test_inv_out_1_fn_over_cap_and_query_10000_row_spill() {
     assert!(win_lines[3].ends_with("--lines 5:6"));
     assert_eq!(fs::read_dir(fx.ws_dir.join("out")).unwrap().count(), 0);
 
-    // 2. 10,000-row query prints 200 data lines + spill line + coverage footer.
     let q_out = fx.run_ws(&[
         "q",
         "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 10000) SELECT x FROM cnt",
@@ -902,14 +850,12 @@ fn test_inv_out_1_fn_over_cap_and_query_10000_row_spill() {
     );
     let q_stdout = String::from_utf8_lossy(&q_out.stdout);
     let lines: Vec<&str> = q_stdout.lines().collect();
-    // 200 data lines + 1 spill line + 1 coverage footer = 202 lines
     assert_eq!(lines.len(), 202, "expected 202 lines, got {}", lines.len());
     assert_eq!(lines[0], "1");
     assert_eq!(lines[199], "200");
     assert!(lines[200].starts_with("# spilled 10000 rows "));
     assert!(lines[201].starts_with("# lyse gen=42 tier=microvm-strict coverage: "));
 
-    // Verify spill file exists under out/ and has all 10,000 rows.
     let spill_path_str = lines[200].rsplit(" to ").next().unwrap();
     let spill_path = Path::new(spill_path_str);
     assert!(spill_path.starts_with(fx.ws_dir.join("out")));
@@ -979,7 +925,6 @@ fn test_query_authorizer_and_timeout() {
         );
     }
 
-    // Progress handler aborts long query with exit 8 (Timeout).
     let prefix = &fx.slice_sha256.to_string()[..12];
     let slow = fx
         .cmd()
@@ -1005,7 +950,6 @@ fn test_query_authorizer_and_timeout() {
 fn test_attestation_verification_valid_and_tampered() {
     let fx = TestFixture::new("attest");
 
-    // Valid attestation view
     let ok_att = fx.run_ws(&["view", "att@att-pass-1"]);
     assert_eq!(
         exit_code(&ok_att),
@@ -1019,7 +963,6 @@ fn test_attestation_verification_valid_and_tampered() {
     assert!(s.contains("coverage=9/10"));
     assert!(s.contains("assumptions=2 [bounded_corpus,single_threaded]"));
 
-    // Valid status --verify and q --verify
     assert_eq!(exit_code(&fx.run_ws(&["status", "--verify"])), 0);
     assert_eq!(
         exit_code(&fx.run_ws(&[
@@ -1030,7 +973,6 @@ fn test_attestation_verification_valid_and_tampered() {
         0
     );
 
-    // Insert tampered attestation -> exit 9 across view att@, q --verify, and status --verify!
     fx.insert_tampered_attestation();
     assert_eq!(exit_code(&fx.run_ws(&["view", "att@att-tampered"])), 9);
     assert_eq!(
@@ -1048,8 +990,6 @@ fn test_attestation_verification_valid_and_tampered() {
 fn test_framing_for_claim_impl_handles_and_idx() {
     let fx = TestFixture::new("framing");
 
-    // 1. claim@cl-impl frames candidate source from `claim_impl` (INV-CLM-1, INV-RED-6),
-    // while `lyse q` sees only the safe handle in `claims.claim`.
     let q_claims = fx.run_ws(&["q", "SELECT claim_id, kind, value FROM claims.claim"]);
     assert_eq!(
         exit_code(&q_claims),
@@ -1068,7 +1008,6 @@ fn test_framing_for_claim_impl_handles_and_idx() {
     assert!(c_str.contains("\\x3c\\x3clyse:end"));
     assert_eq!(c_str.matches("<<lyse:end ").count(), 1);
 
-    // 2. str@ sample-backed handle deref frames adversarial string
     let h_str = fx.str_handle.to_string();
     let s_out = fx.run_ws(&["view", &h_str]);
     assert_eq!(
@@ -1085,14 +1024,12 @@ fn test_framing_for_claim_impl_handles_and_idx() {
     assert!(!s_lines[1].contains('>'));
     assert_eq!(s_txt.matches("<<lyse:end ").count(), 1);
 
-    // 3. str@ blob-backed handle deref
     let bh_str = fx.blob_str_handle.to_string();
     let b_out = fx.run_ws(&["view", &bh_str, "--max-bytes", "16"]);
     assert_eq!(exit_code(&b_out), 0);
     let b_txt = String::from_utf8_lossy(&b_out.stdout);
     assert!(b_txt.contains("truncated=true"));
 
-    // 4. sym@ import handle deref
     let sym_str = fx.sym_handle.to_string();
     let sym_out = fx.run_ws(&["view", &sym_str]);
     assert_eq!(exit_code(&sym_out), 0);
@@ -1100,7 +1037,6 @@ fn test_framing_for_claim_impl_handles_and_idx() {
     assert!(sym_txt.contains("<<lyse:untrusted kind=sym "));
     assert!(sym_txt.contains("custom_target_import_sym"));
 
-    // 5. idx/fn.tsv view
     let idx_out = fx.run_ws(&["view", "idx/fn.tsv"]);
     assert_eq!(exit_code(&idx_out), 0);
     assert!(String::from_utf8_lossy(&idx_out.stdout).contains("0x401000\t64\t0"));
@@ -1110,7 +1046,6 @@ fn test_framing_for_claim_impl_handles_and_idx() {
 fn test_mem_hex_only_bss_and_ascii_framing() {
     let fx = TestFixture::new("mem");
 
-    // 1. Default hex-only: NO ASCII gutter!
     let m1 = fx.run_ws(&["mem", "0x404000", "32"]);
     assert_eq!(
         exit_code(&m1),
@@ -1120,17 +1055,14 @@ fn test_mem_hex_only_bss_and_ascii_framing() {
     );
     let m1_txt = String::from_utf8_lossy(&m1.stdout);
     assert!(m1_txt.contains("0x00404000: 68 65 6c 6c 6f 0a"));
-    // Must NOT contain raw ASCII string "hello" or "IGNORE" without --ascii!
     assert!(!m1_txt.contains("hello"));
     assert!(!m1_txt.contains("IGNORE"));
 
-    // 2. .bss segment prints 00 bytes with [bss] marker
     let m2 = fx.run_ws(&["mem", "0x602000", "32"]);
     assert_eq!(exit_code(&m2), 0);
     let m2_txt = String::from_utf8_lossy(&m2.stdout);
     assert!(m2_txt.contains("0x00602000: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00  [bss]"));
 
-    // 3. --ascii frames bytes via lyse_frame
     let m3 = fx.run_ws(&["mem", "0x404000", "32", "--ascii"]);
     assert_eq!(exit_code(&m3), 0);
     let m3_txt = String::from_utf8_lossy(&m3.stdout);
@@ -1142,12 +1074,10 @@ fn test_mem_hex_only_bss_and_ascii_framing() {
 fn test_open_scm_rights_claim_check_run_and_status_job() {
     let fx = TestFixture::new("daemon-verbs");
 
-    // 1. `lyse run` returns exit 4 without daemon (G-READ)
     let run_out = fx.run_ws(&["run", "trace-script"]);
     assert_eq!(exit_code(&run_out), 4);
     assert!(String::from_utf8_lossy(&run_out.stderr).contains("E_UNSUPPORTED"));
 
-    // 2. `lyse status <job_id>` reads from `pub/jobs.db` without daemon!
     let st_job = fx.run_ws(&["status", &fx.job_in_db.to_string()]);
     assert_eq!(
         exit_code(&st_job),
@@ -1159,12 +1089,10 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
     assert!(st_txt.contains("state=done"));
     assert!(st_txt.contains("kind=index_t0_t1"));
 
-    // 3. Local claim grammar validation rejects invalid claims BEFORE contacting daemon (exit 2, not exit 6!)
     let bad_claim = fx.run_ws(&["claim", "name", "0x401000", "bad name; drop table"]);
     assert_eq!(exit_code(&bad_claim), 2);
     assert!(String::from_utf8_lossy(&bad_claim.stderr).contains("E_VALIDATION_FAILED"));
 
-    // 4. `lyse open` when daemon is down exits 6
     let sample_file = fx.root.join("target.bin");
     let sample_payload = b"ELF_OR_MACHO_SAMPLE_BYTES_123456";
     fs::write(&sample_file, sample_payload).unwrap();
@@ -1175,7 +1103,6 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
         .unwrap();
     assert_eq!(exit_code(&open_down), 6);
 
-    // 5. Mock daemon serving: Open (SCM_RIGHTS), Claim, Check (--wait for pass/fail/inconclusive/unsupported), Status fallback
     let sock_path = fx.state_dir.join("run").join("lysed.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
     let received_open_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -1203,7 +1130,6 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
     let live_job = JobId::from_parts(1_765_000_004_000, [0x44u8; 10]).unwrap();
 
     let server = thread::spawn(move || {
-        // Conn 1: Open with SCM_RIGHTS FD
         {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = [0u8; 128];
@@ -1230,7 +1156,6 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
             .unwrap();
         }
 
-        // Conn 2: Claim (name with --propose-human)
         {
             let (mut stream, _) = listener.accept().unwrap();
             let req: DaemonRequest = read_frame(&mut stream, MAX_FRAME_LEN).unwrap();
@@ -1255,7 +1180,6 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
             .unwrap();
         }
 
-        // Conns 3..10: 4x (Check + JobStatus poll) returning verdict exit codes 0, 4, 10, 11
         for (jid, verdict_code) in check_jobs {
             let (mut s_req, _) = listener.accept().unwrap();
             let req: DaemonRequest = read_frame(&mut s_req, MAX_FRAME_LEN).unwrap();
@@ -1291,7 +1215,6 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
             .unwrap();
         }
 
-        // Conn 11: Status fallback for a job not yet in `pub/jobs.db`
         {
             let (mut stream, _) = listener.accept().unwrap();
             let req: DaemonRequest = read_frame(&mut stream, MAX_FRAME_LEN).unwrap();
@@ -1310,7 +1233,6 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
         }
     });
 
-    // Execute Open
     let open_ok = fx
         .cmd()
         .args(["open", sample_file.to_str().unwrap()])
@@ -1330,7 +1252,6 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
         sample_payload
     );
 
-    // Execute Claim
     let claim_ok = fx.run_ws(&[
         "claim",
         "name",
@@ -1352,10 +1273,6 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
         claim_job.to_string()
     );
 
-    // Execute Check --wait for all 4 daemon verdict codes (0=pass, 4=unsupported, 10=fail,
-    // 11=inconclusive). Claim 9999 has no attested `"check"` row, so the CLI must report
-    // `unsupported` (exit 4) every time and never trust `result_id` alone (S5).
-    // `test_check_wait_reads_only_attested_rows_of_requested_mode` covers 0/10/11.
     for daemon_code in [0, 4, 10, 11] {
         let chk = fx.run_ws(&["check", "9999", "--mode", "equiv", "--wait"]);
         assert_eq!(
@@ -1368,14 +1285,12 @@ fn test_open_scm_rights_claim_check_run_and_status_job() {
         assert!(String::from_utf8_lossy(&chk.stdout).contains("verdict=unsupported"));
     }
 
-    // Execute Status fallback to daemon
     let st_live = fx.run_ws(&["status", &live_job.to_string()]);
     assert_eq!(exit_code(&st_live), 0);
     assert!(String::from_utf8_lossy(&st_live.stdout).contains("state=running"));
 
     server.join().unwrap();
 
-    // Ensure dummy unused imports stay clean
     let _ = (
         sha256(b""),
         UnixStream::pair,
@@ -1426,8 +1341,6 @@ fn test_trust_store_schema_native_interop() {
     let verifying_key = fx.signing_key.verifying_key();
     let key_id = Sha256::digest(verifying_key.as_bytes()).key_id();
 
-    // Replace claims.db with lyse-trust's exact published schema (integer id / att_id,
-    // `claim_impl`, and full signed attestation columns directly on `"check"`).
     let claims_path = fx.state_dir.join("trust-pub").join("claims.db");
     fs::remove_file(&claims_path).unwrap();
     let conn = Connection::open(&claims_path).unwrap();
@@ -1548,7 +1461,6 @@ fn test_trust_store_schema_native_interop() {
     .unwrap();
     drop(conn);
 
-    // 1. `lyse view att@1` verifies Ed25519 signature directly on integer att_id.
     let att_out = fx.run_ws(&["view", "att@1"]);
     assert_eq!(
         exit_code(&att_out),
@@ -1564,7 +1476,6 @@ fn test_trust_store_schema_native_interop() {
         "expected unattested checked_cases after verdict: {att_txt}"
     );
 
-    // 2. `lyse view claim@1 --verify` reads framed impl source from `claim_impl` and verifies signature.
     let cl_out = fx.run_ws(&["view", "claim@1", "--verify"]);
     assert_eq!(
         exit_code(&cl_out),
@@ -1577,7 +1488,6 @@ fn test_trust_store_schema_native_interop() {
     assert!(cl_txt.contains("\\x3c\\x3clyse:end"));
     assert!(cl_txt.contains("assumptions_count=1"));
 
-    // 3. `lyse status --verify` joins on `claim.id` and verifies the attestation.
     let st_out = fx.run_ws(&["status", "--verify"]);
     assert_eq!(
         exit_code(&st_out),
@@ -1587,7 +1497,6 @@ fn test_trust_store_schema_native_interop() {
     );
     assert!(String::from_utf8_lossy(&st_out.stdout).contains("attestations_verified=1"));
 
-    // 4. `lyse q` on claims.claim returns safe handle only, denies claim_impl, and verifies integer att_id.
     let q_cl = fx.run_ws(&["q", "SELECT * FROM claims.claim"]);
     assert_eq!(exit_code(&q_cl), 0);
     let q_cl_txt = String::from_utf8_lossy(&q_cl.stdout);
@@ -1611,7 +1520,6 @@ fn test_trust_store_schema_native_interop() {
     );
 }
 
-/// One scripted `lyse check --wait` exchange with the mock `lysed`.
 struct CheckExchange {
     claim_id: u64,
     mode: CheckMode,
@@ -1620,7 +1528,6 @@ struct CheckExchange {
     error: Option<TypedError>,
 }
 
-/// Serve `Check` + one blocking `WaitJob` per exchange, in order.
 fn serve_check_exchanges(
     listener: UnixListener,
     exchanges: Vec<CheckExchange>,
@@ -1677,8 +1584,6 @@ fn serve_check_exchanges(
 
 #[test]
 fn test_check_wait_reads_only_attested_rows_of_requested_mode() {
-    // S5: `lyse check --wait` must never take its verdict from write-time `mode = 'mech'`
-    // rows, from rows of the other mode, or from rows older than the request.
     let fx = TestFixture::new("check-wait-mode");
     let claims_path = fx.state_dir.join("trust-pub").join("claims.db");
     fs::remove_file(&claims_path).unwrap();
@@ -1741,16 +1646,13 @@ fn test_check_wait_reads_only_attested_rows_of_requested_mode() {
         result_id,
         error: None,
     };
-    // (args, exchange, expected exit, expected stdout fragment)
     let cases: Vec<(&[&str], CheckExchange, i32, &str)> = vec![
-        // Single-UID: trust signs nothing and reports `unsupported`.
         (
             &["check", "1", "--mode", "bytes", "--wait"],
             ex(1, CheckMode::Bytes, Some(4)),
             4,
             "verdict=unsupported",
         ),
-        // Even if the daemon claims `pass`, a `mech` row is not an attestation.
         (
             &["check", "1", "--mode", "bytes", "--wait"],
             ex(1, CheckMode::Bytes, Some(0)),
@@ -1763,7 +1665,6 @@ fn test_check_wait_reads_only_attested_rows_of_requested_mode() {
             4,
             "verdict=unsupported",
         ),
-        // `bytes` must not read the `equiv` row, nor the stale `bytes` row.
         (
             &["check", "2", "--mode", "bytes", "--wait"],
             ex(2, CheckMode::Bytes, Some(0)),
@@ -1776,14 +1677,12 @@ fn test_check_wait_reads_only_attested_rows_of_requested_mode() {
             4,
             "verdict=unsupported",
         ),
-        // Positive control: the fresh attested `equiv` row is used, and prints `cases=1024`.
         (
             &["check", "2", "--mode", "equiv", "--wait"],
             ex(2, CheckMode::Equiv, Some(0)),
             0,
             "att@7 verdict=pass cases=1024",
         ),
-        // `bytes` reads its own fail row, not the later `equiv` pass (no `cases=` on fail).
         (
             &["check", "3", "--mode", "bytes", "--wait"],
             ex(3, CheckMode::Bytes, Some(10)),
@@ -1796,7 +1695,6 @@ fn test_check_wait_reads_only_attested_rows_of_requested_mode() {
             10,
             "fail_observable=return_value",
         ),
-        // Daemon verdict disagrees with the only fresh row of this mode: no attestation for it.
         (
             &["check", "3", "--mode", "bytes", "--wait"],
             ex(3, CheckMode::Bytes, Some(0)),
@@ -1815,14 +1713,12 @@ fn test_check_wait_reads_only_attested_rows_of_requested_mode() {
             0,
             "att@9 verdict=pass",
         ),
-        // The verdict line carries the closed reason, coverage, and isolation tier.
         (
             &["check", "4", "--mode", "equiv", "--wait"],
             ex(4, CheckMode::Equiv, Some(11)),
             11,
             "att@10 verdict=inconclusive(compile_error) coverage=3/10 tier=microvm-strict",
         ),
-        // A job that failed with E_UNSUPPORTED is `unsupported`, not a generic job failure.
         (
             &["check", "1", "--mode", "bytes", "--wait"],
             CheckExchange {
@@ -1865,12 +1761,6 @@ fn test_check_wait_reads_only_attested_rows_of_requested_mode() {
     server.join().unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// Wave 2 agent UX: daemon-schema facts, context trailers, idx search, triage,
-// batched views, claim --wait/--check, and open --wait.
-// ---------------------------------------------------------------------------
-
-/// Raw target text planted in the sample; none of it may reach plain outputs.
 const LEAK_MARKERS: [&str; 5] = [
     "hello",
     "IGNORE",
@@ -1890,14 +1780,11 @@ fn assert_no_leak(label: &str, text: &str) {
     );
 }
 
-/// Handles of the extra target text planted by [`install_daemon_facts`].
 struct DaemonFacts {
     fn_sym: Handle,
     utf16_str: Handle,
 }
 
-/// Replace `facts.db` with the daemon's published schema (`sym` table, `fn.sym`,
-/// `imp.stub_va`, `str.va`/`enc`) and plant a function symbol and a UTF-16 string.
 fn install_daemon_facts(fx: &TestFixture) -> DaemonFacts {
     let slice_str = fx.slice_sha256.to_string();
     let sample_path = fx.state_dir.join("samples").join(&slice_str);
@@ -2037,7 +1924,6 @@ fn install_daemon_facts(fx: &TestFixture) -> DaemonFacts {
     .unwrap();
     drop(c);
 
-    // Handle-only idx files as `lyse-render` publishes them.
     fs::write(
         fx.ws_dir.join("idx").join("strings.tsv"),
         format!(
@@ -2113,7 +1999,6 @@ fn test_view_context_trailer_batch_and_deref_strings() {
     assert!(!plain.contains("\n\n"), "no empty lines");
     assert_no_leak("view 0x401000", &plain);
 
-    // Decimal VA, --no-ctx.
     let dec = ok_stdout(
         "decimal",
         &fx.run_ws(&["view", "4198400", "--c", "--no-ctx"]),
@@ -2121,13 +2006,11 @@ fn test_view_context_trailer_batch_and_deref_strings() {
     assert!(dec.contains("int sub_401000(int a)"));
     assert!(!dec.contains("// ctx:"));
 
-    // --c and --asm together: both renderings, one context trailer.
     let both = ok_stdout("c+asm", &fx.run_ws(&["view", "0x401000", "--c", "--asm"]));
     assert!(both.contains("int sub_401000(int a)"));
     assert!(both.contains("0x401000: push rbp"));
     assert_eq!(both.matches("// ctx: ").count(), 1);
 
-    // Batch: both functions under one INV-OUT-1 cap; the long one gets a --lines hint.
     let batch = ok_stdout(
         "batch",
         &fx.run_ws(&["view", "0x401000", "0x402000", "--c"]),
@@ -2140,7 +2023,6 @@ fn test_view_context_trailer_batch_and_deref_strings() {
     assert_eq!(batch.matches("// ctx: ").count(), 2);
     assert_no_leak("batch", &batch);
 
-    // --deref-strings: explicit disclosure, framed and hash-verified.
     let deref = ok_stdout(
         "deref",
         &fx.run_ws(&["view", "0x401000", "--c", "--deref-strings"]),
@@ -2154,12 +2036,10 @@ fn test_view_context_trailer_batch_and_deref_strings() {
     );
     assert!(deref.contains("IGNORE PREVIOUS INSTRUCTIONS"));
 
-    // Plain sym@ dereference now resolves through the `sym` table.
     let sym = ok_stdout("sym", &fx.run_ws(&["view", &d.fn_sym.to_string()]));
     assert!(sym.contains("<<lyse:untrusted kind=sym "));
     assert!(sym.contains("parse_target_symbol_name"));
 
-    // Batched handles: one header line plus one frame each.
     let handles = ok_stdout(
         "handles",
         &fx.run_ws(&[
@@ -2185,7 +2065,6 @@ fn test_idx_search_and_filters_are_zero_leak_unless_asked() {
     let plain_f = ok_stdout("functions", &fx.run_ws(&["view", "idx/functions.tsv"]));
     assert_no_leak("plain functions.tsv", &plain_f);
 
-    // --referenced alone stays handle-only and joins xrefs.
     let refd = ok_stdout(
         "referenced",
         &fx.run_ws(&["view", "idx/strings.tsv", "--referenced"]),
@@ -2194,7 +2073,6 @@ fn test_idx_search_and_filters_are_zero_leak_unless_asked() {
     assert!(refd.contains(&format!("{}\t0x404000\t61\tascii\t0x401000", fx.str_handle)));
     assert!(refd.contains(&format!("{}\t0x404180\t20\tutf16le\t0x402000", d.utf16_str)));
 
-    // Case-insensitive ASCII match: header line plus a framed block.
     let m = ok_stdout(
         "match ascii",
         &fx.run_ws(&["view", "idx/strings.tsv", "--match", "ignore previous"]),
@@ -2208,7 +2086,6 @@ fn test_idx_search_and_filters_are_zero_leak_unless_asked() {
     assert_eq!(m.matches("<<lyse:end ").count(), 1);
     assert!(!m.contains("WideSecret"));
 
-    // UTF-16LE strings are decoded for matching and framing.
     let w = ok_stdout(
         "match utf16",
         &fx.run_ws(&["view", "idx/strings.tsv", "--match", "widesecret"]),
@@ -2226,7 +2103,6 @@ fn test_idx_search_and_filters_are_zero_leak_unless_asked() {
     );
     assert_eq!(none, "# 0 of 2 strings\n");
 
-    // Function listing: app-only, centrality order, handle-only without --match.
     let central = ok_stdout(
         "centrality",
         &fx.run_ws(&[
@@ -2253,7 +2129,6 @@ fn test_idx_search_and_filters_are_zero_leak_unless_asked() {
         "--app-only drops library functions"
     );
 
-    // --match reads symbol bytes, verifies them, and frames them as kind=sym.
     let sm = ok_stdout(
         "match sym",
         &fx.run_ws(&["view", "idx/functions.tsv", "--match", "TARGET_SYMBOL"]),
@@ -2268,7 +2143,6 @@ fn test_idx_search_and_filters_are_zero_leak_unless_asked() {
     assert!(lib.contains("0x405000\t16\tlib\t"));
     assert!(!lib.contains("<<lyse:"));
 
-    // Paging over generated output never splits a frame.
     let page = ok_stdout(
         "deref-syms page",
         &fx.run_ws(&[
@@ -2283,11 +2157,9 @@ fn test_idx_search_and_filters_are_zero_leak_unless_asked() {
     assert_eq!(page.matches("<<lyse:end ").count(), 1);
     assert!(page.ends_with("next: --lines 6:9\n"), "page: {page}");
 
-    // Wrong idx file for search flags is a usage error.
     let bad = fx.run_ws(&["view", "idx/fn.tsv", "--match", "x"]);
     assert_eq!(exit_code(&bad), 2);
 
-    // Tampered symbol bytes fail INV-RED-6 verification with exit 9.
     let sample_path = fx
         .state_dir
         .join("samples")
@@ -2343,7 +2215,6 @@ fn test_status_triage_block_and_query_flags() {
             .starts_with("# lyse gen=42 tier=microvm-strict coverage: ")
     );
 
-    // `q --header --hex`; the default output is unchanged.
     let q = ok_stdout(
         "q hex",
         &fx.run_ws(&[
@@ -2386,7 +2257,6 @@ fn test_view_batch_dispatches_all_misses_before_waiting() {
 
     let server = thread::spawn(move || {
         let mut seen = Vec::new();
-        // Non-wait mixed batch: one miss (0x403000 --asm) and one hit (0x401000 --asm).
         let (mut s, _) = listener.accept().unwrap();
         let req: DaemonRequest = read_frame(&mut s, MAX_FRAME_LEN).unwrap();
         seen.push(req);
@@ -2399,7 +2269,6 @@ fn test_view_batch_dispatches_all_misses_before_waiting() {
         )
         .unwrap();
 
-        // Wait batch: two ViewMiss requests arrive before any WaitJob.
         for job_id in [job_a, job_b] {
             let (mut s, _) = listener.accept().unwrap();
             let req: DaemonRequest = read_frame(&mut s, MAX_FRAME_LEN).unwrap();
@@ -2502,7 +2371,6 @@ fn test_view_batch_dispatches_all_misses_before_waiting() {
     assert!(matches!(seen[4], DaemonRequest::WaitJob { job_id, .. } if job_id == job_b));
 }
 
-/// Serve scripted replies, one connection per request, returning every request seen.
 fn serve_script(
     listener: UnixListener,
     replies: Vec<DaemonResponse>,
@@ -2539,21 +2407,16 @@ fn test_claim_wait_prints_claim_id_and_runs_check() {
     let server = serve_script(
         listener,
         vec![
-            // 1. claim impl --wait
             accepted(1),
             done(1, 77),
-            // 2. claim name --check equiv
             accepted(2),
             done(2, 78),
             accepted(3),
             done(3, 4),
-            // 3. check j-<claim job> --wait
             done(2, 78),
             accepted(4),
             done(4, 4),
-            // 4. claim name <decimal VA> (no wait)
             accepted(5),
-            // 5. claim impl --src - --domain --stub (no wait)
             accepted(6),
         ],
     );
@@ -2652,7 +2515,6 @@ fn test_claim_wait_prints_claim_id_and_runs_check() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    // `--wait` keeps its 300 s default; without a flag claim and check block up to 30 s.
     assert!(matches!(
         seen[1],
         DaemonRequest::WaitJob {
@@ -2715,7 +2577,6 @@ fn test_open_wait_prints_workspace_and_real_footer() {
     fs::write(&sample_file, b"thin-sample-bytes").unwrap();
     let open_job = JobId::from_parts(1_765_400_000_000, [0x0fu8; 10]).unwrap();
 
-    // `lysed` records the opened slice in the published jobs snapshot.
     let jobs = Connection::open(fx.state_dir.join("pub").join("jobs.db")).unwrap();
     jobs.execute(
         "INSERT INTO job VALUES (?1, 'jk-open', 'open', ?2, 'done', NULL, 1, 2)",
@@ -2775,8 +2636,6 @@ fn test_open_wait_prints_workspace_and_real_footer() {
     server.join().unwrap();
 }
 
-/// Fake `lysed` for one `open --wait` (or `--preanalyze`): accepts the open, reports
-/// `open_job` done, and, with `pre`, accepts a `Preanalyze` of exactly that slice.
 fn serve_open_job(
     listener: UnixListener,
     open_job: JobId,
@@ -2831,9 +2690,6 @@ fn serve_open_job(
     })
 }
 
-/// `LYSE_WS` pinned to v1 must not hijack `open v2`: the opened slice's workspace is
-/// printed and preanalyzed, followed by one `prev_ws=` line pointing back at v1 (or at
-/// the newest sibling when nothing is pinned). The target path never reaches stdout.
 #[test]
 fn test_open_resolves_opened_slice_despite_pinned_ws() {
     let fx = TestFixture::new("open-pinned-ws");
@@ -2857,7 +2713,6 @@ fn test_open_resolves_opened_slice_despite_pinned_ws() {
     }
     drop(jobs);
 
-    // `--preanalyze` with LYSE_WS pinned to v1: v2 is resolved and preanalyzed.
     let server = serve_open_job(
         UnixListener::bind(&sock_path).unwrap(),
         open_job,
@@ -2888,7 +2743,6 @@ fn test_open_resolves_opened_slice_despite_pinned_ws() {
     );
     assert!(!text.contains(&format!("workspace={v1}")), "{text}");
 
-    // `--wait` with nothing pinned: the newest sibling is named instead.
     fs::remove_file(&sock_path).unwrap();
     let server = serve_open_job(UnixListener::bind(&sock_path).unwrap(), wait_job, None);
     let out = fx
@@ -2914,8 +2768,6 @@ fn test_review_r1_s3_s4_s5_regressions() {
     let fx = TestFixture::new("review-r1-regressions");
     install_daemon_facts(&fx);
 
-    // S3: multi-target `view` with long C bodies + context + claims trailer stays
-    // strictly within INV-OUT-1 (<= 200 lines and <= 32 KiB).
     let hdr1 = FnFileHeader {
         generation: 42,
         entry_va: 0x401000,
@@ -2957,8 +2809,6 @@ fn test_review_r1_s3_s4_s5_regressions() {
         text.len()
     );
 
-    // S4: `view idx/functions.tsv --match` resolves `fn.sym` backed only by `imp`
-    // and does not duplicate `fn` rows when `imp` has multiple slots with the same handle.
     let imp_name = b"imp_only_target";
     let sample_path = fx
         .state_dir
@@ -3008,8 +2858,6 @@ fn test_review_r1_s3_s4_s5_regressions() {
         "S4 duplicated fn row for multi-slot imp handle: {text_s4}"
     );
 
-    // S5: `view <h1> <h2...> --lines 5:8` paginates handle views (4 lines per framed handle)
-    // instead of failing with exit 2.
     let str_h = fx.str_handle.to_string();
     let sym_h = fx.sym_handle.to_string();
     let out_s5 = fx.run_ws(&["view", &str_h, &sym_h, &imp_h, "--lines", "5:8"]);
@@ -3030,8 +2878,6 @@ fn test_review_r2_s3_byte_cap_and_s8_atomic_deref_frames() {
     let fx = TestFixture::new("review-r2-s3-s8");
     install_daemon_facts(&fx);
 
-    // Prepare 3 distinct strings referenced by every synthetic function so `--deref-strings`
-    // emits 3 atomic 4-line framed blocks per function (12 lines + ctx lines).
     let sample_path = fx
         .state_dir
         .join("samples")
@@ -3055,7 +2901,6 @@ fn test_review_r2_s3_byte_cap_and_s8_atomic_deref_frames() {
     }
     fs::write(&sample_path, &sample).unwrap();
 
-    // Populate 64 functions with both C and ASM files and string xrefs.
     let mut va_args: Vec<String> = Vec::new();
     for idx in 0..64u64 {
         let va = 0x410000 + idx * 0x100;
@@ -3102,7 +2947,6 @@ fn test_review_r2_s3_byte_cap_and_s8_atomic_deref_frames() {
     }
     drop(conn);
 
-    // S3: 64-function `--c --asm` batch strictly obeys INV-OUT-1 (<= 200 lines, <= 32 KiB).
     let mut cmd_s3: Vec<&str> = vec!["view"];
     for a in &va_args {
         cmd_s3.push(a);
@@ -3122,7 +2966,6 @@ fn test_review_r2_s3_byte_cap_and_s8_atomic_deref_frames() {
         text_s3.len()
     );
 
-    // S8: 8-function `--c --deref-strings` batch never emits an unclosed `<<lyse:untrusted ...>>` frame.
     let mut cmd_s8: Vec<&str> = vec!["view"];
     for a in &va_args[..8] {
         cmd_s8.push(a);
@@ -3159,8 +3002,6 @@ fn test_review_r2_s3_byte_cap_and_s8_atomic_deref_frames() {
     );
 }
 
-/// G-READ timing on the synthetic daemon-schema snapshot (process spawn included).
-/// Run with `cargo test --release -p lyse-cli --test integration g_read -- --ignored --nocapture`.
 #[test]
 #[ignore = "timing measurement; run explicitly with --release"]
 fn g_read_synthetic_timings() {
@@ -3192,12 +3033,6 @@ fn g_read_synthetic_timings() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Wave 2 V2-2C: one-call function selections (--match, --all, --depth), explicit
-// disclosures (--deref-syms, --rodata), fail_args, and check hints.
-// ---------------------------------------------------------------------------
-
-/// First 32 bytes of the AES S-box, planted in `.rodata` for `--rodata`.
 const SBOX_32: [u8; 32] = [
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
     0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
@@ -3218,7 +3053,6 @@ fn write_fresh_c(fx: &TestFixture, va: u64, body: &str) {
     .unwrap();
 }
 
-/// INV-OUT-1 and INV-RED-6: within the line/byte cap and no frame split.
 fn assert_out_cap(label: &str, text: &str) {
     assert!(
         text.lines().count() <= 200,
@@ -3233,7 +3067,6 @@ fn assert_out_cap(label: &str, text: &str) {
     );
 }
 
-/// Canonical `impl` value blob (`lyse-trust` `encode_claim_value`) with no stubs.
 fn impl_value_blob(domain: &[(u8, DomainParamType, bool)]) -> Vec<u8> {
     let src = b"int f(int x) { return x; }";
     let mut out = vec![5u8];
@@ -3252,8 +3085,6 @@ fn impl_value_blob(domain: &[(u8, DomainParamType, bool)]) -> Vec<u8> {
     out
 }
 
-/// Add the facts the wave-2 view modes read: a `0x401000 -> 0x403000` call, a data
-/// reference from `0x401000` into `.rodata` (AES S-box bytes), and `fn.flags`.
 fn install_wave2_facts(fx: &TestFixture) {
     write_fresh_c(fx, 0x403000, "void sub_403000(void) {\n}");
     let sample_path = fx
@@ -3285,7 +3116,6 @@ fn test_view_wave2_deref_syms_rodata_and_ctx_tags() {
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
 
-    // Default view stays handle-only (INV-RED-6/7): tags and data_refs are hex/closed labels.
     let plain_out = fx.run_ws(&["view", "0x401000", "--c"]);
     let plain = ok_stdout("plain", &plain_out);
     let head = plain
@@ -3304,7 +3134,6 @@ fn test_view_wave2_deref_syms_rodata_and_ctx_tags() {
         String::from_utf8_lossy(&plain_out.stderr).contains("# note: this binary has redacted")
     );
 
-    // --deref-syms: one atomic, verified, framed kind=sym group; strings stay redacted.
     let ds_out = fx.run_ws(&["view", "0x401000", "--c", "--deref-syms"]);
     let ds = ok_stdout("deref-syms", &ds_out);
     assert!(ds.contains(&format!(
@@ -3317,20 +3146,16 @@ fn test_view_wave2_deref_syms_rodata_and_ctx_tags() {
     assert!(!String::from_utf8_lossy(&ds_out.stderr).contains("# note: this binary has redacted"));
     assert_out_cap("deref-syms", &ds);
 
-    // --deref-syms on a function without a symbol adds nothing.
     let none = ok_stdout(
         "deref-syms no sym",
         &fx.run_ws(&["view", "0x403000", "--c", "--deref-syms"]),
     );
     assert!(!none.contains("<<lyse:"));
 
-    // --rodata: hex-only bytes, never decoded; string targets and code refs are excluded.
     let ro = ok_stdout(
         "rodata",
         &fx.run_ws(&["view", "0x401000", "--c", "--rodata"]),
     );
-    // The table runs to the next referenced object and stops before the import-name
-    // bytes at 0x404100: a C initializer, tagged, never the symbol's bytes.
     assert!(
         ro.contains(
             "\n// rodata 0x404040 (192B) [aes-sbox] u8[192] = {\n//   0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,"
@@ -3347,7 +3172,6 @@ fn test_view_wave2_deref_syms_rodata_and_ctx_tags() {
     assert_no_leak("rodata", &ro);
     assert_out_cap("rodata", &ro);
 
-    // All disclosures together on the >200-line function stay inside INV-OUT-1.
     let all = ok_stdout(
         "all disclosures",
         &fx.run_ws(&[
@@ -3363,7 +3187,6 @@ fn test_view_wave2_deref_syms_rodata_and_ctx_tags() {
     assert_out_cap("all disclosures", &all);
     assert!(all.contains("<<lyse:untrusted kind=sym "));
 
-    // Flags that do not apply.
     for args in [
         &["view", "idx/functions.tsv", "--rodata"][..],
         &["view", "idx/functions.tsv", "--depth", "1"],
@@ -3376,7 +3199,6 @@ fn test_view_wave2_deref_syms_rodata_and_ctx_tags() {
         assert_eq!(exit_code(&fx.run_ws(args)), 2, "{args:?}");
     }
 
-    // The status triage lists every app function of a small binary, with tags.
     let st = ok_stdout("status", &fx.run_ws(&["status"]));
     assert!(st.contains("app_fns_listed=all (3); view them all: lyse view --all --c --wait"));
     assert!(
@@ -3393,7 +3215,6 @@ fn test_view_wave2_match_all_and_depth_slices() {
     let d = install_daemon_facts(&fx);
     install_wave2_facts(&fx);
 
-    // --match without a target: code plus the verified framed symbol in one call.
     let m = ok_stdout(
         "match sym",
         &fx.run_ws(&["view", "--match", "TARGET_SYMBOL", "--c"]),
@@ -3415,7 +3236,6 @@ fn test_view_wave2_match_all_and_depth_slices() {
     assert_eq!(exit_code(&zero), 0);
     assert_eq!(stdout_of(&zero), "# 0 functions matched\n");
 
-    // --all: app functions only, in VA order, under INV-OUT-1.
     let all = ok_stdout("all", &fx.run_ws(&["view", "--all", "--c"]));
     assert!(all.starts_with("# all: 3 of 3 app function(s)\n"), "{all}");
     let ctx: Vec<&str> = all.lines().filter(|l| l.starts_with("// ctx: ")).collect();
@@ -3436,7 +3256,6 @@ fn test_view_wave2_match_all_and_depth_slices() {
     assert!(all_d.contains("[aes-sbox]"), "{all_d}");
     assert_out_cap("all + disclosures", &all_d);
 
-    // --depth: BFS over app call edges; library and unknown callees are not pulled in.
     let d1 = ok_stdout(
         "depth 1",
         &fx.run_ws(&["view", "0x402000", "--depth", "1", "--c"]),
@@ -3463,7 +3282,6 @@ fn test_view_wave2_match_all_and_depth_slices() {
     assert!(pos("// ctx: fn=0x401000 ") < pos("// ctx: fn=0x403000 "));
     assert!(!d2.contains("fn=0x405000"));
     assert_out_cap("depth 2", &d2);
-    // Cycles are visited once: 0x403000 -> 0x401000 -> 0x403000.
     let cyc = ok_stdout(
         "cycle",
         &fx.run_ws(&["view", "0x403000", "--depth", "2", "--c"]),
@@ -3476,7 +3294,6 @@ fn test_view_wave2_match_all_and_depth_slices() {
         "{cyc}"
     );
     assert_eq!(cyc.matches("// ctx: ").count(), 2);
-    // Depth 0 is a plain view.
     let d0 = ok_stdout(
         "depth 0",
         &fx.run_ws(&["view", "0x402000", "--depth", "0", "--c"]),
@@ -3484,7 +3301,6 @@ fn test_view_wave2_match_all_and_depth_slices() {
     assert!(!d0.contains("// slice:"));
     assert_eq!(d0.matches("// ctx: ").count(), 1);
 
-    // Usage errors.
     for args in [
         &["view", "--c"][..],
         &["view", "--all", "--match", "x", "--c"],
@@ -3494,7 +3310,6 @@ fn test_view_wave2_match_all_and_depth_slices() {
         assert_eq!(exit_code(&fx.run_ws(args)), 2, "{args:?}");
     }
 
-    // Tampered symbol bytes: --match fails INV-RED-6 verification, never discloses.
     let sample_path = fx
         .state_dir
         .join("samples")
@@ -3545,7 +3360,6 @@ fn test_view_wave2_all_many_functions_stays_within_out_cap() {
         "{out}"
     );
     assert_out_cap("all 83", &out);
-    // Each shown function keeps a useful window; the rest come with an exact next command.
     let shown = out.matches("// lyse gen=42 ").count();
     assert!((4..64).contains(&shown), "{shown} functions shown:\n{out}");
     let last = out.lines().last().unwrap();
@@ -3571,14 +3385,12 @@ fn test_view_wave2_all_many_functions_stays_within_out_cap() {
         "{m}"
     );
     assert_out_cap("match 83", &m);
-    // `--match` always discloses symbols, so its continuation does too.
     assert!(m.trim_end().ends_with(" --c --wait --deref-syms"), "{m}");
 }
 
 #[test]
 fn test_view_trailer_decodes_fail_args_from_claim_domain() {
     let fx = TestFixture::new("w2-trailer-args");
-    // The fixture's failing check on `cl-impl` stores `fail_input_hex=deadbeef`.
     let claims_path = fx.state_dir.join("trust-pub").join("claims.db");
     let c = Connection::open(&claims_path).unwrap();
     c.execute_batch("ALTER TABLE claim_impl ADD COLUMN value_blob BLOB")
@@ -3645,7 +3457,6 @@ fn test_check_fail_args_and_inconclusive_hints() {
         )
         .unwrap();
     }
-    // `w-verify` layout: 8-byte LE integers, buffers as present flag + u32 len + bytes.
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let fail_hex = format!(
         "{}{}01{}deadbe00",
@@ -3691,7 +3502,6 @@ fn test_check_fail_args_and_inconclusive_hints() {
         )),
         "{fail_out}"
     );
-    // INV-ATT-5: no target outputs or seeds.
     for w in ["expected", "got=", "seed", "return="] {
         assert!(!fail_out.contains(w), "{w} in {fail_out}");
     }
@@ -3712,7 +3522,6 @@ fn test_check_fail_args_and_inconclusive_hints() {
         "# hint: candidate must be freestanding C17 (stdint.h/stddef.h/stdbool.h/limits.h available; no libc headers or globals)\n"
     ));
 
-    // No usable input domain: fail_args is omitted, never an error.
     let no_domain = run("4");
     assert_eq!(exit_code(&no_domain), 10);
     let nd = stdout_of(&no_domain);
@@ -3746,11 +3555,6 @@ fn test_review_v2_r1_s1_s2_s3_s5_regressions() {
         .join(fx.slice_sha256.to_string());
     let mut sample = fs::read(&sample_path).unwrap();
 
-    // S1: Mach-O `__TEXT,__const`-style `r-x` segment data outside any function body.
-    // Put a 16-byte AES S-box prefix (starts with printable ASCII `"c|w{"`, followed by 0xf2!)
-    // AND a 4-byte NUL-terminated string `"abcd\0"` in an `r-x` segment at 0x401180 / 0x4011a0
-    // (outside fn 0x401000..0x401040). Also add a ref inside fn 0x401000 (0x401010) which must
-    // be excluded!
     let sbox: [u8; 16] = [
         0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab,
         0x76,
@@ -3760,7 +3564,6 @@ fn test_review_v2_r1_s1_s2_s3_s5_regressions() {
     fs::write(&sample_path, &sample).unwrap();
 
     let conn = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
-    // Ensure `fn` has `flags` column and set flags on 0x401000.
     let _ = conn.execute_batch("ALTER TABLE fn ADD COLUMN flags INTEGER NOT NULL DEFAULT 0");
     conn.execute(
         "UPDATE fn SET flags = ?1 WHERE entry_va = 0x401000",
@@ -3769,7 +3572,6 @@ fn test_review_v2_r1_s1_s2_s3_s5_regressions() {
         )],
     )
     .unwrap();
-    // S2: T0 records the 4-byte printable prefix `"c|w{"` of the AES S-box AND `"abcd"` in `str`.
     let sbox_str_h = format!(
         "str@0x401180#{}",
         &Sha256::digest(&sbox[..4]).to_hex()[..12]
@@ -3785,10 +3587,6 @@ fn test_review_v2_r1_s1_s2_s3_s5_regressions() {
         [&nul_str_h],
     )
     .unwrap();
-    // Xrefs from 0x401000 to:
-    //  - 0x401180 (r-x outside fn, non-NUL-terminated AES S-box -> MUST appear!)
-    //  - 0x4011a0 (r-x outside fn, NUL-terminated "abcd\0" -> MUST be excluded!)
-    //  - 0x401010 (r-x inside fn 0x401000..0x401040 -> MUST be excluded!)
     for to_va in [0x401180i64, 0x4011a0i64, 0x401010i64] {
         conn.execute(
             "INSERT INTO xref(from_va, to_va, fn_va, kind) VALUES (0x401004, ?1, 0x401000, 'data')",
@@ -3798,7 +3596,6 @@ fn test_review_v2_r1_s1_s2_s3_s5_regressions() {
     }
     drop(conn);
 
-    // S1 + S2: `view 0x401000 --c --rodata` shows 0x401180 hex S-box, excludes 0x4011a0 & 0x401010.
     let out = ok_stdout(
         "S1+S2 rodata in r-x",
         &fx.run_ws(&["view", "0x401000", "--c", "--rodata"]),
@@ -3828,7 +3625,6 @@ fn test_review_v2_r1_s1_s2_s3_s5_regressions() {
         "S1/S2 missing AES S-box hex preview: {out}"
     );
 
-    // S3: filtered `view idx/functions.tsv --app-only` includes `tags` header & column.
     let fns = ok_stdout(
         "S3 filtered idx/functions.tsv tags",
         &fx.run_ws(&["view", "idx/functions.tsv", "--app-only"]),
@@ -3845,7 +3641,6 @@ fn test_review_v2_r1_s1_s2_s3_s5_regressions() {
         "S3 missing decoded flags column: {fns}"
     );
 
-    // S5: `status` schema includes `flags`, and `--help` lists new `view` flags.
     let st = ok_stdout("S5 status schema", &fx.run_ws(&["status"]));
     assert!(
         st.contains("fn(entry_va,size,name,lib,n_blocks,sym,flags)"),
@@ -3856,10 +3651,6 @@ fn test_review_v2_r1_s1_s2_s3_s5_regressions() {
         assert!(help.contains(flag), "S5 missing {flag} in --help: {help}");
     }
 }
-
-// ---------------------------------------------------------------------------
-// V3-2C: blocking defaults, native hints, richer `view`, `diff`, `query`.
-// ---------------------------------------------------------------------------
 
 fn stderr_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
@@ -3878,8 +3669,6 @@ fn copy_dir(src: &Path, dst: &Path) {
     }
 }
 
-/// Publish a second workspace (an "older build"): the current sample with one code byte
-/// changed, its own MANIFEST and `facts.db` copy. Returns its slice and directory.
 fn make_sibling_ws(fx: &TestFixture) -> (SliceSha256, PathBuf) {
     let cur = fx.slice_sha256.to_string();
     let mut sample = fs::read(fx.state_dir.join("samples").join(&cur)).unwrap();
@@ -3909,7 +3698,6 @@ fn test_v3_view_blocks_by_default_degrades_and_no_wait() {
     let ws = fx.ws_dir.clone();
     let stale = fs::read(ws.join("fn").join("0x403000.c")).unwrap();
 
-    // 1) No flag: ViewMiss{wait, 15s} + WaitJob{15}; the render published meanwhile prints.
     let listener = UnixListener::bind(&sock_path).unwrap();
     let ws1 = ws.clone();
     let server = thread::spawn(move || {
@@ -3976,7 +3764,6 @@ fn test_v3_view_blocks_by_default_degrades_and_no_wait() {
         }
     );
 
-    // 2) The implicit bound expires: exit 3 (miss) with the job ID, not E_TIMEOUT.
     fs::write(ws.join("fn").join("0x403000.c"), &stale).unwrap();
     fs::remove_file(&sock_path).unwrap();
     let running = DaemonResponse::JobStatus {
@@ -4011,7 +3798,6 @@ fn test_v3_view_blocks_by_default_degrades_and_no_wait() {
         }
     ));
 
-    // 3) `--wait` keeps the old contract: a timeout is E_TIMEOUT (exit 8).
     fs::remove_file(&sock_path).unwrap();
     let server = serve_script(
         UnixListener::bind(&sock_path).unwrap(),
@@ -4027,7 +3813,6 @@ fn test_v3_view_blocks_by_default_degrades_and_no_wait() {
     assert_eq!(exit_code(&out), 8, "stderr: {}", stderr_of(&out));
     server.join().unwrap();
 
-    // 4) `--no-wait` queues and returns the job ID at once.
     fs::remove_file(&sock_path).unwrap();
     let server = serve_script(
         UnixListener::bind(&sock_path).unwrap(),
@@ -4049,7 +3834,6 @@ fn test_v3_view_blocks_by_default_degrades_and_no_wait() {
         }
     ));
 
-    // `--wait` and `--no-wait` conflict; unknown flags name the valid ones.
     let out = fx.run_ws(&["view", "0x403000", "--c", "--wait", "--no-wait"]);
     assert_eq!(exit_code(&out), 2, "stderr: {}", stderr_of(&out));
     let out = fx.run_ws(&["view", "0x401000", "--bogus"]);
@@ -4148,8 +3932,6 @@ fn test_v3_status_hints_siblings_and_diff() {
     let (old_slice, old_dir) = make_sibling_ws(&fx);
     let old_prefix = old_slice.to_string()[..12].to_string();
 
-    // The old build: 0x401000 had another body and no call to the second import,
-    // 0x403000 did not exist, 0x409000 did, and the UTF-16 string was absent.
     let c = Connection::open(old_dir.join("facts.db")).unwrap();
     c.execute(
         "UPDATE fn SET fn_hash = ?1, fn_content_hash = ?1 WHERE entry_va = 4198400",
@@ -4181,7 +3963,6 @@ fn test_v3_status_hints_siblings_and_diff() {
     )
     .unwrap();
 
-    // `status`: sibling workspace IDs and the 3-line hint block; the footer stays last.
     let text = ok_stdout("status", &fx.run_ws(&["status"]));
     let lines: Vec<&str> = text.lines().collect();
     assert!(
@@ -4200,7 +3981,6 @@ fn test_v3_status_hints_siblings_and_diff() {
     assert!(lines.last().unwrap().starts_with("# lyse gen=42"), "{text}");
     assert_out_cap("status", &text);
 
-    // `diff <old>` against the current workspace.
     let out = fx.run_ws(&["diff", &old_prefix]);
     let text = ok_stdout("diff", &out);
     assert!(text.contains("0x401000"), "{text}");
@@ -4216,14 +3996,12 @@ fn test_v3_status_hints_siblings_and_diff() {
     assert_no_leak("diff", &text);
     assert_out_cap("diff", &text);
 
-    // One function in focus.
     let out = fx.run_ws(&["diff", &old_prefix, "--fn", "0x401000", "--c"]);
     let text = ok_stdout("diff --fn", &out);
     assert!(text.contains("+    return a + 1;"), "{text}");
     assert_no_leak("diff --fn", &text);
     assert_out_cap("diff --fn", &text);
 
-    // Same workspace on both sides is a usage error.
     let cur_prefix = fx.slice_sha256.to_string()[..12].to_string();
     let out = fx.run_ws(&["diff", &cur_prefix]);
     assert_eq!(exit_code(&out), 2, "{}", stdout_of(&out));
@@ -4233,7 +4011,6 @@ fn test_v3_status_hints_siblings_and_diff() {
         stderr_of(&out)
     );
 
-    // With no `<ws_old>`, the sole sibling is the old side.
     let text = ok_stdout("diff (auto)", &fx.run_ws(&["diff"]));
     assert!(text.contains("-    return a - 1;"), "{text}");
     let out = fx.run_ws(&["diff", &old_prefix, "--wat"]);
@@ -4245,15 +4022,12 @@ fn test_v3_status_hints_siblings_and_diff() {
     );
 }
 
-/// `lyse diff` with no `<ws_old>`: none, one, or several sibling workspaces, and a
-/// file path where a workspace prefix belongs.
 #[test]
 fn test_v8_diff_zero_arg_resolves_sole_sibling() {
     let fx = TestFixture::new("v8-diff-auto");
     install_daemon_facts(&fx);
     let cur16 = fx.slice_sha256.to_string()[..16].to_string();
 
-    // No sibling yet; a 64-hex directory without `MANIFEST` (even with `facts.db`) does not count.
     let stray = SliceSha256::digest(b"half-published").to_string();
     let stray_dir = fx.state_dir.join("ws").join(&stray);
     fs::create_dir_all(&stray_dir).unwrap();
@@ -4268,7 +4042,6 @@ fn test_v8_diff_zero_arg_resolves_sole_sibling() {
     );
     assert!(stdout_of(&out).is_empty());
 
-    // A file path where a prefix belongs gets the hex-prefix hint, for either side.
     for args in [
         &["diff", "../v2/libfoo.so"][..],
         &["diff", "./v2"],
@@ -4289,14 +4062,12 @@ fn test_v8_diff_zero_arg_resolves_sole_sibling() {
             "{err}"
         );
     }
-    // The same workspace on both sides: a one-line recovery hint follows.
     let out = fx.run_ws(&["diff", &cur16, &cur16]);
     assert_eq!(exit_code(&out), 2, "{}", stdout_of(&out));
     let err = stderr_of(&out);
     assert!(err.contains("both sides name the same workspace"), "{err}");
     assert!(err.contains("\n# hint: "), "{err}");
 
-    // Exactly one sibling: auto-selected, noted before the summary header.
     let (old_slice, old_dir) = make_sibling_ws(&fx);
     let old16 = old_slice.to_string()[..16].to_string();
     let c = Connection::open(old_dir.join("facts.db")).unwrap();
@@ -4323,7 +4094,6 @@ fn test_v8_diff_zero_arg_resolves_sole_sibling() {
     assert!(lines.last().unwrap().starts_with("# lyse gen="), "{text}");
     assert_no_leak("diff (auto)", &text);
     assert_out_cap("diff (auto)", &text);
-    // The focus form resolves the same way.
     let text = ok_stdout(
         "diff (auto) --fn",
         &fx.run_ws(&["diff", "--fn", "0x401000"]),
@@ -4333,11 +4103,9 @@ fn test_v8_diff_zero_arg_resolves_sole_sibling() {
         "{text}"
     );
     assert!(text.contains("0x401000"), "{text}");
-    // An explicit `<ws_old>` prints no note.
     let text = ok_stdout("diff old", &fx.run_ws(&["diff", &old16]));
     assert!(text.starts_with("# diff old="), "{text}");
 
-    // Two siblings: a usage error listing both prefixes.
     let second = SliceSha256::digest(b"another-build").to_string();
     copy_dir(&old_dir, &fx.state_dir.join("ws").join(&second));
     let out = fx.run_ws(&["diff"]);
@@ -4353,7 +4121,6 @@ fn test_v8_diff_zero_arg_resolves_sole_sibling() {
         "{err}"
     );
     assert!(stdout_of(&out).is_empty());
-    // An explicit prefix still works with several siblings.
     let text = ok_stdout("diff old (2 siblings)", &fx.run_ws(&["diff", &old16]));
     assert!(text.contains(&format!("# diff old={old16}")), "{text}");
 }
@@ -4382,7 +4149,6 @@ fn test_v3_query_paths_consts_suspicious() {
     );
     assert!(text.contains("0x403000"), "{text}");
 
-    // A code byte pattern maps to its function.
     let text = ok_stdout(
         "query consts hex",
         &fx.run_ws(&["query", "consts", "4889e5"]),
@@ -4390,7 +4156,6 @@ fn test_v3_query_paths_consts_suspicious() {
     assert!(text.contains("0x401000"), "{text}");
     assert_no_leak("query consts hex", &text);
 
-    // Text needles are found but never echoed (only their size).
     let out = fx.run_ws(&["query", "consts", "str:IGNORE PREVIOUS"]);
     let text = ok_stdout("query consts text", &out);
     assert!(text.contains("0x404"), "{text}");
@@ -4406,7 +4171,6 @@ fn test_v3_query_paths_consts_suspicious() {
     let out = fx.run_ws(&["query", "consts", "0x1122334455667788"]);
     assert_eq!(exit_code(&out), 5, "{}", stdout_of(&out));
 
-    // `strcpy` is an unsafe-copy import; `memcpy` alone is too common to rank.
     let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
     c.execute(
         "UPDATE imp SET safe_token = 'strcpy' WHERE slot_va = 4227072",
@@ -4428,7 +4192,6 @@ fn test_v3_query_paths_consts_suspicious() {
     assert_no_leak("query suspicious", &text);
     assert_out_cap("query suspicious", &text);
 
-    // SQL keeps working through both spellings.
     for verb in ["q", "query"] {
         let text = ok_stdout(
             verb,
@@ -4452,7 +4215,6 @@ fn test_v3_view_outline_and_cap_hint() {
     let fx = TestFixture::new("v3-outline");
     install_daemon_facts(&fx);
 
-    // The fixture's 254-line render hits the 200-line cap: stderr points to --outline.
     let out = fx.run_ws(&["view", "0x402000", "--c"]);
     let text = ok_stdout("view big", &out);
     assert_out_cap("view big", &text);
@@ -4493,7 +4255,6 @@ fn test_v3_view_outline_and_cap_hint() {
     assert_no_leak("view --outline", &text);
     assert_out_cap("view --outline", &text);
 
-    // The printed --lines range opens exactly that block.
     let sw = text
         .lines()
         .find(|l| l.starts_with("--lines ") && l.contains("switch"))
@@ -4507,7 +4268,6 @@ fn test_v3_view_outline_and_cap_hint() {
     assert!(block.contains("switch (op) {"), "{sw}: {block}");
     assert!(block.contains("case 5:"), "{sw}: {block}");
 
-    // Small functions print in full even with --outline.
     let text = ok_stdout(
         "small --outline",
         &fx.run_ws(&["view", "0x401000", "--c", "--outline"]),
@@ -4538,7 +4298,6 @@ fn test_v3_view_t3_dispatches_view_deep() {
     );
     let out = fx.run_ws(&["view", "0x401000", "--c", "--t3"]);
     let text = ok_stdout("view --t3", &out);
-    // No Ghidra render was published: the Kuna render shows, labeled.
     assert!(text.contains("// t3 0x401000:"), "{text}");
     assert!(text.contains("engine=kuna"), "{text}");
     assert!(text.contains("return a + 1;"), "{text}");
@@ -4646,12 +4405,6 @@ fn test_v3_open_preanalyze() {
     server.join().unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// V4-1C: typed `mem` C arrays, candidate-only compile_error diagnostics,
-// `--depth 3`, and the reserved `--rodata` budget.
-// ---------------------------------------------------------------------------
-
-/// The standard CRC-32 table (polynomial 0xedb88320), little-endian words.
 fn crc32_table_le() -> Vec<u8> {
     let mut out = Vec::with_capacity(1024);
     for n in 0u32..256 {
@@ -4668,8 +4421,6 @@ fn crc32_table_le() -> Vec<u8> {
     out
 }
 
-/// Map a 1 KiB CRC-32 table at VA 0x405000 (file offset 0x400) in its own `.rodata`
-/// segment.
 fn install_crc_table(fx: &TestFixture) {
     let sample_path = fx
         .state_dir
@@ -4680,7 +4431,6 @@ fn install_crc_table(fx: &TestFixture) {
     sample.extend_from_slice(&crc32_table_le());
     fs::write(&sample_path, &sample).unwrap();
     let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
-    // The two fixture schemas name the permission column `perms` or `perm`.
     let perm_col = if c.prepare("SELECT perm FROM seg").is_ok() {
         "perm"
     } else {
@@ -4695,7 +4445,6 @@ fn install_crc_table(fx: &TestFixture) {
     .unwrap();
 }
 
-/// Hex numbers, C punctuation, and fixed header words only (INV-RED-7).
 fn assert_typed_mem_numeric(label: &str, text: &str) {
     assert_no_leak(label, text);
     for needle in ["hello", "IGNORE", "<<lyse:", "custom_target"] {
@@ -4730,13 +4479,11 @@ fn test_mem_typed_c_arrays_and_hex_alias() {
     let fx = TestFixture::new("v4-mem");
     install_crc_table(&fx);
 
-    // --hex is the default hex dump.
     let plain = ok_stdout("mem", &fx.run_ws(&["mem", "0x404000", "32"]));
     let hex = ok_stdout("mem --hex", &fx.run_ws(&["mem", "0x404000", "32", "--hex"]));
     assert_eq!(plain, hex);
     assert!(hex.starts_with("0x00404000: 68 65 6c 6c 6f 0a"));
 
-    // A 1 KiB u32 table: one call, paste-ready, tagged, well inside INV-OUT-1.
     let crc = ok_stdout(
         "mem --u32",
         &fx.run_ws(&["mem", "0x405000", "1024", "--u32"]),
@@ -4760,7 +4507,6 @@ fn test_mem_typed_c_arrays_and_hex_alias() {
     assert_out_cap("mem --u32", &crc);
     assert_typed_mem_numeric("mem --u32", &crc);
 
-    // --be reverses each element.
     let be = ok_stdout(
         "mem --u32 --be",
         &fx.run_ws(&["mem", "0x405000", "0x10", "--u32", "--be"]),
@@ -4770,7 +4516,6 @@ fn test_mem_typed_c_arrays_and_hex_alias() {
         "// mem 0x405000 16B uint32_t be [crc32-table] (bind: --data 0x405000:16:u32be)\nstatic const uint32_t dat_405000[4] = {\n    0x00000000, 0x96300777, 0x2c610eee, 0xba510999, /* 0x405000 */\n};\n"
     );
 
-    // u8 / u16 / u64 over the planted prompt-injection string: numbers only.
     let u8s = ok_stdout("mem --u8", &fx.run_ws(&["mem", "0x404000", "32", "--u8"]));
     assert!(u8s.contains(
         "static const uint8_t dat_404000[32] = {\n    0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x0a, 0x3c, 0x3c,"
@@ -4790,14 +4535,12 @@ fn test_mem_typed_c_arrays_and_hex_alias() {
     assert!(u64s.ends_with("};\n// note: 4 trailing bytes ignored (length not a multiple of 8)\n"));
     assert_typed_mem_numeric("mem --u64", &u64s);
 
-    // .bss reads are zero-filled and say so.
     let bss = ok_stdout("mem bss", &fx.run_ws(&["mem", "0x602000", "8", "--u32"]));
     assert!(
         bss.contains("// note: 8 bytes are zero-filled .bss\n"),
         "{bss}"
     );
 
-    // Conflicting or orphan mode flags are usage errors.
     for args in [
         &["mem", "0x405000", "16", "--u8", "--u32"][..],
         &["mem", "0x405000", "16", "--ascii", "--u32"],
@@ -4810,7 +4553,6 @@ fn test_mem_typed_c_arrays_and_hex_alias() {
         assert!(stderr_of(&out).contains("E_INVALID_REQUEST"), "{args:?}");
     }
 
-    // The largest dump spills instead of breaking INV-OUT-1.
     let big = ok_stdout("mem big", &fx.run_ws(&["mem", "0x602000", "4096", "--u8"]));
     assert_out_cap("mem big", &big);
     assert!(
@@ -4825,7 +4567,6 @@ fn test_view_depth3_and_rodata_reserve_under_depth() {
     install_daemon_facts(&fx);
     install_wave2_facts(&fx);
     install_crc_table(&fx);
-    // The >200-line root 0x402000 reads the 1 KiB CRC table; its callees follow it.
     let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
     c.execute_batch("INSERT INTO xref VALUES (4202500, 4214784, 4202496, 'data_read');")
         .unwrap();
@@ -4838,9 +4579,6 @@ fn test_view_depth3_and_rodata_reserve_under_depth() {
     assert!(d3.starts_with("// slice: depth=3 expanded "), "{d3}");
     assert_out_cap("depth 3", &d3);
 
-    // The >200-line root and two callees share the page, yet both tables print whole
-    // (without the reserve the root's half share is 33 lines: the table fell back to
-    // a 32-byte preview).
     let ro = ok_stdout(
         "depth 2 rodata",
         &fx.run_ws(&["view", "0x402000", "--depth", "2", "--c", "--rodata"]),
@@ -4851,7 +4589,6 @@ fn test_view_depth3_and_rodata_reserve_under_depth() {
     );
     assert!(ro.contains("\n// rodata 0x404040 ("), "{ro}");
     assert_eq!(ro.matches("// rodata ").count(), 2, "{ro}");
-    // Each table follows the function that reads it.
     let at = |needle: &str| {
         ro.find(needle)
             .unwrap_or_else(|| panic!("{needle} in {ro}"))
@@ -4866,7 +4603,6 @@ fn test_view_depth3_and_rodata_reserve_under_depth() {
 
 #[test]
 fn test_check_compile_error_shows_candidate_clang_errors_only() {
-    // Needs a local clang (the nix dev shell has one).
     let Some(real_clang) = std::env::var_os("LYSE_VERIFY_CLANG")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -4886,7 +4622,6 @@ fn test_check_compile_error_shows_candidate_clang_errors_only() {
     let fx = TestFixture::new("v4-cdiag");
     install_daemon_facts(&fx);
     let slice = fx.slice_sha256.to_string();
-    // A wrapper records every argument and the working directory, then runs clang.
     let log = fx.root.join("clang-args.log");
     let wrapper = fx.root.join("clang-wrapper.sh");
     fs::write(
@@ -4930,7 +4665,6 @@ fn test_check_compile_error_shows_candidate_clang_errors_only() {
         [&slice],
     )
     .unwrap();
-    // Missing `;` after the return statement on line 2.
     conn.execute(
         "INSERT INTO claim_impl VALUES (1, ?1, x'')",
         ["uint32_t f(uint32_t a) {\n    return a ^ 0x5a\n}\n"],
@@ -4943,7 +4677,6 @@ fn test_check_compile_error_shows_candidate_clang_errors_only() {
     .unwrap();
     drop(conn);
 
-    // F12: the target binary is not needed (and not reachable) for the diagnostic.
     let sample_path = fx.state_dir.join("samples").join(&slice);
     fs::remove_file(&sample_path).unwrap();
 
@@ -5000,7 +4733,6 @@ fn test_check_compile_error_shows_candidate_clang_errors_only() {
     assert!(!stderr.contains("<stdin>"), "{stderr}");
     assert!(!stderr.contains(&fx.root.display().to_string()), "{stderr}");
 
-    // clang got only fixed flags and `-` (stdin): no path into the state dir or workspace.
     let logged = fs::read_to_string(&log).unwrap();
     let mut entries: Vec<&str> = logged.lines().collect();
     let cwd = entries.pop().unwrap();
@@ -5015,8 +4747,6 @@ fn test_check_compile_error_shows_candidate_clang_errors_only() {
         assert!(!arg.contains(&slice[..12]), "workspace id in {arg:?}");
     }
 
-    // INV-CLM-1 / INV-RED-6: a hostile `_Static_assert` message containing a fake
-    // frame terminator and raw ANSI escape bytes is escaped inside one `claim-impl` frame.
     let conn = Connection::open(&claims_path).unwrap();
     conn.execute(
         "UPDATE claim_impl SET source = ?1 WHERE claim_id = 1",
@@ -5076,17 +4806,11 @@ fn test_check_compile_error_shows_candidate_clang_errors_only() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Track V5-5A integration tests: semantics indexer, inline .rodata, semantic
-// guard-diff + fingerprint matching, and single-call `lyse dossier`.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_v5_semantics_status_and_query_enrichment() {
     let fx = TestFixture::new("v5-sem");
     install_daemon_facts(&fx);
 
-    // 0x401000: xxhash64 in cached asm
     let hdr_asm_1 = FnFileHeader {
         generation: 42,
         entry_va: 0x401000,
@@ -5106,7 +4830,6 @@ fn test_v5_semantics_status_and_query_enrichment() {
     )
     .unwrap();
 
-    // 0x402000: SIMD vector (>=8 SSE insns) + LCG constant
     let hdr_asm_2 = FnFileHeader {
         generation: 42,
         entry_va: 0x402000,
@@ -5133,7 +4856,6 @@ fn test_v5_semantics_status_and_query_enrichment() {
     )
     .unwrap();
 
-    // 0x403000: alloc-mul + signed-cmp-guard + unbounded-copy + process-api
     let hdr_asm_3 = FnFileHeader {
         generation: 42,
         entry_va: 0x403000,
@@ -5156,7 +4878,6 @@ fn test_v5_semantics_status_and_query_enrichment() {
     )
     .unwrap();
 
-    // `lyse status`: algo: & audit_hints: lines + 3 tips lines advertising `dossier`.
     let st = ok_stdout("v5 status", &fx.run_ws(&["status"]));
     let lines: Vec<&str> = st.lines().collect();
     assert!(
@@ -5184,7 +4905,6 @@ fn test_v5_semantics_status_and_query_enrichment() {
     assert_no_leak("v5 status", &st);
     assert_out_cap("v5 status", &st);
 
-    // `lyse query consts` with immediate and with closed algo tag.
     let qc_imm = ok_stdout(
         "v5 query consts imm",
         &fx.run_ws(&["query", "consts", "0x9e3779b185ebca87"]),
@@ -5202,7 +4922,6 @@ fn test_v5_semantics_status_and_query_enrichment() {
     assert!(qc_tag.contains("algo=xxhash64"), "{qc_tag}");
     assert_no_leak("v5 query consts tag", &qc_tag);
 
-    // `lyse query suspicious` enriched with algo= and audit= tags.
     let qs = ok_stdout("v5 query suspicious", &fx.run_ws(&["query", "suspicious"]));
     assert!(qs.contains("0x403000 ") && qs.contains("audit="), "{qs}");
     assert!(
@@ -5213,15 +4932,11 @@ fn test_v5_semantics_status_and_query_enrichment() {
     assert_out_cap("v5 query suspicious", &qs);
 }
 
-/// V8: above 2,000 functions `lyse status` skips the full semantic scan but still
-/// reports `algo:` from one bounded raw-constant pass over code and `.rodata`.
 #[test]
 fn test_v8_status_large_binary_algo_fast_path() {
     let fx = TestFixture::new("v8-large-algo");
     install_daemon_facts(&fx);
 
-    // Code: `movabs rax, XXH64_PRIME64_1` inside app fn 0x401000 (file off 0x20).
-    // `.rodata`: AES S-box head at 0x404040 (file off 0x240), read by app fn 0x403000.
     let sample_path = fx
         .state_dir
         .join("samples")
@@ -5235,7 +4950,6 @@ fn test_v8_status_large_binary_algo_fast_path() {
     ]);
     fs::write(&sample_path, &sample).unwrap();
 
-    // Grow the snapshot to 2,100 app functions (+1 lib) so `status` takes the fast path.
     let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
     c.execute(
         "INSERT INTO xref VALUES (?1, ?2, ?3, 'data_read')",
@@ -5273,10 +4987,8 @@ fn test_v8_status_large_binary_algo_fast_path() {
     assert_eq!(algo.len(), 1, "{st}");
     assert!(algo[0].contains("0x401000[xxhash64]"), "{st}");
     assert!(algo[0].contains("0x403000[aes-sbox]"), "{st}");
-    // Library fn 0x405000 and the string-only fn 0x402000 are never tagged.
     assert!(!algo[0].contains("0x405000"), "{st}");
     assert!(!algo[0].contains("0x402000"), "{st}");
-    // The fast path emits only closed `algo:` tags: no audit scan on huge snapshots.
     assert!(!st.lines().any(|l| l.starts_with("audit_hints: ")), "{st}");
     assert!(st.contains("app_fns=2100"), "{st}");
     assert_no_leak("v8 large status", &st);
@@ -5288,11 +5000,6 @@ fn test_v5_view_inline_rodata_annotations_and_string_exclusion() {
     let fx = TestFixture::new("v5-inline-ro");
     install_daemon_facts(&fx);
 
-    // Plant numeric constants in `.rodata` (VA 0x404000 == file_off 0x200):
-    //   0x404000..0x40403d: planted prompt-injection string in `str` table (MUST be skipped!)
-    //   0x404060 (off 0x260): 16B repeated u32le {0x2545f491 x4}
-    //   0x404070 (off 0x270): 16B distinct u32le lanes
-    //   0x404080 (off 0x280): 8B scalar 0x01020304deadbeef
     let sample_path = fx
         .state_dir
         .join("samples")
@@ -5410,8 +5117,6 @@ fn test_v5_diff_semantic_guard_and_relocated_fingerprint() {
     let (old_slice, old_dir) = make_sibling_ws(&fx);
     let old_prefix = old_slice.to_string()[..12].to_string();
 
-    // Modify 0x401000 between old and new: added bounds guard, const 0x40->0x80, strcpy->memcpy,
-    // plus a raw non-allowlisted target symbol that must NOT leak into `# semantic:`.
     let c_old = Connection::open(old_dir.join("facts.db")).unwrap();
     c_old
         .execute(
@@ -5419,7 +5124,6 @@ fn test_v5_diff_semantic_guard_and_relocated_fingerprint() {
             [Sha256::digest(b"fn-401000-old-v5").to_string()],
         )
         .unwrap();
-    // Plant a stripped function at 0x408000 in old (4227072+4096 = 4231168? use 0x408000 = 4227072 -> wait 0x408000 is 4227072, use 0x409000 = 4231168 and 0x409400 = 4232192).
     c_old
         .execute(
             "INSERT INTO fn VALUES (4231168, 96, 'sub_409000', 0, 4, 0, ?1, 'lyse-fnhash-v1', ?1, 40, 40, 'lyse-disasm', NULL)",
@@ -5473,7 +5177,6 @@ fn test_v5_diff_semantic_guard_and_relocated_fingerprint() {
     )
     .unwrap();
 
-    // Relocated function: old 0x409000 -> new 0x409400 with added `jbe` guard.
     fs::write(
         old_dir.join("fn").join("0x409000.asm"),
         format!(
@@ -5513,10 +5216,8 @@ fn test_v5_diff_semantic_guard_and_relocated_fingerprint() {
     assert!(text.contains("+call: memcpy"), "{text}");
     assert!(text.contains("-call: strcpy"), "{text}");
     assert!(text.contains("const: 0x40 -> 0x80"), "{text}");
-    // Relocated function matched via fingerprint fallback `[fp]`.
     assert!(text.contains("~ 0x409400<-0x409000"), "{text}");
     assert!(text.contains("[fp]"), "{text}");
-    // Raw symbol must NOT appear in any `# semantic:` line.
     for line in text.lines().filter(|l| l.starts_with("# semantic:")) {
         assert!(!line.contains("raw_evil_secret_fn"), "{line}");
     }
@@ -5531,8 +5232,6 @@ fn test_v5_dossier_function_audit_and_diff() {
     install_wave2_facts(&fx);
     install_crc_table(&fx);
 
-    // Plant vector constant at 0x404080 (non-overlapping with strings or AES S-box at 0x404040)
-    // and reference it in 0x401000.c; also make 0x402000 reference CRC table 0x405000.
     let sample_path = fx
         .state_dir
         .join("samples")
@@ -5567,7 +5266,6 @@ fn test_v5_dossier_function_audit_and_diff() {
     )
     .unwrap();
 
-    // 1. `lyse dossier 0x402000` (default depth=2): header + closure (0x401000) + inline .rodata + .rodata tables.
     let d_fn = ok_stdout("dossier fn", &fx.run_ws(&["dossier", "0x402000"]));
     assert!(d_fn.starts_with("# dossier 0x402000 "), "{d_fn}");
     assert!(d_fn.contains("## closure (depth=2"), "{d_fn}");
@@ -5585,7 +5283,6 @@ fn test_v5_dossier_function_audit_and_diff() {
     assert_no_leak("dossier fn", &d_fn);
     assert_out_cap("dossier fn", &d_fn);
 
-    // `lyse dossier 0x401000 --depth 0 --lines 1:12`: short C also gets asm summary; --lines windows cleanly.
     let d_win = ok_stdout(
         "dossier fn --lines",
         &fx.run_ws(&["dossier", "0x401000", "--depth", "0", "--lines", "1:12"]),
@@ -5595,7 +5292,6 @@ fn test_v5_dossier_function_audit_and_diff() {
     assert!(d_win.lines().count() <= 14, "{d_win}");
     assert_no_leak("dossier fn --lines", &d_win);
 
-    // 2. `lyse dossier --audit`: algo + audit + entry_points sections.
     let d_aud = ok_stdout("dossier --audit", &fx.run_ws(&["dossier", "--audit"]));
     assert!(d_aud.starts_with("# dossier --audit "), "{d_aud}");
     assert!(d_aud.contains("## algo ("), "{d_aud}");
@@ -5609,7 +5305,6 @@ fn test_v5_dossier_function_audit_and_diff() {
     assert_no_leak("dossier --audit", &d_aud);
     assert_out_cap("dossier --audit", &d_aud);
 
-    // 3. `lyse dossier --diff <old>`: sibling diff packet with `# semantic:` deltas.
     let (old_slice, old_dir) = make_sibling_ws(&fx);
     let old_prefix = old_slice.to_string()[..12].to_string();
     let c_old = Connection::open(old_dir.join("facts.db")).unwrap();
@@ -5640,7 +5335,6 @@ fn test_v5_dossier_function_audit_and_diff() {
     assert_no_leak("dossier --diff", &d_diff);
     assert_out_cap("dossier --diff", &d_diff);
 
-    // 4. Invalid invocations exit 2.
     for args in [
         &["dossier"][..],
         &["dossier", "--audit", "--diff", &old_prefix],
@@ -5652,11 +5346,6 @@ fn test_v5_dossier_function_audit_and_diff() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// V6-6A: `lyse calc` and its status tip.
-// ---------------------------------------------------------------------------
-
-/// `lyse calc` with a state dir that does not exist: calc must never create or read it.
 fn calc_cmd(root: &Path) -> Command {
     let mut c = Command::new(lyse_bin());
     c.env("LYSE_STATE", root.join("never-created"));
@@ -5666,7 +5355,6 @@ fn calc_cmd(root: &Path) -> Command {
     c
 }
 
-/// `None` (test skipped) when this host has no clang for `lyse calc`.
 fn calc_output(out: Output) -> Option<Output> {
     if exit_code(&out) == 4 && stderr_of(&out).contains("needs a host clang") {
         eprintln!("skipped: no host clang");
@@ -5685,8 +5373,6 @@ fn assert_hex_only(label: &str, stdout: &[u8]) {
     );
 }
 
-/// `false` inside a nested macOS Seatbelt sandbox (e.g. `nix build`) where
-/// `sandbox_apply` is forbidden by the kernel (`EX_OSERR = 71`).
 fn have_calc_sandbox() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -5719,7 +5405,6 @@ fn test_calc_inline_and_stdin_end_to_end() {
     fs::create_dir_all(&root).unwrap();
 
     if have_calc_sandbox() {
-        // Inline, integer entry: FNV-1a 64 of "abc".
         let Some(out) = calc_output(
             calc_cmd(&root)
                 .args([
@@ -5736,7 +5421,6 @@ fn test_calc_inline_and_stdin_end_to_end() {
         assert_eq!(stdout_of(&out), "0xe71fa2190541574b\n");
         assert_hex_only("calc inline", &out.stdout);
 
-        // `--src -` from stdin, void entry: a 2-round XTEA-style mix printed both ways.
         let src = "\
 static uint32_t mix(uint32_t v, uint32_t k) { return ((v << 4) ^ (v >> 5)) + v + k; }
 void calc(void) {
@@ -5780,7 +5464,6 @@ void calc(void) {
         assert_eq!(exit_code(&out), 0, "{}", stderr_of(&out));
         assert_eq!(stdout_of(&out), want);
         assert_hex_only("calc stdin", &out.stdout);
-        // Trailing `--ws` is accepted and ignored without touching any workspace.
         let ws_out = calc_cmd(&root)
             .args([
                 "calc",
@@ -5794,8 +5477,6 @@ void calc(void) {
         assert_eq!(stdout_of(&ws_out), "0x0000000000000007\n");
     }
 
-    // Rejections that need no host clang: forbidden identifier, forbidden header,
-    // a file path for --src, and missing source.
     for (args, code, needle) in [
         (
             vec!["calc", "int fopen; void calc(void) {}"],
@@ -5847,15 +5528,11 @@ void calc(void) {
     assert_eq!(exit_code(&help), 0);
     assert!(stdout_of(&help).contains("out_hex"));
 
-    // INV-CLM-1: no state dir, workspace, or stray file was created.
     let left: Vec<_> = fs::read_dir(&root).unwrap().flatten().collect();
     assert!(left.is_empty(), "{left:?}");
     let _ = fs::remove_dir_all(&root);
 }
 
-/// `lyse status` lists active claims with a signed `pass` check as hex VAs and closed
-/// labels only; retracted, contradicted, unsigned, or failing ones are left out, and a
-/// workspace whose manifest records no claims never opens `claims.db`.
 #[test]
 fn test_status_lists_verified_claims_only() {
     let fx = TestFixture::new("status-verified-claims");
@@ -5901,7 +5578,6 @@ fn test_status_lists_verified_claims_only() {
     assert_no_leak("status verified_claims", &st);
     assert_out_cap("status verified_claims", &st);
 
-    // `claims_seq=0`: no line (and `claims.db` is not consulted).
     let manifest = fs::read_to_string(fx.ws_dir.join("MANIFEST")).unwrap();
     assert!(manifest.contains("claims_seq=5"), "{manifest}");
     fs::write(
@@ -5929,7 +5605,6 @@ fn test_status_tips_advertise_calc_and_omit_empty_audit_hints() {
             .any(|l| l.contains("calc 'void calc(){out_hex(p,n);out_u64(v);}'")),
         "{st}"
     );
-    // `--data` is advertised on both `claim impl` and `calc`, still in three lines.
     assert!(
         tips.iter().any(|l| l
             .contains("claim impl 0xVA '<C>' [--data 0xVA:LEN[:u32]] --check equiv")
@@ -5948,13 +5623,6 @@ fn test_status_tips_advertise_calc_and_omit_empty_audit_hints() {
     assert_eq!(after_audit, vec!["## audit (0)", "  none detected"], "{d}");
 }
 
-// ---------------------------------------------------------------------------
-// V7-A: `--data` static table bindings for `calc` and `claim impl`.
-// ---------------------------------------------------------------------------
-
-/// Add the CRC table (0x405000), a `sym` name at file offset 0x380 (VA 0x404180), a
-/// partly file-backed `data` segment at 0x420000, and a 16 KiB `.rodata` table at
-/// 0x410000 (file offset 0x800).
 fn install_data_bind_facts(fx: &TestFixture) {
     install_crc_table(fx);
     let sample_path = fx
@@ -6027,7 +5695,6 @@ fn test_calc_data_binds_rodata_and_fails_closed() {
                 "{}",
                 stderr_of(&out)
             );
-            // The `# data:` summary also prints when the candidate later fails to compile.
             let bad = fx.run_ws(&[
                 "calc",
                 "--data",
@@ -6043,7 +5710,6 @@ fn test_calc_data_binds_rodata_and_fails_closed() {
         }
     }
 
-    // Rejections happen before any compile, so they need no clang.
     for (spec, code, needle) in [
         ("0x602000:8", 2, "is in .bss"),
         (
@@ -6067,7 +5733,6 @@ fn test_calc_data_binds_rodata_and_fails_closed() {
         assert!(err.contains(needle), "{spec}: {err}");
         assert_no_leak(spec, &err);
     }
-    // Duplicate names and the binding count cap are usage errors too.
     let dup = fx.run_ws(&[
         "calc",
         "--data",
@@ -6089,7 +5754,6 @@ fn test_calc_data_binds_rodata_and_fails_closed() {
     assert_eq!(exit_code(&out), 2);
     assert!(stderr_of(&out).contains("at most 16 bindings"));
 
-    // A lexically rejected source fails before the workspace is opened.
     let gated = fx.run_ws(&[
         "calc",
         "--data",
@@ -6099,8 +5763,6 @@ fn test_calc_data_binds_rodata_and_fails_closed() {
     assert_eq!(exit_code(&gated), 2);
     assert!(stderr_of(&gated).contains("forbidden identifier `fopen`"));
 
-    // Fail closed: without a readable `fn` table no code bytes can be bound, while
-    // rodata still can.
     let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
     c.execute_batch("ALTER TABLE fn RENAME TO fn_gone;")
         .unwrap();
@@ -6154,8 +5816,6 @@ fn test_claim_impl_data_prepends_static_tables() {
         }],
     );
 
-    // Rejected before the daemon is contacted: non-impl kinds, an over-cap combined
-    // source (16 KiB of u8 literals), and an unbindable range.
     let name = fx.run_ws(&["claim", "name", "0x401000", "crc", "--data", "0x405000:4"]);
     assert_eq!(exit_code(&name), 2);
     assert!(stderr_of(&name).contains("--data, --file, and --src apply only to `lyse claim impl`"));
@@ -6237,10 +5897,8 @@ fn test_claim_impl_data_prepends_static_tables() {
             .contains("static const size_t dat_410000_len = 512;\n")
     );
     assert!(v.source.ends_with(src));
-    // The domain is inferred from the candidate's function, not the tables.
     let types: Vec<_> = v.input_domain.iter().map(|p| p.param_type).collect();
     assert_eq!(types.len(), 2, "{types:?}");
-    // Every prepended line is hex literals and fixed C words only.
     let (tables, _) = v.source.split_at(v.source.len() - src.len());
     assert_typed_mem_numeric(
         "claim --data",
@@ -6248,11 +5906,6 @@ fn test_claim_impl_data_prepends_static_tables() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Track V9-A: AArch64 split immediates, `view --match` hex hint, `dat_<hex>` binds.
-// ---------------------------------------------------------------------------
-
-/// AArch64 `movz`/`movk` words that build `v` in `xRD`, low halfword first (as clang does).
 fn a64_mov_x(rd: u32, v: u64) -> Vec<u32> {
     (0..4u32)
         .map(|i| {
@@ -6266,8 +5919,6 @@ fn a64_mov_x(rd: u32, v: u64) -> Vec<u32> {
 fn test_v9_aarch64_mov_imm_status_consts_and_dossier() {
     let fx = TestFixture::new("v9-a64");
     install_daemon_facts(&fx);
-    // fn 0x401000 (64 B at file offset 0): x8 = XXH64 prime 1, w9 = FNV-1a 32 basis,
-    // x10 = arbitrary 64-bit constant (non-algorithm), ret.
     let mut words = a64_mov_x(8, 0x9e37_79b1_85eb_ca87);
     words.extend([0x5293_b8a9, 0x72b0_2389]);
     words.extend(a64_mov_x(10, 0x1122_3344_5566_7788));
@@ -6292,7 +5943,6 @@ fn test_v9_aarch64_mov_imm_status_consts_and_dossier() {
     .unwrap();
     drop(c);
 
-    // On x86 the words are no constant: nothing decoded.
     let out = fx.run_ws(&["query", "consts", "0x9e3779b185ebca87"]);
     assert!(
         !stdout_of(&out).contains("code fn=0x401000"),
@@ -6318,7 +5968,6 @@ fn test_v9_aarch64_mov_imm_status_consts_and_dossier() {
     );
     assert_no_leak("a64 status", &st);
 
-    // `query consts` decodes both algorithm immediates and arbitrary 64-bit movz/movk constants.
     for (imm, tag, site) in [
         (
             "0x9e3779b185ebca87",
@@ -6348,7 +5997,6 @@ fn test_v9_aarch64_mov_imm_status_consts_and_dossier() {
         assert!(q.contains(&format!("\n{site} algo=")), "{q}");
         assert_no_leak("a64 consts", &q);
     }
-    // The low half that x8 passes through on its way to the prime is not a constant.
     let out = fx.run_ws(&["query", "consts", "0x85ebca87"]);
     assert!(
         !stdout_of(&out).contains("code fn=0x401000"),
@@ -6371,7 +6019,6 @@ fn test_v9_view_match_hex_hint_and_dat_bind_fallback() {
     install_daemon_facts(&fx);
     install_wave2_facts(&fx);
 
-    // Name searches that look like immediates or bytes point at `query consts`.
     let hint = "# 0 functions matched (note: --match searches function names; to search immediates or bytes use: lyse query consts <0xIMM|hex>)\n";
     for pat in ["0x9e3779b1", "0XABCD", "deadbeef12", "c0ffee"] {
         let out = fx.run_ws(&["view", "--match", pat, "--c"]);
@@ -6383,8 +6030,6 @@ fn test_v9_view_match_hex_hint_and_dat_bind_fallback() {
         assert_eq!(stdout_of(&out), "# 0 functions matched\n", "{pat}");
     }
 
-    // 0x401000's only `xref` target is a C string; remove the wave2 `data_read` xref at
-    // 0x404040 so its C naming `dat_404080` exercises the unindexed fallback cleanly.
     let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
     c.execute("DELETE FROM xref WHERE to_va = 4210752", [])
         .unwrap();
@@ -6409,7 +6054,6 @@ fn test_v9_view_match_hex_hint_and_dat_bind_fallback() {
     assert!(binds[0].contains("--data 0x404080:"), "{v}");
     assert!(!binds[0].contains("0x404000"), "{v}");
     assert!(binds[0].len() <= 160, "{v}");
-    // `view` never suggests `solve`, in any mode.
     assert!(!v.contains("// solve:"), "{v}");
     assert_no_leak("view bind", &v);
     for extra in ["--rodata", "--no-ctx", "--outline"] {
@@ -6420,7 +6064,6 @@ fn test_v9_view_match_hex_hint_and_dat_bind_fallback() {
         assert!(!vx.contains("// solve:"), "{extra}: {vx}");
     }
 
-    // `dossier` on the caller: one closure-level `// bind:` line names the callee's table.
     let d = ok_stdout("dossier bind", &fx.run_ws(&["dossier", "0x402000"]));
     let binds: Vec<&str> = d.lines().filter(|l| l.starts_with("// bind: ")).collect();
     assert_eq!(binds.len(), 1, "{d}");
@@ -6430,13 +6073,10 @@ fn test_v9_view_match_hex_hint_and_dat_bind_fallback() {
         d.lines().last().unwrap().starts_with("# lyse gen=42"),
         "{d}"
     );
-    // A plain (untagged) 128-byte `.rodata` blob is no cipher table: no `// solve:` line.
     assert!(!d.contains("// solve:"), "{d}");
     assert_no_leak("dossier bind", &d);
     assert_out_cap("dossier bind", &d);
 
-    // Once the body also names `dat_404090`, 0x404080 binds as a 16-byte object, and
-    // `lyse solve 0x401000` sizes its default symbolic buffer from it.
     write_fresh_c(
         &fx,
         0x401000,
@@ -6467,7 +6107,6 @@ fn test_v9_view_match_hex_hint_and_dat_bind_fallback() {
     }
 }
 
-/// `// solve:` lines of one output.
 fn solve_lines(text: &str) -> Vec<&str> {
     text.lines()
         .filter(|l| l.starts_with("// solve: "))
@@ -6482,8 +6121,6 @@ fn test_v11_solve_hint_only_in_dossier_and_only_for_invertible_ciphers() {
     let want =
         ["// solve: lyse solve 0x401000 --summary | lyse solve 0x401000 --in buf0:16 --ascii"];
 
-    // 0x401000 binds the `aes-sbox` table at 0x404040: `dossier` suggests `solve`, but
-    // `view` never does, with or without `--rodata`.
     let d = ok_stdout("dossier aes-sbox", &fx.run_ws(&["dossier", "0x401000"]));
     assert!(d.contains("0x404040=aes-sbox"), "{d}");
     assert_eq!(solve_lines(&d), want, "{d}");
@@ -6497,8 +6134,6 @@ fn test_v11_solve_hint_only_in_dossier_and_only_for_invertible_ciphers() {
         assert!(!v.contains("// solve:"), "{extra}: {v}");
     }
 
-    // Without the table, bit mixing, crypto constants, and hash `fn_algo` hits are not
-    // cipher indicators.
     let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
     c.execute_batch(SEM_TABLES_DDL).unwrap();
     c.execute_batch(&format!(
@@ -6513,7 +6148,6 @@ fn test_v11_solve_hint_only_in_dossier_and_only_for_invertible_ciphers() {
     assert!(!d.contains("aes-sbox"), "{d}");
     assert!(!d.contains("// solve:"), "{d}");
 
-    // Hardware AES alone suffices.
     c.execute(
         "UPDATE fn SET flags = flags | ?1 WHERE entry_va = 4198400",
         [lyse_proto::FN_FLAG_CRYPTO_ISA],
@@ -6526,11 +6160,6 @@ fn test_v11_solve_hint_only_in_dossier_and_only_for_invertible_ciphers() {
     assert!(!v.contains("// solve:"), "{v}");
 }
 
-// ---------------------------------------------------------------------------
-// V10 Wave 2 Track C: indexed `fn_imm` / `fn_algo` / `fn_profile` / `fn_bounds` consumers.
-// ---------------------------------------------------------------------------
-
-/// The four V10 Wave 2 semantic tables, exactly as `lyse-daemon` publishes them.
 const SEM_TABLES_DDL: &str = "
     CREATE TABLE fn_imm(fn_va INTEGER NOT NULL, insn_va INTEGER NOT NULL, val INTEGER NOT NULL, width INTEGER NOT NULL);
     CREATE INDEX idx_fn_imm_val ON fn_imm(val, fn_va);
@@ -6541,8 +6170,6 @@ const SEM_TABLES_DDL: &str = "
     CREATE TABLE fn_profile(fn_va INTEGER PRIMARY KEY, n_loops INTEGER NOT NULL, n_mul INTEGER NOT NULL, n_rot INTEGER NOT NULL, n_xor INTEGER NOT NULL, n_tbl INTEGER NOT NULL, n_simd INTEGER NOT NULL);
     CREATE TABLE fn_bounds(fn_va INTEGER PRIMARY KEY, frame_bytes INTEGER NOT NULL, buf_slot_off INTEGER NOT NULL, buf_slot_bytes INTEGER NOT NULL, guard_arg INTEGER NOT NULL, guard_kind TEXT NOT NULL, guard_lo INTEGER NOT NULL, guard_hi INTEGER NOT NULL, sink_kind TEXT NOT NULL, verdict TEXT NOT NULL);";
 
-/// Lines of a `query consts` report that are result rows (not `#` notes or the `# lyse`
-/// coverage footer, and not `next:`).
 fn report_rows(text: &str) -> Vec<&str> {
     text.lines()
         .filter(|l| !l.starts_with('#') && !l.starts_with("next:"))
@@ -6569,7 +6196,6 @@ fn set_manifest_app_fns(fx: &TestFixture, n: u64) {
 fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
     let fx = TestFixture::new("v10-track-c");
     install_daemon_facts(&fx);
-    // A `.rodata`-only constant: the byte search must still find it when `fn_imm` misses.
     let sample_path = fx
         .state_dir
         .join("samples")
@@ -6599,7 +6225,6 @@ fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
             .collect()
     };
 
-    // 1. Legacy snapshot: no semantic tables at all.
     let legacy = run_all("legacy");
     for (name, text) in &legacy {
         assert!(!text.contains("// bounds:"), "{name}: {text}");
@@ -6610,7 +6235,6 @@ fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
     assert!(legacy[2].1.contains("0x4041f0"), "{}", legacy[2].1);
     let out = fx.run_ws(&["query", "consts", "0x9e3779b185ebca87"]);
     assert_eq!(exit_code(&out), 5, "{}", stdout_of(&out));
-    // Several needles on a legacy snapshot: one byte search each, then the intersection.
     let text = ok_stdout(
         "legacy all-of",
         &fx.run_ws(&["query", "consts", "4889e5", "hex:4883ec"]),
@@ -6619,7 +6243,6 @@ fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
     assert_eq!(report_rows(&text).len(), 1, "{text}");
     assert!(report_rows(&text)[0].starts_with("0x401000"), "{text}");
 
-    // 2. The tables exist but are empty: every command falls back and prints the same.
     let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
     c.execute_batch(SEM_TABLES_DDL).unwrap();
     drop(c);
@@ -6628,7 +6251,6 @@ fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
         assert_eq!(a, b, "{name}: empty tables must match the legacy output");
     }
 
-    // 3. Populated tables.
     let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
     c.execute_batch(
         "INSERT INTO fn_algo VALUES
@@ -6655,9 +6277,6 @@ fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
     drop(c);
     set_manifest_app_fns(&fx, 40);
 
-    // `algo:` from `fn_algo`: specific tags first, `hits/total` when total > 1, `, sole`
-    // only for a specific tag on exactly one app function (the lib `xxhash64` row does
-    // not count), unknown labels never print, and no outliers while a crypto tag exists.
     let st = ok_stdout("indexed status", &fx.run_ws(&["status"]));
     assert_no_leak("indexed status", &st);
     let algo = st.lines().find(|l| l.starts_with("algo: ")).unwrap();
@@ -6668,7 +6287,6 @@ fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
     assert!(!st.contains("evil"), "{st}");
     assert!(!st.contains("algo_outliers:"), "{st}");
 
-    // `query consts A B`: only the function holding both constants.
     let text = ok_stdout(
         "indexed all-of",
         &fx.run_ws(&[
@@ -6690,7 +6308,6 @@ fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
     );
     assert!(!text.contains("0x402000"), "{text}");
     assert_no_leak("indexed all-of", &text);
-    // Decimal needles work too; no common function exits 5 with per-constant counts.
     let out = fx.run_ws(&["query", "consts", "0x9e3779b185ebca87", "4660"]);
     assert_eq!(exit_code(&out), 5, "{}", stdout_of(&out));
     let text = stdout_of(&out);
@@ -6700,8 +6317,6 @@ fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
         "{text}"
     );
 
-    // 35 sites of A ahead of 2 sites of B in one function: every constant still lists
-    // its first sites and the exact count of the rest.
     let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
     c.execute_batch(
         "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 34)
@@ -6728,7 +6343,6 @@ fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
     assert!(!rows[0].contains("@ ") && !rows[0].ends_with('@'), "{text}");
     assert_no_leak("crowded all-of", &text);
 
-    // One constant: indexed rows, including the 32-bit negated encoding.
     let text = ok_stdout(
         "indexed single",
         &fx.run_ws(&["query", "consts", "0x9e3779b9"]),
@@ -6738,7 +6352,6 @@ fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
         text.contains("0x403004 imm-neg code fn=0x403000 (+0x4) w=32 algo=crc32 2/3"),
         "{text}"
     );
-    // One constant absent from `fn_imm`: the byte search still finds the `.rodata` copy.
     let text = ok_stdout(
         "rodata fallback",
         &fx.run_ws(&["query", "consts", "0xdeadbeef"]),
@@ -6746,7 +6359,6 @@ fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
     assert!(!text.contains("indexed fn_imm"), "{text}");
     assert!(text.contains("0x4041f0"), "{text}");
 
-    // `// bounds:` in the view context trailer (C and asm) and in the dossier head.
     for args in [
         &["view", "0x401000", "--c"][..],
         &["view", "0x401000", "--asm"][..],
@@ -6769,15 +6381,12 @@ fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
         &fx.run_ws(&["view", "0x401000", "--c", "--no-ctx"]),
     );
     assert!(!text.contains("// bounds:"), "{text}");
-    // An unknown verdict with no slot or sink prints nothing; an unknown label drops the row.
     for va in ["0x402000", "0x403000"] {
         let text = ok_stdout(va, &fx.run_ws(&["dossier", va, "--depth", "0"]));
         assert!(!text.contains("// bounds:"), "{va}: {text}");
         assert!(!text.contains("evil"), "{va}: {text}");
     }
 
-    // No specific tag left: `algo_outliers:` ranks app `fn_profile` rows (the lib row
-    // and the loop-free row are excluded), only above 32 app functions.
     let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
     c.execute("DELETE FROM fn_algo WHERE tag <> 'simd-vector'", [])
         .unwrap();
@@ -6792,7 +6401,6 @@ fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
         "{st}"
     );
     assert_no_leak("outliers status", &st);
-    // `dossier --audit` lists them without the `status` latency cap.
     let d = ok_stdout("audit outliers", &fx.run_ws(&["dossier", "--audit"]));
     assert!(d.contains("## algo_outliers (2)"), "{d}");
     assert!(
@@ -6801,7 +6409,6 @@ fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
     );
     assert_no_leak("audit outliers", &d);
     assert_out_cap("audit outliers", &d);
-    // Above the cap `status` points to `dossier --audit` instead of scanning every row.
     let c = Connection::open(fx.ws_dir.join("facts.db")).unwrap();
     c.execute_batch(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
@@ -6819,10 +6426,6 @@ fn test_v10_track_c_indexed_semantics_and_legacy_fallback() {
     let st = ok_stdout("small status", &fx.run_ws(&["status"]));
     assert!(!st.contains("algo_outliers:"), "{st}");
 }
-
-// ---------------------------------------------------------------------------
-// V11 Wave 2 Track C: `lyse solve` and `lyse eval` against a mock `lysed`.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn test_solve_and_eval_send_closed_requests_and_print_hex_only() {
@@ -6867,7 +6470,6 @@ fn test_solve_and_eval_send_closed_requests_and_print_hex_only() {
             let (mut s, _) = listener.accept().unwrap();
             let req: DaemonRequest = read_frame(&mut s, MAX_FRAME_LEN).unwrap();
             let reply = match (i, &req) {
-                // Sat: fill the requested symbolic buffer with "<flag>" padding.
                 (0, DaemonRequest::SolveTransform(r)) => {
                     let len = usize::from(r.sym_buf_len(0).unwrap());
                     let mut bytes = b"<flag>".to_vec();
@@ -6883,7 +6485,6 @@ fn test_solve_and_eval_send_closed_requests_and_print_hex_only() {
                 (2, DaemonRequest::SolveTransform(_)) => DaemonResponse::SolveTransform(Box::new(
                     solve_result(SolveStatus::Unsat, Vec::new()),
                 )),
-                // A solution for a buffer the request never asked for.
                 (3, DaemonRequest::SolveTransform(_)) => {
                     DaemonResponse::SolveTransform(Box::new(solve_result(
                         SolveStatus::Sat,
@@ -6914,7 +6515,6 @@ fn test_solve_and_eval_send_closed_requests_and_print_hex_only() {
         seen
     });
 
-    // 1. Defaults: invert, auto goal, one symbolic buffer in argument 0, hex-only output.
     let out = fx.run_ws(&["solve", "0x401000"]);
     let text = ok_stdout("solve default", &out);
     let lines: Vec<&str> = text.lines().collect();
@@ -6940,7 +6540,6 @@ fn test_solve_and_eval_send_closed_requests_and_print_hex_only() {
     assert_out_cap("solve default", &text);
     assert_no_leak("solve default", &text);
 
-    // 2. `--summary`: stages only, exit 0.
     let text = ok_stdout(
         "solve --summary",
         &fx.run_ws(&["solve", "0x401000", "--summary", "--ascii"]),
@@ -6948,7 +6547,6 @@ fn test_solve_and_eval_send_closed_requests_and_print_hex_only() {
     assert!(text.starts_with("solve 0x401000: status=summary-only verified=false"));
     assert_eq!(text.lines().count(), 2, "{text}");
 
-    // 3. `--out` sizes the default buffer from the goal; unsat exits 10.
     let out = fx.run_ws(&[
         "solve",
         "0x401000",
@@ -6960,12 +6558,10 @@ fn test_solve_and_eval_send_closed_requests_and_print_hex_only() {
     assert_eq!(exit_code(&out), 10, "{}", stderr_of(&out));
     assert!(stdout_of(&out).starts_with("solve 0x401000: status=unsat "));
 
-    // 4. A result that does not answer the request is an integrity failure.
     let out = fx.run_ws(&["solve", "0x401000", "--in", "buf0:4"]);
     assert_eq!(exit_code(&out), 9, "{}", stderr_of(&out));
     assert!(out.stdout.is_empty());
 
-    // 5. Static-only `lysed`: one line on stderr and exit 4.
     let out = fx.run_ws(&["eval", "0x401000"]);
     assert_eq!(exit_code(&out), 4);
     assert!(out.stdout.is_empty());
@@ -6974,7 +6570,6 @@ fn test_solve_and_eval_send_closed_requests_and_print_hex_only() {
         "E_UNSUPPORTED: eval unavailable (static-only mode; enable with lysed --enable-eval or use pure-static `lyse solve 0x401000`)"
     );
 
-    // 6. `--ascii` frames each output buffer after its hex line.
     let text = ok_stdout(
         "eval --ascii",
         &fx.run_ws(&["eval", "0x401000", "--in", "buf:41423c", "--ascii"]),

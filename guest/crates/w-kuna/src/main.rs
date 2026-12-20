@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `w-kuna` binary: serves `WorkerRequest::DecompileT2` and `DecompileT2Batch`
-//! over stdin/stdout, on one persistent `kuna serve` process per sample.
-//!
-//! The process never writes target-derived text. Stdout carries only
-//! `WorkerResponse` frames. Its own stderr carries only usage text and closed
-//! error codes about its configuration, never `kuna` output (INV-RED-5).
-
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
@@ -118,7 +111,6 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cmd, String> {
 fn build_worker(opts: Opts) -> Result<Worker, String> {
     let mut worker = Worker::new(KunaPool::new(opts.cfg));
     for (n, (path, facts)) in opts.samples.into_iter().enumerate() {
-        // Absolute paths keep a sample from being read as a kuna option.
         let path = std::fs::canonicalize(&path)
             .map_err(|_| format!("E_NOT_FOUND: --sample #{n} is not readable"))?;
         let slice =

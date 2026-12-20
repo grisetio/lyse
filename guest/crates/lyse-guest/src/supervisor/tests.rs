@@ -1,7 +1,3 @@
-//! End-to-end supervisor tests over `UnixStream::pair()` with `/bin/sh` mock
-//! workers. Each mock gets its own directory as `$1`; it can record the
-//! request it read (`req.bin`) and replay a prepared response (`resp.bin`).
-
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -30,12 +26,8 @@ use crate::config::{Config, JailConfig, Launch, WorkerCmd, WorkerKind, Zone};
 use crate::testutil::TempDir;
 use crate::worker::detail;
 
-/// Unique marker every mock worker writes to stderr (INV-RED-5).
 const CANARY: &str = "LYSE_CANARY_b4c7e19a3f";
 
-/// Prepended to every mock: `read_req <file>` reads exactly one request
-/// frame from stdin into `<file>` and fails at end of input. Mocks must not
-/// read to end of stream, because a resident worker's stdin stays open.
 const PRELUDE: &str = r#"read_req() {
   dd bs=1 count=4 of="$1.len" 2>/dev/null
   if [ "$(wc -c < "$1.len" | tr -d ' ')" != 4 ]; then rm -f "$1.len"; return 1; fi
@@ -51,8 +43,6 @@ printf '%s\n' LYSE_CANARY_b4c7e19a3f >&2
 head -c 300000 /dev/zero >&2
 cat "$1/resp.bin"
 "#;
-
-// ---------------------------------------------------------------- fixtures
 
 fn sha() -> SliceSha256 {
     SliceSha256::digest(b"slice")
@@ -266,9 +256,6 @@ fn err(code: ErrorCode, d: u64) -> WorkerResponse {
     WorkerResponse::Error(TypedError::new(code, d))
 }
 
-// ---------------------------------------------------------------- mocks
-
-/// A mock worker: `/bin/sh <dir>/w.sh <dir>`.
 struct Mock {
     dir: PathBuf,
 }
@@ -297,7 +284,6 @@ impl Mock {
         std::fs::write(self.dir.join("resp.bin"), bytes).unwrap();
     }
 
-    /// The request this worker last read, decoded with the closed schema.
     fn take_request(&self) -> Option<WorkerRequest> {
         let p = self.dir.join("req.bin");
         let bytes = std::fs::read(&p).ok()?;
@@ -306,7 +292,6 @@ impl Mock {
     }
 }
 
-/// Workers get an empty environment; the mocks need `PATH` for `cat`.
 fn path_env() -> Vec<(OsString, OsString)> {
     vec![(
         "PATH".into(),
@@ -321,11 +306,8 @@ fn config(zone: Zone, scratch: &Path) -> Config {
     c
 }
 
-// ---------------------------------------------------------------- host side
-
 struct Host {
     sock: UnixStream,
-    /// Every byte the guest sent, for the leak check.
     seen: Vec<u8>,
     serve: Option<JoinHandle<ServeEnd>>,
 }
@@ -352,7 +334,6 @@ impl Host {
         write_frame(&mut self.sock, req).unwrap();
     }
 
-    /// Read one response frame, or `None` when the guest closed the channel.
     fn recv(&mut self) -> Option<WorkerResponse> {
         let mut len = [0u8; 4];
         if self.sock.read_exact(&mut len).is_err() {
@@ -375,7 +356,6 @@ impl Host {
     fn finish(mut self) -> (ServeEnd, Vec<u8>) {
         let _ = self.sock.shutdown(std::net::Shutdown::Write);
         let end = self.serve.take().unwrap().join().unwrap();
-        // The guest end is dropped: nothing more arrives.
         let mut rest = Vec::new();
         let _ = self.sock.read_to_end(&mut rest);
         self.seen.extend(&rest);
@@ -394,8 +374,6 @@ fn assert_no_canary(bytes: &[u8]) {
     assert!(!contains(bytes, &utf16), "canary leaked (UTF-16LE)");
 }
 
-// ---------------------------------------------------------------- tests
-
 #[test]
 fn zone_2a_dispatches_each_kind_to_its_worker() {
     let tmp = TempDir::new("disp");
@@ -410,7 +388,6 @@ fn zone_2a_dispatches_each_kind_to_its_worker() {
     ghidra.respond(&decompiled(0x402000, RenderEngine::Ghidra));
     let mut host = Host::start(cfg);
 
-    // T0/T1 and the other w-native kinds.
     for (req, resp) in [
         (slice_scan(), slice_table()),
         (analyze(), t0t1()),
@@ -420,19 +397,16 @@ fn zone_2a_dispatches_each_kind_to_its_worker() {
         assert_eq!(host.call(&req), resp);
         assert_eq!(native.take_request(), Some(req));
     }
-    // T2 to w-kuna.
     assert_eq!(
         host.call(&t2(0x401000)),
         decompiled(0x401000, RenderEngine::Kuna)
     );
     assert_eq!(kuna.take_request(), Some(t2(0x401000)));
-    // T3 to w-ghidra.
     assert_eq!(
         host.call(&t3(0x402000)),
         decompiled(0x402000, RenderEngine::Ghidra)
     );
     assert_eq!(ghidra.take_request(), Some(t3(0x402000)));
-    // Nothing crossed over.
     assert_eq!(native.take_request(), None);
     assert_eq!(kuna.take_request(), None);
 
@@ -449,14 +423,12 @@ fn zone_2a_rejects_verify_check_without_running_a_worker() {
     verify_w.respond(&verdict([1; 32]));
     kuna.respond(&decompiled(7, RenderEngine::Kuna));
     let mut cfg = config(Zone::Analysis, tmp.path());
-    // Even a configured w-verify is never reached from Zone 2A.
     cfg.set_worker(WorkerKind::Verify, verify_w.cmd());
     cfg.set_worker(WorkerKind::Kuna, kuna.cmd());
     let mut host = Host::start(cfg);
 
     assert_eq!(host.call(&verify([1; 32])), err(ErrorCode::Unauthorized, 6));
     assert_eq!(verify_w.take_request(), None);
-    // The session goes on.
     assert_eq!(host.call(&t2(7)), decompiled(7, RenderEngine::Kuna));
     assert_eq!(host.finish().0, ServeEnd::HostClosed);
 }
@@ -471,7 +443,6 @@ fn zone_2b_serves_one_verify_check_then_exits() {
     cfg.set_worker(WorkerKind::Verify, w.cmd());
     let mut host = Host::start(cfg);
 
-    // Two requests are queued; only the first is answered (INV-2B-1).
     host.send(&verify(nonce));
     host.send(&verify(nonce));
     assert_eq!(host.recv(), Some(verdict(nonce)));
@@ -489,7 +460,6 @@ fn zone_2b_rejects_every_analysis_request_and_exits() {
     native.respond(&slice_table());
     for req in [slice_scan(), analyze(), t2(1), t3(1), mech()] {
         let mut cfg = config(Zone::Verifier, tmp.path());
-        // Even configured analysis workers are never reached from Zone 2B.
         cfg.set_worker(WorkerKind::Native, native.cmd());
         cfg.set_worker(WorkerKind::Kuna, native.cmd());
         cfg.set_worker(WorkerKind::Ghidra, native.cmd());
@@ -530,7 +500,6 @@ printf '%s\n' LYSE_CANARY_b4c7e19a3f >&2
 exit 1
 "#,
     );
-    // Resident w-native: reads one frame only, since its stdin stays open.
     let garbage = Mock::new(
         tmp.path(),
         "garbage",
@@ -569,7 +538,6 @@ exec sleep 30
     assert_no_canary(&seen);
 }
 
-/// Run one request against a single mock serving every Zone 2A worker kind.
 fn one_shot(body: &str, resp: Option<&WorkerResponse>, req: &WorkerRequest) -> WorkerResponse {
     let tmp = TempDir::new("one");
     let m = Mock::new(tmp.path(), "w", body);
@@ -587,7 +555,6 @@ fn one_shot(body: &str, resp: Option<&WorkerResponse>, req: &WorkerRequest) -> W
 
 #[test]
 fn worker_failures_are_typed() {
-    // One-shot worker (w-ghidra): the whole output and the exit status count.
     let t3_resp = decompiled(1, RenderEngine::Ghidra);
     let mt = Some(&t3_resp);
     assert_eq!(
@@ -598,18 +565,14 @@ fn worker_failures_are_typed() {
         one_shot("cat >/dev/null; kill -9 $$", mt, &t3(1)),
         wf(detail::SIGNAL, 9)
     );
-    // Empty output, exit 0.
     assert_eq!(
         one_shot("cat >/dev/null", mt, &t3(1)),
         wf(detail::MALFORMED, 1)
     );
-    // One valid frame followed by a stray byte.
     assert_eq!(
         one_shot(r#"cat >/dev/null; cat "$1/resp.bin"; printf x"#, mt, &t3(1)),
         wf(detail::MALFORMED, 2)
     );
-    // Resident worker (w-native): a fresh worker that ends before it answers
-    // is typed the same way. Its stdin stays open, so it must not read to EOF.
     let mt = Some(&slice_table());
     assert_eq!(
         one_shot(r#"read_req "$1/skip.bin"; exit 3"#, mt, &slice_scan()),
@@ -619,7 +582,6 @@ fn worker_failures_are_typed() {
         one_shot(r#"read_req "$1/skip.bin"; kill -9 $$"#, mt, &slice_scan()),
         wf(detail::SIGNAL, 9)
     );
-    // An unknown response tag.
     let tmp = TempDir::new("tag");
     let m = Mock::new(tmp.path(), "w", ECHO);
     m.respond_raw(&[1, 0, 0, 0, 0xee]);
@@ -629,7 +591,6 @@ fn worker_failures_are_typed() {
     let sup = Supervisor::new(cfg);
     assert_eq!(sup.handle(&slice_scan()), wf(detail::MALFORMED, 0x3ee));
     assert_eq!(sup.handle(&t3(1)), wf(detail::MALFORMED, 0x3ee));
-    // A valid response that does not answer the request.
     assert_eq!(
         one_shot(ECHO, Some(&mech_result()), &t2(5)),
         wf(detail::MISMATCH, mismatch::KIND)
@@ -642,7 +603,6 @@ fn worker_failures_are_typed() {
         one_shot(ECHO, Some(&decompiled(5, RenderEngine::Kuna)), &t3(5)),
         wf(detail::MISMATCH, mismatch::ENGINE)
     );
-    // A worker's own typed error passes through even with a failing status.
     let typed = err(ErrorCode::NotFound, 7);
     assert_eq!(
         one_shot(
@@ -652,17 +612,12 @@ fn worker_failures_are_typed() {
         ),
         typed
     );
-    // A worker that never reads stdin still answers.
     assert_eq!(
         one_shot(r#"cat "$1/resp.bin""#, mt, &slice_scan()),
         slice_table()
     );
 }
 
-// ---------------------------------------------------------------- mobile containers
-
-/// A mock that leaves `ran` in its directory as its first action, so a test
-/// can tell that it was never started.
 const MARK_ECHO: &str = r#": > "$1/ran"
 read_req "$1/req.bin"
 printf '%s\n' LYSE_CANARY_b4c7e19a3f >&2
@@ -677,7 +632,6 @@ fn slice_scan_may_answer_zip_container_detected() {
         check_response(&slice_scan(), &WorkerResponse::ZipContainerDetected),
         Ok(())
     );
-    // Only SliceScan may answer that a sample is a ZIP container.
     for req in [
         analyze(),
         inspect_apk(),
@@ -704,7 +658,6 @@ fn zone_2a_routes_apk_to_w_dex_and_ipa_to_w_apple() {
     native.respond(&WorkerResponse::ZipContainerDetected);
     let mut host = Host::start(cfg);
 
-    // w-native only detects the ZIP; it never parses it.
     assert_eq!(
         host.call(&slice_scan()),
         WorkerResponse::ZipContainerDetected
@@ -722,7 +675,6 @@ fn zone_2a_routes_apk_to_w_dex_and_ipa_to_w_apple() {
         worker.respond(&resp);
         assert_eq!(host.call(&req), resp);
         assert_eq!(worker.take_request(), Some(req));
-        // Nothing crossed over.
         assert_eq!(native.take_request(), None);
         assert_eq!(dex.take_request(), None);
         assert_eq!(apple.take_request(), None);
@@ -738,8 +690,6 @@ fn unconfigured_container_workers_are_unsupported() {
     let tmp = TempDir::new("mob-miss");
     let m = Mock::new(tmp.path(), "w", MARK_ECHO);
     m.respond(&mobile(ContainerKind::Apk));
-    // A complete Zone 2A image without the container workers: no other
-    // worker stands in for them.
     let mut cfg = config(Zone::Analysis, tmp.path());
     cfg.set_worker(WorkerKind::Native, m.cmd());
     cfg.set_worker(WorkerKind::Kuna, m.cmd());
@@ -755,7 +705,6 @@ fn unconfigured_container_workers_are_unsupported() {
     }
     assert!(!m.dir.join("ran").exists(), "no worker was started");
 
-    // w-dex never serves an IPA, and w-apple never serves an APK.
     let mut only_dex = cfg.clone();
     only_dex.set_worker(WorkerKind::Dex, m.cmd());
     let sup = Supervisor::new(only_dex);
@@ -785,7 +734,6 @@ fn unconfigured_container_workers_are_unsupported() {
 #[test]
 fn container_responses_must_answer_the_request() {
     let mm = |why| wf(detail::MISMATCH, why);
-    // The container kind in the facts must be the one that was asked for.
     assert_eq!(
         one_shot(ECHO, Some(&mobile(ContainerKind::Ipa)), &inspect_apk()),
         mm(mismatch::CONTAINER_KIND)
@@ -794,7 +742,6 @@ fn container_responses_must_answer_the_request() {
         one_shot(ECHO, Some(&mobile(ContainerKind::Apk)), &inspect_ipa()),
         mm(mismatch::CONTAINER_KIND)
     );
-    // A chunk may not be longer than the request's max_len.
     for kind in ContainerKind::ALL {
         assert_eq!(
             one_shot(ECHO, Some(&chunk(17, false)), &extract(kind, 16)),
@@ -805,7 +752,6 @@ fn container_responses_must_answer_the_request() {
             chunk(16, true)
         );
     }
-    // A response variant that answers a different request kind.
     let other = [
         (inspect_apk(), chunk(1, true)),
         (inspect_ipa(), slice_table()),
@@ -817,7 +763,6 @@ fn container_responses_must_answer_the_request() {
     for (req, resp) in other {
         assert_eq!(one_shot(ECHO, Some(&resp), &req), mm(mismatch::KIND));
     }
-    // The worker's own typed error passes through.
     let typed = err(ErrorCode::NotFound, 3);
     assert_eq!(
         one_shot(ECHO, Some(&typed), &extract(ContainerKind::Ipa, 16)),
@@ -837,7 +782,6 @@ fn zone_2b_refuses_container_requests_without_starting_a_worker() {
         extract(ContainerKind::Ipa, 16),
     ] {
         let mut cfg = config(Zone::Verifier, tmp.path());
-        // Even configured container workers are never reached from Zone 2B.
         for kind in WorkerKind::ALL {
             cfg.set_worker(kind, m.cmd());
         }
@@ -860,7 +804,6 @@ fn oversized_worker_output_is_cut_off() {
         Supervisor::new(cfg).handle(&t3(1)),
         wf(detail::OUTPUT_TOO_LARGE, 64)
     );
-    // A resident worker is cut off at a length prefix above the cap.
     let r = Mock::new(
         tmp.path(),
         "r",
@@ -887,8 +830,6 @@ fn missing_or_unconfigured_workers() {
     );
     assert_eq!(sup.handle(&t3(1)), err(ErrorCode::Unsupported, 4));
 
-    // `w-ghidra` is optional: configured but not installed (or not executable) is
-    // `Unsupported`, never a spawn failure.
     let not_exec = tmp.path().join("w-ghidra-noexec");
     std::fs::write(&not_exec, b"#!/bin/sh\n").unwrap();
     for program in [PathBuf::from("/nonexistent/w-ghidra"), not_exec] {
@@ -902,11 +843,9 @@ fn missing_or_unconfigured_workers() {
 }
 
 fn is_gone(pid: i32) -> bool {
-    // SAFETY: signal 0 only checks for existence.
     if unsafe { libc::kill(pid, 0) } != 0 {
         return true;
     }
-    // A killed orphan may linger as a zombie under a non-reaping parent.
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
         .and_then(|s| {
@@ -966,7 +905,6 @@ fn worker_environment_is_cleared() {
     let env = std::fs::read_to_string(m.dir.join("env")).unwrap();
     for line in env.lines() {
         let key = line.split('=').next().unwrap();
-        // `sh` itself may add PWD, SHLVL, and `_`.
         assert!(
             matches!(key, "PATH" | "PWD" | "SHLVL" | "_" | "OLDPWD"),
             "unexpected variable {key}"
@@ -983,7 +921,6 @@ fn host_frames_are_checked() {
     cfg.max_request_bytes = 4096;
     cfg.set_worker(WorkerKind::Native, m.cmd());
 
-    // Malformed frames are answered and the session continues.
     let mut host = Host::start(cfg.clone());
     host.send_raw(&[1, 0, 0, 0, 0x7f]);
     assert_eq!(host.recv(), Some(err(ErrorCode::InvalidRequest, 0x37f)));
@@ -995,7 +932,6 @@ fn host_frames_are_checked() {
     trailing[..4].copy_from_slice(&l.to_le_bytes());
     host.send_raw(&trailing);
     assert_eq!(host.recv(), Some(err(ErrorCode::InvalidRequest, 2)));
-    // An out-of-range enum inside a valid frame: MechCheck claim kind 0xff.
     let mut bad_enum = mech().encode_frame().unwrap();
     bad_enum[4 + 1 + 32 + 8] = 0xff;
     host.send_raw(&bad_enum);
@@ -1008,8 +944,6 @@ fn host_frames_are_checked() {
     assert_eq!(host.call(&slice_scan()), slice_table());
     assert_eq!(host.finish().0, ServeEnd::HostClosed);
 
-    // An oversized frame is refused before its payload is read, and the
-    // channel is closed because it cannot be resynchronized.
     let mut host = Host::start(cfg.clone());
     host.send_raw(&5000u32.to_le_bytes());
     assert_eq!(host.recv(), Some(err(ErrorCode::SizeLimitExceeded, 5000)));
@@ -1019,7 +953,6 @@ fn host_frames_are_checked() {
         ServeEnd::ProtocolError
     );
 
-    // A torn frame ends the session without a reply.
     let mut host = Host::start(cfg);
     let full = slice_scan().encode_frame().unwrap();
     host.send_raw(&full[..full.len() - 3]);
@@ -1094,16 +1027,12 @@ fn jail_argv_per_profile() {
     );
 }
 
-/// A mock jail launcher: records the arguments after its directory, then
-/// answers like [`ECHO`].
 const ARGV_ECHO: &str = r#"d="$1"; shift
 printf '%s\n' "$@" > "$d/argv"
 read_req "$d/req.bin"
 cat "$d/resp.bin"
 "#;
 
-/// A stand-in for `lyse-jail` that records its argv and runs the program
-/// after `--`, the way the real launcher does.
 const JAIL: &str = r#"d="$1"; shift
 printf '%s\n' "$@" > "$d/args"
 while [ "$1" != "--" ]; do shift; done
@@ -1166,8 +1095,6 @@ fn workers_start_through_the_jail_with_their_profile() {
     ];
     assert_eq!(&a[..want_head.len()], want_head);
 
-    // w-kuna is a jail launcher: it starts directly and is handed the
-    // strict-rust jail for every kuna it runs.
     assert_eq!(sup.handle(&t2(1)), decompiled(1, RenderEngine::Kuna));
     assert_eq!(kuna.take_request(), Some(t2(1)));
     assert!(!jail_dir.join("args").exists());
@@ -1211,8 +1138,6 @@ fn workers_start_through_the_jail_with_their_profile() {
     assert!(a.windows(2).any(|w| w == ["--exec", "/jdk"]));
     assert!(a.windows(2).any(|w| w == ["--mem-mb", "16384"]));
 
-    // w-dex and w-apple parse the container themselves, so each runs inside
-    // the strict-rust jail like w-native.
     let mut cfg = sup.config().clone();
     let dex = Mock::new(tmp.path(), "dex", ECHO);
     let apple = Mock::new(tmp.path(), "apple", ECHO);
@@ -1228,7 +1153,6 @@ fn workers_start_through_the_jail_with_their_profile() {
     assert_eq!(apple.take_request(), Some(extract(ContainerKind::Ipa, 8)));
     assert_eq!(&args()[..want_head.len()], want_head);
 
-    // w-verify jails its own processes (INV-2B-5) and starts directly.
     let verify_w = Mock::new(tmp.path(), "verify", ECHO);
     verify_w.respond(&verdict([3; 32]));
     let mut cfg = config(Zone::Verifier, tmp.path());
@@ -1241,14 +1165,6 @@ fn workers_start_through_the_jail_with_their_profile() {
     assert!(!jail_dir.join("args").exists());
 }
 
-// ---------------------------------------------------------------- resident w-kuna
-
-/// A resident mock: it records its PID in `spawns`, then serves frames until
-/// stdin closes. Request number `n` counts across restarts (`count`). It is
-/// saved as `req.<n>.bin` and answered with `resp.<n>.bin`. Marker files
-/// change request `n`: `crash.<n>` (SIGKILL before answering), `hang.<n>`
-/// (never answer), `exit.<n>` (exit after answering). `linger` makes the
-/// worker ignore the end of its input.
 const RESIDENT: &str = r#"echo $$ >> "$1/spawns"
 while read_req "$1/in.bin"; do
   n=$(cat "$1/count" 2>/dev/null || echo 0)
@@ -1265,7 +1181,6 @@ if [ -f "$1/linger" ]; then exec sleep 30; fi
 "#;
 
 impl Mock {
-    /// Answer request number `n` with `resp`.
     fn respond_nth(&self, n: u32, resp: &WorkerResponse) {
         std::fs::write(
             self.dir.join(format!("resp.{n}.bin")),
@@ -1274,18 +1189,15 @@ impl Mock {
         .unwrap();
     }
 
-    /// Request number `n`, decoded.
     fn nth_request(&self, n: u32) -> Option<WorkerRequest> {
         let bytes = std::fs::read(self.dir.join(format!("req.{n}.bin"))).ok()?;
         Some(WorkerRequest::decode_frame(&bytes, MAX_FRAME_LEN).unwrap())
     }
 
-    /// Create the marker file `name`.
     fn mark(&self, name: &str) {
         std::fs::write(self.dir.join(name), b"").unwrap();
     }
 
-    /// The PIDs of every process this mock started as, in order.
     fn spawns(&self) -> Vec<i32> {
         std::fs::read_to_string(self.dir.join("spawns"))
             .unwrap_or_default()
@@ -1332,13 +1244,10 @@ fn resident_w_kuna_serves_many_requests_from_one_process() {
     cfg.set_worker(WorkerKind::Ghidra, ghidra.cmd());
     let mut host = Host::start(cfg);
 
-    // No request yet: nothing was started.
     assert!(kuna.spawns().is_empty());
     for (n, va) in vas.iter().enumerate() {
         assert_eq!(host.call(&t2(*va)), decompiled(*va, RenderEngine::Kuna));
         assert_eq!(kuna.nth_request(n as u32), Some(t2(*va)));
-        // Other kinds in between do not disturb the resident worker, and a
-        // one-shot kind stays one process per request.
         assert_eq!(
             host.call(&t3(0x500)),
             decompiled(0x500, RenderEngine::Ghidra)
@@ -1348,8 +1257,6 @@ fn resident_w_kuna_serves_many_requests_from_one_process() {
     let spawns = kuna.spawns();
     assert_eq!(spawns.len(), 1, "one w-kuna for every T2 request");
 
-    // The session ends: the supervisor closes the worker's stdin, and the
-    // worker leaves its serve loop on its own.
     let (end, seen) = host.finish();
     assert_eq!(end, ServeEnd::HostClosed);
     assert!(kuna.dir.join("clean-exit").exists(), "clean shutdown");
@@ -1365,8 +1272,6 @@ fn resident_w_kuna_restarts_after_it_dies() {
     cfg.set_worker(WorkerKind::Kuna, kuna.cmd());
     let sup = Supervisor::new(cfg);
 
-    // #0 served, then the worker exits while idle. The next request starts
-    // a fresh worker without an error.
     kuna.respond_nth(0, &decompiled(0x10, RenderEngine::Kuna));
     kuna.mark("exit.0");
     assert_eq!(sup.handle(&t2(0x10)), decompiled(0x10, RenderEngine::Kuna));
@@ -1374,8 +1279,6 @@ fn resident_w_kuna_restarts_after_it_dies() {
     assert_eq!(sup.handle(&t2(0x20)), decompiled(0x20, RenderEngine::Kuna));
     assert_eq!(kuna.spawns().len(), 2);
 
-    // #2 crashes the reused worker before any answer: retried once on a
-    // fresh worker as #3, which answers.
     kuna.mark("crash.2");
     kuna.respond_nth(3, &decompiled(0x30, RenderEngine::Kuna));
     assert_eq!(sup.handle(&t2(0x30)), decompiled(0x30, RenderEngine::Kuna));
@@ -1383,7 +1286,6 @@ fn resident_w_kuna_restarts_after_it_dies() {
     assert_eq!(kuna.nth_request(3), Some(t2(0x30)));
     assert_eq!(kuna.spawns().len(), 3);
 
-    // #4 and its retry #5 both crash: a typed error, and no third attempt.
     kuna.mark("crash.4");
     kuna.mark("crash.5");
     assert_eq!(sup.handle(&t2(0x40)), wf(detail::SIGNAL, 9));
@@ -1394,7 +1296,6 @@ fn resident_w_kuna_restarts_after_it_dies() {
         "a failed worker is not kept"
     );
 
-    // The next request starts a fresh worker, which then stays resident.
     kuna.respond_nth(6, &decompiled(0x50, RenderEngine::Kuna));
     kuna.respond_nth(7, &decompiled(0x60, RenderEngine::Kuna));
     assert_eq!(sup.handle(&t2(0x50)), decompiled(0x50, RenderEngine::Kuna));
@@ -1440,14 +1341,10 @@ fn resident_w_kuna_is_replaced_after_a_bad_response() {
     cfg.set_worker(WorkerKind::Kuna, kuna.cmd());
     let sup = Supervisor::new(cfg);
 
-    // A response for another entry point: refused, and the worker whose
-    // stream answered the wrong request is not reused.
     kuna.respond_nth(0, &decompiled(0x99, RenderEngine::Kuna));
     assert_eq!(sup.handle(&t2(1)), wf(detail::MISMATCH, mismatch::ENTRY_VA));
-    // A frame that does not decode.
     std::fs::write(kuna.dir.join("resp.1.bin"), [1, 0, 0, 0, 0xee]).unwrap();
     assert_eq!(sup.handle(&t2(2)), wf(detail::MALFORMED, 0x3ee));
-    // An oversized length prefix.
     std::fs::write(
         kuna.dir.join("resp.2.bin"),
         ((MAX_FRAME_LEN + 1) as u32).to_le_bytes(),
@@ -1457,7 +1354,6 @@ fn resident_w_kuna_is_replaced_after_a_bad_response() {
         sup.handle(&t2(3)),
         wf(detail::OUTPUT_TOO_LARGE, MAX_FRAME_LEN as u64)
     );
-    // The worker's own typed error is an answer: the worker stays.
     kuna.respond_nth(3, &err(ErrorCode::NotFound, 0));
     assert_eq!(sup.handle(&t2(4)), err(ErrorCode::NotFound, 0));
     kuna.respond_nth(4, &decompiled(5, RenderEngine::Kuna));
@@ -1495,8 +1391,6 @@ fn a_missing_resident_worker_is_a_spawn_error_every_time() {
     }
 }
 
-// ---------------------------------------------------------------- resident w-native
-
 #[test]
 fn resident_w_native_is_shut_down_after_analyze_t0t1() {
     let tmp = TempDir::new("res-native");
@@ -1525,34 +1419,27 @@ fn resident_w_native_is_shut_down_after_analyze_t0t1() {
         assert_eq!(native.nth_request(n as u32).as_ref(), Some(req));
         let pid = *native.spawns().last().unwrap();
         if matches!(req, WorkerRequest::AnalyzeT0T1 { .. }) {
-            // Shut down cleanly (stdin closed, exited on its own, reaped)
-            // before the reply was returned.
             assert_eq!(sup.resident_pid(WorkerKind::Native), None);
             assert!(native.dir.join("clean-exit").exists(), "clean shutdown");
             std::fs::remove_file(native.dir.join("clean-exit")).unwrap();
             assert!(is_gone(pid), "w-native {pid} outlived AnalyzeT0T1");
             if n == 2 {
-                // T2 runs with w-native gone.
                 assert_eq!(sup.handle(&t2(0x10)), decompiled(0x10, RenderEngine::Kuna));
                 assert!(sup.resident_pid(WorkerKind::Kuna).is_some());
             }
         } else {
-            // Scans and checks keep the worker for the next request.
             assert_eq!(sup.resident_pid(WorkerKind::Native), Some(pid));
         }
     }
-    // scan + mech + analyze | mech + mech + analyze: two processes.
     assert_eq!(native.spawns().len(), 2);
     assert_eq!(kuna.spawns().len(), 1);
 }
 
-/// A resident mock that also records its argument list in `argv`.
 fn argv_resident() -> String {
     format!("printf '%s\\n' \"$*\" >> \"$1/argv\"\n{RESIDENT}")
 }
 
 impl Mock {
-    /// The argument list of each start, in order.
     fn argvs(&self) -> Vec<String> {
         std::fs::read_to_string(self.dir.join("argv"))
             .unwrap_or_default()
@@ -1561,7 +1448,6 @@ impl Mock {
             .collect()
     }
 
-    /// The command with `--sample <path>` after the mock's own directory.
     fn cmd_with_sample(&self, sample: &str) -> WorkerCmd {
         let mut c = self.cmd();
         c.args.push("--sample".into());
@@ -1639,13 +1525,11 @@ fn analyze_t0t1_saves_compact_handle_facts_per_slice() {
     let saved = HandleFacts::decode_frame(&bytes, MAX_FRAME_LEN).unwrap();
     assert_eq!(saved, HandleFacts::from_t0t1(sha(), facts));
     assert_eq!(saved.fn_vas, [0x1000, 0x2000]);
-    // The token streams stay out of the file.
     assert!(bytes.len() < full.encode_frame().unwrap().len());
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    // No temp file is left behind, and the old fixed path is not written.
     let names: Vec<String> = std::fs::read_dir(tmp.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -1653,7 +1537,6 @@ fn analyze_t0t1_saves_compact_handle_facts_per_slice() {
         .collect();
     assert_eq!(names, [format!("t0t1-{}.facts", sha())]);
 
-    // A typed error saves nothing.
     let other = SliceSha256::digest(b"other");
     native.respond_nth(1, &err(ErrorCode::Unsupported, 0));
     assert_eq!(
@@ -1662,7 +1545,6 @@ fn analyze_t0t1_saves_compact_handle_facts_per_slice() {
     );
     assert!(!facts_path(tmp.path(), other).exists());
 
-    // Re-analysis replaces the file in place.
     let again = t0t1_with_fns(&[0x3000]);
     native.respond_nth(2, &again);
     assert_eq!(sup.handle(&analyze()), again);
@@ -1696,11 +1578,9 @@ fn resident_w_kuna_restarts_when_the_facts_slice_changes() {
         assert_eq!(sup.handle(&req), decompiled(entry_va, RenderEngine::Kuna));
     };
 
-    // Before any analysis: no facts.
     t2_ok(t2_slice(a, 1));
     assert_eq!(sup.kuna_facts_slice(), None);
 
-    // Facts for `a` appear: the next T2 on `a` restarts w-kuna with them.
     native.respond_nth(0, &t0t1_with_fns(&[0x10]));
     sup.handle(&analyze_slice(a));
     t2_ok(t2_slice(a, 2));
@@ -1708,7 +1588,6 @@ fn resident_w_kuna_restarts_when_the_facts_slice_changes() {
     t2_ok(t2_slice(a, 3));
     assert_eq!(kuna.spawns().len(), 2, "same facts: the worker is reused");
 
-    // Facts for `b`: a T2 on `b` switches; `a`'s file stays for later requests.
     native.respond_nth(1, &t0t1_with_fns(&[0x20]));
     sup.handle(&analyze_slice(b));
     t2_ok(t2_slice(b, 4));
@@ -1729,7 +1608,6 @@ fn resident_w_kuna_restarts_when_the_facts_slice_changes() {
             format!("{dir} --sample /dev/vdb --facts {fa}"),
         ]
     );
-    // Each replaced w-kuna was shut down.
     let spawns = kuna.spawns();
     for &pid in &spawns[..3] {
         wait_gone(pid);
@@ -1755,8 +1633,6 @@ fn resident_w_native_failure_does_not_touch_resident_w_kuna() {
     assert_eq!(sup.handle(&t2(1)), decompiled(1, RenderEngine::Kuna));
     let kuna_pid = sup.resident_pid(WorkerKind::Kuna).unwrap();
 
-    // The reused w-native crashes on the request, and the fresh one started
-    // for its single retry crashes too: a typed error, and w-kuna stays up.
     native.respond_nth(0, &slice_table());
     assert_eq!(sup.handle(&slice_scan()), slice_table());
     native.mark("crash.1");
@@ -1765,7 +1641,6 @@ fn resident_w_native_failure_does_not_touch_resident_w_kuna() {
     assert_eq!(sup.resident_pid(WorkerKind::Native), None);
     assert_eq!(sup.resident_pid(WorkerKind::Kuna), Some(kuna_pid));
 
-    // A mismatching response replaces w-native only.
     native.respond_nth(3, &mech_result());
     assert_eq!(sup.handle(&analyze()), wf(detail::MISMATCH, mismatch::KIND));
     native.respond_nth(4, &t0t1());
@@ -1775,8 +1650,6 @@ fn resident_w_native_failure_does_not_touch_resident_w_kuna() {
     assert_eq!(sup.handle(&t2(2)), decompiled(2, RenderEngine::Kuna));
     assert_eq!(kuna.spawns(), vec![kuna_pid]);
 }
-
-// ---------------------------------------------------------------- T2 batches
 
 fn t2_batch(vas: &[u64]) -> WorkerRequest {
     WorkerRequest::DecompileT2Batch {
@@ -1854,7 +1727,6 @@ fn t2_batch_results_must_answer_every_requested_va_in_order() {
     assert_eq!(check_response(&t2(1), &k(&[1])), Err(mismatch::KIND));
     let typed = err(ErrorCode::Timeout, 1);
     assert_eq!(check_response(&req, &typed), Ok(()));
-    // Zone 2B refuses batches like every analysis request.
     let tmp = TempDir::new("batch-2b");
     let cfg = config(Zone::Verifier, tmp.path());
     assert_eq!(
@@ -1862,8 +1734,6 @@ fn t2_batch_results_must_answer_every_requested_va_in_order() {
         err(ErrorCode::Unauthorized, 10)
     );
 }
-
-// ---------------------------------------------------------------- w-sleigh
 
 fn solve_req() -> WorkerRequest {
     WorkerRequest::SolveTransform(SolveTransformRequest {
@@ -1935,7 +1805,6 @@ fn zone_2a_serves_solver_requests_on_one_resident_w_sleigh() {
     assert!(sleigh.spawns().is_empty(), "started on the first request");
     assert_eq!(host.call(&solve_req()), solved(b"KEY!"));
     assert_eq!(host.call(&eval_req()), evaluated(b"OUT!"));
-    // Another resident kind in between does not disturb it.
     assert_eq!(host.call(&t2(7)), decompiled(7, RenderEngine::Kuna));
     assert_eq!(host.call(&solve_req()), solved(b"AGN!"));
     assert_eq!(sleigh.nth_request(0), Some(solve_req()));
@@ -1957,7 +1826,6 @@ fn w_sleigh_is_optional_and_unsupported_when_absent() {
     let tmp = TempDir::new("sleigh-miss");
     let m = Mock::new(tmp.path(), "w", MARK_ECHO);
     m.respond(&solved(b"KEY!"));
-    // A complete Zone 2A image without w-sleigh: no other worker stands in.
     let mut cfg = config(Zone::Analysis, tmp.path());
     cfg.set_worker(WorkerKind::Native, m.cmd());
     cfg.set_worker(WorkerKind::Kuna, m.cmd());
@@ -1969,8 +1837,6 @@ fn w_sleigh_is_optional_and_unsupported_when_absent() {
     assert_eq!(sup.handle(&eval_req()), err(ErrorCode::Unsupported, 12));
     assert!(!m.dir.join("ran").exists(), "no worker was started");
 
-    // Configured but not installed (or not executable): `Unsupported`, never a
-    // spawn failure, and nothing is started.
     let not_exec = tmp.path().join("w-sleigh-noexec");
     std::fs::write(&not_exec, b"#!/bin/sh\n").unwrap();
     for program in [PathBuf::from("/nonexistent/w-sleigh"), not_exec] {
@@ -1990,7 +1856,6 @@ fn zone_2b_never_runs_w_sleigh() {
     sleigh.respond(&solved(b"KEY!"));
     for (req, tag) in [(solve_req(), 11), (eval_req(), 12)] {
         let mut cfg = config(Zone::Verifier, tmp.path());
-        // Even a configured w-sleigh is never reached from Zone 2B (INV-2B-1).
         cfg.set_worker(WorkerKind::Sleigh, sleigh.cmd());
         let mut host = Host::start(cfg);
         assert_eq!(host.call(&req), err(ErrorCode::Unauthorized, tag));
@@ -2002,13 +1867,11 @@ fn zone_2b_never_runs_w_sleigh() {
 
 #[test]
 fn w_sleigh_results_must_answer_the_request() {
-    // A solution of the wrong length, or for an argument that is not symbolic.
     assert_eq!(
         check_response(&solve_req(), &solved(b"TOO LONG")),
         Err(mismatch::SLEIGH_ANSWER)
     );
     assert_eq!(check_response(&solve_req(), &solved(b"KEY!")), Ok(()));
-    // An output buffer for an argument that is not a buffer.
     let WorkerResponse::EvalFn(mut r) = evaluated(b"OUT!") else {
         unreachable!()
     };
@@ -2017,7 +1880,6 @@ fn w_sleigh_results_must_answer_the_request() {
         check_response(&eval_req(), &WorkerResponse::EvalFn(r)),
         Err(mismatch::SLEIGH_ANSWER)
     );
-    // Crossed kinds, and typed errors always pass.
     assert_eq!(
         check_response(&solve_req(), &evaluated(b"OUT!")),
         Err(mismatch::KIND)
@@ -2031,7 +1893,6 @@ fn w_sleigh_results_must_answer_the_request() {
         Ok(())
     );
 
-    // A resident w-sleigh whose answer does not match is replaced.
     let tmp = TempDir::new("sleigh-bad");
     let sleigh = Mock::new(tmp.path(), "sleigh", RESIDENT);
     sleigh.respond_nth(0, &solved(b"TOO LONG"));

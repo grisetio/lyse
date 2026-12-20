@@ -1,23 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Clean-room PyInstaller CArchive and PYZ reader (§8.3 component 4; see
-//! `PROVENANCE.md`).
-//!
-//! CArchive: the cookie `MEI\x0c\x0b\x0a\x0b\x0e` sits at the end of the
-//! package, followed by big-endian `package length`, `TOC offset`, `TOC
-//! length`, `Python version`, and (PyInstaller 2.1+) a 64-byte Python library
-//! name. Each TOC entry holds `entry length`, `data offset`, `stored length`,
-//! `uncompressed length`, a compression flag, a type code, and a NUL-padded
-//! name.
-//!
-//! PYZ: `PYZ\0`, a 4-byte `.pyc` magic, a big-endian TOC offset, then a
-//! marshalled table of `(name, (type, offset, length))` entries whose data is
-//! zlib-compressed headerless marshal code.
-//!
-//! Decompression is bounded per member and by a total quota. Every member
-//! gets a SHA-256 of its stored slice and, when inflated, of its contents.
-//! Names become handles at their file offsets and are never used as paths.
-
 use lyse_proto::handle::{Handle, HandleKind, HandleLoc};
 use lyse_proto::hash::sha256;
 
@@ -30,9 +12,7 @@ pub const COOKIE_LEN_V21: usize = 88;
 pub const PYZ_MAGIC: &[u8; 4] = b"PYZ\0";
 pub const MAX_TOC_ENTRIES: usize = 100_000;
 pub const MAX_PYZ_ENTRIES: usize = 200_000;
-/// Largest single inflated member.
 pub const MAX_MEMBER: usize = 256 << 20;
-/// Total inflated bytes per analysis.
 pub const DEFAULT_QUOTA: u64 = 1 << 30;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,7 +111,6 @@ impl MemberStatus {
     }
 }
 
-/// A member slice plus its inflated contents, when available.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     pub offset: u64,
@@ -197,7 +176,6 @@ fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
         .find(|&i| &hay[i..i + needle.len()] == needle)
 }
 
-/// Inflation budget shared by every member of one analysis.
 pub struct Quota {
     pub left: u64,
     pub used: u64,
@@ -212,8 +190,6 @@ impl Quota {
     }
 }
 
-/// Read a member and inflate it under the caps. `declared` is the
-/// uncompressed size from the table of contents, when the format has one.
 fn member(
     file: &[u8],
     start: usize,
@@ -280,8 +256,6 @@ fn pyvers(v: u32) -> (u8, u8) {
     }
 }
 
-/// Analyze code in a member. Handles are produced only when the bytes are
-/// stored uncompressed, so their file offsets are real.
 fn member_code(data: &[u8], version: (u8, u8), file_base: Option<u64>) -> pyc::Module {
     if let Ok(h) = pyc::parse_header(data) {
         let body = &data[pyc::HEADER_LEN..];
@@ -296,14 +270,12 @@ fn member_code(data: &[u8], version: (u8, u8), file_base: Option<u64>) -> pyc::M
     pyc::analyze_code(data, version, file_base)
 }
 
-/// Find and parse the last CArchive cookie in `file`.
 pub fn parse_carchive(file: &[u8], quota: &mut Quota) -> Result<CArchive, ArchiveError> {
     let cookie = rfind(file, COOKIE_MAGIC).ok_or(ArchiveError::NoCookie)?;
     let pkg_len = be32(file, cookie + 8).ok_or(ArchiveError::BadCookie)? as usize;
     let toc_off = be32(file, cookie + 12).ok_or(ArchiveError::BadCookie)? as usize;
     let toc_len = be32(file, cookie + 16).ok_or(ArchiveError::BadCookie)? as usize;
     let pyver = be32(file, cookie + 20).ok_or(ArchiveError::BadCookie)?;
-    // A 2.1+ cookie carries a NUL-terminated library name.
     let lib = file.get(cookie + 24..cookie + COOKIE_LEN_V21);
     let (cookie_len, pylib) = match lib {
         Some(l) if l.contains(&0) && l[0] != 0 => {
@@ -398,8 +370,6 @@ pub fn parse_carchive(file: &[u8], quota: &mut Quota) -> Result<CArchive, Archiv
     Ok(ar)
 }
 
-/// Parse a PYZ archive held in `data`. `file_base` is the file offset of
-/// `data[0]` when the PYZ is stored uncompressed.
 pub fn parse_pyz(
     data: &[u8],
     file_base: Option<u64>,
@@ -463,7 +433,6 @@ pub fn parse_pyz(
             pyz.malformed_entries += 1;
             continue;
         };
-        // Members are zlib streams with no declared size.
         let (mut m, inflated) = member(data, pos, len, None, true, quota);
         m.offset += file_base.unwrap_or(0);
         let code = inflated
@@ -571,7 +540,6 @@ impl CArchive {
     }
 }
 
-/// Fixture builders for tests and the leak suite.
 pub mod build {
     use super::*;
 
@@ -579,7 +547,6 @@ pub mod build {
         miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
     }
 
-    /// `entries`: `(type code, name, data, compress)`.
     pub fn carchive(entries: &[(u8, &[u8], &[u8], bool)], pyvers: u32, pylib: &[u8]) -> Vec<u8> {
         let mut pkg = Vec::new();
         let mut toc = Vec::new();
@@ -613,7 +580,6 @@ pub mod build {
         pkg
     }
 
-    /// `entries`: `(name, type code, marshalled code)`.
     pub fn pyz(magic: u16, entries: &[(&[u8], i32, &[u8])]) -> Vec<u8> {
         let mut out = PYZ_MAGIC.to_vec();
         out.extend_from_slice(&magic.to_le_bytes());
@@ -757,7 +723,6 @@ mod tests {
         assert_eq!(ar.inflated_total, 1 << 20);
 
         let mut bad = carchive(&[(b'x', b"a", b"hello", true)], 310, b"x");
-        // Corrupt the zlib header of the first member.
         bad[0] ^= 0xff;
         let ar = parse_carchive(&bad, &mut Quota::new(DEFAULT_QUOTA)).unwrap();
         assert_eq!(ar.entries[0].member.status, MemberStatus::InflateError);

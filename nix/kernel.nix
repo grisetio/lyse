@@ -28,7 +28,6 @@ let
   imageInstallName = if isAarch64 then "Image" else "vmlinux";
 
   commonConfig = ''
-    # Core
     CONFIG_64BIT=y
     CONFIG_SMP=y
     CONFIG_NR_CPUS=16
@@ -72,7 +71,6 @@ let
     CONFIG_RD_GZIP=y
     CONFIG_RD_ZSTD=y
 
-    # Namespaces and confinement for lyse-jail (INV-2A-5)
     CONFIG_NAMESPACES=y
     CONFIG_UTS_NS=y
     CONFIG_IPC_NS=y
@@ -86,7 +84,6 @@ let
     CONFIG_SECURITY_LANDLOCK=y
     CONFIG_LSM="landlock"
 
-    # Networking: vsock and local AF_UNIX only; NO IPv4/IPv6/TSI/virtio-net (INV-2A-2)
     CONFIG_NET=y
     CONFIG_UNIX=y
     CONFIG_VSOCKETS=y
@@ -99,7 +96,6 @@ let
     # CONFIG_VIRTIO_NET is not set
     # CONFIG_NETDEVICES is not set
 
-    # VirtIO bus and devices (MMIO + PCI)
     CONFIG_PCI=y
     CONFIG_VIRTIO=y
     CONFIG_VIRTIO_MENU=y
@@ -121,7 +117,6 @@ let
     CONFIG_PAGE_REPORTING=y
     CONFIG_VIRTIO_BALLOON=y
 
-    # Guest root and scratch filesystems (INV-VMM-3, INV-2A-4)
     CONFIG_MISC_FILESYSTEMS=y
     CONFIG_EXT4_FS=y
     CONFIG_SQUASHFS=y
@@ -141,7 +136,6 @@ let
   archConfig =
     if isAarch64 then
       ''
-        # ARM64 / libkrun FDT hardware
         CONFIG_ARM64_4K_PAGES=y
         CONFIG_ARM64_VA_BITS_48=y
         CONFIG_UNMAP_KERNEL_AT_EL0=y
@@ -166,7 +160,6 @@ let
       ''
     else
       ''
-        # x86_64 / libkrun KVM hardware
         CONFIG_HYPERVISOR_GUEST=y
         CONFIG_PARAVIRT=y
         CONFIG_KVM_GUEST=y
@@ -195,7 +188,6 @@ stdenv.mkDerivation {
     openssl
   ];
 
-  # Deterministic build metadata for INV-NIX-2 reproducibility.
   KBUILD_BUILD_TIMESTAMP = "1970-01-01 00:00:00 UTC";
   KBUILD_BUILD_USER = "lyse";
   KBUILD_BUILD_HOST = "lyse";
@@ -206,7 +198,6 @@ stdenv.mkDerivation {
 
     make ARCH=${archName} KCONFIG_ALLCONFIG=${kconfigFragment} allnoconfig
 
-    # Hard build-time enforcement of INV-2A-2 (no IPv4/IPv6/virtio-net)
     if grep -qE '^CONFIG_INET=' .config; then
       echo "FATAL: CONFIG_INET must be disabled (INV-2A-2)" >&2
       exit 1
@@ -220,7 +211,6 @@ stdenv.mkDerivation {
       exit 1
     fi
 
-    # Verify required drivers and security features are active
     for opt in \
       CONFIG_VSOCKETS \
       CONFIG_VIRTIO_VSOCKETS \

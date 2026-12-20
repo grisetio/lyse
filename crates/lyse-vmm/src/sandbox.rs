@@ -1,5 +1,3 @@
-//! Core `Sandbox` trait, VM specification, proof, refusal, and handle types (§5.4–§5.8).
-
 use core::fmt;
 use core::str::FromStr;
 use std::io;
@@ -10,29 +8,22 @@ use std::process::{Child, ChildStderr, ChildStdout, ExitStatus};
 use lyse_proto::attest::IsolationTier;
 use lyse_proto::id::{BinarySha256, Sha256};
 
-/// Default vsock port used for host <-> guest worker RPC (§5.5, INV-2A-3).
 pub const DEFAULT_VSOCK_PORT: u32 = 5000;
 
-/// Default guest scratch tmpfs quota in MiB (§5.5, INV-2A-4).
 pub const DEFAULT_SCRATCH_QUOTA_MIB: u32 = 1024;
 
-/// Maximum vCPUs accepted in a [`VmSpec`].
 pub const MAX_VCPUS: u8 = 16;
 
-/// Minimum RAM in MiB accepted in a [`VmSpec`].
 pub const MIN_RAM_MIB: u32 = 64;
 
-/// Maximum RAM in MiB accepted in a [`VmSpec`].
 pub const MAX_RAM_MIB: u32 = 16_384;
 
-/// Core virtualization / confinement backend trait (`docs/ARCHITECTURE.md` §5.4).
 pub trait Sandbox {
     fn tier(&self) -> IsolationTier;
     fn prove(&self) -> Result<Proof, Refusal>;
     fn launch(&self, spec: &VmSpec) -> Result<VmHandle, LaunchError>;
 }
 
-/// Isolation zone served by a VM instance (§5.2, §5.5–§5.7).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VmZone {
@@ -83,7 +74,6 @@ impl FromStr for VmZone {
     }
 }
 
-/// Identifies which concrete [`Sandbox`] backend produced a [`Proof`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BackendKind {
     Libkrun,
@@ -107,7 +97,6 @@ impl fmt::Display for BackendKind {
     }
 }
 
-/// Guest kernel image format constants matching `include/libkrun.h` v1.19.8.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KernelFormat {
@@ -120,8 +109,6 @@ pub enum KernelFormat {
 }
 
 impl KernelFormat {
-    /// Default format for `nix/kernel.nix` on the host architecture (`Image` raw on aarch64,
-    /// `vmlinux` ELF on x86_64).
     pub const fn default_for_host() -> Self {
         #[cfg(target_arch = "aarch64")]
         {
@@ -183,8 +170,6 @@ impl FromStr for KernelFormat {
     }
 }
 
-/// Source of a read-only host file passed to the VM: either an explicit host path
-/// or an inherited read-only file descriptor (`INV-2B-3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileSource {
     Path(PathBuf),
@@ -192,10 +177,6 @@ pub enum FileSource {
 }
 
 impl FileSource {
-    /// Resolve to a path string consumable by `libkrun` (`krun_set_kernel`, `krun_add_disk*`).
-    ///
-    /// Inherited file descriptors resolve to `/dev/fd/<N>` on macOS and
-    /// `/proc/self/fd/<N>` on Linux.
     pub fn resolve_for_krun(&self) -> PathBuf {
         match self {
             Self::Path(p) => p.clone(),
@@ -203,7 +184,6 @@ impl FileSource {
         }
     }
 
-    /// Return the underlying path if this source is path-backed.
     pub fn as_path(&self) -> Option<&Path> {
         match self {
             Self::Path(p) => Some(p.as_path()),
@@ -211,7 +191,6 @@ impl FileSource {
         }
     }
 
-    /// Return the inherited FD if this source is FD-backed.
     pub fn as_fd(&self) -> Option<RawFd> {
         match self {
             Self::Path(_) => None,
@@ -244,7 +223,6 @@ impl FileSource {
     }
 }
 
-/// Platform path for referring to an inherited file descriptor.
 pub fn fd_to_proc_path(fd: RawFd) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -256,16 +234,10 @@ pub fn fd_to_proc_path(fd: RawFd) -> PathBuf {
     }
 }
 
-/// A read-only raw block device attached to a microVM (`INV-VMM-3`, `INV-OPEN-2`).
-///
-/// There is intentionally no writable option: every disk exposed by `lyse-vmm`
-/// is mounted strictly read-only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskAttachment {
-    /// VirtIO block identifier (for example `"vda"` for rootfs, `"vdb"` for sample).
     pub block_id: String,
     pub source: FileSource,
-    /// Expected SHA-256 digest verified on the host prior to entering the VM.
     pub expected_sha256: Option<Sha256>,
 }
 
@@ -296,13 +268,10 @@ impl DiskAttachment {
     }
 }
 
-/// Single allowed vsock port mapped to one host Unix domain socket (`INV-2A-3`, `INV-2B-4`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VsockEndpoint {
     pub port: u32,
     pub unix_socket: PathBuf,
-    /// `false`: host daemon listens on `unix_socket` and `lyse-vmm` connects outbound.
-    /// `true`: `libkrun` binds `unix_socket` for host-initiated connections.
     pub listen: bool,
 }
 
@@ -335,11 +304,9 @@ impl VsockEndpoint {
     }
 }
 
-/// Complete launch specification for a single microVM (`lyse-vmm` hosts one VM per process).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmSpec {
     pub zone: VmZone,
-    /// Identity of the single binary served by this VM (`INV-2A-1`).
     pub binary_sha256: Option<BinarySha256>,
     pub vcpus: u8,
     pub ram_mib: u32,
@@ -347,21 +314,15 @@ pub struct VmSpec {
     pub kernel_format: KernelFormat,
     pub initramfs: Option<FileSource>,
     pub cmdline: String,
-    /// Read-only guest root disk image with mandatory recorded SHA-256 (`INV-VMM-3`).
     pub rootfs: Option<DiskAttachment>,
-    /// Read-only target sample disk (`INV-OPEN-2`, `INV-2A-1`).
     pub sample: Option<DiskAttachment>,
-    /// Single allowed vsock channel (`INV-2A-3`, `INV-2B-4`).
     pub vsock: VsockEndpoint,
-    /// Guest tmpfs scratch quota in MiB (`INV-2A-4`, default 1024 MiB).
     pub scratch_quota_mib: u32,
-    /// Debug-only console forwarding to stdout. Absent in release builds (`INV-RED-5`).
     #[cfg(debug_assertions)]
     pub debug_console_stdout: bool,
 }
 
 impl VmSpec {
-    /// Validate all static invariants of the VM specification before launch.
     pub fn validate(&self) -> Result<(), LaunchError> {
         if self.vcpus == 0 || self.vcpus > MAX_VCPUS {
             return Err(LaunchError::InvalidSpec(format!(
@@ -390,7 +351,6 @@ impl VmSpec {
             ));
         }
         if let Some(ref rootfs) = self.rootfs {
-            // INV-VMM-3: every rootfs disk image requires a recorded SHA-256.
             rootfs.validate("rootfs", true)?;
         }
         if let Some(ref sample) = self.sample {
@@ -420,8 +380,6 @@ impl VmSpec {
         Ok(())
     }
 
-    /// Effective expected SHA-256 for the sample disk, if either `sample.expected_sha256`
-    /// or `binary_sha256` is specified.
     pub fn effective_sample_sha256(&self) -> Option<Sha256> {
         self.sample
             .as_ref()
@@ -430,7 +388,6 @@ impl VmSpec {
     }
 }
 
-/// Structured proof returned by [`Sandbox::prove`] recording which invariants were verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proof {
     pub tier: IsolationTier,
@@ -445,7 +402,6 @@ pub struct Proof {
 }
 
 impl Proof {
-    /// True when every invariant required for `microvm-strict` is proven.
     pub const fn is_strict_complete(&self) -> bool {
         matches!(self.tier, IsolationTier::MicrovmStrict)
             && self.hypervisor_available
@@ -478,7 +434,6 @@ impl fmt::Display for Proof {
     }
 }
 
-/// Typed reason why a [`Sandbox`] refused its declared tier (`INV-TIER-1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RefusalReason {
     HypervisorUnavailable,
@@ -516,7 +471,6 @@ impl fmt::Display for RefusalReason {
     }
 }
 
-/// Refusal returned by [`Sandbox::prove`] when a tier cannot be proven (`INV-TIER-1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub tier: IsolationTier,
@@ -553,7 +507,6 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// Error returned when launching or configuring a VM fails.
 #[derive(Debug)]
 pub enum LaunchError {
     InvalidSpec(String),
@@ -621,10 +574,6 @@ impl From<io::Error> for LaunchError {
     }
 }
 
-/// Handle to a running single-VM child process (`lyse-vmm` or `lyse-jail`).
-///
-/// Dropping a `VmHandle` terminates and reaps the child process if it is still
-/// running, preventing orphan microVMs (critical for ephemeral Zone 2B checks).
 #[derive(Debug)]
 pub struct VmHandle {
     child: Option<Child>,
@@ -711,7 +660,6 @@ impl VmHandle {
         child.wait()
     }
 
-    /// Detach and return the underlying [`Child`] without killing it on drop.
     pub fn into_child(mut self) -> Option<Child> {
         self.child.take()
     }

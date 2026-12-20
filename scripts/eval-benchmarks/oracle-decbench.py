@@ -52,14 +52,12 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import EXTERNAL_DIR  # noqa: E402
+from _common import EXTERNAL_DIR
 
 DEFAULT_KIT = EXTERNAL_DIR / "decbench-evalkit-sample-set"
 MAX_FIXUP_ROUNDS = 12
 SWEEP_WINDOW = 0x4000
 MAX_SWEEP_INSNS = 8192
-# C locale for parseable diagnostics; NIX_HARDENING_ENABLE="" stops the nixpkgs clang
-# wrapper from adding host hardening flags that cross targets reject.
 C_ENV = {**os.environ, "LC_ALL": "C", "LANG": "C", "NIX_HARDENING_ENABLE": ""}
 
 
@@ -67,9 +65,6 @@ class OracleError(Exception):
     """Kit or usage problem (exit 2), distinct from an unsolved answer."""
 
 
-# ---------------------------------------------------------------------------
-# Kit access (directory or zip; binaries are only ever read as bytes)
-# ---------------------------------------------------------------------------
 
 
 class Kit:
@@ -101,9 +96,6 @@ class Kit:
             raise OracleError(f"missing kit member {self.prefix + rel}") from e
 
 
-# ---------------------------------------------------------------------------
-# Answer extraction
-# ---------------------------------------------------------------------------
 
 FENCE_RE = re.compile(r"```[ \t]*([A-Za-z0-9_+-]*)[^\n]*\n(.*?)```", re.DOTALL)
 C_LANGS = {"c", "h", "cpp", "c++", "cc", "objc", ""}
@@ -116,15 +108,11 @@ def extract_c(answer: str) -> str:
             return body.strip() + "\n"
     if blocks:
         return ""
-    # Unfenced: accept the raw answer only if it looks like C (a braced definition).
     if re.search(r"\)\s*\{", answer):
         return answer.strip() + "\n"
     return ""
 
 
-# ---------------------------------------------------------------------------
-# Binary inspection (ELF32/64 little-endian, PE/COFF)
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -143,14 +131,14 @@ class Image:
     is64: bool
     entry: int
     sections: list[Section] = field(default_factory=list)
-    func_syms: list[tuple[int, int]] = field(default_factory=list)  # (addr, size)
+    func_syms: list[tuple[int, int]] = field(default_factory=list)
 
     def section(self, name: str) -> Section | None:
         return next((s for s in self.sections if s.name == name), None)
 
     def read_at(self, data: bytes, va: int, n: int) -> bytes:
         for s in self.sections:
-            if s.addr <= va < s.addr + s.size and s.type != 8:  # not SHT_NOBITS
+            if s.addr <= va < s.addr + s.size and s.type != 8:
                 off = s.offset + (va - s.addr)
                 return data[off : off + min(n, s.addr + s.size - va)]
         return b""
@@ -197,7 +185,6 @@ def parse_elf(d: bytes) -> Image:
         end = strtab.find(b"\0", n)
         name = strtab[n : end if end >= 0 else len(strtab)].decode("latin1")
         img.sections.append(Section(name, t, a, off, sz))
-    # Function symbols from .symtab / .dynsym (STT_FUNC with a size).
     for idx, (_n, t, _a, off, sz, link, ent) in enumerate(raw):
         if t not in (2, 11) or not ent or link >= len(raw):
             continue
@@ -254,7 +241,7 @@ def read_encoded(d: bytes, pos: int, enc: int, field_va: int, ptr_size: int) -> 
         if not size:
             return None, pos
         v = int.from_bytes(d[pos : pos + size], "little", signed=signed)
-    if enc & 0x70 == 0x10:  # pcrel
+    if enc & 0x70 == 0x10:
         v += field_va
     return v & ((1 << 64) - 1), pos + size
 
@@ -309,7 +296,7 @@ def eh_frame_ranges(img: Image, data: bytes) -> list[tuple[int, int]]:
             break
         cie_id, = struct.unpack_from("<I", d, start)
         if cie_id == 0:
-            p = start + 5  # id, version
+            p = start + 5
             aug_end = d.index(b"\0", p)
             aug = d[p:aug_end].decode("latin1")
             p = aug_end + 1
@@ -375,9 +362,6 @@ def known_extent(img: Image, data: bytes, va: int) -> tuple[int | None, str]:
     return None, ""
 
 
-# ---------------------------------------------------------------------------
-# Target selection, disassembly and normalization
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -401,8 +385,6 @@ def target_for(img: Image, va: int, objdump: str, bin_path: Path) -> Target:
     if img.machine == 183:
         return Target("aarch64-linux-gnu", [], [])
     if img.machine == 40:
-        # Stripped ARM images carry no $a/$t mapping symbols: pick the mode in
-        # which the target decodes with fewer invalid instructions.
         best: tuple[int, str] | None = None
         for triple in ("thumbv7em-none-eabi", "armv7a-none-eabi"):
             lines = objdump_lines(objdump, bin_path, ["--triple=" + triple], va, va + 0x100)
@@ -437,7 +419,7 @@ def objdump_lines(objdump: str, path: Path, extra: list[str], start: int | None 
         if not m:
             continue
         body = m.group(2).strip()
-        body = re.sub(r"\s*(?:<[^>]*>)", "", body)  # symbolized targets
+        body = re.sub(r"\s*(?:<[^>]*>)", "", body)
         body = re.split(r"\s+(?:#|//|@|;)\s", body, maxsplit=1)[0].strip()
         if not body:
             continue
@@ -504,7 +486,7 @@ def is_terminator(mnem: str, ops: str) -> bool:
         return True
     if mnem in ("ud2", "hlt", "udf", "brk"):
         return True
-    return mnem in ("jmp", "b", "b.w", "b.n") and "[" not in ops  # tail call / unconditional
+    return mnem in ("jmp", "b", "b.w", "b.n") and "[" not in ops
 
 
 def branch_target(mnem: str, ops: str) -> int | None:
@@ -525,14 +507,13 @@ def sweep_extent(objdump: str, path: Path, extra: list[str], va: int) -> int | N
         [objdump, "-d", *extra, f"--start-address=0x{va:x}", f"--stop-address=0x{va + SWEEP_WINDOW:x}", str(path)],
         capture_output=True, text=True, env=C_ENV, timeout=60, check=False,
     ).stdout.splitlines()
-    insns: list[tuple[int, int, str, str]] = []  # (addr, size, mnemonic, operands)
+    insns: list[tuple[int, int, str, str]] = []
     for line in cmd_lines:
         m = INSN_RE.match(line)
         if not m:
             continue
         addr = int(m.group(1), 16)
         body = re.sub(r"\s*<[^>]*>", "", m.group(2))
-        # Drop the raw-bytes column (hex byte groups) llvm-objdump prints first.
         toks = body.split("\t")
         toks = [t for t in toks if t.strip()]
         size = 0
@@ -553,7 +534,6 @@ def sweep_extent(objdump: str, path: Path, extra: list[str], va: int) -> int | N
         if tgt is not None and va <= tgt < va + SWEEP_WINDOW:
             reach = max(reach, tgt)
         if is_terminator(mnem, ops) and addr >= reach and size:
-            # An unconditional jump back into the body is a loop edge, not the end.
             if mnem in ("jmp", "b", "b.w", "b.n"):
                 tgt2 = branch_target(mnem, ops)
                 if tgt2 is not None and va <= tgt2 < addr:
@@ -562,9 +542,6 @@ def sweep_extent(objdump: str, path: Path, extra: list[str], va: int) -> int | N
     return None
 
 
-# ---------------------------------------------------------------------------
-# Recompilation with diagnostic-driven repair
-# ---------------------------------------------------------------------------
 
 PSEUDO_TYPES = {
     "undefined": "unsigned char", "undefined1": "unsigned char", "undefined2": "unsigned short",
@@ -672,7 +649,6 @@ def defined_functions(objdump: str, obj: Path) -> list[str]:
     proc = subprocess.run([objdump, "-t", str(obj)], capture_output=True, text=True, env=C_ENV, timeout=60, check=False)
     names: list[str] = []
     for line in proc.stdout.splitlines():
-        # ELF: "<addr> <flags> F <section>\t<size> <name>"; COFF: "... (scl   2) (nx 0) 0x... name" with ty 20.
         if re.search(r"\sF\s+\.text", line) or re.search(r"\(ty\s+20\)", line):
             nm = line.split()[-1]
             if nm not in names:
@@ -689,9 +665,6 @@ def pick_target_function(names: list[str], va: int) -> tuple[list[str], str]:
     return names, "best of all defined functions" if len(names) > 1 else "only defined function"
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
 
 
 def find_tool(explicit: str | None, names: list[str], require_llvm: bool = False) -> str | None:
@@ -733,7 +706,6 @@ def score(args: argparse.Namespace, answer: str) -> dict[str, Any]:
     img = parse_image(data)
     listed = {int(x, 16) for x in public}
     if img.fmt == "elf" and img.machine == 40:
-        # ARM: DecBench lists even addresses and tolerates the odd Thumb-bit form.
         va &= ~1
         listed = {x & ~1 for x in listed}
     if va not in listed:
@@ -746,7 +718,7 @@ def score(args: argparse.Namespace, answer: str) -> dict[str, Any]:
                 "detail": "no C code in the answer"}
     with tempfile.TemporaryDirectory(prefix="decbench-oracle-") as td:
         tmp = Path(td)
-        bin_path = tmp / "target.bin"  # analysis only: written 0600, never executed
+        bin_path = tmp / "target.bin"
         bin_path.write_bytes(data)
         os.chmod(bin_path, 0o600)
         tgt = target_for(img, va, objdump, bin_path)
@@ -771,7 +743,7 @@ def score(args: argparse.Namespace, answer: str) -> dict[str, Any]:
                     "repairs": comp.repairs, "extent": extent_src,
                     "detail": "recompiles but defines no function"}
         cands, how = pick_target_function(names, va)
-        best: tuple[float, int, str, int] | None = None  # (sim, -changed, name, insns)
+        best: tuple[float, int, str, int] | None = None
         for nm in cands:
             lines = normalize(objdump_lines(objdump, comp.obj, tgt.objdump_args, symbol=nm), x86_64)
             sim, changed = jaccard_lines(target_lines, lines) if target_lines else (0.0, len(lines))

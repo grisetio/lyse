@@ -1,21 +1,8 @@
-//! Syscall number tables for `aarch64-linux` and `x86_64-linux`.
-//!
-//! Sources (public Linux kernel UAPI, see `PROVENANCE.md`):
-//! - `aarch64`: `include/uapi/asm-generic/unistd.h` (the generic table that
-//!   arm64 uses, including the `__ARCH_WANT_RENAMEAT` and
-//!   `__ARCH_WANT_NEW_STAT` entries that arm64 enables).
-//! - `x86_64`: `arch/x86/entry/syscalls/syscall_64.tbl`, `common` and `64`
-//!   ABI rows only. `x32` rows are never allowed (see `bpf.rs`).
-//!
-//! `None` means the syscall does not exist on that ABI. Filter rules for such
-//! syscalls are skipped when compiling for that architecture.
-
 use crate::arch::Arch;
 use std::fmt;
 
 macro_rules! syscall_table {
     ($( $variant:ident = $name:literal, $aarch64:expr, $x86_64:expr; )*) => {
-        /// A Linux syscall, identified by its kernel name.
         #[allow(non_camel_case_types)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub enum Sys {
@@ -23,15 +10,12 @@ macro_rules! syscall_table {
         }
 
         impl Sys {
-            /// Every syscall in the table.
             pub const ALL: &'static [Sys] = &[ $( Sys::$variant, )* ];
 
-            /// The kernel name of the syscall.
             pub const fn name(self) -> &'static str {
                 match self { $( Sys::$variant => $name, )* }
             }
 
-            /// The syscall number on `arch`, or `None` when the ABI lacks it.
             pub const fn nr(self, arch: Arch) -> Option<u32> {
                 match arch {
                     Arch::Aarch64 => match self { $( Sys::$variant => $aarch64, )* },
@@ -48,7 +32,6 @@ const fn n(v: u32) -> Option<u32> {
 const NA: Option<u32> = None;
 
 syscall_table! {
-    // File I/O.
     read = "read", n(63), n(0);
     write = "write", n(64), n(1);
     readv = "readv", n(65), n(19);
@@ -117,7 +100,6 @@ syscall_table! {
     name_to_handle_at = "name_to_handle_at", n(264), n(303);
     open_by_handle_at = "open_by_handle_at", n(265), n(304);
 
-    // Polling and events.
     select = "select", NA, n(23);
     pselect6 = "pselect6", n(72), n(270);
     poll = "poll", NA, n(7);
@@ -130,7 +112,6 @@ syscall_table! {
     epoll_pwait2 = "epoll_pwait2", n(441), n(441);
     eventfd2 = "eventfd2", n(19), n(290);
 
-    // Memory.
     mmap = "mmap", n(222), n(9);
     mprotect = "mprotect", n(226), n(10);
     munmap = "munmap", n(215), n(11);
@@ -152,7 +133,6 @@ syscall_table! {
     move_pages = "move_pages", n(239), n(279);
     userfaultfd = "userfaultfd", n(282), n(323);
 
-    // Signals.
     rt_sigaction = "rt_sigaction", n(134), n(13);
     rt_sigprocmask = "rt_sigprocmask", n(135), n(14);
     rt_sigreturn = "rt_sigreturn", n(139), n(15);
@@ -168,7 +148,6 @@ syscall_table! {
     tgkill = "tgkill", n(131), n(234);
     pidfd_send_signal = "pidfd_send_signal", n(424), n(424);
 
-    // Scheduling, time, and threads.
     sched_yield = "sched_yield", n(124), n(24);
     sched_getaffinity = "sched_getaffinity", n(123), n(204);
     sched_setaffinity = "sched_setaffinity", n(122), n(203);
@@ -201,7 +180,6 @@ syscall_table! {
     restart_syscall = "restart_syscall", n(128), n(219);
     getcpu = "getcpu", n(168), n(309);
 
-    // Processes.
     clone = "clone", n(220), n(56);
     clone3 = "clone3", n(435), n(435);
     fork = "fork", NA, n(57);
@@ -223,7 +201,6 @@ syscall_table! {
     personality = "personality", n(92), n(135);
     seccomp = "seccomp", n(277), n(317);
 
-    // Identity and limits.
     getpid = "getpid", n(172), n(39);
     getppid = "getppid", n(173), n(110);
     gettid = "gettid", n(178), n(186);
@@ -251,7 +228,6 @@ syscall_table! {
     prlimit64 = "prlimit64", n(261), n(302);
     getrusage = "getrusage", n(165), n(98);
 
-    // Networking.
     socket = "socket", n(198), n(41);
     socketpair = "socketpair", n(199), n(53);
     connect = "connect", n(203), n(42);
@@ -271,7 +247,6 @@ syscall_table! {
     setsockopt = "setsockopt", n(208), n(54);
     getsockopt = "getsockopt", n(209), n(55);
 
-    // Namespaces, mounts, and system administration.
     mount = "mount", n(40), n(165);
     umount2 = "umount2", n(39), n(166);
     pivot_root = "pivot_root", n(41), n(155);
@@ -325,18 +300,15 @@ impl fmt::Display for Sys {
 }
 
 impl Sys {
-    /// Look a syscall up by its kernel name.
     pub fn from_name(name: &str) -> Option<Sys> {
         Sys::ALL.iter().copied().find(|s| s.name() == name)
     }
 
-    /// Reverse lookup: the syscall that has number `nr` on `arch`.
     pub fn from_nr(arch: Arch, nr: u32) -> Option<Sys> {
         Sys::ALL.iter().copied().find(|s| s.nr(arch) == Some(nr))
     }
 }
 
-/// Highest syscall number in the table for `arch`.
 pub fn max_nr(arch: Arch) -> u32 {
     Sys::ALL
         .iter()
@@ -375,7 +347,6 @@ mod tests {
 
     #[test]
     fn spot_checks_from_uapi() {
-        // asm-generic/unistd.h
         assert_eq!(Sys::read.nr(Arch::Aarch64), Some(63));
         assert_eq!(Sys::openat.nr(Arch::Aarch64), Some(56));
         assert_eq!(Sys::mmap.nr(Arch::Aarch64), Some(222));
@@ -385,7 +356,6 @@ mod tests {
         assert_eq!(Sys::clone3.nr(Arch::Aarch64), Some(435));
         assert_eq!(Sys::open.nr(Arch::Aarch64), None);
         assert_eq!(Sys::poll.nr(Arch::Aarch64), None);
-        // syscall_64.tbl
         assert_eq!(Sys::read.nr(Arch::X86_64), Some(0));
         assert_eq!(Sys::mmap.nr(Arch::X86_64), Some(9));
         assert_eq!(Sys::mprotect.nr(Arch::X86_64), Some(10));
@@ -404,8 +374,6 @@ mod tests {
         assert_eq!(max_nr(Arch::Aarch64), 462);
     }
 
-    /// On a Linux build, compare every entry for the native ABI with the
-    /// `SYS_*` constants that the `libc` crate exports.
     #[cfg(target_os = "linux")]
     #[test]
     fn native_table_matches_libc() {
@@ -630,7 +598,6 @@ mod tests {
             (Sys::add_key, libc::SYS_add_key),
             (Sys::request_key, libc::SYS_request_key),
             (Sys::kexec_load, libc::SYS_kexec_load),
-            // kexec_file_load is missing from libc's musl tables; checked against glibc.
             (Sys::init_module, libc::SYS_init_module),
             (Sys::finit_module, libc::SYS_finit_module),
             (Sys::delete_module, libc::SYS_delete_module),

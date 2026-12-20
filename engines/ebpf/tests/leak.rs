@@ -1,10 +1,3 @@
-//! Unique-marker leak suite for the eBPF collector (INV-RED-7).
-//!
-//! The canary sits in every channel the traced process controls: captured
-//! payloads (paths, buffers, UTF-16 data), the task name, the sample path,
-//! malformed and unknown records, and malformed frames. No output channel
-//! may contain it.
-
 mod common;
 
 use std::io::Cursor;
@@ -54,7 +47,6 @@ fn wire_frames_carry_no_canary_on_every_path() {
     }
     .encode_frame()
     .unwrap();
-    // Malformed frame whose payload is the canary.
     let junk = CANARY.as_bytes();
     input.extend(&(junk.len() as u32).to_le_bytes());
     input.extend(junk);
@@ -82,7 +74,6 @@ fn binary_streams_carry_no_canary() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    // The canary sits in the sample path and contents too.
     let dir = std::env::temp_dir().join(format!("lyse-ebpf-leak-{}-{CANARY}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let sample = dir.join(format!("{CANARY}.bin"));

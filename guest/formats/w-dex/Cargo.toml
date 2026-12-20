@@ -3,7 +3,7 @@ name = "w-dex"
 version = "0.1.0"
 edition = "2024"
 license-file = "../../../LICENSE"
-description = "lyse Wave 2 format worker: BadPack-robust APK/ZIP, APK Signing Block, AXML, ARSC, DEX parser and jadx/ddc Token IR adapters"
+description = "lyse format worker: BadPack-robust APK/ZIP, APK Signing Block, AXML, ARSC, DEX parser and jadx/ddc Token IR adapters"
 publish = false
 
 [lib]
