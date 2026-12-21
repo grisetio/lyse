@@ -68,7 +68,7 @@ just surface-check      # fast CLI surface and tip checks
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): system architecture, invariants, security model, and residual risks.
 - [CONTRIBUTING.md](CONTRIBUTING.md): local workflow, comment ban, dependency rules, and architecture change control.
 - [SECURITY.md](SECURITY.md): private vulnerability reporting and in-scope security boundaries.
-- [CHANGELOG.md](CHANGELOG.md): unreleased capability summary.
+- [CHANGELOG.md](CHANGELOG.md): release history and unreleased changes.
 
 ## License
 

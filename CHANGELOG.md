@@ -2,9 +2,11 @@
 
 All notable changes to `lyse` are documented in this file.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `lyse` is currently pre-1.0 (`0.1.0`) with no tagged releases yet.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `lyse` is pre-1.0 (`0.1.0`).
 
 ## [Unreleased]
+
+## [0.1.0] - 2026-12-21
 
 ### Added
 
@@ -16,3 +18,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). `ly
 - **Static SLEIGH transform solver and crypto lifting:** Pure-static symbolic transform solving (`lyse solve`) and cryptographic routine recognition and annotation.
 - **Reproducible Nix builds and guest images:** Flake packages for `aarch64-darwin`, `x86_64-linux`, and `aarch64-linux`, reproducible minimal guest images, closure policy checks, and offline build verification (`just offline-build`).
 - **Security, performance, license, and evaluation gate suites:** `just perf`, `just leak`, `just forgery`, `just corpus`, `just license-audit`, `just eval-replay`, and `just surface-check`, plus resumable evaluation checkpointing (`lyse-bench eval --resume`).
+
+[Unreleased]: https://github.com/grisetio/lyse/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/grisetio/lyse/releases/tag/v0.1.0
