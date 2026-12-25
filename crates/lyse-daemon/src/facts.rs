@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, Permissions};
 use std::io;
@@ -12,7 +12,9 @@ use lyse_proto::attest::IsolationTier;
 use lyse_proto::caps::TargetFormatIsa;
 use lyse_proto::handle::{Handle, is_valid_handle_str};
 use lyse_proto::id::{BinarySha256, FnContentHash, FnHashAlg, Sha256, SliceId, SliceSha256};
-use lyse_proto::manifest::{FnFileHeader, FnRenderKind, MANIFEST_VERSION, Manifest, RenderEngine};
+use lyse_proto::manifest::{
+    FnFileHeader, FnRenderKind, IdxEntry, MANIFEST_VERSION, Manifest, RenderEngine,
+};
 use lyse_proto::token::{SAFE_TOKENS, Token, safe_token_name};
 use lyse_proto::wire::{
     AlgoTag, BoundsGuardKind, BoundsSinkKind, BoundsVerdict, CallKind, ContainerKind,
@@ -66,12 +68,6 @@ CREATE TABLE IF NOT EXISTS fn (
     flags INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE INDEX IF NOT EXISTS idx_fn_lib_entry
-    ON fn(lib, entry_va);
-
-CREATE INDEX IF NOT EXISTS idx_fn_hash
-    ON fn(fn_hash_ver, fn_hash);
-
 CREATE TABLE IF NOT EXISTS call (
     caller_va INTEGER NOT NULL,
     site_va INTEGER NOT NULL,
@@ -79,24 +75,12 @@ CREATE TABLE IF NOT EXISTS call (
     kind TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_call_callee_site
-    ON call(callee_va, site_va);
-
-CREATE INDEX IF NOT EXISTS idx_call_caller_site
-    ON call(caller_va, site_va);
-
 CREATE TABLE IF NOT EXISTS xref (
     from_va INTEGER NOT NULL,
     to_va INTEGER NOT NULL,
     fn_va INTEGER NOT NULL,
     kind TEXT NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_xref_to_from
-    ON xref(to_va, from_va);
-
-CREATE INDEX IF NOT EXISTS idx_xref_fn_from
-    ON xref(fn_va, from_va);
 
 CREATE TABLE IF NOT EXISTS str (
     va INTEGER PRIMARY KEY,
@@ -107,9 +91,6 @@ CREATE TABLE IF NOT EXISTS str (
     handle TEXT NOT NULL,
     blob_rel TEXT
 );
-
-CREATE INDEX IF NOT EXISTS idx_str_handle
-    ON str(handle);
 
 CREATE TABLE IF NOT EXISTS imp (
     slot_va INTEGER PRIMARY KEY,
@@ -124,12 +105,6 @@ CREATE TABLE IF NOT EXISTS imp (
     byte_len INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE INDEX IF NOT EXISTS idx_imp_sym
-    ON imp(sym);
-
-CREATE INDEX IF NOT EXISTS idx_imp_handle
-    ON imp(handle);
-
 CREATE TABLE IF NOT EXISTS sym (
     handle TEXT PRIMARY KEY,
     va INTEGER,
@@ -138,18 +113,12 @@ CREATE TABLE IF NOT EXISTS sym (
     safe_token TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_sym_va
-    ON sym(va);
-
 CREATE TABLE IF NOT EXISTS type (
     id INTEGER PRIMARY KEY,
     kind TEXT NOT NULL,
     size INTEGER NOT NULL,
     name TEXT NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_type_name
-    ON type(name);
 
 CREATE TABLE IF NOT EXISTS mobile_fact (
     idx INTEGER PRIMARY KEY,
@@ -163,8 +132,6 @@ CREATE TABLE IF NOT EXISTS fn_imm (
     val INTEGER NOT NULL,
     width INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_fn_imm_val ON fn_imm(val, fn_va);
-CREATE INDEX IF NOT EXISTS idx_fn_imm_fn ON fn_imm(fn_va, insn_va);
 
 CREATE TABLE IF NOT EXISTS fn_algo (
     fn_va INTEGER NOT NULL,
@@ -172,8 +139,6 @@ CREATE TABLE IF NOT EXISTS fn_algo (
     hits INTEGER NOT NULL,
     total INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_fn_algo_tag ON fn_algo(tag, fn_va);
-CREATE INDEX IF NOT EXISTS idx_fn_algo_fn ON fn_algo(fn_va);
 
 CREATE TABLE IF NOT EXISTS fn_profile (
     fn_va INTEGER PRIMARY KEY,
@@ -198,6 +163,60 @@ CREATE TABLE IF NOT EXISTS fn_bounds (
     verdict TEXT NOT NULL
 );
 "#;
+
+struct SecondaryIndex {
+    name: &'static str,
+    table: &'static str,
+    columns: &'static str,
+}
+
+const fn secondary_index(
+    name: &'static str,
+    table: &'static str,
+    columns: &'static str,
+) -> SecondaryIndex {
+    SecondaryIndex {
+        name,
+        table,
+        columns,
+    }
+}
+
+const SECONDARY_INDEXES: [SecondaryIndex; 19] = [
+    secondary_index("idx_fn_lib_entry", "fn", "lib, entry_va"),
+    secondary_index("idx_fn_hash", "fn", "fn_hash_ver, fn_hash"),
+    secondary_index("idx_call_callee_site", "call", "callee_va, site_va"),
+    secondary_index("idx_call_caller_site", "call", "caller_va, site_va"),
+    secondary_index("idx_xref_to_from", "xref", "to_va, from_va"),
+    secondary_index("idx_xref_fn_from", "xref", "fn_va, from_va"),
+    secondary_index("idx_str_handle", "str", "handle"),
+    secondary_index("idx_str_file_off", "str", "file_off"),
+    secondary_index("idx_imp_sym", "imp", "sym"),
+    secondary_index("idx_imp_handle", "imp", "handle"),
+    secondary_index("idx_imp_file_off", "imp", "file_off"),
+    secondary_index("idx_imp_stub", "imp", "stub_va"),
+    secondary_index("idx_sym_va", "sym", "va"),
+    secondary_index("idx_sym_file_off", "sym", "file_off"),
+    secondary_index("idx_type_name", "type", "name"),
+    secondary_index("idx_fn_imm_val", "fn_imm", "val, fn_va"),
+    secondary_index("idx_fn_imm_fn", "fn_imm", "fn_va, insn_va"),
+    secondary_index("idx_fn_algo_tag", "fn_algo", "tag, fn_va"),
+    secondary_index("idx_fn_algo_fn", "fn_algo", "fn_va"),
+];
+
+const INGEST_RESET_TABLES: [&str; 11] = [
+    "seg",
+    "fn",
+    "call",
+    "xref",
+    "str",
+    "imp",
+    "sym",
+    "fn_imm",
+    "fn_algo",
+    "fn_profile",
+    "fn_bounds",
+];
 
 const TOKENS_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS fn_tokens (
@@ -445,6 +464,40 @@ pub struct CachedTokens {
     pub tokens: Vec<Token>,
 }
 
+struct RenderedIdx {
+    overlay: ClaimsOverlay,
+    entries: BTreeMap<String, IdxEntry>,
+}
+
+impl RenderedIdx {
+    fn restamped(mut self, generation: u64) -> Self {
+        for entry in self.entries.values_mut() {
+            entry.generation = generation;
+        }
+        self
+    }
+}
+
+#[derive(Default)]
+struct IdxState {
+    file_hashes: HashMap<String, [u8; 32]>,
+    rendered: Option<RenderedIdx>,
+}
+
+impl IdxState {
+    fn verified_on_disk(self, idx_dir: &Path) -> Self {
+        if self
+            .file_hashes
+            .keys()
+            .all(|name| idx_dir.join(name).is_file())
+        {
+            self
+        } else {
+            Self::default()
+        }
+    }
+}
+
 pub struct WorkspaceStore {
     slice_sha256: SliceSha256,
     private_dir: PathBuf,
@@ -457,7 +510,33 @@ pub struct WorkspaceStore {
     generation: u64,
     claims_seq: u64,
     target_format: Option<TargetFormatIsa>,
-    last_idx_hashes: HashMap<String, [u8; 32]>,
+    idx_state: IdxState,
+}
+
+fn create_secondary_indexes(conn: &Connection) -> Result<(), FactsError> {
+    for idx in &SECONDARY_INDEXES {
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS {} ON {}({})",
+            idx.name, idx.table, idx.columns
+        ))?;
+    }
+    Ok(())
+}
+
+fn drop_reset_table_indexes(tx: &rusqlite::Transaction<'_>) -> Result<(), FactsError> {
+    for idx in &SECONDARY_INDEXES {
+        if INGEST_RESET_TABLES.contains(&idx.table) {
+            tx.execute_batch(&format!("DROP INDEX IF EXISTS {}", idx.name))?;
+        }
+    }
+    Ok(())
+}
+
+fn clear_reset_tables(tx: &rusqlite::Transaction<'_>) -> Result<(), FactsError> {
+    for table in INGEST_RESET_TABLES {
+        tx.execute_batch(&format!("DELETE FROM {table}"))?;
+    }
+    Ok(())
 }
 
 fn migrate_facts_schema(conn: &Connection) -> Result<(), FactsError> {
@@ -523,6 +602,7 @@ impl WorkspaceStore {
         )?;
         conn.execute_batch(FACTS_SCHEMA_SQL)?;
         migrate_facts_schema(&conn)?;
+        create_secondary_indexes(&conn)?;
 
         let tokens_db = private_dir.join("tokens.db");
         let tokens_conn = Connection::open_with_flags(
@@ -571,7 +651,7 @@ impl WorkspaceStore {
             generation: existing_gen,
             claims_seq: existing_claims_seq,
             target_format: existing_format,
-            last_idx_hashes: HashMap::new(),
+            idx_state: IdxState::default(),
         })
     }
 
@@ -749,6 +829,7 @@ impl WorkspaceStore {
         claims_seq: u64,
         tier: IsolationTier,
     ) -> Result<Manifest, FactsError> {
+        self.idx_state.rendered = None;
         let next_gen = self.generation + 1;
         let effective_claims_seq = claims_seq.max(self.claims_seq);
 
@@ -781,12 +862,8 @@ impl WorkspaceStore {
 
         {
             let tx = self.conn.unchecked_transaction()?;
-            tx.execute_batch(
-                "DELETE FROM seg; DELETE FROM fn; DELETE FROM call;
-                 DELETE FROM xref; DELETE FROM str; DELETE FROM imp; DELETE FROM sym;
-                 DELETE FROM fn_imm; DELETE FROM fn_algo; DELETE FROM fn_profile;
-                 DELETE FROM fn_bounds;",
-            )?;
+            drop_reset_table_indexes(&tx)?;
+            clear_reset_tables(&tx)?;
 
             set_meta_in_tx(&tx, "gen", &gen_str)?;
             set_meta_in_tx(&tx, "slice_sha256", &slice_hex)?;
@@ -970,6 +1047,7 @@ impl WorkspaceStore {
 
             insert_fn_semantics(&tx, facts)?;
 
+            create_secondary_indexes(&tx)?;
             tx.commit()?;
         }
         self.target_format = Some(facts.format);
@@ -1025,6 +1103,7 @@ impl WorkspaceStore {
         claims_seq: u64,
         tier: IsolationTier,
     ) -> Result<(), FactsError> {
+        let mut idx_state = std::mem::take(&mut self.idx_state);
         let next_gen = self.generation + 1;
         let effective_claims_seq = claims_seq.max(self.claims_seq);
         let gen_str = next_gen.to_string();
@@ -1056,12 +1135,12 @@ impl WorkspaceStore {
         {
             Some(existing) if !existing.idx_files.is_empty() => existing.idx_files,
             _ => {
-                let ws_facts = self.load_workspace_facts()?;
                 let overlay = ClaimsOverlay::new(self.data_model().unwrap_or_default());
-                let idx_files: Vec<IdxFile> = render_idx_files(&ws_facts, &overlay)?;
-                let idx_dir = self.idx_dir();
-                publish_idx_files_cached(&idx_dir, &idx_files, &mut self.last_idx_hashes)?;
-                idx_manifest_entries(&idx_files, next_gen)
+                let (rendered, idx_files) = self.render_idx(&overlay, next_gen)?;
+                publish_idx_files_cached(&self.idx_dir(), &idx_files, &mut idx_state.file_hashes)?;
+                let entries = rendered.entries.clone();
+                idx_state.rendered = Some(rendered);
+                entries
             }
         };
 
@@ -1089,6 +1168,7 @@ impl WorkspaceStore {
             PublishMode::ReadOnly,
         )?;
 
+        self.idx_state = idx_state;
         self.last_published_at = Some(Instant::now());
         self.pending_publish = false;
         Ok(())
@@ -1102,6 +1182,7 @@ impl WorkspaceStore {
         claims_seq: u64,
         tier: IsolationTier,
     ) -> Result<(), FactsError> {
+        self.idx_state.rendered = None;
         let next_gen = self.generation + 1;
         let effective_claims_seq = claims_seq.max(self.claims_seq);
         let format = match facts.kind {
@@ -1131,12 +1212,7 @@ impl WorkspaceStore {
 
         {
             let tx = self.conn.unchecked_transaction()?;
-            tx.execute_batch(
-                "DELETE FROM seg; DELETE FROM fn; DELETE FROM call;
-                 DELETE FROM xref; DELETE FROM str; DELETE FROM imp; DELETE FROM sym;
-                 DELETE FROM fn_imm; DELETE FROM fn_algo; DELETE FROM fn_profile;
-                 DELETE FROM fn_bounds;",
-            )?;
+            clear_reset_tables(&tx)?;
             set_meta_in_tx(&tx, "gen", &gen_str)?;
             set_meta_in_tx(&tx, "slice_sha256", &slice_hex)?;
             set_meta_in_tx(&tx, "binary_sha256", &bin_hex)?;
@@ -1208,6 +1284,7 @@ impl WorkspaceStore {
             return Err(FactsError::NotFound);
         }
 
+        let idx_state = std::mem::take(&mut self.idx_state);
         let next_gen = self.generation + 1;
         let eng_str = engine.as_str();
         validate_facts_text_cell(eng_str)?;
@@ -1269,6 +1346,7 @@ impl WorkspaceStore {
             tx.commit()?;
         }
 
+        self.idx_state = idx_state;
         self.publish_generation_inner(next_gen, overlay, claims_seq, tier, immediate)
     }
 
@@ -1282,6 +1360,7 @@ impl WorkspaceStore {
         let cached = self
             .load_cached_tokens(entry_va, FnRenderKind::Asm)?
             .ok_or(FactsError::NotFound)?;
+        let idx_state = std::mem::take(&mut self.idx_state);
         let next_gen = self.generation + 1;
         let header = FnFileHeader {
             generation: next_gen,
@@ -1293,6 +1372,7 @@ impl WorkspaceStore {
         let fn_dir = self.fn_dir();
         publish_fn_file_batch(&fn_dir, &header, &rendered)?;
         sync_dir_data(&fn_dir)?;
+        self.idx_state = idx_state;
         self.publish_generation_inner(next_gen, overlay, claims_seq, tier, true)
     }
 
@@ -1304,6 +1384,7 @@ impl WorkspaceStore {
         tier: IsolationTier,
         rerender_cached_fns: bool,
     ) -> Result<Manifest, FactsError> {
+        self.idx_state.rendered = None;
         let next_gen = self.generation + 1;
 
         let affected_vas: Vec<u64> = match affected_fn {
@@ -1403,6 +1484,8 @@ impl WorkspaceStore {
         tier: IsolationTier,
         immediate: bool,
     ) -> Result<Manifest, FactsError> {
+        let idx_dir = self.idx_dir();
+        let mut idx_state = std::mem::take(&mut self.idx_state).verified_on_disk(&idx_dir);
         let effective_claims_seq = claims_seq.max(self.claims_seq);
         let gen_str = target_gen.to_string();
         let cseq_str = effective_claims_seq.to_string();
@@ -1421,8 +1504,17 @@ impl WorkspaceStore {
         self.generation = target_gen;
         self.claims_seq = effective_claims_seq;
 
-        let ws_facts = self.load_workspace_facts()?;
-        let idx_files: Vec<IdxFile> = render_idx_files(&ws_facts, overlay)?;
+        let reusable = idx_state
+            .rendered
+            .take()
+            .filter(|rendered| rendered.overlay == *overlay);
+        let (rendered, unpublished_idx_files) = match reusable {
+            Some(rendered) => (rendered.restamped(target_gen), None),
+            None => {
+                let (rendered, idx_files) = self.render_idx(overlay, target_gen)?;
+                (rendered, Some(idx_files))
+            }
+        };
 
         let (app_fns, lib_fns, pseudocode_fns, asm_fns) = self.select_coverage_counts()?;
 
@@ -1436,19 +1528,25 @@ impl WorkspaceStore {
             lib_fns,
             pseudocode_fns,
             asm_fns,
-            idx_files: idx_manifest_entries(&idx_files, target_gen),
+            idx_files: rendered.entries.clone(),
         };
 
         if !immediate
             && let Some(last) = self.last_published_at
             && last.elapsed() < self.publish_min_interval
         {
+            if unpublished_idx_files.is_none() {
+                idx_state.rendered = Some(rendered);
+            }
+            self.idx_state = idx_state;
             self.pending_publish = true;
             return Ok(manifest);
         }
 
-        let idx_dir = self.idx_dir();
-        publish_idx_files_cached(&idx_dir, &idx_files, &mut self.last_idx_hashes)?;
+        if let Some(idx_files) = unpublished_idx_files {
+            publish_idx_files_cached(&idx_dir, &idx_files, &mut idx_state.file_hashes)?;
+        }
+        idx_state.rendered = Some(rendered);
 
         publish_sqlite_snapshot(&self.conn, &self.pub_dir, "facts.db")?;
 
@@ -1460,6 +1558,7 @@ impl WorkspaceStore {
             PublishMode::ReadOnly,
         )?;
 
+        self.idx_state = idx_state;
         self.last_published_at = Some(Instant::now());
         self.pending_publish = false;
         Ok(manifest)
@@ -1592,6 +1691,19 @@ impl WorkspaceStore {
             pseudocode_fns.max(0) as u64,
             asm_fns,
         ))
+    }
+
+    fn render_idx(
+        &self,
+        overlay: &ClaimsOverlay,
+        generation: u64,
+    ) -> Result<(RenderedIdx, Vec<IdxFile>), FactsError> {
+        let idx_files = render_idx_files(&self.load_workspace_facts()?, overlay)?;
+        let rendered = RenderedIdx {
+            overlay: overlay.clone(),
+            entries: idx_manifest_entries(&idx_files, generation),
+        };
+        Ok((rendered, idx_files))
     }
 
     fn load_workspace_facts(&self) -> Result<WorkspaceFacts, FactsError> {
@@ -2156,5 +2268,619 @@ fn find_containing_fn(sorted_spans: &[(u64, u64)], addr: u64) -> Option<u64> {
         Some(start)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use lyse_proto::claim::ClaimValue;
+    use lyse_proto::handle::{HandleKind, HandleLoc};
+    use lyse_proto::token::{Keyword, Layout};
+    use lyse_proto::wire::{
+        CallRecord, FnAlgoRecord, FnBoundsRecord, FnImmRecord, FnProfileRecord, FnRecord,
+        FnTokenStream, ImpRecord, SegRecord, StrRecord, SymRecord, XrefRecord,
+    };
+    use lyse_render::{ClaimSubject, IDX_FILE_NAMES};
+    use rusqlite::types::Value;
+
+    use super::*;
+    use crate::util::open_immutable_ro;
+
+    const EXPECTED_SECONDARY_INDEXES: [&str; 19] = [
+        "idx_call_callee_site ON call(callee_va, site_va)",
+        "idx_call_caller_site ON call(caller_va, site_va)",
+        "idx_fn_algo_fn ON fn_algo(fn_va)",
+        "idx_fn_algo_tag ON fn_algo(tag, fn_va)",
+        "idx_fn_hash ON fn(fn_hash_ver, fn_hash)",
+        "idx_fn_imm_fn ON fn_imm(fn_va, insn_va)",
+        "idx_fn_imm_val ON fn_imm(val, fn_va)",
+        "idx_fn_lib_entry ON fn(lib, entry_va)",
+        "idx_imp_file_off ON imp(file_off)",
+        "idx_imp_handle ON imp(handle)",
+        "idx_imp_stub ON imp(stub_va)",
+        "idx_imp_sym ON imp(sym)",
+        "idx_str_file_off ON str(file_off)",
+        "idx_str_handle ON str(handle)",
+        "idx_sym_file_off ON sym(file_off)",
+        "idx_sym_va ON sym(va)",
+        "idx_type_name ON type(name)",
+        "idx_xref_fn_from ON xref(fn_va, from_va)",
+        "idx_xref_to_from ON xref(to_va, from_va)",
+    ];
+
+    const TIER: IsolationTier = IsolationTier::MicrovmStrict;
+    const BASE: u64 = 0x1000_4000;
+    const F1: u64 = BASE;
+    const F2: u64 = BASE + 0x100;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let n = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let p =
+                std::env::temp_dir().join(format!("lyse-facts-{label}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+
+        fn open(&self) -> WorkspaceStore {
+            self.open_with_interval(Duration::ZERO)
+        }
+
+        fn open_with_interval(&self, interval: Duration) -> WorkspaceStore {
+            WorkspaceStore::open(&self.0, SliceSha256::digest(b"facts-test"), interval).unwrap()
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn handle(kind: HandleKind, off: u64) -> Handle {
+        Handle::from_raw_bytes(kind, HandleLoc::FileOff(off), &off.to_le_bytes())
+    }
+
+    fn sample_facts(n_fns: u64) -> T0T1Facts {
+        let str_va = |i: u64| BASE + 0x8_0000 + 0x20 * i;
+        let stub_va = |i: u64| BASE + 0x6_0000 + 0x10 * i;
+        let mut facts = T0T1Facts {
+            format: TargetFormatIsa::MachoArm64,
+            segs: vec![SegRecord {
+                va: BASE,
+                size: 0x10_0000,
+                file_off: 0,
+                file_size: 0x10_0000,
+                perms: 5,
+                kind: WireSegKind::Code,
+                slice_offset: 0,
+            }],
+            fns: Vec::new(),
+            calls: Vec::new(),
+            xrefs: Vec::new(),
+            strs: Vec::new(),
+            imps: Vec::new(),
+            syms: Vec::new(),
+            asm_streams: Vec::new(),
+            fn_imms: Vec::new(),
+            fn_algos: Vec::new(),
+            fn_profiles: Vec::new(),
+            fn_bounds: Vec::new(),
+        };
+        for i in 0..n_fns {
+            let va = BASE + 0x100 * i;
+            facts.fns.push(FnRecord {
+                entry_va: va,
+                size: 0x80,
+                is_lib: false,
+                lib_safe_token: None,
+                fn_content_hash: FnContentHash {
+                    alg: FnHashAlg::LyseFnHashV1,
+                    hash: Sha256::digest(&va.to_le_bytes()),
+                },
+                block_count: 1,
+                sym: None,
+                sym_safe_token: None,
+                flags: 0,
+            });
+            facts.calls.push(CallRecord {
+                from_va: va + 4,
+                to_va: BASE,
+                kind: CallKind::Direct,
+            });
+            facts.calls.push(CallRecord {
+                from_va: va + 8,
+                to_va: stub_va(i),
+                kind: CallKind::Direct,
+            });
+            facts.xrefs.push(XrefRecord {
+                from_va: va + 12,
+                to_va: str_va(i),
+                kind: WireXrefKind::Addr,
+            });
+            facts.strs.push(StrRecord {
+                handle: handle(HandleKind::Str, 0x8_0000 + 0x20 * i),
+                va: Some(str_va(i)),
+                file_off: 0x8_0000 + 0x20 * i,
+                len: 5,
+            });
+            facts.imps.push(ImpRecord {
+                handle: handle(HandleKind::Sym, 0x9_0000 + 0x20 * i),
+                va: BASE + 0x7_0000 + 8 * i,
+                safe_token: None,
+                stub_va: Some(stub_va(i)),
+                file_off: 0x9_0000 + 0x20 * i,
+                byte_len: 6,
+            });
+            facts.syms.push(SymRecord {
+                handle: handle(HandleKind::Sym, 0xa_0000 + 0x20 * i),
+                va: Some(va),
+                file_off: 0xa_0000 + 0x20 * i,
+                byte_len: 4,
+                safe_token: None,
+            });
+            facts.asm_streams.push(FnTokenStream {
+                entry_va: va,
+                tokens: tokens(),
+            });
+            facts.fn_imms.push(FnImmRecord {
+                fn_va: va,
+                insn_va: va + 16,
+                val: 0x9e37 + i,
+                width: 4,
+            });
+            facts.fn_algos.push(FnAlgoRecord {
+                fn_va: va,
+                tag: AlgoTag::ALL[0],
+                hits: 1,
+                total: 2,
+            });
+            facts.fn_profiles.push(FnProfileRecord {
+                fn_va: va,
+                n_loops: 1,
+                n_mul: 0,
+                n_rot: 0,
+                n_xor: 0,
+                n_tbl: 0,
+                n_simd: 0,
+            });
+            facts.fn_bounds.push(FnBoundsRecord {
+                fn_va: va,
+                frame_bytes: 0x40,
+                buf_slot_off: -0x20,
+                buf_slot_bytes: 0x10,
+                guard_arg: 1,
+                guard_kind: BoundsGuardKind::ALL[0],
+                guard_lo: 0,
+                guard_hi: 16,
+                sink_kind: BoundsSinkKind::ALL[0],
+                verdict: BoundsVerdict::ALL[0],
+            });
+        }
+        facts
+    }
+
+    fn tokens() -> Vec<Token> {
+        vec![
+            Token::Keyword(Keyword::Return),
+            Token::Layout(Layout::Newline),
+        ]
+    }
+
+    fn named(va: u64, name: &str) -> ClaimsOverlay {
+        let mut overlay = ClaimsOverlay::default();
+        overlay
+            .set_winner(ClaimSubject::Function(va), &ClaimValue::Name(name.into()))
+            .unwrap();
+        overlay
+    }
+
+    fn ingest(
+        ws: &mut WorkspaceStore,
+        facts: &T0T1Facts,
+        overlay: &ClaimsOverlay,
+    ) -> Result<Manifest, FactsError> {
+        ws.ingest_t0_t1_and_publish(
+            BinarySha256::digest(b"facts-test"),
+            SliceId::Thin,
+            facts,
+            overlay,
+            0,
+            TIER,
+        )
+    }
+
+    fn decomp(
+        ws: &mut WorkspaceStore,
+        overlay: &ClaimsOverlay,
+        claims_seq: u64,
+        immediate: bool,
+    ) -> Result<Manifest, FactsError> {
+        ws.publish_decompiled_fn(
+            F1,
+            RenderEngine::Kuna,
+            &tokens(),
+            overlay,
+            claims_seq,
+            TIER,
+            false,
+            immediate,
+        )
+    }
+
+    fn secondary_indexes(conn: &Connection) -> Vec<String> {
+        conn.prepare(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|sql| {
+            sql.unwrap()
+                .strip_prefix("CREATE INDEX ")
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+    }
+
+    fn assert_indexed_and_sound(conn: &Connection) {
+        assert_eq!(secondary_indexes(conn), EXPECTED_SECONDARY_INDEXES);
+        for pragma in ["PRAGMA quick_check", "PRAGMA integrity_check"] {
+            let verdict: String = conn.query_row(pragma, [], |r| r.get(0)).unwrap();
+            assert_eq!(verdict, "ok", "{pragma}");
+        }
+    }
+
+    fn rows(conn: &Connection, table: &str) -> Vec<Vec<Value>> {
+        let mut stmt = conn
+            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+            .unwrap();
+        let width = stmt.column_count();
+        stmt.query_map([], |r| (0..width).map(|i| r.get(i)).collect())
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn all_rows(conn: &Connection) -> Vec<(&'static str, Vec<Vec<Value>>)> {
+        INGEST_RESET_TABLES
+            .into_iter()
+            .chain(["type", "meta"])
+            .map(|table| (table, rows(conn, table)))
+            .collect()
+    }
+
+    fn idx_inodes(ws: &WorkspaceStore) -> Vec<u64> {
+        IDX_FILE_NAMES
+            .iter()
+            .map(|n| fs::metadata(ws.idx_dir().join(n)).unwrap().ino())
+            .collect()
+    }
+
+    fn idx_text(ws: &WorkspaceStore, name: &str) -> String {
+        fs::read_to_string(ws.idx_dir().join(name)).unwrap()
+    }
+
+    fn idx_content(manifest: &Manifest) -> Vec<(String, u64, Sha256)> {
+        manifest
+            .idx_files
+            .values()
+            .map(|e| (e.name.clone(), e.rows, e.sha256))
+            .collect()
+    }
+
+    fn assert_published(ws: &WorkspaceStore, manifest: &Manifest) {
+        let on_disk = Manifest::parse(&fs::read_to_string(ws.manifest_path()).unwrap()).unwrap();
+        assert_eq!(&on_disk, manifest);
+        assert_eq!(manifest.idx_files.len(), IDX_FILE_NAMES.len());
+        for name in IDX_FILE_NAMES {
+            assert!(manifest.idx_files.contains_key(name), "{name}");
+        }
+        for (name, entry) in &manifest.idx_files {
+            assert_eq!(entry.generation, manifest.generation, "{name}");
+            assert_eq!(
+                entry.sha256,
+                Sha256::digest(idx_text(ws, name).as_bytes()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn fresh_and_reopened_ingest_leave_every_secondary_index_sound() {
+        let dir = TestDir::new("indexes");
+        let overlay = ClaimsOverlay::default();
+        let mut ws = dir.open();
+        assert_indexed_and_sound(&ws.conn);
+
+        ingest(&mut ws, &sample_facts(40), &overlay).unwrap();
+        for table in INGEST_RESET_TABLES {
+            assert!(!rows(&ws.conn, table).is_empty(), "{table} has no rows");
+        }
+        assert_indexed_and_sound(&ws.conn);
+        assert_indexed_and_sound(&open_immutable_ro(&ws.published_facts_path()).unwrap());
+        ws.insert_type_row(1, "struct", 8, "type_1").unwrap();
+        drop(ws);
+
+        let mut ws = dir.open();
+        assert_indexed_and_sound(&ws.conn);
+        ingest(&mut ws, &sample_facts(25), &overlay).unwrap();
+        assert_eq!(rows(&ws.conn, "fn").len(), 25);
+        assert_eq!(rows(&ws.conn, "type").len(), 1);
+        assert_indexed_and_sound(&ws.conn);
+        assert_indexed_and_sound(&open_immutable_ro(&ws.published_facts_path()).unwrap());
+    }
+
+    #[test]
+    fn open_adds_missing_secondary_indexes_to_an_existing_database() {
+        let dir = TestDir::new("migrate");
+        let mut ws = dir.open();
+        ingest(&mut ws, &sample_facts(10), &ClaimsOverlay::default()).unwrap();
+        ws.conn
+            .execute_batch(
+                "DROP INDEX idx_str_file_off; DROP INDEX idx_sym_file_off;
+                 DROP INDEX idx_imp_file_off; DROP INDEX idx_imp_stub;",
+            )
+            .unwrap();
+        let before = all_rows(&ws.conn);
+        drop(ws);
+
+        let ws = dir.open();
+        assert_indexed_and_sound(&ws.conn);
+        assert_eq!(all_rows(&ws.conn), before);
+    }
+
+    #[test]
+    fn failed_ingest_restores_prior_rows_and_indexes() {
+        let dir = TestDir::new("rollback");
+        let overlay = ClaimsOverlay::default();
+        let mut ws = dir.open();
+        let published = ingest(&mut ws, &sample_facts(20), &overlay).unwrap();
+        ws.insert_type_row(1, "struct", 8, "type_1").unwrap();
+        let before = all_rows(&ws.conn);
+
+        let mut bad = sample_facts(30);
+        bad.syms.last_mut().unwrap().handle = handle(HandleKind::Str, 0x1234);
+        assert!(matches!(
+            ingest(&mut ws, &bad, &overlay),
+            Err(FactsError::DisallowedTextCell(_))
+        ));
+        assert_eq!(all_rows(&ws.conn), before);
+        assert_indexed_and_sound(&ws.conn);
+        assert_eq!(ws.current_generation(), published.generation);
+        assert_published(&ws, &published);
+
+        let next = decomp(&mut ws, &overlay, 0, true).unwrap();
+        assert_eq!(idx_content(&next), idx_content(&published));
+        ingest(&mut ws, &sample_facts(30), &overlay).unwrap();
+        assert_eq!(rows(&ws.conn, "fn").len(), 30);
+        assert_indexed_and_sound(&ws.conn);
+    }
+
+    #[test]
+    fn cli_successor_and_import_lookups_search_indexes() {
+        let dir = TestDir::new("plans");
+        let mut ws = dir.open();
+        ingest(&mut ws, &sample_facts(40), &ClaimsOverlay::default()).unwrap();
+        let conn = open_immutable_ro(&ws.published_facts_path()).unwrap();
+        let plan = |sql: &str| -> String {
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([0i64], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("\n")
+        };
+        for (sql, searches) in [
+            (
+                "SELECT MIN(file_off) FROM str WHERE file_off > ?1 AND (blob_rel IS NULL OR blob_rel = '')",
+                &["SEARCH str USING INDEX idx_str_file_off (file_off>?)"][..],
+            ),
+            (
+                "SELECT MIN(file_off) FROM sym WHERE file_off > ?1 AND byte_len > 0",
+                &["SEARCH sym USING INDEX idx_sym_file_off (file_off>?)"],
+            ),
+            (
+                "SELECT MIN(file_off) FROM imp WHERE file_off > ?1 AND byte_len > 0",
+                &["SEARCH imp USING INDEX idx_imp_file_off (file_off>?)"],
+            ),
+            (
+                "SELECT c.callee_va, (SELECT i.handle FROM imp i WHERE i.slot_va = c.callee_va OR i.stub_va = c.callee_va LIMIT 1) FROM call c WHERE c.caller_va = ?1",
+                &[
+                    "SEARCH i USING INTEGER PRIMARY KEY (rowid=?)",
+                    "SEARCH i USING INDEX idx_imp_stub (stub_va=?)",
+                ],
+            ),
+        ] {
+            let got = plan(sql);
+            for search in searches {
+                assert!(got.contains(search), "{sql}\n{got}");
+            }
+            assert!(!got.contains("SCAN"), "{sql}\n{got}");
+        }
+    }
+
+    #[test]
+    fn decomp_only_publish_reuses_idx_without_reading_facts_again() {
+        let dir = TestDir::new("idx-reuse");
+        let overlay = named(F1, "parse_header");
+        let mut ws = dir.open();
+        let m1 = ingest(&mut ws, &sample_facts(8), &overlay).unwrap();
+        assert_published(&ws, &m1);
+        let inodes = idx_inodes(&ws);
+
+        let renamed = "UPDATE fn SET name = ?2 WHERE entry_va = ?1";
+        ws.conn
+            .execute(renamed, params![F2 as i64, "malloc"])
+            .unwrap();
+        for claims_seq in [0, 7] {
+            let m = decomp(&mut ws, &overlay, claims_seq, true).unwrap();
+            assert_eq!(m.claims_seq, claims_seq);
+            assert_eq!(m.pseudocode_fns, 1);
+            assert_eq!(idx_content(&m), idx_content(&m1));
+            assert_eq!(idx_inodes(&ws), inodes);
+            assert_published(&ws, &m);
+        }
+        let asm = ws.rerender_fn_asm(F2, &overlay, 7, TIER).unwrap();
+        assert_eq!(idx_content(&asm), idx_content(&m1));
+        assert_published(&ws, &asm);
+
+        ws.conn
+            .execute(renamed, params![F2 as i64, format!("sub_{F2:x}")])
+            .unwrap();
+        drop(ws);
+        let mut restarted = dir.open();
+        assert!(restarted.idx_state.rendered.is_none());
+        let rebuilt = decomp(&mut restarted, &overlay, 7, true).unwrap();
+        assert_eq!(idx_content(&rebuilt), idx_content(&m1));
+        assert_published(&restarted, &rebuilt);
+    }
+
+    #[test]
+    fn deleting_any_idx_file_rebuilds_the_whole_directory() {
+        let dir = TestDir::new("idx-missing");
+        let overlay = named(F1, "parse_header");
+        let mut ws = dir.open();
+        let m1 = ingest(&mut ws, &sample_facts(8), &overlay).unwrap();
+        for name in IDX_FILE_NAMES {
+            let inodes = idx_inodes(&ws);
+            fs::remove_file(ws.idx_dir().join(name)).unwrap();
+            let m = decomp(&mut ws, &overlay, 0, true).unwrap();
+            assert_eq!(idx_content(&m), idx_content(&m1), "{name}");
+            assert_published(&ws, &m);
+            assert!(
+                idx_inodes(&ws).iter().zip(&inodes).all(|(a, b)| a != b),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_changes_rebuild_idx_even_when_claims_seq_does_not_move() {
+        let dir = TestDir::new("idx-overlay");
+        let (old, new) = (named(F1, "parse_header"), named(F1, "decode_frame"));
+        let mut ws = dir.open();
+        ingest(&mut ws, &sample_facts(8), &old).unwrap();
+        ws.sync_claims_seq_and_publish(&old, 9, TIER).unwrap();
+
+        for (overlay, present, absent) in [
+            (&new, "decode_frame", "parse_header"),
+            (&old, "parse_header", "decode_frame"),
+        ] {
+            let m = decomp(&mut ws, overlay, 9, true).unwrap();
+            assert_eq!(m.claims_seq, 9);
+            assert_published(&ws, &m);
+            for file in ["functions.tsv", "calls.tsv"] {
+                let text = idx_text(&ws, file);
+                assert!(text.contains(present), "{file}: {text}");
+                assert!(!text.contains(absent), "{file}: {text}");
+            }
+        }
+
+        let m = ws
+            .apply_claims_and_publish(Some(F1), &new, 10, TIER, false)
+            .unwrap();
+        assert_published(&ws, &m);
+        assert!(idx_text(&ws, "functions.tsv").contains("decode_frame"));
+
+        let m = ingest(&mut ws, &sample_facts(12), &new).unwrap();
+        assert_eq!(m.idx_files["functions.tsv"].rows, 12);
+        assert_published(&ws, &m);
+    }
+
+    #[test]
+    fn throttled_publish_does_not_mark_unwritten_idx_as_published() {
+        let dir = TestDir::new("idx-throttle");
+        let (old, new) = (named(F1, "parse_header"), named(F1, "decode_frame"));
+        let mut ws = dir.open_with_interval(Duration::from_secs(3600));
+        ingest(&mut ws, &sample_facts(8), &old).unwrap();
+
+        decomp(&mut ws, &old, 0, false).unwrap();
+        assert!(ws.pending_publish);
+        assert!(ws.idx_state.rendered.is_some());
+
+        decomp(&mut ws, &new, 1, false).unwrap();
+        assert!(ws.pending_publish);
+        assert!(idx_text(&ws, "functions.tsv").contains("parse_header"));
+
+        let m = decomp(&mut ws, &new, 1, true).unwrap();
+        assert!(!ws.pending_publish);
+        assert_published(&ws, &m);
+        assert!(idx_text(&ws, "functions.tsv").contains("decode_frame"));
+    }
+
+    #[test]
+    fn failed_publish_invalidates_the_idx_cache() {
+        let dir = TestDir::new("idx-failed");
+        let overlay = named(F1, "parse_header");
+        let mut ws = dir.open();
+        let m1 = ingest(&mut ws, &sample_facts(8), &overlay).unwrap();
+
+        let fn_file = ws.fn_dir().join(format!("0x{F1:x}.c"));
+        for blocked in [ws.manifest_path(), ws.published_facts_path(), fn_file] {
+            let inodes = idx_inodes(&ws);
+            let _ = fs::remove_file(&blocked);
+            fs::create_dir(&blocked).unwrap();
+            assert!(matches!(
+                decomp(&mut ws, &overlay, 0, true),
+                Err(FactsError::Io(_))
+            ));
+            assert!(ws.idx_state.rendered.is_none(), "{}", blocked.display());
+            assert!(ws.idx_state.file_hashes.is_empty());
+            fs::remove_dir(&blocked).unwrap();
+
+            let m = decomp(&mut ws, &overlay, 0, true).unwrap();
+            assert!(ws.idx_state.rendered.is_some());
+            assert_eq!(idx_content(&m), idx_content(&m1));
+            assert_published(&ws, &m);
+            assert!(idx_inodes(&ws).iter().zip(&inodes).all(|(a, b)| a != b));
+        }
+    }
+
+    #[test]
+    fn container_facts_rendered_without_claims_are_not_reused_for_a_claims_overlay() {
+        let dir = TestDir::new("idx-container");
+        let overlay = named(F1, "parse_header");
+        let mut ws = dir.open();
+        ingest(&mut ws, &sample_facts(8), &overlay).unwrap();
+        fs::remove_file(ws.manifest_path()).unwrap();
+        let container = MobileContainerFacts {
+            kind: ContainerKind::Ipa,
+            entry_count: 1,
+            badpack_flags: 0,
+            signing_scheme_mask: 0,
+            dex_count: 0,
+            dex_class_count: 0,
+            dex_method_count: 0,
+            axml_permission_count: 0,
+            axml_component_count: 0,
+            arsc_entry_count: 0,
+            info_plist_present: true,
+            entitlements_count: 0,
+            objc_class_count: 0,
+            objc_method_count: 0,
+            swift_type_count: 0,
+            code_sig_flags: 0,
+            package_name_sha256: None,
+            embedded_slices: Vec::new(),
+            fact_handles: Vec::new(),
+        };
+        ws.record_mobile_container_facts(BinarySha256::digest(b"ipa"), &container, None, 0, TIER)
+            .unwrap();
+        assert!(!idx_text(&ws, "functions.tsv").contains("parse_header"));
+
+        let m = decomp(&mut ws, &overlay, 0, true).unwrap();
+        assert_published(&ws, &m);
+        assert!(idx_text(&ws, "functions.tsv").contains("parse_header"));
     }
 }

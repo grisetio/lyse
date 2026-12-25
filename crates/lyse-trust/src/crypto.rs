@@ -358,15 +358,16 @@ pub fn verify_human_retract(
 }
 
 fn pbkdf2_hmac_sha256_64(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 64] {
+    let keyed_prf = HmacSha256::new(password);
     let mut out = [0u8; 64];
     for block_idx in 1u32..=2u32 {
-        let mut mac = HmacSha256::new(password);
+        let mut mac = keyed_prf.clone();
         mac.update(salt);
         mac.update(&block_idx.to_be_bytes());
         let mut u = mac.finalize();
         let mut t = u;
         for _ in 1..iterations {
-            let mut m = HmacSha256::new(password);
+            let mut m = keyed_prf.clone();
             m.update(&u);
             u = m.finalize();
             for i in 0..32 {
@@ -948,6 +949,29 @@ pub fn copy_opaque_and_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pbkdf2_hmac_sha256_64_matches_rfc_7914_section_11_vectors() {
+        assert_eq!(
+            hex_encode(&pbkdf2_hmac_sha256_64(b"passwd", b"salt", 1)),
+            "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc\
+             49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"
+        );
+        assert_eq!(
+            hex_encode(&pbkdf2_hmac_sha256_64(b"Password", b"NaCl", 80_000)),
+            "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56\
+             a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d"
+        );
+    }
+
+    #[test]
+    fn pbkdf2_hmac_sha256_64_hashes_passwords_longer_than_one_block() {
+        assert_eq!(
+            hex_encode(&pbkdf2_hmac_sha256_64(&[b'k'; 65], b"salt", 3)),
+            "37681f3749277f6b4ddde0ffeb99b3fcf332f61ba1ee3612ed0fd921583c6cfe\
+             57ccbada70d4829f5f4bbe3dc49b39bd784066ce014ca65a85340e4adf3fec32"
+        );
+    }
 
     #[test]
     fn s20_is_uid_in_group_fails_closed_on_erange_at_cap_and_invalid_name() {
