@@ -117,6 +117,12 @@ class ReplayCheck(unittest.TestCase):
                 self.attempts.append(row | change)
                 self.assert_rejects(message)
                 self.attempts.pop()
+        row["seed"] = False
+        self.assert_rejects(
+            "reconstruct-gcd-x86_64/lyse/seed False: non-integer seed False",
+            "reconstruct-gcd-x86_64/lyse/seed 0: no row",
+        )
+        row["seed"] = 0
 
     def test_a_whole_extra_task_or_arm(self):
         attempts = self.attempts
@@ -147,18 +153,25 @@ class ReplayCheck(unittest.TestCase):
                     self.assert_rejects("%s/%s/seed 1: oracle w-verify+reference (%s), want" % (task_id, arm, drifted))
                     for a in changed:
                         a["oracle_detail"] = pinned
-        mix_rows = select(self.attempts, task_id=MIX_STEP, arm="zword-mcp")
+        mix_rows = select(self.attempts, task_id=MIX_STEP, oracle="w-verify+reference")
+        alt_cov = SAMPLE_MIX_STEP_DETAIL.replace("coverage=3/3", "coverage=1/1")
+        for a in select(mix_rows, arm="zword-mcp"):
+            a["oracle_detail"] = alt_cov
+        self.assert_rejects("transfer-mix-step-v2 (solved): w-verify detail differs across attempts")
         for a in mix_rows:
-            a["oracle_detail"] = "w-verify pass cases=1024 coverage=1/1; reference: cases=9472 mismatches=0"
+            a["oracle_detail"] = alt_cov
         self.assert_ok(378)
         for bad_cov in ("coverage=2/3", "coverage=0/0"):
             for a in mix_rows:
                 a["oracle_detail"] = SAMPLE_MIX_STEP_DETAIL.replace("coverage=3/3", bad_cov)
             self.assert_rejects("%s/zword-mcp/seed 0: oracle w-verify+reference" % MIX_STEP)
-        mix_rows[0]["oracle_detail"] = SAMPLE_MIX_STEP_DETAIL
-        mix_rows[1]["oracle_detail"] = SAMPLE_MIX_STEP_DETAIL.replace("coverage=3/3", "coverage=1/1")
-        mix_rows[2]["oracle_detail"] = SAMPLE_MIX_STEP_DETAIL
-        self.assert_rejects("%s/zword-mcp: the oracle differs between seeds" % MIX_STEP)
+        for a in mix_rows:
+            a["oracle_detail"] = SAMPLE_MIX_STEP_DETAIL
+        select(mix_rows, arm="zword-mcp", seed=1)[0]["oracle_detail"] = alt_cov
+        self.assert_rejects(
+            "%s/zword-mcp: the oracle differs between seeds" % MIX_STEP,
+            "transfer-mix-step-v2 (solved): w-verify detail differs across attempts",
+        )
         for a in mix_rows:
             a["oracle_detail"] = SAMPLE_MIX_STEP_DETAIL
         self.assert_ok(378)

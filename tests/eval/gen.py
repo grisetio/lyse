@@ -579,18 +579,22 @@ def replay_check(bundle):
     bad, drivers, used, verified = [], set(), set(), set()
     seen = collections.Counter()
     scored = collections.defaultdict(set)
+    scenario_details = collections.defaultdict(set)
     n = 0
     with open(os.path.join(bundle, "attempts.jsonl"), encoding="utf-8") as f:
         for line in f:
             a = json.loads(line)
             n += 1
-            seen[a["task_id"], a["arm"], a["seed"]] += 1
+            where = "%s/%s/seed %s" % (a["task_id"], a["arm"], a["seed"])
+            if type(a["seed"]) is int:
+                seen[a["task_id"], a["arm"], a["seed"]] += 1
+            else:
+                bad.append("%s: non-integer seed %r" % (where, a["seed"]))
             scored[a["task_id"], a["arm"]].add("%s (%s)" % (a["oracle"], a["oracle_detail"]))
             task_id = a["task_id"]
             if a.get("task_kind") == "transfer-v1v2":
                 task_id += "-v2"
             r = index_row(rows, task_id, a["arm"], a["seed"])
-            where = "%s/%s/seed %s" % (a["task_id"], a["arm"], a["seed"])
             if r is None:
                 bad.append("%s: no index row" % where)
                 continue
@@ -601,6 +605,7 @@ def replay_check(bundle):
             scenario = (r["task"], r["expect"])
             if scenario in W_VERIFY_DETAILS or a["oracle"] == "w-verify+reference":
                 verified.add(scenario)
+                scenario_details[scenario].add("%s (%s)" % (a["oracle"], a["oracle_detail"]))
                 want = W_VERIFY_DETAILS.get(scenario)
                 matched = (
                     a["oracle"] == "w-verify+reference"
@@ -625,6 +630,8 @@ def replay_check(bundle):
     bad += grid_problems(seen, tasks, {r["arm"] for r in rows}, receipt["seeds"])
     bad += ["%s/%s: the oracle differs between seeds: %s" % (*key, " | ".join(sorted(details)))
             for key, details in scored.items() if len(details) > 1]
+    bad += ["%s (%s): w-verify detail differs across attempts: %s" % (*key, " | ".join(sorted(details)))
+            for key, details in scenario_details.items() if len(details) > 1]
     bad += ["no %s attempt expects %s, so w-verify is unchecked" % k for k in W_VERIFY_DETAILS if k not in verified]
     for r in rows:
         if r["task"] != "*" and r["expect"] != "session1" and (r["task"], r["arm"]) not in used:
