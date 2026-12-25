@@ -52,7 +52,7 @@ Note on unmapped vsock ports: in `libkrun` 1.19.8 (`src/devices/src/virtio/vsock
 
 ### 3. `INV-VMM-1` + `INV-VMM-2` + `INV-VMM-3`: Ad-hoc `codesign` + Seatbelt + Hypervisor.framework + Read-Only Block Image
 
-- Binary is signed ad hoc with `codesign -s - --entitlements spikes/macos-krun/entitlements.plist --force`. `codesign -d --entitlements -` confirms only `com.apple.security.hypervisor = true`.
+- Binary is signed ad hoc with `codesign -s - --entitlements nix/entitlements.plist --force`. `codesign -d --entitlements -` confirms only `com.apple.security.hypervisor = true`.
 - Running the signed binary inside `/usr/bin/sandbox-exec -f nix/seatbelt-vmm.sb ...` passes both negative confinement checks and positive VM execution in the same process:
 
 ```text
