@@ -207,20 +207,10 @@ pub fn discover_eval_bin(explicit: Option<&Path>, env_var: &str, name: &str) -> 
         let p = PathBuf::from(p);
         return is_executable(&p).then_some(p);
     }
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let root = repo_root();
-    for sub in [
-        "target/eval/release",
-        "target/eval/debug",
-        "guest/target/eval/release",
-        "guest/target/eval/debug",
-        "target/release",
-        "target/debug",
-        "guest/target/release",
-        "guest/target/debug",
-    ] {
-        dirs.push(root.join(sub));
+    if let Some(p) = find_in_build_dirs(&repo_root(), name) {
+        return Some(p);
     }
+    let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -232,6 +222,21 @@ pub fn discover_eval_bin(explicit: Option<&Path>, env_var: &str, name: &str) -> 
     dirs.into_iter()
         .map(|d| d.join(name))
         .find(|p| is_executable(p))
+}
+
+fn find_in_build_dirs(root: &Path, name: &str) -> Option<PathBuf> {
+    [
+        "target/eval/release",
+        "target/eval/debug",
+        "guest/target/eval/release",
+        "target/release",
+        "guest/target/release",
+        "target/debug",
+        "guest/target/debug",
+    ]
+    .into_iter()
+    .map(|sub| root.join(sub).join(name))
+    .find(|p| is_executable(p))
 }
 
 pub const LEGACY_SLEIGH_DIR: &str = "/tmp/lyse-sleigh-specs/Ghidra/Processors";
@@ -1344,6 +1349,27 @@ mod tests {
         assert!(!runs_on_host(&foreign));
         fs::set_permissions(&native, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(!is_host_executable(&native));
+    }
+
+    #[test]
+    fn build_dir_discovery_prefers_guest_release_over_any_debug_build() {
+        let tmp = crate::util::TempDir::new("build-dirs").unwrap();
+        let mk = |dir: &str, name: &str| {
+            let d = tmp.path().join(dir);
+            fs::create_dir_all(&d).unwrap();
+            write_exe(&d.join(name), b"#!/bin/sh\n");
+            d.join(name)
+        };
+        let find = |name: &str| find_in_build_dirs(tmp.path(), name);
+        assert_eq!(find("w-verify"), None);
+        let guest_debug = mk("guest/target/debug", "w-verify");
+        assert_eq!(find("w-verify"), Some(guest_debug));
+        mk("target/debug", "w-verify");
+        let guest_release = mk("guest/target/release", "w-verify");
+        assert_eq!(find("w-verify"), Some(guest_release));
+        mk("target/release", "lysed");
+        let host_eval = mk("target/eval/release", "lysed");
+        assert_eq!(find("lysed"), Some(host_eval));
     }
 
     #[test]

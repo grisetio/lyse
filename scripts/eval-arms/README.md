@@ -27,7 +27,7 @@ without starting a backend, so `just eval-replay` covers all six arms in CI.
 ## Run
 
 ```sh
-just eval-build      # target/eval and guest/target/eval, test-only features
+just eval-build      # host: target/eval, test-only features; guest: guest/target/release
 export LYSE_REPO=$PWD LYSE_EVAL_CORPUS_DIR="$(nix build --no-link --print-out-paths .#corpus)/bin"
 target/eval/release/lyse-bench eval --driver claude --model <id> --split dev --seeds 3 \
   --suite tests/eval/suites/dev.toml \
