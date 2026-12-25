@@ -144,8 +144,9 @@ ran. It also requires:
   the grid when `LYSE_EVAL_EXT_DIR` is a directory, as in `just eval-replay`;
 - the same oracle detail for every seed of a task and arm;
 - the `w-verify` detail pinned in `W_VERIFY_DETAILS` for each scenario that
-  `w-verify` scores. The task id seeds the cases, so a different detail means a
-  different verifier, scenario or clang (21 and 22 give the pinned block counts).
+  `w-verify` scores (exact detail for pinned corpus binaries, and exact cases
+  plus 100% block coverage `N/N` for the host-compiled `transfer-mix-step-v2`
+  fixture, with cross-seed equality enforcing determinism on each host).
 
 `test_gen.py` checks these rules on synthetic bundles; `just test` runs it.
 

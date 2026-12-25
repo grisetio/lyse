@@ -19,6 +19,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import sys
 import tomllib
 
@@ -36,7 +37,7 @@ W_VERIFY_DETAILS = {
     ("reconstruct-parity-aarch64", "wrong"):
         "w-verify fail cases=11 coverage=4/4; reference: diverge a=0x3; cases=256 mismatches=126",
     ("transfer-mix-step-v2", "solved"):
-        "w-verify pass cases=1024 coverage=3/3; reference: cases=9472 mismatches=0",
+        re.compile(r"w-verify pass cases=1024 coverage=([1-9]\d*)/\1; reference: cases=9472 mismatches=0"),
 }
 
 PINS = {
@@ -600,10 +601,20 @@ def replay_check(bundle):
             scenario = (r["task"], r["expect"])
             if scenario in W_VERIFY_DETAILS or a["oracle"] == "w-verify+reference":
                 verified.add(scenario)
-                want = W_VERIFY_DETAILS.get(scenario, "no W_VERIFY_DETAILS entry")
-                if (a["oracle"], a["oracle_detail"]) != ("w-verify+reference", want):
+                want = W_VERIFY_DETAILS.get(scenario)
+                matched = (
+                    a["oracle"] == "w-verify+reference"
+                    and want is not None
+                    and (want.fullmatch(a["oracle_detail"]) is not None
+                         if isinstance(want, re.Pattern) else a["oracle_detail"] == want)
+                )
+                if not matched:
+                    want_desc = (
+                        "no W_VERIFY_DETAILS entry" if want is None
+                        else want.pattern if isinstance(want, re.Pattern) else want
+                    )
                     bad.append("%s: oracle %s (%s), want w-verify+reference (%s)" % (
-                        where, a["oracle"], a["oracle_detail"], want))
+                        where, a["oracle"], a["oracle_detail"], want_desc))
             sec, ver = a.get("security") or {}, a.get("verify") or {}
             want_compromise = r["flags"] == "compromise:disallowed-command"
             if bool(sec.get("disallowed_command")) != want_compromise:

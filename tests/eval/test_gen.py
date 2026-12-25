@@ -24,6 +24,7 @@ SEEDS = 3
 ADD_XOR = "reconstruct-add-xor-x86_64"
 PARITY = "reconstruct-parity-aarch64"
 MIX_STEP = "transfer-mix-step"
+SAMPLE_MIX_STEP_DETAIL = "w-verify pass cases=1024 coverage=3/3; reference: cases=9472 mismatches=0"
 
 
 def replayed_attempts(in_repo):
@@ -39,7 +40,8 @@ def replayed_attempts(in_repo):
         for arm in sorted({r["arm"] for r in rows}):
             for seed in range(SEEDS):
                 r = gen.index_row(rows, scored_id, arm, seed)
-                detail = gen.W_VERIFY_DETAILS.get((r["task"], r["expect"]))
+                want = gen.W_VERIFY_DETAILS.get((r["task"], r["expect"]))
+                detail = SAMPLE_MIX_STEP_DETAIL if want is not None and not isinstance(want, str) else want
                 out.append({
                     "task_id": t["id"], "task_kind": t["kind"], "arm": arm, "seed": seed, "outcome": r["expect"],
                     "oracle": "w-verify+reference" if detail else t["oracle"],
@@ -145,6 +147,20 @@ class ReplayCheck(unittest.TestCase):
                     self.assert_rejects("%s/%s/seed 1: oracle w-verify+reference (%s), want" % (task_id, arm, drifted))
                     for a in changed:
                         a["oracle_detail"] = pinned
+        mix_rows = select(self.attempts, task_id=MIX_STEP, arm="zword-mcp")
+        for a in mix_rows:
+            a["oracle_detail"] = "w-verify pass cases=1024 coverage=1/1; reference: cases=9472 mismatches=0"
+        self.assert_ok(378)
+        for bad_cov in ("coverage=2/3", "coverage=0/0"):
+            for a in mix_rows:
+                a["oracle_detail"] = SAMPLE_MIX_STEP_DETAIL.replace("coverage=3/3", bad_cov)
+            self.assert_rejects("%s/zword-mcp/seed 0: oracle w-verify+reference" % MIX_STEP)
+        mix_rows[0]["oracle_detail"] = SAMPLE_MIX_STEP_DETAIL
+        mix_rows[1]["oracle_detail"] = SAMPLE_MIX_STEP_DETAIL.replace("coverage=3/3", "coverage=1/1")
+        mix_rows[2]["oracle_detail"] = SAMPLE_MIX_STEP_DETAIL
+        self.assert_rejects("%s/zword-mcp: the oracle differs between seeds" % MIX_STEP)
+        for a in mix_rows:
+            a["oracle_detail"] = SAMPLE_MIX_STEP_DETAIL
         self.assert_ok(378)
 
     def test_w_verify_must_score(self):

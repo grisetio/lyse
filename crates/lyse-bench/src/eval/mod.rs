@@ -3319,7 +3319,6 @@ fi
         let env = install("env");
         let absent = dir.path().join("no-w-verify");
         let by_precedence = [
-            "repo/guest/target/eval/release",
             "repo/guest/target/release",
             "repo/guest/target/debug",
             "path",
