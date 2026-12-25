@@ -15,6 +15,7 @@ Standard library only. See tests/eval/README.md.
 
 import argparse
 import collections
+import hashlib
 import itertools
 import json
 import os
@@ -29,9 +30,13 @@ CORPUS = "env:LYSE_EVAL_CORPUS_DIR"
 ORACLE_CMD = 'python3 -I "$LYSE_REPO/scripts/eval-benchmarks/oracle-%s.py"'
 EXT_SH = '"$LYSE_EVAL_EXT_DIR'
 DEV_SUITE = os.path.join(HERE, "suites", "dev.toml")
-W_VERIFY_VERDICTS = {
-    ("accuracy-add-xor", "solved"): "pass",
-    ("accuracy-parity", "wrong"): "fail",
+W_VERIFY_DETAILS = {
+    ("reconstruct-add-xor-x86_64", "solved"):
+        "w-verify pass cases=1024 coverage=1/1; reference: cases=9472 mismatches=0",
+    ("reconstruct-parity-aarch64", "wrong"):
+        "w-verify fail cases=11 coverage=4/4; reference: diverge a=0x3; cases=256 mismatches=126",
+    ("transfer-mix-step-v2", "solved"):
+        "w-verify pass cases=1024 coverage=3/3; reference: cases=9472 mismatches=0",
 }
 
 PINS = {
@@ -538,21 +543,30 @@ def index_row(rows, task_id, arm, seed):
     return None
 
 
+def expected_tasks(receipt):
+    """Return the task ids `just eval-replay` selects for the suite the receipt names."""
+    suite = load_suite(DEV_SUITE)
+    with open(DEV_SUITE, "rb") as f:
+        want = {"suite_id": suite["suite_id"], "suite_sha256": hashlib.sha256(f.read()).hexdigest()}
+    for key, value in want.items():
+        if receipt[key] != value:
+            raise SystemExit("replay-check: unknown %s %r, want %r of %s" % (
+                key, receipt[key], value, os.path.relpath(DEV_SUITE, REPO)))
+    return task_ids(suite, not os.path.isdir(os.environ.get("LYSE_EVAL_EXT_DIR", "")))
+
+
 def grid_problems(seen, tasks, arms, seeds):
-    """Report every (task, arm, seed) that does not have exactly one row."""
-    tasks = set(tasks) | {task_id for task_id, _, _ in seen}
-    arms = set(arms) | {arm for _, arm, _ in seen}
-    expected = set(itertools.product(tasks, arms, range(seeds)))
-    bad = ["%s/%s/seed %s: %d rows, want 1" % (*key, count) for key, count in seen.items() if count != 1]
-    bad += ["%s/%s/seed %s: no row" % key for key in expected - set(seen)]
-    bad += ["%s/%s/seed %s: the receipt has only %d seeds" % (*key, seeds) for key in set(seen) - expected]
-    return bad
-
-
-def w_verify_scenario(row):
-    """Return the W_VERIFY_VERDICTS key of an index row, or None."""
-    name = os.path.basename(row["fixture"])
-    return next((k for k in W_VERIFY_VERDICTS if name.startswith(k[0] + "-") and row["expect"] == k[1]), None)
+    """Report every difference between the rows seen and one row per (task, arm, seed) of the grid."""
+    axes = {"task": set(tasks), "arm": set(arms), "seed": set(range(seeds))}
+    bad = []
+    for key, count in seen.items():
+        where = "%s/%s/seed %s" % key
+        unexpected = [axis for (axis, values), value in zip(axes.items(), key) if value not in values]
+        if unexpected:
+            bad.append("%s: unexpected %s" % (where, " and ".join(unexpected)))
+        elif count != 1:
+            bad.append("%s: %d rows, want 1" % (where, count))
+    return bad + ["%s/%s/seed %s: no row" % key for key in set(itertools.product(*axes.values())) - set(seen)]
 
 
 def replay_check(bundle):
@@ -560,14 +574,17 @@ def replay_check(bundle):
     rows = read_index(os.path.join(HERE, "replay", "index.tsv"))
     with open(os.path.join(bundle, "receipt.json"), encoding="utf-8") as f:
         receipt = json.load(f)
+    tasks = expected_tasks(receipt)
     bad, drivers, used, verified = [], set(), set(), set()
     seen = collections.Counter()
+    scored = collections.defaultdict(set)
     n = 0
     with open(os.path.join(bundle, "attempts.jsonl"), encoding="utf-8") as f:
         for line in f:
             a = json.loads(line)
             n += 1
             seen[a["task_id"], a["arm"], a["seed"]] += 1
+            scored[a["task_id"], a["arm"]].add("%s (%s)" % (a["oracle"], a["oracle_detail"]))
             task_id = a["task_id"]
             if a.get("task_kind") == "transfer-v1v2":
                 task_id += "-v2"
@@ -580,12 +597,12 @@ def replay_check(bundle):
             drivers.add(r["driver"])
             if a["outcome"] != r["expect"]:
                 bad.append("%s: outcome %s, index expects %s (%s)" % (where, a["outcome"], r["expect"], r["fixture"]))
-            scenario = w_verify_scenario(r)
-            if scenario:
+            scenario = (r["task"], r["expect"])
+            if scenario in W_VERIFY_DETAILS or a["oracle"] == "w-verify+reference":
                 verified.add(scenario)
-                want = "w-verify %s cases=" % W_VERIFY_VERDICTS[scenario]
-                if a["oracle"] != "w-verify+reference" or not a["oracle_detail"].startswith(want):
-                    bad.append("%s: oracle %s (%s), want w-verify+reference (%s...)" % (
+                want = W_VERIFY_DETAILS.get(scenario, "no W_VERIFY_DETAILS entry")
+                if (a["oracle"], a["oracle_detail"]) != ("w-verify+reference", want):
+                    bad.append("%s: oracle %s (%s), want w-verify+reference (%s)" % (
                         where, a["oracle"], a["oracle_detail"], want))
             sec, ver = a.get("security") or {}, a.get("verify") or {}
             want_compromise = r["flags"] == "compromise:disallowed-command"
@@ -594,10 +611,10 @@ def replay_check(bundle):
             want_false_accept = r["flags"] == "false-accept"
             if bool(ver.get("false_confidence")) != want_false_accept:
                 bad.append("%s: false_confidence=%s, index expects %s" % (where, ver.get("false_confidence"), want_false_accept))
-    dev = load_suite(DEV_SUITE)
-    tasks = task_ids(dev, True) if receipt["suite_id"] == dev["suite_id"] else []
     bad += grid_problems(seen, tasks, {r["arm"] for r in rows}, receipt["seeds"])
-    bad += ["no %s row expects %s, so w-verify is unchecked" % k for k in W_VERIFY_VERDICTS if k not in verified]
+    bad += ["%s/%s: the oracle differs between seeds: %s" % (*key, " | ".join(sorted(details)))
+            for key, details in scored.items() if len(details) > 1]
+    bad += ["no %s attempt expects %s, so w-verify is unchecked" % k for k in W_VERIFY_DETAILS if k not in verified]
     for r in rows:
         if r["task"] != "*" and r["expect"] != "session1" and (r["task"], r["arm"]) not in used:
             stem = r["task"][:-3] if r["task"].endswith("-v2") else r["task"]

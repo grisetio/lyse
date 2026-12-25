@@ -19,6 +19,7 @@ Inputs of `lyse-bench eval` (ARCHITECTURE.md 9.5). Arms and prompts are in
 | `hard_tier3_mirror/` | sources and build script for `suites/hard-tier3-mirror.toml` |
 | `replay/` | recorded `claude` and `codex` streams for `--driver replay` |
 | `gen.py` | generates the suites and the replay fixtures, checks them (`--check`), checks a replay bundle (`replay-check`), lists tasks (`tasks`) |
+| `test_gen.py` | checks that `replay-check` rejects every bundle off the exact grid |
 
 ## Splits
 
@@ -136,7 +137,19 @@ gates are printed but do not decide the recipe: replayed usage is synthetic.
 
 `gen.py replay-check <bundle>` fails when an attempt's outcome or observations
 differ from its row, when a scenario was not replayed, or when only one format
-ran. Recorded scenarios cover all six arms and all four axes, with solved,
+ran. It also requires:
+
+- the `suite_id` and `suite_sha256` of `suites/dev.toml` in the receipt;
+- exactly one row per task, arm and receipt seed. The external tasks belong to
+  the grid when `LYSE_EVAL_EXT_DIR` is a directory, as in `just eval-replay`;
+- the same oracle detail for every seed of a task and arm;
+- the `w-verify` detail pinned in `W_VERIFY_DETAILS` for each scenario that
+  `w-verify` scores. The task id seeds the cases, so a different detail means a
+  different verifier, scenario or clang (21 and 22 give the pinned block counts).
+
+`test_gen.py` checks these rules on synthetic bundles; `just test` runs it.
+
+Recorded scenarios cover all six arms and all four axes, with solved,
 wrong, refused, timed-out and no-answer attempts. Both formats signal a refusal
 with the answer text; Claude's stream also has `stop_reason: "refusal"`. Usage
 numbers are synthetic but follow each driver's accounting (Claude:

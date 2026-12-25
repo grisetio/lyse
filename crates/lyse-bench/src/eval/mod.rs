@@ -3320,7 +3320,6 @@ fi
         let absent = dir.path().join("no-w-verify");
         let by_precedence = [
             "repo/guest/target/eval/release",
-            "repo/target/release",
             "repo/guest/target/release",
             "repo/guest/target/debug",
             "path",
@@ -3989,22 +3988,27 @@ fi
         );
     }
 
-    fn resume_run(clang: &Path, replay: &Path, out: &Path, extra: &[&str]) -> Result<i32> {
-        let args = [
-            "--driver", "replay", "--seeds", "2", "--task", "add-xor", "--task", "gcd", "--clang",
-        ]
-        .map(String::from)
-        .into_iter()
-        .chain([
-            clang.display().to_string(),
-            "--replay-dir".into(),
-            replay.display().to_string(),
-            "--out".into(),
-            out.display().to_string(),
-        ])
-        .chain(without_w_verify(out))
-        .chain(extra.iter().map(|s| s.to_string()));
+    fn replay_run(clang: &Path, replay: &Path, out: &Path, extra: &[&str]) -> Result<i32> {
+        let args = ["--driver", "replay", "--clang"]
+            .map(String::from)
+            .into_iter()
+            .chain([
+                clang.display().to_string(),
+                "--replay-dir".into(),
+                replay.display().to_string(),
+                "--out".into(),
+                out.display().to_string(),
+            ])
+            .chain(extra.iter().map(|s| s.to_string()));
         cmd_eval(&mut lexopt::Parser::from_args(args))
+    }
+
+    fn resume_run(clang: &Path, replay: &Path, out: &Path, extra: &[&str]) -> Result<i32> {
+        let no_w_verify = without_w_verify(out);
+        let mut args = vec!["--seeds", "2", "--task", "add-xor", "--task", "gcd"];
+        args.extend(no_w_verify.iter().map(String::as_str));
+        args.extend(extra);
+        replay_run(clang, replay, out, &args)
     }
 
     fn interrupted_run(dir: &Path, out: &Path, extra: &[&str]) -> Option<(PathBuf, PathBuf)> {
@@ -4047,6 +4051,127 @@ fi
             .and_then(json::JsonValue::as_str)
             .unwrap()
             .to_string()
+    }
+
+    const BUNDLE_FILES: [&str; 6] = [
+        "attempts.jsonl",
+        "attempts.csv",
+        "calibration.json",
+        "summary.json",
+        "scorecard.md",
+        "receipt.json",
+    ];
+
+    fn bundle_text(out: &Path, file: &str, varying: &[&str]) -> String {
+        fs::read_to_string(out.join(file))
+            .unwrap()
+            .replace(&receipt_run_id(out), "RUN")
+            .lines()
+            .filter(|l| {
+                !["timestamp_ms", "attempts_jsonl_sha256"]
+                    .iter()
+                    .chain(varying)
+                    .any(|k| l.trim_start().starts_with(&format!("\"{k}\"")))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn replay_check_accepts_only_the_exact_bundle() {
+        let out = Command::new("python3")
+            .arg("-I")
+            .arg(repo_root().join("tests/eval/test_gen.py"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn w_verify_scores_match_across_jobs_and_resume() {
+        let w_verify = stack::discover_eval_bin(None, "LYSE_W_VERIFY", "w-verify");
+        let (Some(clang), Some(_)) = (host_clang(), w_verify) else {
+            eprintln!("skipped: no clang, or no w-verify (`just build` builds it on Linux)");
+            return;
+        };
+        let dir = TempDir::new("eval-w-verify-equiv").unwrap();
+        let replay = dir.path().join("replay");
+        let task = replay.join("branchy");
+        fs::create_dir_all(task.join("plain-cli")).unwrap();
+        for arm in ["lyse", "lyse-shim", "zword-cli", "zword-mcp"] {
+            fs::write(
+                task.join(format!("{arm}.jsonl")),
+                r#"{"type":"result","subtype":"success","is_error":false,"result":""}"#,
+            )
+            .unwrap();
+        }
+        let run = |name: &str, extra: &[&str]| {
+            let out = dir.path().join(name);
+            let res = replay_run(
+                &clang,
+                &replay,
+                &out,
+                &[&["--task", "branchy"], extra].concat(),
+            );
+            (out, res)
+        };
+
+        let (serial, res) = run("serial", &[]);
+        res.unwrap();
+        let scored: BTreeMap<String, [String; 3]> =
+            fs::read_to_string(serial.join("attempts.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|l| parse_json(l).unwrap())
+                .map(|r| {
+                    let s = |k: &str| r.get(k).and_then(json::JsonValue::as_str).unwrap().into();
+                    (s("arm"), [s("outcome"), s("oracle"), s("oracle_detail")])
+                })
+                .collect();
+        for (arm, outcome, cases) in [
+            ("ghidra-mcp", "wrong", "w-verify fail cases=1 "),
+            ("plain-cli", "solved", "w-verify pass cases=1024 "),
+        ] {
+            let [got_outcome, oracle, detail] = &scored[arm];
+            assert_eq!(oracle, "w-verify+reference", "{arm}: {detail}");
+            assert_eq!(got_outcome, outcome, "{arm}: {detail}");
+            assert!(detail.starts_with(cases), "{arm}: {detail}");
+        }
+
+        let (parallel, res) = run("parallel", &["--jobs", "3"]);
+        res.unwrap();
+        for file in BUNDLE_FILES.into_iter().filter(|f| *f != "scorecard.md") {
+            let text = |out: &Path| bundle_text(out, file, &["jobs", "timing_valid"]);
+            assert_eq!(
+                text(&parallel),
+                text(&serial),
+                "{file}: --jobs 3 vs --jobs 1"
+            );
+        }
+
+        let corrupt = task.join("plain-cli/0.jsonl.gz");
+        fs::write(&corrupt, b"\x1f\x8bcorrupt").unwrap();
+        let (resumed, res) = run("resumed", &[]);
+        let e = res.unwrap_err().to_string();
+        assert!(e.contains("gzip"), "{e}");
+        let ckpt = fs::read_to_string(checkpoint::attempts_path(&resumed)).unwrap();
+        assert!(
+            ckpt.contains("w-verify fail cases=1 ") && !ckpt.contains("w-verify pass"),
+            "{ckpt}"
+        );
+        fs::remove_file(&corrupt).unwrap();
+        run("resumed", &["--resume"]).1.unwrap();
+        for file in BUNDLE_FILES {
+            assert_eq!(
+                bundle_text(&resumed, file, &[]),
+                bundle_text(&serial, file, &[]),
+                "{file}: resumed vs uninterrupted"
+            );
+        }
     }
 
     #[test]
@@ -4119,28 +4244,10 @@ fi
         );
 
         let (clean_id, resumed_id) = (receipt_run_id(&clean), receipt_run_id(&out));
-        for file in [
-            "attempts.jsonl",
-            "attempts.csv",
-            "calibration.json",
-            "summary.json",
-            "scorecard.md",
-            "receipt.json",
-        ] {
-            let norm = |dir: &Path, id: &str| {
-                fs::read_to_string(dir.join(file))
-                    .unwrap()
-                    .replace(id, "RUN")
-                    .lines()
-                    .filter(|l| {
-                        !l.contains("\"timestamp_ms\"") && !l.contains("\"attempts_jsonl_sha256\"")
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
+        for file in BUNDLE_FILES {
             assert_eq!(
-                norm(&out, &resumed_id),
-                norm(&clean, &clean_id),
+                bundle_text(&out, file, &[]),
+                bundle_text(&clean, file, &[]),
                 "{file} differs from the uninterrupted run"
             );
         }
