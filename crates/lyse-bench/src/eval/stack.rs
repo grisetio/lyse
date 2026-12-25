@@ -232,8 +232,8 @@ const HOST_BUILD_DIRS: &[&str] = &[
 ];
 
 const GUEST_BUILD_DIRS: &[&str] = &[
-    "guest/target/eval/release",
     "guest/target/release",
+    "guest/target/eval/release",
     "target/release",
     "guest/target/debug",
     "target/debug",
@@ -1402,8 +1402,8 @@ mod tests {
                     "target/debug",
                     "guest/target/debug",
                     "target/release",
-                    "guest/target/release",
                     "guest/target/eval/release",
+                    "guest/target/release",
                 ],
             );
         }

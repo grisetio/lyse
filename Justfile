@@ -131,9 +131,6 @@ eval-build:
     set -euo pipefail
     {{ just }} _run eval-build-host "cargo build --release --locked --target-dir target/eval -p lyse-daemon --features lyse-daemon/local-guest-test -p lyse-trust --features lyse-trust/local-verify-test -p lyse-cli -p lyse-shim -p lyse-bench"
     {{ just }} _run eval-build-guest "cargo build --manifest-path guest/Cargo.toml --release --locked --target-dir guest/target -p w-native -p w-kuna -p w-verify -p w-dex -p w-apple -p lyse-guest"
-    if [[ -d guest/target/eval/release ]]; then
-        echo "warning: guest/target/eval/release is left over from an older eval-build, and live evals prefer it to guest/target/release; delete guest/target/eval" >&2
-    fi
     shared=$([[ "{{ os() }}" == macos ]] && echo -dynamiclib || echo -shared)
     mkdir -p target/eval/fixtures
     for v in v1 v2; do
