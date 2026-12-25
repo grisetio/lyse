@@ -1113,18 +1113,24 @@ impl FactsSchema {
         )
     }
 
-    pub(crate) fn imp_match(&self, callee: &str) -> Option<String> {
-        let mut conds = Vec::new();
-        for col in ["slot_va", "stub_va"] {
-            if has(&self.imp_cols, col) {
-                conds.push(format!("i.{col} = {callee}"));
-            }
+    fn lowest_slot_import_expr(&self, col: &str, callee: &str) -> String {
+        let conds: Vec<String> = ["slot_va", "stub_va"]
+            .into_iter()
+            .filter(|va_col| has(&self.imp_cols, va_col))
+            .map(|va_col| format!("i.{va_col} = {callee}"))
+            .collect();
+        if conds.is_empty() || !has(&self.imp_cols, col) {
+            return "NULL".to_string();
         }
-        if conds.is_empty() {
-            None
+        let lowest_slot_first = if has(&self.imp_cols, "slot_va") {
+            "ORDER BY i.slot_va ASC "
         } else {
-            Some(conds.join(" OR "))
-        }
+            ""
+        };
+        format!(
+            "(SELECT i.{col} FROM imp i WHERE {} {lowest_slot_first}LIMIT 1)",
+            conds.join(" OR ")
+        )
     }
 }
 
@@ -1339,33 +1345,9 @@ impl WorkspaceSnapshot {
         if !schema.has_call_graph() {
             return Ok(Vec::new());
         }
-        let tok = match (
-            schema.imp_match("c.callee_va"),
-            has(&schema.imp_cols, "safe_token"),
-        ) {
-            (Some(cond), true) => format!("(SELECT i.safe_token FROM imp i WHERE {cond} LIMIT 1)"),
-            _ => "NULL".to_string(),
-        };
-        let is_app = if has(&schema.fn_cols, "entry_va") {
-            format!(
-                "EXISTS (SELECT 1 FROM fn f WHERE f.entry_va = c.callee_va AND {} = 0)",
-                schema.lib_expr("f")
-            )
-        } else {
-            "0".to_string()
-        };
-        let fn_name = if has(&schema.fn_cols, "name") {
-            "(SELECT f.name FROM fn f WHERE f.entry_va = c.callee_va)"
-        } else {
-            "NULL"
-        };
-        let sql = format!(
-            "SELECT c.callee_va, {tok}, {is_app}, {fn_name} \
-             FROM (SELECT DISTINCT callee_va FROM call WHERE caller_va = ?1 AND callee_va <> 0 ORDER BY callee_va) AS c"
-        );
         let mut stmt = self
             .facts
-            .prepare(&sql)
+            .prepare(&stub_targets_sql(&schema))
             .map_err(|e| ctx_err("stub targets", e))?;
         let rows = stmt
             .query_map([va as i64], |r| {
@@ -1405,6 +1387,41 @@ impl WorkspaceSnapshot {
         }
         Ok(out)
     }
+}
+
+fn callee_fn_name_expr(schema: &FactsSchema) -> &'static str {
+    if has(&schema.fn_cols, "name") {
+        "(SELECT f.name FROM fn f WHERE f.entry_va = c.callee_va)"
+    } else {
+        "NULL"
+    }
+}
+
+fn stub_targets_sql(schema: &FactsSchema) -> String {
+    let is_app = if has(&schema.fn_cols, "entry_va") {
+        format!(
+            "EXISTS (SELECT 1 FROM fn f WHERE f.entry_va = c.callee_va AND {} = 0)",
+            schema.lib_expr("f")
+        )
+    } else {
+        "0".to_string()
+    };
+    format!(
+        "SELECT c.callee_va, {tok}, {is_app}, {fn_name} \
+         FROM (SELECT DISTINCT callee_va FROM call WHERE caller_va = ?1 AND callee_va <> 0 ORDER BY callee_va) AS c",
+        tok = schema.lowest_slot_import_expr("safe_token", "c.callee_va"),
+        fn_name = callee_fn_name_expr(schema),
+    )
+}
+
+fn callees_sql(schema: &FactsSchema) -> String {
+    format!(
+        "SELECT c.callee_va, {tok}, {fn_name}, {imp_handle} \
+         FROM (SELECT DISTINCT callee_va FROM call WHERE caller_va = ?1 ORDER BY callee_va LIMIT ?2) AS c",
+        tok = schema.lowest_slot_import_expr("safe_token", "c.callee_va"),
+        fn_name = callee_fn_name_expr(schema),
+        imp_handle = schema.lowest_slot_import_expr("handle", "c.callee_va"),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -1481,30 +1498,9 @@ fn load_fn_context_with(
             .map(|v| v.max(0) as u64)
             .map_err(|e| ctx_err("callers", e))?;
 
-        let tok = match (
-            schema.imp_match("c.callee_va"),
-            has(&schema.imp_cols, "safe_token"),
-        ) {
-            (Some(cond), true) => format!("(SELECT i.safe_token FROM imp i WHERE {cond} LIMIT 1)"),
-            _ => "NULL".to_string(),
-        };
-        let imp_handle = match (
-            schema.imp_match("c.callee_va"),
-            has(&schema.imp_cols, "handle"),
-        ) {
-            (Some(cond), true) => format!("(SELECT i.handle FROM imp i WHERE {cond} LIMIT 1)"),
-            _ => "NULL".to_string(),
-        };
-        let fn_name = if has(&schema.fn_cols, "name") {
-            "(SELECT f.name FROM fn f WHERE f.entry_va = c.callee_va)".to_string()
-        } else {
-            "NULL".to_string()
-        };
-        let sql = format!(
-            "SELECT c.callee_va, {tok}, {fn_name}, {imp_handle} \
-             FROM (SELECT DISTINCT callee_va FROM call WHERE caller_va = ?1 ORDER BY callee_va LIMIT ?2) AS c"
-        );
-        let mut stmt = conn.prepare(&sql).map_err(|e| ctx_err("callees", e))?;
+        let mut stmt = conn
+            .prepare(&callees_sql(schema))
+            .map_err(|e| ctx_err("callees", e))?;
         let rows = stmt
             .query_map(rusqlite::params![va_i, CTX_MAX_CALLEES as i64], |r| {
                 let callee = r.get::<_, i64>(0)? as u64;
@@ -2902,6 +2898,8 @@ pub(crate) fn format_fn_bounds(b: &DbFnBounds) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use lyse_proto::handle::HandleLoc;
+
     use super::*;
 
     fn impl_blob(stubs: &[(u8, Vec<u8>)], domain: &[InputParamDomain]) -> Vec<u8> {
@@ -3224,5 +3222,159 @@ mod tests {
             .map(|t| (t.tag, t.hits, t.total))
             .collect();
         assert_eq!(tags, [(AlgoTag::Crc32, 3, 3), (AlgoTag::SimdVector, 1, 1)]);
+    }
+
+    fn slot_handle(slot_va: i64) -> String {
+        Handle::from_raw_bytes(
+            HandleKind::Sym,
+            HandleLoc::FileOff(slot_va as u64),
+            &slot_va.to_le_bytes(),
+        )
+        .to_string()
+    }
+
+    fn overlapping_imports(stub_index: bool, analyze: bool) -> WorkspaceSnapshot {
+        let snap = sem_snapshot(
+            "CREATE TABLE fn(entry_va INTEGER PRIMARY KEY, size INTEGER NOT NULL);
+             CREATE TABLE call(caller_va INTEGER NOT NULL, site_va INTEGER NOT NULL,
+                 callee_va INTEGER NOT NULL);
+             CREATE INDEX idx_call_caller_site ON call(caller_va, site_va);
+             CREATE TABLE imp(slot_va INTEGER PRIMARY KEY, stub_va INTEGER NOT NULL,
+                 handle TEXT NOT NULL, safe_token TEXT);
+             INSERT INTO fn VALUES (4096, 64);",
+        );
+        let overlapping = [
+            (0x5000, 0x6000, Some("memcpy")),
+            (0x6000, 0x7000, Some("strcpy")),
+            (0x5008, 0x6008, None),
+            (0x6008, 0x7008, Some("strlen")),
+            (0x5010, 0x7010, Some("malloc")),
+            (0x6010, 0x5010, Some("free")),
+        ];
+        let disjoint = (0..64).map(|i| (0x1_0000 + 8 * i, 0x2_0000 + 16 * i, None));
+        for (slot_va, stub_va, token) in overlapping.into_iter().chain(disjoint) {
+            snap.facts
+                .execute(
+                    "INSERT INTO imp VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![slot_va, stub_va, slot_handle(slot_va), token],
+                )
+                .unwrap();
+        }
+        for (site_va, callee_va) in [(0x1004, 0x6000), (0x1008, 0x6008), (0x100c, 0x5010)] {
+            snap.facts
+                .execute(
+                    "INSERT INTO call VALUES (4096, ?1, ?2)",
+                    [site_va, callee_va],
+                )
+                .unwrap();
+        }
+        if stub_index {
+            snap.facts
+                .execute_batch("CREATE INDEX idx_imp_stub ON imp(stub_va);")
+                .unwrap();
+        }
+        if analyze {
+            snap.facts.execute_batch("ANALYZE;").unwrap();
+        }
+        snap
+    }
+
+    const INDEX_AND_STATS: [(bool, bool); 4] =
+        [(false, false), (false, true), (true, false), (true, true)];
+
+    #[test]
+    fn stub_targets_resolve_overlapping_imports_to_the_lowest_slot() {
+        for (stub_index, analyze) in INDEX_AND_STATS {
+            let snap = overlapping_imports(stub_index, analyze);
+            assert_eq!(
+                snap.load_stub_targets(0x1000, 8).unwrap(),
+                ["malloc", "memcpy", "0x6008"],
+                "stub_index={stub_index} analyze={analyze}"
+            );
+        }
+    }
+
+    #[test]
+    fn fn_context_resolves_overlapping_imports_to_the_lowest_slot() {
+        for (stub_index, analyze) in INDEX_AND_STATS {
+            let snap = overlapping_imports(stub_index, analyze);
+            let ctx = snap.load_fn_context(0x1000).unwrap().unwrap();
+            assert_eq!(
+                ctx.callees,
+                [
+                    (0x5010, Some("malloc".to_string())),
+                    (0x6000, Some("memcpy".to_string())),
+                    (0x6008, Some(slot_handle(0x5008))),
+                ],
+                "stub_index={stub_index} analyze={analyze}"
+            );
+        }
+    }
+
+    #[test]
+    fn callee_import_lookups_search_the_stub_index() {
+        for analyze in [false, true] {
+            let snap = overlapping_imports(true, analyze);
+            let schema = FactsSchema::load(&snap.facts);
+            for (sql, lookups) in [(stub_targets_sql(&schema), 1), (callees_sql(&schema), 2)] {
+                let mut stmt = snap
+                    .facts
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .unwrap();
+                let plan: Vec<String> = stmt
+                    .raw_query()
+                    .mapped(|r| r.get(3))
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                for step in [
+                    "MULTI-INDEX OR",
+                    "SEARCH i USING INTEGER PRIMARY KEY (rowid=?)",
+                    "SEARCH i USING INDEX idx_imp_stub (stub_va=?)",
+                ] {
+                    assert_eq!(
+                        plan.iter().filter(|l| *l == step).count(),
+                        lookups,
+                        "{step} analyze={analyze} {sql}: {plan:?}"
+                    );
+                }
+                assert!(
+                    !plan.iter().any(|l| l.starts_with("SCAN i")),
+                    "analyze={analyze} {sql}: {plan:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn callee_import_lookups_accept_schemas_without_every_import_column() {
+        for (imp_cols, targets, callee) in [
+            (
+                "slot_va INTEGER PRIMARY KEY, safe_token TEXT",
+                "memcpy",
+                Some("memcpy"),
+            ),
+            ("stub_va INTEGER, safe_token TEXT", "memcpy", Some("memcpy")),
+            ("slot_va INTEGER PRIMARY KEY, other TEXT", "0x6000", None),
+            ("other INTEGER, safe_token TEXT", "0x6000", None),
+        ] {
+            let snap = sem_snapshot(&format!(
+                "CREATE TABLE fn(entry_va INTEGER PRIMARY KEY);
+                 CREATE TABLE call(caller_va INTEGER, callee_va INTEGER);
+                 CREATE TABLE imp({imp_cols});
+                 INSERT INTO fn VALUES (4096);
+                 INSERT INTO call VALUES (4096, 24576);
+                 INSERT INTO imp VALUES (24576, 'memcpy');"
+            ));
+            assert_eq!(
+                snap.load_stub_targets(0x1000, 8).unwrap(),
+                [targets],
+                "{imp_cols}"
+            );
+            assert_eq!(
+                snap.load_fn_context(0x1000).unwrap().unwrap().callees,
+                [(0x6000, callee.map(str::to_string))],
+                "{imp_cols}"
+            );
+        }
     }
 }

@@ -2483,6 +2483,30 @@ mod tests {
         overlay
     }
 
+    fn ipa_container() -> MobileContainerFacts {
+        MobileContainerFacts {
+            kind: ContainerKind::Ipa,
+            entry_count: 1,
+            badpack_flags: 0,
+            signing_scheme_mask: 0,
+            dex_count: 0,
+            dex_class_count: 0,
+            dex_method_count: 0,
+            axml_permission_count: 0,
+            axml_component_count: 0,
+            arsc_entry_count: 0,
+            info_plist_present: true,
+            entitlements_count: 0,
+            objc_class_count: 0,
+            objc_method_count: 0,
+            swift_type_count: 0,
+            code_sig_flags: 0,
+            package_name_sha256: None,
+            embedded_slices: Vec::new(),
+            fact_handles: Vec::new(),
+        }
+    }
+
     fn ingest(
         ws: &mut WorkspaceStore,
         facts: &T0T1Facts,
@@ -2671,8 +2695,9 @@ mod tests {
         let dir = TestDir::new("plans");
         let mut ws = dir.open();
         ingest(&mut ws, &sample_facts(40), &ClaimsOverlay::default()).unwrap();
-        let conn = open_immutable_ro(&ws.published_facts_path()).unwrap();
-        let plan = |sql: &str| -> String {
+        let published = open_immutable_ro(&ws.published_facts_path()).unwrap();
+        ws.conn.execute_batch("ANALYZE").unwrap();
+        let plan = |conn: &Connection, sql: &str| -> String {
             conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap()
                 .query_map([0i64], |r| r.get::<_, String>(3))
@@ -2695,18 +2720,21 @@ mod tests {
                 &["SEARCH imp USING INDEX idx_imp_file_off (file_off>?)"],
             ),
             (
-                "SELECT c.callee_va, (SELECT i.handle FROM imp i WHERE i.slot_va = c.callee_va OR i.stub_va = c.callee_va LIMIT 1) FROM call c WHERE c.caller_va = ?1",
+                "SELECT c.callee_va, (SELECT i.handle FROM imp i WHERE i.slot_va = c.callee_va OR i.stub_va = c.callee_va ORDER BY i.slot_va ASC LIMIT 1) FROM call c WHERE c.caller_va = ?1",
                 &[
+                    "MULTI-INDEX OR",
                     "SEARCH i USING INTEGER PRIMARY KEY (rowid=?)",
                     "SEARCH i USING INDEX idx_imp_stub (stub_va=?)",
                 ],
             ),
         ] {
-            let got = plan(sql);
-            for search in searches {
-                assert!(got.contains(search), "{sql}\n{got}");
+            for (stats, conn) in [("no stats", &published), ("ANALYZE", &ws.conn)] {
+                let got = plan(conn, sql);
+                for search in searches {
+                    assert!(got.contains(search), "{stats}: {sql}\n{got}");
+                }
+                assert!(!got.contains("SCAN"), "{stats}: {sql}\n{got}");
             }
-            assert!(!got.contains("SCAN"), "{sql}\n{got}");
         }
     }
 
@@ -2854,33 +2882,32 @@ mod tests {
         let mut ws = dir.open();
         ingest(&mut ws, &sample_facts(8), &overlay).unwrap();
         fs::remove_file(ws.manifest_path()).unwrap();
-        let container = MobileContainerFacts {
-            kind: ContainerKind::Ipa,
-            entry_count: 1,
-            badpack_flags: 0,
-            signing_scheme_mask: 0,
-            dex_count: 0,
-            dex_class_count: 0,
-            dex_method_count: 0,
-            axml_permission_count: 0,
-            axml_component_count: 0,
-            arsc_entry_count: 0,
-            info_plist_present: true,
-            entitlements_count: 0,
-            objc_class_count: 0,
-            objc_method_count: 0,
-            swift_type_count: 0,
-            code_sig_flags: 0,
-            package_name_sha256: None,
-            embedded_slices: Vec::new(),
-            fact_handles: Vec::new(),
-        };
-        ws.record_mobile_container_facts(BinarySha256::digest(b"ipa"), &container, None, 0, TIER)
+        let ipa = BinarySha256::digest(b"ipa");
+        ws.record_mobile_container_facts(ipa, &ipa_container(), None, 0, TIER)
             .unwrap();
         assert!(!idx_text(&ws, "functions.tsv").contains("parse_header"));
 
         let m = decomp(&mut ws, &overlay, 0, true).unwrap();
         assert_published(&ws, &m);
         assert!(idx_text(&ws, "functions.tsv").contains("parse_header"));
+    }
+
+    #[test]
+    fn container_only_ingest_does_not_republish_the_cleared_native_idx() {
+        let dir = TestDir::new("idx-container-only");
+        let overlay = named(F1, "parse_header");
+        let mut ws = dir.open();
+        let native = ingest(&mut ws, &sample_facts(8), &overlay).unwrap();
+        assert_eq!(native.idx_files["functions.tsv"].rows, 8);
+
+        let ipa = BinarySha256::digest(b"ipa");
+        ws.ingest_mobile_container_only_and_publish(ipa, &ipa_container(), &overlay, 0, TIER)
+            .unwrap();
+        let m = Manifest::parse(&fs::read_to_string(ws.manifest_path()).unwrap()).unwrap();
+        assert_published(&ws, &m);
+        for file in ["functions.tsv", "calls.tsv"] {
+            assert_eq!(m.idx_files[file].rows, 0, "{file}");
+            assert!(!idx_text(&ws, file).contains("parse_header"), "{file}");
+        }
     }
 }
