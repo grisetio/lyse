@@ -128,7 +128,7 @@ bench *args:
 eval-build:
     set -euo pipefail
     {{ just }} _run eval-build-host "cargo build --release --locked --target-dir target/eval -p lyse-daemon --features lyse-daemon/local-guest-test -p lyse-trust --features lyse-trust/local-verify-test -p lyse-cli -p lyse-shim -p lyse-bench"
-    {{ just }} _run eval-build-guest "cargo build --manifest-path guest/Cargo.toml --release --locked -p w-native -p w-kuna -p w-verify -p w-dex -p w-apple -p lyse-guest"
+    {{ just }} _run eval-build-guest "cargo build --manifest-path guest/Cargo.toml --release --locked --target-dir guest/target -p w-native -p w-kuna -p w-verify -p w-dex -p w-apple -p lyse-guest"
     rm -rf guest/target/eval
     shared=$([[ "{{ os() }}" == macos ]] && echo -dynamiclib || echo -shared)
     mkdir -p target/eval/fixtures
