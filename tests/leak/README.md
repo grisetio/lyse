@@ -4,11 +4,12 @@
 (INV-RED-1 to INV-RED-7, INV-DB-5, INV-OUT-1).
 
 ```sh
-just leak                      # lyse-bench leak --corpus tests/corpus/manifest.toml --suite tests/leak
+just leak                      # builds lyse, w-native, w-kuna and w-ghidra, then tests exactly those builds
 lyse-bench leak --w-native <bin> --w-kuna <bin> --w-ghidra <bin> --lyse-cli <bin> --verbose
 ```
 
-Binaries are found from the flags, then `LYSE_W_NATIVE`, `LYSE_W_KUNA`,
+`just leak` passes every binary by flag. When `lyse-bench leak` runs without
+flags, binaries are found from `LYSE_W_NATIVE`, `LYSE_W_KUNA`,
 `LYSE_W_GHIDRA`, `LYSE_CLI`, then `target/{release,debug}` and
 `guest/target/{release,debug}`, then `PATH`. Run it inside `nix develop` so
 `ld.lld` is on `PATH`; without it the ELF shared-object canaries are skipped.

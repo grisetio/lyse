@@ -224,19 +224,34 @@ pub fn discover_eval_bin(explicit: Option<&Path>, env_var: &str, name: &str) -> 
         .find(|p| is_executable(p))
 }
 
+const HOST_BUILD_DIRS: &[&str] = &[
+    "target/eval/release",
+    "target/eval/debug",
+    "target/release",
+    "target/debug",
+];
+
+const GUEST_BUILD_DIRS: &[&str] = &[
+    "guest/target/eval/release",
+    "guest/target/release",
+    "target/release",
+    "guest/target/debug",
+    "target/debug",
+];
+
+fn is_guest_bin(name: &str) -> bool {
+    name.starts_with("w-") || matches!(name, "lyse-guest" | "lyse-jail")
+}
+
 fn find_in_build_dirs(root: &Path, name: &str) -> Option<PathBuf> {
-    [
-        "target/eval/release",
-        "target/eval/debug",
-        "guest/target/eval/release",
-        "target/release",
-        "guest/target/release",
-        "target/debug",
-        "guest/target/debug",
-    ]
-    .into_iter()
-    .map(|sub| root.join(sub).join(name))
-    .find(|p| is_executable(p))
+    let dirs = if is_guest_bin(name) {
+        GUEST_BUILD_DIRS
+    } else {
+        HOST_BUILD_DIRS
+    };
+    dirs.iter()
+        .map(|sub| root.join(sub).join(name))
+        .find(|p| is_executable(p))
 }
 
 pub const LEGACY_SLEIGH_DIR: &str = "/tmp/lyse-sleigh-specs/Ghidra/Processors";
@@ -1351,25 +1366,67 @@ mod tests {
         assert!(!is_host_executable(&native));
     }
 
-    #[test]
-    fn build_dir_discovery_prefers_guest_release_over_any_debug_build() {
+    fn assert_build_dir_order(name: &str, ignored: &[&str], worst_to_best: &[&str]) {
         let tmp = crate::util::TempDir::new("build-dirs").unwrap();
-        let mk = |dir: &str, name: &str| {
-            let d = tmp.path().join(dir);
-            fs::create_dir_all(&d).unwrap();
-            write_exe(&d.join(name), b"#!/bin/sh\n");
-            d.join(name)
+        let install = |dir: &str| {
+            let bin = tmp.path().join(dir).join(name);
+            write_exe(&bin, b"#!/bin/sh\n");
+            bin
         };
-        let find = |name: &str| find_in_build_dirs(tmp.path(), name);
-        assert_eq!(find("w-verify"), None);
-        let guest_debug = mk("guest/target/debug", "w-verify");
-        assert_eq!(find("w-verify"), Some(guest_debug));
-        mk("target/debug", "w-verify");
-        let guest_release = mk("guest/target/release", "w-verify");
-        assert_eq!(find("w-verify"), Some(guest_release));
-        mk("target/release", "lysed");
-        let host_eval = mk("target/eval/release", "lysed");
-        assert_eq!(find("lysed"), Some(host_eval));
+        for dir in ignored {
+            install(dir);
+        }
+        assert_eq!(find_in_build_dirs(tmp.path(), name), None, "{name}");
+        for dir in worst_to_best {
+            let best = install(dir);
+            assert_eq!(find_in_build_dirs(tmp.path(), name), Some(best), "{name}");
+        }
+    }
+
+    #[test]
+    fn guest_bins_resolve_to_guest_release_before_host_release_and_any_debug_build() {
+        for name in [
+            "lyse-guest",
+            "lyse-jail",
+            "w-apple",
+            "w-dex",
+            "w-ghidra",
+            "w-kuna",
+            "w-native",
+            "w-verify",
+        ] {
+            assert_build_dir_order(
+                name,
+                &["target/eval/debug", "target/eval/release"],
+                &[
+                    "target/debug",
+                    "guest/target/debug",
+                    "target/release",
+                    "guest/target/release",
+                    "guest/target/eval/release",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn host_bins_resolve_to_eval_builds_first_and_never_to_guest_dirs() {
+        for name in ["lyse", "lyse-shim", "lyse-trust", "lyse-trustd", "lysed"] {
+            assert_build_dir_order(
+                name,
+                &[
+                    "guest/target/debug",
+                    "guest/target/release",
+                    "guest/target/eval/release",
+                ],
+                &[
+                    "target/debug",
+                    "target/release",
+                    "target/eval/debug",
+                    "target/eval/release",
+                ],
+            );
+        }
     }
 
     #[test]
