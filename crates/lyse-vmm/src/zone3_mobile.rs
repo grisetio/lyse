@@ -25,11 +25,9 @@ use crate::zone3::{
     verify_pf_anchor_post_launch, verify_pf_anchor_pre_launch,
 };
 
-pub const DEFAULT_VPHONED_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_VPHONED_READY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_ANDROID_PIDOF_TIMEOUT: Duration = Duration::from_secs(15);
 const JDWP_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_VPHONED_RPC_RESPONSE_BYTES: u64 = 64 * 1024;
 const MAX_SEATBELT_PROFILE_BYTES: u64 = 64 * 1024;
 const DEFAULT_SANDBOX_EXEC_BINARY: &str = "/usr/bin/sandbox-exec";
 
@@ -534,7 +532,6 @@ pub struct VphoneConfig {
     pub dap_addr: SocketAddr,
     pub pf_anchor: Option<String>,
     pub run_root: PathBuf,
-    pub rpc_timeout: Duration,
     pub vphoned_ready_timeout: Duration,
 }
 
@@ -553,7 +550,6 @@ impl VphoneConfig {
             dap_addr,
             pf_anchor: None,
             run_root,
-            rpc_timeout: DEFAULT_VPHONED_RPC_TIMEOUT,
             vphoned_ready_timeout: DEFAULT_VPHONED_READY_TIMEOUT,
         }
     }
@@ -577,57 +573,6 @@ impl VphoneConfig {
         self.binary = Some(binary);
         self
     }
-}
-
-fn send_vphoned_install_rpc_on_stream(
-    mut stream: UnixStream,
-    sample_path: &Path,
-    run_id: &str,
-    timeout: Duration,
-) -> Result<(), Zone3Error> {
-    if !validate_safe_config_path(sample_path)
-        || !(8..=32).contains(&run_id.len())
-        || !run_id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(Zone3Error::InvalidSpec);
-    }
-    let sample_str = sample_path.to_str().ok_or(Zone3Error::InvalidSpec)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    let req = format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.install\",\"params\":{{\"path\":\"{sample_str}\",\"run_id\":\"{run_id}\"}}}}\n"
-    );
-    stream.write_all(req.as_bytes())?;
-    stream.flush()?;
-
-    let mut resp = Vec::new();
-    let mut limited = stream.take(MAX_VPHONED_RPC_RESPONSE_BYTES);
-    let mut byte = [0u8; 1];
-    while limited.read(&mut byte)? == 1 {
-        if byte[0] == b'\n' {
-            break;
-        }
-        resp.push(byte[0]);
-    }
-    let text = core::str::from_utf8(&resp).map_err(|_| Zone3Error::ToolFailed(10))?;
-    let ok_true = text.contains("\"ok\":true") || text.contains("\"ok\": true");
-    if text.contains("\"result\"") && ok_true && !text.contains("\"error\"") {
-        Ok(())
-    } else {
-        Err(Zone3Error::ToolFailed(11))
-    }
-}
-
-pub fn send_vphoned_install_rpc(
-    sock: &Path,
-    sample_path: &Path,
-    run_id: &str,
-    timeout: Duration,
-) -> Result<(), Zone3Error> {
-    let stream = UnixStream::connect(sock)?;
-    send_vphoned_install_rpc_on_stream(stream, sample_path, run_id, timeout)
 }
 
 fn wait_for_vphoned_socket(
@@ -3098,7 +3043,7 @@ mod tests {
     }
 
     #[test]
-    fn vphone_launch_rpc_and_revert_on_drop_and_post_launch_pf_failure() {
+    fn vphone_launch_waits_for_socket_and_reverts_on_drop_and_post_launch_pf_failure() {
         let tmp = TmpDir::new("vphone");
         let vm_dir = tmp.0.join("vm");
         fs::create_dir_all(&vm_dir).unwrap();
@@ -3381,58 +3326,6 @@ mod tests {
         let delayed_vm = delayed_backend.launch(&spec_delayed).unwrap();
         delayed_srv.join().unwrap();
         drop(delayed_vm);
-
-        let _ = fs::remove_file(&sock);
-        let err_listener = UnixListener::bind(&sock).unwrap();
-        let err_srv = thread::spawn(move || {
-            let (mut s, _) = err_listener.accept().unwrap();
-            let mut b = [0u8; 1];
-            while s.read(&mut b).unwrap() == 1 {
-                if b[0] == b'\n' {
-                    break;
-                }
-            }
-            s.write_all(
-                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"SECRET_PATH\"}}\n",
-            )
-            .unwrap();
-        });
-        let err = send_vphoned_install_rpc(
-            &sock,
-            Path::new(installed_exec),
-            "0123456789abcdef",
-            Duration::from_secs(2),
-        )
-        .unwrap_err();
-        err_srv.join().unwrap();
-        assert!(matches!(err, Zone3Error::ToolFailed(_)));
-        assert!(
-            !err.to_string().contains("SECRET_PATH"),
-            "INV-RED-5: error display must never leak RPC message"
-        );
-
-        let _ = fs::remove_file(&sock);
-        let ok_false_listener = UnixListener::bind(&sock).unwrap();
-        let ok_false_srv = thread::spawn(move || {
-            let (mut s, _) = ok_false_listener.accept().unwrap();
-            let mut b = [0u8; 1];
-            while s.read(&mut b).unwrap() == 1 {
-                if b[0] == b'\n' {
-                    break;
-                }
-            }
-            s.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":false}}\n")
-                .unwrap();
-        });
-        let err_false = send_vphoned_install_rpc(
-            &sock,
-            Path::new(installed_exec),
-            "0123456789abcdef",
-            Duration::from_secs(2),
-        )
-        .unwrap_err();
-        ok_false_srv.join().unwrap();
-        assert_eq!(err_false, Zone3Error::ToolFailed(11));
     }
 
     #[test]

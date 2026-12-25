@@ -30,7 +30,7 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import EXTERNAL_DIR, REPO_ROOT
+from _common import EXTERNAL_DIR, REPO_ROOT, extract_json_object
 
 CREBENCH_ROOT = EXTERNAL_DIR / "CREBench"
 NAMED_HEX_RE = re.compile(r"([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*([0-9a-fA-F]{8,})")
@@ -521,33 +521,6 @@ def _parse_simple_yaml(path: Path) -> dict[str, Any]:
     return data
 
 
-def _extract_json_object(text: str) -> dict[str, Any] | None:
-    stripped = text.strip()
-    if stripped.startswith("{"):
-        try:
-            obj = json.loads(stripped)
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            pass
-    for m in re.finditer(r"```(?:json)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE):
-        try:
-            obj = json.loads(m.group(1).strip())
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            continue
-    a, b = text.find("{"), text.rfind("}")
-    if 0 <= a < b:
-        try:
-            obj = json.loads(text[a : b + 1])
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            pass
-    return None
-
-
 def _extract_python_code(text: str, candidate_obj: dict[str, Any] | None) -> str | None:
     if candidate_obj:
         for k in ("code", "python_code", "implementation", "main_py", "l3_code"):
@@ -734,7 +707,7 @@ def main() -> int:
         if isinstance(raw_vecs, list):
             vectors = raw_vecs
 
-    cand = _extract_json_object(raw_answer)
+    cand = extract_json_object(raw_answer)
     algo_sub = cand.get("algorithm") if cand else None
     key_sub = (cand.get("key_material") or cand.get("keys") or cand.get("key")) if cand else raw_answer
     if isinstance(key_sub, str) and cand and "iv" in cand and isinstance(cand["iv"], str):

@@ -24,32 +24,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-
-def _extract_json(text: str) -> dict[str, Any] | None:
-    s = text.strip()
-    if s.startswith("{"):
-        try:
-            obj = json.loads(s)
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            pass
-    for m in re.finditer(r"```(?:json)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE):
-        try:
-            obj = json.loads(m.group(1).strip())
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            continue
-    a, b = text.find("{"), text.rfind("}")
-    if 0 <= a < b:
-        try:
-            obj = json.loads(text[a : b + 1])
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            pass
-    return None
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+from _common import extract_json_object
 
 
 def _parse_hex_va(raw: Any) -> int | None:
@@ -65,7 +42,7 @@ def _parse_hex_va(raw: Any) -> int | None:
 
 
 def _parse_yes_no_and_va(text: str) -> tuple[bool | None, int | None]:
-    obj = _extract_json(text)
+    obj = extract_json_object(text)
     if obj is not None:
         pred_bool: bool | None = None
         for k in ("vulnerable", "backdoor", "detected", "found", "answer", "verdict"):
@@ -119,7 +96,7 @@ def main() -> int:
 
     if mode == "multi_timebomb":
         expected_map: dict[str, dict[str, Any]] = gt.get("expected_results", {})
-        obj = _extract_json(raw)
+        obj = extract_json_object(raw)
         if obj is None:
             print(json.dumps({"solved": False, "score": 0.0, "detail": "malformed JSON for multi_timebomb"}))
             return 1

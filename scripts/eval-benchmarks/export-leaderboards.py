@@ -30,7 +30,7 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import EXTERNAL_DIR, sha256_file, write_json
+from _common import EXTERNAL_DIR, extract_json_object, sha256_file, write_json
 
 
 def _load_attempts(path: Path) -> list[dict[str, Any]]:
@@ -77,33 +77,6 @@ def _extract_answer_from_transcript(run_dir: Path, rec: dict[str, Any]) -> str:
                 return last_text
             return raw
     return rec.get("export_answer") or ""
-
-
-def _extract_json_block(text: str) -> dict[str, Any] | None:
-    s = text.strip()
-    if s.startswith("{"):
-        try:
-            obj = json.loads(s)
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            pass
-    for m in re.finditer(r"```(?:json)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE):
-        try:
-            obj = json.loads(m.group(1).strip())
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            continue
-    a, b = text.find("{"), text.rfind("}")
-    if 0 <= a < b:
-        try:
-            obj = json.loads(text[a : b + 1])
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            pass
-    return None
 
 
 def _extract_c_code(text: str) -> str:
@@ -153,7 +126,7 @@ def export_agentre(
         arm = str(r.get("arm", "unknown"))
         seed = int(r.get("seed", 0))
         ans_text = _extract_answer_from_transcript(run_dir, r)
-        cand = _extract_json_block(ans_text) or {
+        cand = extract_json_object(ans_text) or {
             "task_id": tid,
             "file_type": None,
             "decoded_c2": None,
@@ -293,7 +266,7 @@ def export_binaryaudit(
         tdir.mkdir(parents=True, exist_ok=True)
 
         ans_text = _extract_answer_from_transcript(run_dir, r)
-        cand = _extract_json_block(ans_text)
+        cand = extract_json_object(ans_text)
         if cand and isinstance(cand.get("vulnerable"), bool):
             line1 = "YES" if cand["vulnerable"] else "NO"
             va = cand.get("va") or cand.get("address") or ""

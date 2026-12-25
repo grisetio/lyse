@@ -13,46 +13,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
-from _common import EXTERNAL_DIR
+from _common import EXTERNAL_DIR, extract_json_object
 
 AGENTRE_ROOT = EXTERNAL_DIR / "AgentRE-Bench"
 SCORER_PY = AGENTRE_ROOT / "scorer.py"
-
-
-def _extract_json_block(text: str) -> dict[str, Any] | None:
-    s = text.strip()
-    if s.startswith("{"):
-        try:
-            obj = json.loads(s)
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            pass
-    for m in re.finditer(r"```(?:json)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE):
-        try:
-            obj = json.loads(m.group(1).strip())
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            continue
-    a, b = text.find("{"), text.rfind("}")
-    if 0 <= a < b:
-        try:
-            obj = json.loads(text[a : b + 1])
-            if isinstance(obj, dict):
-                return obj
-        except ValueError:
-            pass
-    return None
 
 
 def main() -> int:
@@ -77,7 +48,7 @@ def main() -> int:
     )
     raw = ans_path.read_text(encoding="utf-8", errors="replace") if (ans_path and ans_path.is_file()) else sys.stdin.read()
 
-    cand_obj = _extract_json_block(raw)
+    cand_obj = extract_json_object(raw)
     if cand_obj is None:
         print(json.dumps({"solved": False, "score": 0.0, "detail": "malformed JSON candidate for AgentRE-Bench"}))
         return 1

@@ -407,7 +407,7 @@ fn verb_flag_is_bool(verb: &str, flag: &str) -> bool {
         "run" => matches!(flag, "--entry" | "--wait"),
         "status" => matches!(flag, "--verify"),
         "dossier" => matches!(flag, "--audit"),
-        "calc" => false,
+        "calc" => matches!(flag, "--ascii"),
         "solve" => matches!(flag, "--summary" | "--ascii"),
         "eval" => matches!(flag, "--probe" | "--ascii"),
         _ => false,
@@ -2343,8 +2343,93 @@ mod tests {
         assert_eq!(listed, ALLOWED_VERBS.join(" "));
     }
 
+    fn advertised_verb_flags(description: &str) -> Vec<(&'static str, String)> {
+        let mut scope: Vec<&'static str> = Vec::new();
+        let mut advertised = Vec::new();
+        let words = description
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '/' | '_')))
+            .filter(|w| !w.is_empty());
+        for word in words {
+            if word.starts_with("--") {
+                assert!(!scope.is_empty(), "{word} is advertised without a verb");
+                advertised.extend(scope.iter().map(|verb| (*verb, word.to_string())));
+                continue;
+            }
+            let named: Option<Vec<&'static str>> = if word == "both" {
+                Some(vec!["claim", "calc"])
+            } else {
+                word.split('/')
+                    .map(|part| ALLOWED_VERBS.into_iter().find(|verb| *verb == part))
+                    .collect()
+            };
+            if let Some(verbs) = named {
+                scope = verbs;
+            }
+        }
+        advertised
+    }
+
     #[test]
-    fn calc_accepts_one_inline_source_and_only_help_flags() {
+    fn every_advertised_flag_is_accepted_by_the_argument_validator() {
+        let advertised = advertised_verb_flags(TOOL_DESCRIPTION);
+        for (verb, flag) in [
+            ("dossier", "--audit"),
+            ("view", "--t3"),
+            ("query", "--to"),
+            ("mem", "--ascii"),
+            ("open", "--preanalyze"),
+            ("check", "--no-wait"),
+            ("solve", "--ascii"),
+            ("claim", "--check"),
+            ("calc", "--ascii"),
+            ("claim", "--data"),
+            ("calc", "--data"),
+        ] {
+            assert!(
+                advertised.contains(&(verb, flag.to_string())),
+                "{verb} {flag} is missing from {advertised:?}"
+            );
+        }
+        for (verb, flag) in advertised {
+            let command = if verb_flag_takes_value(verb, &flag) {
+                let value = match flag.as_str() {
+                    "--depth" => "2",
+                    "--lines" => "1:40",
+                    "--diff" => "abcd",
+                    "--data" => "0x402000:16:u8",
+                    _ => "value",
+                };
+                format!("{verb} {flag} {value}")
+            } else {
+                format!("{verb} {flag}")
+            };
+            assert_eq!(
+                parse_lyse_command(&command).map(|argv| argv.join(" ")),
+                Ok(command.clone()),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn calc_accepts_ascii_before_and_after_the_source() {
+        let src = "void calc(void){out_hex(p,n);}";
+        assert_eq!(
+            parse_lyse_command(&format!("calc '{src}' --ascii")),
+            Ok(vec!["calc".into(), src.into(), "--ascii".into()])
+        );
+        assert_eq!(
+            parse_lyse_command(&format!("calc --ascii '{src}'")),
+            Ok(vec!["calc".into(), "--ascii".into(), src.into()])
+        );
+        assert_eq!(
+            parse_lyse_command(&format!("calc '{src}' --ascii=1")),
+            Err(ParseCommandError::DisallowedFlag("--ascii=1".to_string()))
+        );
+    }
+
+    #[test]
+    fn calc_accepts_one_inline_source_and_rejects_unlisted_flags() {
         assert_eq!(
             parse_lyse_command("calc 'void calc(void){out_u64(42);}'").unwrap(),
             vec!["calc", "void calc(void){out_u64(42);}"]
