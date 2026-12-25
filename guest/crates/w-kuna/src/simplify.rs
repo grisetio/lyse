@@ -4806,11 +4806,12 @@ mod tests {
     fn exact_divisor_matches_direct_evaluation() {
         let n = u128::from(u32::MAX);
         let top = |m: u128, s: u32, d: u128| {
-            (n - (1 << 17)..=n)
-                .chain([0, 1, d - 1, d, d + 1])
+            (n.saturating_sub(d - 1)..=n)
+                .chain(0..=5)
+                .chain([d - 1, d, d + 1])
                 .all(|x| (x * m) >> s == x / d)
         };
-        let mut found = 0;
+        let (mut checked, mut found) = (0, 0);
         for d in 2u128..=600 {
             for s in 32..=40 {
                 let base = (1u128 << s).div_ceil(d);
@@ -4818,6 +4819,7 @@ mod tests {
                     if m * n > u128::from(u64::MAX) {
                         continue;
                     }
+                    checked += 1;
                     let got = exact_divisor(m, s);
                     let cand = (1u128 << s).div_ceil(m);
                     let truth = (2..=65536).contains(&cand) && top(m, s, cand);
@@ -4829,7 +4831,7 @@ mod tests {
                 }
             }
         }
-        assert!(found > 500, "{found}");
+        assert_eq!((checked, found), (14_691, 718));
         assert_eq!(exact_divisor(0xcccccccd, 35), Some(10));
         assert_eq!(exact_divisor(0xaaaaaaab, 33), Some(3));
         assert_eq!(exact_divisor(0x51eb851f, 37), Some(100));

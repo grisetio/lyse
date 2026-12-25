@@ -29,3 +29,6 @@ default-members = [
     "formats/w-dex",
     "formats/w-apple",
 ]
+
+[profile.dev.package.sleigh-compile]
+opt-level = 3
