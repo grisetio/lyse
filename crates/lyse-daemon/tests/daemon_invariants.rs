@@ -1400,9 +1400,10 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn build_e2e_binaries() -> BTreeMap<&'static str, PathBuf> {
+fn build_e2e_binaries(guest_stage: &Path) -> BTreeMap<&'static str, PathBuf> {
     let root = repo_root();
     let target_dir = root.join("target");
+    let guest_target_dir = root.join("guest/target");
 
     let status = Command::new("cargo")
         .args([
@@ -1415,11 +1416,19 @@ fn build_e2e_binaries() -> BTreeMap<&'static str, PathBuf> {
             "--bin",
             "w-native",
             "--target-dir",
-            target_dir.to_str().unwrap(),
+            guest_target_dir.to_str().unwrap(),
         ])
         .status()
         .expect("build guest binaries");
     assert!(status.success(), "building lyse-guest & w-native failed");
+
+    let mut map = BTreeMap::new();
+    fs::create_dir_all(guest_stage).unwrap();
+    for name in ["lyse-guest", "w-native"] {
+        let staged = guest_stage.join(name);
+        fs::copy(guest_target_dir.join("debug").join(name), &staged).unwrap();
+        map.insert(name, staged);
+    }
 
     let status = Command::new("cargo")
         .args([
@@ -1448,9 +1457,6 @@ fn build_e2e_binaries() -> BTreeMap<&'static str, PathBuf> {
     );
 
     let debug = target_dir.join("debug");
-    let mut map = BTreeMap::new();
-    map.insert("lyse-guest", debug.join("lyse-guest"));
-    map.insert("w-native", debug.join("w-native"));
     map.insert("lyse-trustd", debug.join("lyse-trustd"));
     map.insert("lyse-trust", debug.join("lyse-trust"));
     map.insert("lyse", debug.join("lyse"));
@@ -1511,7 +1517,7 @@ int main(int argc, char **argv) {
     let bin_sha = BinarySha256::digest(&bin_bytes);
     let slice_sha = SliceSha256(*bin_sha.as_sha256());
 
-    let bins = build_e2e_binaries();
+    let bins = build_e2e_binaries(&dir.path().join("guest-bin"));
 
     let init_out = Command::new(&bins["lyse-trust"])
         .arg("init")
@@ -1753,6 +1759,7 @@ int main(int argc, char **argv) {
         bins["lyse-guest"].clone(),
         bins["w-native"].clone(),
     );
+    assert_eq!(lg_cfg.w_sleigh_bin, None);
     let lg = LocalGuestZone2A::new(lg_cfg).unwrap();
     let direct_scan = lg
         .send_request(

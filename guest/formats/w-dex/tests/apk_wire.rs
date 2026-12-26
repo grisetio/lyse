@@ -442,7 +442,7 @@ fn chunked_extraction_reconstructs_byte_exact_slices() {
             .find(|s| s.0 == meta.entry_index)
             .unwrap()
             .2;
-        for max_len in [1u32, 7, 64, 4096, expected.len() as u32, 4 * 1024 * 1024] {
+        for max_len in [64u32, 4096, expected.len() as u32, 4 * 1024 * 1024] {
             let got = read_all_chunks(&demo.bytes, meta.entry_index, max_len);
             assert_eq!(&got, expected, "max_len={max_len}");
             assert_eq!(sha256(&got), *meta.sha256.as_bytes());
@@ -464,6 +464,37 @@ fn chunked_extraction_reconstructs_byte_exact_slices() {
                 extract_apk_slice_chunk(&demo.bytes, meta.entry_index, offset, 16, &limits)
                     .unwrap();
             assert!(empty.is_empty() && eof);
+        }
+    }
+}
+
+#[test]
+fn one_and_seven_byte_chunks_reconstruct_stored_and_deflated_slices() {
+    let manifest = build_manifest(&["com.example.demo"], false);
+    let stored = build_elf(EM_AARCH64, 133, 7);
+    let deflated = build_elf(EM_X86_64, 201, 11);
+    let apk = build_zip(
+        &[
+            entry("AndroidManifest.xml", &manifest, true),
+            entry("lib/arm64-v8a/libstored.so", &stored, false),
+            entry("lib/x86_64/libdeflated.so", &deflated, true),
+        ],
+        &[],
+    );
+    let facts = inspect_apk_facts(&apk, &DexLimits::default()).unwrap();
+    assert_eq!(facts.embedded_slices.len(), 2);
+    for (meta, (index, expected)) in facts
+        .embedded_slices
+        .iter()
+        .zip([(1, &stored), (2, &deflated)])
+    {
+        assert_eq!(meta.entry_index, index);
+        assert_eq!(expected.len() % 2, 1);
+        assert_ne!(expected.len() % 7, 0);
+        for max_len in [1, 7] {
+            let got = read_all_chunks(&apk, index, max_len);
+            assert_eq!(&got, expected, "max_len={max_len}");
+            assert_eq!(sha256(&got), *meta.sha256.as_bytes());
         }
     }
 }

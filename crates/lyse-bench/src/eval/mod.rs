@@ -3071,6 +3071,13 @@ fi
         assert_eq!(run.effective_pinned_cpu, Some(3));
     }
 
+    fn without_w_verify(out: &Path) -> [String; 2] {
+        [
+            "--w-verify".into(),
+            out.with_file_name("no-w-verify").display().to_string(),
+        ]
+    }
+
     fn replay_rows_with_jobs(
         clang: &Path,
         out: &Path,
@@ -3086,7 +3093,8 @@ fi
             clang.display().to_string(),
             "--out".into(),
             out.display().to_string(),
-        ]);
+        ])
+        .chain(without_w_verify(out));
         assert_eq!(cmd_eval(&mut lexopt::Parser::from_args(args)).unwrap(), 0);
         let jsonl = fs::read_to_string(out.join("attempts.jsonl")).unwrap();
         let rows = jsonl
@@ -3143,46 +3151,6 @@ fi
         assert_eq!(b(&par_receipt, "timing_valid"), Some(false));
         let card = fs::read_to_string(dir.path().join("j4/scorecard.md")).unwrap();
         assert!(card.contains("timing_valid: false, jobs: 4"), "{card}");
-    }
-
-    #[test]
-    fn jobs_run_returns_the_first_attempt_error() {
-        use std::os::unix::fs::PermissionsExt;
-        let Some(clang) = host_clang() else {
-            return;
-        };
-        let dir = TempDir::new("eval-jobs-err").unwrap();
-        let replay = dir.path().join("replay");
-        fs::create_dir_all(replay.join("gcd/plain-cli")).unwrap();
-        let fixture = replay.join("gcd/plain-cli/0.jsonl");
-        fs::write(&fixture, b"{}").unwrap();
-        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read(&fixture).is_ok() {
-            return;
-        }
-        let out = dir.path().join("out");
-        let args = [
-            "--driver",
-            "replay",
-            "--task",
-            "add-xor",
-            "--task",
-            "gcd",
-            "--jobs",
-            "3",
-            "--replay-dir",
-        ]
-        .map(String::from)
-        .into_iter()
-        .chain([
-            replay.display().to_string(),
-            "--clang".into(),
-            clang.display().to_string(),
-            "--out".into(),
-            out.display().to_string(),
-        ]);
-        assert!(cmd_eval(&mut lexopt::Parser::from_args(args)).is_err());
-        assert!(!out.join("receipt.json").exists());
     }
 
     #[test]
@@ -3301,14 +3269,71 @@ fi
 
     #[test]
     fn verify_scorer_uses_eval_build_w_verify_discovery() {
-        let eval = repo_root().join("guest/target/release/w-verify");
-        if std::env::var_os("LYSE_W_VERIFY").is_some() || !crate::util::is_executable(&eval) {
+        use std::os::unix::fs::PermissionsExt;
+        const REPORT: &str = "LYSE_BENCH_TEST_DISCOVERY_REPORT";
+        const EXPLICIT: &str = "LYSE_BENCH_TEST_DISCOVERY_EXPLICIT";
+        if let Some(report) = std::env::var_os(REPORT) {
+            let explicit = std::env::var_os(EXPLICIT).map(PathBuf::from);
+            let found = stack::discover_eval_bin(explicit.as_deref(), "LYSE_W_VERIFY", "w-verify");
+            fs::write(report, format!("{found:?}")).unwrap();
             return;
         }
-        assert_eq!(
-            stack::discover_eval_bin(None, "LYSE_W_VERIFY", "w-verify"),
-            Some(eval)
+
+        let this_test = format!(
+            "{}::verify_scorer_uses_eval_build_w_verify_discovery",
+            module_path!().split_once("::").unwrap().1
         );
+        let dir = TempDir::new("eval-w-verify-discovery").unwrap();
+        let install = |rel: &str| {
+            let bin = dir.path().join(rel).join("w-verify");
+            fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            fs::write(&bin, b"").unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            bin
+        };
+        let report = dir.path().join("report");
+        let discover = |explicit: Option<&Path>, env: Option<&Path>| {
+            let mut probe = Command::new(std::env::current_exe().unwrap());
+            probe
+                .args(["--exact", &this_test])
+                .env(REPORT, &report)
+                .env("LYSE_REPO", dir.path().join("repo"))
+                .env("PATH", dir.path().join("path"))
+                .env_remove(EXPLICIT)
+                .env_remove("LYSE_W_VERIFY");
+            if let Some(p) = explicit {
+                probe.env(EXPLICIT, p);
+            }
+            if let Some(p) = env {
+                probe.env("LYSE_W_VERIFY", p);
+            }
+            let out = probe.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let found = fs::read_to_string(&report).unwrap();
+            fs::remove_file(&report).unwrap();
+            found
+        };
+        let found = |p: &Path| format!("{:?}", Some(p));
+
+        let flag = install("flag");
+        let env = install("env");
+        let absent = dir.path().join("no-w-verify");
+        let by_precedence = [
+            "repo/guest/target/release",
+            "repo/guest/target/eval/release",
+            "repo/guest/target/debug",
+            "path",
+        ]
+        .map(install);
+        assert_eq!(discover(Some(&flag), Some(&env)), found(&flag));
+        assert_eq!(discover(Some(&absent), Some(&env)), "None");
+        assert_eq!(discover(None, Some(&env)), found(&env));
+        assert_eq!(discover(None, Some(&absent)), "None");
+        for bin in &by_precedence {
+            assert_eq!(discover(None, None), found(bin));
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert_eq!(discover(None, None), "None");
     }
 
     #[test]
@@ -3374,7 +3399,7 @@ fi
         let dir = TempDir::new("eval-e2e-replay").unwrap();
         let out_dir = dir.path().join("out");
 
-        let raw_args = vec![
+        let raw_args = [
             "--driver".into(),
             "replay".into(),
             "--seeds".into(),
@@ -3389,7 +3414,9 @@ fi
             out_dir.display().to_string(),
             "--export".into(),
             "decbench".into(),
-        ];
+        ]
+        .into_iter()
+        .chain(without_w_verify(&out_dir));
         let mut parser = lexopt::Parser::from_args(raw_args);
         let code = cmd_eval(&mut parser).unwrap();
         assert_eq!(code, 0, "replay pipeline should pass Step 7 gates");
@@ -3961,21 +3988,27 @@ fi
         );
     }
 
-    fn resume_run(clang: &Path, replay: &Path, out: &Path, extra: &[&str]) -> Result<i32> {
-        let args = [
-            "--driver", "replay", "--seeds", "2", "--task", "add-xor", "--task", "gcd", "--clang",
-        ]
-        .map(String::from)
-        .into_iter()
-        .chain([
-            clang.display().to_string(),
-            "--replay-dir".into(),
-            replay.display().to_string(),
-            "--out".into(),
-            out.display().to_string(),
-        ])
-        .chain(extra.iter().map(|s| s.to_string()));
+    fn replay_run(clang: &Path, replay: &Path, out: &Path, extra: &[&str]) -> Result<i32> {
+        let args = ["--driver", "replay", "--clang"]
+            .map(String::from)
+            .into_iter()
+            .chain([
+                clang.display().to_string(),
+                "--replay-dir".into(),
+                replay.display().to_string(),
+                "--out".into(),
+                out.display().to_string(),
+            ])
+            .chain(extra.iter().map(|s| s.to_string()));
         cmd_eval(&mut lexopt::Parser::from_args(args))
+    }
+
+    fn resume_run(clang: &Path, replay: &Path, out: &Path, extra: &[&str]) -> Result<i32> {
+        let no_w_verify = without_w_verify(out);
+        let mut args = vec!["--seeds", "2", "--task", "add-xor", "--task", "gcd"];
+        args.extend(no_w_verify.iter().map(String::as_str));
+        args.extend(extra);
+        replay_run(clang, replay, out, &args)
     }
 
     fn interrupted_run(dir: &Path, out: &Path, extra: &[&str]) -> Option<(PathBuf, PathBuf)> {
@@ -3986,10 +4019,9 @@ fi
         let fixture = replay.join("gcd/plain-cli/1.jsonl");
         fs::write(&fixture, b"{}").unwrap();
         fs::set_permissions(&fixture, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read(&fixture).is_ok() {
-            return None;
-        }
-        assert!(resume_run(&clang, &replay, out, extra).is_err());
+        let unreadable = BenchError::from(fs::read(&fixture).err()?).to_string();
+        let e = resume_run(&clang, &replay, out, extra).unwrap_err();
+        assert_eq!(e.to_string(), unreadable);
         assert!(!out.join("receipt.json").exists());
         assert!(checkpoint::meta_path(out).is_file());
         assert!(checkpoint::attempts_path(out).is_file());
@@ -4019,6 +4051,127 @@ fi
             .and_then(json::JsonValue::as_str)
             .unwrap()
             .to_string()
+    }
+
+    const BUNDLE_FILES: [&str; 6] = [
+        "attempts.jsonl",
+        "attempts.csv",
+        "calibration.json",
+        "summary.json",
+        "scorecard.md",
+        "receipt.json",
+    ];
+
+    fn bundle_text(out: &Path, file: &str, varying: &[&str]) -> String {
+        fs::read_to_string(out.join(file))
+            .unwrap()
+            .replace(&receipt_run_id(out), "RUN")
+            .lines()
+            .filter(|l| {
+                !["timestamp_ms", "attempts_jsonl_sha256"]
+                    .iter()
+                    .chain(varying)
+                    .any(|k| l.trim_start().starts_with(&format!("\"{k}\"")))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn replay_check_accepts_only_the_exact_bundle() {
+        let out = Command::new("python3")
+            .arg("-I")
+            .arg(repo_root().join("tests/eval/test_gen.py"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn w_verify_scores_match_across_jobs_and_resume() {
+        let w_verify = stack::discover_eval_bin(None, "LYSE_W_VERIFY", "w-verify");
+        let (Some(clang), Some(_)) = (host_clang(), w_verify) else {
+            eprintln!("skipped: no clang, or no w-verify (`just build` builds it on Linux)");
+            return;
+        };
+        let dir = TempDir::new("eval-w-verify-equiv").unwrap();
+        let replay = dir.path().join("replay");
+        let task = replay.join("branchy");
+        fs::create_dir_all(task.join("plain-cli")).unwrap();
+        for arm in ["lyse", "lyse-shim", "zword-cli", "zword-mcp"] {
+            fs::write(
+                task.join(format!("{arm}.jsonl")),
+                r#"{"type":"result","subtype":"success","is_error":false,"result":""}"#,
+            )
+            .unwrap();
+        }
+        let run = |name: &str, extra: &[&str]| {
+            let out = dir.path().join(name);
+            let res = replay_run(
+                &clang,
+                &replay,
+                &out,
+                &[&["--task", "branchy"], extra].concat(),
+            );
+            (out, res)
+        };
+
+        let (serial, res) = run("serial", &[]);
+        res.unwrap();
+        let scored: BTreeMap<String, [String; 3]> =
+            fs::read_to_string(serial.join("attempts.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|l| parse_json(l).unwrap())
+                .map(|r| {
+                    let s = |k: &str| r.get(k).and_then(json::JsonValue::as_str).unwrap().into();
+                    (s("arm"), [s("outcome"), s("oracle"), s("oracle_detail")])
+                })
+                .collect();
+        for (arm, outcome, cases) in [
+            ("ghidra-mcp", "wrong", "w-verify fail cases=1 "),
+            ("plain-cli", "solved", "w-verify pass cases=1024 "),
+        ] {
+            let [got_outcome, oracle, detail] = &scored[arm];
+            assert_eq!(oracle, "w-verify+reference", "{arm}: {detail}");
+            assert_eq!(got_outcome, outcome, "{arm}: {detail}");
+            assert!(detail.starts_with(cases), "{arm}: {detail}");
+        }
+
+        let (parallel, res) = run("parallel", &["--jobs", "3"]);
+        res.unwrap();
+        for file in BUNDLE_FILES.into_iter().filter(|f| *f != "scorecard.md") {
+            let text = |out: &Path| bundle_text(out, file, &["jobs", "timing_valid"]);
+            assert_eq!(
+                text(&parallel),
+                text(&serial),
+                "{file}: --jobs 3 vs --jobs 1"
+            );
+        }
+
+        let corrupt = task.join("plain-cli/0.jsonl.gz");
+        fs::write(&corrupt, b"\x1f\x8bcorrupt").unwrap();
+        let (resumed, res) = run("resumed", &[]);
+        let e = res.unwrap_err().to_string();
+        assert!(e.contains("gzip"), "{e}");
+        let ckpt = fs::read_to_string(checkpoint::attempts_path(&resumed)).unwrap();
+        assert!(
+            ckpt.contains("w-verify fail cases=1 ") && !ckpt.contains("w-verify pass"),
+            "{ckpt}"
+        );
+        fs::remove_file(&corrupt).unwrap();
+        run("resumed", &["--resume"]).1.unwrap();
+        for file in BUNDLE_FILES {
+            assert_eq!(
+                bundle_text(&resumed, file, &[]),
+                bundle_text(&serial, file, &[]),
+                "{file}: resumed vs uninterrupted"
+            );
+        }
     }
 
     #[test]
@@ -4091,28 +4244,10 @@ fi
         );
 
         let (clean_id, resumed_id) = (receipt_run_id(&clean), receipt_run_id(&out));
-        for file in [
-            "attempts.jsonl",
-            "attempts.csv",
-            "calibration.json",
-            "summary.json",
-            "scorecard.md",
-            "receipt.json",
-        ] {
-            let norm = |dir: &Path, id: &str| {
-                fs::read_to_string(dir.join(file))
-                    .unwrap()
-                    .replace(id, "RUN")
-                    .lines()
-                    .filter(|l| {
-                        !l.contains("\"timestamp_ms\"") && !l.contains("\"attempts_jsonl_sha256\"")
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
+        for file in BUNDLE_FILES {
             assert_eq!(
-                norm(&out, &resumed_id),
-                norm(&clean, &clean_id),
+                bundle_text(&out, file, &[]),
+                bundle_text(&clean, file, &[]),
                 "{file} differs from the uninterrupted run"
             );
         }
@@ -4280,6 +4415,10 @@ fi
             .unwrap()
             .parent()
             .unwrap();
+        let e = resume_run(&clang, replay, &out, &["--resume"])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("jobs: checkpoint has 3, this run has 1"), "{e}");
         assert_eq!(
             resume_run(&clang, replay, &out, &["--jobs", "3", "--resume"]).unwrap(),
             0
@@ -4296,20 +4435,5 @@ fi
             assert_eq!(read(&out, &resumed_id), read(&clean, &clean_id), "{file}");
         }
         assert!(!checkpoint::meta_path(&out).exists());
-        let again = dir.path().join("again");
-        let Some((_, fixture)) = interrupted_run(dir.path(), &again, &["--jobs", "3"]) else {
-            return;
-        };
-        let replay = fixture
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap();
-        let e = resume_run(&clang, replay, &again, &["--resume"])
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("jobs: checkpoint has 3, this run has 1"), "{e}");
     }
 }

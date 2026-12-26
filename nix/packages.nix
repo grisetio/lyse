@@ -121,6 +121,7 @@ let
         "reads tests/eval, which is not in src";
       "eval::tests::hard_tier3_mirror_references_pass_their_oracle_and_mutants_fail" =
         "reads tests/eval, which is not in src";
+      "eval::tests::replay_check_accepts_only_the_exact_bundle" = "reads tests/eval, which is not in src";
     };
     extra.meta.mainProgram = "lyse-bench";
   };
