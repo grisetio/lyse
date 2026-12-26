@@ -14,7 +14,7 @@ then checks what an agent would see:
   d) wall ms of each command
 
 Usage: python3 -I scripts/surface-check.py [--keep]
-Needs `just eval-build` (target/eval, guest/target/eval) and a host C compiler ($CC or clang).
+Needs `just eval-build` (target/eval, guest/target/release) and a host C compiler ($CC or clang).
 Exit status: 0 all gates pass, 1 a gate failed, 2 setup error.
 """
 
@@ -34,7 +34,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 HOST = REPO / "target/eval/release"
-GUEST = REPO / "guest/target/eval/release"
+GUEST = REPO / "guest/target/release"
 BINS = {
     "lysed": HOST / "lysed",
     "lyse": HOST / "lyse",

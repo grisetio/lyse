@@ -87,9 +87,11 @@ perf *args:
 [script("bash")]
 leak *args:
     set -euo pipefail
-    {{ just }} _run build-bench "cargo build --release --locked -p lyse-bench -p lyse-cli"
-    {{ just }} _run build-w-native "cargo build --manifest-path guest/Cargo.toml --release --locked -p w-native"
-    {{ dev }} target/release/lyse-bench leak --corpus tests/corpus/manifest.toml --suite tests/leak --w-native guest/target/release/w-native {{ args }}
+    {{ just }} _run build-bench "cargo build --release --locked --target-dir target -p lyse-bench -p lyse-cli"
+    {{ just }} _run build-leak-workers "cargo build --manifest-path guest/Cargo.toml --release --locked --target-dir guest/target -p w-native -p w-kuna -p w-ghidra"
+    {{ dev }} target/release/lyse-bench leak --corpus tests/corpus/manifest.toml --suite tests/leak \
+        --w-native guest/target/release/w-native --w-kuna guest/target/release/w-kuna \
+        --w-ghidra guest/target/release/w-ghidra --lyse-cli target/release/lyse {{ args }}
 
 [doc("Attestation and tier forgery suite (INV-AUTH-1..3, INV-ATT-2..4)")]
 [script("bash")]
@@ -105,7 +107,7 @@ corpus *args:
     corpus_dir=$(nix build --no-link --print-out-paths {{ quote(flake) }}#corpus)
     echo "corpus: $corpus_dir"
     {{ just }} _run build-bench "cargo build --release --locked -p lyse-bench -p lyse-cli"
-    {{ just }} _run build-w-native "cargo build --manifest-path guest/Cargo.toml --release --locked -p w-native"
+    {{ just }} _run build-w-native "cargo build --manifest-path guest/Cargo.toml --release --locked --target-dir guest/target -p w-native"
     {{ dev }} target/release/lyse-bench corpus --manifest tests/corpus/manifest.toml --corpus-dir "$corpus_dir" --w-native guest/target/release/w-native {{ args }}
 
 [doc("License audit INV-LIC-1, -2, -3, -5, -7 (flags: --generate, --check-closure, --strict, --offline, --only)")]
@@ -123,12 +125,12 @@ bench *args:
     {{ just }} _run build-bench "cargo build --release --locked -p lyse-bench -p lyse-cli"
     {{ dev }} target/release/lyse-bench eval {{ args }}
 
-[doc("Eval stack with test-only features into target/eval and guest/target/eval, never target/release")]
+[doc("Eval stack: host binaries with test-only features into target/eval, never target/release; guest binaries into guest/target")]
 [script("bash")]
 eval-build:
     set -euo pipefail
     {{ just }} _run eval-build-host "cargo build --release --locked --target-dir target/eval -p lyse-daemon --features lyse-daemon/local-guest-test -p lyse-trust --features lyse-trust/local-verify-test -p lyse-cli -p lyse-shim -p lyse-bench"
-    {{ just }} _run eval-build-guest "cargo build --manifest-path guest/Cargo.toml --release --locked --target-dir guest/target/eval -p w-native -p w-kuna -p w-verify -p w-dex -p w-apple -p lyse-guest"
+    {{ just }} _run eval-build-guest "cargo build --manifest-path guest/Cargo.toml --release --locked --target-dir guest/target -p w-native -p w-kuna -p w-verify -p w-dex -p w-apple -p lyse-guest"
     shared=$([[ "{{ os() }}" == macos ]] && echo -dynamiclib || echo -shared)
     mkdir -p target/eval/fixtures
     for v in v1 v2; do
@@ -156,7 +158,8 @@ eval-replay *args:
     out=target/eval/replay
     rm -rf "$out"
     status=0
-    {{ dev }} target/eval/release/lyse-bench eval --driver replay --split dev --suite "$suite" --seeds 3 \
+    {{ dev }} target/eval/release/lyse-bench eval --driver replay --split dev --suite "$suite" --seeds 3 --jobs 4 \
+        --w-verify "$LYSE_REPO/guest/target/release/w-verify" --w-native "$LYSE_REPO/guest/target/release/w-native" \
         "${arms[@]}" ${tasks[@]+"${tasks[@]}"} --out "$out" {{ args }} || status=$?
     if [[ $status -gt 1 ]]; then echo "FAIL eval-replay: lyse-bench exited $status" >&2; exit "$status"; fi
     {{ dev }} python3 -I tests/eval/gen.py replay-check "$out"

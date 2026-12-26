@@ -3301,7 +3301,7 @@ fi
 
     #[test]
     fn verify_scorer_uses_eval_build_w_verify_discovery() {
-        let eval = repo_root().join("guest/target/eval/release/w-verify");
+        let eval = repo_root().join("guest/target/release/w-verify");
         if std::env::var_os("LYSE_W_VERIFY").is_some() || !crate::util::is_executable(&eval) {
             return;
         }

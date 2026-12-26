@@ -207,20 +207,10 @@ pub fn discover_eval_bin(explicit: Option<&Path>, env_var: &str, name: &str) -> 
         let p = PathBuf::from(p);
         return is_executable(&p).then_some(p);
     }
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let root = repo_root();
-    for sub in [
-        "target/eval/release",
-        "target/eval/debug",
-        "guest/target/eval/release",
-        "guest/target/eval/debug",
-        "target/release",
-        "target/debug",
-        "guest/target/release",
-        "guest/target/debug",
-    ] {
-        dirs.push(root.join(sub));
+    if let Some(p) = find_in_build_dirs(&repo_root(), name) {
+        return Some(p);
     }
+    let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -231,6 +221,36 @@ pub fn discover_eval_bin(explicit: Option<&Path>, env_var: &str, name: &str) -> 
     }
     dirs.into_iter()
         .map(|d| d.join(name))
+        .find(|p| is_executable(p))
+}
+
+const HOST_BUILD_DIRS: &[&str] = &[
+    "target/eval/release",
+    "target/eval/debug",
+    "target/release",
+    "target/debug",
+];
+
+const GUEST_BUILD_DIRS: &[&str] = &[
+    "guest/target/release",
+    "guest/target/eval/release",
+    "target/release",
+    "guest/target/debug",
+    "target/debug",
+];
+
+fn is_guest_bin(name: &str) -> bool {
+    name.starts_with("w-") || matches!(name, "lyse-guest" | "lyse-jail")
+}
+
+fn find_in_build_dirs(root: &Path, name: &str) -> Option<PathBuf> {
+    let dirs = if is_guest_bin(name) {
+        GUEST_BUILD_DIRS
+    } else {
+        HOST_BUILD_DIRS
+    };
+    dirs.iter()
+        .map(|sub| root.join(sub).join(name))
         .find(|p| is_executable(p))
 }
 
@@ -1344,6 +1364,69 @@ mod tests {
         assert!(!runs_on_host(&foreign));
         fs::set_permissions(&native, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(!is_host_executable(&native));
+    }
+
+    fn assert_build_dir_order(name: &str, ignored: &[&str], worst_to_best: &[&str]) {
+        let tmp = crate::util::TempDir::new("build-dirs").unwrap();
+        let install = |dir: &str| {
+            let bin = tmp.path().join(dir).join(name);
+            write_exe(&bin, b"#!/bin/sh\n");
+            bin
+        };
+        for dir in ignored {
+            install(dir);
+        }
+        assert_eq!(find_in_build_dirs(tmp.path(), name), None, "{name}");
+        for dir in worst_to_best {
+            let best = install(dir);
+            assert_eq!(find_in_build_dirs(tmp.path(), name), Some(best), "{name}");
+        }
+    }
+
+    #[test]
+    fn guest_bins_resolve_to_guest_release_before_host_release_and_any_debug_build() {
+        for name in [
+            "lyse-guest",
+            "lyse-jail",
+            "w-apple",
+            "w-dex",
+            "w-ghidra",
+            "w-kuna",
+            "w-native",
+            "w-verify",
+        ] {
+            assert_build_dir_order(
+                name,
+                &["target/eval/debug", "target/eval/release"],
+                &[
+                    "target/debug",
+                    "guest/target/debug",
+                    "target/release",
+                    "guest/target/eval/release",
+                    "guest/target/release",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn host_bins_resolve_to_eval_builds_first_and_never_to_guest_dirs() {
+        for name in ["lyse", "lyse-shim", "lyse-trust", "lyse-trustd", "lysed"] {
+            assert_build_dir_order(
+                name,
+                &[
+                    "guest/target/debug",
+                    "guest/target/release",
+                    "guest/target/eval/release",
+                ],
+                &[
+                    "target/debug",
+                    "target/release",
+                    "target/eval/debug",
+                    "target/eval/release",
+                ],
+            );
+        }
     }
 
     #[test]

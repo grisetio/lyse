@@ -99,8 +99,8 @@ jobs:
       - name: just test
         run: nix develop . --command just test
 
-      - name: just lint
-        run: nix develop . --command just lint
+      - name: just clippy
+        run: nix develop . --command just clippy
 
       - name: just check-deps
         run: nix develop . --command just check-deps

@@ -963,6 +963,26 @@ def closure_matches(closures: list[str], attr: str) -> bool:
     return any(attr == c or (c.endswith("-") and attr.startswith(c)) for c in closures)
 
 
+def realize_batch(repo: Path, installables: list[str], offline: list[str], res: Result) -> None:
+    """Build every installable in one Nix call whose log streams to stderr."""
+    cmd = ["nix", "build", "--keep-going", "--no-link", "--print-build-logs", *offline, *installables]
+    rc = subprocess.run(cmd, cwd=repo, stdout=subprocess.DEVNULL).returncode
+    if rc != 0:
+        res.fail(f"batched `nix build --keep-going` of {len(installables)} packages exited {rc} (build log on stderr)")
+
+
+def realized_closure(repo: Path, attr: str, installable: str, res: Result) -> list[str]:
+    """Runtime closure of one installable's outputs, resolved without building or substituting."""
+    cp = run(["nix", "path-info", "--offline", "--recursive", installable], cwd=repo)
+    if cp.returncode != 0:
+        res.fail(f"{attr}: closure is not realized: {cp.stderr.rpartition('error:')[2].strip()}")
+        return []
+    paths = cp.stdout.split()
+    if not paths:
+        res.fail(f"{attr}: `nix path-info` returned no output paths for {installable}")
+    return paths
+
+
 def check_closure(repo: Path, args, artifacts: list[dict], ignore: list[dict], res: Result) -> str:
     if not need_tool(res, "nix"):
         return "nix missing"
@@ -982,23 +1002,14 @@ def check_closure(repo: Path, args, artifacts: list[dict], ignore: list[dict], r
     for a in artifacts:
         for p in a.get("nix_pnames", []) or []:
             by_pname.setdefault(p, []).append(a["id"])
-    for attr in attrs:
-        bcmd = ["nix", "build", "--no-link", "--print-out-paths", f"{flake}#packages.{system}.{attr}"]
-        if args.offline:
-            bcmd.append("--offline")
-        bp = run(bcmd, cwd=repo)
-        if bp.returncode != 0:
-            res.fail(f"{attr}: `{fmt_cmd(bcmd)}` failed")
-            res.details.append(bp.stderr[-8000:])
-            continue
-        outs = bp.stdout.split()
-        cp = run(["nix", "path-info", "-r", *outs], cwd=repo)
-        if cp.returncode != 0:
-            res.fail(f"{attr}: nix path-info failed")
-            res.details.append(cp.stderr)
+    installables = {attr: f"{flake}#packages.{system}.{attr}" for attr in attrs}
+    realize_batch(repo, list(installables.values()), ["--offline"] if args.offline else [], res)
+    for attr, installable in installables.items():
+        closure = realized_closure(repo, attr, installable, res)
+        if not closure:
             continue
         seen_ids: set[str] = set()
-        for path in cp.stdout.split():
+        for path in closure:
             name = store_name(path)
             if "libkrunfw" in name:
                 res.fail(f"{attr}: closure contains {name} (INV-LIC-4: libkrunfw must be absent)")
