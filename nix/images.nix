@@ -4,6 +4,7 @@
   self,
   system,
   hostSystem,
+  sleighSpecs,
 }:
 
 let
@@ -60,20 +61,6 @@ let
       '';
   glibc = pkgs.stdenv.cc.libc;
 
-  sleighProcessors = [
-    "x86"
-    "AARCH64"
-    "ARM"
-  ];
-  ghidra-sleigh-specs = pkgs.runCommand "ghidra-sleigh-specs-${pkgs.ghidra.version}" { } ''
-    for proc in ${lib.escapeShellArgs sleighProcessors}; do
-      mkdir -p "$out/Ghidra/Processors/$proc/data"
-      cp -R ${pkgs.ghidra.src}/Ghidra/Processors/"$proc"/data/languages \
-        "$out/Ghidra/Processors/$proc/data/"
-    done
-    cp ${pkgs.ghidra.src}/LICENSE "$out/LICENSE"
-  '';
-
   clang = pkgs.llvmPackages.clang-unwrapped;
   lld = pkgs.lld;
 
@@ -94,7 +81,7 @@ let
       clang
       lld
     ];
-    env.LYSE_SLEIGH_DIR = "${ghidra-sleigh-specs}/Ghidra/Processors";
+    env.LYSE_SLEIGH_DIR = "${sleighSpecs}/Ghidra/Processors";
 
     postInstall = ''
       install -Dm644 -t "$out/share/lyse/ghidra-scripts" \
@@ -364,13 +351,13 @@ let
     storePaths = [
       clang
       lld
-      ghidra-sleigh-specs
+      sleighSpecs
     ];
     setup = ''
       ln -s ${clang}/bin/clang "$root/bin/clang"
       ln -s ${lld}/bin/ld.lld "$root/bin/ld.lld"
       mkdir -p "$root/usr/share/lyse/sleigh"
-      ln -s ${ghidra-sleigh-specs}/Ghidra "$root/usr/share/lyse/sleigh/Ghidra"
+      ln -s ${sleighSpecs}/Ghidra "$root/usr/share/lyse/sleigh/Ghidra"
     '';
     initArgs = [
       "--zone"
@@ -382,7 +369,7 @@ let
     ];
     notes = [
       "clang ${clang.version} (unwrapped) and ld.lld are linked from /bin into /nix/store."
-      "SLEIGH specs (${lib.concatStringsSep ", " sleighProcessors}) from Ghidra ${pkgs.ghidra.version} are at /usr/share/lyse/sleigh/Ghidra/Processors."
+      "SLEIGH specs (${lib.concatStringsSep ", " sleighSpecs.passthru.processors}) from Ghidra ${pkgs.ghidra.version} are at /usr/share/lyse/sleigh/Ghidra/Processors."
     ];
   };
 in

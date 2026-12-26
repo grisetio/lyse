@@ -11,7 +11,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Error as SqlError, ErrorCode as SqlErrorCode};
 
 use crate::attest::TrustVerifier;
-use crate::cmds::audit::{AuditKind, AuditOpts, mov_imm_sites};
+use crate::cmds::audit::{AuditKind, AuditOpts, mov_imm_sites, run_paths};
 use crate::cmds::semantics::{
     AlgoTag, WorkspaceSemantics, algo_for_imm, is_aarch64_format, scan_workspace, workspace_format,
 };
@@ -104,7 +104,7 @@ pub fn execute(
         }
         let env = LyseEnv::from_process(ws_flag.clone());
         return match kind {
-            AuditKind::Paths => crate::cmds::audit::run(&env, kind, &positional[1..], &audit),
+            AuditKind::Paths => run_paths(&env, &positional[1..], &audit),
             AuditKind::Consts => run_enriched_consts(&env, &positional[1..], &audit),
             AuditKind::Suspicious => run_enriched_suspicious(&env, &positional[1..], &audit),
         };
@@ -1516,7 +1516,60 @@ fn run_enriched_suspicious(
 
 #[cfg(test)]
 mod tests {
-    use super::{fn_name_needle, parse_imm_needle};
+    use super::{
+        danger_of_token, find_all_bytes, fn_name_needle, parse_const_needles, parse_imm_needle,
+    };
+
+    #[test]
+    fn const_needles_parse_immediates_hex_and_text() {
+        let (n, imm) = parse_const_needles("0xedb88320").unwrap();
+        assert_eq!(imm, Some(0xedb8_8320));
+        assert_eq!(n[0].bytes, vec![0x20, 0x83, 0xb8, 0xed]);
+        assert_eq!(n[1].bytes, vec![0xed, 0xb8, 0x83, 0x20]);
+        assert_eq!(n[0].desc, "u32le 2083b8ed");
+
+        let (n, _) = parse_const_needles("0x736f6d6570736575").unwrap();
+        assert_eq!(n[0].bytes, 0x736f_6d65_7073_6575u64.to_le_bytes().to_vec());
+
+        let (n, imm) = parse_const_needles("637c777b").unwrap();
+        assert_eq!(imm, None);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].bytes, vec![0x63, 0x7c, 0x77, 0x7b]);
+
+        let (n, _) = parse_const_needles("str:abcd").unwrap();
+        assert_eq!(n[0].bytes, b"abcd");
+        assert_eq!(n[1].bytes, b"a\0b\0c\0d\0");
+        assert_eq!(n[0].desc, "text utf8 4B");
+
+        assert!(parse_const_needles("ab").is_err());
+        assert!(parse_const_needles("hex:abc").is_err());
+    }
+
+    #[test]
+    fn find_all_bytes_reports_every_overlapping_match() {
+        assert_eq!(find_all_bytes(b"aaaa", b"aa", 10), vec![0, 1, 2]);
+        assert_eq!(find_all_bytes(b"xxabxab", b"ab", 10), vec![2, 5]);
+        assert_eq!(find_all_bytes(b"xxabxab", b"ab", 1), vec![2]);
+        assert!(find_all_bytes(b"a", b"ab", 10).is_empty());
+    }
+
+    #[test]
+    fn danger_token_names_normalize() {
+        assert_eq!(danger_of_token("system").map(|d| d.0), Some("exec"));
+        assert_eq!(
+            danger_of_token("__strcpy_chk").map(|d| d.2),
+            Some("strcpy".into())
+        );
+        assert_eq!(
+            danger_of_token("__isoc99_sscanf").map(|d| d.0),
+            Some("unsafe-copy")
+        );
+        assert_eq!(
+            danger_of_token("LoadLibraryA").map(|d| d.0),
+            Some("dynload")
+        );
+        assert!(danger_of_token("printf").is_none());
+    }
 
     #[test]
     fn fn_name_needle_strips_wildcards_and_needs_fn_and_name() {

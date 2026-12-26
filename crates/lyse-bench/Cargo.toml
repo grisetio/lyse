@@ -18,4 +18,3 @@ lyse-trust = { path = "../lyse-trust" }
 rusqlite = { version = "0.43", default-features = false }
 ed25519-dalek = { version = "3.0.0", default-features = false }
 lexopt = "0.3"
-libc = "0.2"

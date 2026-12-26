@@ -41,7 +41,7 @@ echo "==> Compiling and ad-hoc signing spike binary..."
   "${SCRIPT_DIR}/spike.c" \
   -o "${SPIKE_BIN}"
 
-/usr/bin/codesign -s - --entitlements "${SCRIPT_DIR}/entitlements.plist" --force "${SPIKE_BIN}"
+/usr/bin/codesign -s - --entitlements "${REPO_ROOT}/nix/entitlements.plist" --force "${SPIKE_BIN}"
 
 echo "==> Verifying INV-LIC-4 (zero libkrunfw linkage)..."
 if otool -L "${LIBKRUN_OUT}/lib/libkrun.1.19.8.dylib" "${SPIKE_BIN}" | grep -i krunfw; then

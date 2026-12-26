@@ -674,3 +674,30 @@ def inspect_ipa(path: Path) -> dict[str, Any]:
         "cryptid": macho_info["cryptid"] if macho_info else -1,
         "size": len(raw),
     }
+
+
+def extract_json_object(text: str) -> dict[str, Any] | None:
+    s = text.strip()
+    if s.startswith("{"):
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+    for m in re.finditer(r"```(?:json)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE):
+        try:
+            obj = json.loads(m.group(1).strip())
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            continue
+    a, b = text.find("{"), text.rfind("}")
+    if 0 <= a < b:
+        try:
+            obj = json.loads(text[a : b + 1])
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+    return None

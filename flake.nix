@@ -93,6 +93,7 @@
           inherit lib self;
           system = guestSystem;
           hostSystem = system;
+          sleighSpecs = sleighSpecsFor guestSystem pkgsFor.${guestSystem};
         };
 
       corpusFor =
@@ -134,9 +135,14 @@
         system: pkgs:
         let
           ghidra = pkgsFor.${guestSystemFor system}.ghidra;
+          processors = [
+            "x86"
+            "AARCH64"
+            "ARM"
+          ];
         in
-        pkgs.runCommand "ghidra-sleigh-specs-${ghidra.version}" { } ''
-          for proc in x86 AARCH64 ARM; do
+        pkgs.runCommand "ghidra-sleigh-specs-${ghidra.version}" { passthru = { inherit processors; }; } ''
+          for proc in ${lib.escapeShellArgs processors}; do
             mkdir -p "$out/Ghidra/Processors/$proc/data"
             cp -R ${ghidra.src}/Ghidra/Processors/"$proc"/data/languages \
               "$out/Ghidra/Processors/$proc/data/"

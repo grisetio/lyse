@@ -1,17 +1,14 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs::File;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Write};
 
 use lyse_proto::exit_code::ExitCode;
-use lyse_proto::hash::hex_encode;
 
-use crate::cmds::{parse_hex_va, semantics, view::read_exact_at};
-use crate::db::{FactsSchema, FnSort, WorkspaceSnapshot};
+use crate::cmds::{parse_hex_va, semantics};
+use crate::db::{FactsSchema, WorkspaceSnapshot};
 use crate::env::LyseEnv;
 use crate::error::CliError;
-use crate::graph::{SegInfo, is_printable_name};
 use crate::output::Budget;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,71 +38,29 @@ pub struct AuditOpts {
 
 const DEFAULT_MAX_DEPTH: usize = 8;
 const DEFAULT_PATHS: usize = 20;
-const DEFAULT_SUSPICIOUS: usize = 20;
-const DEFAULT_CONST_HITS: usize = 40;
 const MAX_VISITED: usize = 20_000;
-const MAX_CONST_HITS: usize = 512;
-const MAX_SCAN_SEG_BYTES: u64 = 256 * 1024 * 1024;
-const OBJECT_WINDOW: u64 = 4096;
 
-pub fn run(
-    env: &LyseEnv,
-    kind: AuditKind,
-    args: &[String],
-    opts: &AuditOpts,
-) -> Result<ExitCode, CliError> {
+pub fn run_paths(env: &LyseEnv, args: &[String], opts: &AuditOpts) -> Result<ExitCode, CliError> {
     let snap = WorkspaceSnapshot::open(env)?;
-    let report = match kind {
-        AuditKind::Paths => {
-            let target = match (opts.to.as_deref(), args) {
-                (Some(t), []) => t.to_string(),
-                (None, [t]) => t.clone(),
-                _ => {
-                    return Err(CliError::usage(
-                        "E_INVALID_REQUEST: usage: lyse query paths --to <import|sym@...|0xVA> [--max-depth 1..16]",
-                    ));
-                }
-            };
-            if opts.limit.is_some() {
-                reject("--limit", "paths")?;
-            }
-            paths(&snap, &target, opts.max_depth.unwrap_or(DEFAULT_MAX_DEPTH))?
-        }
-        AuditKind::Consts => {
-            let [pattern] = args else {
-                return Err(CliError::usage(
-                    "E_INVALID_REQUEST: usage: lyse query consts <hex bytes|0xIMM|str:text> [--limit N]",
-                ));
-            };
-            if opts.to.is_some() || opts.max_depth.is_some() {
-                reject("--to/--max-depth", "consts")?;
-            }
-            consts(
-                env,
-                &snap,
-                pattern,
-                opts.limit.unwrap_or(DEFAULT_CONST_HITS),
-            )?
-        }
-        AuditKind::Suspicious => {
-            if !args.is_empty() || opts.to.is_some() || opts.max_depth.is_some() {
-                return Err(CliError::usage(
-                    "E_INVALID_REQUEST: usage: lyse query suspicious [--limit 1..100]",
-                ));
-            }
-            suspicious(&snap, opts.limit.unwrap_or(DEFAULT_SUSPICIOUS))?
+    let target = match (opts.to.as_deref(), args) {
+        (Some(t), []) => t,
+        (None, [t]) => t.as_str(),
+        _ => {
+            return Err(CliError::usage(
+                "E_INVALID_REQUEST: usage: lyse query paths --to <import|sym@...|0xVA> [--max-depth 1..16]",
+            ));
         }
     };
+    if opts.limit.is_some() {
+        return Err(CliError::usage(
+            "E_INVALID_REQUEST: --limit does not apply to `query paths`",
+        ));
+    }
+    let report = paths(&snap, target, opts.max_depth.unwrap_or(DEFAULT_MAX_DEPTH))?;
     let mut out = io::stdout().lock();
     report.write(&mut out)?;
     writeln!(out, "{}", snap.manifest.format_footer()).map_err(io_err)?;
     Ok(report.exit)
-}
-
-fn reject(flag: &str, sub: &str) -> Result<(), CliError> {
-    Err(CliError::usage(format!(
-        "E_INVALID_REQUEST: {flag} does not apply to `query {sub}`"
-    )))
 }
 
 struct Report {
@@ -330,112 +285,6 @@ fn paths(snap: &WorkspaceSnapshot, target: &str, max_depth: usize) -> Result<Rep
     })
 }
 
-struct Needle {
-    bytes: Vec<u8>,
-    desc: String,
-}
-
-fn parse_needles(arg: &str) -> Result<(Vec<Needle>, Option<u64>), CliError> {
-    let bad = |m: &str| CliError::usage(format!("E_INVALID_REQUEST: query consts: {m}"));
-    let is_hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
-    let hex_bytes = |s: &str| -> Vec<u8> {
-        s.as_bytes()
-            .chunks(2)
-            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap_or("00"), 16).unwrap_or(0))
-            .collect()
-    };
-    if arg.starts_with("0x") || arg.starts_with("0X") {
-        let v = parse_hex_va(arg)?;
-        let mut out = Vec::new();
-        if let Ok(w) = u32::try_from(v) {
-            out.push(Needle {
-                bytes: w.to_le_bytes().to_vec(),
-                desc: format!("u32le {}", hex_encode(&w.to_le_bytes())),
-            });
-            if w.swap_bytes() != w {
-                out.push(Needle {
-                    bytes: w.to_be_bytes().to_vec(),
-                    desc: format!("u32be {}", hex_encode(&w.to_be_bytes())),
-                });
-            }
-        } else {
-            out.push(Needle {
-                bytes: v.to_le_bytes().to_vec(),
-                desc: format!("u64le {}", hex_encode(&v.to_le_bytes())),
-            });
-            out.push(Needle {
-                bytes: v.to_be_bytes().to_vec(),
-                desc: format!("u64be {}", hex_encode(&v.to_be_bytes())),
-            });
-        }
-        return Ok((out, Some(v)));
-    }
-    let explicit_hex = arg.strip_prefix("hex:");
-    if let Some(h) = explicit_hex
-        .or_else(|| (is_hex(arg) && arg.len().is_multiple_of(2) && arg.len() >= 4).then_some(arg))
-    {
-        let h: String = h.chars().filter(|c| !c.is_whitespace()).collect();
-        if !is_hex(&h) || !h.len().is_multiple_of(2) || h.len() < 4 || h.len() > 128 {
-            return Err(bad("hex patterns need 2..=64 bytes of even-length hex"));
-        }
-        let bytes = hex_bytes(&h);
-        return Ok((
-            vec![Needle {
-                desc: format!("bytes {}", hex_encode(&bytes)),
-                bytes,
-            }],
-            None,
-        ));
-    }
-    let text = arg.strip_prefix("str:").unwrap_or(arg);
-    if text.len() < 3 || text.len() > 256 {
-        return Err(bad("text patterns need 3..=256 bytes"));
-    }
-    let utf8 = text.as_bytes().to_vec();
-    let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    Ok((
-        vec![
-            Needle {
-                desc: format!("text utf8 {}B", utf8.len()),
-                bytes: utf8,
-            },
-            Needle {
-                desc: format!("text utf16le {}B", utf16.len()),
-                bytes: utf16,
-            },
-        ],
-        None,
-    ))
-}
-
-fn find_all(hay: &[u8], needle: &[u8], cap: usize) -> Vec<usize> {
-    let mut out = Vec::new();
-    if needle.is_empty() || hay.len() < needle.len() {
-        return out;
-    }
-    let first = needle[0];
-    let last = hay.len() - needle.len();
-    let mut i = 0usize;
-    while i <= last {
-        match hay[i..=last].iter().position(|&b| b == first) {
-            None => break,
-            Some(p) => {
-                let at = i + p;
-                if &hay[at..at + needle.len()] == needle {
-                    out.push(at);
-                    if out.len() >= cap {
-                        break;
-                    }
-                }
-                i = at + 1;
-            }
-        }
-    }
-    out
-}
-
-const MOV_IMM_NEEDLE: usize = usize::MAX;
-
 pub(crate) fn mov_imm_sites(code: &[u8], va: u64, v: u64, cap: usize) -> Vec<u64> {
     let skip = va.wrapping_neg() & 3;
     let Some(words) = code.get(skip as usize..) else {
@@ -456,415 +305,6 @@ pub(crate) fn mov_imm_sites(code: &[u8], va: u64, v: u64, cap: usize) -> Vec<u64
         .collect()
 }
 
-enum HitSite {
-    Code {
-        fn_va: Option<u64>,
-    },
-    Data {
-        obj: Option<u64>,
-        fns: Vec<u64>,
-        str_handle: Option<String>,
-    },
-}
-
-fn consts(
-    env: &LyseEnv,
-    snap: &WorkspaceSnapshot,
-    arg: &str,
-    limit: usize,
-) -> Result<Report, CliError> {
-    let (needles, imm) = parse_needles(arg)?;
-    let schema = FactsSchema::load(&snap.facts);
-    let segs: Vec<SegInfo> = snap
-        .segments(&schema)?
-        .into_iter()
-        .filter(|s| s.file_size > 0 && s.file_size <= MAX_SCAN_SEG_BYTES)
-        .collect();
-    let sample_path = env.sample_path(&snap.slice_sha256);
-    let sample = File::open(&sample_path).map_err(|_| {
-        CliError::integrity(format!(
-            "E_INTEGRITY_FAILURE: missing sample file {}",
-            sample_path.display()
-        ))
-    })?;
-
-    let mov_target =
-        imm.filter(|_| semantics::is_aarch64_format(semantics::workspace_format(snap).as_deref()));
-    let mut hits: Vec<(u64, usize, usize)> = Vec::new();
-    let mut truncated = false;
-    for (si, seg) in segs.iter().enumerate() {
-        let mut buf = vec![0u8; seg.file_size as usize];
-        if read_exact_at(&sample, &mut buf, seg.file_off).is_err() {
-            continue;
-        }
-        if let Some(v) = mov_target
-            && seg.is_code()
-        {
-            let left = MAX_CONST_HITS.saturating_sub(hits.len());
-            if left == 0 {
-                truncated = true;
-            } else {
-                let found = mov_imm_sites(&buf, seg.va, v, left);
-                truncated |= found.len() >= left;
-                hits.extend(found.into_iter().map(|va| (va, MOV_IMM_NEEDLE, si)));
-            }
-        }
-        for (ni, n) in needles.iter().enumerate() {
-            let left = MAX_CONST_HITS.saturating_sub(hits.len());
-            if left == 0 {
-                truncated = true;
-                break;
-            }
-            for off in find_all(&buf, &n.bytes, left) {
-                hits.push((seg.va + off as u64, ni, si));
-            }
-        }
-    }
-    hits.sort_unstable();
-    hits.dedup_by_key(|h| h.0);
-    if hits.len() >= MAX_CONST_HITS {
-        truncated = true;
-    }
-
-    let mut per_fn: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
-    let mut lines: Vec<Vec<String>> = Vec::new();
-    let (mut n_code, mut n_data) = (0usize, 0usize);
-    for &(va, ni, si) in &hits {
-        let seg = &segs[si];
-        let in_fn = snap.fn_containing(va)?;
-        let site = match (seg.is_code(), in_fn) {
-            (true, Some((fn_va, _))) => HitSite::Code { fn_va: Some(fn_va) },
-            (true, None) if ni == MOV_IMM_NEEDLE => HitSite::Code { fn_va: None },
-            _ => {
-                let obj = snap.object_start(va, OBJECT_WINDOW)?;
-                let fns = match obj {
-                    Some(o) => snap.fns_referencing(o, 16)?,
-                    None => Vec::new(),
-                };
-                HitSite::Data {
-                    obj,
-                    fns,
-                    str_handle: snap.str_containing(va),
-                }
-            }
-        };
-        let label = needles
-            .get(ni)
-            .map_or("mov-imm", |n| n.desc.split(' ').next().unwrap_or(""));
-        let line = match &site {
-            HitSite::Code { fn_va: Some(fn_va) } => {
-                n_code += 1;
-                per_fn.entry(*fn_va).or_default().0 += 1;
-                format!(
-                    "0x{va:x} {label} code fn={} (+0x{:x})",
-                    va_name(snap, *fn_va),
-                    va - fn_va
-                )
-            }
-            HitSite::Code { fn_va: None } => {
-                n_code += 1;
-                format!("0x{va:x} {label} code")
-            }
-            HitSite::Data {
-                obj,
-                fns,
-                str_handle,
-            } => {
-                n_data += 1;
-                for f in fns {
-                    per_fn.entry(*f).or_default().1 += 1;
-                }
-                let mut l = format!("0x{va:x} {label} {}", seg.kind);
-                if let Some(o) = obj {
-                    l.push_str(&format!(" obj=0x{o:x}+0x{:x}", va - o));
-                }
-                if !fns.is_empty() {
-                    let f: Vec<String> = fns.iter().map(|v| format!("0x{v:x}")).collect();
-                    l.push_str(&format!(" fns={}", f.join(",")));
-                }
-                if let Some(h) = str_handle {
-                    l.push_str(&format!(" str={h}"));
-                }
-                l
-            }
-        };
-        if lines.len() < limit {
-            lines.push(vec![line]);
-        }
-    }
-    let mut addr_fns: Vec<u64> = Vec::new();
-    if let Some(v) = imm {
-        addr_fns = snap.fns_referencing(v, 16)?;
-        for f in &addr_fns {
-            per_fn.entry(*f).or_default().1 += 1;
-        }
-    }
-
-    let mut descs: Vec<&str> = needles.iter().map(|n| n.desc.as_str()).collect();
-    if mov_target.is_some() {
-        descs.push("mov-imm aarch64");
-    }
-    let mut head = vec![format!(
-        "# consts {}: hits={} (code={n_code} data={n_data}{}) fns={}",
-        descs.join(" | "),
-        hits.len(),
-        if truncated { ", capped" } else { "" },
-        per_fn.len()
-    )];
-    if !addr_fns.is_empty() {
-        let f: Vec<String> = addr_fns.iter().map(|v| va_name(snap, *v)).collect();
-        head.push(format!("# referenced as an address by: {}", f.join(" ")));
-    }
-    let mut ranked: Vec<(&u64, &(usize, usize))> = per_fn.iter().collect();
-    ranked.sort_by_key(|(va, (c, d))| (std::cmp::Reverse(c + d), **va));
-    if !ranked.is_empty() {
-        let items: Vec<String> = ranked
-            .iter()
-            .take(16)
-            .map(|(va, (c, d))| format!("{}(code={c},data={d})", va_name(snap, **va)))
-            .collect();
-        head.push(format!("# fns: {}", items.join(" ")));
-    }
-    let mut tail = Vec::new();
-    if hits.len() > lines.len() {
-        tail.push(format!(
-            "# {} more hit(s) not listed (--limit up to 100)",
-            hits.len() - lines.len()
-        ));
-    }
-    if !ranked.is_empty() {
-        let vas: Vec<String> = ranked
-            .iter()
-            .take(4)
-            .map(|(va, _)| format!("0x{va:x}"))
-            .collect();
-        tail.push(format!("next: lyse view {} --c --rodata", vas.join(" ")));
-    }
-    let exit = if hits.is_empty() && addr_fns.is_empty() {
-        ExitCode::NotFound
-    } else {
-        ExitCode::Success
-    };
-    Ok(Report {
-        head,
-        groups: lines,
-        tail,
-        exit,
-    })
-}
-
-const DANGER: &[(&str, u32, &[&str])] = &[
-    (
-        "exec",
-        8,
-        &[
-            "system",
-            "popen",
-            "execve",
-            "execv",
-            "execvp",
-            "execvpe",
-            "execl",
-            "execlp",
-            "execle",
-            "posix_spawn",
-            "posix_spawnp",
-            "fork",
-            "vfork",
-            "winexec",
-            "shellexecutea",
-            "shellexecutew",
-            "createprocessa",
-            "createprocessw",
-        ],
-    ),
-    (
-        "memprot",
-        5,
-        &[
-            "mprotect",
-            "mmap",
-            "ptrace",
-            "virtualalloc",
-            "virtualprotect",
-            "writeprocessmemory",
-            "createremotethread",
-        ],
-    ),
-    (
-        "dynload",
-        5,
-        &[
-            "dlopen",
-            "dlsym",
-            "loadlibrarya",
-            "loadlibraryw",
-            "loadlibraryexa",
-            "loadlibraryexw",
-            "getprocaddress",
-        ],
-    ),
-    (
-        "net",
-        4,
-        &[
-            "socket",
-            "connect",
-            "bind",
-            "listen",
-            "accept",
-            "send",
-            "recv",
-            "sendto",
-            "recvfrom",
-            "getaddrinfo",
-            "gethostbyname",
-            "wsastartup",
-            "internetopena",
-            "internetopenw",
-            "urldownloadtofilea",
-            "urldownloadtofilew",
-        ],
-    ),
-    (
-        "unsafe-copy",
-        3,
-        &[
-            "strcpy", "strcat", "sprintf", "vsprintf", "gets", "scanf", "sscanf", "fscanf",
-            "alloca", "lstrcpya", "lstrcpyw",
-        ],
-    ),
-    (
-        "cmp",
-        2,
-        &["strcmp", "strncmp", "memcmp", "strcasecmp", "strncasecmp"],
-    ),
-];
-
-fn danger_of(token: &str) -> Option<(&'static str, u32, String)> {
-    let mut n = token.trim_start_matches('_').to_ascii_lowercase();
-    if let Some(rest) = n.strip_prefix("isoc99_") {
-        n = rest.to_string();
-    }
-    if let Some(rest) = n.strip_suffix("_chk") {
-        n = rest.to_string();
-    }
-    DANGER
-        .iter()
-        .find(|(_, _, names)| names.contains(&n.as_str()))
-        .map(|(class, w, _)| (*class, *w, n))
-}
-
-const FLAG_WEIGHTS: [(u32, u32); 6] = [
-    (lyse_proto::FN_FLAG_CRYPTO_ISA, 8),
-    (lyse_proto::FN_FLAG_CRYPTO_CONST, 8),
-    (lyse_proto::FN_FLAG_BITMIX, 4),
-    (lyse_proto::FN_FLAG_SWITCH, 3),
-    (lyse_proto::FN_FLAG_RODATA_REF, 2),
-    (lyse_proto::FN_FLAG_LOOP, 1),
-];
-
-fn suspicious(snap: &WorkspaceSnapshot, limit: usize) -> Result<Report, CliError> {
-    let schema = FactsSchema::load(&snap.facts);
-    let rows = snap.load_functions_for_view(true, FnSort::Va)?;
-    let app: HashSet<u64> = rows.iter().map(|r| r.va).collect();
-
-    let mut danger: HashMap<u64, BTreeMap<String, u32>> = HashMap::new();
-    if schema.has_call_graph() {
-        for imp in snap.imports(&schema)? {
-            let Some((_, weight, name)) = imp.token.as_deref().and_then(danger_of) else {
-                continue;
-            };
-            let mut seen: HashSet<u64> = HashSet::new();
-            let mut work: Vec<(u64, u8)> = [Some(imp.slot_va), imp.stub_va]
-                .into_iter()
-                .flatten()
-                .map(|v| (v, 0))
-                .collect();
-            while let Some((callee, hop)) = work.pop() {
-                for c in snap.callers_of(callee)? {
-                    if !seen.insert(c) {
-                        continue;
-                    }
-                    if app.contains(&c) {
-                        danger.entry(c).or_default().insert(name.clone(), weight);
-                    } else if hop == 0 {
-                        work.push((c, 1));
-                    }
-                }
-            }
-        }
-    }
-
-    let mut scored: Vec<(u32, &crate::db::FnViewRow)> = rows
-        .iter()
-        .map(|r| {
-            let flags: u32 = FLAG_WEIGHTS
-                .iter()
-                .filter(|(bit, _)| r.flags & bit != 0)
-                .map(|(_, w)| w)
-                .sum();
-            let blocks = r.blocks.unwrap_or(r.size / 16);
-            let complexity = (blocks / 8).min(8) as u32
-                + (r.out_deg / 4).min(4) as u32
-                + (r.strs / 4).min(3) as u32;
-            let d: u32 = danger
-                .get(&r.va)
-                .map_or(0, |m| m.values().sum::<u32>().min(20));
-            (flags + complexity + d, r)
-        })
-        .collect();
-    scored.sort_by_key(|(s, r)| (std::cmp::Reverse(*s), std::cmp::Reverse(r.size), r.va));
-
-    let head = vec![format!(
-        "# suspicious: top {} of {} app functions (score = fn.flags + blocks/calls/strs + dangerous imports)",
-        limit.min(scored.len()),
-        scored.len()
-    )];
-    let mut groups = Vec::new();
-    for (score, r) in scored.iter().take(limit) {
-        let mut line = format!(
-            "0x{:x} score={score} sz={} blk={} in={} out={} strs={}",
-            r.va,
-            r.size,
-            r.blocks.map_or_else(|| "-".to_string(), |b| b.to_string()),
-            r.in_deg,
-            r.out_deg,
-            r.strs
-        );
-        let tags = lyse_proto::format_fn_flags(r.flags);
-        if r.flags != 0 && tags != "-" {
-            line.push_str(&format!(" tags={tags}"));
-        }
-        if let Some(m) = danger.get(&r.va) {
-            let calls: Vec<&str> = m.keys().map(String::as_str).collect();
-            line.push_str(&format!(" calls={}", calls.join(",")));
-        }
-        if let Some(n) = r.name.as_deref().filter(|n| is_printable_name(n)) {
-            line.push_str(&format!(" name={n}"));
-        }
-        groups.push(vec![line]);
-    }
-    let mut tail = Vec::new();
-    let top: Vec<String> = scored
-        .iter()
-        .take(3)
-        .map(|(_, r)| format!("0x{:x}", r.va))
-        .collect();
-    if !top.is_empty() {
-        tail.push(format!(
-            "next: lyse view {} --c --rodata | lyse query paths --to <import>",
-            top.join(" ")
-        ));
-    }
-    Ok(Report {
-        head,
-        groups,
-        tail,
-        exit: ExitCode::Success,
-    })
-}
-
 fn io_err(e: io::Error) -> CliError {
     CliError::internal(format!("E_INTERNAL: stdout write failed: {}", e.kind()))
 }
@@ -872,31 +312,6 @@ fn io_err(e: io::Error) -> CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn needles_parse_immediates_hex_and_text() {
-        let (n, imm) = parse_needles("0xedb88320").unwrap();
-        assert_eq!(imm, Some(0xedb8_8320));
-        assert_eq!(n[0].bytes, vec![0x20, 0x83, 0xb8, 0xed]);
-        assert_eq!(n[1].bytes, vec![0xed, 0xb8, 0x83, 0x20]);
-        assert_eq!(n[0].desc, "u32le 2083b8ed");
-
-        let (n, _) = parse_needles("0x736f6d6570736575").unwrap();
-        assert_eq!(n[0].bytes, 0x736f_6d65_7073_6575u64.to_le_bytes().to_vec());
-
-        let (n, imm) = parse_needles("637c777b").unwrap();
-        assert_eq!(imm, None);
-        assert_eq!(n.len(), 1);
-        assert_eq!(n[0].bytes, vec![0x63, 0x7c, 0x77, 0x7b]);
-
-        let (n, _) = parse_needles("str:abcd").unwrap();
-        assert_eq!(n[0].bytes, b"abcd");
-        assert_eq!(n[1].bytes, b"a\0b\0c\0d\0");
-        assert_eq!(n[0].desc, "text utf8 4B");
-
-        assert!(parse_needles("ab").is_err());
-        assert!(parse_needles("hex:abc").is_err());
-    }
 
     #[test]
     fn mov_imm_sites_match_final_aarch64_values_only() {
@@ -924,28 +339,5 @@ mod tests {
         let mut padded = vec![0u8; 2];
         padded.extend_from_slice(&code);
         assert_eq!(mov_imm_sites(&padded, 0x1ffe, 0x85eb_ca87, 8), vec![0x2010]);
-    }
-
-    #[test]
-    fn find_all_reports_every_overlapping_match() {
-        assert_eq!(find_all(b"aaaa", b"aa", 10), vec![0, 1, 2]);
-        assert_eq!(find_all(b"xxabxab", b"ab", 10), vec![2, 5]);
-        assert_eq!(find_all(b"xxabxab", b"ab", 1), vec![2]);
-        assert!(find_all(b"a", b"ab", 10).is_empty());
-    }
-
-    #[test]
-    fn danger_names_normalize() {
-        assert_eq!(danger_of("system").map(|d| d.0), Some("exec"));
-        assert_eq!(
-            danger_of("__strcpy_chk").map(|d| d.2),
-            Some("strcpy".into())
-        );
-        assert_eq!(
-            danger_of("__isoc99_sscanf").map(|d| d.0),
-            Some("unsafe-copy")
-        );
-        assert_eq!(danger_of("LoadLibraryA").map(|d| d.0), Some("dynload"));
-        assert!(danger_of("printf").is_none());
     }
 }
