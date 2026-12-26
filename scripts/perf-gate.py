@@ -69,9 +69,16 @@ CREATE INDEX xref_to ON xref(to_va, from_va);
 CREATE INDEX xref_fn ON xref(fn_va, from_va);
 CREATE TABLE str(va INTEGER PRIMARY KEY, file_off INTEGER, len INTEGER, enc TEXT, handle TEXT);
 CREATE INDEX str_handle ON str(handle);
+CREATE INDEX str_file_off ON str(file_off);
 CREATE TABLE imp(slot_va INTEGER PRIMARY KEY, stub_va INTEGER, lib TEXT, sym TEXT,
                  ordinal INTEGER, file_off INTEGER, len INTEGER);
 CREATE INDEX imp_sym ON imp(sym);
+CREATE INDEX imp_file_off ON imp(file_off);
+CREATE INDEX imp_stub ON imp(stub_va);
+CREATE TABLE sym(handle TEXT PRIMARY KEY, va INTEGER, file_off INTEGER, byte_len INTEGER,
+                 safe_token TEXT);
+CREATE INDEX sym_va ON sym(va);
+CREATE INDEX sym_file_off ON sym(file_off);
 CREATE TABLE type(id INTEGER PRIMARY KEY, kind TEXT, size INTEGER, name TEXT);
 CREATE INDEX type_name ON type(name);
 """
@@ -180,6 +187,8 @@ def build_reference(dirpath: Path) -> tuple[Path, Path]:
     db.executemany("INSERT INTO imp VALUES (?,?,?,?,?,?,?)",
                    [(IMP_BASE + 8 * i, STUB_BASE + 12 * i, "sym@0#libsystem", handle("sym", i, f"imp{i}"), i, 0, 8)
                     for i in range(IMP_COUNT)])
+    db.executemany("INSERT INTO sym VALUES (?,?,?,?,NULL)",
+                   [(handle("sym", va, str(va)), va, 0xA00000 + 16 * i, 14) for i, va in enumerate(fns)])
     db.executemany("INSERT INTO type VALUES (?,?,?,?)",
                    [(i, "struct", 8 * (i % 64 + 1), handle("sym", i, f"type{i}")) for i in range(5000)])
     db.commit()
